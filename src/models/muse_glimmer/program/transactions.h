@@ -81,6 +81,7 @@ struct Lane {
     std::uint32_t reused = 0, cached = 0; // prompt tokens the first binding reused; those the request cached
     std::vector<TokenId> tokens;
     std::size_t indexed = 0; // the tokens its lane's copy index holds
+    bool fresh_index    = false; // the index still has the lane's last request (index_tokens)
     // Where the last copy of the session's archive would go on (its source, 0: none, and offset), at so many tokens of the lane.
     std::uint64_t copy_source = 0;
     std::uint32_t copy_offset = 0;

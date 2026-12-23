@@ -347,8 +347,8 @@ Tried and left out:
   2.3 % slower. With one record of the drafter's laws for all requests instead of one each: 1.9 and 1.7 % faster, two still 2.3 % slower.
 - An attention block for two requests that share their cached pages: reading the same pages is no faster than reading different ones (0.1 %).
 - A second drafter block behind the first where that one is near certain: in another engine it ran in 1 % of the rounds. Not built.
-- Copies of the request's own text: 48 to 53 % faster where the text repeats, but 2.2 % slower on ordinary text with eight requests,
-  so `--ngram-draft-tokens` is off by default.
+- Copies of the request's own text on more than four lanes: 2.2 % slower on ordinary text with eight requests, so `--spec auto` takes
+  them on one to four lanes only ([measurements](../ngram.md#automatic-window)).
 - FP16 accumulation of the attention's value products: first token 0.9 % sooner after 32,768 tokens, but one case of its accuracy test
   failed.
 - Attention in blocks of 8 or 16 positions: 1 and 8 % slower after 32,768 tokens. Blocks counted from a call's first position: within 1 % either
@@ -361,6 +361,22 @@ Tried and left out:
   32,768, so there is little to price.
 - A tile of 128 columns and 256 rows for the MLP's gate and up projection in rounds of 65 to 128 columns: 125 µs a layer against 94.
 - Judged from traces, not built: queueing a prompt call behind the one before it (0.15 % of a prompt).
+
+**A further pass of 21 and 22 December.** Through `infernix-serve`, `int8`, DFlash2, replies of 512 tokens, one server for each build:
+
+| | Before | After |
+|---|---:|---:|
+| Conversation, greedy; sampled | 351.6; 320.4 tok/s | 366.4; 328.2 tok/s |
+| JSON, greedy; sampled | 1,157; 819 | 1,189; 844 |
+| Essay, greedy; sampled | 263.1; 244.1 | 276.0; 250.5 |
+| Conversation after 10,000 tokens | 259.9 | 280.3 |
+| Four requests at once, together | 893; 923 | 925; 954 (means of two servers) |
+
+A block of the 4-bit decode tiles covers two or four rows of tiles, so it copies a call's activations once where it copied them for every
+sixteen rows; the tiles waited for those copies, not for the weights. The fused norm waits for memory once. A sampled request's drafts are
+drawn from the candidates its own top-p, top-k and min-p leave, not from all sixteen. A copy goes on after a changed line, and a file
+that was read with line numbers is a source without them.
+Left out: asking the next layer's weights into the L2 cache ahead of their use, which made rounds 2 % longer.
 
 ### 5.3 Memory
 

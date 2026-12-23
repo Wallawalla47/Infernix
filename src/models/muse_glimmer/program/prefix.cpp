@@ -14,6 +14,7 @@
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/periodic_save.h"
 #include "runtime/prefix_cache/prefix_holds.h"
+#include "runtime/prefix_cache/sibling_wait.h"
 #include "runtime/prefix_cache/ssd_write_budget.h"
 
 #include <algorithm>
@@ -49,6 +50,10 @@ void Program::start_prefix(const ContextCacheOptions& options) {
     config.model_name               = "Muse Glimmer 1.5";
     config.file_magic               = {'N', 'I', 'N', 'F', 'M', 'U', 'S', 'E'};
     config.kv_pages                 = plan_.spec.pages;
+    if (plan_.capture_stage.bytes != 0) {
+        if (images.image_bytes() != plan_.capture_stage.bytes) { throw std::logic_error("Muse Glimmer: a snapshot's size and its plan disagree"); }
+        config.capture_stage = static_cast<std::byte*>(plan_.capture_stage.bind(backing_).data);
+    }
     config.host_ceiling_bytes       = options.host_growth_capacity_bytes.value_or(0);
     config.ssd_bytes                = options.ssd_capacity_bytes;
     config.ssd_directory            = options.ssd_directory;
@@ -60,12 +65,14 @@ void Program::start_prefix(const ContextCacheOptions& options) {
     config.taps   = {.max_new_taps   = options.hybrid.max_new_taps.value_or(8),
                      .ladder_tokens  = options.hybrid.tap_ladder_tokens.value_or(4096),
                      .min_gap_tokens = options.hybrid.tap_min_gap_tokens.value_or(1024)};
-    // What recomputing costs against a transfer: the model is resident, so a call has no fixed cost worth naming.
-    config.index.cost.chunk_tokens         = plan_.spec.chunk;
-    config.index.cost.chunk_seconds        = 0.0;
-    config.index.cost.call_route_fraction  = 0.0;
-    config.index.cost.token_seconds        = 1.0 / 9000;
-    config.index.cost.h2d_bytes_per_second = 22e9;
+    // What recomputing costs against a transfer, from the first-token times of 256 to 131,072 tokens (the bring-up document).
+    config.index.cost.chunk_tokens           = plan_.spec.chunk;
+    config.index.cost.chunk_seconds          = 5.0e-3;
+    config.index.cost.call_route_fraction    = 0.0;
+    config.index.cost.token_seconds          = 1.0 / 16'700;
+    config.index.cost.attention_pair_seconds = 1.0e-9;
+    config.index.cost.h2d_bytes_per_second   = 22e9;
+    snapshot_seconds_ = 2.0 * static_cast<double>(images.image_bytes()) / config.index.cost.h2d_bytes_per_second;
     prefix_ = std::make_unique<paged::PrefixCache>(config, *pool_, images, *options.host_capacity_bytes, device_.stream);
 }
 
@@ -108,8 +115,9 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     auto match  = usable_prefixes(base, resume);
     if (prefix_->await_extended_capture(match.path, base.prompt->token_ids)) { match = usable_prefixes(base, resume); }
     root.cached_block_tokens = static_cast<std::uint32_t>(match.path.size()) * pc::kBlockTokens;
-    if (match.candidates.empty()) { return {root}; }
-    const auto chosen = index.choose(match, base.limits.prompt_tokens).candidate;
+    std::optional<std::size_t> chosen;
+    if (!match.candidates.empty()) { chosen = index.choose(match, base.limits.prompt_tokens).candidate; }
+    if (resume == nullptr && await_sibling(base, chosen ? match.candidates[*chosen].frontier : 0U)) { return {}; }
     if (!chosen) { return {root}; }
     const pc::MatchCandidate& c = match.candidates[*chosen];
     if (c.ssd_bytes != 0) {
@@ -127,6 +135,39 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
                            .cached_block_tokens = root.cached_block_tokens,
                            .quote               = std::move(quote)};
     return {std::move(cached), root};
+}
+
+// A prompt cut in two costs its first token 11 ms (a 270-token chat, RTX 5090, 2026-12-21): the call, and this.
+constexpr double kSplitSeconds = 6.0e-3;
+
+// No sources: the Engine asks again at each of that lane's prompt calls.
+bool Program::await_sibling(const RequestBasePlan& base, std::uint32_t reuse) {
+    const PreparedPromptData& prompt = *base.prompt;
+    if (coalesce_wait_ <= 0.0 || !prompt.reusable || !base.options.allow_prefix_reuse || base.gate.limit() || base.gate.cut()) { return false; }
+    std::array<pc::SiblingPrompt, kMaxLanes> siblings;
+    std::size_t count = 0;
+    for (std::uint32_t i = 0; i < lanes_.size(); ++i) {
+        const Lane& l = lanes_[i];
+        // A replay plans no snapshot of its prompt, and a gate may still compute one again.
+        if (!l.active || l.restart || l.processed < l.replay_end || l.processed >= l.prompt || !l.prefix.identity || l.gate.limit() || l.gate.cut()) { continue; }
+        const PreparedPromptData& own = *l.prefix.identity;
+        siblings[count++] = {.keys = {std::span<const TokenId>(l.tokens).first(l.prompt), own.block_hashes, own.block_extras},
+                             .lane = i, .computed = l.processed, .captured = std::max(l.prefix.base, l.prefix.captured),
+                             .taps = l.prefix.taps};
+    }
+    const auto wait = pc::sibling_wait({prompt.token_ids, prompt.block_hashes, prompt.block_extras}, reuse,
+                                       std::span(siblings).first(count), prefix_->index().config().cost,
+                                       {.limit_seconds = coalesce_wait_, .split_seconds = kSplitSeconds, .snapshot_seconds = snapshot_seconds_},
+                                       false,
+                                       [&](const pc::SiblingPrompt& lane, std::uint32_t at) {
+                                           const auto& index = prefix_->index();
+                                           const bool tail   = at % pc::kBlockTokens != 0;
+                                           return prompt.can_restore(at) &&
+                                                  index.has_host_image_room(tail, index.estimate_priority(lane.captured, at, tail));
+                                       });
+    if (!wait) { return false; }
+    pc::tap_for_sibling(lanes_[wait->lane].prefix.taps, wait->target);
+    return true;
 }
 
 void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue, std::span<const ResumeState* const> resumes) {

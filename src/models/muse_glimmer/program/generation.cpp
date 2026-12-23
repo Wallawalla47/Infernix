@@ -131,8 +131,22 @@ std::uint32_t Program::first_context_column(const Lane& l, std::uint32_t count) 
 
 void Program::index_tokens(Lane& l, std::uint32_t slot, std::size_t most) {
     if (indexes_.empty()) { return; }
-    const std::size_t end = l.indexed + std::min(most, l.tokens.size() - l.indexed);
-    for (; l.indexed < end; ++l.indexed) { indexes_[slot]->append(l.tokens[l.indexed]); }
+    if (l.fresh_index) { // the call that is running hides the comparison
+        l.fresh_index = false;
+        l.indexed     = runtime::speculative::begin_history(indexes_, slot, l.tokens, [&](std::size_t i) { return !lanes_[i].active; });
+    }
+    std::size_t count        = std::min(most, l.tokens.size() - l.indexed);
+    const std::size_t prompt = l.source ? l.prompt : 0;
+    if (l.indexed < prompt && l.indexed + count >= prompt) { // the prompt's end: its listings follow it
+        const std::size_t rest = prompt - l.indexed;
+        indexes_[slot]->append(std::span<const TokenId>(l.tokens).subspan(l.indexed, rest));
+        indexes_[slot]->ingest_latest(l.source->listings, l.tokens.size());
+        l.indexed = prompt;
+        count -= rest;
+    }
+    if (count == 0) { return; }
+    indexes_[slot]->append(std::span<const TokenId>(l.tokens).subspan(l.indexed, count));
+    l.indexed += count;
 }
 
 runtime::speculative::NgramMatch Program::propose_copy(Lane& l, std::uint32_t slot, std::uint32_t most) const {
@@ -252,7 +266,9 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     }
     l.processed += count;
     if (l.gate.cut()) { l.gate.cut_tokens = std::max(l.gate.cut_tokens, std::min(l.processed, l.prompt) - l.prefix.base); }
-    index_tokens(l, s.lane, 1U << 15U); // while the GPU computes the call: a few ms at most, however long a cached prefix is
+    // While the GPU computes the call: a few ms at most, however long a cached prefix is. A call whose token is drawn next
+    // waits for the draw's launch (draw).
+    if (logit_rows == 0) { index_tokens(l, s.lane, kIndexedPerCall); }
 }
 
 bool Program::stock_batch(std::span<const SequenceHandle> rows) {
@@ -510,7 +526,6 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
         if (l.gate.cut()) {
             l.gate.cut_tokens = std::max(l.gate.cut_tokens, std::min(l.processed, l.prompt) - l.prefix.base);
         }
-        index_tokens(l, rows[r].lane, 1U << 15U);
         publish_prefix(l, rows[r].lane);
         PrefillProgress& progress             = result.lanes[r];
         progress.summary.prompt_tokens        = l.prompt;
@@ -850,6 +865,9 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, const Drawn& dr
         CUDA_CHECK(cudaMemcpyAsync(back.unpackable.data(), flags, lanes_.size() * sizeof(*flags), cudaMemcpyDeviceToHost, stream));
         if (drawn.trees) { CUDA_CHECK(cudaMemcpyAsync(back.unpackable_columns.data(), flags + lanes_.size(), total * sizeof(*flags), cudaMemcpyDeviceToHost, stream)); }
     }
+    const auto index_prompts = [&] { // while the GPU computes the prompts' last call and draws
+        for (std::size_t r = 0; prefill && r < rows.size(); ++r) { index_tokens(lane(rows[r]), rows[r].lane, kIndexedPerCall); }
+    };
     if (!prefill && drafter_) {
         // While the host reads the draw and decides, the GPU projects the round's columns for the drafter: commit() then stores the
         // accepted ones' keys and values.
@@ -864,11 +882,13 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, const Drawn& dr
         if (clock_ != nullptr) { clock_->end_wait(); }
         filling_ = false;
     } else if (std::ranges::all_of(fills, [](const ContextFill& fill) { return fill.count == 0; })) {
+        index_prompts();
         sync();
     } else {
         CUDA_CHECK(cudaEventRecord(drawn_, stream));
         fill_contexts(fills);
         filling_ = true;
+        index_prompts();
         if (clock_ != nullptr) { clock_->begin_wait(); }
         CUDA_CHECK(cudaEventSynchronize(drawn_));
         if (clock_ != nullptr) { clock_->end_wait(); }

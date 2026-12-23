@@ -57,7 +57,7 @@ constexpr int kMaxSegments  = 64;
 constexpr int kSplitRows    = 16;                    // the widest call whose segments may run across CTAs
 constexpr int kMaxBatch     = 64;
 constexpr int kMaxSplitCall = 128;                   // the most rows over the batch of a call whose segments do
-constexpr int kStatFloats   = 4;                     // maximum, sum, two unused
+constexpr int kStatFloats   = 8;                     // maximum, sum, six unused: each part starts on a 32-byte sector
 constexpr int kRecordFloats = kStatFloats + kD;
 constexpr int kSharedBytes  = (kRows + 2 * kUnit) * kD * 2;
 constexpr int kNodeSharedBytes = kSharedBytes + kTargetNodeDepth; // and a node's ancestors
@@ -383,16 +383,20 @@ __device__ __forceinline__ float* record(const Args& a, int row, int head, int s
 __device__ __forceinline__ float bf16_round(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
 // Two adjacent outputs: the attention's BF16 values, then the gate.
+__device__ __forceinline__ std::uint32_t gated_pair(float low, float high, __nv_bfloat16 gate_low, __nv_bfloat16 gate_high) {
+    const auto open = [](__nv_bfloat16 g) { return bf16_round(1.F / (1.F + expf(-__bfloat162float(g)))); };
+    return pack_bf16x2(bf16_round(low) * open(gate_low), bf16_round(high) * open(gate_high));
+}
 __device__ __forceinline__ std::uint32_t output_pair(const Args& a, int row, int at, float low, float high) {
     if (a.gate == nullptr) { return pack_bf16x2(low, high); }
     const auto* gate = a.gate + static_cast<std::size_t>(row) * a.gate_stride + at;
-    const auto open  = [](__nv_bfloat16 g) { return bf16_round(1.F / (1.F + expf(-__bfloat162float(g)))); };
-    return pack_bf16x2(bf16_round(low) * open(gate[0]), bf16_round(high) * open(gate[1]));
+    return gated_pair(low, high, gate[0], gate[1]);
 }
 
 // A split call's second launch: every row from its segments' published sums. Grid [kHeads / kCombineHeads][rows from record_row]: a
-// warp has one head, a lane four of its values. A value's time is its loads' latency, so kAhead segments' are issued
-// together. The folds are the ones an unsplit CTA does in registers, in the same order.
+// warp has one head, a lane four of its values. A value's time is its loads' latency, so kAhead segments' and the gate's are
+// issued together, and the call's words (which no kernel of it writes) are read before the wait. The folds are the ones an unsplit
+// CTA does in registers, in the same order.
 constexpr int kCombineHeads = 4, kAhead = 16;
 struct OutputTerms { // TargetAttentionCall::terms
     ops::detail::Nvfp4ColumnTerms to;
@@ -403,7 +407,6 @@ template <bool Rotated, bool Nodes>
 __global__ void __launch_bounds__(kCombineHeads * 32, 4) combine_kernel(Args a, OutputTerms terms) {
     static_assert(kD == 4 * 32 && kMaxSegments <= 2 * 32);
     __shared__ float2 stats[kCombineHeads][kMaxSegments]; // each segment's maximum and sum; sum 0: it lies before the row's window
-    pdl::enter();
     const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
     const int row = a.record_row + static_cast<int>(blockIdx.y), head = static_cast<int>(blockIdx.x) * kCombineHeads + warp;
     const int first = a.position[row / a.rows];
@@ -417,6 +420,13 @@ __global__ void __launch_bounds__(kCombineHeads * 32, 4) combine_kernel(Args a, 
         const int p_low    = max(block * kBlockTokens, first);
         const int p_high   = min(block * kBlockTokens + kBlockTokens - 1, first + a.rows - 1);
         segments           = block_segments(a.window, p_low, p_high).count;
+    }
+    pdl::enter();
+    const int column = head * kD + 4 * lane;
+    __nv_bfloat16 gate[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        gate[i] = a.gate != nullptr ? a.gate[static_cast<std::size_t>(row) * a.gate_stride + column + i] : __float2bfloat16(0.F);
     }
 
     float4 value[kAhead];
@@ -448,11 +458,11 @@ __global__ void __launch_bounds__(kCombineHeads * 32, 4) combine_kernel(Args a, 
         }
     }
     const float inverse = 1.F / state.sum;
-    const int column    = head * kD + 4 * lane;
     float y[4]          = {sum.x * inverse, sum.y * inverse, sum.z * inverse, sum.w * inverse};
     if constexpr (Rotated) { ops::inkling2::detail::kv_hadamard128(y, lane, 0x1p-4F); }
     auto* target = reinterpret_cast<uint2*>(a.out + (static_cast<std::size_t>(row) * kHeads + head) * kD) + lane;
-    const uint2 values = make_uint2(output_pair(a, row, column, y[0], y[1]), output_pair(a, row, column + 2, y[2], y[3]));
+    const uint2 values = a.gate == nullptr ? make_uint2(pack_bf16x2(y[0], y[1]), pack_bf16x2(y[2], y[3]))
+                                           : make_uint2(gated_pair(y[0], y[1], gate[0], gate[1]), gated_pair(y[2], y[3], gate[2], gate[3]));
     *target            = values;
     if (terms.scale == 0.F) { return; }
     ops::detail::store_nvfp4_column_quad<kHeads * kD, ops::detail::kNvfp4ColumnTerms>(terms.to, terms.tiled, row, column, values, terms.scale);
@@ -476,7 +486,8 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
     auto* k_tile = q_tile + kRows * kD;
     auto* v_tile = reinterpret_cast<__half*>(k_tile + kUnit * kD);
 
-    pdl::enter();
+    // Before the wait (pdl::enter below, on every path): the call's words and page tables, and history rows of positions before
+    // `first`. No kernel of the call writes any of them.
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int batch_row = Nodes ? static_cast<int>(blockIdx.z) : static_cast<int>(blockIdx.z) / a.blocks;
     const int first     = a.position[batch_row]; // of a node call: the lane's frontier
@@ -514,7 +525,10 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
         const int block    = first / kBlockTokens + block_at;
         p_low  = max(block * kBlockTokens, first);
         p_high = min(block * kBlockTokens + kBlockTokens - 1, first + a.rows - 1);
-        if (p_low > p_high) { return; } // a replayed launch's spare block
+        if (p_low > p_high) { // a replayed launch's spare block
+            pdl::enter();
+            return;
+        }
         range    = block_segments(a.window, p_low, p_high);
         seg_high = range.count;
         if constexpr (Split) {
@@ -544,7 +558,10 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
     const int first_unit = max((range.first + seg_low) * range.units, key_low / kUnit);
     const int last_unit  = min((range.first + seg_high) * range.units - 1, p_high / kUnit);
     const bool work      = seg_low < seg_high;
-    if (Nodes && !work) { return; } // a history shorter than its CTAs
+    if (Nodes && !work) { // a history shorter than its CTAs
+        pdl::enter();
+        return;
+    }
     [[maybe_unused]] std::int64_t own_rows_at[2] = {};
     [[maybe_unused]] auto* const ancestors       = reinterpret_cast<std::uint8_t*>(smem) + kSharedBytes;
     if constexpr (Nodes) {
@@ -579,9 +596,14 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
     };
     // The history rows of the unit in hand and of the next, whose table entry is read a unit ahead of its use.
     std::int64_t history_row = 0, next_row = 0;
+    const bool committed = work && (first_unit + 1) * kUnit <= first; // earlier calls wrote every key of the first unit
     if (work) {
         history_row = unit_row(a, slot, first_unit);
         if (first_unit < last_unit) { next_row = unit_row(a, slot, first_unit + 1); }
+        if (committed) { stage_keys(first_unit * kUnit, history_row); }
+    }
+    pdl::enter();
+    if (work) {
 #pragma unroll
         for (int chunk = tid; chunk < kRows * kVecs; chunk += kThreads) {
             const int r = chunk / kVecs, d = (chunk % kVecs) * 8;
@@ -590,7 +612,8 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
             cp_async<16, Cache::cg>(q_tile + r * kD + swizzle(r, d),
                          a.q + (static_cast<std::size_t>(row) * kHeads + kv * kGroup + r % kGroup) * kD + d);
         }
-        stage_keys(first_unit * kUnit, history_row);
+        cp_commit();
+        if (!committed) { stage_keys(first_unit * kUnit, history_row); }
     }
     constexpr int kGroups = kD / kScaleGroup;
     float q_scale[2][kGroups]; // of rows gid and gid + 8

@@ -189,7 +189,9 @@ __device__ __forceinline__ void store_int8(std::int8_t* codes, __half* scales, i
 template <bool Int8>
 __global__ void qkv_rows_kernel(const Bf* packed, const Bf* rope, Bf* q, Bf* k, __half* v, float eps, float q_scale,
                                 bool local, const int* rows, __half* ks, __half* vs) {
-    pdl::enter();
+    // Its blocks are many and all there at once: the attention may launch beside them and read what earlier calls left.
+    pdl::trigger_dependents();
+    pdl::wait_for_dependencies();
     const int head = blockIdx.x, token = blockIdx.y, lane = threadIdx.x;
     const Bf* src = packed + static_cast<std::size_t>(token) * qkvg + head * d;
     const int row = rows != nullptr ? rows[token] : token;
@@ -222,7 +224,8 @@ __global__ void __launch_bounds__(threads) coded_rows_kernel(const Bf* packed, B
     namespace codec          = ops::inkling2::detail;
     constexpr bool kRotated  = codec::rotated(C);
     constexpr auto kKeyForm  = codec::key_form(C), kValueForm = codec::value_form(C);
-    pdl::enter();
+    pdl::trigger_dependents(); // as qkv_rows_kernel
+    pdl::wait_for_dependencies();
     const int token = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     // Four heads a block; of a rotated form, whose search a whole block shares, one key or value head.
     constexpr int kQueryBlocks = static_cast<int>(kTargetQueryHeads) / 4;

@@ -28,6 +28,7 @@ using namespace models::muse_glimmer;
 
 // A prompt call's columns: the trunk's widest (residual_rms_fused.h) is the window.
 constexpr std::uint32_t kDefaultChunk = 2048, kSharedChunk = 1024; // a request alone, and one beside others
+constexpr std::uint32_t kCopyLanes    = 4;                         // --spec auto copies repeated text on so many lanes at most
 constexpr std::uint32_t kMaximumChunk = kTargetWindow;
 constexpr std::uint32_t kLosslessChunk = 256; // a call's exact attention over a long context stays well below a second
 constexpr std::uint32_t kScoreRows    = 64;
@@ -157,7 +158,12 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
     const SpeculativeOptions defaults;
     refuse(spec.ngram_batch_draft_tokens != 0, "a round of several requests copies as one of one does (no --ngram-batch-draft-tokens)");
     const std::size_t archive_bytes = spec.ngram_archive_bytes, session_bytes = spec.ngram_session_bytes;
-    const std::uint32_t copies     = spec.ngram_draft_tokens_auto ? kMaxCopies : spec.ngram_draft_tokens;
+    // --spec auto copies repeated text as well, unless --ngram-draft-tokens says otherwise (0: none), on one to four lanes: an edit of
+    // a file the request holds decodes 1.2 to 4.7 times as fast and other text alike (2026-12-22), but with eight requests other text
+    // loses 2.2 %.
+    const bool own_copies = drafter && !scoring && !o.lossless && spec.backend_auto && !spec.ngram_draft_tokens_set &&
+                            spec.ngram_draft_tokens == 0 && o.max_concurrency <= kCopyLanes && (spec.draft_tokens == 0 || spec.draft_tokens_auto);
+    const std::uint32_t copies = own_copies || spec.ngram_draft_tokens_auto ? kMaxCopies : spec.ngram_draft_tokens;
     const std::uint32_t copy_match = spec.ngram_min_match;
     refuse(copies > kMaxCopies, "--ngram-draft-tokens must be in [1,63]");
     refuse(archive_bytes != 0 && copies == 0, "--ngram-archive-mib needs --ngram-draft-tokens");
@@ -241,7 +247,8 @@ MuseGlimmerInstance::MuseGlimmerInstance(artifact::MaterializedArtifact&& target
                                .vision                  = options.enable_vision,
                                .media_live_bytes        = options.media_live_bytes,
                                .ngram_archive           = options.speculative.ngram_archive_bytes != 0,
-                               .exact_budget            = !options.fast_paths}),
+                               .exact_budget            = !options.fast_paths,
+                               .listings                = options.speculative.ngram_draft_tokens != 0}),
       capacity(options.max_context) {}
 
 ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, DeviceContext& device, EnginePlan* output) {
@@ -314,6 +321,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
                          .chunk      = std::min(options.prefill_chunk, context),
                          .shared_chunk = chosen || options.lossless ? 0 : kSharedChunk,
                          .drafts     = drafted ? options.speculative.draft_tokens : 0,
+                         .snapshots  = !scoring && options.context_cache.enabled,
                          .adaptive   = drafted && options.speculative.draft_tokens_auto,
                          .copies     = options.speculative.ngram_draft_tokens,
                          .copy_match = options.speculative.ngram_min_match,
@@ -471,6 +479,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     if (options.reference) { load.prefill_signature += "+reference"; }
     if (cache.enabled) {
         program.start_prefix(cache);
+        program.set_coalesce_wait(prefix_coalesce_wait_seconds(options));
         if (options.ram_resize) { program.start_pressure(options.ram_free_bytes, automatic_host, options.diagnostic_observer); }
         if (const auto& file = cache.hybrid.persistent_file; !file.empty()) {
             std::string signature = "muse-ring2112-1;route=" + load.prefill_signature + ";artifact=" + hex_id(reader);
