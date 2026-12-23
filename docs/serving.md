@@ -891,9 +891,10 @@ Inkling 2 applies the same choices to its own call blocks (JSON in `<|content_in
 [its guide](inkling2-mini.md#constrained-output-and-tool-calls)); the `<tool_call>`, parameter and streaming rules below
 are the Qwen models', and an Inkling 2 call arrives whole when its block closes.
 
-OpenAI `allowed_tools` supports `auto` and `required`; on Chat Completions an entry resolves by tool name whatever kind
-it was declared as; on Responses an entry naming a tool as the other kind (a
-declared function as `custom`, or the reverse) is a 400 `invalid_tool_choice`. Selection changes generation permissions,
+OpenAI `allowed_tools` supports `auto` and `required`; on Chat Completions an entry is
+`{"type":"function","function":{"name":...}}` (a `custom` one likewise; the Responses form, `name` on the entry itself,
+is taken too) and resolves by tool name whatever kind it was declared as; on Responses an entry naming a tool as the
+other kind (a declared function as `custom`, or the reverse) is a 400 `invalid_tool_choice`. Selection changes generation permissions,
 while all declarations retain their original order in the prompt. Requests with tools enable
 **basic structural constraints by default**, including ordinary `auto` calls without `strict`.
 The model can answer normally or start a tool call; a call must use the model's tool framing and a

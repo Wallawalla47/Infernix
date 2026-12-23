@@ -556,6 +556,45 @@ int test_tools() {
         api_error([&] { (void)parse(body); }).param == "tool_choice.allowed_tools.tools[0].name",
         "allowed_tools rejects names absent from the declared tool set");
 
+    // IC-D18: OpenAI's Chat form of an entry names the tool in an object under its type.
+    body          = base_request();
+    body["tools"] = Json::array({function_tool(), function_tool("search"),
+                                 Json{{"type", "custom"}, {"custom", Json{{"name", "shell"}}}}});
+    const auto allow = [&](const Json& entries) {
+        body["tool_choice"] =
+            Json{{"type", "allowed_tools"}, {"allowed_tools", Json{{"mode", "auto"}, {"tools", entries}}}};
+    };
+    const auto entry_error = [&](const Json& entry) {
+        allow(Json::array({entry}));
+        return api_error([&] { (void)parse(body); });
+    };
+    allow(Json::array({Json{{"type", "function"}, {"function", Json{{"name", "search"}}}},
+                       Json{{"type", "custom"}, {"custom", Json{{"name", "shell"}}}}}));
+    const GenerationRequest nested_allowed = parse(body).generation;
+    failures += check(nested_allowed.tools.size() == 3 && nested_allowed.tool_choice.mode == ToolChoiceMode::Auto &&
+                          nested_allowed.tool_choice.allowed_names == std::vector<std::string>{"search", "shell"},
+                      "allowed_tools entries in the Chat Completions form select their tools");
+    const std::string entry_path = "tool_choice.allowed_tools.tools[0]";
+    failures += check(entry_error(Json{{"type", "function"}, {"function", Json{{"name", "missing"}}}}).param ==
+                          entry_path + ".function.name",
+                      "a nested allowed tool that is not declared is refused at its name");
+    failures += check(entry_error(Json{{"type", "function"}, {"function", Json{{"name", "bad.name"}}}}).param ==
+                          entry_path + ".function.name",
+                      "a malformed nested allowed tool name is refused at its name");
+    failures += check(entry_error(Json{{"type", "function"}, {"function", Json::object()}}).param ==
+                          entry_path + ".function.name",
+                      "a nested allowed tool without a name is refused");
+    failures += check(entry_error(Json{{"type", "function"}, {"function", "search"}}).param ==
+                          entry_path + ".function",
+                      "a nested allowed tool that is not an object is refused");
+    failures += check(entry_error(Json{{"type", "function"}, {"custom", Json{{"name", "shell"}}}}).param ==
+                          entry_path + ".name",
+                      "an allowed tool entry whose object is of another type is refused");
+    failures += check(
+        entry_error(Json{{"type", "function"}, {"name", "weather"}, {"function", Json{{"name", "search"}}}}).param ==
+            entry_path + ".name",
+        "an allowed tool entry that names two tools is refused");
+
     body          = base_request();
     body["tools"] = Json::array({function_tool("weather", true)});
     failures += check(

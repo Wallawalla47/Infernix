@@ -741,20 +741,29 @@ void apply_allowed_tools(const Json& config, GenerationRequest& output) {
         if (!item.is_object() || !item.contains("type") || !item.at("type").is_string()) {
             bad_request("allowed tool entries must contain a string type", prefix + ".type");
         }
-        if (item.at("type").get<std::string>() != "function" &&
-            item.at("type").get<std::string>() != "custom") {
+        const std::string type = item.at("type").get<std::string>();
+        if (type != "function" && type != "custom") {
             bad_request(
                 "allowed_tools entries must select a function or custom tool, because Infernix "
                 "provides no other output contract",
                 prefix + ".type", "tool_type_not_supported");
         }
-        const std::string name = require_function_name(item, prefix + ".name");
+        // OpenAI's Chat form names the tool in an object under its type, {"type":"function","function":{"name":...}},
+        // as the tool definitions and the named choice do; the Responses form, the name on the entry, is taken too.
+        const bool nested = item.contains(type) && !item.at(type).is_null();
+        if (nested && !item.at(type).is_object()) {
+            bad_request("allowed tool entries must hold their " + type + " as an object", prefix + "." + type);
+        }
+        const std::string param = nested ? prefix + "." + type + ".name" : prefix + ".name";
+        const std::string name  = require_function_name(nested ? item.at(type) : item, param);
+        if (nested && item.contains("name") && !item.at("name").is_null() && item.at("name") != Json(name)) {
+            bad_request("the allowed tool entry names two different tools", prefix + ".name");
+        }
         const bool declared =
             std::any_of(output.tools.begin(), output.tools.end(),
                         [&](const ToolDefinition& tool) { return tool.name == name; });
         if (!declared) {
-            bad_request("allowed tool '" + name + "' is not present in tools",
-                        prefix + ".name");
+            bad_request("allowed tool '" + name + "' is not present in tools", param);
         }
         if (std::find(allowed_names.begin(), allowed_names.end(), name) == allowed_names.end()) {
             allowed_names.push_back(name);
