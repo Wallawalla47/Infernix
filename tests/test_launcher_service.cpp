@@ -256,12 +256,45 @@ void test_changes_keep_the_other_parameters() {
     fs::remove_all(data, ignored);
 }
 
+// IC-D21: a new configuration without a source is made from the artifact's computed defaults, not from its Default
+// configuration, which is a source of its own.
+void test_new_configuration_from_the_defaults() {
+    const fs::path data = fresh_dir("infernix-launcher-service-new-config");
+    {
+        Service service(data, Json::object());
+        const std::string model = service.model();
+        const Json env          = Json::array({Json{{"name", "INFERNIX_X"}, {"value", "1"}}});
+        const Json edited       = Json::array({"--max-context", "32768"});
+        check(service.put(model + "/config", {{"args", edited}, {"env", env}, {"idle_unload_min", 5}}).status == 200,
+              "the Default configuration is edited");
+        const Answer fresh = service.post(model + "/configs", {{"name", "From the defaults"}});
+        check(fresh.status == 200 && fresh.body["args"] == fresh.body["default_args"] && fresh.body["args"] != edited,
+              "IC-D21: its parameters are the artifact's defaults, got " + fresh.body.dump());
+        check(fresh.status == 200 && fresh.body["env"].empty() && fresh.body["idle_unload_min"].is_null(),
+              "...with no environment and no idle limit of its own");
+        const Answer copy = service.post(model + "/configs", {{"name", "Of Default"}, {"from", kKey}});
+        check(copy.status == 200 && copy.body["args"] == edited && copy.body["env"] == env && copy.body["idle_unload_min"] == 5,
+              "a copy of the Default configuration takes what it was edited to");
+        // An imported script's own parameters and environment, and nothing of the Default configuration.
+        const Json imported = Json::array({"--max-context", "65536"});
+        const Answer script = service.post(model + "/configs", {{"name", "Imported"}, {"args", imported}, {"env", Json::array()}});
+        check(script.status == 200 && script.body["args"] == imported && script.body["env"].empty() &&
+                  script.body["idle_unload_min"].is_null(),
+              "a configuration made from given parameters inherits nothing");
+        check(service.post(model + "/configs", {{"name", "Gone"}, {"from", std::string(kKey) + "@00000000"}}).status == 400,
+              "a source that does not exist is refused");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 } // namespace
 
 int main() {
     const std::vector<std::pair<const char*, void (*)()>> tests = {
         {"kept prefix cache", test_kept_prefix_cache_needs_a_host_tier},
         {"changes", test_changes_keep_the_other_parameters},
+        {"new configuration", test_new_configuration_from_the_defaults},
     };
     for (const auto& [name, test] : tests) {
         try {

@@ -403,21 +403,27 @@ void Launcher::register_config_routes(const std::string& api) {
                          body.contains("args") ? std::optional<Args>(parse_args(body["args"])) : std::nullopt;
                      Json config;
                      with_config(q, [&](const ConfigRef& ref, const LibraryScan& scan) {
-                         // A copy of `from` (one of this artifact's configurations), else of the defaults.
-                         std::string from = json_or<std::string>(body, "from", ref.id);
-                         // A source that is named but gone (deleted in another tab) is refused, not replaced by the
-                         // defaults without a word.
-                         if (artifact_key_of(from) != ref.model->key || !find_config_locked(from)) {
-                             if (body.contains("from")) { throw std::invalid_argument("the configuration to copy no longer exists: " + from); }
-                             from = ref.id;
-                         }
                          StoredModelConfig stored;
                          stored.name = name;
-                         stored.args = body_args ? *body_args : effective_args(from, *ref.model, scan);
-                         stored.env  = body.contains("env") ? parse_env(body["env"]) : effective_env(from);
-                         if (const std::optional<StoredModelConfig> source = store_.model_config(from)) {
-                             stored.idle_unload_min = source->idle_unload_min;
+                         if (body.contains("from")) {
+                             // A copy of one of this artifact's configurations, its Default (id: the artifact key)
+                             // among them. A source that is gone (deleted in another tab) is refused, not replaced by
+                             // the defaults without a word.
+                             const std::string from = json_or<std::string>(body, "from", "");
+                             if (artifact_key_of(from) != ref.model->key || !find_config_locked(from)) {
+                                 throw std::invalid_argument("the configuration to copy no longer exists: " + from);
+                             }
+                             stored.args = effective_args(from, *ref.model, scan);
+                             stored.env  = effective_env(from);
+                             if (const std::optional<StoredModelConfig> source = store_.model_config(from)) {
+                                 stored.idle_unload_min = source->idle_unload_min;
+                             }
+                         } else {
+                             // The artifact's computed defaults, whatever its Default configuration was edited to.
+                             stored.args = model_default_args(*ref.model, scan);
                          }
+                         if (body_args) { stored.args = *body_args; }
+                         if (body.contains("env")) { stored.env = parse_env(body["env"]); }
                          const std::string id = new_config_id(ref.model->key);
                          if (const std::string alias = trim(json_or<std::string>(body, "alias", "")); !alias.empty()) {
                              check_alias(alias, id, scan);

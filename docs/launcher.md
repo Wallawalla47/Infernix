@@ -328,7 +328,8 @@ file name without its part numbering, and any other name can be set (two configu
 share one). A configuration can be hidden from the list.
 
 **Configurations.** An artifact has its default configuration and any number of named ones (**New
-configuration**, copied from the one on screen), each with its own model id (by default the
+configuration** starts from the defaults the launcher computes for the artifact, whatever its default configuration was
+changed to, or from a configuration you choose; **Duplicate** copies the one on screen), each with its own model id (by default the
 artifact's id with the name appended, `Qwen3.8-27B-long-context`), launch parameters, environment
 and idle unload, so one artifact can be served as several models (a long-context one and a
 two-request one, say). Loading another configuration of the loaded artifact restarts the server
