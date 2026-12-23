@@ -407,7 +407,9 @@ void forward_request(const httplib::Request& request, httplib::Response& respons
             content_type = value;
             continue;
         }
-        if (!hop_by_hop(name)) { response.set_header(name, value); }
+        // Which pages may read the answer is the launcher's CORS setting, whose headers the answer already has: with an
+        // attached server's own (--cors) beside them a browser reads "*, *" and refuses it.
+        if (!hop_by_hop(name) && !lower(name).starts_with("access-control-")) { response.set_header(name, value); }
     }
     bridge->outcome.status = bridge->status;
     const bool stream      = lower(content_type).starts_with("text/event-stream");

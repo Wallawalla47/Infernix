@@ -195,6 +195,9 @@ public:
     static constexpr const char* kModel = "outside-model";
 
     StandIn() {
+        // As infernix-serve --cors.
+        server_.set_default_headers({{"Access-Control-Allow-Origin", "*"},
+                                     {"Access-Control-Expose-Headers", "x-request-id, request-id, retry-after"}});
         server_.Get("/health", [this](const httplib::Request&, httplib::Response& response) {
             const int left = healthy_answers;
             if (left > 0) { healthy_answers = left - 1; }
@@ -217,7 +220,12 @@ public:
         server_.Post("/v1/chat/completions", [this](const httplib::Request& request, httplib::Response& response) {
             const std::string id = request.get_header_value("X-Infernix-Proxy-Id");
             add_row(id.empty() ? Json(nullptr) : Json(id));
-            response.set_content(R"({"object":"chat.completion"})", "application/json");
+            response.set_header("X-Request-Id", "stand-in-1");
+            if (request.body.find("\"stream\":true") != std::string::npos) {
+                response.set_content("data: {}\n\ndata: [DONE]\n\n", "text/event-stream");
+            } else {
+                response.set_content(R"({"object":"chat.completion"})", "application/json");
+            }
         });
         port_   = server_.bind_to_any_port("127.0.0.1");
         thread_ = std::thread([this] { (void)server_.listen_after_bind(); });
@@ -430,6 +438,32 @@ void test_usage_of_an_attached_server() {
     fs::remove_all(data, ignored);
 }
 
+// IC-D51: an answer relayed from an attached server that runs with --cors carries the launcher's CORS headers, once, and
+// none when the launcher's CORS setting is off.
+void test_relayed_answers_have_one_cors_origin() {
+    for (const bool cors : {true, false}) {
+        const fs::path data = fresh_dir("infernix-launcher-service-cors");
+        {
+            StandIn server;
+            Service service(data, {{"cors", cors}});
+            check(attach(service, server), "the launcher attaches");
+            for (const bool stream : {false, true}) {
+                const Json chat = {{"model", StandIn::kModel}, {"messages", Json::array()}, {"stream", stream}};
+                httplib::Client http = service.client();
+                const auto answer    = http.Post("/v1/chat/completions", chat.dump(), "application/json");
+                const std::string what = std::string(stream ? "a stream" : "a JSON answer") + (cors ? ", CORS on" : ", CORS off");
+                check(answer && answer->status == 200 && answer->get_header_value("X-Request-Id") == "stand-in-1",
+                      what + ": relayed with the server's own headers");
+                const std::size_t origins = answer ? answer->get_header_value_count("Access-Control-Allow-Origin") : 99;
+                check(origins == (cors ? 1U : 0U),
+                      "IC-D51: " + what + ": Access-Control-Allow-Origin sent " + std::to_string(origins) + " times");
+            }
+        }
+        std::error_code ignored;
+        fs::remove_all(data, ignored);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -439,6 +473,7 @@ int main() {
         {"new configuration", test_new_configuration_from_the_defaults},
         {"loading", test_a_load_is_not_a_pending_switch},
         {"usage", test_usage_of_an_attached_server},
+        {"cors", test_relayed_answers_have_one_cors_origin},
     };
     for (const auto& [name, test] : tests) {
         try {
