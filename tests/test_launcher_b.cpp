@@ -639,7 +639,8 @@ Json update_job(const char* id, const char* target, std::int64_t created, std::u
                 {"created_at", created}, {"finish_seq", seq}, {"files", std::move(files)}};
 }
 
-// `on_disk`: which files are there; without it every one is. `listed` counts the repositories looked up.
+// `on_disk`: which files are there (left out: every one; an empty function: what the disk says). `listed` counts the
+// repositories looked up.
 Json check_updates(const Json& jobs, HfListing remote, std::function<bool(const fs::path&)> on_disk = [](const fs::path&) { return true; },
                    int* listed = nullptr) {
     ModelUpdates::Hooks hooks;
