@@ -208,7 +208,8 @@ struct LanePrefix : PrefixPublished {
     // A tap refused for room is queued again (prefix_retry_tap); its capture at a later boundary counts in
     // taps_retried.
     bool retried_tap = false;
-    std::vector<runtime::prefix_cache::TapHint> hints;
+    // The position of its planned tap that stands for the generation opener (PlannedTap::opener); 0: none.
+    std::uint32_t opener = 0;
     std::vector<runtime::prefix_cache::TapExclusion> exclusions; // Vision spans: no snapshot inside
     // Block lookup hashes: the prompt's, extended by publication over the generated blocks; the
     // prompt's cumulative Vision keys, and the key every block after the prompt carries.

@@ -23,6 +23,8 @@ struct Candidate {
     bool shared = false;
     // The generation opener, or the earlier boundary of its cluster that stands for it.
     bool opener = false;
+    // It marks the conversation's latest turn: the generation opener or the protocol-automatic marker.
+    bool latest_turn = false;
 };
 
 // Moves a position out of any exclusion to the exclusion start, repeatedly.
@@ -81,13 +83,13 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
             candidates.push_back({hint.position, Priority::Explicit, true});
             break;
         case TapHintKind::GenerationOpener:
-            candidates.push_back({hint.position, Priority::GenerationOpener, false, true});
+            candidates.push_back({hint.position, Priority::GenerationOpener, false, true, true});
             break;
         case TapHintKind::Structural:
             candidates.push_back({hint.position, Priority::Structural, true});
             break;
         case TapHintKind::Automatic:
-            candidates.push_back({hint.position, Priority::Structural, false});
+            candidates.push_back({hint.position, Priority::Structural, false, false, true});
             break;
         case TapHintKind::MessageBoundary:
             boundaries.push_back(hint.position);
@@ -215,6 +217,7 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
             .placement = flexible ? TapPlacement::Flexible : TapPlacement::Exact,
             .boundary  = candidate.shared,
             .forward   = forward,
+            .opener    = candidate.opener && candidate.latest_turn,
         });
     }
     std::sort(accepted.begin(), accepted.end(),

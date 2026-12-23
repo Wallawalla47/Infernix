@@ -138,7 +138,6 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
         lane.prefix.hashes         = ledger.block_hashes;
         lane.prefix.extras         = prompt.block_extras;
         lane.prefix.trailing_extra = ablation_trailing_extra(prompt, r.ablation.cut());
-        lane.prefix.hints.clear();
         lane.prefix.exclusions = prefix_exclusions(prompt);
         const bool room_possible = binding_room_possible(index, selection->need);
         if (room_possible) {
@@ -170,6 +169,7 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
         lane.prefix.cached_tokens  = selection->cached_tokens;
         lane.prefix.restored_bytes = prefix_->counters().host_restore_bytes - restored;
         lane.prefix.taps.clear();
+        lane.prefix.opener      = 0;
         lane.prefix.retried_tap = false;
         lane.reservation   = std::move(*reservation);
         lane.prefix.reused = selection->frontier;

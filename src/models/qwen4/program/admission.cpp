@@ -173,7 +173,6 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         lane.prefix.hashes = data.block_hashes;
         lane.prefix.extras = data.block_extras;
         lane.prefix.trailing_extra = ablation_trailing_extra(data, cut);
-        lane.prefix.hints  = data.tap_hints.hints;
         lane.prefix.exclusions = prefix_exclusions(data);
         // Make room before reserving: an elastic pool grows only for what eviction cannot free, so
         // idle cache blocks never hold memory the expert frames could use (design §19.3.11). Only room

@@ -5072,7 +5072,8 @@ binding) and `prefix/prefix_program.cpp` (the Program side).
   (`decode_budget`), wider calls 16 per layer.
 - **Opener kept** with offloaded experts (no erasure after endpoint resumes, as decided; resident experts drop it
   since 2026-12-23, `plan_prefill`). The image header gained bit 2
-  `opener` (a Tap at a GenerationOpener hint); an activation from a snapshot with `opener` and
+  `opener` (a Tap that stands for the generation opener, `PlannedTap::opener`: at its own position, or at an API's
+  automatic marker a few tokens before it, which until 2026-12-23 was not recognised); an activation from a snapshot with `opener` and
   `lineage_echo` counts `endpoint_mismatch_fallbacks`.
 - **Vision.** The quote drops candidates whose frontier lies strictly inside an item, then re-plans
   the encode window from the frontier (`plan_vision(prompt, reused)`): items ending at or before F

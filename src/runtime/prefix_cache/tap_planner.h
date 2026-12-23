@@ -71,6 +71,10 @@ struct PlannedTap {
     // Planned under `opener_near_base` (plan_taps): captured even when the lineage's deepest snapshot lies
     // less than kMinimumTapSeparation before it.
     bool forward = false;
+    // Where a next turn whose client does not send the reply back resumes: the generation opener, or the automatic
+    // marker of its cluster that is tapped in its place. A cluster that begins with an older boundary (the system
+    // block's end before a short first turn) has none: other conversations resume there too.
+    bool opener = false;
 
     [[nodiscard]] friend bool operator==(PlannedTap, PlannedTap) noexcept = default;
 };

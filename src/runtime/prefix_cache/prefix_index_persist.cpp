@@ -282,6 +282,8 @@ std::optional<SnapshotRef> PrefixCacheIndex::restore_snapshot(NodeRef anchor, st
     snapshot.superseded       = superseded;
     snapshot.superseded_tick  = superseded ? ++tick_ : 0;
     snapshot.passed_by        = kNoId;
+    snapshot.behind           = {};
+    snapshot.kept_for         = {};
     snapshot.hold             = kNoHold;
     ++snapshot_epoch_;
     anchored.push_back(index);

@@ -1332,7 +1332,11 @@ and battery.
 
     A client that drops the reasoning (21 turns) keeps its calls and its times: median difference 0.4 ms, -7.9 to 6.4.
   - **Cost (not timed).** When a reply does not come back as generated after all, or a turn is cancelled and sent again,
-    the next request resumes one turn earlier and computes that turn's new tokens again. In the agent replays of 18
+    the next request resumes one turn earlier and computes that turn's new tokens again. The snapshot it needs stays
+    retained until the turn after resumes at this one's endpoint (`keep_behind`, hybrid prefix cache section 9.3). The
+    first form superseded it at once, so in a full Host tier it was the first to go and such a request recomputed the
+    conversation: after 15 turns (17,269 tokens, `--host-context-mib 1500`) it reused nothing and took 586 ms, against
+    13 ms before the change (IC-D63, fixed the same day). In the agent replays of 18
     December 23 of 1,080 continuing turns (2.1 %) resumed at a snapshot instead of a reply's end, and about 20 of 1,320
     requests sent a prompt again.
   - **Reach.** The rule applies to 1,063 of the 1,077 turns of those replays that resumed at a reply's end (the condition

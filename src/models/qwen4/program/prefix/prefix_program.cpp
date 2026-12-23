@@ -828,7 +828,7 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
             cache.release_path(to_anchor);
             if (k > 1) { cache.acquire_path(to_anchor.first(k - 1)); }
         }
-        cache.note_hit(*s.snapshot, !resumed);
+        cache.note_hit(*s.snapshot, !resumed, lane.prefix.publish_endpoint);
         cache.unpin_snapshot(*s.snapshot); // the restore batch holds its own pin while it lands
         lane.prefix.resume  = s.snapshot;
         lane.prefix.deepest = s.frontier;
@@ -888,7 +888,9 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
         lane.dflash_run = std::min(3U, lane.dflash_frontier);
     }
     // Taps for this prompt beyond the resume frontier, realized at the plan's call boundaries.
-    lane.prefix.taps = s.plan.taps;
+    lane.prefix.taps  = s.plan.taps;
+    const auto opener = std::find_if(s.plan.taps.begin(), s.plan.taps.end(), [](const pc::PlannedTap& tap) { return tap.opener; });
+    lane.prefix.opener = opener != s.plan.taps.end() ? opener->position : 0U;
     // A conversation that continued an endpoint, or whose behaviour is not known yet, may resume its next
     // turn at this one's endpoint (one that continued only an opener resumes at this turn's opener).
     lane.prefix.close_endpoint = options_.free_cache_resume && s.follow != PrefixFollow::Opener;
@@ -1108,6 +1110,7 @@ bool ProgramImpl::prefix_capture(Lane& lane, std::uint32_t index, pc::SnapshotKi
         // Its claim displaces what it must, and the paused turn is not over: it replaces nothing of its lineage yet.
         c.replaces_source.reset();
         c.replaces_opener = 0;
+        c.keeps_source    = false;
     }
     const std::uint64_t id = c.id;
     if (!prefix_->capture(index, std::move(c), device_.stream)) { return false; }
@@ -1192,16 +1195,18 @@ prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uin
     c.meta.mtp_written = mtp_written;
     c.meta.mtp_next    = lane.history.size() > F ? lane.history[F] : -1;
     c.meta.lineage_echo = lane.prefix.lineage_echo;
-    c.meta.opener = kind != pc::SnapshotKind::Endpoint &&
-                    std::any_of(lane.prefix.hints.begin(), lane.prefix.hints.end(), [&](const pc::TapHint& hint) {
-                        return hint.kind == pc::TapHintKind::GenerationOpener && hint.position == F;
-                    });
+    c.meta.opener = kind != pc::SnapshotKind::Endpoint && F == lane.prefix.opener;
     c.meta.mtp_accept = lane.mtp_accept;
     c.meta.draft_frontier = !plan_.dspine2 || context_complete(lane) ? std::min(lane.dflash_frontier, F) : 0U;
     // The request's first capture supersedes the snapshot it resumed from, which then serves only
     // requests diverging before this one. Its own earlier captures stay retained: its ladder taps and
     // its system-block boundary are where edits and side calls over the history diverge (§19.3.1).
-    if (!lane.prefix.captured && lane.prefix.resume) { c.supersedes = *lane.prefix.resume; }
+    if (!lane.prefix.captured && lane.prefix.resume) {
+        c.supersedes   = *lane.prefix.resume;
+        // Where a repeated turn starts: not a paused turn's own resume point past its prompt.
+        c.keeps_source = kind == pc::SnapshotKind::Endpoint && prefix_->index().valid(*lane.prefix.resume) &&
+                         prefix_->index().snapshot(*lane.prefix.resume).frontier < lane.prompt_tokens;
+    }
     if (lane.prefix.resume && prefix_->index().valid(*lane.prefix.resume)) {
         // On a shortage of Host room: a deeper state of the path replaces the source for every client. A first
         // capture that is an endpoint does so unless the conversation is known not to resume at endpoints (it

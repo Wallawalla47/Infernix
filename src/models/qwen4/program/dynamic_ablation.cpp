@@ -274,7 +274,6 @@ std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
         lane.prefix.hashes         = keyed.block_hashes;
         lane.prefix.extras         = keyed.block_extras;
         lane.prefix.trailing_extra = ablation_trailing_extra(data, true);
-        lane.prefix.hints          = data.tap_hints.hints;
         lane.prefix.exclusions     = prefix_exclusions(data);
         const std::uint32_t pages  = binding_pages(*plan, lane.prompt_tokens);
         std::optional<PrefixSelection> selection;

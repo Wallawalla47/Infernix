@@ -353,7 +353,17 @@ public:
     // paused request's resume (`counted` false) is the request admitted before, recovering: it
     // refreshes recency and retention but adds no GDSF frequency, so a source a request replays
     // from again and again does not outrank the snapshots of the conversations still moving on.
-    void note_hit(SnapshotRef snapshot, bool counted = true);
+    // A counted hit also shows that the conversation went on past what keep_behind set for the snapshot, unless the
+    // request is one beside the conversation (`moves_on` false: a decision, which leaves no endpoint).
+    void note_hit(SnapshotRef snapshot, bool counted = true, bool moves_on = true);
+    // Keeps `source`, where the turn that ended at the endpoint `snapshot` began (what it resumed from, or its own
+    // generation opener), although a deeper snapshot of its lineage exists: until the next turn resumes at `snapshot`,
+    // this one may still be asked for again, with its reply dropped or changed. That hit supersedes `source`, with the
+    // endpoints the lineage went past. A superseded snapshot is the first a full Host tier gives up, and then such a
+    // request would compute most of its conversation (IC-D63). An endpoint kept so is valued at kRepeatShare of what it
+    // saves and never above `snapshot`, and that one as if the other were not there: the pair gives up the one the next
+    // turn hardly ever needs.
+    void keep_behind(SnapshotRef snapshot, SnapshotRef source);
     // A lineage that resumed from `snapshot`, or captured it as a tap, has published a deeper
     // snapshot on the same path, so its next request resumes from that one: `snapshot` now serves
     // only requests that diverge before it. Superseded snapshots are evicted before every retained
@@ -793,6 +803,8 @@ private:
         // was `passed_tick`: an unsupersede() of that supersession retains it again.
         std::uint32_t passed_by   = kNoId;
         std::uint64_t passed_tick = 0;
+        SnapshotRef behind;   // keep_behind's source, of the endpoint
+        SnapshotRef kept_for; // the endpoint, of a source that is one itself
         // Nearest snapshot above this one on its path (kNoId: none), whatever its state, and the
         // snapshots whose nearest one this is.
         std::uint32_t ancestor = kNoId;
@@ -1038,6 +1050,10 @@ private:
     void set_device(Node& node, CopyState state) noexcept;
     void set_slot(std::uint32_t slot, SlotState state) noexcept;
     void update_priority(std::uint32_t snapshot);
+    // Whether the retained snapshot is an endpoint kept behind a retained one (keep_behind).
+    [[nodiscard]] bool kept_behind(const Snapshot& snapshot) const noexcept;
+    // The tokens of a snapshot's path from position `from` to its frontier.
+    [[nodiscard]] std::vector<TokenId> path_tokens(const Snapshot& snapshot, std::uint32_t from) const;
 
     PrefixIndexConfig config_;
     bool ssd_rate_measured_      = false; // set_ssd_rate

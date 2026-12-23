@@ -562,13 +562,15 @@ void PrefixCache::poll() {
             if (!result.snapshot.valid()) {
                 // Nothing replaced the source: it stays its lineage's resume point.
                 if (c.capture.source_superseded) { index_->unsupersede(*c.capture.supersedes); }
+            } else if (c.capture.keeps_source && !c.capture.source_superseded) {
+                index_->keep_behind(result.snapshot, *c.capture.supersedes);
             } else if (*c.capture.supersedes != result.snapshot) {
                 index_->supersede(*c.capture.supersedes, c.capture.continuation);
             }
         }
-        // A lineage that resumes at endpoints does not read this turn's opener tap: the first to give way.
+        // A lineage that resumes at endpoints does not read this turn's opener tap, unless the turn is asked for again.
         if (result.created && c.capture.replaces_opener != 0) {
-            if (const auto opener = published_opener(c.capture.replaces_opener)) { (void)index_->supersede(*opener); }
+            if (const auto opener = published_opener(c.capture.replaces_opener)) { index_->keep_behind(result.snapshot, *opener); }
         }
         if (c.capture.anchor.valid()) { index_->unretain_node(c.capture.anchor); }
         // A capture forgotten while it copied (its lane released with it in flight) keeps no result: nothing would

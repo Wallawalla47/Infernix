@@ -170,6 +170,9 @@ public:
         std::optional<double> publish_claim;
         StateImageHeader meta;
         std::optional<runtime::prefix_cache::SnapshotRef> supersedes;
+        // An endpoint without a snapshot of its own turn before it: `supersedes` is where that turn would start again, so
+        // it is superseded only once the next turn resumes at the endpoint (PrefixCacheIndex::keep_behind).
+        bool keeps_source = false;
         // When `supersedes` is the snapshot the lane resumed from: the lane's tokens from its frontier
         // on, so the endpoints the lineage went past are superseded too (PrefixCacheIndex::supersede).
         std::vector<TokenId> continuation;
@@ -177,7 +180,7 @@ public:
         // lose its conversation's state to a low claim (hybrid-prefix-cache-spec §9.3): the snapshot the lane resumed
         // from (`continuation` as above), and for an endpoint of a lineage that resumes at endpoints the capture id of
         // this turn's generation-opener tap, which that lineage's next turn does not read. The tap is also superseded
-        // once the endpoint publishes, so it is the first to give way.
+        // once that next turn resumes at the endpoint (PrefixCacheIndex::keep_behind).
         std::optional<runtime::prefix_cache::SnapshotRef> replaces_source;
         std::uint64_t replaces_opener = 0;
         // `replaces_source` was superseded for this capture's room: undone if nothing is published.

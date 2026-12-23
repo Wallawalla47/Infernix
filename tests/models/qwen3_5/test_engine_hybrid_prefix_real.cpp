@@ -1164,6 +1164,51 @@ int exercise_turns(const char* artifact, std::size_t host_bytes) {
     return failures;
 }
 
+// IC-D63: a chat whose client sends the replies back, in a Host tier other prompts keep full. Its turns take no snapshot of
+// their own end, so when the last one is asked for again (a regenerated reply) it resumes where it began, at the end of the
+// reply before it. The snapshot there must not have been the first to go when the turn's own endpoint was taken.
+int exercise_echo_full_tier(const char* artifact) {
+    infernix::EngineOptions options = hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 900ULL << 20, 0);
+    options.context_cache.hybrid.device_snapshot_slots.reset();
+    infernix::Engine engine = infernix::test::start_engine(std::move(options));
+    std::vector<infernix::ChatMessage> history{text_message(infernix::ChatRole::System, "You keep the log of a warehouse.")};
+    const auto ask = [&] {
+        return engine.generate(engine.prepare(conversation(history)), greedy(96)); // no API marker: the turns drop their opener's tap
+    };
+    infernix::GenerationResult last;
+    bool on = true; // each turn resumes at the end of the reply before it
+    std::uint32_t endpoint = 0;
+    for (int turn = 0; turn < 5; ++turn) {
+        if (turn != 0) { history.push_back(text_message(infernix::ChatRole::Assistant, last.content)); }
+        std::string text = "Day " + std::to_string(turn) + ".";
+        for (int i = 0; i < 25; ++i) {
+            text += " Bay " + std::to_string(i % 11) + " received " + std::to_string((i * 37 + turn * 13) % 90) + " crates of part " +
+                    std::to_string((i * 7 + turn) % 19) + ".";
+        }
+        history.push_back(text_message(infernix::ChatRole::User, text + " Describe the day in detail, in at least 150 words."));
+        last     = ask();
+        on       = on && last.reused_prompt_tokens == endpoint;
+        endpoint = last.prompt.prompt_tokens + static_cast<std::uint32_t>(last.generated_token_ids.size()) - 1U;
+        std::cout << "echo, full tier: turn " << turn << ": prompt " << last.prompt.prompt_tokens << ", resumed at " << last.reused_prompt_tokens << '\n';
+        // The other prompts begin once the chat resumes at its replies' ends: before that its turns leave a snapshot of their own.
+        if (turn != 0) { (void)engine.generate(engine.prepare_tokens(synthetic_tokens(3000, 700 + static_cast<std::uint32_t>(turn))), greedy(2)); }
+    }
+    const infernix::GenerationResult again = ask();
+    const std::uint64_t evictions          = settled_stats(engine).hybrid_host_snapshot_evictions;
+    std::cout << "echo, full tier: prompt " << last.prompt.prompt_tokens << ", resumed at " << last.reused_prompt_tokens << ", then again at "
+              << again.reused_prompt_tokens << "; Host snapshot evictions " << evictions << '\n';
+    int failures = 0;
+    if (!on || evictions == 0) {
+        std::cerr << "echo, full tier: FAIL the chat's turns resume at replies' ends, and the Host tier was full\n";
+        ++failures;
+    }
+    if (again.reused_prompt_tokens < last.reused_prompt_tokens) {
+        std::cerr << "echo, full tier: FAIL the last turn, asked for again, resumes at least where it began\n";
+        ++failures;
+    }
+    return failures;
+}
+
 // QK-02, the pair window: a chat turn whose generation opener tap falls in its prompt's last pass takes the tap
 // inside that pass. With the cut (testing::set_pair_windows(false)) the turn's last pass begins at the opener; with
 // the pair no pass does, the next turn still resumes at the opener, and it generates the tokens it generates
@@ -2332,6 +2377,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
                                                           "vision",
                                                           "persist",
                                                           "turns-protocol",
+                                                          "echo-full-tier",
                                                           "coalesce",
                                                           "coalesce-vision",
                                                           "interleaved",
@@ -2373,6 +2419,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
             failures += exercise_pair_window(artifact, infernix::SpeculativeBackend::Mtp);
         }
         if (all || scenario == "pair-window-restore") { failures += exercise_pair_window_restore(artifact); }
+        if (all || scenario == "echo-full-tier") { failures += exercise_echo_full_tier(artifact); }
         if (all || scenario == "turns-device-only") { failures += exercise_turns(artifact, 0); }
         if (all || scenario == "vision") { failures += exercise_vision(artifact); }
         if (all || scenario == "vision-resume") { failures += exercise_vision_resume(artifact); }

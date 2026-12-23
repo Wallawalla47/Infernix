@@ -2367,6 +2367,95 @@ MatchCandidate match_one(PrefixCacheIndex& index, std::vector<TokenId> prompt) {
     return match.candidates.front();
 }
 
+// IC-D63: the snapshot a turn began from stays as good as any other until the next turn resumes at that turn's endpoint; then
+// it is superseded, with an endpoint the lineage went past. A paused request's resume shows nothing.
+void test_endpoint_keeps_its_source() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(ssd_config(64, 0), backend);
+    const auto longest = make_tokens(256, 310);
+    const std::vector<TokenId> first(longest.begin(), longest.begin() + 64), second(longest.begin(), longest.begin() + 192);
+    std::vector<TokenId> dropped = first; // the second turn's first form, whose reply the client did not keep
+    const auto other = make_tokens(64, 311);
+    dropped.insert(dropped.end(), other.begin(), other.end());
+    const SnapshotRef source = host_endpoint(index, backend, first);
+    const SnapshotRef gone   = host_endpoint(index, backend, dropped);
+    const SnapshotRef end    = host_endpoint(index, backend, second);
+    index.keep_behind(end, source);
+    index.keep_behind(end, end); // itself: nothing
+    require(!index.snapshot(source).superseded && !index.snapshot(gone).superseded, "a turn's source is kept beside its endpoint");
+    index.note_hit(end, false);
+    index.note_hit(end, true, false);
+    require(!index.snapshot(source).superseded, "a paused request's resume, or a decision, does not move the conversation on");
+    index.note_hit(end);
+    index.check_invariants();
+    require(index.snapshot(source).superseded && index.snapshot(gone).superseded && !index.snapshot(end).superseded,
+            "the next turn supersedes the source and the endpoint the lineage went past");
+    index.note_hit(source); // asked for again after all
+    index.note_hit(end);
+    require(!index.snapshot(source).superseded, "one hit supersedes the source once");
+    // The lineage's next turn on: its source is the endpoint before.
+    const SnapshotRef last = host_endpoint(index, backend, longest);
+    index.keep_behind(last, end);
+    index.note_hit(last);
+    require(index.snapshot(end).superseded && !index.snapshot(last).superseded, "each turn on supersedes the one before");
+    index.check_invariants();
+}
+
+// What a full Host tier gives up of such a pair: the endpoint is worth what it was with its source superseded, the kept source a
+// quarter of what it saves, so it goes before the endpoint, but not before a snapshot worth less. Alone again, it is an ordinary one.
+void test_kept_source_value() {
+    const auto longest = make_tokens(1088, 320);
+    const std::vector<TokenId> first(longest.begin(), longest.begin() + 1024);
+    const auto small = make_tokens(128, 321);
+    const auto publish = [&](PrefixCacheIndex& index, RecordingBackend& backend) {
+        CacheCostModel cost;
+        cost.token_seconds = 1.0e-3;
+        index.set_cost(cost);
+        const SnapshotRef source = host_endpoint(index, backend, first);
+        index.note_hit(source);
+        return std::array{source, host_endpoint(index, backend, longest), host_endpoint(index, backend, small)};
+    };
+    RecordingBackend before_backend, backend;
+    PrefixCacheIndex before(ssd_config(64, 0), before_backend), index(ssd_config(64, 0), backend);
+    const auto old = publish(before, before_backend);
+    (void)before.supersede(old[0]);
+    const auto [source, end, other] = publish(index, backend);
+    const double alone = index.snapshot(source).priority;
+    index.keep_behind(end, source);
+    index.check_invariants();
+    require(index.snapshot(end).priority == before.snapshot(old[1]).priority, "the endpoint's value does not see the kept source");
+    require(index.snapshot(source).priority < 0.5 * alone && index.snapshot(source).priority < index.snapshot(end).priority,
+            "the kept source is worth less than the endpoint");
+    require(index.snapshot(source).priority > index.snapshot(other).priority, "a short prompt's snapshot is worth less still");
+    // Images of any claim until one of the pair goes: the other prompt's first, then the source.
+    std::vector<HostImageReservation> images;
+    while (index.valid(source)) {
+        auto image = index.reserve_host_image(false, std::numeric_limits<double>::infinity());
+        require(image.has_value(), "an image of any claim finds room");
+        images.push_back(std::move(*image));
+    }
+    require(!index.valid(other) && index.valid(end), "the short prompt's snapshot goes first, then the source, the endpoint stays");
+    for (HostImageReservation& image : images) { index.release_host_image(std::move(image)); }
+    index.check_invariants();
+    // The endpoint gone, the source is an ordinary snapshot again.
+    RecordingBackend last_backend;
+    PrefixCacheIndex last(ssd_config(64, 0), last_backend);
+    const auto pair = publish(last, last_backend);
+    last.keep_behind(pair[1], pair[0]);
+    Withdrawal owned{.nodes = {}, .snapshots = {pair[1]}};
+    (void)last.withdraw(owned);
+    RecordingBackend single_backend; // the same without the endpoint
+    PrefixCacheIndex single(ssd_config(64, 0), single_backend);
+    CacheCostModel cost;
+    cost.token_seconds = 1.0e-3;
+    single.set_cost(cost);
+    const SnapshotRef ordinary = host_endpoint(single, single_backend, first);
+    single.note_hit(ordinary);
+    require(!last.valid(pair[1]) && last.snapshot(pair[0]).priority == single.snapshot(ordinary).priority,
+            "a source left alone has its full value back");
+    last.check_invariants();
+}
+
 void test_ssd_write_back_and_demotion() {
     RecordingBackend backend;
     PrefixCacheIndex index(ssd_config(16, 64), backend);
@@ -3060,6 +3149,28 @@ void test_tap_planner() {
                 kept[1].kind == TapHintKind::MessageBoundary && kept[1].position == 2990 &&
                 kept[2].kind == TapHintKind::Explicit && kept[2].position == 2993,
             "only the generation opener and the automatic marker mark the latest turn");
+    // The tap that stands for the opener is the opener's own, or the automatic marker's of the same turn; not the
+    // system block's end, which other conversations share, nor a marker without an opener behind it.
+    const auto stands = [&](const std::vector<TapHint>& hints, std::uint32_t prompt) {
+        std::vector<std::uint32_t> out;
+        for (const PlannedTap& tap : plan_taps(prompt, 0, hints, {}, {}, config)) {
+            if (tap.opener) { out.push_back(tap.position); }
+        }
+        return out;
+    };
+    const std::vector<TapHint> own{{100, TapHintKind::Structural}, {2996, TapHintKind::GenerationOpener}};
+    const std::vector<TapHint> by_marker{{100, TapHintKind::Structural},
+                                         {2993, TapHintKind::Automatic},
+                                         {2996, TapHintKind::GenerationOpener}};
+    const std::vector<TapHint> first_turn{{2960, TapHintKind::Structural},
+                                          {2993, TapHintKind::Automatic},
+                                          {2996, TapHintKind::GenerationOpener}};
+    const std::vector<TapHint> marker_alone{{100, TapHintKind::Structural}, {2993, TapHintKind::Automatic}};
+    require(stands(own, 3000) == std::vector<std::uint32_t>{2996}, "the opener's tap stands for it");
+    require(stands(by_marker, 3000) == std::vector<std::uint32_t>{2993},
+            "the automatic marker's tap stands for the opener of its cluster");
+    require(stands(first_turn, 3000).empty(), "the end of a shared system block does not stand for the opener");
+    require(stands(marker_alone, 3000).empty(), "a marker without an opener stands for none");
     // Only an endpoint at or past where the latest reply's ids begin shows that the reply came back.
     const std::vector<std::uint32_t> replies{1200, 5200};
     require(resumed_past_latest_reply(5200, replies) && resumed_past_latest_reply(5431, replies),
@@ -3760,6 +3871,8 @@ int main() {
         test_insert_without_attach();
         test_cost_model();
         test_random_stress();
+        test_endpoint_keeps_its_source();
+        test_kept_source_value();
         test_ssd_write_back_and_demotion();
         test_ssd_partial_image();
         test_ssd_eviction_order();

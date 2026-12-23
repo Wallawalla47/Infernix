@@ -814,6 +814,11 @@ plus `B·S + S(S+1)/2` attention pairs, keyed by `prefill_signature`). Pick the 
 favour fewer transferred bytes. This is O(1) and deterministic, and the cost model only ranks
 feasible choices.
 
+Where the root is cheapest, Muse, Inkling 2 and Nano compute the prompt; the Qwen families still take a source, one on the
+SSD included. Measured on the 27B (2026-12-23, RTX 5090, prompts of 294 to 1,201 tokens whose sources had gone to a fast
+NVMe drive, two starts each way): leaving such a source at the model's break-even made three prompts of 400 to 431 tokens
+5 to 6 ms slower and one of 295 tokens 7 ms faster: the model prices the read too high. Not taken (RX-1424).
+
 A paused request takes its deepest candidate instead, over its whole ledger (§16.10). A source that
 fits beside the residents now (§6.3) replaces the choice only when it leaves at most a prefill chunk
 of the chosen source's cached history to compute again (a paused request: none); otherwise the choice
@@ -1089,8 +1094,13 @@ Candidates, in priority order:
   snapshot. A prompt without reply frontiers (raw tokens, or a next-turn pass, §7.9, whose opener hint is the one
   snapshot it exists to leave) keeps its taps, and so does a `/v1/decide` decision, which leaves no endpoint. Measured
   in the [Qwen4-35B-A3B design](qwen4_35b_a3b-design.md#11-prefill), section 11.
-  Offloaded experts keep the tap (§17). Qwen3.5 still drops the opener alone, so its Chat Completions turns keep the
-  marker's tap, inside the pass where at most 8 tokens follow it (§7.10); what that costs is not measured.
+  Offloaded experts keep the tap (§17). Qwen3.5 drops the opener alone, so its Chat Completions turns keep the marker's
+  tap, inside the pass where at most 8 tokens follow it (§7.10). That costs nothing measurable on the 27B: without it the
+  time to the first token changed by -0.03 ms in the median of 64 turns, slower in 31 (2026-12-23, INT8 KV, a chat of 16
+  turns to 17.7K tokens, four starts each way), and it leaves a snapshot where a repeated turn starts (IC-D61).
+  Where a tap does sit at the marker it stands for the opener in what a resume shows of the conversation
+  (`PlannedTap::opener`): Qwen4 then knows that the client does not send replies back, and takes no endpoint after a
+  reply shorter than 64 tokens.
 - **A reply the template will not echo.** A reply whose reasoning is empty (closed at once, or a lone "\n"
   before `</think>`) renders as `<think>\n\n</think>`, whose "\n\n" the one-pass encoding makes one id (271),
   so the next turn departs from the reply's ids one id before its prompt's end: no snapshot at the prompt's
@@ -1626,6 +1636,18 @@ breakpoint or structural boundary, or at the divergence of coalesced requests, �
 by conversations, so it is superseded only while no other conversation has continued from it: while
 the tree below it is a single chain. Until then it is just its lineage's snapshot.
 
+**A turn's own start is kept (Qwen3.5 and Qwen4, 2026-12-23, IC-D63).** An endpoint that is its turn's only snapshot does
+not supersede the one the turn resumed from at once: until the next turn resumes at the endpoint, this one may be asked for
+again (a regenerated, changed or cancelled reply), and it starts there. `keep_behind` records the source with the
+endpoint, and the first counted hit on the endpoint supersedes it, with the endpoints passed (a decision's hit does not: it
+leaves the conversation where it is). So a conversation holds two images between turns. A source superseded at once was the
+first a full Host tier gave up, and a repeated last turn then recomputed most of its conversation. Of the pair the source
+is the cheaper: a kept endpoint is valued at a quarter of what it saves (`kRepeatShare`; 2 to 4 % of recorded agent turns
+were repeated), without its hits and never above the new endpoint, and that endpoint as if the source were gone. It gives
+way at once where the endpoint would otherwise find no room, and to a paused request's own snapshot: a turn that paused while it wrote loses its start in
+a full tier, as before. The link is not saved in the cache file: after a restart the source is an ordinary retained
+snapshot.
+
 **Passed endpoints.** When a lineage supersedes the snapshot it resumed from, every `Endpoint`
 whose nearest snapshot above it is that one, that has never been resumed from, and whose path the
 lineage's tokens leave before reaching it, is superseded too, first. Such an endpoint serves only an
@@ -1671,8 +1693,8 @@ lineage gives way first. A tap, or an endpoint after the turn's tap, supersedes 
 resumed from. An endpoint that is the turn's first capture does so unless the conversation is known not
 to resume at endpoints (it continued only a generation opener) or the request was cancelled, because the
 client usually drops a cancelled reply and its next turn reads that source. In a lineage that resumes at
-endpoints the endpoint also supersedes the
-turn's generation-opener tap once it publishes. A supersession made for room is undone when the capture
+endpoints the endpoint also replaces the turn's generation-opener tap, which is superseded once the next turn
+resumes at that endpoint (`keep_behind`, above). A supersession made for room is undone when the capture
 is refused or abandoned, and when a turn's first capture publishes nothing. One made by a later capture
 stays if that capture's publication is refused: the turn's earlier capture is the deeper state.
 
