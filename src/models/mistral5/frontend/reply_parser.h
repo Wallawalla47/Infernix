@@ -67,6 +67,11 @@ public:
     [[nodiscard]] std::vector<GeneratedToolCall> take_calls() noexcept { return std::move(calls_); }
     [[nodiscard]] const ToolCallParseDiagnostics& diagnostics() const noexcept { return diagnostics_; }
 
+    // The open channel's trailing white space, read but not published yet (text() holds it: what follows decides).
+    [[nodiscard]] std::string_view held() const noexcept {
+        return phase_ == Phase::Reasoning ? reasoning_hold_ : phase_ == Phase::Content || phase_ == Phase::Text ? content_hold_ : std::string_view{};
+    }
+
 private:
     struct Call {
         std::string name;      // the name's bytes

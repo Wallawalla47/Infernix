@@ -156,8 +156,9 @@ void copies_after_resume(const char* file) {
 }
 
 // A --thinking-budget-message of more tokens than the resident prompt columns (128): its forced tokens run the exact experts in
-// calls their workspace holds.
-void long_message(const char* file) {
+// calls their workspace holds. The weight sets that store the recurrent input projections in 12 bits unpack one beside the
+// call's whole output there, which a prompt call does not: the resident workspace was sized for the prompt's form alone.
+void long_message(const char* file, Mistral5Weights weights) {
     EngineOptions o;
     o.artifact_path = file;
     o.max_concurrency = 2;
@@ -165,6 +166,7 @@ void long_message(const char* file) {
     o.kv_capacity = KvCapacityPolicy::explicit_capacity(8192);
     o.kv_cache = KvCacheStorage::Int8Group64; // with the prompt route's own kernels
     o.expert_state_off = true;
+    o.mistral5_weights = weights;
     for (int i = 0; i < 16; ++i) {
         o.thinking_budget_message += "I have used the time I was given and will now write the best answer I have found. ";
     }
@@ -197,7 +199,10 @@ int main(int argc, char** argv) {
             pressure(file, "MTP 1 BF16, three lanes", KvCacheStorage::BFloat16, 1, Cache::None, 3);
         }
         if (runs("copies")) { copies_after_resume(file); }
-        if (runs("message")) { long_message(file); }
+        if (runs("message")) {
+            long_message(file, Mistral5Weights::Dense8);
+            long_message(file, Mistral5Weights::Mixed8);
+        }
         std::puts("PASS preemption and replay");
         return 0;
     } catch (const std::exception& e) {

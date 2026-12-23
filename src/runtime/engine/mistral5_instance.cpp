@@ -304,7 +304,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
             }
         } else if (copies.ngram_draft_tokens_auto || copies.ngram_min_match != defaults.ngram_min_match) {
             throw std::invalid_argument("Mistral 5 --ngram-min-match and --ngram-draft-tokens need a copy window of "
-                                        "1-7 drafts");
+                                        "1-15 drafts");
         }
         if (o.speculative.ngram_batch_draft_tokens) {
             throw std::invalid_argument("Mistral 5 copies with one window at every lane count (no --ngram-batch-draft-tokens)");
@@ -584,9 +584,12 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             // cost all of them their frames. Scoring's calls end at 4096.
             const bool widest = o.purpose == EnginePurpose::Generation && o.kv_cache == KvCacheStorage::Int8Group64 &&
                                 (o.max_concurrency == 1 || (shape.layers && !streamed));
+            // The pages a start with this capacity maps: an explicit one's own, which may be several contexts.
+            const auto requested = o.kv_capacity.mode == KvCapacityMode::Explicit
+                                       ? std::max(minimum, (o.kv_capacity.explicit_tokens + 63) / 64) : minimum;
+            const bool lends = o.purpose == EnginePurpose::Generation && shape.layers && !streamed;
             const auto lendable = [&] {
-                const auto kv = o.kv_capacity.mode == KvCapacityMode::Explicit
-                                    ? std::max(minimum, (o.kv_capacity.explicit_tokens + 63) / 64) : maximum;
+                const auto kv = o.kv_capacity.mode == KvCapacityMode::Explicit ? requested : maximum;
                 const auto wide = m::plan_program(geometry, o, kv, {.vision = false, .prompt = true});
                 const auto used = wide.device_bytes() + Cache::table_bytes(shape, wide.columns());
                 if (used >= budget) { return false; }
@@ -599,7 +602,12 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                 o.prefill_chunk = size;
                 if (size > 4096 && o.max_concurrency > 1 && !lendable()) { continue; }
                 const auto wide = m::plan_program(geometry, o, minimum);
-                if (wide.device_bytes() + Cache::table_bytes(shape, wide.columns()) + Cache::kChunkBytes < budget) { break; }
+                // Beside an explicit capacity above one context the scratch must fit as well, or be lent by the expert cache:
+                // otherwise a narrower chunk starts where this one would be refused.
+                if (wide.device_bytes() + Cache::table_bytes(shape, wide.columns()) + Cache::kChunkBytes < budget &&
+                    (requested == minimum || m::plan_program(geometry, o, requested).device_bytes() <= budget || (lends && lendable()))) {
+                    break;
+                }
                 o.prefill_chunk = 128;
             }
         }

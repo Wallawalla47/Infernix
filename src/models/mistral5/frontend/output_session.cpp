@@ -106,6 +106,16 @@ public:
             state.channels.feed(delta.channel, delta.text, call_text ? kNoStops : s.policy, emitted, committed_tokens,
                          call_text ? nullptr : best);
         }
+        // The parser holds the text's trailing white space, but the model has written it: a stop string that ends in it ends
+        // the text here, before a tool call or more white space can follow. Read on a copy: the hold is fed when it publishes.
+        if (best != nullptr && !call_text && !s.policy.strings.empty()) {
+            if (const std::string_view held = state.parser.held(); !held.empty()) {
+                StopChannels channels = state.channels;
+                PublishedOutput ahead = emitted;
+                channels.feed(after == Phase::Reasoning ? OutputChannel::Reasoning : OutputChannel::Content, held, s.policy, ahead,
+                              committed_tokens, best);
+            }
+        }
         if (before == Phase::Reasoning && after != Phase::Reasoning) {
             state.channels.flush(OutputChannel::Reasoning, emitted);
         }

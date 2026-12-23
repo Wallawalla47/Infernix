@@ -93,6 +93,7 @@ struct Turn {
     FinishReason finish = FinishReason::None;
     std::vector<infernix::GeneratedToolCall> calls;
     std::optional<std::string> matched;
+    std::uint32_t used = 0; // tokens the session accepted
 };
 
 // Rounds of `round` tokens; `limit` is the turn's output budget (a turn that reaches it ends there).
@@ -117,6 +118,7 @@ Turn run(m5::OutputSession& session, const std::vector<TokenId>& ids, std::size_
             break;
         }
     }
+    turn.used    = used;
     turn.calls   = session.take_tool_calls();
     turn.matched = session.matched_stop_string();
     return turn;
@@ -274,6 +276,24 @@ int main() {
                 const Turn t = run(session, given, 1, limited ? static_cast<std::uint32_t>(given.size()) : 1000);
                 check(t.content == content && t.finish == FinishReason::StopString && t.matched == stop,
                       std::string("a stop string in the last white space, at ") + (limited ? "the limit" : "the end token"));
+            }
+        }
+        {
+            // The model has written the white space the parser holds: the turn ends at the token that completes the stop string,
+            // not at the next text (more line breaks ran on to the limit) and before a tool call.
+            for (const std::size_t round : {std::size_t{1}, std::size_t{8}}) {
+                auto runs    = make_session({.stops = {"\n\n"}});
+                const Turn r = run(runs, {kHello, kBreak, kBreak, kBreak, kBreak, kBreak, kEos}, round);
+                check(r.content == "Hello" && r.finish == FinishReason::StopString && r.matched == "\n\n" && r.used == 3,
+                      "a stop string of line breaks ends the turn at its last one (round " + std::to_string(round) + ")");
+                auto calls   = make_session({.calls = true, .stops = {"\n\n"}});
+                const Turn c = run(calls, {kHello, kBreak, kBreak, kCalls, kA, kArgs, kEmpty, kEos}, round);
+                check(c.content == "Hello" && c.finish == FinishReason::StopString && c.calls.empty() && c.used == 3,
+                      "a stop string of line breaks ends the turn before a call (round " + std::to_string(round) + ")");
+                auto split   = make_session({.stops = {"Hello\n"}});
+                const Turn s = run(split, {kX, kHello, kBreak, kHello, kEos}, round);
+                check(s.content == "x" && s.finish == FinishReason::StopString && s.used == 3,
+                      "a stop string over text and held white space (round " + std::to_string(round) + ")");
             }
         }
         {

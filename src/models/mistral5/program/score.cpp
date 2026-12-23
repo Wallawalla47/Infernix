@@ -148,6 +148,13 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     std::size_t narrow = 0;
     auto scratch = trunk_workspace_bytes(trunk, resident, plan.context, options.kv_cache, plan.prompt_experts,
                                          plan.bf16_prompt_mma, plan.q8_dual_int8);
+    if (plan.generation && plan.bf16_prompt_mma) {
+        // Generated tokens replay (and forced ones run) on the exact route in calls of up to generated_limit() columns,
+        // whose recurrent input projection takes a buffer the prompt's in-place form does not.
+        const auto replay = trunk_workspace_bytes(trunk, std::min(resident, kResidentPromptColumns), plan.context, options.kv_cache,
+                                                  plan.prompt_experts, false, plan.q8_dual_int8);
+        scratch = {std::max(scratch.main, replay.main), std::max(scratch.experts, replay.experts)};
+    }
     if (resident < columns) {
         const auto loan = [&](int width) {
             return prompt_loan_bytes(prompt_workspace_bytes(trunk, width, plan.context, options.kv_cache, plan.prompt_experts,
