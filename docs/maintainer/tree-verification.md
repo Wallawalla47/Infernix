@@ -36,7 +36,7 @@ configuration. [DFlash](dflash.md) owns the drafter and the chain round it exten
 
 A row's tree lives in its verification columns. Column 0 is the anchor (the unprocessed committed
 token at position F); every other column c has `parent[c] < c` and
-`depth[c] = depth[parent[c]] + 1`. Two layout rules are relied on throughout:
+`depth[c] = depth[parent[c]] + 1`. Two layout rules hold but in [free trees](#free-trees), where a path's columns only ascend:
 
 1. **The main chain occupies columns 0..K** (`parent[c] = c-1`, K = `--draft-tokens`): it is the
    chain round's proposal, bit for bit (for DFlash, on greedy rows; see [Tree builder](#tree-builder)).
@@ -57,7 +57,8 @@ a chain.
 
 | Option | Meaning | Default |
 |---|---|---|
-| `--draft-tree-nodes auto` | every all-neural round of up to four rows chooses chain verification or a tree of K+5 or K+9 columns from measured round time and acceptance ([Automatic widths](#automatic-widths)) | off |
+| `--draft-tree-nodes auto` | every all-neural round of up to four rows chooses chain verification or a tree of K+5 or K+9 columns from measured round time and acceptance ([Automatic widths](#automatic-widths)) | off; the NVFP4 27B with DFlash2 and `--draft-tokens auto` takes [free trees](#free-trees) by itself |
+| `--draft-tree-nodes 0` | chains, there too | |
 | `--draft-tree-nodes LIST` | fixed columns per tree row by batch size: entry c applies to rounds of c rows and the last entry to every larger batch; `0` keeps that batch size on chain verification; nonzero entries are `draft tokens + 2 .. 32`; refused under fixed speculation (`--reproducible`, or a configuration without `adaptive-speculation`), which plans no tree family. Qwen4-35B-A3B and Qwen3.8-Flash-Next: DFlash2 only, the first entry sizes one-request rounds' trees, verified as path rows (16 columns with the experts in VRAM, 8 offloaded) when measured faster ([Qwen4 DFlash2 trees](#qwen4-dflash2-trees)); Inkling 2: the first entry, each path on a lane of its own ([Inkling 2 trees](#inkling-2-trees)). On these `auto` sizes the one-request tree instead (the most the paths hold; Inkling 2 16) | off |
 | `--draft-tree-paths N` | most root-to-leaf paths per tree row, `2..8` (n-gram trees too; Qwen3.8-Flash-Next and Qwen4-35B-A3B at most 3) | `8` |
 | `--ngram-tree-nodes N` | with `--ngram-draft-tokens`: a copy round in which a row's copy sources continue differently verifies them as one tree of at most N columns, `4..32` and, with several requests, at least a batched round's neural draft tokens + 2 (Qwen3.8-Flash-Next 4..32, verified as at most 3 path rows whose columns together fit a one-row round's 16, when they beat the copy by expected tokens per measured round time) ([N-gram trees](#n-gram-trees)); `0` keeps copies on chain verification | `0` |
@@ -78,11 +79,10 @@ family serves every batch size (a constrained round verifies the chain).
 families of K+5 and K+9 columns (12 and 16 at K=7, the best two widths at short context), and
 `TreeWidthController` (`program/speculative/tree_width_controller.h`) picks each all-neural round's
 width on the host before the round is submitted (beside `--draft-tokens auto`'s `adaptive-dflash`
-widths automatic trees resolve to chains: on the NVFP4 27B's 15-draft block, 20- and 24-column
-trees ran 1.0-1.9 % slower than the 16-column chain by the same-text estimate, 2026-10-22, one
-request, code and sampled docs, and the controller would time the chain only in the rounds the
-width policy verifies the whole block; at 7 drafts automatic trees still gained +11.5 % on code
-and +6.1 % on sampled docs against the 7-draft chain that day):
+widths there are no such trees: on the NVFP4 27B's 15-draft block, whose main chain takes all fifteen
+columns, 20- and 24-column trees ran 1.0-1.9 % slower than the 16-column chain by the same-text
+estimate, 2026-10-22, one request, code and sampled docs; [free trees](#free-trees) take the chains'
+place there):
 
 - **Gain, measured on the generated text.** The builder adds columns best first, so a tree of w
   columns is the first w columns of any wider tree built for the same row, and its acceptance walk
@@ -139,6 +139,22 @@ A child's priority is fixed before it is drawn, from the earlier draws only. The
 therefore depend on any draw except a column's own token and the draws that depend on it, which
 is what keeps recursive rejection sampling exact. The counter index is unique per (parent,
 sibling), so no two columns at one position share a uniform.
+
+### Free trees
+
+With `SpeculativeTreeShape::free_chain` the main chain competes for its columns: a tree row starts from the anchor alone, and every
+column is the best one left by step 2's priority, a node's first child too. A tree of W columns then holds the W - 1 likeliest proposals of
+the whole block: up to fifteen in a chain where the drafter is sure, short branches where it is not. The shape still depends only on
+draws made before a column's own, so acceptance is exact as before, and the first w columns are the tree a budget of w would have given.
+Columns are numbered in the order they were chosen: `main_depth` is 0, a path's columns ascend with `c_i >= i`, and a path leaves the
+main chain at its first column that is not its parent's first child. A row below the tree's extent (a request's last tokens) verifies its
+chain.
+
+The NVFP4 27B takes them with DFlash2 and `--draft-tokens auto` (`dflash_trees`, `program/planning/fast_paths.cpp`): 16 columns a request in
+rounds of one or two requests, 8 once a context of the round reaches 65,536 tokens; in larger rounds 8, over a proposal of seven drafts
+(`dflash_batch_drafts`). The width follows the round's requests and their longest context, never a measured time, so a lone request's
+rounds repeat from run to run. A round with a grammar runs the chains of `adaptive-dflash`, at 2, 4, 8 or 16 columns; a row with a token
+schedule verifies its chain beside the others' trees. Measured in [Free trees on the NVFP4 27B](#free-trees-on-the-nvfp4-27b).
 
 **DFlash.** The DFlash drafter predicts each position of its block on its own, so a tree round
 takes, at each position i, the head's 16 most probable tokens and their log-probabilities
@@ -332,7 +348,8 @@ column `i` of:
 - the DFlash2 pending target features.
 
 By layout rule 2 the sources lie after the main chain and the destinations within it, so the copy
-is order-independent. After compaction the host sees an ordinary chain round with A accepted
+is order-independent. In a free tree a column can be both, but a path ascends with `c_i >= i`: copied in
+the order of i, no column is overwritten before it is read. After compaction the host sees an ordinary chain round with A accepted
 drafts: commit, Fold (record columns 0..n-1), context catch-up and KV trim are unchanged. KV slots
 and records beyond the committed prefix are unreachable, as for rejected chain drafts.
 
@@ -691,6 +708,36 @@ per-row flags and windows are not copied), where `auto` verifies chains with a s
 `tree_side_accepted_tokens` and the `ngram_tree_*` equivalents.
 
 ## Measurements
+
+### Free trees on the NVFP4 27B
+
+NVIDIA's NVFP4-QAD 27B, INT8 KV, `infernix-serve`, 22 December 2026; chains are main's `--draft-tokens auto`, one server each, tok/s of
+replies of 512 tokens, one request at a time:
+
+| Reply | chains | free trees | change |
+|---|---:|---:|---:|
+| conversation, greedy | 218.8 | 268.5 | +22.7 % |
+| JSON, greedy | 933.2 | 959.0 | +2.8 % |
+| essay, greedy | 215.0 | 260.7 | +21.3 % |
+| conversation, sampled | 236.0 | 261.2 | +10.7 % |
+| JSON, sampled | 938.7 | 964.4 | +2.7 % |
+| essay, sampled | 205.0 | 219.4 | +7.1 % |
+| after 10,000 tokens, greedy | 207.9 | 222.3 | +6.9 % |
+
+The build with the trees holds the other changes of 21 and 22 December too, of which the tiles behind the verification (`nvfp4` decode
+tiles over whole activations) and the closed form's kernel (every read first; 21.6 to 19.5 µs at 16 columns) are the largest. JSON's
+chains were accepted whole already, so its gain is theirs alone. A sampled reply's text differs between the arms, so a single pair
+of them says little; two earlier servers the same morning gave -14.3 and +2.9 % for the sampled conversation, +8.3 and +12.2 for the essay.
+
+Several requests, 16,384 tokens of context each, tok/s of all together: two requests 398.7 to 463.2 and 439.2 to 494.6 (+16.2 and
++12.6 %), four 724.7 to 822.4 and 605.4 to 710.7 (+13.5 and +17.4 %). With `--reproducible` 340.9 to 368.3 and 362.3 to 392.4, and 402.4 to 498.9
+and 348.8 to 424.2, every text the same in both arms.
+
+The width by context, 16 columns in every round and then 8, each against the chains: after 30,000 tokens +11.3 and +5.3 %, after 60,000
++23.1 and +19.8 (sampled -1.3 and +2.6), after 120,000 +14.4 and +20.2 (sampled +5.9 and +23.9). Sixteen lead before the change at 65,536 tokens of
+context, eight behind it, where every column of a round reads the whole KV.
+
+### DFlash2 at seven drafts
 
 RTX 5090, CUDA 13.4, Windows; `qwen3_8_27b_nvfp4-nvidia.ninfer` with DFlash2 K=7 and the optimized
 proposal head plus n-gram 15/12 (the production decode flags), `--draft-tree-paths 8`.

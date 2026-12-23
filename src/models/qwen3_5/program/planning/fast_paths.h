@@ -189,6 +189,17 @@ struct BundledDrafters {
 [[nodiscard]] std::uint32_t dflash_batch_drafts(const FastPathConfiguration& configuration,
                                                 SpeculativeBackend backend) noexcept;
 
+// adaptive-dflash's trees, in the place of its chains: an all-neural round of at most `rows` requests verifies free trees
+// (ops::SpeculativeTreeShape::free_chain) of `columns` columns a request over the drafter's whole block, of `long_columns` once a request's
+// context reaches `long_context` tokens, where every column costs attention time. The width follows the round's requests and their longest
+// context, never a measured time, so a lone request's rounds repeat from run to run. Rounds of more requests verify trees of `batch_columns` over the batch length's proposal (dflash_batch_drafts), 0
+// for chains. No columns where the configuration verifies chains (section 6.7, adaptive-dflash).
+struct DFlashTrees {
+    std::uint32_t columns = 0, long_columns = 0, long_context = 0;
+    std::uint32_t rows = 0, batch_columns = 0;
+};
+[[nodiscard]] DFlashTrees dflash_trees(const FastPathConfiguration& configuration, SpeculativeBackend backend) noexcept;
+
 // --ngram-draft-tokens auto's copy window (0: no copies), the window of rounds of several requests
 // (0: the same) and minimum match.
 struct NgramSettings {

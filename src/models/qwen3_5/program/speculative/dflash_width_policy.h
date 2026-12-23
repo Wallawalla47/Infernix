@@ -92,8 +92,9 @@ public:
     // batches == false: rounds of several rows are not the policy's (they run the configuration's
     // plain batch round, ProgramImpl::dflash_batch_drafts) and have no widths.
     // zero_drafts: width 1 (no draft verified) is a candidate (dflash_policy_widths).
+    // coarse_rows: rounds of one row choose among the batch widths too (free trees serve the rounds the finer ones are for).
     DFlashWidthPolicy(std::uint32_t ceiling, std::uint32_t max_batch, DFlashWidthCosts costs,
-                      bool batches = true, bool zero_drafts = false);
+                      bool batches = true, bool zero_drafts = false, bool coarse_rows = false);
 
     [[nodiscard]] std::uint32_t ceiling() const noexcept { return ceiling_; }
     [[nodiscard]] const DFlashWidthCosts& costs() const noexcept { return costs_; }

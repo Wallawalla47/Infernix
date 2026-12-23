@@ -158,7 +158,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         if (!*mtp_draft_log) { throw std::runtime_error("INFERNIX_TMP_QWEN35_MTP_DRAFT_LOG: cannot open " + path); }
         *mtp_draft_log << "# mtp,batch,lane,family,limit,cycle_s,held,verified,accepted,q...\n";
     }
-    if (tree_widths.automatic_mode()) {
+    if (tree_widths.automatic_mode() && !tree_widths.free_chain) {
         std::array<std::vector<std::uint32_t>, kMaximumConcurrency> trees;
         for (std::uint32_t b = 1; b <= max_concurrency; ++b) {
             for (const std::uint32_t columns : tree_widths.automatic) {
@@ -199,7 +199,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         // With offloaded experts a round may verify no draft (width 1: the narrowest family with
         // every row's drafts masked, which routes no expert for them).
         dflash_width_policy.emplace(neural_draft_window, max_concurrency, plan.dflash_width_costs,
-                                    dflash_batch_drafts == 0, offload_options != nullptr);
+                                    dflash_batch_drafts == 0, offload_options != nullptr, tree_widths.free_chain);
         for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
             for (const std::uint32_t width : dflash_width_policy->widths(batch)) {
                 if (width == 1U) { continue; } // the narrowest family serves it

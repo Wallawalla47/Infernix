@@ -8,11 +8,11 @@
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/frontend/test_access.h"
 #include "text/tokenizer.h"
-#include "models/qwen3_5/frontend/ngram_sources.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/qwen3_5/frontend/tool_contract.h"
 #include "models/qwen3_5/frontend/tool_grammar.h"
 #include "models/qwen3_5/program/prefix/block_keys.h"
+#include "runtime/speculative/ngram_listings.h"
 #include "text/unicode.h"
 #include "text/grammar.h"
 #include <mutex>
@@ -732,6 +732,7 @@ public:
         }
         markers               = output_marker_tokens(*tokenizer);
         ngram_sources_enabled = options.ngram_sources_enabled;
+        ngram_index_enabled   = options.ngram_sources_enabled && options.ngram_index_enabled;
         ngram_archive_enabled = options.ngram_archive_enabled;
         if (ngram_archive_enabled) {
             ngram_think_open  = tokenizer->encode("<think>");
@@ -818,6 +819,7 @@ public:
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     bool ngram_sources_enabled = false;
+    bool ngram_index_enabled   = false;
     bool ngram_archive_enabled = false;
     std::vector<TokenId> ngram_think_open, ngram_think_close;
     std::vector<TokenId> ngram_boundaries;
@@ -1066,7 +1068,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                 if (remaining == 0) { break; }
                 if (part.kind != fi::ChatPartKind::Text) { continue; }
                 fi::check_preparation_control(control, "ngram proposal sources");
-                for (const auto& source : fi::ngram_numbered_sources(part.text)) {
+                for (const auto& source : runtime::speculative::ngram_numbered_sources(part.text)) {
                     fi::check_preparation_control(control, "ngram proposal sources");
                     if (remaining == 0) { break; }
                     // Tool text is message content: the prompt encodes it without added-token
@@ -1216,7 +1218,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     result.loop_cd_off = impl_->loop_cd && !result.starts_in_reasoning;
     impl_->assign_loop_depth(result, &options);
     detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
-    if (impl_->ngram_sources_enabled) {
+    if (impl_->ngram_index_enabled) {
         fi::check_preparation_control(control, "ngram index");
         build_ngram_index(result);
     }
@@ -1274,7 +1276,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
     result.token_ids           = std::move(token_ids);
-    if (impl_->ngram_sources_enabled) {
+    if (impl_->ngram_index_enabled) {
         result.ngram_boundaries = impl_->ngram_boundaries;
         build_ngram_index(result);
     }

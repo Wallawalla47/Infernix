@@ -1,12 +1,13 @@
 #include "runtime/speculative/ngram_proposer.h"
-#include "models/qwen3_5/frontend/ngram_sources.h"
+#include "runtime/speculative/ngram_listings.h"
 
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <random>
 
 using infernix::runtime::speculative::NgramProposer;
-using infernix::models::qwen3_5::frontend::ngram_numbered_sources;
+using infernix::runtime::speculative::ngram_numbered_sources;
 
 static void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -77,6 +78,127 @@ int main() {
             require(rejected, "round lookahead overflow must be rejected");
         }
         std::cout << "round boundary checks=" << boundary_checks << '\n';
+
+        {
+            // A copied text that changes: the copy goes on from its source once four tokens have come back to it, near where it
+            // left. Every token of the source occurs once, so no other place can match.
+            std::vector<int> text(400);
+            std::iota(text.begin(), text.end(), 5000);
+            const auto follow = [&](std::size_t copied, std::vector<int> then, std::uint32_t minimum) {
+                NgramProposer edits(1024, 1024);
+                edits.ingest(text);
+                std::vector<int> history(text.begin(), text.begin() + 16);
+                edits.append(std::span<const int>(history));
+                require(!edits.propose(history, 15, 12).tokens.empty(), "the copy's own start");
+                for (std::size_t i = 16; i < copied; ++i) {
+                    history.push_back(text[i]);
+                    edits.append(text[i]);
+                }
+                for (const int token : then) {
+                    history.push_back(token);
+                    edits.append(token);
+                }
+                const auto one  = edits.propose(history, 15, minimum);
+                const auto all  = edits.propose_candidates(history, 15, minimum, 4);
+                require(one.tokens.empty() == all.empty() && (all.empty() || all.front().tokens == one.tokens), "a tree resumes as a chain does");
+                return one;
+            };
+            const auto from = [&](std::size_t at) { return std::vector<int>(text.begin() + static_cast<std::ptrdiff_t>(at), text.begin() + static_cast<std::ptrdiff_t>(at) + 15); };
+            const auto span = [&](std::vector<int> before, std::size_t at, std::size_t count) {
+                before.insert(before.end(), text.begin() + static_cast<std::ptrdiff_t>(at), text.begin() + static_cast<std::ptrdiff_t>(at + count));
+                return before;
+            };
+            const auto replaced = follow(60, span({9, 8}, 62, 4), 12); // two tokens replaced
+            require(replaced.tokens == from(66) && replaced.matched == 4, "a copy goes on behind replaced tokens");
+            require(follow(60, span({9, 8, 7}, 60, 4), 12).tokens == from(64), "behind inserted tokens");
+            require(follow(200, span({9, 8}, 202, 4), 12).tokens == from(206), "and behind a long copy, whose source was followed");
+            require(follow(60, span({}, 90, 4), 12).tokens == from(94), "behind deleted tokens");
+            std::vector<int> inserted(40);
+            std::iota(inserted.begin(), inserted.end(), 100);
+            require(follow(60, span(inserted, 60, 4), 12).tokens == from(64), "behind more new text than the search looks back over");
+            require(follow(60, span({9}, 62, 3), 12).tokens.empty(), "three tokens are not enough");
+            require(follow(60, span({9}, 60 + NgramProposer::kResumeAhead + 8, 4), 12).tokens.empty(), "nor a place too far on");
+            require(follow(60, {9, 8, 7, 6, 5}, 12).tokens.empty(), "nor new text");
+            require(follow(60, span({9}, 62, 20), 12).matched == 20, "a long match is a lookup's again");
+            NgramProposer cleared(1024, 1024);
+            cleared.ingest(text);
+            (void)cleared.propose(std::span<const int>(text).first(20), 15, 12);
+            cleared.clear();
+            cleared.append(std::span<const int>(text).subspan(20, 4));
+            require(cleared.propose(std::span<const int>(text).subspan(20, 4), 15, 12).tokens.empty(), "a cleared index has no source to go on from");
+        }
+
+        {
+            // A conversation's next turn over the last one's index: only what is new is written, and every copy the whole history's
+            // own index finds is found. Turn 2 is turn 1's prompt, a part of its answer, and new text that repeats some of all.
+            std::mt19937 random(77);
+            const auto fresh = [&](std::size_t n) {
+                std::vector<int> out(n);
+                for (int& token : out) { token = static_cast<int>(random() % 100000U); }
+                return out;
+            };
+            const auto join = [](std::vector<int> a, std::span<const int> b) {
+                a.insert(a.end(), b.begin(), b.end());
+                return a;
+            };
+            const std::vector<int> prompt = fresh(6000), answer = fresh(500);
+            const std::vector<std::vector<int>> listings{fresh(300), fresh(200)};
+            const std::vector<int> kept_answer(answer.begin(), answer.begin() + 350);
+            std::vector<int> second = join(join(prompt, kept_answer), fresh(700));
+            second = join(second, std::span<const int>(prompt).subspan(2000, 60)); // the turn's own copies
+            second = join(second, std::span<const int>(answer).subspan(400, 40));  // of text the second history lost
+            std::vector<std::unique_ptr<NgramProposer>> lanes;
+            for (int i = 0; i < 3; ++i) { lanes.push_back(std::make_unique<NgramProposer>(1U << 15, 1U << 14, i != 0)); }
+            const auto any = [](std::size_t) { return true; };
+            NgramProposer* const first = lanes[2].get();
+            require(infernix::runtime::speculative::begin_history(lanes, 2, prompt, any) == 0, "an empty index holds nothing");
+            lanes[2]->append(std::span<const int>(prompt));
+            lanes[2]->ingest_latest(listings, prompt.size());
+            for (const int token : answer) { lanes[2]->append(token); }
+            const std::uint64_t written = lanes[2]->written();
+            require(lanes[2]->shared(second) == prompt.size() + kept_answer.size(), "the prompt and the answer's kept part are shared");
+            require(infernix::runtime::speculative::begin_history(lanes, 0, second, [](std::size_t i) { return i != 2; }) == 0 && lanes[2].get() == first,
+                    "a busy lane's index is not taken");
+            const std::size_t held = infernix::runtime::speculative::begin_history(lanes, 0, second, any);
+            require(lanes[0].get() == first && held == prompt.size() + kept_answer.size(), "the index moves to the lane of the next turn");
+            NgramProposer& next = *lanes[0];
+            next.append(std::span<const int>(second).subspan(held));
+            next.ingest_latest(listings, second.size());
+            require(next.written() == written + 1 + second.size() - held, "no token and no listing is written twice");
+            NgramProposer whole(1U << 15, 1U << 14);
+            whole.append(std::span<const int>(second));
+            whole.ingest_latest(listings, second.size());
+            for (std::size_t at = 100; at + 20 < second.size(); at += 97) { // none within a match's length behind a joint of the pieces
+                const auto history = std::span<const int>(second).first(at);
+                const auto a = whole.propose(history, 15, 12), b = next.propose(history, 15, 12);
+                require(a.tokens.size() == 15 && a.tokens == b.tokens, "a kept index finds what a new one finds");
+            }
+            require(next.propose(std::span<const int>(listings[1]).first(40), 15, 12).tokens ==
+                        std::vector<int>(listings[1].begin() + 40, listings[1].begin() + 55), "the listings are still sources");
+            require(next.propose(std::span<const int>(answer).subspan(360, 30), 15, 12).tokens ==
+                        std::vector<int>(answer.begin() + 390, answer.begin() + 405), "and so is the text the new history lost");
+            // A third turn goes on from all of the second. One that changes the prompt keeps what stands before the change, and the
+            // turn behind that goes on from the changed one.
+            require(next.shared(join(second, fresh(200))) == second.size(), "a third turn does not share the whole second one");
+            const std::vector<int> edited = join(std::vector<int>(prompt.begin(), prompt.begin() + 5000), fresh(900));
+            require(next.begin(edited) == 5000, "an edited prompt does not keep its beginning");
+            next.append(std::span<const int>(edited).subspan(5000));
+            require(next.shared(join(edited, fresh(50))) == edited.size(), "the turn behind an edited prompt does not share all of it");
+            // Another conversation empties it; so does a ring without room for the turn and its answer.
+            const std::vector<int> other = fresh(5000);
+            require(infernix::runtime::speculative::begin_history(lanes, 0, other, [](std::size_t) { return false; }) == 0, "nothing shared");
+            lanes[0]->append(std::span<const int>(other));
+            require(lanes[0]->propose(std::span<const int>(prompt).first(40), 15, 12).tokens.empty(), "an emptied index has no old source");
+            NgramProposer small(1U << 14, 1U << 12);
+            require(small.begin(prompt) == 0, "a new index");
+            small.append(std::span<const int>(prompt));
+            require(small.begin(join(prompt, fresh(3000))) == 0, "no room for the answer: emptied");
+            // What the ring has written over is not shared, even where the new text reads the same.
+            NgramProposer overrun(1U << 14, 1U << 12);
+            const std::vector<int> same(20'000, 7);
+            overrun.append(std::span<const int>(same));
+            require(overrun.shared(same) == 0, "a history longer than the ring is not shared");
+        }
 
         infernix::runtime::speculative::NgramProposer special(256, 1024);
         special.set_boundaries({120});
@@ -155,6 +277,38 @@ int main() {
             // The small ring keeps 64 bucket entries, so collisions leave it few live windows.
             require(proposed >= (capacity > 256 ? 1000U : 10U),
                     "bulk ingest comparison must exercise proposals");
+
+            // Spans of any size appended to the segment under way, boundary tokens among them, build it too: the first
+            // windows of each reach back into the span before.
+            infernix::runtime::speculative::NgramProposer spans(capacity, buckets), single(capacity, buckets);
+            spans.set_boundaries({7});
+            single.set_boundaries({7});
+            std::mt19937 sizes(1272);
+            std::size_t found = 0;
+            for (std::size_t at = 0; at < corpus.size();) {
+                const std::size_t wanted = sizes() % 4 == 0 ? sizes() % 300 : sizes() % 20;
+                const auto part = std::span<const int>(corpus).subspan(at, std::min(corpus.size() - at, wanted));
+                spans.append(part);
+                for (const int token : part) { single.append(token); }
+                at += part.size();
+                if (at < 64) { continue; }
+                // Histories that end inside the live corpus are their own source, so a window hashed wrongly is missed.
+                const std::size_t reach = std::min<std::size_t>(at, capacity > 256 ? at : 60) - 16;
+                for (int probe = 0; probe < 4; ++probe) {
+                    const std::size_t end = probe == 0 ? at : at - 1 - sizes() % reach;
+                    const auto history    = std::span<const int>(corpus).subspan(end - std::min<std::size_t>(end, 64), std::min<std::size_t>(end, 64));
+                    const auto a          = spans.propose_candidates(history, 15, 4, 16);
+                    const auto b          = single.propose_candidates(history, 15, 4, 16);
+                    require(a.size() == b.size(), "a span append finds other sources than single appends");
+                    for (std::size_t i = 0; i < a.size(); ++i) {
+                        require(a[i].tokens == b[i].tokens && a[i].matched == b[i].matched,
+                                "a span append built a different index than single appends");
+                    }
+                    found += a.size();
+                }
+            }
+            std::cout << "span appends ring=" << capacity << " sources=" << found << '\n';
+            require(found >= (capacity > 256 ? 1000U : 50U), "the span append comparison must find sources");
         }
 
         // Independent live-ring oracle with forced hash collisions and repeated wrap-around.
@@ -220,6 +374,65 @@ int main() {
         require(ngram_numbered_sources(std::string("1: a") + '\0' + "b\n2: c\n3: d") ==
                     std::vector<std::string>{std::string("a") + '\0' + "b\nc\nd"},
                 "embedded NUL must not truncate a proposal source");
+        // tool_listings: the tool messages' numbered runs alone, in order, in the model's spelling, within a token budget.
+        {
+            namespace rs = infernix::runtime::speculative;
+            using infernix::ChatMessage;
+            using infernix::ChatRole;
+            const auto message = [](ChatRole role, std::vector<std::string> texts) {
+                ChatMessage out{.role = role};
+                for (auto& text : texts) { out.parts.push_back(infernix::MessagePart{.text = std::move(text)}); }
+                return out;
+            };
+            const std::vector<ChatMessage> messages{
+                message(ChatRole::User, {"1: no\n2: user\n3: text\n"}),
+                message(ChatRole::Tool, {"a plain result", "Lines 7-9\n 7\tif (a == \"b\\n\") {\n 8\t\tc();\n 9\t}\n"}),
+                message(ChatRole::Assistant, {"1: no\n2: reply\n3: text\n"}),
+                message(ChatRole::Tool, {"1: x\n2: y\n3: z"})};
+            const auto bytes = [](std::string_view text, std::size_t most) {
+                text = text.substr(0, most);
+                return std::vector<int>(text.begin(), text.end());
+            };
+            const auto spelled = [&](rs::ListingText spelling, std::size_t most) {
+                std::vector<std::string> out;
+                for (const auto& tokens : rs::tool_listings(messages, most, spelling, bytes)) {
+                    out.emplace_back();
+                    for (const int token : tokens) { out.back().push_back(static_cast<char>(token)); }
+                }
+                return out;
+            };
+            const std::string first = "if (a == \"b\\n\") {\n\tc();\n}\n";
+            require(spelled(rs::ListingText::Raw, 1000) == std::vector<std::string>{first, "x\ny\nz"}, "tool listings in raw text");
+            require(spelled(rs::ListingText::JsonString, 1000) ==
+                        std::vector<std::string>{R"(if (a == \"b\\n\") {\n\tc();\n}\n)", R"(x\ny\nz)"},
+                    "tool listings as a JSON string holds them");
+            require(spelled(rs::ListingText::Raw, first.size() + 2) == std::vector<std::string>{first, "x\n"} &&
+                        spelled(rs::ListingText::Raw, first.size()) == std::vector<std::string>{first} &&
+                        spelled(rs::ListingText::Raw, 0).empty(),
+                    "tool listings stop at the token budget");
+        }
+        // ingest_latest: the latest sources that leave room for the history and the output, and a copy runs through them.
+        {
+            std::vector<std::vector<int>> listings;
+            for (int s = 0; s < 3; ++s) {
+                listings.emplace_back(3000 - 500 * s);
+                std::iota(listings.back().begin(), listings.back().end(), 10'000 * (s + 1));
+            }
+            const auto copied = [&](const NgramProposer& from, int source) {
+                const std::vector<int> tail(listings[static_cast<std::size_t>(source)].begin() + 100, listings[static_cast<std::size_t>(source)].begin() + 108);
+                const auto match = from.propose(tail, 15, 4);
+                return match.tokens.size() == 15 && match.tokens.front() == tail.back() + 1;
+            };
+            const std::vector<int> history(3000, 1);
+            NgramProposer some(16384, 8192), all(32768, 16384), none(8192, 4096);
+            for (NgramProposer* const each : {&some, &all, &none}) {
+                each->append(std::span<const int>(history));
+                each->ingest_latest(listings, history.size());
+            }
+            require(!copied(some, 0) && copied(some, 1) && copied(some, 2), "the latest two listings fit");
+            require(copied(all, 0) && copied(all, 1) && copied(all, 2), "every listing fits");
+            require(!copied(none, 0) && !copied(none, 1) && !copied(none, 2), "no listing displaces the history's room");
+        }
         // clear() (a lane's proposer reused by its next request): after any earlier history, including one that wrapped
         // the ring, a cleared proposer's proposals and candidates over a new history are a new proposer's.
         {

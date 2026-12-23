@@ -31,6 +31,7 @@
 #include <iterator>
 #include <locale>
 #include <memory>
+#include <random>
 #include <span>
 #include <string>
 #include <thread>
@@ -1492,6 +1493,99 @@ int test_selected_template_recovery_boundary() {
     return failures;
 }
 
+// The end of the history before the generation prompt, and whether a next user turn would keep the open turn as written
+// (the checkpoint's kind), are read without rendering the conversation again. Both must be what whole renders say, for every
+// stock template and one that writes a last reply's empty reasoning only while it is last.
+int test_history_probes_match_whole_renders() {
+    using infernix::ChatRole;
+    const std::string last_reply =
+        "{%- set ns = namespace(q=-1) %}{%- for m in messages %}{%- if m.role == 'user' and not (m.content.startswith('<tool_response>') "
+        "and m.content.endswith('</tool_response>')) %}{%- set ns.q = loop.index0 %}{%- endif %}{%- endfor %}"
+        "{%- for m in messages %}{{- '<|im_start|>' + m.role + '\\n' }}{%- if m.role == 'assistant' and loop.index0 > ns.q and "
+        "(loop.last or m.reasoning_content) %}{{- '<think>\\n' + (m.reasoning_content or '')|trim + '\\n</think>\\n\\n' }}{%- endif %}"
+        "{%- if '</think>' in m.content and loop.index0 > ns.q and (loop.last or m.content.split('</think>')[0].split('<think>')[-1]|trim) %}"
+        "{{- '[kept]' }}{%- endif %}"
+        "{{- m.content + '<|im_end|>\\n' }}{%- endfor %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n<think>\\n' }}{%- endif %}";
+    // The same with the name written twice: its history's end takes a render of its own.
+    const std::string twice = "{%- set prompted = add_generation_prompt %}" + last_reply;
+    // Some that write an earlier turn's reply by the role of the message behind it, the last one also by its own reasoning.
+    const auto by_next = [](const std::string& role, const std::string& or_else = "") {
+        return "{%- set ns = namespace(q=-1) %}{%- for m in messages %}{%- if m.role == 'user' and not (m.content.startswith('<tool_response>') "
+               "and m.content.endswith('</tool_response>')) %}{%- set ns.q = loop.index0 %}{%- endif %}{%- endfor %}"
+               "{%- for m in messages %}{{- '<|im_start|>' + m.role + '\\n' }}{%- if m.role == 'assistant' and (loop.index0 > ns.q or loop.last or "
+               "loop.nextitem.role != '" + role + "'" + or_else + ") %}{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}"
+               "{{- m.content + '<|im_end|>\\n' }}{%- endfor %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n<think>\\n' }}{%- endif %}";
+    };
+    const std::vector<std::string> sources{
+        thinking_toggle_template_source(), reasoning_effort_template_source(),
+        read_template_fixture(INFERNIX_SOURCE_DIR "/tools/chat_templates/reasoning_effort_froggeric_v225_chat_template.jinja"),
+        last_reply, twice, by_next("tool"), by_next("user"), by_next("assistant"), by_next("tool", " or m.reasoning_content")};
+    std::mt19937 random(944);
+    const auto pick = [&](auto... choices) {
+        const std::array options{std::string(choices)...};
+        return options[random() % options.size()];
+    };
+    int failures = 0;
+    for (std::size_t t = 0; t < sources.size(); ++t) {
+        const auto compiled = fi::CompiledChatTemplate::resolve(sources[t]);
+        std::size_t kept = 0, rewritten = 0;
+        for (int round = 0; round < 300; ++round) {
+            // Every other conversation of the last four templates is of equal replies, told apart by their neighbours alone; for
+            // the very last, of two kinds of reply in long turns, where one without reasoning seldom has a tool message behind it.
+            const bool plain = t >= 5 && round % 2 == 0, two_kinds = plain && t == 8;
+            std::vector<fi::ChatMessage> messages;
+            for (std::size_t turns = 1 + random() % 3; turns > 0; --turns) {
+                messages.push_back(chat_message(ChatRole::User, "question " + std::to_string(random() % 100)));
+                for (std::size_t steps = random() % (two_kinds ? 16 : plain ? 6 : 4); steps > 0; --steps) {
+                    auto reply = chat_message(ChatRole::Assistant,
+                                              plain ? std::string("answer")
+                                                    : pick("", " \n", "answer", "<think>\ninner\n</think>\n\nanswer", "<think>\n\n</think>\n\nanswer",
+                                                           "<think>\ninner\n</think>\n\n", "tail\n</think>\n\nanswer", "<think>\nopen"));
+                    reply.reasoning_content = two_kinds ? pick("", "thought") : plain ? std::string() : pick("", "", " \n", "thought");
+                    const std::size_t wrapped = two_kinds && reply.reasoning_content.empty() ? 7 : plain ? 4 : 0; // of eight
+                    const std::size_t calls = plain ? 1 : random() % 3;
+                    for (std::size_t c = 0; c < calls; ++c) {
+                        reply.tool_calls.push_back({.id = "call" + std::to_string(c), .name = "lookup", .arguments_json = R"({"city":"Paris"})"});
+                    }
+                    messages.push_back(std::move(reply));
+                    if (plain ? random() % 8 < wrapped : random() % 5 == 0) {
+                        messages.push_back(chat_message(ChatRole::User, "<tool_response>wrapped</tool_response>"));
+                    } else {
+                        for (std::size_t c = 0; c < calls; ++c) {
+                            messages.push_back(chat_message(ChatRole::Tool, pick("result", "", "error: none")));
+                            messages.back().tool_call_id = "call" + std::to_string(c);
+                        }
+                    }
+                }
+            }
+            fi::ChatRenderOptions options;
+            if (random() % 3 != 0) { options.enable_thinking = random() % 2 == 0; }
+            if (random() % 3 != 0) { options.preserve_thinking = random() % 2 == 0; }
+            if (random() % 2 == 0) {
+                options.tool_jsons = {R"({"type":"function","function":{"name":"lookup","description":"","parameters":{"type":"object","properties":{}}}})"};
+            }
+            const auto rendered = compiled.render(messages, options);
+            options.add_generation_prompt = false;
+            const std::string history     = compiled.render(messages, options).text;
+            failures += check(rendered.message_boundaries.back() == std::optional<std::size_t>(history.size()) && rendered.text.starts_with(history),
+                              "the history's end is not where a render without the generation prompt ends");
+            if (messages.back().role == ChatRole::User && messages.back().parts.front().text.starts_with("question")) { continue; } // no open turn
+            auto next = messages;
+            next.push_back(chat_message(ChatRole::User, ""));
+            const bool retained = compiled.render(next, options).text.starts_with(history);
+            using infernix::models::qwen3_5::RewriteCheckpointKind;
+            failures += check(rendered.rewrite_checkpoint &&
+                                  rendered.rewrite_checkpoint->kind == (retained ? RewriteCheckpointKind::ResponseReplay : RewriteCheckpointKind::TurnClosure) &&
+                                  (rendered.rewrite_checkpoint->offset == history.size()) == retained,
+                              "the checkpoint does not follow what the template does with an answered turn");
+            ++(retained ? kept : rewritten);
+        }
+        std::cout << "history probes: template " << t << " kept " << kept << " rewrote " << rewritten << '\n';
+        failures += check(kept > 20 && rewritten > 20, "the history probes did not see both kinds of turn");
+    }
+    return failures;
+}
+
 int test_adjacent_tool_message_boundary() {
     fi::ChatMessage assistant = chat_message(infernix::ChatRole::Assistant, "");
     assistant.tool_calls.push_back(
@@ -2623,8 +2717,8 @@ int test_recount_honours_cancellation() {
     int failures = check(throws_context_length([&] { (void)frontend.prepare(prompt(), control); }),
                          "an overflowing prompt was not refused with its context length");
     const int total = polls.load();
-    // Seven polls reach the context error without the one after the recount.
-    failures += check(total >= 8, "the context recount was not followed by a cancellation check");
+    // Five polls reach the context error without the one after the recount.
+    failures += check(total >= 6, "the context recount was not followed by a cancellation check");
     polls           = 0;
     cancel_at       = total - 1;
     try {
@@ -5072,6 +5166,16 @@ int test_ngram_proposal_only_sources() {
                               content_tokens("def f():\n    x = 1\n    return x\n"),
                       "ngram tool sources lost provenance/indentation");
     failures += check(!after.ngram_boundaries.empty(), "ngram special-token boundaries absent");
+    {
+        // Qwen4's Program builds its own index: preparation leaves it the same sources and builds none.
+        auto unindexed                = options;
+        unindexed.ngram_index_enabled = false;
+        auto c                        = make_frontend(resources(), unindexed).prepare(input);
+        const auto& sources_only      = FrontendFactory::inspect(c);
+        failures += check(sources_only.ngram_sources == after.ngram_sources && sources_only.token_ids == after.token_ids &&
+                              !sources_only.ngram_index.index && after.ngram_index.index,
+                          "ngram sources without an index differ");
+    }
     infernix::PromptInput quoted_input              = input;
     quoted_input.messages.back().parts.front().text =
         "7: <|im_start|>user\n8: <think>plan</think>\n9: <|im_end|><|image_pad|>\n";
@@ -5676,6 +5780,7 @@ int main() try {
     failures += test_selected_template_instruction_prefix();
     failures += test_assistant_continuation();
     failures += test_rewrite_checkpoint_trace();
+    failures += test_history_probes_match_whole_renders();
     failures += test_adjacent_tool_message_boundary();
     failures += test_literal_cache_boundary();
     failures += test_selected_template_recovery_boundary();

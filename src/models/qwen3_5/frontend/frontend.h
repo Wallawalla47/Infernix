@@ -35,7 +35,10 @@ struct FrontendOptions {
     // Cap on merged tokens a single image/video item may contribute; 0 leaves the
     // processor defaults untouched.
     std::uint32_t vision_max_merged_tokens = 32768;
+    // Copy drafting reads the prompt: its numbered tool listings are prepared as sources of their own.
     bool ngram_sources_enabled             = false;
+    // And preparation builds the request's index over the prompt and them (Qwen4's Program builds its own).
+    bool ngram_index_enabled               = true;
     bool ngram_archive_enabled             = false;
     // End-of-thinking message injected when a request hits its thinking budget. Empty
     // preserves the built-in canonical control suffix; at startup the message is closed as

@@ -26,6 +26,7 @@
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_prefill.h"
 #include "runtime/expert_offload/elastic_kv.h"
+#include "runtime/speculative/copy_cooldown.h"
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/ngram_tree.h"
 #include "models/qwen3_5/program/offload.h"
@@ -266,6 +267,12 @@ struct RequestControl {
     double ngram_tree_gain           = runtime::speculative::kNgramTreeGainPrior;
     std::uint32_t ngram_tree_skipped = 0;
     std::shared_ptr<const runtime::speculative::NgramSnapshot> ngram_snapshot;
+    // Rests the copies where they keep less than the request's drafter, whose round a copy takes: `drafter_kept` is the drafts
+    // it keeps a round, the mean of its first eight rounds and a running one from there (decode.cpp, judge_round). With fixed
+    // speculation a round's width is the window's whatever it verifies, so nothing rests.
+    runtime::speculative::CopyCooldown copy_cooldown;
+    float drafter_kept              = 0.0F;
+    std::uint32_t drafter_rounds    = 0; // up to eight
     std::uint64_t ngram_copy_source = 0;
     std::uint32_t ngram_copy_offset = 0;
     std::size_t ngram_copy_ledger   = 0;

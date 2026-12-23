@@ -420,6 +420,31 @@ models::dflash2::Operands dflash2_operands(const DraftParameters& draft) {
     return out;
 }
 
+// A dense target's layers: a call reads their gigabytes once (Weight::streamed).
+void mark_streamed(BlockParameters& block) {
+    auto* const dense = std::get_if<DenseParameters>(&block.ffn);
+    if (dense == nullptr) { return; }
+    const auto mark = [](ops::ProjectionWeights& projection) {
+        if (auto* single = std::get_if<ops::SingleProjectionWeight>(&projection)) {
+            single->weight.streamed = true;
+        } else {
+            auto& pair           = std::get<ops::PairedProjectionWeights>(projection);
+            pair.first.streamed  = true;
+            pair.second.streamed = true;
+        }
+    };
+    dense->gate_up.weight.streamed = true;
+    dense->down.weight.streamed    = true;
+    if (auto* attention = std::get_if<AttentionParameters>(&block.mixer)) {
+        mark(attention->projection);
+        attention->output.weight.streamed = true;
+    } else {
+        auto& gdn = std::get<GdnParameters>(block.mixer);
+        mark(gdn.projection);
+        gdn.output.weight.streamed = true;
+    }
+}
+
 } // namespace
 
 Parameters::Parameters(const Model& source) : model(source), expert_scales(offloaded_expert_scales(source)) {
@@ -435,11 +460,13 @@ Parameters::Parameters(const Model& source) : model(source), expert_scales(offlo
     // the rows at the parent's device address either way.
     text.token_embedding = device_native_weight(model.weight(w.text.token_embedding).view);
     text.output_head     = prepare.linear(w.text.output_head_use);
+    text.output_head.weight.streamed = true; // read once a call, 0.7 GB on the NVFP4 27B
     text.final_norm      = prepare.tensor(w.text.final_norm);
     text.layers.reserve(w.text.layers.size());
     for (std::size_t i = 0; i < w.text.layers.size(); ++i) {
         text.layers.push_back(with_context("text/layers/" + std::to_string(i),
                                            [&] { return prepare.block(w.text.layers[i], i); }));
+        mark_streamed(text.layers.back());
     }
     if (w.mtp) {
         mtp = with_context("mtp", [&] { return prepare.mtp(*w.mtp); });

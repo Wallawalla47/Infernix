@@ -1,5 +1,6 @@
 // Constrained generation (TokenConstraint) on the real artifact, with and without DFlash2
-// speculation. Every committed token belongs to its step's set, a one-token step forces its
+// speculation, seven drafts a round or automatic lengths (whose rounds verify trees where the configuration
+// measured them faster). Every committed token belongs to its step's set, a one-token step forces its
 // token, a stop token among the permitted tokens ends the run, an unconstrained request sharing
 // the rounds generates what it generates alone, and each step's reported distribution matches the
 // CausalScoring oracle (score_tokens over prompt + output with the step's tokens as candidates).
@@ -18,6 +19,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -53,7 +55,7 @@ infernix::RequestOptions constrained(infernix::TokenConstraint constraint, float
     return options;
 }
 
-infernix::EngineOptions engine_options(const char* artifact, infernix::SpeculativeBackend backend) {
+infernix::EngineOptions engine_options(const char* artifact, infernix::SpeculativeBackend backend, bool automatic) {
     infernix::EngineOptions options;
     options.artifact_path   = artifact;
     options.context_cache.host_capacity_bytes = infernix::test::kTestHostTierBytes;
@@ -63,7 +65,11 @@ infernix::EngineOptions engine_options(const char* artifact, infernix::Speculati
     options.max_concurrency = 2;
     // /v1/decide runs on infernix-serve's default cache, whose capacity may exceed the lanes' sum.
     options.speculative.backend = backend;
-    if (backend == infernix::SpeculativeBackend::DFlash2) { options.speculative.draft_tokens = 7; }
+    if (automatic) {
+        options.speculative.draft_tokens_auto = true;
+    } else if (backend == infernix::SpeculativeBackend::DFlash2) {
+        options.speculative.draft_tokens = 7;
+    }
     return options;
 }
 
@@ -109,11 +115,11 @@ INFERNIX_REAL_TEST(constraint) {
     }
     try {
         std::vector<Run> greedy_runs;
-        for (const auto backend :
-             {infernix::SpeculativeBackend::None, infernix::SpeculativeBackend::DFlash2}) {
-            const std::string name =
-                backend == infernix::SpeculativeBackend::None ? "plain" : "dflash2";
-            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, backend));
+        for (const auto& [backend, automatic, name] :
+             {std::tuple{infernix::SpeculativeBackend::None, false, std::string("plain")},
+              std::tuple{infernix::SpeculativeBackend::DFlash2, false, std::string("dflash2")},
+              std::tuple{infernix::SpeculativeBackend::DFlash2, true, std::string("dflash2, automatic lengths")}}) {
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, backend, automatic));
             std::vector<infernix::TokenId> digits;
             for (char c = '0'; c <= '9'; ++c) { digits.push_back(single(engine, std::string(1, c)).front()); }
             const infernix::TokenId brace = single(engine, "}").front();
@@ -163,6 +169,18 @@ INFERNIX_REAL_TEST(constraint) {
                             engine.generate(engine.prepare_tokens(prompt),
                                             constrained(field, 1.0F, seed))};
                 check_run(name + " sampled seed " + std::to_string(seed), sampled);
+            }
+
+            // A schedule past the drafter's block whose neighbouring steps permit different tokens: a list of digits.
+            const infernix::TokenId comma = single(engine, ",").front();
+            infernix::TokenConstraint list;
+            for (int i = 0; i < 24; ++i) { list.steps.push_back(i % 2 == 0 ? digits : std::vector<infernix::TokenId>{comma}); }
+            const std::vector<infernix::TokenId> counting =
+                engine.tokenize_text("Count from one to nine, digits separated by commas without spaces: 1,2,3,4,5,6,7,8,9,1,2,3,");
+            for (const float temperature : {0.0F, 1.0F}) {
+                Run long_run{counting, list, engine.generate(engine.prepare_tokens(counting), constrained(list, temperature, 5))};
+                check_run(name + " a list at temperature " + std::to_string(temperature), long_run);
+                check(long_run.result.generated_token_ids.size() == list.steps.size(), name + ": the list is not whole");
             }
 
             // A stop token among the permitted tokens ends the run where it is drawn.

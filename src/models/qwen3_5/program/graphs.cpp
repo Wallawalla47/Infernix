@@ -247,7 +247,7 @@ void ProgramImpl::prepare_graphs() {
             const bool tree_row       = capture_tree && capacity - frontier - 1U >= capture_drafts;
             const std::uint32_t extent =
                 tree_row ? capture_drafts
-                         : std::min(capture_proposal_drafts, capacity - frontier - 1U);
+                         : std::min({capture_drafts, capture_proposal_drafts, capacity - frontier - 1U});
             for (std::uint32_t row = 0; row < batch_size; ++row) {
                 for (std::uint32_t step = 0; step < capture_drafts; ++step) {
                     const auto base = row * capture_drafts * ops::kSparseSpeculativeCandidates +
@@ -489,7 +489,7 @@ void ProgramImpl::prepare_graphs() {
             {
                 auto state = propose_context();
                 execution::dflash_decode_batch(state, 1, neural_draft_window,
-                                               dflash_envelopes(profiles.front().min, profiles.front().max, execution_schedule.column_invariant_decode, capacity),
+                                               dflash_envelopes(profiles.front().min, profiles.front().max, execution_schedule.rows_draft_alone(), capacity),
                                                propose_envelope(profiles.front().max), nullptr,
                                                SpeculativePhase::Propose);
             }
@@ -506,7 +506,7 @@ void ProgramImpl::prepare_graphs() {
                     auto state                     = propose_context();
                     execution::capture_dflash_decode_batch(
                         state, static_cast<std::int32_t>(batch), neural_draft_window,
-                        dflash_envelopes(planned.min, planned.max, execution_schedule.column_invariant_decode, capacity), propose_envelope(planned.max),
+                        dflash_envelopes(planned.min, planned.max, execution_schedule.rows_draft_alone(), capacity), propose_envelope(planned.max),
                         profile.definition, SpeculativePhase::Propose);
                 }
             }
@@ -547,10 +547,13 @@ void ProgramImpl::prepare_graphs() {
                 mtp || split || round.shape.kind == SpeculativeRoundKind::Neural ? verify_drafts
                 : ngram && dflash_batch_drafts != 0                             ? dflash_batch_drafts
                                                                                 : neural_draft_window;
+            // Free trees of batches past the automatic ones hold the batch length's proposal.
+            const auto proposal_of = [&, proposal_drafts, tree](std::uint32_t batch) {
+                return tree && tree_widths.free_chain && batch > tree_widths.automatic_max_batch ? dflash_batch_drafts : proposal_drafts;
+            };
             const auto forward_phase            = split ? SpeculativePhase::Verify : SpeculativePhase::Forward;
-            const auto prepare = [&, verify_drafts, proposal_drafts, tree, ngram_tree](std::uint32_t frontier,
-                                                                                       std::uint32_t batch) {
-                prepare_representative(frontier, batch, verify_drafts, proposal_drafts, tree, ngram_tree);
+            const auto prepare = [&, verify_drafts, tree, ngram_tree](std::uint32_t frontier, std::uint32_t batch) {
+                prepare_representative(frontier, batch, verify_drafts, proposal_of(batch), tree, ngram_tree);
             };
             auto& forward_family = round.forward;
             auto& finish_family  = round.finish;
@@ -583,7 +586,7 @@ void ProgramImpl::prepare_graphs() {
                 state.ngram_tree             = ngram_tree;
                 return state;
             };
-            const auto dflash_context = [&] {
+            const auto dflash_context = [&](std::uint32_t batch) {
                 execution::ExecutionCore core = execution_core();
                 core.replay_records           = round_replay_records(verify_drafts);
                 execution::DFlashBatchContext state{core,
@@ -597,9 +600,10 @@ void ProgramImpl::prepare_graphs() {
                                                     dflash_draft_handoff->ready};
                 state.host_confidence        = dflash_draft_handoff->confidence();
                 state.ngram                  = ngram;
-                state.neural_proposal_drafts = split ? neural_draft_window : proposal_drafts;
+                state.neural_proposal_drafts = split ? neural_draft_window : proposal_of(batch);
                 state.tree                   = tree;
                 state.tree_paths             = draft_tree_paths;
+                state.tree_free              = tree_widths.free_chain;
                 state.ngram_tree             = ngram_tree;
                 return state;
             };
@@ -626,11 +630,11 @@ void ProgramImpl::prepare_graphs() {
                     execution::mtp_decode_batch(state, batch, verify_drafts,
                                                 mtp_envelopes(max_frontier), executable, phase);
                 } else {
-                    auto state = dflash_context();
+                    auto state = dflash_context(static_cast<std::uint32_t>(batch));
                     execution::dflash_decode_batch(
                         state, batch, verify_drafts,
                         dflash_envelopes(min_frontier, max_frontier,
-                                         execution_schedule.column_invariant_decode, capacity),
+                                         execution_schedule.rows_draft_alone(), capacity),
                         target_envelope(max_frontier), executable, phase);
                 }
             };
@@ -644,10 +648,10 @@ void ProgramImpl::prepare_graphs() {
                                                         mtp_envelopes(high), profile.definition,
                                                         phase);
                 } else {
-                    auto state = dflash_context();
+                    auto state = dflash_context(profile.batch_size);
                     execution::capture_dflash_decode_batch(
                         state, batch, verify_drafts,
-                        dflash_envelopes(low, high, execution_schedule.column_invariant_decode,
+                        dflash_envelopes(low, high, execution_schedule.rows_draft_alone(),
                                          capacity),
                         target_envelope(high), profile.definition, phase);
                 }

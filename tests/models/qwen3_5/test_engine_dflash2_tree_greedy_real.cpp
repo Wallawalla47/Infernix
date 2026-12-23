@@ -38,11 +38,14 @@
 // A block round (--draft-tokens auto with adaptive-dflash) verifies a width of its proposal its
 // drafts' probabilities choose; a draft copied or aligned wrongly from the block into the round's
 // width would leave the target's choice the same way, and the run must verify more than one width.
+// Where the Engine verifies free trees in the place of those chains (the NVFP4 27B), whose main chain is chosen
+// column by column like their branches, the streams must take side branches; "chains" keeps the chains there.
 // With several streams at once their rounds batch rows, which adaptive-dflash runs as plain rounds
 // of the configuration's batch length where it has one.
 //
 // Arguments: KV codec (default int8), tree table (default "16"; "auto" for automatic widths, "0"
-// runs chain rounds as the baseline, "block" block rounds), output tokens per prompt (default
+// runs chain rounds as the baseline, "block" block rounds as the Engine resolves them, "chains" block rounds
+// without trees), output tokens per prompt (default
 // 160), draft tokens K (default 7; with "block" the ceiling, 0 the Engine's), drafter (default
 // dflash2; dflash for an artifact with a DFlash drafter, whose trees take each position's 16 most
 // probable tokens; mtp, whose trees add leaves to its chain, with K at most 5), n-gram copy
@@ -83,7 +86,7 @@ INFERNIX_REAL_TEST_REPEATABLE(dflash2_tree_greedy) {
         const bool ngram_auto     = argc > 6 && std::string(argv[6]) == "auto";
         const auto ngram = argc > 6 && !ngram_auto ? static_cast<std::uint32_t>(std::stoul(argv[6])) : 0U;
         const auto streams        = argc > 7 ? static_cast<std::uint32_t>(std::stoul(argv[7])) : 1U;
-        const bool block          = table == "block";
+        const bool block          = table == "block" || table == "chains";
         // A prompt file (whole prompts, each ended by a line "<<<END>>>"; the first six are taken)
         // replaces the built-in short prompts, for example copy-heavy rewrites that run copy rounds.
         std::vector<std::string> texts{
@@ -132,6 +135,7 @@ INFERNIX_REAL_TEST_REPEATABLE(dflash2_tree_greedy) {
         options.speculative.ngram_min_match         = 12;
         if (block) {
             options.speculative.draft_tokens_auto = true;
+            options.speculative.draft_trees_off   = table == "chains";
             // The policy acts where speculation is adaptive, which not every artifact registers.
             options.fast_path_candidates = {infernix::FastPath::AdaptiveSpeculation,
                                             infernix::FastPath::AdaptiveDFlash};
@@ -151,7 +155,8 @@ INFERNIX_REAL_TEST_REPEATABLE(dflash2_tree_greedy) {
         const bool tree =
             options.speculative.draft_tree_auto || options.speculative.draft_tree_nodes[0] != 0;
 
-        std::uint64_t rounds = 0, side_rounds = 0, side_drafts = 0, positions = 0, copy_rounds = 0;
+        std::uint64_t rounds = 0, side_rounds = 0, side_drafts = 0, positions = 0, copy_rounds = 0, tree_rounds = 0;
+        bool free_trees = false; // the Engine's automatic lengths verify trees
         std::vector<std::uint64_t> by_length;
         std::vector<std::vector<infernix::TokenId>> prompts;
         std::vector<infernix::GenerationResult> results;
@@ -163,6 +168,7 @@ INFERNIX_REAL_TEST_REPEATABLE(dflash2_tree_greedy) {
                           << resolved.ngram_min_match << '\n';
                 require(!resolved.ngram_draft_tokens_auto, "the automatic ngram window was not resolved");
             }
+            free_trees = block && engine.options().speculative.draft_tree_auto;
             // Every stream is submitted at once; the Engine decodes `streams` of them together.
             std::vector<infernix::GenerationHandle> handles;
             for (const std::string& text : texts) {
@@ -179,6 +185,7 @@ INFERNIX_REAL_TEST_REPEATABLE(dflash2_tree_greedy) {
             for (std::size_t k = 0; k < result.speculative.rounds_by_draft_length.size(); ++k) {
                 by_length[k] += result.speculative.rounds_by_draft_length[k];
             }
+            tree_rounds += result.speculative.tree_rounds;
             side_rounds += result.speculative.tree_side_rounds;
             side_drafts += result.speculative.tree_side_accepted_tokens;
         }
@@ -220,7 +227,13 @@ INFERNIX_REAL_TEST_REPEATABLE(dflash2_tree_greedy) {
             std::cout << "rounds verifying 1..N drafts:";
             for (const std::uint64_t n : by_length) { std::cout << ' ' << n; }
             std::cout << '\n';
-            require(widths > 1, "the block rounds verified a single width");
+            if (free_trees) {
+                std::cout << "tree rounds " << tree_rounds << ", " << side_rounds << " of them on a side branch\n";
+                require(tree_rounds != 0 && side_rounds != 0, "automatic lengths took no side branch of their trees");
+            } else {
+                require(widths > 1, "the block rounds verified a single width");
+                require(tree_rounds == 0, "a chain round verified a tree");
+            }
         }
 
         // The oracle: one scoring pass over each prompt and its committed stream gives every

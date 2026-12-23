@@ -98,14 +98,25 @@ struct TreeWidthPlan {
     std::array<std::uint32_t, kMaximumConcurrency> fixed{};
     std::vector<std::uint32_t> automatic; // ascending; empty outside automatic mode
     std::uint32_t automatic_max_batch = 0;
+    // The automatic trees are free ones (ops::SpeculativeTreeShape::free_chain) over the drafter's whole block: adaptive-dflash's
+    // rounds of up to automatic_max_batch rows verify them in place of its chains, the wider ones below long_context (DFlashTrees).
+    bool free_chain            = false;
+    std::uint32_t long_context = 0;
+    // Free trees of rounds of more rows, over the batch length's proposal; 0: chains.
+    std::uint32_t batch_columns = 0;
+
+    [[nodiscard]] std::uint32_t free_columns(std::uint32_t batch_size, std::uint32_t context) const noexcept {
+        if (batch_size > automatic_max_batch) { return batch_columns; }
+        return context < long_context ? automatic.back() : automatic.front();
+    }
 
     [[nodiscard]] bool automatic_mode() const noexcept { return !automatic.empty(); }
 
     // Whether an all-neural round of batch_size rows may verify a tree of `columns` columns.
     [[nodiscard]] bool tree(std::uint32_t batch_size, std::uint32_t columns) const noexcept {
         if (automatic_mode()) {
-            return batch_size <= automatic_max_batch &&
-                   std::find(automatic.begin(), automatic.end(), columns) != automatic.end();
+            if (batch_size > automatic_max_batch) { return columns != 0 && columns == batch_columns; }
+            return std::find(automatic.begin(), automatic.end(), columns) != automatic.end();
         }
         return columns != 0 && fixed[batch_size - 1U] == columns;
     }
@@ -118,6 +129,7 @@ struct TreeWidthPlan {
     // Every tree width some batch size may verify, ascending.
     [[nodiscard]] std::vector<std::uint32_t> widths() const {
         std::vector<std::uint32_t> out = automatic;
+        if (batch_columns != 0 && std::find(out.begin(), out.end(), batch_columns) == out.end()) { out.push_back(batch_columns); }
         for (const std::uint32_t columns : fixed) {
             if (columns != 0 && std::find(out.begin(), out.end(), columns) == out.end()) {
                 out.push_back(columns);

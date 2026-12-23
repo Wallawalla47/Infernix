@@ -888,6 +888,16 @@ std::uint32_t dflash_batch_drafts(const FastPathConfiguration& configuration, Sp
     return 0;
 }
 
+DFlashTrees dflash_trees(const FastPathConfiguration& configuration, SpeculativeBackend backend) noexcept {
+    // Measured 2026-12-22 (RTX 5090, INT8 KV, NVIDIA's NVFP4-QAD 27B, servers against the chains): with one request a 16-column tree
+    // brought 3.5 to 4.0 tokens a round of prose and conversation against 2.7 to 3.3, for 6 % more round time, and a chain's 13 on JSON;
+    // with two, 12.1 against 7.7 on JSON for 22 %; with four, 29 % more tokens for 32 % more time.
+    if (nvfp4_27b(configuration) && backend == SpeculativeBackend::DFlash2) {
+        return {.columns = 16, .long_columns = 8, .long_context = 65536, .rows = 2, .batch_columns = 8};
+    }
+    return {};
+}
+
 NgramSettings auto_ngram_settings(const FastPathConfiguration& configuration, SpeculativeBackend backend,
                                   bool adaptive_drafts) noexcept {
     // Measured 2026-10-22 (RTX 5090, INT8 KV; 24 repository files rewritten with one identifier

@@ -25,13 +25,13 @@ std::vector<std::uint32_t> dflash_policy_widths(std::uint32_t drafts, bool batch
 }
 
 DFlashWidthPolicy::DFlashWidthPolicy(std::uint32_t ceiling, std::uint32_t max_batch, DFlashWidthCosts costs,
-                                     bool batches, bool zero_drafts)
+                                     bool batches, bool zero_drafts, bool coarse_rows)
     : ceiling_(ceiling), max_batch_(max_batch), costs_(costs) {
     if (ceiling == 0 || max_batch == 0 || max_batch > kMaximumConcurrency || !(costs.proposal >= 0.0) ||
         !(costs.per_draft > 0.0) || !(costs.per_draft_wide > 0.0)) {
         throw std::invalid_argument("DFlash width policy dimensions are outside their domain");
     }
-    row_widths_   = dflash_policy_widths(ceiling, false, zero_drafts);
+    row_widths_   = dflash_policy_widths(ceiling, coarse_rows, zero_drafts);
     if (batches) { batch_widths_ = dflash_policy_widths(ceiling, true, zero_drafts); }
     pooled_.reset();
 }

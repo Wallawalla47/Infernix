@@ -372,7 +372,7 @@ void build_dflash2_tree(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
     const SelectorOperand extents(work, into->proposal_extents.slice(0, row, batch), stream);
     const SelectorOperand valid(work, into->target_valid_columns.slice(0, row, batch), stream);
     const ops::SpeculativeTreeShape shape{into->draft_tokens.ne[0] + 1, k, static_cast<std::int32_t>(state.tree_paths),
-                                          state.execution.execution_schedule.univer_trees};
+                                          !state.tree_free && state.execution.execution_schedule.univer_trees, state.tree_free};
     Tensor drafts_view            = drafts.view;
     Tensor column_candidates_view = column_candidates.view;
     Tensor proposal_q_view        = proposal_q.view;
@@ -731,7 +731,8 @@ void propose_dflash_tree(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& 
     const SelectorOperand valid_columns(work, into->target_valid_columns.slice(0, row, batch_size), stream);
     const ops::SpeculativeTreeShape shape{into->draft_tokens.ne[0] + 1, steps,
                                           static_cast<std::int32_t>(state.tree_paths),
-                                          state.execution.execution_schedule.univer_trees};
+                                          !state.tree_free && state.execution.execution_schedule.univer_trees,
+                                          state.tree_free};
     Tensor drafts_view            = drafts.view;
     Tensor column_candidates_view = column_candidates.view;
     Tensor proposal_q_view        = proposal_q.view;
@@ -953,12 +954,11 @@ void propose_dflash_rows(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& 
     }
 }
 
-// Whether a batch's drafter calls run one row at a time: on the exact route (the column-invariant
-// decode schedule), so that each row's drafts, which a sampled request accepts or rejects against,
-// do not depend on the batch's other rows. Every drafter call then has one row, whose width the
-// options fix, and every attention call reads only that row's context.
+// Whether a batch's drafter calls run one row at a time (ExecutionSchedule::rows_draft_alone). Every
+// drafter call then has one row, whose width the options fix, and every attention call reads only
+// that row's context.
 template <class Context> bool rows_draft_alone(const Context& state) {
-    return state.execution.execution_schedule.column_invariant_decode;
+    return state.execution.execution_schedule.rows_draft_alone();
 }
 
 // `confidence` (FP32 [k,B], an adaptive-dflash proposal; nullptr otherwise) receives each draft's
@@ -1129,10 +1129,10 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             // A tree round drafts its main chain at the drafter's width and verifies every tree
             // node.
             const bool tree_round = state.tree;
-            if (proposal_k == 0 || proposal_k > kDFlashDecodeMaximumDrafts || proposal_k > k ||
+            if (proposal_k == 0 || proposal_k > kDFlashDecodeMaximumDrafts || (proposal_k > k && !(tree_round && state.tree_free)) ||
                 (!state.ngram && !tree_round && proposal_k != k) ||
                 (tree_round &&
-                 (state.ngram || width > ops::kSpeculativeTreeMaxNodes || k < proposal_k + 1U))) {
+                 (state.ngram || width > ops::kSpeculativeTreeMaxNodes || (!state.tree_free && k < proposal_k + 1U)))) {
                 throw std::logic_error("neural proposal is outside its supported frame");
             }
             // The drafter always runs at its own width. A neural round verifies at that width; a
