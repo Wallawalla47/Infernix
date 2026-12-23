@@ -389,6 +389,47 @@ void test_a_load_is_not_a_pending_switch() {
     fs::remove_all(data, ignored);
 }
 
+// IC-D22: of an attached server's requests, Usage counts those the launcher sent it, once: not those it served before
+// the attach (also not again after a restart of the launcher), nor those that reach it directly.
+void test_usage_of_an_attached_server() {
+    const fs::path data = fresh_dir("infernix-launcher-service-usage");
+    {
+        StandIn server;
+        server.add_row(nullptr);
+        server.add_row("launcher-1"); // an earlier launcher session's, whose ids started at 1 as well
+        server.add_row("launcher-2");
+        const auto counted = [](const Service& service) {
+            Json total = {{"requests", 0}, {"prompt_tokens", 0}, {"clients", Json::array()}};
+            for (const Json& row : service.get("/launcher/api/usage").body["rows"]) {
+                total["requests"]      = total["requests"].get<int>() + row["requests"].get<int>();
+                total["prompt_tokens"] = total["prompt_tokens"].get<int>() + row["prompt_tokens"].get<int>();
+                total["clients"].push_back(row["client"]);
+            }
+            return total;
+        };
+        {
+            Service service(data, Json::object());
+            check(attach(service, server) && server.read_again(), "the launcher attaches and reads the server's rows");
+            check(counted(service)["requests"] == 0, "IC-D22: requests served before the attach are not counted, got " +
+                                                         counted(service).dump());
+            const Json chat = {{"model", StandIn::kModel}, {"messages", Json::array()}};
+            check(service.post("/v1/chat/completions", chat).status == 200, "a request through the launcher is served");
+            check(service.post("/v1/chat/completions", chat).status == 200, "...and a second");
+            server.add_row(nullptr);     // one that went to the server directly
+            server.add_row("launcher-9"); // and one of another launcher
+            check(server.read_again(), "the rows are read");
+            const Json after = counted(service);
+            check(after["requests"] == 2 && after["prompt_tokens"] == 20, "the launcher's own requests count once each, got " + after.dump());
+            check(after["clients"] == Json::array({"127.0.0.1"}), "...for the client that sent them");
+        }
+        Service again(data, Json::object());
+        check(attach(again, server) && server.read_again(), "a new launcher attaches to the same server");
+        check(counted(again)["requests"] == 2, "IC-D22: nothing is counted a second time, got " + counted(again).dump());
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 } // namespace
 
 int main() {
@@ -397,6 +438,7 @@ int main() {
         {"changes", test_changes_keep_the_other_parameters},
         {"new configuration", test_new_configuration_from_the_defaults},
         {"loading", test_a_load_is_not_a_pending_switch},
+        {"usage", test_usage_of_an_attached_server},
     };
     for (const auto& [name, test] : tests) {
         try {

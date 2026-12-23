@@ -937,12 +937,19 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
             prior_entry != attach_entries_.end() ? std::optional<Json>(prior_entry->second) : std::nullopt;
         attach_specs_[spec.model_key]   = spec;
         attach_entries_[spec.model_key] = entry;
+        std::uint64_t first_activity = 0;
+        {
+            std::lock_guard activity(activity_mutex_);
+            first_activity = next_activity_;
+        }
         if (!router_->request_load_if_idle(spec.model_key)) {
             if (kept_spec) { attach_specs_[spec.model_key] = *kept_spec; } else { attach_specs_.erase(spec.model_key); }
             if (kept_entry) { attach_entries_[spec.model_key] = *kept_entry; } else { attach_entries_.erase(spec.model_key); }
             throw std::invalid_argument("a model was loaded while the launcher probed " + where +
                                         ": unload it first; the launcher attaches only while it runs no model of its own");
         }
+        std::lock_guard activity(activity_mutex_);
+        attached_from_activity_ = first_activity;
     }
     event("info", "model", "attach to the infernix-serve on " + where + " (" + alias + ") requested from the launcher",
           {{"model_key", spec.model_key}, {"port", port}});

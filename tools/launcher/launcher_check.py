@@ -1385,6 +1385,8 @@ def attach(launcher: Launcher, port: int, data: Path) -> None:
             call(port, "POST", f"{api}/unload", {})
             wait_for(lambda: instance(port)["state"] in ("idle", "failed"), 30)
         with section("attach: attached"):
+            for _ in range(3):  # served before the attach: not the launcher's
+                call(free, "POST", "/v1/chat/completions", chat("outside-model", 8))
             status, body = call(port, "POST", f"{api}/attach", {"port": free, "log_file": str(outside_log)})
             now = wait_for(lambda: (lambda i: i if i["state"] == "ready" else None)(instance(port)), 40, 0.2) or {}
             check("attach: the outside server is attached and ready",
@@ -1402,6 +1404,15 @@ def attach(launcher: Launcher, port: int, data: Path) -> None:
             routed = [a.get("routed_by") for a in activity(port)]
             check("attach: a request naming no model is served by it", status == 200 and "attached" in routed,
                   f"{status} {routed[:4]}")
+
+            def counted() -> int:
+                rows = call(port, "GET", f"{api}/usage")[1]["rows"]
+                return sum(row["requests"] for row in rows if row["config_id"] == f"attached:{free}")
+
+            wait_for(lambda: counted() >= 2, 10, 0.3)
+            time.sleep(1.5)  # another reading of its rows
+            check("attach: Usage counts the two requests of the launcher, not the three before the attach",
+                  counted() == 2, str(counted()))
             metrics = wait_for(lambda: (lambda m: m if isinstance(m, dict) and m.get("live") else None)(
                 call(port, "GET", f"{api}/metrics")[1]), 10, 0.3)
             check("attach: its metrics reach the dashboard", bool(metrics))

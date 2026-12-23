@@ -343,6 +343,8 @@ private:
     mutable std::mutex activity_mutex_;
     std::deque<ProxyRecord> activity_;
     std::uint64_t next_activity_ = 1;
+    // The first activity id that a request of the current attachment can have (attach_server).
+    std::uint64_t attached_from_activity_ = 1;
     // The server's request rows already counted in the usage book ("<instance>:<id>").
     std::set<std::string> counted_rows_;
     std::deque<std::string> counted_order_;

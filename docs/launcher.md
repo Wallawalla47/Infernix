@@ -653,7 +653,8 @@ tool has one generation per round). For days saved before 2026-12-04, which kept
 is estimated as the output tokens less one per request. The figures are the server's own for each request, matched to the
 launcher's record by its request label, and are kept in `infernix-launcher-usage.json` (written at
 most every 30 seconds and when the launcher stops). Requests a server ended before they reached its
-records (a crash) are not counted.
+records (a crash) are not counted. Of an [attached server](#attach-to-a-running-server) only the requests that
+came through the launcher count, not those it served before or answers directly.
 
 ## Updates
 
