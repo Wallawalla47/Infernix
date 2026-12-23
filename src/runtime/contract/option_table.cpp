@@ -164,9 +164,8 @@ constexpr std::array kRules = {
     OptionRule{"--kv-dtype", kAll, 0, "", nullptr},
     OptionRule{"--logits-dtype", kAll, 0, "", nullptr},
     OptionRule{"--lossless", kAll, 0, "", nullptr},
-    OptionRule{"--a8-activations", kAll & ~kMuse, kMuse,
-               "selects 8-bit activations, which this checkpoint's fixed arithmetic does not take",
-               [](const EngineOptions& o) { return o.a8_activations; }},
+    // Muse Glimmer: of an artifact with 8-bit weights (normalize_muse_glimmer_options).
+    OptionRule{"--a8-activations", kAll, 0, "", nullptr},
     OptionRule{"--chat-template", kAll, 0, "", nullptr},
     // The Qwen4 family runs its decode rounds as CUDA graphs (validate_engine_options).
     OptionRule{"--no-cuda-graph", kAll & ~kQwen4Models, 0, "", nullptr},

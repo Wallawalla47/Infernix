@@ -16,7 +16,6 @@ constexpr auto kH = static_cast<std::uint64_t>(kTargetHiddenSize);
 constexpr auto kQ = static_cast<std::uint64_t>(kDraftQWidth);
 constexpr auto kKv = static_cast<std::uint64_t>(kDraftKvWidth);
 constexpr auto kI = static_cast<std::uint64_t>(kTargetIntermediate);
-constexpr std::string_view kTargetRevision = "10be8b0abc62ea899ac715f7d9ad29517b203604";
 constexpr std::string_view kTargetRepo = "meta-models/Muse-Glimmer-1.5-30B-NVFP4";
 constexpr std::string_view kPinnedShard = "model-00001-of-00005.safetensors";
 constexpr std::string_view kShardHash = "577b775ce43d7b3d25bc5e4ee0e7d816ec7ad5c0c9228e1381c6c8bb4c426ebc";
@@ -63,25 +62,37 @@ void matches(const Json& actual, const Json& expected, std::string_view name, bo
 }
 
 // `companion`: an artifact of the drafter alone, or the target's own with a dflash2 component.
+// By the target's own word: its whole config is checked where the text is bound.
+bool nvfp4_target(const Directory& target) {
+    return field(target.component("text").config, "weight_precision") == "nvfp4_modelopt";
+}
+
 void check_config(const Directory& companion, const Directory& target) {
     const auto& child = companion.component("dflash2");
     const auto& parent = target.component("text");
     if ((companion.companion ? companion.components.size() != 1 : !holds_target_components(companion)) || child.target != "text" ||
         child.proposal || !child.resources.empty() || !holds_target_components(target) ||
         parent.target || parent.proposal) {
-        throw ArtifactError("Muse DFlash2 requires a companion paired with an NVFP4 target artifact");
+        throw ArtifactError("Muse DFlash2 requires a companion paired with a Muse Glimmer 1.5 target artifact");
+    }
+    const bool nvfp4 = nvfp4_target(target);
+    if (!nvfp4 && companion.companion) {
+        throw ArtifactError("Muse DFlash2: an artifact with 8-bit text takes the drafter converted with it (--components "
+                            "text,dflash2), not a companion file, which is paired with the NVFP4 text");
     }
     const Json target_config = {
         {"architectures", {"MuseGlimmerForConditionalGeneration"}}, {"model_type", "muse_glimmer_text"},
-        {"schema_version", 1}, {"source_revision", kTargetRevision}, {"weight_precision", "nvfp4_modelopt"},
-        {"hidden_size", kH}, {"num_hidden_layers", kTargetLayers}, {"vocab_size", kTargetVocabSize},
+        {"schema_version", 1}, {"source_revision", nvfp4 ? kNvfp4Revision : kBf16Revision},
+        {"weight_precision", nvfp4 ? "nvfp4_modelopt" : "q8_g128_fp16"}, {"hidden_size", kH}, {"num_hidden_layers", kTargetLayers}, {"vocab_size", kTargetVocabSize},
     };
     matches(parent.config, target_config, "target", false);
     const Json shard = {{"size", kShardBytes}, {"sha256", kShardHash}};
-    const auto& target_source = field(field(target.provenance, "sources"), "base");
-    matches(target_source, {{"repository", kTargetRepo}, {"revision", kTargetRevision}, {"source_kv_quant_algo", nullptr}},
-            "target provenance", false);
-    matches(field(field(target_source, "files"), kPinnedShard), shard, "target source shard");
+    if (nvfp4) {
+        const auto& target_source = field(field(target.provenance, "sources"), "base");
+        matches(target_source, {{"repository", kTargetRepo}, {"revision", kNvfp4Revision}, {"source_kv_quant_algo", nullptr}},
+                "target provenance", false);
+        matches(field(field(target_source, "files"), kPinnedShard), shard, "target source shard");
+    }
 
     auto shard_desc = shard;
     shard_desc["name"] = kPinnedShard;
@@ -92,13 +103,13 @@ void check_config(const Directory& companion, const Directory& target) {
     };
     const Json descriptor = {
         {"scheme", "infernix.muse-glimmer.external-weights.v1"}, {"architectures", target_config["architectures"]},
-        {"model_type", "muse_glimmer_text"}, {"repository", kTargetRepo}, {"source_revision", kTargetRevision},
+        {"model_type", "muse_glimmer_text"}, {"repository", kTargetRepo}, {"source_revision", kNvfp4Revision},
         {"weight_precision", "nvfp4_modelopt"}, {"source_shard", shard_desc},
         {"bindings", {{"text/token_embedding", external("model.language_model.embed_tokens")},
                       {"text/output_head", external("lm_head")}}},
     };
     // The descriptor and digest are both pinned. Never accept a supplied digest for a changed descriptor.
-    const Json geometry = {
+    Json geometry = {
         {"architectures", {"DFlash2DraftModel"}}, {"model_type", "muse_glimmer_dflash2"},
         {"weight_precision", "nvfp4_modelopt"}, {"schema_version", 1}, {"source_revision", kDraftSourceRevision},
         {"causal", false}, {"feature_tap", "layer_output"}, {"hidden_size", kH}, {"intermediate_size", kI},
@@ -113,8 +124,9 @@ void check_config(const Directory& companion, const Directory& target) {
                           {"selector_top_k", kDraftSelectorTopK}, {"final_logit_softcapping", 0.0},
                           {"selector_softcap_mode", "before_correction"}}},
         {"target_config", target_config},
-        {"external_weight_lineage", {{"sha256", kLineageHash}, {"descriptor", descriptor}}},
     };
+    // The drafter beside 8-bit text borrows the embedding and head of its own file, so it names no source for them.
+    if (nvfp4) { geometry["external_weight_lineage"] = {{"sha256", kLineageHash}, {"descriptor", descriptor}}; }
     matches(child.config, geometry, "companion");
     // Native KV is always BF16, both planes. No additional compact-KV or calibration overrides are allowed.
     const auto& provenance = field(field(companion.provenance, "sources"), "dflash2");
@@ -129,11 +141,11 @@ std::uint64_t elements(const Shape& shape) {
     return count;
 }
 
-void validate_use(const Directory& directory, const std::string& name, const std::string& input) {
+void validate_use(const Directory& directory, const std::string& name, const std::string& input, ActivationPolicy policy) {
     const auto it = directory.uses.find({name, input});
-    if (it == directory.uses.end() || it->second.activation_policy != ActivationPolicy::A16Only ||
+    if (it == directory.uses.end() || it->second.activation_policy != policy ||
         !it->second.auxiliaries.empty()) {
-        throw ArtifactError(name + "@" + input + ": Muse DFlash2 requires uncalibrated A16Only");
+        throw ArtifactError(name + "@" + input + ": Muse DFlash2 requires an uncalibrated " + (policy == ActivationPolicy::A16Only ? "A16Only" : "AllowA8") + " Use");
     }
 }
 
@@ -142,13 +154,14 @@ public:
     explicit Inspection(const Directory& d) : d_(d) {}
 
     ParameterReference whole(std::string name, Shape shape, std::string input = {},
-                             QType format = QType::BF16, QuantLayout layout = QuantLayout::Contiguous) {
+                             QType format = QType::BF16, QuantLayout layout = QuantLayout::Contiguous,
+                             ActivationPolicy policy = ActivationPolicy::A16Only) {
         const auto& b = binding(name);
         if (!b.whole_object) { throw ArtifactError(name + ": expected whole native object"); }
         const auto id = b.parts.front().object;
         parent(id, shape, name, format, layout);
         check_part(b, id, 0, elements(shape), name);
-        return finish(std::move(name), std::move(shape), b, input);
+        return finish(std::move(name), std::move(shape), b, input, policy);
     }
 
     ParameterReference packed(std::string name, Shape shape, std::string input) {
@@ -173,8 +186,8 @@ public:
         return finish(std::move(name), {end - first, kH}, b, input);
     }
 
-    void uses(const std::string& name, const std::string& input) {
-        validate_use(d_, name, input);
+    void uses(const std::string& name, const std::string& input, ActivationPolicy policy = ActivationPolicy::A16Only) {
+        validate_use(d_, name, input, policy);
         ++uses_;
     }
 
@@ -219,8 +232,9 @@ private:
         }
     }
 
-    ParameterReference finish(std::string name, Shape shape, const Binding& b, const std::string& input) {
-        if (!input.empty()) { uses(name, input); }
+    ParameterReference finish(std::string name, Shape shape, const Binding& b, const std::string& input,
+                              ActivationPolicy policy = ActivationPolicy::A16Only) {
+        if (!input.empty()) { uses(name, input, policy); }
         ++bindings_;
         return {std::move(name), std::move(shape), b, Residency::Device};
     }
@@ -231,11 +245,14 @@ DraftParameters inspect_dflash2(const artifact::Directory& companion, const arti
     check_config(companion, target);
     Inspection c(companion), t(target);
     DraftParameters out;
-    out.target_embedding = t.whole("text/token_embedding", {kTargetVocabSize, kH}, "",
-                                   QType::NVFP4_MUL, QuantLayout::Rg16);
+    const bool nvfp4 = nvfp4_target(target);
+    const auto head_policy = nvfp4 ? ActivationPolicy::A16Only : ActivationPolicy::AllowA8; // the target's own Use's
+    out.target_embedding = t.whole("text/token_embedding", {kTargetVocabSize, kH}, "", nvfp4 ? QType::NVFP4_MUL : QType::BF16,
+                                   nvfp4 ? QuantLayout::Rg16 : QuantLayout::Contiguous);
     out.target_head = t.whole("text/output_head", {kTargetVocabSize, kH}, "text/final_hidden",
-                              QType::NVFP4_MUL, QuantLayout::Rg16);
-    c.uses("text/output_head", "dflash2/final_hidden");
+                              nvfp4 ? QType::NVFP4_MUL : QType::Q8_G128_FP16, nvfp4 ? QuantLayout::Rg16 : QuantLayout::RowSplit,
+                              head_policy);
+    c.uses("text/output_head", "dflash2/final_hidden", head_policy);
     out.feature_projection = c.packed("dflash2/feature_projection", {kH, kDraftFeatureWidth}, "dflash2/target_features");
     out.context_norm = c.whole("dflash2/context_norm", {kH});
     out.final_norm = c.whole("dflash2/final_norm", {kH});

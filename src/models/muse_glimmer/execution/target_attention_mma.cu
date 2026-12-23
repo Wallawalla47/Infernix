@@ -24,6 +24,7 @@
 #include "ops/common/warp.cuh"
 #include "ops/inkling2/kv_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_column_encode.cuh"
+#include "ops/linear/q8_g128/q8_g128_encode.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -398,10 +399,13 @@ __device__ __forceinline__ std::uint32_t output_pair(const Args& a, int row, int
 // issued together, and the call's words (which no kernel of it writes) are read before the wait. The folds are the ones an unsplit
 // CTA does in registers, in the same order.
 constexpr int kCombineHeads = 4, kAhead = 16;
-struct OutputTerms { // TargetAttentionCall::terms
+struct OutputTerms { // TargetAttentionCall::terms, or its `fixed`
     ops::detail::Nvfp4ColumnTerms to;
     float scale;
     bool tiled;
+    ops::Q8G128Planes fixed;
+    bool eight_bits; // of `fixed`
+    [[nodiscard]] bool any() const { return scale != 0.F || fixed.high != nullptr; }
 };
 template <bool Rotated, bool Nodes>
 __global__ void __launch_bounds__(kCombineHeads * 32, 4) combine_kernel(Args a, OutputTerms terms) {
@@ -464,6 +468,12 @@ __global__ void __launch_bounds__(kCombineHeads * 32, 4) combine_kernel(Args a, 
     const uint2 values = a.gate == nullptr ? make_uint2(pack_bf16x2(y[0], y[1]), pack_bf16x2(y[2], y[3]))
                                            : make_uint2(gated_pair(y[0], y[1], gate[0], gate[1]), gated_pair(y[2], y[3], gate[2], gate[3]));
     *target            = values;
+    if (terms.fixed.high != nullptr) { // a head's values are one group, a warp's
+        static_assert(kD == ops::detail::kQ8G128Group);
+        terms.eight_bits ? ops::detail::q8_g128_encode_group<1>(values, row, head, kHeads * kD, terms.fixed)
+                         : ops::detail::q8_g128_encode_group<2>(values, row, head, kHeads * kD, terms.fixed);
+        return;
+    }
     if (terms.scale == 0.F) { return; }
     ops::detail::store_nvfp4_column_quad<kHeads * kD, ops::detail::kNvfp4ColumnTerms>(terms.to, terms.tiled, row, column, values, terms.scale);
     if (column == 0) { terms.to.inverse[row] = ops::detail::inverse_power_of_two(terms.scale); }
@@ -1053,7 +1063,11 @@ bool target_attention(const TargetAttentionCall& call, void* scratch, std::size_
         (call.ring && (!call.window || (!call.trial_k && call.rows > call.ring_slots - kTargetWindow + 1)))) {
         throw std::invalid_argument("Muse target attention: invalid operands or extent");
     }
-    const OutputTerms terms{call.terms, call.terms_scale, call.terms_tiled};
+    const OutputTerms terms{call.terms, call.terms_scale, call.terms_tiled, call.fixed, call.fixed_input == ops::Q8G128Input::Bits8};
+    if (call.fixed.high != nullptr && (call.terms_scale != 0.F || !call.fixed.scales || terms.eight_bits == (call.fixed.low != nullptr) ||
+                                       static_cast<std::uint32_t>(call.fixed.stride) < call.batch * call.rows)) {
+        throw std::invalid_argument("Muse target attention: no planes for the fixed-point output");
+    }
     if (call.terms_scale != 0.F && (!(call.terms_scale > 0.F) || !call.terms.codes || !call.terms.scales || !call.terms.inverse)) {
         throw std::invalid_argument("Muse target attention: no planes for the encoded output");
     }
@@ -1077,7 +1091,7 @@ bool target_attention(const TargetAttentionCall& call, void* scratch, std::size_
         const dim3 grid(static_cast<unsigned>(args.splits + kBlockTokens), kKvHeads, static_cast<unsigned>(blocks));
         CUDA_CHECK(pdl::launch_consumer({grid, dim3(kThreads), kNodeSharedBytes, stream}, nodes_kernel(call.codec), args));
         launch_combine<true>(args, terms, ops::inkling2::detail::rotated(call.codec), blocks * kBlockTokens, stream);
-        return terms.scale != 0.F;
+        return terms.any();
     }
     const int first  = static_cast<int>(call.first), rows = static_cast<int>(call.rows);
     const int batch  = static_cast<int>(call.batch);
@@ -1134,7 +1148,7 @@ bool target_attention(const TargetAttentionCall& call, void* scratch, std::size_
         part.partials      = static_cast<float*>(scratch);
         launch(part, to - from, row(to) - row(from));
     }
-    return terms.scale != 0.F && splits > 1;
+    return terms.any() && splits > 1;
 }
 
 } // namespace infernix::models::muse_glimmer

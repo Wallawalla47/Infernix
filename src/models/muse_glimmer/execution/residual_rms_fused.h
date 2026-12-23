@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 #include "infernix/ops/direction_cut.h"
+#include "infernix/ops/q8_g128.h"
 #include "models/muse_glimmer/geometry.h"
 #include "ops/linear/nvfp4/nvfp4_column_terms.h"
 
@@ -15,7 +16,7 @@ enum class Route : std::uint8_t { Fused, ShapeFallback, DeviceFallback };
 inline constexpr std::int32_t kMaxRows = static_cast<std::int32_t>(kTargetWindow);
 inline constexpr float kPostEps = 1e-8F, kNextEps = 1e-5F;
 
-// `next` as the activations of the NVFP4 projection that reads it, written beside its values: the bits of the encoder that
+// `next` as the activations of the projection that reads it, written beside its values: the bits of the encoder that
 // projection would launch.
 struct NextPlanes {
     enum class Form : std::uint8_t {
@@ -23,10 +24,13 @@ struct NextPlanes {
         Terms,      // ops::detail::encode_nvfp4_column_terms, every column under its own scale, row-major
         TiledTerms, // the same in kNvfp4ColumnTermsTiled; the last tile's padding is left as it was, which no stored output reads
         Codes,      // a calibrated matrix's 4-bit activations, row-major (ops::detail::launch_nvfp4_a4_quantize, reciprocal)
+        Fixed16,    // an 8-bit matrix's fixed-point ones, ops::q8_g128_encode with Bits16
+        Fixed8,     // and with Bits8
     } form = Form::None;
     ops::detail::Nvfp4ColumnTerms terms;
     ops::detail::Nvfp4A4Workspace codes;
     float divisor = 0.F; // of `codes`: the matrix's Weight::input_scale_divisor
+    ops::Q8G128Planes fixed;
 };
 
 struct Receipt {

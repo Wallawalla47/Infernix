@@ -28,7 +28,7 @@ void check(bool value, std::string_view label) {
 }
 
 Json fixture() {
-    constexpr auto path = INFERNIX_SOURCE_DIR "/tests/fixtures/muse_glimmer/text_config_bf16.json";
+    constexpr auto path = INFERNIX_SOURCE_DIR "/tests/fixtures/muse_glimmer/text_config.json";
     std::ifstream in(path, std::ios::binary);
     if (!in) { throw std::runtime_error(std::string("cannot read ") + path); }
     const std::string bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
@@ -63,7 +63,7 @@ int main() {
         Directory base;
         base.components["text"].config = fixture();
         const auto text = parse_text_config(base);
-        check(text.weight_precision == WeightPrecision::Bf16, "exact BF16 reference");
+        check(text.weight_precision == WeightPrecision::Q8G128, "8-bit text from the exact BF16 release");
         auto quantized = base;
         auto& quantized_config = quantized.components.at("text").config;
         quantized_config["weight_precision"] = "nvfp4_modelopt";
@@ -74,7 +74,8 @@ int main() {
               "the two exact source packages share geometry and score scaling");
         rejected(base, [](Json& c) { c["source_revision"] = kNvfp4Revision; }, "source_revision");
         rejected(quantized, [](Json& c) { c["source_revision"] = kBf16Revision; }, "source_revision");
-        rejected(quantized, [](Json& c) { c["weight_precision"] = "bf16"; }, "source_revision");
+        rejected(quantized, [](Json& c) { c["weight_precision"] = "q8_g128_fp16"; }, "source_revision");
+        rejected(base, [](Json& c) { c["weight_precision"] = "bf16"; }, "muse_glimmer_1_5_int8");
         rejected(quantized, [](Json& c) { c["weight_precision"] = 4; }, "weight_precision");
         check(text.layers.size() == 52, "52 layers");
         unsigned local = 0, global = 0;

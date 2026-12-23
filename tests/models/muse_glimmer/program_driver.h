@@ -17,6 +17,13 @@
 
 namespace infernix::models::muse_glimmer::testing {
 
+// `spec` for the trunk's artifact: with 8-bit weights the 4-bit activations of the NVFP4 ones do not apply.
+inline ProgramSpec fitted(const TextTrunk& trunk, ProgramSpec spec) {
+    spec.weights = trunk.weights();
+    if (spec.weights == WeightPrecision::Q8G128) { spec.terms = spec.head_terms = false; }
+    return spec;
+}
+
 struct Request {
     std::vector<TokenId> ids;
     std::uint32_t tokens = 0; // to generate

@@ -86,6 +86,13 @@ __global__ void embedding_kernel(const int* ids, const std::uint8_t* codes, Bf* 
     }
 }
 
+__global__ void bf16_embedding_kernel(const int* ids, const Bf* table, Bf* out, int width) {
+    const int t = blockIdx.x, row = ids[t];
+    for (int i = threadIdx.x * 8; i < width; i += blockDim.x * 8) {
+        ops::store_vec(out + static_cast<std::size_t>(t) * width + i, ops::load_vec<uint4>(table + static_cast<std::size_t>(row) * width + i));
+    }
+}
+
 __global__ void rms_kernel(const Bf* x, Bf* out, int width, float eps) {
     const auto at = static_cast<std::size_t>(blockIdx.x) * width;
     float sum = 0;
@@ -360,6 +367,11 @@ float projection_bound(const Weight& w, int first, int rows, const Tensor& gain,
 }
 
 void embedding(const int* ids, const Weight& w, Tensor& result, cudaStream_t stream) {
+    if (w.qtype == QType::BF16) {
+        bf16_embedding_kernel<<<result.ne[1], threads, 0, stream>>>(ids, static_cast<const Bf*>(w.qdata), out(result), w.k);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     embedding_kernel<<<result.ne[1], threads, 0, stream>>>(
         ids, static_cast<const std::uint8_t*>(w.qdata), out(result), w.k, w.weight_multiplier);
     CUDA_CHECK(cudaGetLastError());

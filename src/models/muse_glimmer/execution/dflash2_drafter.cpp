@@ -13,6 +13,7 @@
 #include "infernix/ops/rmsnorm.h"
 #include "infernix/ops/rope.h"
 #include "infernix/ops/screened_head.h"
+#include "infernix/ops/q8_g128.h"
 #include "models/muse_glimmer/execution/text_kernels.h"
 
 #include <algorithm>
@@ -78,7 +79,7 @@ std::size_t workspace_bytes(std::uint32_t context, int lanes, std::uint32_t prom
         const std::size_t head =
             screened ? ops::screened_head_topk_workspace_bytes(columns) + kSlack
                      : static_cast<std::size_t>(V) * columns * 4 + kSlack +
-                           std::max(ops::rg16_linear_workspace_bytes(V, H, columns),
+                           std::max(std::max(ops::rg16_linear_workspace_bytes(V, H, columns), ops::q8_g128_planes_bytes(H, columns, ops::Q8G128Input::Bits16)),
                                     ops::logits_topk_workspace_capacity_bytes(V, 1, columns)) + kSlack;
         const std::size_t selector =
             std::max(trees ? 0 : ops::candidate_selector_path_workspace_capacity_bytes(1, K, 1, b),
@@ -302,7 +303,14 @@ void DFlash2Drafter::run_draft(std::int32_t batch, std::int32_t depth, cudaStrea
     } else {
         auto scope    = work_->scope();
         Tensor logits = work_->alloc(DType::FP32, {V, columns});
-        ops::rg16_linear(hidden, head_, logits, *work_, s);
+        if (head_.qtype == QType::Q8_G128_FP16) {
+            auto encoded      = work_->scope();
+            const auto planes = ops::q8_g128_planes(*work_, H, columns, ops::Q8G128Input::Bits16);
+            ops::q8_g128_encode(hidden, planes, ops::Q8G128Input::Bits16, s);
+            ops::q8_g128_linear(planes, ops::Q8G128Input::Bits16, head_, logits, s);
+        } else {
+            ops::rg16_linear(hidden, head_, logits, *work_, s);
+        }
         ops::logits_topk(logits, V, candidates, scores, *work_, s);
     }
     Tensor projected = work_->alloc(DType::BF16, {Rank, columns});

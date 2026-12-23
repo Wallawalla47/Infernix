@@ -95,11 +95,11 @@ struct Fixture {
 
 template <class Mutate>
 void rejects(const Directory& good, Mutate mutate, std::string_view expected, bool nvfp4 = false) {
+    using muse::WeightPrecision;
     auto copy = good;
     mutate(copy);
     try {
-        if (nvfp4) { (void)muse::inspect_nvfp4_text_parameters(copy); }
-        else { (void)muse::inspect_bf16_text_parameters(copy); }
+        (void)muse::inspect_text_parameters(copy, nvfp4 ? WeightPrecision::Nvfp4ModelOpt : WeightPrecision::Q8G128);
     } catch (const ArtifactError& error) {
         require(std::string_view(error.what()).find(expected) != std::string_view::npos,
                 "Muse directory rejected for a different reason");
@@ -108,13 +108,37 @@ void rejects(const Directory& good, Mutate mutate, std::string_view expected, bo
     throw std::runtime_error("invalid Muse directory was accepted");
 }
 
+// The 8-bit text: every matrix but the embedding in Q8_G128_FP16, and 8-bit activations permitted.
+Directory eight_bit(Directory d) {
+    const auto embedding = d.bindings.at("text/token_embedding").parts.front().object;
+    std::uint64_t extent = 0;
+    for (std::size_t i = 0; i < d.objects.size(); ++i) {
+        extent = (extent + 255) / 256 * 256;
+        if (auto* tensor = std::get_if<TensorObject>(&d.objects[i])) {
+            if (tensor->shape.size() == 2 && i != embedding.index) {
+                tensor->format = "q8_g128_fp16";
+                tensor->layout = "row_split_k128_v1";
+                tensor->bytes  = tensor->shape[0] * (tensor->shape[1] + tensor->shape[1] / 128 * 2); // codes, then FP16 scales
+            }
+            tensor->offset = extent;
+            extent += tensor->bytes;
+        } else {
+            auto& resource  = std::get<ResourceObject>(d.objects[i]);
+            resource.offset = extent;
+            extent += resource.bytes;
+        }
+    }
+    for (auto& [key, use] : d.uses) { use.activation_policy = ActivationPolicy::AllowA8; }
+    return d;
+}
+
 void test_metadata() {
     const Fixture fixture;
-    const auto& d = fixture.directory;
+    const auto d = eight_bit(fixture.directory);
     require(fixture.tensor_bytes == expected_tensor_bytes, "pinned text tensor byte census");
     require(d.bindings.size() == 627 && d.uses.size() == 417 && d.objects.size() == 423,
             "exact standalone text directory census");
-    const auto w = muse::inspect_bf16_text_parameters(d);
+    const auto w = muse::inspect_text_parameters(d, muse::WeightPrecision::Q8G128);
     require(w.token_embedding.shape == Shape{vocab, h} && w.output_head.shape == Shape{vocab, h},
             "untied embedding and head logical shape");
     require(w.token_embedding.binding.parts.front().object != w.output_head.binding.parts.front().object,
@@ -146,7 +170,11 @@ void test_metadata() {
     rejects(d, [&](Directory& x) {
         auto& o = std::get<TensorObject>(x.objects.at(x.bindings.at("text/final_norm").parts.front().object.index));
         o.format = "fp32";
-    }, "contiguous_le_v1 BF16");
+    }, "contiguous_le_v1 bf16");
+    rejects(d, [&](Directory& x) {
+        auto& o = std::get<TensorObject>(x.objects.at(x.bindings.at(p + "mlp/down").parts.front().object.index));
+        o.format = "q8_g32_fp16";
+    }, "row_split_k128_v1 q8_g128_fp16");
     rejects(d, [&](Directory& x) {
         auto& o = std::get<TensorObject>(x.objects.at(x.bindings.at("text/final_norm").parts.front().object.index));
         o.bytes -= 2;
@@ -155,8 +183,8 @@ void test_metadata() {
         x.bindings.at("text/output_head") = x.bindings.at("text/token_embedding");
     }, "aliases");
     rejects(d, [&](Directory& x) {
-        x.uses.at({p + "attention/query", p + "attention_input"}).activation_policy = ActivationPolicy::AllowA4;
-    }, "A16Only");
+        x.uses.at({p + "attention/query", p + "attention_input"}).activation_policy = ActivationPolicy::A16Only;
+    }, "AllowA8");
     rejects(d, [&](Directory& x) {
         auto& r = x.components.at("text").resources;
         r.at("tokenizer_config.json") = r.at("tokenizer.json");
@@ -202,7 +230,7 @@ void test_nvfp4_metadata() {
         use.auxiliaries.emplace("activation_input_scale", Binding{true, {{scalar, 0, 1}}, 1});
     }
     require(d.objects.size() == 423 + 3 * 52, "NVFP4 has one distinct activation scalar per calibrated Use");
-    const auto w = muse::inspect_nvfp4_text_parameters(d);
+    const auto w = muse::inspect_text_parameters(d, muse::WeightPrecision::Nvfp4ModelOpt);
     require(w.token_embedding.binding.parts.front().object == embedding &&
             w.output_head.binding.parts.front().object == head,
             "RG16 embedding and head preserve separate objects");
@@ -251,8 +279,7 @@ int main(int argc, char** argv) {
             Binder binder(reader);
             const auto config = muse::parse_text_config(reader.directory());
             const bool nvfp4 = config.weight_precision == muse::WeightPrecision::Nvfp4ModelOpt;
-            if (nvfp4) { (void)muse::bind_nvfp4_text(binder); }
-            else { (void)muse::bind_bf16_text(binder); }
+            (void)muse::bind_text(binder);
             const auto plan = std::move(binder).finish();
 
             const auto& resources = reader.directory().component("text").resources;
@@ -269,8 +296,6 @@ int main(int argc, char** argv) {
             const auto calibration_bytes = nvfp4 ? 3 * 52 * sizeof(float) : 0;
             require(plan.device_objects.size() == 419 && plan.prior_read_bytes == retained + calibration_bytes,
                     "materialization plan reads only frontend bytes and NVFP4 calibration words");
-            require(nvfp4 || plan.device_capacity_bytes >= expected_tensor_bytes,
-                    "BF16 materialization plan retains the planned device weights");
         } else {
             require(argc == 1, "usage: infernix_muse_glimmer_text_parameters_test [artifact]");
         }

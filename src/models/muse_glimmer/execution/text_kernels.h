@@ -17,7 +17,7 @@ namespace infernix::models::muse_glimmer::kernels {
 // square is at most 1 and g = 1 + gain, as an offset RMS norm gives: max over the rows of sqrt(K) |w (1 + gain)|. Waits for the device.
 [[nodiscard]] float projection_bound(const Weight& w, int first, int rows, const Tensor& gain, cudaStream_t stream);
 
-// Rows ids[t] of the RG16 table, BF16.
+// Rows ids[t] of the table, RG16 or BF16, in BF16.
 void embedding(const int* ids, const Weight& w, Tensor& out, cudaStream_t stream);
 void scale_free_rms(const Tensor& x, Tensor& out, float eps, cudaStream_t stream);
 // BF16 [128, T]: row t holds the cosines, then the sines, of position positions[t] (device I32).

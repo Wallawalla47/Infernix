@@ -51,9 +51,11 @@ struct ConstructedMuseGlimmer {
 [[nodiscard]] bool artifact_is_muse_glimmer(const artifact::Reader&) noexcept;
 // True when the artifact also holds the DFlash2 drafter.
 [[nodiscard]] bool artifact_has_muse_glimmer_drafter(const artifact::Reader&) noexcept;
+// True when the artifact's text has 8-bit weights (WeightPrecision::Q8G128).
+[[nodiscard]] bool artifact_has_eight_bit_muse_glimmer(const artifact::Reader&) noexcept;
 // The options a start runs: refuses what the model has no route for and resolves the drafter's defaults. `bundled`: the
-// artifact holds the drafter.
-[[nodiscard]] EngineOptions normalize_muse_glimmer_options(EngineOptions, bool bundled = false);
+// artifact holds the drafter; `eight_bit`: its text has 8-bit weights.
+[[nodiscard]] EngineOptions normalize_muse_glimmer_options(EngineOptions, bool bundled = false, bool eight_bit = false);
 // Builds the instance, or with `plan` only fills what a start would allocate.
 [[nodiscard]] ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions&, DeviceContext&, EnginePlan* plan = nullptr);
 

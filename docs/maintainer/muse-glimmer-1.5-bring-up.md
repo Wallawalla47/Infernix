@@ -12,6 +12,10 @@ scales, FP32 multipliers and the MLP's calibrated input scales. Nothing is requa
 
 The release has no MTP heads. The drafter's 2-bit head screen is fitted from the stored head at startup, so no artifact holds one.
 
+A second artifact has the text in 8 bits, quantized from Meta's BF16 release by the recipe `muse_glimmer_1_5_int8`: every matrix as signed 8-bit
+integers with an FP16 scale for each 128 values (`q8_g128_fp16`, 8.125 bits a weight), the embedding and norms in BF16. Its tower and
+drafter are the NVFP4 release's. Everything below holds for it too unless [section 3.1](#31-8-bit-weights) says otherwise.
+
 ## 2. The model
 
 - 52 layers, hidden 6656, MLP 19968, vocabulary 202048, context 1,048,576. 32 query heads share 2 key/value heads of
@@ -184,6 +188,31 @@ media alternate, the rows of a run not read yet wait in host memory, so no run i
 lie in pinned RAM, and each of the 50 blocks is copied into one of two device slots while the block before it runs (a 4,096-token image:
 795 ms against 790, 198 MiB of weights on the device against 1,650). The prefix cache's block keys include each item's place, size and
 patches.
+
+### 3.1 8-bit weights
+
+**Why integers.** On this model's own weights MXFP8 is off by 2.66 % and INT8 in groups of 128 by 0.68 %, in fewer bits: within a group the largest
+weight is only two to three times the typical one, so the range FP8 pays for is not used. Groups of 32 give 0.55 % for 4.6 % more
+bytes, INT6 in groups of 64 2.47 %. The scale is the group's largest value / 127; searching for a better one gains nothing.
+
+**Arithmetic** (`infernix/ops/q8_g128.h`). A matrix takes its input in 16-bit fixed point, one power of two for each 128 values, which holds
+every BF16 value within a factor of 256 of the group's largest exactly. A group's 128 products are summed exactly in INT32 as two INT8
+tensor-core products (the input's high and low bytes), rounded once, scaled and added by one FMA, groups in ascending order. No tile, call width or
+kernel can change a bit, so drafts, prompts and decoding agree without a route of their own. The 4-bit terms of `attention-a4-residual` and
+`head-a4-residual-3` have no place here: with the weight split into two 4-bit halves, three terms are six products on the 4-bit tensor cores, the time
+of three of these instead of two.
+
+**Kernels.** Up to 32 columns (64 of the gated product, 128 of the head) the time is the matrix's reading: every thread copies, and a
+tile keeps two to eight groups on their way. A matrix of 6,656 or 8,704 rows has fewer blocks than the GPU has SMs, so it needs the most. Wider calls
+wait for the tensor cores and run on tiles with a copying warp and tensor maps, prompts' too. The gate and up projection applies the SwiGLU with the
+model's BF16 roundings and writes the product as the down projection's input; the norms and the attention write theirs.
+
+**`--a8-activations`** reads prompts with one signed byte an input under the scale largest / 127 of each 128 values, so one product
+instead of two, in the attention's matrices and the MLP's. The head, decoding and verification keep 16 bits. In the MLP alone its error
+was a third smaller ([section 5.5](#55-the-8-bit-weights)), but the first token after 32,768 tokens came 8 % later (4,434 ms against 4,094).
+
+**Memory.** The embedding stays in pinned RAM (2.7 GB, 13 KB read a token), and with `--vision` the tower is streamed from RAM unless
+`--vision-offload off` says otherwise.
 
 ## 4. Limits
 
@@ -435,7 +464,85 @@ The requests share that room. Without drafter and vision one request has the who
 - The one-file artifact: its objects equal the separate files' bit for bit, and 300 greedy tokens are the same with the bundled drafter,
   with the companion and without one.
 
-### 5.5 Not measured
+### 5.5 The 8-bit weights
+
+23 December 2026. Perplexity and KL through the Engine over 250,718 tokens (`infernix-perplexity --quick`, windows of 2,048 tokens), the KL from the
+BF16 release's weights computed in FP32 on the same windows:
+
+| | Perplexity | Mean KL (nats) | Same top token |
+|---|---:|---:|---:|
+| The BF16 weights in FP32 | 5.0004 | | |
+| The same in BF16 arithmetic, as Transformers runs them | 5.0002 | 0.0004 | 99.4 % |
+| **8-bit weights, default (INT8 KV)** | 5.0026 | 0.0008 | 99.0 % |
+| `--reproducible` | 5.0030 | 0.0008 | 99.1 % |
+| `--reproducible --kv-dtype bf16` | 5.0024 | 0.0007 | 99.1 % |
+| `--a8-activations`, in the MLP alone | 5.0036 | 0.0014 | 98.6 % |
+| `--a8-activations`, in the attention's matrices too | 5.0046 | 0.0022 | 98.3 % |
+| NVFP4 weights, default | 5.1771 | 0.0475 | 91.9 % |
+| NVFP4 weights, `--reproducible` | 5.1721 | 0.0469 | 91.9 % |
+
+INT8 KV and the prompts' integer attention move this artifact by KL 0.0005 and its perplexity by 0.003 %. The rule before the run allowed 0.001 and
+0.2 % (1 % in a domain), so both stay the default, though they had only been judged on the NVFP4 weights, whose own error hides theirs.
+
+The formats alone, with Transformers' own layers in FP32, over 64 windows of 2,048 tokens of eight kinds of text (KL from the BF16 weights):
+
+| Weights and inputs | All | Prose, code and mathematics | Chat and tool calls |
+|---|---:|---:|---:|
+| BF16 arithmetic | 0.0076 | 0.0003 | 0.0296 |
+| INT8 g128, exact inputs | 0.0045 | 0.0004 | 0.0170 |
+| **INT8 g128, 16-bit inputs** | 0.0046 | 0.0004 | 0.0172 |
+| INT8 g32 | 0.0041 | 0.0002 | 0.0155 |
+| INT8 g128, 8-bit inputs in the MLP | 0.0087 | 0.0010 | 0.0319 |
+| INT8 g128, 8-bit inputs everywhere | 0.0163 | 0.0017 | 0.0600 |
+| MXFP8 | 0.0184 | 0.0031 | 0.0645 |
+
+Chat and tool-call text is much more sensitive, in about 1 % of its positions, most of them in what the model only reads. There even
+the release's own BF16 arithmetic is further from the exact model than the 8-bit weights are. The two limits set before this floor was known were
+missed: at most a fifth of MXFP8's KL (it is a quarter) and at most 0.0002 above groups of 32 (it is 0.0004, s.e. 0.0003).
+
+**Speed**, one session for both artifacts, INT8 KV, the memory at 13,801 MHz, greedy (`muse_route_bench`; drafted rates over 24 texts, of several
+requests over 5 and 3):
+
+| | 8-bit | 8-bit, `--a8-activations` | NVFP4 |
+|---|---:|---:|---:|
+| First token after 256 tokens | 46 ms | 32 ms | 19 ms |
+| after 4,096 | 666 ms | 449 ms | 245 ms |
+| after 32,768 | 5,835 ms | 4,094 ms | 2,431 ms |
+| after 131,072 (one run) | 27.8 s | | |
+| Decode, no drafter, after 256, 4,096 and 32,768 tokens | 56.8, 56.4, 54.8 tok/s | the same | 98.3, 97.2, 93.0 tok/s |
+| Decode, DFlash2, after 256 and 4,096 | 257, 246 tok/s | | 447, 412 tok/s |
+| Four requests, eight requests, after 1,024 | 617, 971 tok/s | | 1,118, 1,549 tok/s |
+
+Through `infernix-serve`, replies of 512 tokens, the median of four prompts, greedy and sampled:
+
+| | 8-bit | NVFP4 |
+|---|---:|---:|
+| Conversation | 151, 143 tok/s | 265, 228 tok/s |
+| JSON | 294, 254 | 522, 401 |
+| Essay | 167, 150 | 277, 251 |
+| Code | 207, 218 | 392, 320 |
+
+A token without the drafter reads 26.9 GB, which takes 15 ms at the memory's full rate and 17.6 in all. A drafted round of one request takes 21.7 ms
+against 13.1 and gives 5.59 tokens against 5.84: Meta trained this drafter beside the NVFP4 weights. Prompts run at the card's power limit (575 W,
+2.35 GHz).
+
+**Memory**, the longest context of `--max-context auto` with INT8 KV: 743,808 tokens without the drafter, 354,497 with it and 255,937 with the
+vision tower as well (streamed; 34,241 with `--vision-offload off`). With four requests at once and the drafter it is 281,537, shared.
+
+**Kernels** at 1, 32, 64 and 128 columns, 16-bit inputs, memory at 14,001 MHz: gate and up 183, 193, 202 and 235 us; down 91, 111, 134 and 169; Q/K/V and
+gate 42, 50, 60 and 72; attention output 23, 29, 37 and 44; head 862, 904, 955 and 1,359. Prompts of 4,096 columns: 182 to 192 T products a second with
+16-bit inputs, 262 to 311 with 8-bit ones.
+
+Tried and left out: tiles of 48, 96 or 128 rows for the small matrices at 17 to 64 columns (level at best, up to 37 % slower), the copying warp
+at 17 to 32 (16 to 22 % slower), and power-of-two scales for the 8-bit inputs (KL 0.0228 instead of 0.0163 over the 64 windows).
+
+**Other drafters**, for this artifact at the same size: Meta's BF16 one and UBTree (`tlwu/Muse-Glimmer-1.5-30B-UBTree`, trained further from it for trees). On
+5,738 positions of the 8-bit model's own output a tree of 32 columns accepts, against the NVFP4 drafter's, +0.6 and +0.4 % with Meta's BF16 one
+(greedy, sampled; s.e. 0.5 and 0.6) and 0.0 and +1.8 % with UBTree, both in BF16. Stored in NVFP4 with each rounding error compensated from the
+drafter's own inputs UBTree loses 0.1 % of that. In the engine it decoded 12 raw texts at 241 tok/s against 250 greedy and 133.5 against 134.0 sampled, and
+chat, JSON, essay and code requests at the same rate on average, so the NVFP4 drafter stays.
+
+### 5.6 Not measured
 
 - Another engine's quality on this release.
 - Drafted decoding with `--kv-dtype bf16` since the trees.

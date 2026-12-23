@@ -42,7 +42,7 @@ struct DraftParameters {
 // Validates the paired directories and pins. No payload reads or device allocation; target lineage
 // is a release assertion from conversion provenance, not a claim to have rehashed runtime payloads.
 [[nodiscard]] DraftParameters inspect_dflash2(const artifact::Directory& companion, const artifact::Directory& target);
-// `embedding`: where the target's embedding lies (bind_nvfp4_text).
+// `embedding`: where the target's embedding lies (bind_text).
 [[nodiscard]] DraftParameters bind_dflash2(artifact::Binder& companion, artifact::Binder& target,
                                            artifact::Residency embedding = artifact::Residency::Device);
 

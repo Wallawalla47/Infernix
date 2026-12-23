@@ -241,7 +241,8 @@ bool MuseGlimmerFamily::recognises(const artifact::Reader& reader) { return arti
 
 EngineOptions MuseGlimmerFamily::normalize(EngineOptions options, const OpenedArtifact& artifact) {
     // Its KV default is its own: kv_cache_auto stays for its normalization.
-    return normalize_muse_glimmer_options(std::move(options), artifact_has_muse_glimmer_drafter(*artifact.reader));
+    return normalize_muse_glimmer_options(std::move(options), artifact_has_muse_glimmer_drafter(*artifact.reader),
+                                          artifact_has_eight_bit_muse_glimmer(*artifact.reader));
 }
 
 ConstructedFamily<MuseGlimmerInstance> MuseGlimmerFamily::construct(EngineOptions& options, DeviceContext& device,

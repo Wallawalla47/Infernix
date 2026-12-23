@@ -1,9 +1,9 @@
 // Prefill and decode times through the Program the Engine runs, target-only or with the DFlash2 drafter (then also the
 // drafts a round accepts).
-//   muse_route_bench [--draft <companion artifact> [--drafts <n>]] [--copies <n>] [--again] [--group] [--sample <seed>] [--lanes <n>] [--texts <n>] [--repeat <n>] [--ends] [--kv <--kv-dtype's>] [--columns <n>] [--whole-head] [--no-graphs]
+//   muse_route_bench [--draft <companion artifact, or the target itself for its own drafter> [--drafts <n>]] [--a8] [--copies <n>] [--again] [--group] [--sample <seed>] [--lanes <n>] [--texts <n>] [--repeat <n>] [--ends] [--kv <--kv-dtype's>] [--columns <n>] [--whole-head] [--no-graphs]
 //                    [--penalty <presence>] [--decide] [--edits <n>] [--skew <tokens>] [--nucleus <n>] [--resume <tokens> [--shared]] [--score <n>]
 //                    <target artifact> <prefill chunk> <UTF-8 text file> <decode tokens> <prompt tokens>...
-// --exact-prompt: 16-bit prompt projections (--reproducible). --kv: the history's format. --columns: --draft-tree-nodes.
+// --exact-prompt: 16-bit prompt projections (--reproducible). --a8: --a8-activations. --kv: the history's format. --columns: --draft-tree-nodes.
 // --sample: the model's published sampling (temperature 1, top-k 64, top-p 0.95) instead of greedy.
 // --copies: up to n tokens a round copied from the request's own text. --again: the last third of a prompt repeats its
 // beginning, so the model goes on copying it.
@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
         std::string draft;
         std::uint32_t lanes = 1, drafts = 0, copies = 0; // drafts 0: the Engine's default
         std::uint32_t texts = 1, repeat = 3;
-        bool screens = true, graphs = true, again = false, group = false, ends = false, exact_prompt = false;
+        bool screens = true, graphs = true, again = false, group = false, ends = false, exact_prompt = false, a8 = false;
         KvCacheStorage kv = KvCacheStorage::BFloat16;
         std::uint32_t columns = 0, edits = 0, skew = 0, resume = 0, windows = 0, nucleus = 0;
         bool decide = false, shared = false;
@@ -138,6 +138,8 @@ int main(int argc, char** argv) {
                 columns = static_cast<std::uint32_t>(std::stoul(argv[++at]));
             } else if (flag == "--exact-prompt") {
                 exact_prompt = true;
+            } else if (flag == "--a8") {
+                a8 = true;
             } else if (flag == "--ends") {
                 ends = true;
             } else if (at + 1 < argc && flag == "--penalty") {
@@ -194,11 +196,12 @@ int main(int argc, char** argv) {
         options.kv_cache              = kv;
         options.speculative.draft_tree_nodes.fill(columns);
         options.fast_paths            = !exact_prompt;
+        options.a8_activations        = a8;
         options.head_screens          = screens;
         options.use_cuda_graph        = graphs;
         options.speculative.ngram_draft_tokens = copies;
         if (!draft.empty()) {
-            options.speculative.draft_model = draft;
+            options.speculative.draft_model = draft == argv[at] ? "" : draft;
             options.speculative.backend     = SpeculativeBackend::DFlash2;
             options.speculative.draft_tokens = drafts;
         }

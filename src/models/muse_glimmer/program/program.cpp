@@ -57,6 +57,7 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     if (spec.lanes == 0 || spec.lanes > kMaxLanes || spec.context == 0 || spec.context > kTargetMaxContext ||
         spec.chunk == 0 || spec.chunk > spec.context || spec.drafts >= kMaxDraftWidth ||
         ((spec.int8_scores || spec.pv8) && spec.kv != KvCacheStorage::Int8Group64) ||
+        (spec.weights == WeightPrecision::Q8G128 ? spec.terms || spec.head_terms || (spec.a8 && spec.lossless) : spec.a8) ||
         (spec.lossless && (spec.drafts != 0 || spec.copies != 0 || spec.terms || spec.head_terms || spec.gated ||
                            spec.kv != KvCacheStorage::BFloat16)) ||
         spec.copies > kMaxCopies || (spec.copies != 0 && spec.drafts != 0 && !spec.adaptive) || spec.pages < minimum_pages(spec) ||
@@ -73,8 +74,8 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     LayoutBuilder layout;
     plan.state     = plan_target_state(layout, spec.lanes, spec.context + spec.overhang(), spec.pages, spec.kv, rows.empty() ? 0 : columns);
     plan.workspace = layout.add(spec.lossless ? TextTrunk::lossless_workspace_bytes(std::max(spec.chunk, columns), spec.context, spec.lora,
-                                                                                    spec.bf16_logits ? std::max(columns, spec.score_rows) : 0)
-                                              : TextTrunk::workspace_bytes(spec.chunk, columns, spec.lora != 0),
+                                                                                    spec.bf16_logits ? std::max(columns, spec.score_rows) : 0, spec.weights)
+                                              : TextTrunk::workspace_bytes(spec.chunk, columns, spec.lora != 0, spec.weights),
                                 256, "Muse trunk workspace");
     plan.sample    = layout.add(ops::sampling_workspace_capacity_bytes(kVocab, 1, sampled), 256, "Muse sampling workspace");
     plan.sample_top = layout.add(ops::sample_top_k_workspace_bytes(kVocab, sampled), 256, "Muse top-k workspace");
@@ -118,8 +119,8 @@ Program::Program(const TextTrunk& trunk, const ProgramLayout& plan, DeviceContex
                  std::unique_ptr<DFlash2Drafter> drafter, std::unique_ptr<VisionTower> vision)
     : trunk_(trunk), plan_(plan), device_(device), arena_(plan.bytes), backing_{arena_.p, arena_.bytes},
       drafter_(std::move(drafter)), vision_(std::move(vision)), widths_(call_widths(plan.spec)) {
-    if (static_cast<bool>(drafter_) != (plan.spec.drafts != 0)) {
-        throw std::invalid_argument("Muse Glimmer: the plan and the drafter disagree");
+    if (static_cast<bool>(drafter_) != (plan.spec.drafts != 0) || trunk.weights() != plan.spec.weights) {
+        throw std::invalid_argument("Muse Glimmer: the plan and the drafter or the weights disagree");
     }
     if (plan.spec.trees()) {
         policy_.emplace(tree_call_rows(plan.spec), plan.spec.lanes);

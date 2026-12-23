@@ -41,11 +41,12 @@ Weight shape_of(QType type, QuantLayout layout, int n, int k) {
     return w;
 }
 
-std::size_t linear_bytes(int rows) {
-    const Weight from_hidden = shape_of(QType::NVFP4, QuantLayout::BlockScaleK16M128x4, 2 * I, H);
-    const Weight output = shape_of(QType::NVFP4, QuantLayout::BlockScaleK16M128x4, H, Q);
-    const Weight down   = shape_of(QType::NVFP4, QuantLayout::BlockScaleK16M128x4, H, I);
-    const Weight head   = shape_of(QType::NVFP4_MUL, QuantLayout::Rg16, V, H);
+std::size_t linear_bytes(int rows, bool eight_bit) {
+    const auto matrix = [&](int n, int k) {
+        return eight_bit ? shape_of(QType::Q8_G128_FP16, QuantLayout::RowSplit, n, k) : shape_of(QType::NVFP4, QuantLayout::BlockScaleK16M128x4, n, k);
+    };
+    const Weight from_hidden = matrix(2 * I, H), output = matrix(H, Q), down = matrix(H, I);
+    const Weight head = eight_bit ? matrix(V, H) : shape_of(QType::NVFP4_MUL, QuantLayout::Rg16, V, H);
     const std::array<ops::LosslessProjection, 4> attention{{{&from_hidden, 0, Q, nullptr, 0},
                                                             {&from_hidden, Q, KV, nullptr, 0},
                                                             {&from_hidden, Q + KV, KV, nullptr, 0},
@@ -58,7 +59,7 @@ std::size_t linear_bytes(int rows) {
 
 // `rows`: a call's, over all its lanes; `keys`: the most positions one lane's query sees; `lora`: the adapter's rank, or 0;
 // `bf16_rows`: the most rows of BF16 logits, or 0.
-Scratch layout(int rows, int keys, std::uint32_t lora, std::size_t bf16_rows) {
+Scratch layout(int rows, int keys, std::uint32_t lora, std::size_t bf16_rows, bool eight_bit) {
     std::size_t cursor = 0;
     const auto take    = [&](std::size_t bytes) {
         const std::size_t at = cursor;
@@ -95,7 +96,7 @@ Scratch layout(int rows, int keys, std::uint32_t lora, std::size_t bf16_rows) {
                                                                                          std::max(keys, width)));
     }
     s.attention    = take(attention);
-    s.linear_bytes = linear_bytes(rows) + bf16_rows * static_cast<std::size_t>(V) * sizeof(std::uint16_t) + kAlignment;
+    s.linear_bytes = linear_bytes(rows, eight_bit) + bf16_rows * static_cast<std::size_t>(V) * sizeof(std::uint16_t) + kAlignment;
     if (lora != 0) { s.linear_bytes = std::max(s.linear_bytes, LosslessLoraTerms::workspace_bytes(lora, rows)); }
     s.linear       = take(s.linear_bytes + kAlignment);
     s.bytes        = cursor;
@@ -104,22 +105,23 @@ Scratch layout(int rows, int keys, std::uint32_t lora, std::size_t bf16_rows) {
 
 } // namespace
 
-std::size_t TextTrunk::lossless_workspace_bytes(std::uint32_t rows, std::uint32_t context, std::uint32_t lora, std::uint32_t bf16_rows) {
-    return layout(static_cast<int>(rows), static_cast<int>(std::max(rows, context)), lora, bf16_rows).bytes;
+std::size_t TextTrunk::lossless_workspace_bytes(std::uint32_t rows, std::uint32_t context, std::uint32_t lora, std::uint32_t bf16_rows,
+                                                WeightPrecision weights) {
+    return layout(static_cast<int>(rows), static_cast<int>(std::max(rows, context)), lora, bf16_rows, weights == WeightPrecision::Q8G128).bytes;
 }
 
 void TextTrunk::enqueue_lossless(const TrunkCall& call, const TargetStateLayout& state, DeviceSpan backing, DeviceSpan workspace,
                                  cudaStream_t stream) const {
     const int rows  = static_cast<int>(call.batch * call.width), width = static_cast<int>(call.width);
     if (call.batch == 0 || call.batch > state.lanes || width == 0 || static_cast<std::uint32_t>(rows) > call.words.capacity ||
-        !call.words.base || !call.host.base || !call.tables || call.replayed || call.terms || call.taps != nullptr ||
+        !call.words.base || !call.host.base || !call.tables || call.replayed || call.terms || call.a8 || call.taps != nullptr ||
         call.probe != nullptr || call.embedded != nullptr || state.kv != KvCacheStorage::BFloat16) {
         throw std::invalid_argument("Muse Glimmer: invalid lossless trunk call");
     }
     int keys = rows;
     for (std::uint32_t r = 0; r < call.batch; ++r) { keys = std::max(keys, call.host.firsts()[r] + width); }
     const std::uint32_t rank = lossless_lora_ ? lossless_lora_->rank() : 0;
-    const Scratch s = layout(rows, keys, rank, route_.bf16_logits && call.logits.data ? static_cast<std::size_t>(call.logits.ne[1]) : 0);
+    const Scratch s = layout(rows, keys, rank, route_.bf16_logits && call.logits.data ? static_cast<std::size_t>(call.logits.ne[1]) : 0, eight_bit_);
     if (!workspace.data || workspace.bytes < s.bytes || reinterpret_cast<std::uintptr_t>(workspace.data) % kAlignment != 0) {
         throw std::invalid_argument("Muse Glimmer: insufficient lossless trunk workspace");
     }
@@ -137,9 +139,10 @@ void TextTrunk::enqueue_lossless(const TrunkCall& call, const TargetStateLayout&
     const auto adapt = [&](std::uint32_t layer, std::size_t projection, const Tensor& from, Tensor& to) {
         if (lossless_lora_) { lossless_lora_->add(layer, projection, from, to, scratch, stream); }
     };
-    // What a calibrated projection multiplies: its input, or in the design reference the input's 4-bit codes, in `codes`.
+    // What a calibrated projection multiplies: its input, or in the design reference the input's 4-bit codes, in `codes`. An 8-bit
+    // text's design takes no input below 16 bits.
     const auto design = [&](const Tensor& from, const Weight& w, const Tensor& codes) {
-        if (!route_.reference) { return std::pair{from, ops::LosslessActivationScale{}}; }
+        if (!route_.reference || eight_bit_) { return std::pair{from, ops::LosslessActivationScale{}}; }
         Tensor out = codes;
         ops::lossless_quantize_nvfp4(from, w.input_scale_divisor, out, stream);
         return std::pair{out, ops::LosslessActivationScale{.multiplier = w.input_scale}};

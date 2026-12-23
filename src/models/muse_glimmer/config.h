@@ -18,7 +18,8 @@ inline constexpr std::string_view kBf16Revision    = "4bc2b4050e6e7ea0d989131dbe
 
 inline constexpr std::string_view kNvfp4Revision = "10be8b0abc62ea899ac715f7d9ad29517b203604";
 
-enum class WeightPrecision : std::uint8_t { Bf16, Nvfp4ModelOpt };
+// The text matrices' stored form: Meta's NVFP4 release, or its BF16 release quantized to Q8_G128_FP16 by the converter.
+enum class WeightPrecision : std::uint8_t { Nvfp4ModelOpt, Q8G128 };
 
 enum class AttentionKind : std::uint8_t { Local, Global };
 
@@ -30,7 +31,7 @@ struct LayerConfig {
 // Geometry is validated against geometry.h; parameters that affect arithmetic are retained with
 // the precision of the artifact config. The execution route must select its own cast boundaries.
 struct TextConfig {
-    WeightPrecision weight_precision = WeightPrecision::Bf16;
+    WeightPrecision weight_precision = WeightPrecision::Nvfp4ModelOpt;
     std::array<LayerConfig, kTargetLayers> layers;
     double rms_norm_eps = 0;
     double post_norm_eps = 0;
@@ -45,8 +46,7 @@ struct TextConfig {
 // Whether the artifact is a target's: its own file, with a text component and at most a vision and a drafter (dflash2) one.
 [[nodiscard]] bool holds_target_components(const artifact::Directory& directory);
 
-// Validates the text-only BF16-reference and NVFP4-production v1 component contract. This does not bind weights, verify resources,
-// select an execution route, or advertise Engine support.
+// Validates the text component's v1 contract for either precision. This does not bind weights or verify resources.
 [[nodiscard]] TextConfig parse_text_config(const artifact::Directory& directory);
 
 } // namespace infernix::models::muse_glimmer

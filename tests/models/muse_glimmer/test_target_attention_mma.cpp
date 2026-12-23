@@ -175,17 +175,25 @@ double decoded(Form form, const std::uint8_t* codes, const Word* side, int d) {
 }
 
 // Host positions [0, context) of every plane.
-// A call's output as the 4-bit terms of the projection behind it: where the call wrote them, the bytes the projection's own encoder
-// writes for the same output and scale, in the row-major and in the tiled layout.
+// A call's output as the activations of the projection behind it: where the call wrote them, the bytes the projection's own encoder
+// writes for the same output. 4-bit terms under one scale in the row-major and in the tiled layout, or an 8-bit matrix's fixed-point
+// inputs of 16 and of 8 bits.
 struct EncodedOutput {
     static constexpr int kWidth   = 4096;
     static constexpr float kScale = 0x1p5F;
+    enum class Kind { Rows, Tiles, Fixed16, Fixed8 };
     int rows;
-    bool tiled;
+    Kind kind;
+    bool tiled, fixed;
+    infernix::ops::Q8G128Input input;
     DeviceBuffer written, expected;
 
-    EncodedOutput(int count, bool tiles)
-        : rows(count), tiled(tiles), written(infernix::ops::detail::nvfp4_column_terms_bytes(count, kWidth)), expected(written.bytes) {
+    // `choice`: any number not below zero, whose remainder picks the kind.
+    EncodedOutput(int count, int choice)
+        : rows(count), kind(static_cast<Kind>(choice % 4)), tiled(kind == Kind::Tiles), fixed(kind == Kind::Fixed16 || kind == Kind::Fixed8),
+          input(kind == Kind::Fixed8 ? infernix::ops::Q8G128Input::Bits8 : infernix::ops::Q8G128Input::Bits16),
+          written(std::max(infernix::ops::detail::nvfp4_column_terms_bytes(count, kWidth), infernix::ops::q8_g128_planes_bytes(kWidth, count, input))),
+          expected(written.bytes) {
         CUDA_CHECK(cudaMemset(written.p, 0, written.bytes));
         CUDA_CHECK(cudaMemset(expected.p, 0, expected.bytes));
     }
@@ -193,18 +201,33 @@ struct EncodedOutput {
         infernix::WorkspaceArena arena(infernix::DeviceSpan{in.p, in.bytes});
         return infernix::ops::detail::allocate_nvfp4_column_terms(arena, rows, kWidth);
     }
-    void ask(TargetAttentionCall& call) const { call.terms = planes(written), call.terms_tiled = tiled, call.terms_scale = kScale; }
+    [[nodiscard]] infernix::ops::Q8G128Planes fixed_planes(const DeviceBuffer& in) const {
+        infernix::WorkspaceArena arena(infernix::DeviceSpan{in.p, in.bytes});
+        return infernix::ops::q8_g128_planes(arena, kWidth, rows, input);
+    }
+    void ask(TargetAttentionCall& call) const {
+        if (fixed) {
+            call.terms = {}, call.terms_scale = 0.F, call.fixed = fixed_planes(written), call.fixed_input = input;
+        } else {
+            call.fixed = {}, call.terms = planes(written), call.terms_tiled = tiled, call.terms_scale = kScale;
+        }
+    }
     void compare(bool wrote, const DeviceBuffer& out, const std::string& where) const {
         if (!wrote) { return; }
         ++encoded_calls;
         using infernix::ops::detail::Nvfp4ScaleLayout;
-        infernix::ops::detail::encode_nvfp4_column_terms(infernix::Tensor(out.p, infernix::DType::BF16, {kWidth, rows}), planes(expected),
-                                                         tiled ? infernix::ops::detail::kNvfp4ColumnTermsTiled : Nvfp4ScaleLayout::RowMajor, kScale, nullptr);
+        const infernix::Tensor values(out.p, infernix::DType::BF16, {kWidth, rows});
+        if (fixed) {
+            infernix::ops::q8_g128_encode(values, fixed_planes(expected), input, nullptr);
+        } else {
+            infernix::ops::detail::encode_nvfp4_column_terms(values, planes(expected), tiled ? infernix::ops::detail::kNvfp4ColumnTermsTiled : Nvfp4ScaleLayout::RowMajor,
+                                                             kScale, nullptr);
+        }
         std::vector<std::uint8_t> a(written.bytes), b(expected.bytes);
         CUDA_CHECK(cudaMemcpy(a.data(), written.p, a.size(), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(b.data(), expected.p, b.size(), cudaMemcpyDeviceToHost));
-        check(a == b, where + ": the output's terms are the projection's own encoder's");
-        check(std::ranges::any_of(a, [](std::uint8_t v) { return v != 0; }), where + ": the output's terms are not all zero");
+        check(a == b, where + ": the encoded output is the projection's own encoder's");
+        check(std::ranges::any_of(a, [](std::uint8_t v) { return v != 0; }), where + ": the encoded output is not all zero");
     }
 };
 
@@ -466,7 +489,7 @@ public:
         call.pv8         = pv8;
         constexpr std::uint32_t kUntouched = 0xA5A5A5A5U;
         CUDA_CHECK(cudaMemset(scratch_.p, 0xA5, sizeof(kUntouched)));
-        const EncodedOutput terms(rows, (first + rows) % 2 != 0);
+        const EncodedOutput terms(rows, first + rows);
         terms.ask(call);
         terms.compare(target_attention(call, scratch_.p, scratch_.bytes, nullptr), out_, "position " + std::to_string(first) + ", rows " + std::to_string(rows));
         std::uint32_t record = 0; // the first partial sum's maximum, if any block ran cut
@@ -633,7 +656,7 @@ void lanes_campaign(const World& world, const std::vector<int>& firsts, int rows
     for (const bool replayed : {true, false}) {
         call.replayed = replayed;
         CUDA_CHECK(cudaMemset(out.p, 0xFF, out.bytes));
-        const EncodedOutput terms(batch * rows, replayed);
+        const EncodedOutput terms(batch * rows, (replayed ? 1 : 0) + 2 * (batch % 2));
         terms.ask(call);
         terms.compare(target_attention(call, scratch.p, scratch.bytes, nullptr), out, name);
         std::vector<Word> got(q.size());
@@ -727,7 +750,7 @@ void nodes_campaign(const World& world, const std::vector<std::pair<int, int>>& 
     call.history_ks = word(dks), call.history_vs = word(dvs);
     call.nodes = ints(dnodes), call.lasts = ints(dlasts), call.ancestors = static_cast<const std::uint8_t*>(dancestors.p);
     CUDA_CHECK(cudaMemset(out.p, 0xFF, out.bytes));
-    const EncodedOutput terms(static_cast<int>(call.batch) * kBlock, seed % 2 != 0);
+    const EncodedOutput terms(static_cast<int>(call.batch) * kBlock, static_cast<int>(seed % 4));
     terms.ask(call);
     const bool wrote = target_attention(call, scratch.p, scratch.bytes, nullptr);
     check(wrote, name + ": a node call's output is encoded");

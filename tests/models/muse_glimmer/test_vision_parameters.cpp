@@ -156,6 +156,14 @@ int main() {
         mutant = f.directory;
         mutant.components.at("text").config["source_revision"] = "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa";
         rejects([&] { (void)v::inspect_parameters(mutant); }, "a tower beside another checkpoint's text accepted");
+        // The same tower beside text quantized to 8 bits from the BF16 release, each naming that text.
+        mutant = f.directory;
+        for (auto* config : {&mutant.components.at("text").config, &mutant.components.at("vision").config["target_config"]}) {
+            (*config)["weight_precision"] = "q8_g128_fp16", (*config)["source_revision"] = "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa";
+        }
+        (void)v::inspect_parameters(mutant);
+        mutant.components.at("vision").config["target_config"] = f.directory.components.at("vision").config.at("target_config");
+        rejects([&] { (void)v::inspect_parameters(mutant); }, "a tower that names another text accepted");
         mutant = f.directory;
         mutant.components.erase("text");
         rejects([&] { (void)v::inspect_parameters(mutant); }, "a tower without its text accepted");

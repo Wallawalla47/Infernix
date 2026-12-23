@@ -7,16 +7,20 @@
 // Every host decision reaches the kernels through device words (CallWords), so a captured call runs at any positions, lanes
 // and pages.
 //
+// The matrices are Meta's NVFP4 ones or 8-bit ones (WeightPrecision), whose products are infernix/ops/q8_g128.h's at every width:
+// a column's bits depend on nothing but the column there, and `terms` and `head_terms` do not apply.
+//
 // Column invariance. The two W4A16 attention projections take their activations as two 4-bit terms (attention-a4-residual), or in 16
 // bits on their column-invariant route; either way, as every other Op does, they give a column the same bits at any width. A lane's
 // logits therefore depend on its own tokens alone: not on the batch, nor on whether a prompt call of any size, a draft round, a
-// plain step or a replay computed them. Only a prompt's int8_scores and pv8 make them depend on which tokens were the prompt's.
+// plain step or a replay computed them. Only a prompt's int8_scores and pv8 make them depend on which tokens were the prompt's, and an 8-bit text's a8.
 
 #include "artifact/binder.h"
 #include "core/arena.h"
 #include "core/layout.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "infernix/ops/q8_g128.h"
 #include "infernix/ops/rg16_linear.h"
 #include "models/ablate/parameters.h"
 #include "models/muse_glimmer/execution/lora.h"
@@ -81,6 +85,7 @@ struct TrunkCall {
     bool head_terms         = false;   // head-a4-residual-3: the head's activations as three 4-bit terms
     bool int8_scores        = false;   // prompt-int8-scores and prompt-pv8: the global layers' attention over an INT8 history on
     bool pv8                = false;   // integer tensor cores (target_attention_mma.h); another history ignores them
+    bool a8                 = false;   // --a8-activations, of an 8-bit text: the layers' matrices take 8-bit inputs instead of 16-bit ones
     // Called once the rows' text embeddings are enqueued, to overlay media rows on them (BF16 [H, rows]).
     const std::function<void(const Tensor&)>* embedded = nullptr;
     Tensor logits;                     // FP32 [V, n], the call's last n rows; no data: none
@@ -104,11 +109,6 @@ struct TrunkCall {
     std::uint32_t begin = 0, end = kTargetLayers;
 };
 
-// Whether a decode call of `columns` columns, with TrunkCall::head_terms or without, writes TrunkCall::winners.
-[[nodiscard]] constexpr bool writes_winners(std::uint32_t columns, bool head_terms) noexcept {
-    return head_terms || columns >= static_cast<std::uint32_t>(ops::kHeadWinnerMinColumns);
-}
-
 struct TrunkRoute {
     bool lossless    = false; // --lossless (lossless.cpp)
     bool reference   = false; // a lossless trunk's design reference: the MLP's 4-bit inputs and V's FP16 storage, each exact
@@ -121,12 +121,18 @@ public:
               const LoraBinding* lora = nullptr, const AblateSidecarBinding* ablate = nullptr, TrunkRoute route = {});
 
     // Workspace of calls of up to `rows` rows over all lanes; `split_rows`: the widest decode or verification call.
-    [[nodiscard]] static std::size_t workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora);
+    [[nodiscard]] static std::size_t workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora, WeightPrecision weights);
 
     // A lossless trunk's, of lanes of up to `context` positions; with an adapter of rank `lora` (0: none) and heads of up to
     // `bf16_rows` rows of BF16 logits (0: FP32 ones).
     [[nodiscard]] static std::size_t lossless_workspace_bytes(std::uint32_t rows, std::uint32_t context, std::uint32_t lora,
-                                                              std::uint32_t bf16_rows);
+                                                              std::uint32_t bf16_rows, WeightPrecision weights);
+
+    [[nodiscard]] WeightPrecision weights() const noexcept { return config_.weight_precision; }
+    // Whether a decode call of `columns` columns, with TrunkCall::head_terms or without, writes TrunkCall::winners.
+    [[nodiscard]] bool writes_winners(std::uint32_t columns, bool head_terms) const noexcept {
+        return eight_bit_ || head_terms || columns >= static_cast<std::uint32_t>(ops::kHeadWinnerMinColumns);
+    }
 
     // Enqueues a call. `state` over `backing`; `workspace` 256-byte aligned. A lossless trunk (--lossless, lossless.cpp)
     // runs its calls eagerly and stores V as BF16.
@@ -139,6 +145,9 @@ public:
 
 private:
     void head(const Tensor& columns, Tensor& normed, Tensor& logits, bool terms, WorkspaceArena& scratch, cudaStream_t stream) const;
+    // An 8-bit head's; columns and winners as ops::q8_g128_head's.
+    void eight_bit_head(const Tensor& normed, const ops::HeadColumn* columns, Tensor& logits, ops::HeadWinner* winners, WorkspaceArena& scratch,
+                        cudaStream_t stream) const;
     [[nodiscard]] ops::HeadCap cap() const;
 
     void enqueue_lossless(const TrunkCall& call, const TargetStateLayout& state, DeviceSpan backing, DeviceSpan workspace,
@@ -160,6 +169,7 @@ private:
     std::optional<AblateParameters> ablate_; // --ablate
     TrunkRoute route_;
     bool dynamic_lora_ = false;
+    bool eight_bit_    = false; // the matrices are Q8_G128_FP16, the embedding BF16
 };
 
 } // namespace infernix::models::muse_glimmer

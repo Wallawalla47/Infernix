@@ -29,6 +29,7 @@ using namespace infernix;
 using namespace infernix::runtime;
 using namespace infernix::models::muse_glimmer;
 using infernix::models::muse_glimmer::testing::Driver;
+using infernix::models::muse_glimmer::testing::fitted;
 using infernix::models::muse_glimmer::testing::Request;
 
 constexpr double kTopLimit       = 0.39; // test_text_forward_real.cpp's
@@ -38,7 +39,7 @@ std::vector<float> logits_of(const MuseGlimmerInstance& instance, DeviceContext&
                              std::uint32_t width, std::uint32_t first) {
     ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = width, .score_rows = std::min(width, 64U), .lossless = true};
     spec.pages = minimum_pages(spec);
-    Program program(instance.trunk, plan_program(spec), device);
+    Program program(instance.trunk, plan_program(fitted(instance.trunk, spec)), device);
     ScoreOptions options;
     options.logits_positions.resize(ids.size() - first);
     std::iota(options.logits_positions.begin(), options.logits_positions.end(), 0U);

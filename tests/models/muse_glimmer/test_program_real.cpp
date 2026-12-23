@@ -1,4 +1,5 @@
-// The Program on the real artifacts (INFERNIX_TEST_MUSE_TARGET_ARTIFACT, INFERNIX_TEST_MUSE_DFLASH2_ARTIFACT).
+// The Program on the real artifacts (INFERNIX_TEST_MUSE_TARGET_ARTIFACT, INFERNIX_TEST_MUSE_DFLASH2_ARTIFACT; both the same file for a drafter
+// of the artifact itself).
 //
 // On the default route (attention-a4-residual, head-a4-residual-3), a step-constrained request draws only its steps' tokens, and its
 // logits keep their bits after a pause that recomputes its prompt and what it generated, in other prompt calls, and where a prompt holds
@@ -34,6 +35,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -42,6 +44,7 @@ using namespace infernix;
 using namespace infernix::runtime;
 using namespace infernix::models::muse_glimmer;
 using infernix::models::muse_glimmer::testing::Driver;
+using infernix::models::muse_glimmer::testing::fitted;
 using infernix::models::muse_glimmer::testing::Request;
 
 constexpr std::uint32_t kContext = 4096, kLanes = 3;
@@ -85,7 +88,7 @@ int main(int argc, char** argv) {
         options.kv_capacity                       = KvCapacityPolicy::explicit_capacity((kLanes + 1) * kContext);
         options.fast_paths                        = false;
         options.speculative.backend               = SpeculativeBackend::DFlash2;
-        options.speculative.draft_model           = draft;
+        options.speculative.draft_model           = std::string_view(draft) == target ? "" : draft; // or the artifact's own
         options.speculative.ngram_draft_tokens    = kMaxCopies;
         options.speculative.ngram_archive_bytes   = 64ULL << 20;
         options.speculative.ngram_session_bytes   = 32ULL << 20;
@@ -94,6 +97,7 @@ int main(int argc, char** argv) {
         auto load        = construct_muse_glimmer(options, device);
         Program& drafted = *load.instance->program;
         const auto& frontend = load.instance->frontend;
+        const bool eight_bit = load.instance->trunk.weights() == WeightPrecision::Q8G128; // whose default route has no 4-bit terms
 
         // Three prompts: short, past one page, and past the ring's window; greedy, sampled, and sampled with a penalty.
         const auto request = [&](std::size_t offset, std::size_t length, std::uint32_t tokens, int kind) {
@@ -130,8 +134,9 @@ int main(int argc, char** argv) {
             const auto generate = [&](bool terms, std::uint32_t chunk, int pause, KvCacheStorage kv = KvCacheStorage::BFloat16, bool integers = false,
                                       const Request* made = nullptr) {
                 ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = chunk, .terms = terms, .head_terms = terms, .int8_scores = integers, .pv8 = integers, .kv = kv};
+                spec.a8    = eight_bit && !terms; // the 8-bit weights' other route: --a8-activations
                 spec.pages = minimum_pages(spec) * 2;
-                Program program(load.instance->trunk, plan_program(spec), device);
+                Program program(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
                 if (program.memory_summary().kv_cache != kv) { throw std::runtime_error("the memory summary names another KV format"); }
                 Driver driver(program, frontend);
                 Request r = steps;
@@ -156,7 +161,13 @@ int main(int argc, char** argv) {
             for (const Request* r : {&whole, &paused, &cut, &exact, &coded, &coded_paused, &summed, &summed_paused}) {
                 if (r->draws.size() != steps.tokens) { throw std::runtime_error("a constrained request lost its draws"); }
             }
-            if (exact.draws[0].logits == whole.draws[0].logits) { throw std::runtime_error("the 4-bit terms did not run"); }
+            if (exact.draws[0].logits == whole.draws[0].logits) { throw std::runtime_error("the 4-bit terms, or --a8-activations, did not run"); }
+            if (eight_bit) {
+                const Request again = generate(false, 77, 25);
+                for (std::size_t i = 0; i < steps.tokens; ++i) {
+                    if (exact.draws[i].logits != again.draws[i].logits) { throw std::runtime_error("8-bit activations: other logits after a pause or in other prompt calls"); }
+                }
+            }
             if (coded.draws[0].logits == whole.draws[0].logits) { throw std::runtime_error("the INT8 history did not run"); }
             if (summed.draws[0].logits == coded.draws[0].logits) { throw std::runtime_error("prompt-int8-scores and prompt-pv8 did not run"); }
             std::size_t legal = 0, equal = 0, coded_equal = 0;
@@ -187,7 +198,7 @@ int main(int argc, char** argv) {
             { // The same steps recorded on the device, with tokens observed, against the host's records of the same logits.
                 ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .terms = true, .head_terms = true};
                 spec.pages = minimum_pages(spec) * 2;
-                Program program(load.instance->trunk, plan_program(spec), device);
+                Program program(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
                 Driver driver(program, frontend);
                 Request host = steps;
                 for (std::uint32_t i = 0; i < steps.tokens; ++i) { host.constraint.observe.push_back({text.at(200 + i), 7, static_cast<TokenId>(kTargetVocabSize) - 1}); }
@@ -212,7 +223,7 @@ int main(int argc, char** argv) {
             { // A readout, on the device, against FP64 log-probabilities of the logits the same prompt call gave above.
                 ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .terms = true, .head_terms = true};
                 spec.pages = minimum_pages(spec) * 2;
-                Program program(load.instance->trunk, plan_program(spec), device);
+                Program program(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
                 Driver driver(program, frontend);
                 Request asked        = request(0, 900, 1, 0);
                 const auto& logits   = whole.draws[0].logits;
@@ -239,7 +250,7 @@ int main(int argc, char** argv) {
             for (const KvCacheStorage kv : {KvCacheStorage::Int8Group64, KvCacheStorage::BFloat16}) {
                 ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640, .score_rows = 64, .terms = true, .head_terms = true, .kv = kv};
                 spec.pages = minimum_pages(spec);
-                Program program(load.instance->trunk, plan_program(spec), device);
+                Program program(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
                 const auto window = [&](std::size_t shared, std::size_t tail, std::size_t salt) {
                     std::vector<TokenId> ids{200000}; // BOS
                     while (ids.size() < shared) { ids.push_back(text[ids.size() % text.size()]); }
@@ -301,7 +312,7 @@ int main(int argc, char** argv) {
         {
             ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640};
             spec.pages = minimum_pages(spec);
-            Program eager(load.instance->trunk, plan_program(spec), device);
+            Program eager(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
             Driver driver(eager, frontend);
             for (Request& r : plain) {
                 driver.start(r, 0);
@@ -322,7 +333,7 @@ int main(int argc, char** argv) {
         {
             ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .copies = kMaxCopies};
             spec.pages = minimum_pages(spec) * 2;
-            Program alone(load.instance->trunk, plan_program(spec), device); // copies without a drafter
+            Program alone(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device); // copies without a drafter
             Driver driver(alone, frontend);
             std::vector<Request> both = copying;
             std::vector<Request*> rows{&both[0], &both[1]};
@@ -376,7 +387,7 @@ int main(int argc, char** argv) {
                 } else {
                     ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640};
                     spec.pages = minimum_pages(spec);
-                    Program eager(load.instance->trunk, plan_program(spec), device);
+                    Program eager(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
                     Driver alone(eager, frontend);
                     row = &chain;
                     alone.start(chain, 0);
@@ -395,7 +406,7 @@ int main(int argc, char** argv) {
                 for (const bool tree : {false, true}) {
                     ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .copies = tree ? kMaxCopies : 0U, .kv = kv};
                     spec.pages = minimum_pages(spec) * 2;
-                    Program coded(load.instance->trunk, plan_program(spec), device);
+                    Program coded(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
                     if (tree) { coded.force_trees(16); }
                     Driver alone(coded, frontend);
                     Request& r         = outputs[tree ? 1 : 0] = branching(0);
@@ -411,7 +422,7 @@ int main(int argc, char** argv) {
         { // The archive: a question asked again copies the session's first answer. No drafter: it predicts much of it without a copy.
             ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .copies = kMaxCopies};
             spec.pages = minimum_pages(spec) * 2;
-            Program copies(load.instance->trunk, plan_program(spec), device);
+            Program copies(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
             Driver copier(copies, frontend);
             runtime::speculative::NgramArchive archive({.session_bytes = 32ULL << 20, .total_bytes = 64ULL << 20});
             Request first = request(0, 161, 120, 0), second = first;
@@ -447,7 +458,7 @@ int main(int argc, char** argv) {
                 {
                     ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640};
                     spec.pages = minimum_pages(spec);
-                    Program eager(load.instance->trunk, plan_program(spec), device);
+                    Program eager(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
                     Driver alone(eager, frontend);
                     Request* const row = &serial;
                     alone.start(serial, 0);
@@ -537,7 +548,7 @@ int main(int argc, char** argv) {
             {
                 ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640};
                 spec.pages = minimum_pages(spec);
-                Program eager(load.instance->trunk, plan_program(spec), device);
+                Program eager(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
                 Driver one(eager, frontend);
                 Request* const row = &alone;
                 one.start(alone, 0);
@@ -695,7 +706,7 @@ int main(int argc, char** argv) {
             EngineOptions fixed                   = options;
             fixed.speculative                     = {};
             fixed.speculative.backend             = SpeculativeBackend::DFlash2;
-            fixed.speculative.draft_model         = draft;
+            fixed.speculative.draft_model         = std::string_view(draft) == target ? "" : draft; // or the artifact's own
             fixed.speculative.draft_tokens        = 7;
             fixed.context_cache.enabled           = false;
             const auto chains = construct_muse_glimmer(fixed, device);
@@ -717,7 +728,7 @@ int main(int argc, char** argv) {
             {
                 ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640, .terms = true, .head_terms = true, .int8_scores = true, .pv8 = true, .kv = KvCacheStorage::Int8Group64};
                 spec.pages = minimum_pages(spec);
-                Program eager(shipped.instance->trunk, plan_program(spec), device);
+                Program eager(shipped.instance->trunk, plan_program(fitted(shipped.instance->trunk, spec)), device);
                 Driver one(eager, shipped.instance->frontend);
                 for (Request& r : want) {
                     Request* const row = &r;
@@ -725,7 +736,7 @@ int main(int argc, char** argv) {
                     one.run({&row, 1});
                 }
             }
-            if (want[0].out == plain[0].out && want[1].out == plain[1].out && want[2].out == plain[2].out) { throw std::runtime_error("the default route did not run"); }
+            if (!eight_bit && want[0].out == plain[0].out && want[1].out == plain[1].out && want[2].out == plain[2].out) { throw std::runtime_error("the default route did not run"); }
             Driver together(*shipped.instance->program, shipped.instance->frontend);
             std::uint64_t accepted_drafts = 0;
             for (const std::vector<std::size_t>& group : {std::vector<std::size_t>{0, 1, 2}, std::vector<std::size_t>{3, 4}}) {

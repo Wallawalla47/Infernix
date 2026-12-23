@@ -27,6 +27,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -157,7 +158,7 @@ std::vector<Tokens> replies(const char* target, const char* draft, const Start& 
     EngineOptions options = base(target, start, 2048);
     if (draft != nullptr) {
         options.speculative.backend           = SpeculativeBackend::DFlash2;
-        options.speculative.draft_model       = draft;
+        options.speculative.draft_model       = std::string_view(draft) == target ? "" : draft; // or the artifact's own
         options.speculative.draft_tokens_auto = true;
     }
     options.context_cache.host_capacity_bytes = std::size_t{1} << 30U;

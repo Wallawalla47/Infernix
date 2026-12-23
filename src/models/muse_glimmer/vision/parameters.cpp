@@ -2,6 +2,7 @@
 
 #include "artifact/formats.h"
 #include "artifact/layouts.h"
+#include "models/muse_glimmer/config.h"
 #include "models/muse_glimmer/vision/media_preparation.h"
 
 #include <algorithm>
@@ -21,7 +22,7 @@ using artifact::ParameterReference;
 using artifact::Shape;
 
 constexpr std::string_view kArchitecture = "MuseGlimmerForConditionalGeneration";
-constexpr std::string_view kRevision = "10be8b0abc62ea899ac715f7d9ad29517b203604";
+constexpr std::string_view kRevision = kNvfp4Revision; // the tower's own, beside 8-bit text too
 constexpr std::string_view kPrecision = "modelopt_mixed_nvfp4_mxfp8";
 constexpr std::uint64_t kHidden = 1536, kFf = 8960, kAdapter = 4096, kOut = 6656;
 constexpr std::uint64_t kPositions = 1024, kPosEdge = 32, kHeads = 16;
@@ -32,7 +33,7 @@ constexpr auto kNv = QType::NVFP4_MUL;
 bool full_attention(std::size_t layer) noexcept { return layer % 4 == 3 || layer == 49; }
 
 [[noreturn]] void invalid(std::string_view detail) {
-    throw ArtifactError("Muse Glimmer 1.5 NVFP4 vision: " + std::string(detail));
+    throw ArtifactError("Muse Glimmer 1.5 vision: " + std::string(detail));
 }
 
 const Json& require_field(const Json& config, std::string_view key) {
@@ -42,11 +43,11 @@ const Json& require_field(const Json& config, std::string_view key) {
     return *field;
 }
 
-const Json& target_config() {
-    static const Json expected{{"architectures", Json::array({kArchitecture})},
+Json target_config(bool nvfp4) {
+    return {{"architectures", Json::array({kArchitecture})},
         {"model_type", "muse_glimmer_text"}, {"schema_version", 1},
-        {"source_revision", kRevision}, {"weight_precision", "nvfp4_modelopt"}, {"hidden_size", kOut}};
-    return expected;
+        {"source_revision", nvfp4 ? kNvfp4Revision : kBf16Revision},
+        {"weight_precision", nvfp4 ? "nvfp4_modelopt" : "q8_g128_fp16"}, {"hidden_size", kOut}};
 }
 
 void validate_config(const artifact::Directory& d) {
@@ -55,11 +56,12 @@ void validate_config(const artifact::Directory& d) {
     }
     const auto& c = d.component("vision");
     if (c.target != "text" || c.proposal) { invalid("expected a vision component targeting text"); }
-    for (const auto& [key, expected] : target_config().items()) {
+    const Json target = target_config(require_field(d.component("text").config, "weight_precision") == "nvfp4_modelopt");
+    for (const auto& [key, expected] : target.items()) {
         if (require_field(d.component("text").config, key) != expected) { invalid("the text component differs at " + key); }
     }
     const auto& cfg = c.config;
-    if (require_field(cfg, "target_config") != target_config()) { invalid("declared text target differs from the release"); }
+    if (require_field(cfg, "target_config") != target) { invalid("declared text target differs from the release"); }
     for (const auto& [key, wanted] : std::array{
             std::pair{"model_type", std::string_view("muse_glimmer_vision")},
             std::pair{"source_revision", kRevision}, std::pair{"weight_precision", kPrecision},

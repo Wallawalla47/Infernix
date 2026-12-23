@@ -71,7 +71,12 @@ TextConfig parse_text_config(const artifact::Directory& directory) {
     expect_u32(config.at("schema_version"), 1, "schema_version");
 
     const auto& precision = config.at("weight_precision");
-    if (precision != "nvfp4_modelopt" && precision != "bf16") { wrong("weight_precision"); }
+    if (precision == "bf16") {
+        throw ArtifactError("Muse Glimmer 1.5: this artifact holds the BF16 weights, which Infernix does not run (55.7 GB of text "
+                            "weights): convert that release with --recipe muse_glimmer_1_5_int8, or download a converted file "
+                            "(docs/muse-glimmer.md)");
+    }
+    if (precision != "nvfp4_modelopt" && precision != "q8_g128_fp16") { wrong("weight_precision"); }
     const bool nvfp4 = precision == "nvfp4_modelopt";
     expect_string(config.at("source_revision"), nvfp4 ? kNvfp4Revision : kBf16Revision, "source_revision");
     expect_string(config.at("model_type"), kTextModelType, "model_type");
@@ -103,7 +108,7 @@ TextConfig parse_text_config(const artifact::Directory& directory) {
     if (!theta.is_array() || theta.size() != kTargetLayers) { wrong("layer_rope_theta"); }
 
     TextConfig out;
-    out.weight_precision = nvfp4 ? WeightPrecision::Nvfp4ModelOpt : WeightPrecision::Bf16;
+    out.weight_precision = nvfp4 ? WeightPrecision::Nvfp4ModelOpt : WeightPrecision::Q8G128;
     for (std::uint32_t layer = 0; layer < kTargetLayers; ++layer) {
         const bool global = target_global_layer(layer);
         const auto suffix = "[" + std::to_string(layer) + "]";

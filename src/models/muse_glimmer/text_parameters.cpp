@@ -30,7 +30,8 @@ constexpr std::uint64_t kFfn = kTargetIntermediate;
 
 class Inspection {
 public:
-    Inspection(const artifact::Directory& directory, bool nvfp4) : directory_(directory), nvfp4_(nvfp4) {}
+    Inspection(const artifact::Directory& directory, WeightPrecision precision)
+        : directory_(directory), nvfp4_(precision == WeightPrecision::Nvfp4ModelOpt) {}
 
     ParameterReference direct(std::string name, Shape shape, std::string_view input = {}) {
         const auto& binding = find_binding(name);
@@ -117,14 +118,15 @@ private:
     void check_parent(ObjectHandle handle, const Shape& shape, std::string_view name,
                       QuantLayout packed_layout) const {
         const auto& object = directory_.tensor(handle);
-        const bool packed = nvfp4_ && shape.size() == 2;
-        const auto format = packed ? QType::NVFP4_MUL : QType::BF16;
-        const auto layout = packed ? packed_layout : QuantLayout::Contiguous;
+        // An 8-bit text keeps its embedding in BF16.
+        const bool packed = shape.size() == 2 && (nvfp4_ || name != "text/token_embedding");
+        const auto format = !packed ? QType::BF16 : nvfp4_ ? QType::NVFP4_MUL : QType::Q8_G128_FP16;
+        const auto layout = !packed ? QuantLayout::Contiguous : nvfp4_ ? packed_layout : QuantLayout::RowSplit;
         if (object.shape != shape || object.format != artifact::format_name(format) ||
             object.layout != artifact::layout_name(layout)) {
             throw ArtifactError(std::string(name) + ": expected " +
                                 std::string(artifact::layout_name(layout)) + " " +
-                                (packed ? "NVFP4 multiplier" : "BF16") + " at the declared parent shape");
+                                std::string(artifact::format_name(format)) + " at the declared parent shape");
         }
         // The native layout also enforces byte size and object alignment.
         (void)artifact::describe_tensor(object);
@@ -143,11 +145,13 @@ private:
         if (!input.empty()) {
             const auto it = directory_.uses.find({name, std::string(input)});
             const bool a4 = nvfp4_ && (input.ends_with("/mlp_input") || input.ends_with("/mlp_activated"));
-            const auto policy = a4 ? artifact::ActivationPolicy::AllowA4 : artifact::ActivationPolicy::A16Only;
+            const auto policy = a4 ? artifact::ActivationPolicy::AllowA4 : nvfp4_ ? artifact::ActivationPolicy::A16Only
+                                                                                  : artifact::ActivationPolicy::AllowA8;
             if (it == directory_.uses.end() || it->second.activation_policy != policy ||
                 it->second.auxiliaries.size() != (a4 ? 1U : 0U)) {
                 throw ArtifactError(name + "@" + std::string(input) +
-                                    (a4 ? ": expected calibrated static W4A4 Use" : ": expected plain A16Only Use"));
+                                    (a4 ? ": expected calibrated static W4A4 Use" : nvfp4_ ? ": expected plain A16Only Use"
+                                                                                           : ": expected plain AllowA8 Use"));
             }
             if (a4) {
                 const auto aux = it->second.auxiliaries.find("activation_input_scale");
@@ -171,12 +175,14 @@ private:
     }
 };
 
-TextParameters inspect(const artifact::Directory& directory, bool nvfp4) {
+} // namespace
+
+TextParameters inspect_text_parameters(const artifact::Directory& directory, WeightPrecision precision) {
     if (!holds_target_components(directory) ||
         directory.component("text").target || directory.component("text").proposal) {
         throw ArtifactError("a Muse Glimmer 1.5 artifact holds a text component and at most a vision and a dflash2 one");
     }
-    Inspection in(directory, nvfp4);
+    Inspection in(directory, precision);
     TextParameters out;
     out.token_embedding = in.direct("text/token_embedding", {kTargetVocabSize, kHidden});
     out.final_norm = in.direct("text/final_norm", {kHidden});
@@ -204,13 +210,11 @@ TextParameters inspect(const artifact::Directory& directory, bool nvfp4) {
     return out;
 }
 
-TextBindings bind_text(artifact::Binder& binder, bool nvfp4, artifact::Residency embedding) {
+TextBindings bind_text(artifact::Binder& binder, artifact::Residency embedding) {
     const auto& directory = binder.reader().directory();
     auto config = parse_text_config(directory);
-    if (config.weight_precision != (nvfp4 ? WeightPrecision::Nvfp4ModelOpt : WeightPrecision::Bf16)) {
-        throw ArtifactError("Muse Glimmer artifact precision does not match the requested bind");
-    }
-    TextBindings out{std::move(config), inspect(directory, nvfp4)};
+    const bool nvfp4 = config.weight_precision == WeightPrecision::Nvfp4ModelOpt;
+    TextBindings out{config, inspect_text_parameters(directory, config.weight_precision)};
     out.parameters.token_embedding.residency = embedding;
     const std::size_t embedded               = out.parameters.token_embedding.binding.parts.front().object.index;
     // Structural inspection only returns handles. The runtime frontend consumes
@@ -257,18 +261,6 @@ TextBindings bind_text(artifact::Binder& binder, bool nvfp4, artifact::Residency
         }
     }
     return out;
-}
-
-} // namespace
-
-TextParameters inspect_bf16_text_parameters(const artifact::Directory& directory) { return inspect(directory, false); }
-
-TextParameters inspect_nvfp4_text_parameters(const artifact::Directory& directory) { return inspect(directory, true); }
-
-TextBindings bind_bf16_text(artifact::Binder& binder) { return bind_text(binder, false, artifact::Residency::Device); }
-
-TextBindings bind_nvfp4_text(artifact::Binder& binder, artifact::Residency embedding) {
-    return bind_text(binder, true, embedding);
 }
 
 } // namespace infernix::models::muse_glimmer

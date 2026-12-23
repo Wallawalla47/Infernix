@@ -4,6 +4,7 @@
 #include "core/pdl.cuh"
 #include "ops/kernel/rmsnorm.cuh"
 #include "ops/linear/nvfp4/nvfp4_column_encode.cuh"
+#include "ops/linear/q8_g128/q8_g128_encode.cuh"
 
 #include <array>
 #include <cstddef>
@@ -106,6 +107,13 @@ void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ po
                 ops::store_vec(planes.codes.codes + token * (h / 2) + group * 8, make_uint2(code.codes_lo, code.codes_hi));
                 planes.codes.scales[token * (h / 16) + group] = code.scale;
             }
+        } else if constexpr (Planes == Form::Fixed16 || Planes == Form::Fixed8) {
+            constexpr int kGroup = ops::detail::kQ8G128Group;
+            static_assert(kGroup == 4 * 32 && h % kGroup == 0);
+            for (int group = tid >> 5; group < h / kGroup; group += threads / 32) {
+                ops::detail::q8_g128_encode_group<Planes == Form::Fixed16 ? 2 : 1>(ops::load_vec<uint2>(row + group * kGroup + (tid & 31) * 4),
+                                                                                   static_cast<int>(blockIdx.x), group, h, planes.fixed);
+            }
         } else {
             constexpr auto layout = Planes == Form::Terms ? ops::detail::Nvfp4ScaleLayout::RowMajor : ops::detail::kNvfp4ColumnTermsTiled;
             ops::detail::encode_nvfp4_column<h, ops::detail::kNvfp4ColumnTerms, layout>(
@@ -123,6 +131,8 @@ auto kernel_for(Form form) {
     return form == Form::None    ? post_residual_next<Cut, Form::None>
            : form == Form::Terms ? post_residual_next<Cut, Form::Terms>
            : form == Form::Codes ? post_residual_next<Cut, Form::Codes>
+           : form == Form::Fixed16 ? post_residual_next<Cut, Form::Fixed16>
+           : form == Form::Fixed8  ? post_residual_next<Cut, Form::Fixed8>
                                  : post_residual_next<Cut, Form::TiledTerms>;
 }
 
@@ -161,7 +171,9 @@ Receipt try_fused(const Tensor& branch, const Tensor& post_gain, Tensor& residua
                          !(cut.alpha <= 4.F) || cut.width < 1 || (cut.lane_on != nullptr && cut.slots == nullptr))) {
         throw std::invalid_argument("Muse fused residual RMS: an invalid cut");
     }
-    if (planes.form == Form::Codes ? !planes.codes.codes || !planes.codes.scales || planes.codes.terms != 1 || !(planes.divisor > 0.F)
+    const bool fixed = planes.form == Form::Fixed16 || planes.form == Form::Fixed8;
+    if (fixed ? !planes.fixed.high || !planes.fixed.scales || planes.fixed.stride < rows || (planes.form == Form::Fixed16) != (planes.fixed.low != nullptr)
+        : planes.form == Form::Codes ? !planes.codes.codes || !planes.codes.scales || planes.codes.terms != 1 || !(planes.divisor > 0.F)
                                    : planes.form != Form::None && (!planes.terms.codes || !planes.terms.scales || !planes.terms.inverse)) {
         throw std::invalid_argument("Muse fused residual RMS: no planes for the encoded output");
     }

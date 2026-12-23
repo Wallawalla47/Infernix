@@ -1,12 +1,13 @@
-// The target forward on the real NVFP4 artifact (INFERNIX_TEST_MUSE_TARGET_ARTIFACT):
+// The target forward on a real artifact (INFERNIX_TEST_MUSE_TARGET_ARTIFACT), of the NVFP4 or the 8-bit weights:
 //   - its 16 best tokens' log probabilities against the BF16 checkpoint's (fixtures/muse_reference_top16.json). The
-//     distance holds the NVFP4 quantization, so the limit is set between the correct arithmetic's and the nearest defect
-//     seen: 0.31 over these cases, and 0.48 with the final norm's gain read as 1 + weight;
+//     distance holds the quantization, so the limit of the NVFP4 weights is set between the correct arithmetic's and the nearest defect
+//     seen: 0.31 over these cases, and 0.48 with the final norm's gain read as 1 + weight. The 8-bit weights are at 0.056;
 //   - with 16-bit activations, with attention-a4-residual's 4-bit terms and with head-a4-residual-3's beside them (the default) a call's
 //     columns have the bits of one-column calls at every width, narrow and wide, so logits do not depend on how the prefix cache cut a
-//     prompt, nor on a round's width.
+//     prompt, nor on a round's width. The same of the 8-bit weights with 16-bit activations and with --a8-activations.
 
 #include "models/muse_glimmer/execution/dflash2_drafter.h"
+#include "program_driver.h"
 #include "runtime/engine/muse_glimmer_instance.h"
 
 #include "core/device.h"
@@ -28,22 +29,26 @@ namespace {
 using namespace infernix;
 using namespace infernix::runtime;
 using namespace infernix::models::muse_glimmer;
+using infernix::models::muse_glimmer::testing::fitted;
 
-constexpr double kTopLimit       = 0.39;
 constexpr std::uint32_t kContext = 4096;
 
 struct Route {
     const char* name;
-    bool terms = false, head_terms = false;
+    double limit;
+    bool terms = false, head_terms = false, a8 = false;
 };
-constexpr Route kRoutes[] = {{"16 bits"}, {"4-bit terms in the attention projections", true}, {"4-bit terms there and in the head", true, true}};
+std::vector<Route> routes_of(WeightPrecision weights) {
+    if (weights == WeightPrecision::Q8G128) { return {{"16 bits", 0.1}, {.name = "8-bit activations", .limit = 0.2, .a8 = true}}; }
+    return {{"16 bits", 0.39}, {"4-bit terms in the attention projections", 0.39, true}, {"4-bit terms there and in the head", 0.39, true, true}};
+}
 
 // The logits of positions first - 1 on (the last token is a target only), computed in calls of `width` tokens.
 std::vector<float> logits_of(const MuseGlimmerInstance& instance, DeviceContext& device, const std::vector<TokenId>& ids,
                              std::uint32_t width, std::uint32_t first, const Route& route) {
-    ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = width, .score_rows = std::min(width, 64U), .terms = route.terms, .head_terms = route.head_terms};
+    ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = width, .score_rows = std::min(width, 64U), .terms = route.terms, .head_terms = route.head_terms, .a8 = route.a8};
     spec.pages = minimum_pages(spec);
-    Program program(instance.trunk, plan_program(spec), device);
+    Program program(instance.trunk, plan_program(fitted(instance.trunk, spec)), device);
     ScoreOptions options;
     options.logits_positions.resize(ids.size() - first);
     std::iota(options.logits_positions.begin(), options.logits_positions.end(), 0U);
@@ -55,7 +60,7 @@ std::vector<float> logits_of(const MuseGlimmerInstance& instance, DeviceContext&
 bool statistics(const MuseGlimmerInstance& instance, DeviceContext& device, const std::vector<TokenId>& ids, std::uint32_t width) {
     ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = width, .score_rows = std::min(width, 64U)};
     spec.pages = minimum_pages(spec);
-    Program program(instance.trunk, plan_program(spec), device);
+    Program program(instance.trunk, plan_program(fitted(instance.trunk, spec)), device);
     constexpr std::uint32_t kFirst = 3, kTop = 5, kCandidates = 2;
     const std::size_t scored       = ids.size() - kFirst;
     ScoreOptions options;
@@ -141,8 +146,9 @@ int main(int argc, char** argv) {
         DeviceContext device(options.device);
         const auto load = construct_muse_glimmer(options, device);
 
+        const auto routes = routes_of(load.instance->trunk.weights());
         bool ok = true;
-        for (const Route& route : kRoutes) {
+        for (const Route& route : routes) {
             double total = 0;
             for (const auto& c : fixture.at("cases")) {
                 auto ids = c.at("token_ids").get<std::vector<TokenId>>();
@@ -152,8 +158,8 @@ int main(int argc, char** argv) {
                 total += d;
             }
             const double mean = total / static_cast<double>(fixture.at("cases").size());
-            std::cout << route.name << ", mean " << mean << " (limit " << kTopLimit << ")\n";
-            if (!(mean < kTopLimit)) {
+            std::cout << route.name << ", mean " << mean << " (limit " << route.limit << ")\n";
+            if (!(mean < route.limit)) {
                 std::cerr << "FAILED: the target's distribution is too far from the reference\n";
                 ok = false;
             }
@@ -172,7 +178,7 @@ int main(int argc, char** argv) {
             for (std::size_t i = 0; i < length + 1; ++i) { ids.push_back(seed[i % seed.size()]); }
             const auto first = static_cast<std::uint32_t>(length + 1 - kRows);
             std::vector<float> before;
-            for (const Route& route : kRoutes) {
+            for (const Route& route : routes) {
                 const auto base = logits_of(*load.instance, device, ids, 16, first, route);
                 if (base == before) { throw std::runtime_error(std::string("the route did not run: ") + route.name); }
                 before = base;

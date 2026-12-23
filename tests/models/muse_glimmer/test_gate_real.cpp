@@ -25,6 +25,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -97,7 +98,7 @@ EngineOptions generation(const char* target, const char* draft, const std::files
     options.context_cache.host_capacity_bytes = std::size_t{1} << 30U;
     if (draft != nullptr) {
         options.speculative.backend           = SpeculativeBackend::DFlash2;
-        options.speculative.draft_model       = draft;
+        options.speculative.draft_model       = std::string_view(draft) == target ? "" : draft; // or the artifact's own
         options.speculative.draft_tokens_auto = true;
     }
     return options;

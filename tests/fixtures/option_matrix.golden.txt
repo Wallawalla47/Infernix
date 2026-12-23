@@ -493,7 +493,7 @@ flash-next	--a8-activations	ok
 qwen4-moe	--a8-activations	ok
 inkling2	--a8-activations	ok
 mistral5	--a8-activations	ok
-muse-glimmer	--a8-activations	refused: Muse Glimmer 1.5: --a8-activations selects 8-bit activations, which this checkpoint's fixed arithmetic does not take
+muse-glimmer	--a8-activations	refused: Muse Glimmer 1.5: the NVFP4 checkpoint fixes its arithmetic; --a8-activations is for the artifact with 8-bit weights
 qwen35-dense	--chat-template template.jinja	ok
 qwen35-moe	--chat-template template.jinja	ok
 qwen35-moe-offloaded	--chat-template template.jinja	ok

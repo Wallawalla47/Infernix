@@ -62,6 +62,8 @@ struct ProgramSpec {
     bool head_terms          = false; // head-a4-residual-3: TrunkCall::head_terms
     bool int8_scores         = false; // prompt-int8-scores, over an INT8 history: TrunkCall::int8_scores
     bool pv8                 = false; // prompt-pv8, the same: TrunkCall::pv8
+    WeightPrecision weights  = WeightPrecision::Nvfp4ModelOpt; // the trunk's matrices
+    bool a8                  = false; // --a8-activations: TrunkCall::a8 of the prompt calls, with 8-bit weights
     bool lossless            = false; // --lossless: the trunk's exact route, every call eager
     KvCacheStorage kv        = KvCacheStorage::BFloat16; // the global layers' (--kv-dtype): BF16 or INT8-G64
     std::uint32_t lora       = 0;     // --lora: the adapter's rank, whose terms need more workspace; 0: none

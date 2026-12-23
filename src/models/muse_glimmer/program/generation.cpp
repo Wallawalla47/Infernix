@@ -243,6 +243,7 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     call.head_terms   = plan_.spec.head_terms;
     call.int8_scores  = plan_.spec.int8_scores && prompt;
     call.pv8          = plan_.spec.pv8 && prompt;
+    call.a8           = plan_.spec.a8 && prompt;
     if (logit_rows != 0) { call.logits = logits(logit_rows); }
     call.hidden    = hidden;
     call.columns   = columns;
@@ -327,7 +328,7 @@ Program::Drawn Program::chain_call(std::span<const SequenceHandle> rows, std::sp
         const auto ban    = masks != nullptr ? masks->reasoning_ban(r) : runtime::ReasoningBan{};
         // Past the first column only the drafts, still on the device, tell whether the reasoning is closed.
         drawn.kinds[r] = draw_kind(l, masks != nullptr && masks->constrained(r));
-        const bool head = !plan_.spec.lossless && writes_winners(drawn.columns, plan_.spec.head_terms) && (width == 1 || !ban.active());
+        const bool head = !plan_.spec.lossless && trunk_.writes_winners(drawn.columns, plan_.spec.head_terms) && (width == 1 || !ban.active());
         if (drawn.kinds[r] == DrawKind::Winner && !head) { drawn.kinds[r] = DrawKind::Greedy; }
         for (std::uint32_t c = 0; c < width; ++c) { stage_head(host, drawn.first[r] + c, drawn.kinds[r] == DrawKind::Winner, ban, false); }
     }
@@ -492,6 +493,7 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     call.head_terms  = plan_.spec.head_terms;
     call.int8_scores = plan_.spec.int8_scores;
     call.pv8         = plan_.spec.pv8;
+    call.a8          = plan_.spec.a8;
     call.words       = {static_cast<int*>(plan_.prompt_words.bind(backing_).data), columns};
     upload_pinned(call.words.base, words_.data(), CallWords::words(columns) * sizeof(int), device_.stream);
     call.tables     = static_cast<const int*>(plan_.state.tables.bind(backing_).data);

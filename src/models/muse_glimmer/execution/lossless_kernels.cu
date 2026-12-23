@@ -1,6 +1,7 @@
 #include "models/muse_glimmer/execution/lossless_kernels.h"
 
 #include "core/device.h"
+#include "models/muse_glimmer/execution/text_kernels.h"
 #include "models/muse_glimmer/geometry.h"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 #include "ops/lossless/cr_math.cuh"
@@ -96,6 +97,7 @@ unsigned grid(std::size_t items) { return static_cast<unsigned>((items + kThread
 } // namespace
 
 void lossless_embedding(const int* ids, const Weight& w, Tensor& out, cudaStream_t stream) {
+    if (w.qtype == QType::BF16) { return embedding(ids, w, out, stream); } // the values themselves
     embedding_kernel<<<out.ne[1], kThreads, 0, stream>>>(ids, static_cast<const std::uint8_t*>(w.qdata),
                                                          static_cast<Bf*>(out.data), w.k, w.weight_multiplier);
     CUDA_CHECK(cudaGetLastError());

@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/execution/dflash2_parameters.h"
+#include "models/muse_glimmer/config.h"
 #include "artifact/formats.h"
 
 #include <filesystem>
@@ -153,6 +154,33 @@ void binding(const Json& fixture) {
         auto extra = whole;
         extra.bindings.emplace("dflash2/other", whole.bindings.at("dflash2/final_norm"));
         rejects<ArtifactError>([&] { (void)inspect_dflash2(extra, extra); }, "unexpected bindings");
+
+        // Beside 8-bit text it borrows that text's BF16 embedding and Q8_G128_FP16 head, and names no source for them.
+        auto eight = whole;
+        const auto as = [&](const char* name, QType type, QuantLayout layout) {
+            auto& object  = std::get<TensorObject>(eight.objects.at(eight.bindings.at(name).parts.front().object.index));
+            object.format = format_name(type), object.layout = layout_name(layout), object.bytes = weight_geometry(type, layout, object.shape).bytes;
+        };
+        as("text/token_embedding", QType::BF16, QuantLayout::Contiguous);
+        as("text/output_head", QType::Q8_G128_FP16, QuantLayout::RowSplit);
+        for (const char* input : {"text/final_hidden", "dflash2/final_hidden"}) {
+            eight.uses.at({"text/output_head", input}).activation_policy = ActivationPolicy::AllowA8;
+        }
+        for (auto* config : {&eight.components.at("text").config, &eight.components.at("dflash2").config["target_config"]}) {
+            (*config)["weight_precision"] = "q8_g128_fp16", (*config)["source_revision"] = kBf16Revision;
+        }
+        eight.components.at("dflash2").config.erase("external_weight_lineage");
+        eight.provenance["sources"].erase("base");
+        require(inspect_dflash2(eight, eight).target_head.binding.parts.front().object == plan.target_head.binding.parts.front().object,
+                "bound the drafter beside 8-bit text");
+        auto sourced = eight;
+        sourced.components.at("dflash2").config["external_weight_lineage"] = whole.components.at("dflash2").config.at("external_weight_lineage");
+        rejects<ArtifactError>([&] { (void)inspect_dflash2(sourced, sourced); }, "unexpected fields");
+        rejects<ArtifactError>([&] { (void)inspect_dflash2(f.companion, eight); }, "not a companion file");
+        rejects<ArtifactError>([&] { (void)inspect_dflash2(whole, eight); }, "unexpected fields");
+        auto other = whole; // a drafter of the 4-bit artifact without the source it names there
+        other.components.at("dflash2").config.erase("external_weight_lineage");
+        rejects<ArtifactError>([&] { (void)inspect_dflash2(other, eight); }, "companion.target_config");
     }
     bad([](auto&, auto& t) {
         t.components.at("text").config["num_hidden_layers"] = 51;

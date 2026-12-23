@@ -267,9 +267,12 @@ struct Scenario {
         Weight calibrated;
         calibrated.k                   = h;
         calibrated.input_scale_divisor = 5.25F;
-        const std::size_t bytes = std::max(od::nvfp4_column_terms_bytes(rows, h), od::nvfp4_a4_workspace_capacity_bytes(rows, h));
+        const std::size_t bytes = std::max({od::nvfp4_column_terms_bytes(rows, h), od::nvfp4_a4_workspace_capacity_bytes(rows, h),
+                                            infernix::ops::q8_g128_planes_bytes(h, rows, infernix::ops::Q8G128Input::Bits16)});
         const DeviceBuffer fused_planes(bytes), own(bytes);
-        for (const Form form : {Form::Terms, Form::TiledTerms, Form::Codes}) {
+        for (const Form form : {Form::Terms, Form::TiledTerms, Form::Codes, Form::Fixed16, Form::Fixed8}) {
+            const bool fixed = form == Form::Fixed16 || form == Form::Fixed8;
+            const auto input_bits = form == Form::Fixed16 ? infernix::ops::Q8G128Input::Bits16 : infernix::ops::Q8G128Input::Bits8;
             CUDA_CHECK(cudaMemset(fused_planes.p, 0, bytes));
             CUDA_CHECK(cudaMemset(own.p, 0, bytes));
             CUDA_CHECK(cudaDeviceSynchronize()); // the kernels run on another stream
@@ -277,7 +280,9 @@ struct Scenario {
                 WorkspaceArena arena(DeviceSpan{in.p, in.bytes});
                 mr::NextPlanes out;
                 out.form = form;
-                if (form == Form::Codes) {
+                if (fixed) {
+                    out.fixed = infernix::ops::q8_g128_planes(arena, h, rows, input_bits);
+                } else if (form == Form::Codes) {
                     out.codes = od::allocate_nvfp4_a4_workspace(arena, rows, h), out.divisor = calibrated.input_scale_divisor;
                 } else {
                     out.terms = od::allocate_nvfp4_column_terms(arena, rows, h);
@@ -287,7 +292,9 @@ struct Scenario {
             reset();
             (void)mr::try_fused(input, post, fast_r, gain, fast_y, 120, device.stream, {}, planes(fused_planes));
             const auto other = planes(own);
-            if (form == Form::Codes) {
+            if (fixed) {
+                infernix::ops::q8_g128_encode(fast_y, other.fixed, input_bits, device.stream);
+            } else if (form == Form::Codes) {
                 od::launch_nvfp4_a4_quantize(fast_y, calibrated, other.codes, od::Nvfp4ScaleLayout::RowMajor, device.stream, true);
             } else {
                 od::encode_nvfp4_column_terms(fast_y, other.terms, form == Form::Terms ? od::Nvfp4ScaleLayout::RowMajor : od::kNvfp4ColumnTermsTiled, 0.F, device.stream);
