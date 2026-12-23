@@ -474,10 +474,12 @@ int dflash2(const Setup& setup, const Reference& ref, bool greedy_only, std::uin
                                compare(ref.plain.tokens, sampled.tokens, count, tokens), alpha, true);
         }
     }
+    // An artifact without the shortlist refuses the proposal head (load.cpp); any other failure of the start is one.
     std::optional<infernix::Engine> proposal;
     try {
         proposal.emplace(engine_options(setup, Drafts::DFlash2ProposalHead, 1), infernix::test::engine_host());
     } catch (const std::exception& error) {
+        if (std::string_view(error.what()).find("needs an artifact converted with --proposal") == std::string_view::npos) { throw; }
         std::printf("== DFlash2 %u with --lm-head-draft: not run (%s)\n", kDFlash2Drafts, error.what());
     }
     if (proposal) {

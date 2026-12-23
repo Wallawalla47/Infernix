@@ -218,10 +218,14 @@ bool ProgramImpl::screened_round(std::span<const std::uint32_t> lanes, std::int3
 
 bool ProgramImpl::stage_head(std::span<const std::uint32_t> lanes, std::int32_t columns) {
     const bool screened = screened_round(lanes, columns);
-    const bool draws    = screened && std::any_of(lanes.begin(), lanes.end(), [this](std::uint32_t index) {
-        const ops::SamplingConfig& sc = lanes_[index].sampling;
-        return sc.temperature > 0.0F || sc.presence_penalty > 0.0F;
-    });
+    bool draws          = false;
+    for (std::size_t b = 0; screened && b < lanes.size(); ++b) {
+        const ops::SamplingConfig& sc = lanes_[lanes[b]].sampling;
+        // An open thinking bans up to three tokens after the head: where one leads by more than the greedy margin it
+        // alone would be rescored, and the row's token chosen among estimates.
+        draws = draws || sc.temperature > 0.0F || sc.presence_penalty > 0.0F ||
+                (grammar_ != nullptr && grammar_->reasoning_ban(b).active());
+    }
     *reinterpret_cast<std::int32_t*>(host_io() + io_layout_.draw) = draws ? 1 : 0;
     return screened;
 }
