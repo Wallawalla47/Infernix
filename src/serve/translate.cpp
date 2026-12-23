@@ -238,30 +238,11 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
             invalid_prompt_option("reasoning effort conflicts with enable_thinking",
                                   "reasoning_effort", "conflicting_template_option");
         // A request effort overrides the server's thinking default.
-        result.enable_thinking = enables;
-        switch (*effort) {
-        case RequestedReasoningEffort::None:
-            result.reasoning_effort = infernix::ReasoningEffort::None;
-            break;
-        case RequestedReasoningEffort::Minimal:
-            result.reasoning_effort = infernix::ReasoningEffort::Minimal;
-            break;
-        case RequestedReasoningEffort::Low:
-            result.reasoning_effort = infernix::ReasoningEffort::Low;
-            break;
-        case RequestedReasoningEffort::Medium:
-            result.reasoning_effort = infernix::ReasoningEffort::Medium;
-            break;
-        case RequestedReasoningEffort::High:
-            result.reasoning_effort = infernix::ReasoningEffort::High;
-            break;
-        case RequestedReasoningEffort::XHigh:
-            result.reasoning_effort = infernix::ReasoningEffort::XHigh;
-            break;
-        case RequestedReasoningEffort::Max:
-            result.reasoning_effort = infernix::ReasoningEffort::Max;
-            break;
-        }
+        result.enable_thinking  = enables;
+        result.reasoning_effort = engine_reasoning_effort(*effort);
+    } else if (server.reasoning_effort && result.enable_thinking != false) {
+        result.reasoning_effort = server.reasoning_effort; // --reasoning-effort, for a request that thinks and names none
+        result.server_effort    = true;
     }
     return result;
 }
@@ -518,7 +499,7 @@ SettledThinking settle_thinking(const GenerationRequest& request, const ServeOpt
                                 std::uint32_t max_context) {
     SettledThinking out{.enabled = prompt.starts_in_reasoning || prompt.opens_reasoning,
                         .controls = requested,
-                        .effort   = semantics.reasoning_effort};
+                        .effort   = semantics.requested_effort()};
     if (!out.enabled) {
         // A prompt that cannot think, or one that opened the answer (/v1/decide's token constraints own every output
         // step): no budget.

@@ -95,6 +95,7 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--no-prefix-reuse"},
     {"--spec", "mtp", "--draft-tokens", "3", "--draft-tree-nodes", "auto"},
     {"--no-thinking"},
+    {"--reasoning-effort", "low"},
     {"--ngram-draft-tokens", "8", "--ngram-archive-mib", "64", "--ngram-session-mib", "8"},
     {"--ngram-draft-tokens", "8", "--ngram-session-mib", "8"},
     {"--ngram-draft-tokens", "8", "--ngram-archive-mib", "64", "--ngram-session-mib", "8", "--ngram-native-sessions"},

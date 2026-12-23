@@ -152,6 +152,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--no-lm-head-draft", false},
     ServeOptionArity{"--no-head-screens", false},
     ServeOptionArity{"--no-thinking", false},
+    ServeOptionArity{"--reasoning-effort"},
     ServeOptionArity{"--preserve-thinking", false},
     ServeOptionArity{"--tolerant-tool-calls", true},
     ServeOptionArity{"--tool-parameter-names"},
@@ -872,6 +873,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --seed N                   fixed random seed\n"
            "  --greedy                   force temperature 0 (exact argmax)\n"
            "  --no-thinking              disable the thinking mode (enabled by default)\n"
+           "  --reasoning-effort E       none | minimal | low | medium | high | xhigh | max: the\n"
+           "                             effort of requests that name none (default: the\n"
+           "                             model's own); none is --no-thinking\n"
            "  --preserve-thinking        retain closed-turn assistant reasoning\n"
            "                             in later prompts\n"
            "  --tolerant-tool-calls M    on | off: on recovers complete calls with a\n"
@@ -973,7 +977,7 @@ void refuse_unsupported_options(const ServeOptions& options, std::string_view ar
     const infernix::ModelKind* const kind = infernix::model_kind_of_architecture(architecture);
     if (kind == nullptr) { return; } // the load refuses an unknown architecture
     if (kind->model == infernix::OptionModel::Mistral5 && options.enable_thinking == false) {
-        throw std::invalid_argument("Mistral 5 has no reasoning-off mode, so --no-thinking would refuse every request; use "
+        throw std::invalid_argument("Mistral 5 has no reasoning-off mode, so --no-thinking and --reasoning-effort none would refuse every request; use "
                                     "--reasoning-effort low, its fastest effort");
     }
     const infernix::GivenOption given[] = {
@@ -1033,6 +1037,7 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
         redact_next = options.startup_argv.back() == "--api-key";
     }
     bool default_max_tokens_explicit = false;
+    bool no_thinking                 = false;
     bool request_log_keep_explicit = false;
     bool host_context_explicit     = false;
     bool spec_explicit             = false; // without --spec: product::apply_default_speculation
@@ -1596,8 +1601,17 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
                 options.speculative.proposal_head =
                     arg == "--lm-head-draft" ? ProposalHead::Optimized : ProposalHead::Full;
             }
-        } else if (arg == "--no-thinking") {
-            options.enable_thinking = false;
+        } else if (arg == "--no-thinking" || arg == "--reasoning-effort") { // one branch: MSVC's nesting limit, as above
+            if (arg == "--no-thinking") {
+                no_thinking = true;
+            } else {
+                const std::string_view name = require_value("--reasoning-effort");
+                const auto effort           = parse_requested_reasoning_effort(name);
+                if (!effort) {
+                    throw std::invalid_argument("--reasoning-effort must be none, minimal, low, medium, high, xhigh or max");
+                }
+                options.reasoning_effort = engine_reasoning_effort(*effort);
+            }
         } else if (arg == "--preserve-thinking") {
             options.preserve_thinking = true;
         } else if (arg == "--tolerant-tool-calls") {
@@ -1896,6 +1910,15 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
         }
     }
     conditional.resolve(options);
+    // --reasoning-effort none is --no-thinking, as in infernix; beside it no other effort has a request to apply to.
+    if (options.reasoning_effort == infernix::ReasoningEffort::None) {
+        no_thinking = true;
+        options.reasoning_effort.reset();
+    }
+    if (no_thinking && options.reasoning_effort) {
+        throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");
+    }
+    if (no_thinking) { options.enable_thinking = false; }
     return options;
 }
 

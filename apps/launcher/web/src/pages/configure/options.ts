@@ -634,6 +634,22 @@ const THINKING: FormSection = {
       usage: "Turn on for quick, direct answers when your clients do not choose thinking themselves. Leave off to keep the model's own thinking mode.",
     },
     {
+      kind: "select",
+      flag: "--reasoning-effort",
+      label: "Default reasoning effort",
+      help: "The effort of requests that think and name none (by default the model's own: High on Mistral 5 Nano). A request's own effort wins. A model that knows fewer efforts takes the nearest: Mistral 5 Nano has Low (minimal, low), High (medium, high) and Max (xhigh, max).",
+      usage: "Low gives shorter thinking and faster answers when your clients do not choose an effort; it is Mistral 5 Nano's way to think less, as it cannot turn thinking off. Leave unset to keep the model's own.",
+      options: [
+        { value: "minimal", label: "Minimal" },
+        { value: "low", label: "Low" },
+        { value: "medium", label: "Medium" },
+        { value: "high", label: "High" },
+        { value: "xhigh", label: "Extra high" },
+        { value: "max", label: "Max" },
+      ],
+      unsetLabel: "The model's default",
+    },
+    {
       kind: "number",
       flag: "--default-thinking-budget",
       label: "Default thinking budget",

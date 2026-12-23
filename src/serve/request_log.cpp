@@ -560,6 +560,9 @@ std::string format_server_start_json(
              {"default_output_tokens", options.default_max_tokens},
              {"default_thinking",
               options.enable_thinking ? Json(*options.enable_thinking) : Json(nullptr)},
+             {"default_reasoning_effort", options.reasoning_effort
+                                               ? Json(std::string(infernix::reasoning_effort_name(*options.reasoning_effort)))
+                                               : Json(nullptr)},
              {"default_thinking_budget", std::move(default_thinking_budget)},
              {"max_thinking_budget",
               options.max_thinking_budget ? Json(*options.max_thinking_budget) : Json(nullptr)},

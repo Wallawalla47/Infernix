@@ -185,6 +185,8 @@ struct ServeOptions {
     bool use_cuda_graph                    = true;
     bool allow_prefix_reuse                = true;
     std::optional<bool> enable_thinking;
+    // --reasoning-effort: the effort of a request that names none and thinks. `none` is --no-thinking and leaves this unset.
+    std::optional<infernix::ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
     // --tolerant-tool-calls on|off: recover complete calls with malformed wrapper/suffix output (Qwen's with normalized
     // values). Unset: the model's default (resolve_model_defaults): on for Qwen4-35B-A3B for now, off (strict) otherwise.

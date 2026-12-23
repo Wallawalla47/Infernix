@@ -803,6 +803,23 @@ std::optional<CaptureResult> run_capture(const std::filesystem::path& executable
     return CaptureResult{*output, code};
 }
 
+std::string plan_run_failure(const std::optional<CaptureResult>& run) {
+    if (!run) { return "infernix-serve --plan did not finish"; }
+    constexpr std::string_view kPrefix = "infernix-serve: ";
+    const std::string output           = strip_ansi(run->output);
+    for (std::size_t at = 0; at < output.size();) {
+        const std::size_t end       = std::min(output.find('\n', at), output.size());
+        const std::string_view line = std::string_view(output).substr(at, end - at);
+        if (line.starts_with(kPrefix)) {
+            std::string_view reason = line.substr(kPrefix.size());
+            while (!reason.empty() && (reason.back() == '\r' || reason.back() == ' ')) { reason.remove_suffix(1); }
+            if (!reason.empty()) { return "infernix-serve refused these settings: " + std::string(reason); }
+        }
+        at = end + 1;
+    }
+    return "infernix-serve --plan wrote no report (exit status " + std::to_string(run->exit_code) + ")";
+}
+
 PlanCapture capture_serve_plan(const std::filesystem::path& executable, const std::filesystem::path& artifact,
                                const std::vector<std::string>& options, const std::filesystem::path& data_dir,
                                std::chrono::milliseconds timeout, const EnvOverlay& env) {

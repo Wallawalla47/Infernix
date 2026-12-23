@@ -407,6 +407,11 @@ int main() {
         failures += check(start("MistralLarge5ForCausalLM", {"infernix-serve", "model.infernix", "--no-thinking"})
                                   .find("--reasoning-effort low") != std::string::npos,
                           "Mistral 5 started with --no-thinking");
+        failures += check(start("MistralLarge5ForCausalLM", {"infernix-serve", "model.infernix", "--reasoning-effort", "none"})
+                                  .find("--reasoning-effort low") != std::string::npos,
+                          "Mistral 5 started with --reasoning-effort none");
+        failures += check(start("MistralLarge5ForCausalLM", {"infernix-serve", "model.infernix", "--reasoning-effort", "low"}).empty(),
+                          "the effort the refusal names is refused itself");
         failures += check(start("MistralLarge5ForCausalLM", {"infernix-serve", "model.infernix"}).empty() &&
                               start("Qwen3_5ForCausalLM", {"infernix-serve", "model.infernix", "--no-thinking"}).empty(),
                           "a start without --no-thinking, or of another model, was refused");
@@ -1561,6 +1566,39 @@ int main() {
     const auto semantics = resolve_prompt_semantics(request, defaults);
     failures += check(!semantics.reasoning_effort && semantics.enable_thinking == true,
                       "omitted thinking did not resolve to the enabled template default");
+    {
+        // --reasoning-effort (GitHub issue 124): the effort of a request that names none and thinks; the request's own wins.
+        using infernix::ReasoningEffort;
+        const ServeOptions low = parse({"infernix-serve", "model.ninfer", "--reasoning-effort", "low"});
+        const auto resolved    = [&](const ServeOptions& server, auto&& change) {
+            GenerationRequest asked;
+            asked.max_tokens = 1;
+            change(asked);
+            return resolve_prompt_semantics(asked, server);
+        };
+        const auto plain = resolved(low, [](GenerationRequest&) {});
+        failures += check(plain.reasoning_effort == ReasoningEffort::Low && plain.enable_thinking == true && !plain.requested_effort(),
+                          "the server's effort did not reach a request without one, or counts as the client's");
+        const auto own = resolved(low, [](GenerationRequest& r) { r.reasoning_effort = RequestedReasoningEffort::Max; });
+        failures += check(own.reasoning_effort == ReasoningEffort::Max && own.requested_effort() == ReasoningEffort::Max,
+                          "the server's effort replaced the request's");
+        const auto nested = resolved(low, [](GenerationRequest& r) { r.chat_template_kwargs_json = R"({"reasoning_effort":"high"})"; });
+        failures += check(nested.reasoning_effort == ReasoningEffort::High, "the server's effort replaced the one in chat_template_kwargs");
+        const auto off = resolved(low, [](GenerationRequest& r) { r.enable_thinking = false; });
+        failures += check(!off.reasoning_effort && off.enable_thinking == false, "the server's effort turned thinking on again");
+        const ServeOptions none = parse({"infernix-serve", "model.ninfer", "--reasoning-effort", "none"});
+        const auto asked        = resolved(none, [](GenerationRequest& r) { r.enable_thinking = true; });
+        failures += check(none.enable_thinking == false && !none.reasoning_effort && asked.enable_thinking == true && !asked.reasoning_effort,
+                          "--reasoning-effort none is not --no-thinking");
+        for (const auto& wrong : {std::vector<std::string>{"infernix-serve", "model.ninfer", "--reasoning-effort", "lowest"},
+                                  std::vector<std::string>{"infernix-serve", "model.ninfer", "--reasoning-effort", "low", "--no-thinking"}}) {
+            bool refused = false;
+            try {
+                (void)parse(wrong);
+            } catch (const std::invalid_argument&) { refused = true; }
+            failures += check(refused, "an unknown effort, or one beside --no-thinking, was accepted");
+        }
+    }
     failures +=
         check(to_request_options(request, defaults, semantics, true).execution.allow_prefix_reuse,
               "resolved read-write cache policy did not reach Engine options");

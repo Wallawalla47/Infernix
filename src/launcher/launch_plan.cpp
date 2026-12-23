@@ -104,8 +104,7 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
         if (text) { plan = Json::parse(*text); }
     } catch (const Json::exception&) {}
     if (!plan.is_object()) {
-        out["error"] = !run ? "infernix-serve --plan did not finish" : "infernix-serve --plan wrote no report (exit status " +
-                                                                           std::to_string(run->exit_code) + ")";
+        out["error"]   = plan_run_failure(run);
         out["summary"] = out["error"];
         return out;
     }

@@ -263,6 +263,21 @@ parse_requested_reasoning_effort(std::string_view value) noexcept {
     return std::nullopt;
 }
 
+// The Engine's name for the same effort.
+[[nodiscard]] constexpr infernix::ReasoningEffort engine_reasoning_effort(RequestedReasoningEffort effort) noexcept {
+    using infernix::ReasoningEffort;
+    switch (effort) {
+    case RequestedReasoningEffort::None: return ReasoningEffort::None;
+    case RequestedReasoningEffort::Minimal: return ReasoningEffort::Minimal;
+    case RequestedReasoningEffort::Low: return ReasoningEffort::Low;
+    case RequestedReasoningEffort::Medium: return ReasoningEffort::Medium;
+    case RequestedReasoningEffort::High: return ReasoningEffort::High;
+    case RequestedReasoningEffort::XHigh: return ReasoningEffort::XHigh;
+    case RequestedReasoningEffort::Max: return ReasoningEffort::Max;
+    }
+    return ReasoningEffort::Medium; // no other value exists
+}
+
 [[nodiscard]] constexpr std::string_view
 requested_reasoning_effort_name(RequestedReasoningEffort effort) noexcept {
     switch (effort) {

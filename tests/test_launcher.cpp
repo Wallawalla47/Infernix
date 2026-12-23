@@ -1618,6 +1618,18 @@ void test_plan_runs_like_the_load() {
     fs::remove_all(root, ec);
 }
 
+// A plan run that left no report says why in the server's own words (GitHub issue 124).
+void test_plan_failure_names_the_reason() {
+    const auto says = [](std::string output, int code) { return plan_run_failure(CaptureResult{std::move(output), code}); };
+    check(says("infernix-serve: unknown option: --effort\r\nusage: infernix-serve <model.infernix> [options]\r\n", 1) ==
+              "infernix-serve refused these settings: unknown option: --effort",
+          "refused arguments are named");
+    check(says("some other text\nusage: infernix-serve: x\n", 1) == "infernix-serve --plan wrote no report (exit status 1)" &&
+              says("", 139) == "infernix-serve --plan wrote no report (exit status 139)",
+          "output without a reason gives the exit status");
+    check(plan_run_failure(std::nullopt) == "infernix-serve --plan did not finish", "a run that did not finish");
+}
+
 // RX-398 / RX-399.
 void test_round7_option_and_advice() {
     ScannedModel q35;
@@ -3328,6 +3340,7 @@ int main(int argc, char** argv) {
     test_load_advice();
     test_round7_option_and_advice();
     test_plan_runs_like_the_load();
+    test_plan_failure_names_the_reason();
     test_event_log();
     test_routing();
     test_launch_scripts();

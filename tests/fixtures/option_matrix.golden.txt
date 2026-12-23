@@ -364,8 +364,16 @@ qwen35-moe-offloaded	--no-thinking	ok
 flash-next	--no-thinking	ok
 qwen4-moe	--no-thinking	ok
 inkling2	--no-thinking	ok
-mistral5	--no-thinking	refused: Mistral 5 has no reasoning-off mode, so --no-thinking would refuse every request; use --reasoning-effort low, its fastest effort
+mistral5	--no-thinking	refused: Mistral 5 has no reasoning-off mode, so --no-thinking and --reasoning-effort none would refuse every request; use --reasoning-effort low, its fastest effort
 muse-glimmer	--no-thinking	ok
+qwen35-dense	--reasoning-effort low	ok
+qwen35-moe	--reasoning-effort low	ok
+qwen35-moe-offloaded	--reasoning-effort low	ok
+flash-next	--reasoning-effort low	ok
+qwen4-moe	--reasoning-effort low	ok
+inkling2	--reasoning-effort low	ok
+mistral5	--reasoning-effort low	ok
+muse-glimmer	--reasoning-effort low	ok
 qwen35-dense	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok

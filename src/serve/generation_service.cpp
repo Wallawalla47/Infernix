@@ -668,7 +668,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         request, options_, semantics, cache_participation == CacheParticipation::ReadWrite);
     request_options.ngram_session = request.ngram_session;
     prepared.thinking_budget      = request_options.execution.thinking.budget;
-    prepared.reasoning_effort     = semantics.reasoning_effort;
+    prepared.reasoning_effort     = semantics.requested_effort();
     prepared.preserve_thinking    = semantics.preserve_thinking;
     const bool request_has_media  = request.media_item_count() != 0;
     if (request_has_media && !options_.enable_vision) {

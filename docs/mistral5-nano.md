@@ -88,7 +88,8 @@ through. The first token took 6 min 51 s and the reply ran at 193 tok/s (one run
 ## Reasoning
 
 The model has three reasoning efforts. `reasoning_effort` (or `--reasoning-effort`) `low` and `minimal` mean Low, `medium` and
-`high` mean High, the default, and `xhigh` and `max` mean Max.
+`high` mean High, the default, and `xhigh` and `max` mean Max. On the server `--reasoning-effort` sets the effort of requests that name
+none. The model cannot turn its reasoning off: `none` and `--no-thinking` are refused.
 
 ## Images
 

@@ -25,10 +25,16 @@ using MediaAcquirer = std::function<infernix::OwnedMedia(const ContentPart&)>;
 struct ResolvedPromptSemantics {
     std::optional<bool> enable_thinking;
     std::optional<infernix::ReasoningEffort> reasoning_effort;
+    bool server_effort = false; // reasoning_effort is the server's --reasoning-effort, not the request's
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
     // --tool-parameter-names declared (infernix::PromptOptions::declared_parameter_names).
     bool declared_parameter_names = false;
+
+    // The effort the client asked for: what the request log records.
+    [[nodiscard]] std::optional<infernix::ReasoningEffort> requested_effort() const noexcept {
+        return server_effort ? std::nullopt : reasoning_effort;
+    }
 };
 
 ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& req,

@@ -79,6 +79,10 @@ struct CaptureResult {
                                                        std::chrono::milliseconds timeout, const EnvOverlay& env = {},
                                                        const std::filesystem::path& working_dir = {});
 
+// Why a plan run left no report, in the server's words where it gave any: arguments it refuses stop it before the plan, with
+// a line `infernix-serve: <reason>` above its usage.
+[[nodiscard]] std::string plan_run_failure(const std::optional<CaptureResult>& run);
+
 // `infernix-serve <artifact> <options> --plan <report>` as a load would start: in `data_dir` (the load's working
 // directory) with the artifact and the report absolute, so a relative option, artifact or data folder means what it
 // means to the load. `report_text` is the report the server wrote (removed after reading).
