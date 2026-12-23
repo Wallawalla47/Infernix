@@ -202,14 +202,6 @@ infernix_add_real_case(infernix_qwen4_kv_growth_refusal_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_growth_refusal_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 
-# Non-finite logits after a request published prefix-cache entries (a test hook): its entries are
-# withdrawn, a retry resumes from nothing and equals a cache-off run, and a saved cache file cannot
-# bring them back (hybrid-prefix-cache-spec §7.8, candidates SQ-01).
-infernix_add_real_case(infernix_qwen4_nonfinite_withdraw_real_test
-  FAMILY qwen4
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nonfinite_withdraw_real.cpp"
-  LIBRARIES infernix_engine infernix_model_runtime)
-
 # The Engine's no-progress watch (candidates ZK-02): a test hook stalls the Engine with a request bound, the
 # watch warns and heals within its test-shortened bounds, and a request queued behind the stall completes.
 infernix_add_real_case(infernix_qwen4_no_progress_real_test
@@ -511,7 +503,6 @@ infernix_add_real_group(infernix_qwen4_core_group_real_test FAMILY qwen4 CASES
 # Test switches that stall, fail or squeeze the Engine (each case clears its own when it ends).
 infernix_add_real_group(infernix_qwen4_hooks_group_real_test FAMILY qwen4 CASES
   vram_pressure
-  nonfinite_withdraw
   no_progress
   expert_fault
   kv_growth_refusal

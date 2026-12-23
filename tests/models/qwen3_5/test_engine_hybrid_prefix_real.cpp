@@ -1673,144 +1673,6 @@ int exercise_coalesce_vision(const char* artifact) {
     return failures;
 }
 
-// Non-finite logits after a request published entries (spec §7.8, candidates SQ-01). A test hook
-// (runtime::testing::set_nonfinite_fault) reports a row as non-finite, as a NaN reaching the sampler
-// would. Engine 1 caches a clean prompt, its periodic save writes the cache file, then the failing
-// prompt's first token fails after its prefill published blocks and a tap: the request fails alone and
-// the tree holds what it held before. Engine 2 loads the file saved at Engine 1's stop: the clean prompt
-// resumes from it, the failed one resumes from nothing and equals a cache-off run. A request failing in
-// decode is withdrawn the same way. The exact route publishes on the chunk grid only, so neither failure
-// publishes a block past the prompt's last grid position (the default route's decode-published blocks are
-// not covered here: its resend would not equal the cache-off run).
-int exercise_nonfinite_withdraw(const char* artifact) {
-    const std::filesystem::path file = infernix::test::unique_temp_path("infernix-hybrid-nonfinite-real-test.bin");
-    std::error_code ignored;
-    std::filesystem::remove(file, ignored);
-    const std::vector<infernix::TokenId> clean_prompt = synthetic_tokens(1500, 51);
-    const std::vector<infernix::TokenId> failing      = synthetic_tokens(1500, 52);
-    const std::vector<infernix::TokenId> decoding     = synthetic_tokens(1500, 53);
-    const auto options = [&] {
-        infernix::EngineOptions result =
-            hybrid_options(artifact, infernix::SpeculativeBackend::None, 16384, 1ULL << 30, 8);
-        result.context_cache.hybrid.persistent_file          = file;
-        result.context_cache.hybrid.persistent_identity      = "nonfinite-test";
-        result.context_cache.hybrid.persistent_save_interval = std::chrono::seconds(1);
-        // The exact route: a request that reuses nothing equals its cache-off run only where taps cut calls
-        // on the chunk grid (on the default route its taps' cuts change the qualified paths' bits).
-        result.fast_paths = false;
-        result.fast_path_candidates.clear();
-        return result;
-    };
-    infernix::RequestOptions cache_off         = greedy(24);
-    cache_off.execution.allow_prefix_reuse     = false;
-    const auto fails_nonfinite = [&](infernix::Engine& engine, const std::vector<infernix::TokenId>& prompt,
-                                     std::uint32_t outputs, std::uint32_t rows) {
-        infernix::runtime::testing::set_nonfinite_fault(rows);
-        bool failed = false;
-        try {
-            (void)engine.generate(engine.prepare_tokens(prompt), greedy(outputs));
-        } catch (const std::exception& error) {
-            failed = std::string_view(error.what()).find("non-finite") != std::string_view::npos;
-        }
-        infernix::runtime::testing::set_nonfinite_fault(0);
-        return failed;
-    };
-    // The Engine publishes its statistics after answering: waits until the tree is back to `before`
-    // with `published` more blocks counted (at most 5 s).
-    const auto withdrawn = [](infernix::Engine& engine, const infernix::RuntimeStats& before, std::uint64_t published) {
-        infernix::RuntimeStats stats = engine.runtime_stats();
-        for (int i = 0; i < 250; ++i) {
-            if (stats.hybrid_blocks_inserted >= before.hybrid_blocks_inserted + published &&
-                stats.hybrid_tree_blocks == before.hybrid_tree_blocks && stats.hybrid_snapshots == before.hybrid_snapshots) {
-                return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            stats = engine.runtime_stats();
-        }
-        std::cerr << "nonfinite: the tree holds " << stats.hybrid_tree_blocks << " blocks and " << stats.hybrid_snapshots
-                  << " snapshots (before the failure " << before.hybrid_tree_blocks << " and " << before.hybrid_snapshots
-                  << "); " << stats.hybrid_blocks_inserted - before.hybrid_blocks_inserted << " blocks were published\n";
-        return false;
-    };
-    // Without free-cache-resume a request publishes state only on the prefill-chunk grid and no decode-computed
-    // block (spec §7.9): the 1500-token prompts publish their blocks up to grid position 1024, in both failures.
-    const std::uint64_t grid_blocks = (1500 / kPrefillChunk) * kPrefillChunk / kBlock;
-    int failures = 0;
-    {
-        infernix::Engine engine = infernix::test::start_engine(options());
-        (void)engine.generate(engine.prepare_tokens(clean_prompt), greedy(8));
-        bool saved = false;
-        for (int i = 0; i < 300 && !saved; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            saved = std::filesystem::exists(file);
-        }
-        if (!saved) {
-            std::cerr << "nonfinite: the periodic save did not write the clean prompt's entries\n";
-            ++failures;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        const infernix::RuntimeStats before = engine.runtime_stats();
-        if (!fails_nonfinite(engine, failing, 24, 1)) {
-            std::cerr << "nonfinite: the failing prompt's first token did not fail with non-finite logits\n";
-            ++failures;
-        }
-        // The prompt's grid blocks were published before its first token failed.
-        if (!withdrawn(engine, before, grid_blocks)) { ++failures; }
-        std::cout << "nonfinite: after the failure the cache file "
-                  << (std::filesystem::exists(file) ? "exists" : "was deleted (a save ran during the request)") << '\n';
-    } // the stop saves the Host tier
-    if (!std::filesystem::exists(file)) {
-        std::cerr << "nonfinite: Engine 1's stop did not save the Host tier\n";
-        return failures + 1;
-    }
-    {
-        infernix::Engine engine = infernix::test::start_engine(options());
-        const infernix::LoadSummary::PrefixCacheRestore restore = engine.load_summary().prefix_cache;
-        if (!restore.restored || restore.snapshots == 0) {
-            std::cerr << "nonfinite: Engine 2 restored nothing (" << restore.message << ")\n";
-            ++failures;
-        }
-        const std::vector<infernix::TokenId> cold =
-            engine.generate(engine.prepare_tokens(failing), cache_off).generated_token_ids;
-        const infernix::GenerationResult after_restart = engine.generate(engine.prepare_tokens(failing), greedy(24));
-        if (after_restart.reused_prompt_tokens != 0 || after_restart.generated_token_ids != cold) {
-            std::cerr << "nonfinite: after the restart the failed prompt reused " << after_restart.reused_prompt_tokens
-                      << " tokens (expected 0) or differs from its cache-off run\n";
-            ++failures;
-        }
-        if (engine.generate(engine.prepare_tokens(clean_prompt), greedy(8)).reused_prompt_tokens == 0) {
-            std::cerr << "nonfinite: the clean prompt did not resume from the restored file\n";
-            ++failures;
-        }
-        // decode: the 60th row fails, 59 tokens past the 1500-token prompt, after the prompt's grid blocks were
-        // published. The cache-off reference generates as many tokens as the run it is compared with.
-        infernix::RequestOptions cache_off_decoding     = greedy(96);
-        cache_off_decoding.execution.allow_prefix_reuse = false;
-        const std::vector<infernix::TokenId> cold_decoding =
-            engine.generate(engine.prepare_tokens(decoding), cache_off_decoding).generated_token_ids;
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        const infernix::RuntimeStats before = engine.runtime_stats();
-        if (!fails_nonfinite(engine, decoding, 96, 60)) {
-            std::cerr << "nonfinite: the decode row did not fail with non-finite logits\n";
-            ++failures;
-        }
-        if (!withdrawn(engine, before, grid_blocks)) { ++failures; }
-        const infernix::GenerationResult again = engine.generate(engine.prepare_tokens(decoding), greedy(96));
-        if (again.reused_prompt_tokens != 0 || again.generated_token_ids != cold_decoding) {
-            std::cerr << "nonfinite: after the decode failure the prompt reused " << again.reused_prompt_tokens
-                      << " tokens (expected 0) or differs from its cache-off run\n";
-            ++failures;
-        }
-        if (engine.generate(engine.prepare_tokens(decoding), greedy(8)).reused_prompt_tokens == 0) {
-            std::cerr << "nonfinite: the cache no longer serves the prompt after the withdrawal\n";
-            ++failures;
-        }
-    }
-    std::filesystem::remove(file, ignored);
-    if (failures == 0) { std::cout << "nonfinite: withdrawal checks passed\n"; }
-    return failures;
-}
-
 // Waits until the Engine has ended the next-turn pass started after `before` (run to its end,
 // yielded, skipped or dropped); false after a minute.
 bool await_next_turn(infernix::Engine& engine, const infernix::RuntimeStats& before) {
@@ -2460,8 +2322,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
                                                           "interleaved",
                                                           "identical-burst",
                                                           "cancel-prefill",
-                                                          "cancel-prefill-dflash2",
-                                                          "nonfinite-withdraw"};
+                                                          "cancel-prefill-dflash2"};
     if (std::find(kScenarios.begin(), kScenarios.end(), scenario) == kScenarios.end()) {
         std::cerr << "unknown INFERNIX_HYBRID_REAL_SCENARIO " << scenario << '\n';
         return 1;
@@ -2517,7 +2378,6 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
         if (all || scenario == "coalesce-vision") {
             failures += exercise_coalesce_vision(artifact);
         }
-        if (all || scenario == "nonfinite-withdraw") { failures += exercise_nonfinite_withdraw(artifact); }
         if (all || scenario == "decision-lanes") { failures += exercise_decision_lanes(artifact); }
         if (all || scenario == "next-turn") { failures += exercise_next_turn(artifact, false); }
         if (all || scenario == "next-turn-reproducible") { failures += exercise_next_turn(artifact, true); }

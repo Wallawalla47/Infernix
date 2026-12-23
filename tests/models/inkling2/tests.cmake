@@ -127,14 +127,6 @@ infernix_add_test(infernix_inkling2_workspace_overflow_real_test GPU
 set_tests_properties(infernix_inkling2_workspace_overflow_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
   LABELS "gpu;real" TIMEOUT 1800)
 
-# Withdrawal after non-finite logits on a real artifact (hybrid-prefix-cache-spec §7.8): alone, beside a lane that
-# prefills the same prompt (it publishes at its prefill's end, so nothing is pinned), and with --prefix-cache-file; skips without INFERNIX_INKLING2_ARTIFACT.
-infernix_add_test(infernix_inkling2_withdraw_real_test GPU
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_withdraw_real.cpp"
-  LIBRARIES infernix_engine infernix_model_runtime)
-set_tests_properties(infernix_inkling2_withdraw_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
-  LABELS "gpu;real" TIMEOUT 1800)
-
 # The --lossless route on a real artifact: the cache form's logits equal the window form's byte for byte over mixed
 # call widths, and generation's greedy tokens, prompt readouts and sampled tokens are a function of the request alone;
 # skips without INFERNIX_INKLING2_ARTIFACT.

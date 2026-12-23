@@ -406,14 +406,11 @@ memory forecasts, and `infernix_qwen4_expert_store_real_test` (that artifact's o
 Scheduling, lifecycle and test-switch cases run on the first artifact only.
 
 They cover the forward pass against the FP64 reference, the SSD tier's records, the route trace, VRAM
-pressure, the prefix cache, preemption, `/v1/decide` and recovery from a failed expert read. Two use
-test hooks: `infernix_qwen4_nonfinite_withdraw_real_test` reports a row's logits as non-finite
-after the request published prefix-cache entries (the entries are withdrawn, also from a saved cache
-file), and `infernix_qwen4_vision_lend_real_test` (an artifact with the vision tower) limits the
+pressure, the prefix cache, preemption, `/v1/decide` and recovery from a failed expert read.
+`infernix_qwen4_vision_lend_real_test` (an artifact with the vision tower) uses a test hook that limits the
 expert frames a Vision window may be lent (the image request waits or is refused alone with
-`media_budget_exceeded`). The hybrid prefix test's `nonfinite-withdraw` scenario
-(`INFERNIX_HYBRID_REAL_SCENARIO`) checks the withdrawal on Qwen3.5, and its `pair-window`,
-`pair-window-dflash2` and `pair-window-mtp` scenarios compare a chat turn whose opener tap is taken inside
+`media_budget_exceeded`). The hybrid prefix test's `pair-window`,
+`pair-window-dflash2` and `pair-window-mtp` scenarios (`INFERNIX_HYBRID_REAL_SCENARIO`) compare a chat turn whose opener tap is taken inside
 its last pass with the cut one (the testing seam `set_pair_windows`), then sweep device-memory faults over
 paired turns, and `pair-window-restore` pairs a turn while its resume is still restoring from the Host
 (hybrid spec §7.10). Its `decision-lanes` scenario holds both general lanes of three with generating requests: an
@@ -829,17 +826,13 @@ requests from the prefix cache and requires a cold run's bits; case 14, the idle
 DSpark and reproducible routes, requires the next turn to resume at the history's end with an uncached run's tokens and
 a request arriving mid-pass to be admitted within about one call (`INFERNIX_INKLING2_PREFIX_NEXT_TURN_ONLY` runs it
 alone, as `INFERNIX_INKLING2_PREFIX_SSD_ONLY` and `INFERNIX_INKLING2_PREFIX_RAM_ONLY` run theirs).
-`infernix_inkling2_withdraw_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT`) reports a row as non-finite through
-`runtime::testing::set_nonfinite_fault`, as the other families' withdrawal tests do: a failed prompt's entries leave the
-prefix cache (its retry resumes from nothing and equals a cache-off run, which also reports its
-`cache_created_prompt_tokens`); with two lanes, a request prefilling beside the failure is unaffected and keeps its own
-entries (a prompt publishes at its prefill's end, so this case does not reach the withdrawal's pinned remainder); with
-`--prefix-cache-file`, a restarted Engine resumes the clean prompt and not the failed one.
 `infernix_conformance_real_test FAMILY [SCENARIO...]` (GPU; one CTest entry a family, each with its artifact variable) is
 the Engine conformance suite: the same scenarios on every model family through the public Engine, on the reproducible
-route. `withdrawal` fails a request in its prefill, in its decode and beside another lane, and requires the prefix cache
-and its file to hold what they held before; `requests` checks concurrent requests, a cancellation inside the decode rounds
-and a thinking budget's forced tokens under penalties; `paused` fails a request after a pause and a resume; `memory` sweeps device memory shortages over a request's work
+route. `withdrawal` reports a row as non-finite (`runtime::testing::set_nonfinite_fault`) in a request's prefill, in its
+decode and beside another lane, requires the prefix cache and its file to hold what they held before, and checks the
+`cache_created_prompt_tokens` the retries report; `requests` checks concurrent requests, a cancellation inside the decode
+rounds and a thinking budget's forced tokens under penalties; `paused` and `paused_prompt` fail a request after a pause
+(in its decode, in its prompt) and a resume; `memory` sweeps device memory shortages over a request's work
 (Inkling 2, Nano and Muse Glimmer; the Qwen families' own tests run the same steps). A family is a record in
 `tests/models/conformance/family_record.h`; a scenario it does not support is named there with the reason.
 `infernix_inkling2_lossless_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT`) checks the `--lossless` route's cache form
