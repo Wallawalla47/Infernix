@@ -712,17 +712,21 @@ void ExpertResidency::upload_table(cudaStream_t compute) {
     table_dirty_ = false;
 }
 
+void ExpertResidency::upload_records(cudaStream_t compute) {
+    if (tier_ == nullptr) { return; }
+    dirty_.clear();
+    tier_->take_dirty(dirty_);
+    if (dirty_.empty()) { return; }
+    auto* records = static_cast<const std::uint8_t**>(records_host_.data());
+    for (const std::uint32_t key : dirty_) { records[key] = tier_->record_tagged(key); }
+    upload_pinned(records_device_.p, records_host_.data(), records_device_.bytes, compute);
+}
+
 void ExpertResidency::tier_step(cudaStream_t compute) {
     if (tier_ == nullptr || resident_) { return; }
     tier_->end_round();
     tier_->begin_round(0);
-    dirty_.clear();
-    tier_->take_dirty(dirty_);
-    if (!dirty_.empty()) {
-        auto* records = static_cast<const std::uint8_t**>(records_host_.data());
-        for (const std::uint32_t key : dirty_) { records[key] = tier_->record_tagged(key); }
-        upload_pinned(records_device_.p, records_host_.data(), records_device_.bytes, compute);
-    }
+    upload_records(compute);
 }
 
 void ExpertResidency::freeze(cudaStream_t compute) {
@@ -765,13 +769,7 @@ void ExpertResidency::before_round(cudaStream_t compute, bool landing, bool walk
                                : landing ? tier_->controller().config().decode_demotions
                                          : std::numeric_limits<std::uint32_t>::max());
         }
-        dirty_.clear();
-        tier_->take_dirty(dirty_);
-        if (!dirty_.empty()) {
-            auto* records = static_cast<const std::uint8_t**>(records_host_.data());
-            for (const std::uint32_t key : dirty_) { records[key] = tier_->record_tagged(key); }
-            upload_pinned(records_device_.p, records_host_.data(), records_device_.bytes, compute);
-        }
+        upload_records(compute);
     }
     release_reservations(); // a discarded round's
     std::uint32_t per_layer = 0;
@@ -1326,6 +1324,10 @@ ExpertResidency::FrameLease ExpertResidency::lend(std::uint64_t bytes, cudaStrea
         if (!settled) { stats_.lend_relocations += moved; }
         settled = true;
         if (table_dirty_) { upload_table(compute); }
+        // The refills of victims without a RAM copy can take the slots of other experts in RAM (report_evictions). A
+        // loan may come after this round's boundary uploaded where each record lies, so the round's kernels need the
+        // records as they lie now: an entry left behind names a slot that a refill is writing.
+        upload_records(compute);
     };
     // The run's new user writes it only after the moves have read it, and after every round already
     // on `compute` that reads its evicted experts (a run of victims and free frames moves nothing,

@@ -17,14 +17,19 @@
 // expert stripe moves each record's tail to another file; records still land whole. CSF slots (Options::csf, real
 // Flash-Next record geometry): the fill and the refills compress records in their slots (one that cannot hold its
 // table stays expanded), published tagged; CPU demands, admissions and copied demotions; an EngineHost's pool keeping
-// each slot's format; with --fetch, a fetch of a compressed resident landing an expanded copy.
+// each slot's format; with --fetch, a fetch of a compressed resident landing an expanded copy. Also with --fetch, a loan
+// of VRAM frames after a round's boundary: the device's record table names no slot that the loan's refills took.
 #include "test_temp_path.h"
 #include "core/host_memory_worker.h"
+#include "core/vram_budget.h"
+#include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/expert_store.h"
 #include "runtime/expert_offload/host_expert_tier.h"
 #include "runtime/expert_offload/host_slot_pool.h"
 #include "ops/offloaded_sparse_moe/cpu/fetch_channel.h"
 #include "ops/offloaded_sparse_moe/csf_record.h"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
@@ -241,6 +246,56 @@ struct DeviceSide {
         *reinterpret_cast<volatile std::uint64_t*>(channel.consumed) = static_cast<std::uint64_t>(sequence) << 32U | records;
     }
 };
+
+// A round's boundary uploads where each expert's record lies in RAM; the pass then lends VRAM frames (the prompt stream's
+// ring). The loan's victims without a RAM copy are read into slots of the demotion list, and past its length into the
+// slots of other experts, which lose their copy. The device's table must follow: a pass that reads a stale entry computes
+// with the record being written there.
+void test_loan_record_table(const ExpertStore& store) {
+    namespace offload = infernix::runtime::expert_offload;
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) { throw std::runtime_error("loan: stream"); }
+    {
+        auto o     = options();
+        o.allocate = [](std::size_t bytes) -> void* {
+            void* p = nullptr;
+            return cudaHostAlloc(&p, bytes, cudaHostAllocDefault) == cudaSuccess ? p : nullptr;
+        };
+        o.release = [](void* p) { cudaFreeHost(p); };
+        HostExpertTier tier(store, o);
+        std::vector<std::uint32_t> ranked(kKeys - 1); // the last key's record cannot be read
+        for (std::uint32_t k = 0; k < ranked.size(); ++k) { ranked[k] = k; }
+        check(tier.prefill(ranked) == 50, "loan: the pre-fill fills the resident slots");
+
+        const offload::ExpertLayout layout{.layers = kLayers, .experts = kExperts, .top_k = 8};
+        offload::ExpertResidency residency(layout, std::vector<const std::uint8_t*>(kLayers, nullptr), kRecord, 1, 0);
+        residency.attach_tier(&tier);
+        auto vram = infernix::open_vram_budget_source(0);
+        (void)residency.resize(40, stream, *vram);
+        const expert_cache::SavedState warm{.counts = std::vector<std::uint32_t>(kKeys, 1), .ranked = ranked};
+        const std::uint32_t loaded = residency.warm_start(warm, 8, residency.frames(), stream);
+        const auto in_vram = [&](std::uint32_t key) { return residency.host_table()[key] >= 0; };
+        const auto refill  = tier.refill_over_seeds(ranked, in_vram);
+        check(loaded >= 30 && refill.refilled == loaded, "loan: VRAM holds experts without a RAM copy and RAM is full");
+
+        residency.before_round(stream);
+        const std::uint64_t kept = residency.stats().loan_victims_kept;
+        auto lease               = residency.lend(24 * kRecord, stream, {});
+        check(residency.stats().loan_victims_kept - kept > o.demotion, "loan: the refills took more slots than the demotion list holds");
+        std::vector<const std::uint8_t*> table(kKeys);
+        if (cudaMemcpyAsync(table.data(), residency.record_table(0), kKeys * sizeof(table[0]), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            throw std::runtime_error("loan: cannot read the record table");
+        }
+        std::uint32_t stale = 0;
+        for (std::uint32_t key = 0; key < kKeys; ++key) { stale += table[key] != tier.record_tagged(key) ? 1U : 0U; }
+        check(stale == 0, "loan: the device's record table names " + std::to_string(stale) + " slots their experts no longer hold");
+        residency.give_back(lease, stream);
+        cudaStreamSynchronize(stream);
+        tier.end_round();
+    }
+    cudaStreamDestroy(stream);
+}
 
 void test_fetch(const ExpertStore& store) {
     infernix::ops::offloaded_moe::FetchChannel channel;
@@ -2437,6 +2492,7 @@ int main(int argc, char** argv) {
         test_slot_pool(store);
         test_round_ticket_recycled(store);
         if (argc > 1 && std::string_view(argv[1]) == "--fetch") {
+            test_loan_record_table(store);
             test_fetch(store);
             test_fetch_stall_report(store);
             test_fetch_cancel_report(store);

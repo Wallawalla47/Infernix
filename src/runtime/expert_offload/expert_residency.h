@@ -353,6 +353,8 @@ public:
     // experts: a step's layers once per chunk of the span. The tier answers the device's fetch
     // requests only while its round is open.
     void tier_step(cudaStream_t compute);
+    // The tier's changed record addresses, written to the device on `compute` for the kernels after it.
+    void upload_records(cudaStream_t compute);
     // The landing table and landed log, device I32 [layers][landing_stride(layout)].
     // Only the first reserved_per_layer() entries per layer may be used this round.
     [[nodiscard]] std::uint32_t reserved_per_layer() const noexcept { return landing_per_layer_; }
