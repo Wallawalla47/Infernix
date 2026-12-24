@@ -363,7 +363,8 @@ Use a [supported LoRA](docs/lora.md#dynamic-lora) for your exact base and a gate
 with your conversion and chat template. Check the artifact ID even if the filenames match.
 Some linked files also contain a direction cut. Only the gate is read.
 You can also [export a standalone gate](docs/ablate-fitting.md#export-a-gate) from a fitted run.
-Leave `--lora`, `--ablate` and `--dynamic-ablation` unset with this pair.
+Leave `--ablate` and `--dynamic-ablation` unset with this pair. A LoRA for every request, such as a coding-agent adapter,
+can run beside it with `--lora`: selected conversations then run with both ([details](docs/lora.md#an-always-on-adapter-beside-it)).
 
 If you lack a compatible adapter, [dynamic direction cuts](docs/ablate.md#dynamic-ablation) remain available with
 `--ablate FILE --dynamic-ablation on`.
@@ -388,7 +389,7 @@ infernix-serve.exe <Qwen3.8-27B artifact> <your usual options> --loop-adapter Lo
 
 `--loop-passes N` (1-8, 1 being the base model) sets the depth, by default the adapter's own (3; 2 on Flash-Next); each
 pass costs KV memory and decode speed. On the 27B a request may ask for a shallower depth with `loop_passes`; elsewhere
-every request runs the server's. `--lora` and `--ablate` run beside a loop adapter; `--lossless` and `--reference`
+every request runs the server's. `--lora`, `--dynamic-lora` and `--ablate` run beside a loop adapter; `--lossless` and `--reference`
 refuse it. In the launcher: **Configure → Loop adapter folder** ([Looped Qwen](docs/looped-qwen.md)).
 
 #### LoRA adapters

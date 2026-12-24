@@ -563,7 +563,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--loop-default-passes N` | passes the prompt runs (1 to `--loop-passes`) | `--loop-passes` |
 | `--loop-cd-omega X` | LoopCD-Hidden on the loop's last pass with weight `X` (the release uses 0.15); a prompt with thinking off runs without it | 0 (off) |
 | `--loop-prompt-split` | prompt chunks run the loop's core once and give the later passes that state; decode runs every pass. Faster prompts, changed output. Qwen4-35B-A3B only ([Prompt split](looped-qwen.md#prompt-split---loop-prompt-split)) | off |
-| `--dynamic-lora PATH` | apply a compatible PEFT adapter to selected conversations, requires `--ablation-gate` ([Dynamic LoRA](lora.md#dynamic-lora)) | none |
+| `--dynamic-lora PATH` | apply a compatible PEFT adapter to selected conversations, requires `--ablation-gate`; a `--lora` adapter and a loop adapter may run beside it ([Dynamic LoRA](lora.md#dynamic-lora)) | none |
 | `--ablation-gate FILE` | standalone detector or gated sidecar for `--dynamic-lora` | none |
 | `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Supported projections depend on the model family. `--lossless` computes it as PEFT does ([LoRA adapters](lora.md)) | none |
 | `--ablate FILE` | apply an ablation sidecar at runtime: its `.safetensors` file. Every model; refused with `--lossless` ([Ablation sidecars](ablate.md)) | none |

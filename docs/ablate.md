@@ -64,7 +64,7 @@ kernels, and without `--ablate` nothing loads and every kernel is the one that r
   [Looped Qwen](looped-qwen.md)), with or without a `--lora` adapter beside it on the 27B, follow
   the same rule: the sidecar's layers are the artifact's stored layers, and each pass of a core layer is its own visit,
   cut with the layer's alpha (or that pass's entry of a list of one alpha a pass) and the layer's direction row. The
-  refusal gate (`--dynamic-ablation on`, Qwen4-35B-A3B; the 27B refuses it with a loop adapter) reads a core layer's output at its last pass, as the hidden states a loop
+  refusal gate (`--dynamic-ablation on`, Qwen4-35B-A3B; the 27B refuses it with a loop adapter, and takes [`--dynamic-lora`](lora.md#with-a-loop-adapter) there) reads a core layer's output at its last pass, as the hidden states a loop
   publishes are. A sidecar fitted on the base model is applied as fitted. Measured on Qwen4-35B-A3B Dense8 (2026-12-08,
   `tools/ablate grade`, JBB validation 87 harmful / 100 benign, `--ablate` always on, `--spec off`), the published
   `refusal-cut-v1` sidecar keeps its effect under the loop (sliderforthewin's `ckpt_best`, `T = 3`): harmful refusals

@@ -2658,7 +2658,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--loop-default-passes N` | the loop depth of a request that names none in its `loop_passes` field (1 to `--loop-passes`, which is the deepest a request may run) ([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)) | `--loop-passes` |
 | `--loop-cd-omega X` | LoopCD-Hidden on the loop's last pass with weight `X` (the release uses 0.15), for requests that think; a request with thinking off runs without it and shares no cached prefix with one that runs with it ([Looped Qwen3.8-27B](looped-qwen.md)) | 0 (off) |
 | `--loop-prompt-split` | prompt chunks run the loop's core once and give the later passes that state; decode and verification run every pass. Faster prompts, changed output. Qwen4-35B-A3B only ([Prompt split](looped-qwen.md#prompt-split---loop-prompt-split)) | off |
-| `--dynamic-lora PATH` | apply a compatible PEFT adapter to selected conversations, requires `--ablation-gate` ([Dynamic LoRA](lora.md#dynamic-lora)) | none |
+| `--dynamic-lora PATH` | apply a compatible PEFT adapter to selected conversations, requires `--ablation-gate`; a `--lora` adapter and a loop adapter may run beside it ([Dynamic LoRA](lora.md#dynamic-lora)) | none |
 | `--ablation-gate FILE` | standalone detector or gated sidecar for `--dynamic-lora` | none |
 | `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Supported projections depend on the model family. `--lossless` computes it as PEFT does. `--model-id` names the adapted model ([LoRA adapters](lora.md)) | none |
 | `--ablate FILE` | apply an ablation sidecar at runtime: its `.safetensors` file, cutting one direction from the residual writes of the layers and lanes it lists. Every model; refused with `--lossless` ([Ablation sidecars](ablate.md)) | none |
@@ -3357,7 +3357,7 @@ be added to `workspace.capacity_bytes`. The field is `null` when Vision is disab
 `draft_screen_bytes` and `adapter_bytes` are the Device memory beside the weights' arena: the DFlash2
 drafter's proposal-head screen and a LoRA adapter's factors (`--lora`) or an ablation sidecar's direction
 (`--ablate`; `0` without either), and
-`server_start.artifact.lora_adapter` names the adapter as the startup log does (`null` without one),
+`server_start.artifact.lora_adapter` names the adapter of every request as the startup log does (`null` without one), `dynamic_lora_adapter` the one of selected requests,
 `server_start.artifact.loop_adapter` the loop adapter (`--loop-adapter`: its directory, passes, layers and ranks;
 `null` without one), and
 `server_start.artifact.ablate_sidecar` the ablation sidecar (`--ablate`; `null` without one), and

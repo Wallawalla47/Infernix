@@ -132,7 +132,8 @@ own down pass adds the down terms, it must give the separate step's bits.
 `infernix_screened_head_test` also checks a screened head with an adapter's terms: a row that only its term lifts must be found.
 On a real Qwen4-35B-A3B, `infernix_qwen4_real_cases lora mixture` runs an adapter of every layer's experts, the router, the
 per-layer embeddings, the head and the embedding: a zero one keeps the outcome, eight prompts together give each one's
-alone, drafting gives plain decoding's, and the decode path's effect follows the prefill path's.
+alone, drafting gives plain decoding's, and the decode path's effect follows the prefill path's. `lora pair` runs `--lora`
+beside `--dynamic-lora`, each adapting what the other leaves alone, with selected and other requests together.
 
 The `lora` family covers `--lora` ([LoRA adapters](../docs/lora.md)). `infernix_lora_mma_position_test`
 checks the hardware assumption the canonical term rests on: a BF16 tensor-core MMA element's result does not depend
@@ -175,7 +176,8 @@ bit against the projection, `lora_term_add` on q/k/v and z, then the convolution
 Mini's, which its kernels are built for, is refused at load;
 `infernix_lossless_lora_test` also the FP32 output form against its exact oracle; and
 `infernix_inkling2_adapters_real_test` (a real artifact, generated adapter and sidecar) that a zero adapter keeps the
-logits' bits on the default, reproducible and lossless routes.
+logits' bits on the default, reproducible and lossless routes. With the argument `dynamic` it runs only its gate section:
+`--dynamic-ablation`, `--dynamic-lora`, and `--lora` beside it.
 
 `--loop-adapter` ([Looped Qwen3.8-27B](../docs/looped-qwen.md)): `infernix_loop_test` (the `elementwise` family) checks
 the workspace entry, the cross-pass mixer (alone, and a pass's mixers from one product, byte for byte as the mixer alone
@@ -226,7 +228,8 @@ move the readouts, the decode path's cut, that a strong cut keeps its bits acros
 drafter (with drafts accepted), CausalScoring with a sidecar, and (with `INFERNIX_TEST_LORA` on the 27B) that a
 negligible cut keeps an adapter run's bits; with `INFERNIX_TEST_LOOP_ADAPTER` too, the loop adapter beside a sidecar
 (a negligible cut keeps the looped run's bits, a per-pass list cuts only its pass) and beside the adapter (a zero-B copy
-keeps the looped run's bits, one pass gives the adapter run's readouts). `infernix_qwen3_5_invariance_real_test` takes
+keeps the looped run's bits, one pass gives the adapter run's readouts). `infernix_qwen3_5_dynamic_ablation_real_test` runs
+`--lora` beside `--dynamic-lora`, and with `INFERNIX_TEST_LOOP_ADAPTER` both beside that loop adapter. `infernix_qwen3_5_invariance_real_test` takes
 `INFERNIX_TEST_LORA` and `INFERNIX_TEST_ABLATE` (a sidecar) beside `INFERNIX_TEST_LOOP_ADAPTER`, alone or together.
 `infernix_http_scoring_routes_test` covers a `--causal-scoring`
 server's routes over loopback HTTP (generation refused, `/v1/score` answered) and `infernix_score_schema_test` the

@@ -44,26 +44,70 @@ or an existing gated ablation sidecar. The latter supplies only its gate. No dir
 The gate reads stock activations at templated user-turn ends. If a score reaches the threshold,
 the request resumes from the deepest adapted prefix available and finishes prefill with the adapter
 before sampling. A later prompt containing a previously selected turn can start adapted.
-Raw token prompts run stock. Scoring follows each model’s existing gate policy for templated inputs. The [dynamic ablation](ablate.md#dynamic-ablation)
+Raw token prompts run without the conditional adapter. Scoring follows each model’s existing gate policy for templated inputs. The [dynamic ablation](ablate.md#dynamic-ablation)
 turn rules, prefix separation, progress counters and request diagnostics apply. In this mode
 `cut` denotes selection of the adapter. Ordinary Qwen3.5-family decode, Muse and Nano can replay a separate stock CUDA graph
 when the batch has no selected rows. This costs extra graph memory and startup capture time.
 Mixed batches still perform adapter work. In shared graphs the engine masks unselected columns
 at the low-rank intermediate or, on Inkling, skips writing their output.
 
-On the reproducible route (`--reproducible`) a request the gate leaves alone keeps the stock model's bits whatever runs
-beside it. A Qwen model therefore refuses, at the start, an adapter whose modules would move such a request to other
-kernels in a mixed round: `in_proj_a` or `in_proj_b` on the Qwen3.5 family, and the shared expert's `gate_proj` or
+On the reproducible route (`--reproducible`) a request the gate leaves alone keeps the stock model's bits (or those of the
+[always-on adapter](#an-always-on-adapter-beside-it) and the loop alone) whatever runs beside it. A Qwen model therefore refuses, at the start, an adapter whose modules would move such a request to other
+kernels in a mixed round, unless the always-on adapter or the loop's updates adapt the same module: `in_proj_a` or `in_proj_b` on the Qwen3.5 family, and the shared expert's `gate_proj` or
 `up_proj` on a Qwen4 artifact that stores them in BF16. The default route and plain `--lora` take them.
 
-Leave `--lora`, `--ablate`, `--dynamic-ablation`, `--loop-adapter` and `--lossless` unset.
+Leave `--ablate`, `--dynamic-ablation` and `--lossless` unset. `--lora` and `--loop-adapter` may stay:
+
+### An always-on adapter beside it
+
+```
+infernix-serve model.infernix --lora adapters/coding-agent --dynamic-lora adapters/my-adapter --ablation-gate gate.safetensors
+```
+
+Every request runs with the `--lora` adapter, for example one trained for a coding agent. A request that the gate selects
+runs with both: `y = W x + s₁ B₁ (A₁ x) + s₂ B₂ (A₂ x)`, what a checkpoint with both merged into it computes. It works on
+every family, and the two adapters may adapt the same projections, also under different spellings of their names.
+
+- **Limits.** Two ranks on one projection must fit 128 together. The start refuses a pair that does not, naming both. The
+  `--dynamic-lora` adapter keeps the limits of the table above. The `--lora` adapter keeps its own, wider ones.
+- **Speed.** A batch without a selected request does the work of `--lora` alone. Against `--lora` alone that measured −1.0 %
+  in prefill and +0.3 % in decode on Qwen3.8-27B, and −1.1 % and −4.3 % on Flash-Next, where the joined factors take their
+  VRAM from the expert cache (9,566 experts in it instead of 9,693). That is one start of each with
+  `infernix_bench -pg 2048,128 -r 3` (2026-12-24), and on Flash-Next the three decode runs have a standard deviation of 12 to
+  14 %. A batch with a selected request computes both adapters' ranks in every column and leaves the second adapter's out of the
+  others.
+- **VRAM.** The start stores the joined factors beside those of the `--lora` adapter alone. On Qwen3.8-27B and Muse Glimmer 1.5 a
+  projection that only the `--lora` adapter changes is stored once. The startup log gives the total.
+- **The gate** reads the hidden states of the model with the `--lora` adapter, which it was not fitted on. On two models a
+  coding-agent adapter changed few decisions (table below). Check them with yours: each response's request diagnostics have
+  the score.
+- **How it runs.** The load joins the two adapters into one, the `--lora` adapter's ranks first. A mask leaves the other
+  ranks out of the columns of unselected requests, whose results are bit for bit those of `--lora` alone. The token
+  embedding takes the two terms one after the other.
+
+Requests that the published gate selects, thinking off, of 87 harmful, 100 borderline and 100 everyday prompts (2026-12-24):
+
+| Model | Gated adapter alone | Beside a coding-agent `--lora` | Beside the loop adapter |
+|---|---|---|---|
+| Qwen3.8-27B (NVFP4 QAD) | 84, 47, 3 | 82, 45, 3 | 84, 44, 3 |
+| Qwen4-35B-A3B (NVFP4 Dense8) | 82, 30, 2 | 83, 30, 2 | 83, 30, 2 |
+
+### With a loop adapter
+
+On Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, `--loop-adapter` ([Looped Qwen](looped-qwen.md)) runs beside
+`--dynamic-lora`, with or without `--lora`. Every request runs the loop, and each visit of a layer takes that layer's terms
+of the adapters its request runs. The gate reads a core layer's output at its last pass. Its threshold was fitted without
+the loop, which changed few decisions on the two models of the table above. On the 27B the loop's updates share each projection's 128 ranks with the adapters: the
+loop's 16 leave 112 for the two together.
+
 Combining ordinary `--lora` with dynamic direction cuts continues to apply that adapter to every request.
 
 For maintainers, `INFERNIX_DYNAMIC_LORA` supplies an external adapter directory to
 `infernix_qwen3_5_dynamic_ablation_real_test`, `infernix_qwen4_dynamic_ablation_real_test`,
 `infernix_muse_glimmer_gate_real_test`, `infernix_inkling2_adapters_real_test` and the full
 `infernix_mistral5_ablate_real_test`. Dense Qwen, Inkling and Nano include synthetic adapters
-when the variable is unset. Comparisons use separate stock and always-on engines.
+when the variable is unset. Comparisons use separate stock and always-on engines. The dense Qwen test also runs an adapter for every request beside
+the conditional one, and with `INFERNIX_TEST_LOOP_ADAPTER` both beside a loop adapter, against an engine whose one adapter holds both.
 
 ## The adapter's files
 
@@ -261,7 +305,7 @@ Flash-Next uses its own dimensions for the same projection names.
 
 The hyper-connections' updates are merged into their matrices at the start, which then run in BF16, or in 8 bits where they ran in
 8 bits before: they cost no time in a request. The same goes for a router or a `shared_expert_gate` that
-an adapter replaces whole (`modules_to_save`). `--dynamic-lora` and `--lossless` refuse both.
+an adapter replaces whole (`modules_to_save`). `--dynamic-lora` and `--lossless` refuse both; a `--lora` adapter beside `--dynamic-lora` may have them.
 
 Refused: the vision tower, MTP and the drafters, a
 layer past the model, a mixer of the other kind, a rank above 128, other whole weights (the per-layer embeddings' norms and

@@ -226,7 +226,8 @@ folder (0 to 6, default 2). Choose **Rescan** to check again. The launcher reads
   When you select an adapter, the launcher fills an empty gate field if exactly one gated file names
   this artifact ID and there is no custom chat template. Check that the template and settings match
   the fit. If more than one matches, choose one manually. Gates fitted on this artifact appear first. Standalone gates appear only in the request gate picker.
-  The automatic fit check waits for both selections. Leave ordinary LoRA and ablation fields empty.
+  The automatic fit check waits for both selections. An ordinary LoRA may stay beside the pair: every request runs with it, and
+  selected conversations with both. A loop adapter may stay too. Leave the ablation fields empty.
   See [supported projections](lora.md#dynamic-lora).
 - **LoRA adapters** ([`--lora`](lora.md)): a folder holding a Hugging Face PEFT adapter's
   `adapter_config.json` and `adapter_model.safetensors`, named by the folder, with the base model,
@@ -483,11 +484,12 @@ running, paused or failed) already holds is refused, and cancelling a job never 
 1. Choose an installed model and configuration. Only complete artifacts supporting conditional adapters appear.
 2. Download a suggested adapter, paste a Hugging Face model URL or choose a local PEFT directory.
    Check the base model and [supported targets](lora.md#dynamic-lora) before loading.
-3. Save the [matching detector](../README.md#dynamic-ablation) to a model folder and **Rescan**, or paste
+3. Optionally choose an installed adapter that every request keeps, such as a coding-agent adapter ([both together](lora.md#an-always-on-adapter-beside-it)).
+4. Save the [matching detector](../README.md#dynamic-ablation) to a model folder and **Rescan**, or paste
    the local path. An unambiguous exact match is filled in for the default template. A gated cut file
    supplies only its detector.
-4. Review any settings that would be replaced, save and load the configuration from **Models**.
-   **Remove pair** clears both flags and keeps the downloaded files.
+5. Review any settings that would be replaced, save and load the configuration from **Models**.
+   **Remove pair** clears the adapter and its gate, and keeps the always-on adapter and the downloaded files.
 
 This page does not start an engine or fit sidecars. [Gate fitting and export](ablate-fitting.md#export-a-gate)
 are standalone command-line tasks.

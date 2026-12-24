@@ -143,7 +143,9 @@ const Parameters borrow these resources, and planning and execution consume the 
 
 [Dynamic LoRA](../lora.md#dynamic-lora) reuses each supported Program's gate, prompt replay,
 cache keys and per-KV-row selection bytes. The Model binds only the detector from the gate source.
-Native Parameters own the normal adapter factors. Text execution selects call-local projection
+Native Parameters own the normal adapter factors. With `--lora` beside it the Model holds two bindings (`models/lora_pair.h`):
+`lora()` is the two adapters joined, for calls with a selected request, and `always_lora()` the `--lora` adapter alone, for all others. A joined
+module's first ranks are the always-on adapter's, and the lane masks below leave those in every column. A loop's updates on the 27B stand before them. Text execution selects call-local projection
 descriptors for homogeneous prompts. During verification the shrink Op writes zero to each inactive
 column of U using the compact sequence's KV row and window width. The graph retains device pointers,
 never a particular request's decision. Dense Qwen uses KV table rows, Qwen4-35B-A3B uses batch slots

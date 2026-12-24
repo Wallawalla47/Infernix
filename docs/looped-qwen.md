@@ -143,7 +143,7 @@ persisted prefix cache's fingerprint. The reference is always the previous pass 
 
 ## Not supported yet
 
-- `--lossless` / `--reference` together with `--loop-adapter` are refused (`--lora` and `--ablate` run beside it:
+- `--lossless` / `--reference` together with `--loop-adapter` are refused (`--lora`, `--dynamic-lora` and `--ablate` run beside it:
   [LoRA adapters](lora.md), [Ablation sidecars](ablate.md)).
 - Prefill groups (`--fast-path prefill-groups`, a candidate on the Qwen3.8-27B, not registered by default) do not
   apply with two or more passes: naming the path is refused.
@@ -376,7 +376,7 @@ Each is refused at startup or by the request, never run approximately:
 - A request depth other than the server's (`loop_passes`), `--loop-default-passes` other than `--loop-passes`, and
   LoopCD-Hidden (`--loop-cd-omega`, which the adapter does not use: its weight is 0).
 - `--lossless` and `--reference` with `--loop-adapter`. (`--ablate` and `--dynamic-ablation` run with it: each core
-  visit cuts with its stored layer's alpha for its pass, [docs/ablate.md](ablate.md).)
+  visit cuts with its stored layer's alpha for its pass, [docs/ablate.md](ablate.md). So does `--dynamic-lora`, [with or without `--lora`](lora.md#with-a-loop-adapter).)
 - Prefill groups, prefill pair calls and the free-cache resume do not run with a loop adapter.
 - Not exercised with the adapter: Replay after a preemption (the checks above queued instead of preempting) and
   `--loop-passes` between 4 and 7 (8 ran with zeroed gates only).
