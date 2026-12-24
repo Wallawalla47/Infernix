@@ -757,9 +757,11 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         expert_offload::display_headroom(vram.display, false, options.vram_headroom_bytes);
     // --lora's factors and --ablate's direction, allocated with the Parameters after the free memory is read below.
     const models::inkling2::LoraBinding* lora_binding = reused ? kept->lora() : load_plan->lora();
+    const models::inkling2::LoraBinding* always_binding = reused ? kept->always_lora() : load_plan->always_lora();
     const models::AblateSidecarBinding* ablate_binding = reused ? kept->ablate() : load_plan->ablate();
     const std::uint32_t lora_rank = lora_binding != nullptr ? lora_binding->padded_rank : 0;
     const std::uint64_t adapter_bytes = (lora_binding != nullptr ? lora_binding->device_bytes(options.lossless) : 0) +
+                                        (always_binding != nullptr ? always_binding->device_bytes(options.lossless) : 0) +
                                         (ablate_binding != nullptr ? ablate_binding->device_bytes() : 0);
     // What the pool and --max-context auto size in, as the Qwen3.5 family's start reads it (kv_sizing_bytes): an
     // automatic capacity's headroom off free device memory and the budget margin off the OS budget, not stacked; less
@@ -994,10 +996,11 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         instance->shelf_key = key;
     }
     // --lora / --ablate: what the start applied (the factors and the direction were allocated with the Parameters).
+    const auto named = [](const models::inkling2::LoraBinding* lora) {
+        return lora == nullptr ? std::string{} : lora->adapter->weights_path().parent_path().string() + ": " + lora->describe();
+    };
     if (const auto* lora = instance->model->lora()) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "LoRA adapter %s: %s; %llu MiB of VRAM",
-                           lora->adapter->weights_path().parent_path().string().c_str(), lora->describe().c_str(),
-                           static_cast<unsigned long long>((instance->parameters.lora->factors.bytes + (1U << 20) - 1) >> 20));
+        report_adapters(options, named(instance->model->always_lora()), named(lora), instance->parameters.lora_bytes());
     }
     report_ablate_sidecar(options, instance->model->ablate(), instance->model->info().artifact_id);
     // --dynamic-ablation on: the sidecar's gate, and the token that ends a message (a gated prompt's probe reads its
@@ -1141,9 +1144,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     // Every route is column-invariant and the decode rows independent; a cached reply holds the decode route's bits.
     summary.request_invariant    = !program.reply_cache;
     summary.prefix_cache         = std::move(restore);
-    if (const auto* lora = instance->model->lora()) {
-        summary.lora_adapter = lora->adapter->weights_path().parent_path().string() + ": " + lora->describe();
-    }
+    if (const auto* lora = instance->model->lora()) { name_adapters(options, named(instance->model->always_lora()), named(lora), summary); }
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();
     }

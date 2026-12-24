@@ -318,7 +318,7 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
     auto logits = plan_.logits.bind(backing_).slice(1, 0, n);
     support_ = leads_ = 0;
     // An adapted head's rows all take their term: the screen ranks its scores with them. A draw's support and a round with a held-back token read the whole head.
-    const bool adapted = adapts_head(rows);
+    const bool gated = gated_round(rows), adapted = model_.call_lora(gated).head.present();
     const auto lanes = head_lanes(selectors, width);
     bool eligible = n <= ops::kScreenedHeadMaxColumns;
     bool banned = false;
@@ -360,7 +360,7 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
         return;
     }
     if (!eligible) {
-        vocabulary_logits(model_, hidden, logits, main_, stream, adapted ? &lanes : nullptr);
+        vocabulary_logits(model_, hidden, logits, main_, stream, gated ? &lanes : nullptr);
         return;
     }
     const auto& head = model_.head;
@@ -368,7 +368,7 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
     Tensor terms;
     if (adapted) {
         terms = work.alloc(DType::FP32, {logits.ne[0], n});
-        head_lora_terms(model_.lora.head, hidden, terms, work, stream, lanes);
+        head_lora_terms(model_.call_lora(gated).head, hidden, terms, work, stream, gated ? lanes : ops::LoraLaneMask{});
     }
     const Tensor* const addend = adapted ? &terms : nullptr;
     if (head.qtype == QType::BF16) {
@@ -381,8 +381,8 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
     read_leads();
 }
 
-bool Program::adapts_head(std::span<const SequenceHandle> rows) {
-    return model_.lora.head.present() && (!model_.dynamic_lora || std::ranges::any_of(rows, [&](auto s) { return lane(s).gate.cut(); }));
+bool Program::gated_round(std::span<const SequenceHandle> rows) {
+    return !model_.dynamic_lora || std::ranges::any_of(rows, [&](auto s) { return lane(s).gate.cut(); });
 }
 
 ops::LoraLaneMask Program::head_lanes(const Tensor& selectors, int width) const {
@@ -568,9 +568,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     }
     if (cache_) { cache_->before_round(stream, !model_.lossless && decode); }
     if (ring.data) { copy_ahead(ring); }
-    const bool stock = decode && model_.dynamic_lora && std::ranges::none_of(rows, [&](auto s) {
-        return lane(s).gate.cut();
-    });
+    const bool stock = decode && !gated_round(rows);
     if (decode && !graphs_.empty()) {
         graph(batch, width, sparse.batch.context_bound, copied, paths != nullptr, stock).launch(stream);
     } else {

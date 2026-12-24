@@ -96,6 +96,9 @@ public:
     // The LoRA adapter (LoadOptions::lora) bound to the text layers, or null. Its factors are read from the adapter's
     // file by execution::Parameters, which owns their device form.
     [[nodiscard]] const LoraBinding* lora() const noexcept { return lora_ ? &*lora_ : nullptr; }
+    // With --dynamic-lora beside --lora (models/lora_pair.h): lora() is what a request runs that the gate selects, the two joined, and this the --lora adapter
+    // alone, which every other request runs. Beside a loop adapter both hold the loop's updates too. Null where such a request runs no update at all.
+    [[nodiscard]] const LoraBinding* always_lora() const noexcept { return always_lora_ ? &*always_lora_ : nullptr; }
     // LoadOptions::ablate (--ablate, docs/ablate.md): the sidecar read at load; null without one. Its direction's device
     // copy and the per-layer cuts are execution::Parameters'.
     [[nodiscard]] const AblateSidecarBinding* ablate() const noexcept { return ablate_ ? &*ablate_ : nullptr; }
@@ -143,7 +146,7 @@ private:
     // Owns the streamed banks' multipliers (their planes point into it).
     std::optional<runtime::expert_offload::ExpertStore> expert_store_;
     runtime::expert_offload::CsfTables csf_tables_; // expert_banks_' CSF tables
-    std::optional<LoraBinding> lora_;
+    std::optional<LoraBinding> lora_, always_lora_;
     std::optional<AblateSidecarBinding> ablate_;
     std::optional<LoopAdapter> loop_;
 };

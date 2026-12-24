@@ -232,8 +232,7 @@ int main() {
             }
             check(adapted[above].readout != stock[above].readout, "positive control: LoRA changes the readout");
             auto options = generation(target, draft, sidecar, true);
-            options.dynamic_lora = true;
-            options.lora_path = adapter;
+            options.dynamic_lora_path = adapter;
             Engine mixed = infernix::test::start_engine(options);
             auto a = mixed.submit(mixed.prepare(prompts[below]), greedy());
             auto b = mixed.submit(mixed.prepare(prompts[above]), greedy());

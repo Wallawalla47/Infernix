@@ -32,6 +32,10 @@ struct LoopAdapter {
     // A --lora adapter run beside the loop (bound to the stored layers; merge_lora put its modules into the Model's
     // binding and depth_lora): kept for the startup log and summary.
     std::optional<LoraBinding> user_lora;
+    // Under --dynamic-lora depth_lora and user_lora are a selected request's (Model::lora), and these every other request's (Model::always_lora): the loop's
+    // updates with the --lora adapter, if there is one.
+    LoraBinding always_depth_lora;
+    std::optional<LoraBinding> always_user_lora;
 
     [[nodiscard]] std::vector<float> read(const std::string& name) const { return file->read_f32(name); }
     // A one-line description for the startup log.

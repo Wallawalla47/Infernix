@@ -63,6 +63,7 @@ LoraTerm upload_fast(const LoraBinding& binding, std::size_t index, const LoraFa
     term.rows  = static_cast<std::int32_t>(m.out);
     term.scale = m.scale;
     term.rank  = static_cast<std::int32_t>(r);
+    term.always = static_cast<std::int32_t>(m.always);
     return term;
 }
 

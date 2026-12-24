@@ -4,6 +4,7 @@
 #include "artifact/layouts.h"
 #include "artifact/reader.h"
 #include "core/weight_view.h"
+#include "models/lora_pair.h"
 #include "models/qwen3_5/load/bindings.h"
 #include "models/qwen3_5/load/vision_overlay.h"
 
@@ -46,7 +47,7 @@ struct LoadPlan::Impl {
     InstanceInfo info;
     std::uint64_t embedding_bytes = 0; // offloaded experts: the token embedding's stored bytes (pinned)
     std::uint64_t mtp_expert_pinned = 0; // the MTP drafter's routed experts' stored bytes, pinned behind the drafter pool
-    std::optional<LoraBinding> lora;     // LoadOptions::lora
+    std::optional<LoraBinding> lora, always_lora; // Model::lora, Model::always_lora
     std::optional<AblateSidecarBinding> ablate; // LoadOptions::ablate, read at planning so a broken one fails early
     std::optional<LoopAdapter> loop;            // LoadOptions::loop_adapter
     // --spec dspine: the standalone drafter artifact, its own materialization, and the index of its first
@@ -128,13 +129,16 @@ namespace {
 
 // Both initial loading and retained-model adoption must select the same intervention.
 AblateSidecarBinding bind_intervention(const LoadOptions& options, const TextConfig& text,
-                                       const std::optional<LoraBinding>& adapter) {
+                                       const std::optional<LoraBinding>& adapter, const std::optional<LoraBinding>& always) {
     const auto layers = static_cast<std::uint32_t>(text.num_hidden_layers);
     const auto hidden = static_cast<std::uint32_t>(text.hidden_size);
     if (!options.dynamic_lora) { return bind_ablate(options.ablate, layers, hidden); }
-    if (!adapter) { throw artifact::ArtifactError("--dynamic-lora requires a PEFT adapter"); }
-    if (options.dynamic_lora_invariant) { require_invariant_lora(*adapter); }
+    if (options.dynamic_lora_invariant) { require_invariant_lora(adapter.value(), always ? &*always : nullptr); }
     return bind_gate(options.ablate, layers, hidden);
+}
+
+BoundLoras<LoraBinding> bind_adapters(const LoadOptions& options, const TextConfig& text, bool shared_bank) {
+    return bind_loras(options.lora, options.gated_lora, lora_parts(text), lora_module_key, [&](auto adapter) { return bind_lora(std::move(adapter), text, shared_bank); });
 }
 
 } // namespace
@@ -143,11 +147,12 @@ void adopt_options(Model& model, const LoadOptions& options) {
     if (!options.loop_adapter.empty() || model.loop_) {
         throw std::logic_error("a Model with a loop adapter is not kept between Engines");
     }
-    model.lora_.reset();
     model.ablate_.reset();
-    if (!options.lora.empty()) { model.lora_ = bind_lora(options.lora, model.config_.text, !model.shared_expert_banks().empty()); }
+    BoundLoras<LoraBinding> bound = bind_adapters(options, model.config_.text, !model.shared_expert_banks().empty());
+    model.lora_                   = std::move(bound.lora);
+    model.always_lora_            = std::move(bound.always);
     if (!options.ablate.empty()) {
-        model.ablate_ = bind_intervention(options, model.config_.text, model.lora_);
+        model.ablate_ = bind_intervention(options, model.config_.text, model.lora_, model.always_lora_);
     }
     model.options_ = options;
 }
@@ -319,8 +324,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         if (options.loop_prompt_split) { refused("--loop-prompt-split is implemented for Qwen4-35B-A3B only"); }
         // A --lora adapter and an ablation sidecar name the stored layers: bound against them before the visits replace
         // them, then spread over every visit of their layer (the adapter's modules merged with the loop's updates).
-        std::optional<LoraBinding> user;
-        if (!options.lora.empty()) { user = bind_lora(options.lora, out->config.text); }
+        BoundLoras<LoraBinding> user = bind_adapters(options, out->config.text, false);
         const auto stored_layers = static_cast<std::uint32_t>(out->config.text.num_hidden_layers);
         LoopAdapter adapter = read_loop_adapter(options.loop_adapter, out->config.text, options.loop_passes,
                                                      options.loop_default_passes, options.loop_cd_omega);
@@ -332,7 +336,11 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         const LoopConfig& loop = *out->config.text.loop;
         out->lora              = bind_loop_lora(adapter, out->config.text);
         adapter.depth_lora     = bind_loop_depth_lora(adapter, out->config.text);
-        if (user) {
+        if (options.dynamic_lora) {
+            out->always_lora          = out->lora;
+            adapter.always_depth_lora = adapter.depth_lora;
+        }
+        if (user.lora) {
             // Binding layer -> stored layer: the visits' (or, at one pass, the stored layers themselves) and the depth
             // variants'. Every visit and variant takes its layer's --lora modules, those the loop leaves unadapted too.
             std::vector<std::uint32_t> visit_layers(out->lora->layers.size());
@@ -341,9 +349,18 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             }
             std::vector<std::uint32_t> variant_layers;
             for (const LoopVariant& variant : loop.variants()) { variant_layers.push_back(variant.layer); }
-            out->lora          = merge_lora(*out->lora, *user, visit_layers);
-            adapter.depth_lora = merge_lora(adapter.depth_lora, *user, variant_layers);
-            adapter.user_lora  = std::move(user);
+            if (user.always) {
+                out->always_lora          = merge_lora(*out->lora, *user.always, visit_layers);
+                adapter.always_depth_lora = merge_lora(adapter.depth_lora, *user.always, variant_layers);
+                adapter.always_user_lora  = std::move(user.always);
+            }
+            out->lora          = merge_lora(*out->lora, *user.lora, visit_layers);
+            adapter.depth_lora = merge_lora(adapter.depth_lora, *user.lora, variant_layers);
+            adapter.user_lora  = std::move(user.lora);
+        }
+        if (options.dynamic_lora && options.dynamic_lora_invariant) {
+            require_invariant_lora(*out->lora, &*out->always_lora);
+            require_invariant_lora(adapter.depth_lora, &adapter.always_depth_lora);
         }
         if (!options.ablate.empty()) {
             // A number cuts every pass of a looped layer, a list gives each pass its alpha (models/ablate/binding.h).
@@ -352,25 +369,27 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
                 passes.assign(stored_layers, 0U);
                 for (const LoopVisit& visit : loop.visits) { ++passes.at(visit.layer); }
             }
-            out->ablate = bind_ablate(options.ablate, stored_layers,
-                                      static_cast<std::uint32_t>(out->config.text.hidden_size), passes);
+            const auto hidden = static_cast<std::uint32_t>(out->config.text.hidden_size);
+            out->ablate       = options.dynamic_lora ? bind_gate(options.ablate, stored_layers, hidden) : bind_ablate(options.ablate, stored_layers, hidden, passes);
         }
         out->loop = std::move(adapter);
-    } else if (!options.lora.empty()) {
+    } else if (!options.lora.empty() || !options.gated_lora.empty()) {
         // The adapter adapts a dense model's text projections on every route (the lossless route in PEFT's FP32
         // arithmetic, lossless-route.md §2).
         const auto banked = [](const auto& layer) {
             const auto* mixture = std::get_if<OffloadedMoeWeights>(&layer.ffn);
             return mixture != nullptr && mixture->shared_expert.has_value();
         };
-        out->lora = bind_lora(options.lora, out->config.text, std::ranges::any_of(out->weights.text.layers, banked));
+        BoundLoras<LoraBinding> bound = bind_adapters(options, out->config.text, std::ranges::any_of(out->weights.text.layers, banked));
+        out->lora                     = std::move(bound.lora);
+        out->always_lora              = std::move(bound.always);
         if ((options.lossless || options.reference) && (out->lora->moe || out->lora->experts || out->lora->tokens)) {
             throw artifact::ArtifactError("LoRA adapter " + out->lora->source.string() + " is refused: --lossless does not adapt the output head, the token embedding or a mixture's router, "
                                           "shared expert or routed experts");
         }
     }
     if (!options.ablate.empty() && options.loop_adapter.empty()) {
-        out->ablate = bind_intervention(options, out->config.text, out->lora);
+        out->ablate = bind_intervention(options, out->config.text, out->lora, out->always_lora);
     }
     out->info.name = reader.directory().metadata.value(
         "name", std::string(architecture_name(text.architecture)));
@@ -500,6 +519,7 @@ std::unique_ptr<Model> plan_model(LoadPlan&& plan) {
         runtime::expert_offload::CsfTables{}, std::move(data->lora), std::move(draft_backing)));
     model->ablate_ = std::move(data->ablate);
     model->loop_   = std::move(data->loop);
+    model->always_lora_ = std::move(data->always_lora);
     return model;
 }
 
@@ -585,6 +605,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         std::move(draft_backing)));
     model->ablate_ = std::move(data->ablate);
     model->loop_   = std::move(data->loop);
+    model->always_lora_ = std::move(data->always_lora);
     return model;
 }
 

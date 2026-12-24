@@ -22,6 +22,7 @@ struct LoraTerm {
     std::int32_t rows      = 0; // the projection's output rows
     float scale            = 0.0F;
     std::int32_t rank      = 0;
+    std::int32_t always    = 0; // of a joined adapter: the --lora adapter's ranks, the first ones
     [[nodiscard]] bool present() const noexcept { return b != nullptr; }
 };
 

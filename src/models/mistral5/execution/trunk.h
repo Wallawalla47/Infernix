@@ -83,7 +83,8 @@ struct TrunkCall {
                                                     bool bf16_prompt_mma = false, bool q8_dual_int8 = false,
                                                     int widest_segment = 0);
 
-// `adapted`: the columns that take a --lora adapter's term on the output head (no lanes named: all), null for a call without it.
+// `adapted`: the columns that take a --lora adapter's term on the output head (no lanes named: all), null for a call without a
+// request that the gate selected (TextTrunk::call_lora).
 void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& logits,
                        WorkspaceArena& work, cudaStream_t stream, const ops::LoraLaneMask* adapted = nullptr);
 // The target's embedding of `ids` (I32 [T]) in x (BF16 [3072, T]), with the adapter's term under the same rule.

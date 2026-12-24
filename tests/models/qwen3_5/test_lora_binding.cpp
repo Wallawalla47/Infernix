@@ -10,6 +10,7 @@
 
 #include "artifact/safetensors_writer.h"
 #include "artifact/schema.h"
+#include "models/lora_pair.h"
 #include "models/qwen3_5/load/lora.h"
 
 #include <nlohmann/json.hpp>
@@ -326,6 +327,28 @@ void merges_with_loop_updates() {
         require(merged.read_b(*visit.down) == loop.read_b(*stored3.down), "down_proj: the update alone");
     }
     require(merged.padded_rank == 32, "the merged rank (24) pads to 32");
+    // A gated adapter joined with the --lora one (models/lora_pair.h): rank 8 on layer 3's o_proj, which all three adapt, and on layer 0's up_proj and down_proj. The
+    // ranks that every request runs stand first and are those of the update and the --lora adapter without it.
+    sw::TempDir gated_dir("lora_merge_gated");
+    write_adapter(gated_dir.path, {{kL3 + "self_attn.o_proj", 1024, 1024}, {kL0 + "mlp.up_proj", 1024, 2048}, {kL0 + "mlp.down_proj", 2048, 1024}}, 4, 202);
+    const auto open  = [&](const sw::TempDir& dir) { return std::make_shared<const artifact::PeftLoraAdapter>(dir.path, lora_parts(text)); };
+    const LoraBinding pair = merge_lora(loop, bind_lora(models::join_adapters(open(user_dir), open(gated_dir), models::lora_module_key), text), layer_of);
+    const auto ranks = [&](const std::optional<std::size_t>& m, std::uint32_t rank, std::uint32_t always) { return m && pair.module(*m).rank == rank && pair.module(*m).always == always; };
+    require(ranks(pair.layers[0].up, 24, 16) && ranks(pair.layers[0].gate, 8, 8) && ranks(pair.layers[0].down, 8, 0), "visit 0: the update, the --lora adapter and the gated one, apart and joined");
+    require(ranks(pair.layers[3].output, 16, 8) && !pair.layers[3].down, "pass 0: the two adapters without an update");
+    require(ranks(pair.layers[4].output, 32, 24) && ranks(pair.layers[4].down, 8, 8), "a later pass: the update, the --lora adapter, then the gated one");
+    // As a site stores them: visit 0's gate/up site has a split of 16 (up_proj's update), so gate_proj, which the update leaves alone, has its --lora rows at 16 to 23.
+    const auto stored = [&](const std::optional<std::size_t>& m, std::uint32_t split) { return site_always_ranks(pair, *m, split); };
+    require(stored(pair.layers[0].gate, 16) == 24 && stored(pair.layers[0].up, 16) == 16, "visit 0's gate/up site: gate_proj's --lora rows after the split, up_proj's update alone");
+    require(stored(pair.layers[0].down, 0) == 0 && stored(pair.layers[3].output, 0) == 8, "sites without an update: the module's own numbering");
+    require(stored(pair.layers[4].output, 16) == 24 && stored(pair.layers[4].down, 0) == 8, "a later pass: the update and the --lora adapter, the update alone");
+    for (const std::size_t v : {std::size_t{3}, std::size_t{4}, std::size_t{5}}) {
+        const std::size_t one = *merged.layers[v].output, both = *pair.layers[v].output, r = merged.module(one).rank, wide = pair.module(both).rank;
+        const std::vector<float> a = merged.read_a(one), b = merged.read_b(one), pa = pair.read_a(both), pb = pair.read_b(both);
+        bool same = pair.module(both).scale == merged.module(one).scale && std::equal(a.begin(), a.end(), pa.begin());
+        for (std::size_t row = 0; row < 1024; ++row) { same = same && std::equal(b.begin() + static_cast<std::ptrdiff_t>(row * r), b.begin() + static_cast<std::ptrdiff_t>((row + 1) * r), pb.begin() + static_cast<std::ptrdiff_t>(row * wide)); }
+        require(same, "visit " + std::to_string(v) + ": the first ranks are those without the gated adapter");
+    }
     // A merged rank past 128: the update's 16 plus an adapter of rank 120.
     sw::TempDir wide_dir("lora_merge_wide");
     write_adapter(wide_dir.path, {{kL3 + "self_attn.o_proj", 1024, 1024, 120}});

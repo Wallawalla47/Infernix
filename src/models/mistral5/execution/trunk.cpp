@@ -77,13 +77,15 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
         }
         // A --lora adapter's terms on the routed experts and their h; a call without the adapter leaves them unused.
         const ops::ExpertLoraFactors factors = layer.latent->lora ? layer.latent->lora->experts : ops::ExpertLoraFactors{};
+        const ops::ExpertLoraFactors called = run && p.lora ? p.lora->experts : ops::ExpertLoraFactors{};
         const auto terms = factors.gate_up() ? work.alloc(DType::BF16, {moe::kMistral5Shape.intermediate, entries}) : Tensor{};
         const auto acts = factors.down() ? work.alloc(DType::BF16, {moe::kMistral5Shape.intermediate, entries}) : Tensor{};
-        [[maybe_unused]] ops::MoeExpertLora expert_lora{.factors = factors, .ids = static_cast<const std::int32_t*>(routing.ids.data)};
+        [[maybe_unused]] ops::MoeExpertLora expert_lora{.factors = called, .ids = static_cast<const std::int32_t*>(routing.ids.data)};
         if constexpr (run) {
-            if (p.lora && factors.present()) {
-                source.lora = {.terms = static_cast<const std::uint16_t*>(terms.data), .h = static_cast<std::uint16_t*>(acts.data),
-                               .entries = entries, .inter = moe::kMistral5Shape.intermediate, .lanes = p.lora->lanes};
+            if (called.present()) {
+                source.lora = {.terms = called.gate_up() ? static_cast<const std::uint16_t*>(terms.data) : nullptr,
+                               .h = called.down() ? static_cast<std::uint16_t*>(acts.data) : nullptr,
+                               .entries = entries, .inter = moe::kMistral5Shape.intermediate, .lanes = p.lora->lanes, .always_only = p.lora->always_only};
                 source.lora_call = &expert_lora;
             }
         } else {
@@ -151,7 +153,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
             embed_tokens(trunk, ids, update, work, stream, trunk.dynamic_lora && call.stock ? nullptr : &lanes, call.fault);
         }
         expand_streams(call.embedded.data ? call.embedded : update, streams, reads(0), stream, trunk.lossless);
-    } else if (const int rank = std::max(trunk.lora.head.rank, trunk.lora.embedding.rank)) {
+    } else if (const int rank = std::max({trunk.lora.head.rank, trunk.lora.embedding.rank, trunk.lora.embedding.always.rank})) {
         auto terms = work.scope();
         (void)work.alloc_bytes(token_lora_workspace_bytes(rank, n));
     }
@@ -170,8 +172,8 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         const LoraLayer* adapter = trunk.lora.layers.empty() ? nullptr : &trunk.lora.layers[i];
         std::optional<LoraLayer> switched;
         if constexpr (run) {
-            if (trunk.dynamic_lora && call.stock) { adapter = nullptr; }
-            if (trunk.dynamic_lora && adapter && call.cut_switch) {
+            if (trunk.dynamic_lora && call.stock) { adapter = trunk.always_lora.layers.empty() ? nullptr : &trunk.always_lora.layers[i]; }
+            if (trunk.dynamic_lora && !call.stock && adapter && call.cut_switch) {
                 switched.emplace(*adapter);
                 switched->lanes = {call.cut_switch, static_cast<const int*>(call.sparse.batch.table_rows.data),
                                    call.sparse.batch.width};
@@ -287,9 +289,8 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
 void embed_tokens(const TextTrunk& trunk, const Tensor& ids, Tensor& x, WorkspaceArena& work, cudaStream_t stream,
                   const ops::LoraLaneMask* adapted, DeviceFault fault) {
     ops::embedding(ids, trunk.embedding, x, stream, fault);
-    if (!adapted || !trunk.lora.embedding.present()) { return; }
-    auto terms  = trunk.lora.embedding;
-    terms.lanes = *adapted;
+    auto terms = trunk.call_lora(adapted != nullptr).embedding;
+    if (adapted) { terms.lanes = *adapted; }
     add_embedding_lora(terms, ids, x, work, stream);
 }
 
@@ -298,7 +299,7 @@ void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& log
     const auto& head = trunk.head;
     // The adapter's term joins the FP32 sums, before the one rounding of BF16 logits.
     const auto finish = [&] {
-        if (adapted) { add_head_lora(trunk.lora.head, hidden, logits, work, stream, *adapted); }
+        add_head_lora(trunk.call_lora(adapted != nullptr).head, hidden, logits, work, stream, adapted ? *adapted : ops::LoraLaneMask{});
         if (trunk.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
     };
     if (trunk.lossless) {

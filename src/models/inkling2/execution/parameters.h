@@ -115,6 +115,7 @@ struct Parameters {
     std::optional<models::dflash2::Operands> dflash2; // --spec dflash2
     std::optional<VisionOperands> vision;   // --vision
     std::optional<LoraParameters> lora;     // --lora (docs/lora.md): the adapter's device factors
+    std::optional<LoraParameters> always_lora; // Model::always_lora's
     std::optional<AblateParameters> ablate; // --ablate (docs/ablate.md): the direction's device copy, each visit's cuts
 
     // A lane's cut on `visit` (its layer's alpha on that pass, TextConfig::visit_layer and visit_pass): inactive without
@@ -124,9 +125,10 @@ struct Parameters {
         const ops::DirectionCut cut = ablate->cut(visit, lane);
         return {cut.direction, cut.alpha};
     }
+    [[nodiscard]] std::uint64_t lora_bytes() const noexcept { return (lora ? lora->factors.bytes : 0) + (always_lora ? always_lora->factors.bytes : 0); }
     // The device bytes of the adapter factors and the sidecar's direction (MemorySummary::adapter_bytes).
     [[nodiscard]] std::uint64_t adapter_bytes() const noexcept {
-        return (lora ? lora->factors.bytes : 0) + (ablate ? ablate->direction.bytes : 0);
+        return lora_bytes() + (ablate ? ablate->direction.bytes : 0);
     }
 };
 

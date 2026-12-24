@@ -23,7 +23,9 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <optional>
@@ -156,9 +158,10 @@ int main(int argc, char** argv) {
             if (arg == "--lora") {
                 load.lora = value();
             } else if (arg == "--lora-weights") {
-                lora.weights = value();
+                lora.files.emplace_back(value());
             } else if (arg == "--lora-config") {
-                lora.config = value();
+                std::ifstream in(lora.files.emplace_back(value()), std::ios::binary);
+                lora.config_text.assign(std::istreambuf_iterator<char>(in), {}); // as the binding read it
             } else {
                 load.draft_model = arg;
             }

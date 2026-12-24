@@ -322,7 +322,10 @@ Forward::Forward(const Parameters& parameters, std::int32_t max_lanes, std::int3
     side_           = std::make_unique<SideStreams>();
     screen_work_    = std::make_unique<WorkspaceArena>(DeviceSpan{
         b_.screen, ops::screened_head_workspace_bytes(head_screen_rows(static_cast<std::int32_t>(c_.vocab_size)), ops::kScreenedHeadMaxColumns, kHeadScreenPolicy)});
-    if (p_.lora && !p_.lora->lossless) { lora_ = std::make_unique<LoraForward>(*p_.lora, c_, capacity); }
+    if (p_.lora && !p_.lora->lossless) {
+        lora_ = std::make_unique<LoraForward>(*p_.lora, p_.always_lora ? &*p_.always_lora : nullptr, c_, capacity);
+        lora_->select(adapts_call());
+    }
     // conv_history's descriptors: every visit's four rings.
     std::vector<std::int64_t> rings;
     for (std::uint32_t v = 0; v < c_.visits(); ++v) {
@@ -585,7 +588,7 @@ ik::ResidualCut Forward::ablate_cut(std::uint32_t visit, AblateParameters::Lane 
 }
 
 void Forward::embed(cudaStream_t stream) {
-    if (lora_ && lora_->adapts_embedding() && adapts_call()) {
+    if (lora_ && lora_->adapts_embedding()) {
         lora_->embed(b_.tokens, columns_, p_.embedding, c_.vocab_size, p_.embedding_norm, b_.e, stream, column_lanes(0));
     } else {
         ik::embed(b_.tokens, columns_, p_.embedding, p_.embedding_norm, b_.e, stream);
@@ -941,15 +944,11 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     wo.x[0]    = b_.attention;
     add_segment(wo, a.output, 0, b_.o);
     if (a8) { wo.x8[0] = b_.x8; } // encoded here
-    const bool conditional = p_.model.options().dynamic_lora;
-    const bool apply = lora_ && (!conditional || cut_call_);
-    const bool lora_wo = apply && lora_->fold_output(layer, wo);
+    const ops::LoraLaneMask lora_lanes = column_lanes(0);
+    const bool lora_wo                 = lora_ && lora_->fold_output(layer, wo);
     project_fused(prompt_, wo, stream);
     mark("w_o");
-    if (apply) {
-        lora_->attention_output(layer, T, b_.attention, b_.o, prompt_, lora_wo, stream,
-                                conditional ? gate_mask_ : nullptr, conditional ? b_.lane : nullptr);
-    }
+    if (lora_) { lora_->attention_output(layer, T, b_.attention, b_.o, prompt_, lora_wo, stream, lora_lanes.enabled, lora_lanes.slots); }
     // The experts' x: a checkpoint-activation prompt call's rows, or the BF16 x alone (A16 in every decode and verify
     // call; A8 and A4R3 prompt calls, whose term rows the experts make from it). A4R3's MXFP8 layers run A16's W8A16.
     const bool nvfp4                       = op.format == moe::ExpertFormat::Nvfp4FourOverSix;
@@ -1042,9 +1041,8 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     }
 
     // --lora on the router and the routed experts: the router's term before the selection, the experts' gate and up terms after it, their down terms at the end.
-    const ops::LoraLaneMask lora_lanes = conditional ? ops::LoraLaneMask{gate_mask_, b_.lane, 1} : ops::LoraLaneMask{};
-    const bool lora_router             = apply && lora_->adapts_router(layer);
-    const ops::ExpertLoraFactors terms = apply ? lora_->experts(layer) : ops::ExpertLoraFactors{};
+    const bool lora_router             = lora_ && lora_->adapts_router(layer);
+    const ops::ExpertLoraFactors terms = lora_ ? lora_->experts(layer) : ops::ExpertLoraFactors{};
     const bool grouped                 = prompt_ && !(a16 && !nvfp4 && T < kA16GroupedColumns); // moe_experts_prompt
     const bool h_by_entry              = moe::moe_h_by_entry(op.bank.format, experts_x.activation, grouped);
     moe::Workspace expert_ws           = prompt_ ? b_.moe : b_.moe_decode;
@@ -1160,12 +1158,12 @@ void Forward::head(std::int32_t first, std::int32_t count, cudaStream_t stream) 
 bool Forward::adapts_call() const noexcept { return !p_.model.options().dynamic_lora || cut_call_; }
 
 ops::LoraLaneMask Forward::column_lanes(std::int32_t first) const noexcept {
-    return p_.model.options().dynamic_lora ? ops::LoraLaneMask{gate_mask_, b_.lane + first, 1} : ops::LoraLaneMask{};
+    return p_.model.options().dynamic_lora && cut_call_ ? ops::LoraLaneMask{gate_mask_, b_.lane + first, 1} : ops::LoraLaneMask{};
 }
 
 void Forward::whole_head(const std::uint16_t* x, std::int32_t count, const ops::LoraLaneMask& lanes, cudaStream_t stream) {
     // An adapted head's rows all take their term, so the call computes every row: a screen would rank them without it.
-    const bool adapted = lora_ && lora_->adapts_head() && adapts_call();
+    const bool adapted = lora_ && lora_->adapts_head();
     if (screened_ && !adapted) {
         screened(x, count, b_.logits, stream);
         mark("head");
@@ -1212,7 +1210,7 @@ void Forward::screened_columns(std::int32_t first, std::int32_t count, cudaStrea
     if (first < 0 || count <= 0 || first + count > std::min(columns_, kMaxForwardColumns)) {
         throw std::invalid_argument("inkling2 forward: screened columns outside the call's logits");
     }
-    if (lora_ && lora_->adapts_head() && adapts_call()) { return; } // an adapted call draws from its whole head (whole_head)
+    if (lora_ && lora_->adapts_head()) { return; } // an adapted call draws from its whole head (whole_head)
     screened(b_.final_hidden + static_cast<std::size_t>(first) * kH, count, b_.logits + static_cast<std::size_t>(first) * c_.vocab_size, stream);
 }
 

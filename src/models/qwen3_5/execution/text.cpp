@@ -1,3 +1,4 @@
+#include "models/qwen3_5/execution/lora_parameters.h"
 #include "models/qwen3_5/program/internal.h"
 #include "core/pinned_upload.h"
 #include "models/qwen3_5/execution/text.h"
@@ -1566,18 +1567,16 @@ std::optional<ops::LoraLaneMask> TextContext::lora_columns(std::int32_t columns)
 
 void TextContext::embed_text(const Tensor& ids, Tensor& x, cudaStream_t stream) {
     ops::embedding(ids, *embed_, x, stream);
-    if (!parameters_.embedding_lora.present()) { return; }
-    if (const auto lanes = lora_columns(x.ne[1])) {
-        EmbeddingLora adapted = parameters_.embedding_lora;
-        adapted.lanes         = *lanes;
-        add_embedding_lora(adapted, ids, x, work_, stream);
-    }
+    const auto lanes      = lora_columns(x.ne[1]);
+    EmbeddingLora adapted = lanes ? parameters_.embedding_lora : parameters_.always_embedding_lora;
+    if (lanes) { adapted.lanes = *lanes; }
+    add_embedding_lora(adapted, ids, x, work_, stream);
 }
 
 void TextContext::text_logits(const Tensor& hidden, const LinearParameters& head, Tensor& logits, cudaStream_t stream) {
     project(hidden, head, logits, work_, stream);
-    if (!parameters_.head_lora.present()) { return; }
-    if (const auto lanes = lora_columns(hidden.ne[1])) { add_head_lora(parameters_.head_lora, hidden, logits, work_, stream, *lanes); }
+    const auto lanes = lora_columns(hidden.ne[1]);
+    add_head_lora(parameters_.call_head_lora(lanes.has_value()), hidden, logits, work_, stream, lanes.value_or(ops::LoraLaneMask{}));
 }
 
 std::optional<BlockParameters> TextContext::call_operands(const BlockParameters& base, bool prefill,
@@ -1589,12 +1588,12 @@ std::optional<BlockParameters> TextContext::call_operands(const BlockParameters&
     // Only the small operand descriptors are local to a call. Never change Model data or
     // bake a request decision into a captured graph.
     BlockParameters selected = base;
+    if (ablate_cut_call_ == AblateCutCall::None) {
+        set_always_lora(selected, base.always_lora ? *base.always_lora : AlwaysLora{});
+        return selected;
+    }
     const auto select = [&](std::optional<LoraSiteParameters>& site) {
         if (!site) { return; }
-        if (ablate_cut_call_ == AblateCutCall::None) {
-            site.reset();
-            return;
-        }
         const Tensor& slots = active_kv_table_rows_ ? *active_kv_table_rows_ : io_.text_kv_table_row;
         site->a.lanes = {static_cast<const std::uint8_t*>(io_.ablate_lane_on.data),
                          static_cast<const std::int32_t*>(slots.data), row_width(columns)};
@@ -1603,8 +1602,6 @@ std::optional<BlockParameters> TextContext::call_operands(const BlockParameters&
         select(mixer.lora_input);
         select(mixer.lora_output);
     }, selected.mixer);
-    // The decay and beta terms share U with the GDN input. A stock pass has neither.
-    if (auto* gdn = std::get_if<GdnParameters>(&selected.mixer); gdn && !gdn->lora_input) { gdn->lora_control = {}; }
     if (auto* dense = std::get_if<DenseParameters>(&selected.ffn)) {
         select(dense->lora_gate_up);
         select(dense->lora_down);
@@ -1612,13 +1609,9 @@ std::optional<BlockParameters> TextContext::call_operands(const BlockParameters&
     auto* offloaded = std::get_if<OffloadedMoeParameters>(&selected.ffn);
     auto* resident  = std::get_if<ops::SparseMoeWeights>(&selected.ffn);
     if (ops::MoeLoraTerms* const mixture = offloaded ? &offloaded->lora : resident ? &resident->lora : nullptr; mixture && mixture->any()) {
-        if (ablate_cut_call_ == AblateCutCall::None) {
-            *mixture = {};
-        } else {
-            const Tensor& slots = active_kv_table_rows_ ? *active_kv_table_rows_ : io_.text_kv_table_row;
-            mixture->lanes = {static_cast<const std::uint8_t*>(io_.ablate_lane_on.data), static_cast<const std::int32_t*>(slots.data), row_width(columns)};
-            mixture->input.lanes = mixture->product.lanes = mixture->lanes;
-        }
+        const Tensor& slots = active_kv_table_rows_ ? *active_kv_table_rows_ : io_.text_kv_table_row;
+        mixture->lanes      = {static_cast<const std::uint8_t*>(io_.ablate_lane_on.data), static_cast<const std::int32_t*>(slots.data), row_width(columns)};
+        mixture->input.lanes = mixture->product.lanes = mixture->lanes;
     }
     return selected;
 }

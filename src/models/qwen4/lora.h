@@ -128,7 +128,11 @@ struct LoraBinding {
 };
 
 // `looped`: a loop adapter follows, whose visits may run a shared expert bank's layer dense: its modules then bind as the dense projections' too.
+[[nodiscard]] LoraBinding bind_lora(std::shared_ptr<const artifact::PeftLoraAdapter> adapter, const TextConfig& text, bool looped = false);
 [[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text, bool looped = false);
+// The parts of an adapter that the route takes, and a module's name for joining two (models/lora_pair.h).
+[[nodiscard]] artifact::PeftParts lora_parts(const TextConfig& text) noexcept;
+[[nodiscard]] std::string lora_key(const std::string& module);
 
 // The routes but the lossless one: refuses (artifact::ArtifactError) an adapter on a projection whose input's width ops::lora_shrink takes neither as it is nor
 // padded. The lossless route has a product of its own, for any width.

@@ -30,7 +30,7 @@ float lora_value_bound(const LoraBinding& binding, std::uint32_t layer, std::spa
     return static_cast<float>(std::fabs(static_cast<double>(m.scale)) * std::sqrt(widest * shrink * static_cast<double>(in)));
 }
 
-LoraTerms::LoraTerms(const LoraBinding& binding) : memory_(binding.device_bytes()) {
+LoraTerms::LoraTerms(const LoraBinding& binding, const LoraTerms* always) : memory_(binding.device_bytes()) {
     auto* const base   = static_cast<std::byte*>(memory_.p);
     std::size_t cursor = 0;
     const auto take    = [&](std::size_t bytes) {
@@ -50,6 +50,14 @@ LoraTerms::LoraTerms(const LoraBinding& binding) : memory_(binding.device_bytes(
             }
             const std::size_t in = kLoraProjections[present.front()].in;
             Site& site           = sites_[l][s];
+            if (binding.always_alone(l, static_cast<LoraSite>(s))) {
+                if (always == nullptr || always->sites_[l][s].terms.count == 0) { throw std::logic_error("--lora: a joined adapter's terms without the always-on one's"); }
+                site                      = always->sites_[l][s];
+                for (std::size_t i = 0; i < present.size(); ++i) { site.terms.targets[i].u = shrunk_ + i * rank; } // add() writes U to these terms' own workspace
+                site.a.always.module_rows = static_cast<std::int32_t>(rank);
+                std::fill_n(site.a.always.always, present.size(), static_cast<std::int32_t>(rank)); // every row, in every column
+                continue;
+            }
             const std::size_t a  = take(present.size() * rank * in * 2);
             site.a               = {base + a, static_cast<std::int32_t>(present.size() * rank), static_cast<std::int32_t>(in)};
             site.terms.rank      = static_cast<std::int32_t>(rank);
@@ -79,6 +87,8 @@ LoraTerms::LoraTerms(const LoraBinding& binding) : memory_(binding.device_bytes(
                 target.u_stride             = site.a.rows;
                 target.rows                 = static_cast<std::int32_t>(projection.out);
                 target.scale                = m.scale;
+                site.a.always.module_rows   = static_cast<std::int32_t>(rank);
+                site.a.always.always[i]     = static_cast<std::int32_t>(m.always);
                 site.first_row[i]           = projection.first_row;
             }
         }

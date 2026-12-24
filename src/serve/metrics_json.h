@@ -171,7 +171,8 @@ struct MetricsJsonSnapshot {
     std::string prefill_signature;
     std::vector<std::string> fast_paths;
     bool lossless = false;
-    std::string lora_adapter;   // empty: null, as the two below
+    std::string lora_adapter;   // empty: null, as the three below
+    std::string dynamic_lora_adapter;
     std::string loop_adapter;
     std::string ablate_sidecar;
     infernix::RuntimeStats stats{};

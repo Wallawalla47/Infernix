@@ -5,10 +5,14 @@
 // roundings to BF16 and its FP32 sums: |y' - ref| <= 2^-8 |ref| + |s| sum_j |B| (2^-8 |U| + (K + 2) 2^-23 sum_k |A x|) +
 // (rank + 4) 2^-23 (|y| + |s| sum_j |B U|). Rows of projections the adapter leaves alone keep their bits, and a column has
 // the same bits alone as in a call of 70.
+//
+// Two adapters joined (models/lora_pair.h), the first the --lora one: under a lane mask a column left out has the bits of the first adapter's own terms at every
+// site, those that only it adapts and whose factors stand once included, and a selected column has other bits exactly where the second adapter adapts the site.
 
 #include "lora_fixture.h"
 #include "artifact/schema.h"
 #include "core/arena.h"
+#include "models/lora_pair.h"
 #include "models/muse_glimmer/execution/lora.h"
 
 #include <cuda_runtime.h>
@@ -20,6 +24,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -140,11 +145,63 @@ void matches_the_oracle() {
     }
 }
 
+void joined_adapters() {
+    const sw::TempDir first("muse_lora_always"), second("muse_lora_gated");
+    const auto all = modules();
+    (void)write_adapter(first.path, all);
+    (void)write_adapter(second.path, {all[7], all[4]}); // layer 3's o_proj and down_proj, under other seeds than the first adapter's
+    const auto open   = [](const sw::TempDir& dir) { return std::make_shared<const artifact::PeftLoraAdapter>(dir.path, lora_parts(false)); };
+    const auto always = open(first);
+    const LoraBinding own = bind_lora(always), joined = bind_lora(models::join_adapters(always, open(second), models::lora_module_key));
+    require(joined.always_alone(3, LoraSite::AttentionInput) && joined.always_alone(3, LoraSite::MlpInput) && !joined.always_alone(3, LoraSite::MlpOutput) &&
+                !own.always_alone(3, LoraSite::AttentionInput) && joined.device_bytes() < own.device_bytes(),
+            "the sites that the first adapter alone adapts stand once");
+    const LoraTerms alone(own), both(joined, &alone);
+    constexpr int kColumns = 6;
+    DeviceBuffer flags(2), slots(kColumns * 4);
+    const std::uint8_t on[2] = {0, 1};
+    std::vector<std::int32_t> lanes(kColumns);
+    for (int t = 0; t < kColumns; ++t) { lanes[static_cast<std::size_t>(t)] = t % 2; }
+    flags.copy_from_host(on, 2), slots.copy_from_host(lanes.data(), slots.bytes);
+    const ops::LoraLaneMask mask{static_cast<const std::uint8_t*>(flags.p), static_cast<const std::int32_t*>(slots.p), 1};
+    struct Case {
+        LoraSite site;
+        int in, out;
+        bool second;
+    };
+    for (const Case& c : {Case{LoraSite::AttentionInput, 6656, 8704, false}, Case{LoraSite::AttentionOutput, 4096, 6656, true}, Case{LoraSite::MlpInput, 6656, 39936, false},
+                          Case{LoraSite::MlpOutput, 19968, 6656, true}}) {
+        const std::size_t in = static_cast<std::size_t>(c.in), out = static_cast<std::size_t>(c.out);
+        const auto x = random_bf16(in * kColumns, 17U), other = random_bf16(in * kColumns, 18U), y = random_bf16(out * kColumns, 19U);
+        const auto run = [&](const LoraTerms& terms, const std::vector<std::uint16_t>& input, const ops::LoraLaneMask& columns) {
+            DeviceBuffer dx(input.size() * 2), dy(y.size() * 2);
+            dx.copy_from_host(input.data(), dx.bytes), dy.copy_from_host(y.data(), dy.bytes);
+            Tensor to(dy.p, DType::BF16, {c.out, kColumns});
+            terms.add(3, c.site, Tensor(dx.p, DType::BF16, {c.in, kColumns}), to, nullptr, columns);
+            if (cudaDeviceSynchronize() != cudaSuccess) { throw std::runtime_error("the device failed"); }
+            std::vector<std::uint16_t> result(y.size());
+            dy.copy_to_host(result.data(), dy.bytes);
+            return result;
+        };
+        const auto want = run(alone, x, {});
+        (void)run(alone, other, {}); // the first adapter's workspace then holds another call's U
+        const auto got = run(both, x, mask), every = run(both, x, {});
+        for (int t = 0; t < kColumns; ++t) {
+            const auto at    = static_cast<std::ptrdiff_t>(static_cast<std::size_t>(t) * out);
+            const auto same  = [&](const std::vector<std::uint16_t>& v) { return std::equal(got.begin() + at, got.begin() + at + c.out, v.begin() + at); };
+            const std::string label = "joined, site " + std::to_string(static_cast<int>(c.site)) + " column " + std::to_string(t);
+            require(same(t % 2 == 0 ? want : every), label + ": other bits than " + (t % 2 == 0 ? "the first adapter alone" : "a call with every column selected"));
+            require(t % 2 == 0 || same(want) != c.second, label + ": the second adapter's term");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         matches_the_oracle();
+        joined_adapters();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << "\n";
         return 1;

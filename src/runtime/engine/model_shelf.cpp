@@ -75,6 +75,16 @@ std::string content_sha256(const std::filesystem::path& path) {
     return models::sha256_hex(models::sha256(std::string_view(text.str())));
 }
 
+LoraFiles::LoraFiles(const artifact::PeftLoraAdapter& adapter) : config_text(adapter.config_text()) {
+    const auto add = [&](const artifact::PeftLoraAdapter& a) { files.insert(files.end(), {a.weights_path(), a.config_path()}); };
+    if (adapter.gated() != nullptr) {
+        add(*adapter.always_on());
+        add(*adapter.gated());
+    } else {
+        add(adapter);
+    }
+}
+
 ModelKey model_key(models::Architecture architecture, const EngineOptions& options, const models::LoadOptions& load,
                    const artifact::Reader& reader, const LoraFiles& lora) {
     ModelKey key;
@@ -105,16 +115,12 @@ ModelKey model_key(models::Architecture architecture, const EngineOptions& optio
         // Qwen4 holds the LoRA and ablation bindings. Nano holds its materialized LoRA factors.
         // A changed adapter or sidecar is another model. The adapter is its two files as the loader resolved them (the
         // configuration's alpha scales every module), not whatever else its folder holds.
-        stamp(lora.weights, key.files);
-        stamp(lora.config, key.files);
-        if (!lora.config_text.empty()) {
-            key.lora_config_sha256 = text_sha256(lora.config_text);
-        } else if (!lora.config.empty()) {
-            key.lora_config_sha256 = content_sha256(lora.config);
-        }
+        for (const std::filesystem::path& file : lora.files) { stamp(file, key.files); }
+        if (!lora.config_text.empty()) { key.lora_config_sha256 = text_sha256(lora.config_text); }
         stamp(load.ablate, key.files);
     } else {
         key.load.lora.clear();
+        key.load.gated_lora.clear();
         key.load.ablate.clear();
     }
     if (architecture == models::Architecture::Inkling2Loop && !load.speculative_enabled()) {

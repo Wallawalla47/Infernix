@@ -31,8 +31,13 @@ std::string base_named(const artifact::PeftLoraAdapter& adapter) {
 
 } // namespace
 
+artifact::PeftParts lora_parts(const TextConfig& text) noexcept { return {.experts = std::holds_alternative<MoeConfig>(text.ffn), .embedding = true}; }
+
 LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text, bool shared_bank) {
-    auto adapter = std::make_shared<const artifact::PeftLoraAdapter>(path, artifact::PeftParts{.experts = std::holds_alternative<MoeConfig>(text.ffn), .embedding = true});
+    return bind_lora(std::make_shared<const artifact::PeftLoraAdapter>(path, lora_parts(text)), text, shared_bank);
+}
+
+LoraBinding bind_lora(std::shared_ptr<const artifact::PeftLoraAdapter> adapter, const TextConfig& text, bool shared_bank) {
     LoraBinding binding;
     binding.layers.resize(text.num_hidden_layers);
     const auto* dense = std::get_if<DenseConfig>(&text.ffn);
@@ -214,6 +219,18 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text,
     if (text.gdn) { shrinkable(text.gdn->value_width(), "the linear-attention output"); }
     if (dense != nullptr) { shrinkable(dense->intermediate_size, "the MLP intermediate"); }
     binding.modules    = adapter->modules();
+    if (adapter->gated() != nullptr) {
+        // A module that one of two joined adapters has is read as that adapter's own, so that equal factors are laid out once (execution/lora_parameters.cpp).
+        binding.parts.resize(binding.modules.size());
+        for (std::size_t i = 0; i < binding.modules.size(); ++i) {
+            const artifact::PeftLoraModule& m = binding.modules[i];
+            if (m.always != 0 && m.always != m.rank) { continue; }
+            const auto& of = m.always != 0 ? adapter->always_on() : adapter->gated();
+            const auto own = std::ranges::find(of->modules(), m.module, &artifact::PeftLoraModule::module);
+            if (own == of->modules().end()) { throw std::logic_error("LoRA binding: a joined module has no source"); }
+            binding.parts[i] = {LoraPart{std::shared_ptr<const artifact::SafetensorsFile>(of, &of->file()), own->a_tensor, own->b_tensor, m.rank}};
+        }
+    }
     binding.source     = adapter->weights_path().parent_path();
     binding.dtype      = adapter->dtype();
     binding.base_model = adapter->base_model();
@@ -297,7 +314,11 @@ LoraBinding merge_lora(const LoraBinding& loop, const LoraBinding& user, std::sp
     };
     const auto user_part = [&](std::size_t index, std::uint32_t offset, float factor) {
         const artifact::PeftLoraModule& m = user.module(index);
-        return LoraPart{user.file, m.a_tensor, m.b_tensor, m.rank, offset, {}, factor, true};
+        LoraPart part{user.file, m.a_tensor, m.b_tensor, m.rank, offset, {}, factor, true};
+        if (index < user.parts.size() && user.parts[index].size() == 1) { // a joined adapter's module that one of the two has
+            part.file = user.parts[index][0].file, part.a_tensor = user.parts[index][0].a_tensor, part.b_tensor = user.parts[index][0].b_tensor;
+        }
+        return part;
     };
     for (std::size_t i = 0; i < loop.layers.size(); ++i) {
         const LoraLayer& own   = loop.layers[i];
@@ -308,7 +329,9 @@ LoraBinding merge_lora(const LoraBinding& loop, const LoraBinding& user, std::sp
             if (!u && !x) { continue; }
             if (u && !x) {
                 // The update alone, read from the loop adapter's file as before.
-                out.layers[i].*slot = add(loop.module(*u),
+                artifact::PeftLoraModule m = loop.module(*u);
+                m.always                   = m.rank;
+                out.layers[i].*slot = add(std::move(m),
                                           *u < loop.b_rank_scales.size() ? loop.b_rank_scales[*u] : std::vector<float>{},
                                           {});
                 continue;
@@ -330,6 +353,7 @@ LoraBinding merge_lora(const LoraBinding& loop, const LoraBinding& user, std::sp
             artifact::PeftLoraModule m = update;
             m.module                   = update.module + "+" + lora.module;
             m.rank                     = offset + lora.rank;
+            m.always                   = offset + lora.always;
             m.alpha                    = update.scale * static_cast<float>(m.rank);
             out.layers[i].*slot = add(std::move(m), {}, {std::move(first), user_part(*x, offset, lora.scale / update.scale)});
         }
@@ -385,10 +409,19 @@ std::string LoraBinding::describe() const {
     return out;
 }
 
-void require_invariant_lora(const LoraBinding& binding) {
-    if (std::none_of(binding.layers.begin(), binding.layers.end(), [](const LoraLayer& layer) { return layer.gdn_control(); })) {
-        return;
+std::uint32_t site_always_ranks(const LoraBinding& binding, std::size_t index, std::uint32_t split) {
+    const std::uint32_t always = binding.module(index).always;
+    if (split == 0 || index >= binding.parts.size()) { return always; }
+    for (const LoraPart& part : binding.parts[index]) {
+        if (part.lora) { return always > part.offset ? split + (always - part.offset) : part.offset; }
     }
+    return always;
+}
+
+void require_invariant_lora(const LoraBinding& binding, const LoraBinding* always) {
+    bool alone = false;
+    for (std::size_t i = 0; i < binding.layers.size(); ++i) { alone = alone || (binding.layers[i].gdn_control() && (always == nullptr || !always->layers[i].gdn_control())); }
+    if (!alone) { return; }
     throw artifact::ArtifactError("LoRA adapter " + binding.source.string() + " is refused: --dynamic-lora with --reproducible "
                                   "takes none on in_proj_a or in_proj_b, which run other kernels than the unadapted model, so a "
                                   "request the gate leaves alone would change beside a selected one; use the default route or --lora");

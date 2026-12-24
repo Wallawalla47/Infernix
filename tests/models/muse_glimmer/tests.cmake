@@ -59,7 +59,7 @@ infernix_add_test(infernix_muse_glimmer_lora_binding_test CPU
 
 infernix_add_test(infernix_muse_glimmer_lora_terms_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_terms.cpp"
-  LIBRARIES infernix_model_runtime infernix_artifact infernix_ops infernix_core infernix::json)
+  LIBRARIES infernix_model_runtime infernix_model_loading infernix_artifact infernix_ops infernix_core infernix::json)
 
 # --lora, --ablate and the scored hidden states through the Engine on the real artifact: scoring and drafted generation.
 infernix_add_test(infernix_muse_glimmer_adapters_real_test GPU

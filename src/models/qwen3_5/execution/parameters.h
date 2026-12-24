@@ -128,11 +128,20 @@ struct GdnParameters {
     std::optional<LosslessLoraSite> lossless_lora_input, lossless_lora_output;
 };
 
+// The operands of a --lora adapter alone on one layer, beside a --dynamic-lora adapter's (Model::always_lora): what the layer's own sites are in a call without a
+// request that the gate selected.
+struct AlwaysLora {
+    std::optional<LoraSiteParameters> input, output, gate_up, down; // the mixer's and the dense MLP's
+    ops::LoraAddend control;                                        // the linear attention's
+    ops::MoeLoraTerms moe;
+};
+
 struct BlockParameters {
     Tensor input_norm, post_attention_norm;
     std::variant<AttentionParameters, GdnParameters> mixer;
     FfnParameters ffn;
     ops::SparseMoeHints projection_prefetch;
+    std::shared_ptr<const AlwaysLora> always_lora; // null: none
 };
 
 // --loop-adapter (docs/looped-qwen.md): the workspace entry and cross-pass mixer operands of one visit, FP32 views of
@@ -415,6 +424,12 @@ public:
     DeviceBuffer token_lora_factors; // --lora on the output head and the token embedding, whose operands follow; nothing without
     HeadLora head_lora;
     EmbeddingLora embedding_lora;
+    // The --lora adapter's alone beside a --dynamic-lora one (AlwaysLora), its factors in one buffer each; the projections' stand in lora_factors.
+    DeviceBuffer always_moe_lora_factors, always_token_lora_factors;
+    HeadLora always_head_lora;
+    EmbeddingLora always_embedding_lora;
+    // The head's term of a call: of its adapted requests, or of a call that the gate selected none of.
+    [[nodiscard]] const HeadLora& call_head_lora(bool adapted) const noexcept { return adapted ? head_lora : always_head_lora; }
     // --loop-adapter: the entry and mixers' FP32 parameters (TextParameters::loop points into it). A plan-only model
     // allocates nothing and counts the bytes in planned_loop_bytes.
     DeviceBuffer loop_storage;
@@ -433,8 +448,11 @@ public:
     [[nodiscard]] std::uint64_t draft_screen_bytes() const noexcept {
         return draft_screen.bytes + planned_draft_screen_bytes;
     }
+    [[nodiscard]] std::uint64_t allocated_lora_bytes() const noexcept {
+        return lora_factors.bytes + moe_lora_factors.bytes + token_lora_factors.bytes + always_moe_lora_factors.bytes + always_token_lora_factors.bytes;
+    }
     [[nodiscard]] std::uint64_t lora_bytes() const noexcept {
-        return lora_factors.bytes + moe_lora_factors.bytes + token_lora_factors.bytes + planned_lora_bytes;
+        return allocated_lora_bytes() + planned_lora_bytes;
     }
     // --spec dspine: the head-write table, allocated or (a plan-only model) planned.
     std::uint64_t planned_dspine_head_write_bytes = 0;
@@ -454,8 +472,7 @@ public:
         return lora_bytes() + ablate_bytes() + loop_storage.bytes + planned_loop_bytes;
     }
     [[nodiscard]] std::uint64_t allocated_adapter_bytes() const noexcept {
-        return lora_factors.bytes + moe_lora_factors.bytes + token_lora_factors.bytes + (ablate ? ablate->direction.bytes : 0) +
-               loop_storage.bytes;
+        return allocated_lora_bytes() + (ablate ? ablate->direction.bytes : 0) + loop_storage.bytes;
     }
     // A layer's lane cut: inactive without --ablate or where the sidecar leaves the lane uncut.
     [[nodiscard]] ops::DirectionCut ablate_cut(std::size_t layer, models::AblateParameters::Lane lane) const noexcept {

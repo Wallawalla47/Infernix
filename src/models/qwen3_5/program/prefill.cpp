@@ -287,9 +287,8 @@ void sample_from_hidden(PrefillContext& state, const Tensor& hidden, std::int32_
         project(hidden, state.execution.parameters.text.output_head, logits, state.execution.work,
                 state.execution.device.stream);
         // --lora, under --dynamic-lora of a request the gate cut (the prompt's call decides it eagerly: TextContext::lora_columns).
-        if (!state.execution.parameters.model.options().dynamic_lora || state.ablate_cut_call == AblateCutCall::All) {
-            add_head_lora(state.execution.parameters.head_lora, hidden, logits, state.execution.work, state.execution.device.stream);
-        }
+        const bool adapted = !state.execution.parameters.model.options().dynamic_lora || state.ablate_cut_call == AblateCutCall::All;
+        add_head_lora(state.execution.parameters.call_head_lora(adapted), hidden, logits, state.execution.work, state.execution.device.stream);
     }
     // A prompt readout reduces these logits before the constraint mask writes them.
     if (state.readout != nullptr) {
@@ -851,7 +850,7 @@ PromptReadout ProgramImpl::read_prompt_frontier(const Tensor& hidden,
         execution::lossless_head(hidden, parameters.text.output_head.weight, logits, work, device.stream);
     } else {
         execution::project(hidden, parameters.text.output_head, logits, work, device.stream);
-        if (adapted) { add_head_lora(parameters.head_lora, hidden, logits, work, device.stream); }
+        add_head_lora(parameters.call_head_lora(adapted), hidden, logits, work, device.stream);
     }
     Tensor ids         = work.alloc(DType::I32, {count, 1});
     Tensor logprobs    = work.alloc(DType::FP32, {count, 1});
@@ -1067,7 +1066,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 if (!gate_probe_columns_.empty()) {
                     gate_probe_rows_.assign(gate_->layers.size(), 0);
                     probe.out     = *gate_probe_;
-                    probe.layers  = gate_->layers;
+                    probe.layers  = gate_taps_;
                     probe.columns = gate_probe_columns_;
                     probe.rows    = &gate_probe_rows_;
                     if (gate_untrimmed_) { probe.untrimmed = *gate_untrimmed_; }

@@ -46,6 +46,9 @@ void ProgramImpl::init_ablation(const SequencePlanImpl& plan) {
     gate_probe_host_.emplace(gate_probe_->bytes());
     gate_probe_columns_.reserve(kGateProbeColumns);
     gate_probe_rows_.assign(gate.layers.size(), 0);
+    // With a loop adapter a core layer's is its last pass's output, as a drafter's taps read it (LoopStep::tap).
+    gate_taps_.clear();
+    for (const std::uint32_t layer : gate.layers) { gate_taps_.push_back(text.visit_of(layer)); }
 }
 
 std::vector<ablate::GateTurn> ProgramImpl::gate_turns(const PreparedPromptData& prompt) const {

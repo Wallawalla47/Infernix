@@ -1,6 +1,7 @@
 #include "models/inkling2/lora.h"
 
 #include "artifact/schema.h"
+#include "models/lora_pair.h"
 #include "infernix/ops/lora.h"
 
 #include <algorithm>
@@ -36,8 +37,18 @@ constexpr const char* kAdapted =
 
 } // namespace
 
+std::string lora_key(const std::string& module) {
+    constexpr std::string_view kOriginal = ".attn.wo_ud";
+    std::string key = lora_module_key(module);
+    if (key.ends_with(kOriginal)) { key.replace(key.size() - kOriginal.size(), kOriginal.size(), ".self_attn.o_proj.linear"); }
+    return key;
+}
+
 LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text) {
-    auto adapter = std::make_shared<const artifact::PeftLoraAdapter>(path, artifact::PeftParts{.experts = true, .embedding = true});
+    return bind_lora(std::make_shared<const artifact::PeftLoraAdapter>(path, kLoraParts), text);
+}
+
+LoraBinding bind_lora(std::shared_ptr<const artifact::PeftLoraAdapter> adapter, const TextConfig& text) {
     LoraBinding binding;
     binding.layers.resize(text.num_hidden_layers);
     // PEFT's module paths: Inkling2LoopForConditionalGeneration's "model.language_model.layers.N", or

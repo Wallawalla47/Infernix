@@ -543,7 +543,7 @@ private:
     // --lora: whether a prompt call of the lane, and the head of a round of `rows`, take the adapter's terms; and the round's
     // columns that do (`selectors`: each row's lane).
     [[nodiscard]] bool adapts_prompt(const Lane& l) const { return !model_.dynamic_lora || l.gate.cut(); }
-    [[nodiscard]] bool adapts_head(std::span<const SequenceHandle> rows);
+    [[nodiscard]] bool gated_round(std::span<const SequenceHandle> rows);
     [[nodiscard]] ops::LoraLaneMask head_lanes(const Tensor& selectors, int width) const;
     [[nodiscard]] ExpertStream experts_beside() {
         return {device_.transfer_stream, ready_, done_};

@@ -14,6 +14,7 @@
 // from the first reading to the take. The Model stays allocated meanwhile, so no live reading counts
 // it twice, and a release (EngineHost::release) or another start's key that would free it waits for the lease's end.
 
+#include "artifact/peft_lora.h"
 #include "artifact/reader.h"
 #include "core/vram_budget.h"
 #include "infernix/types/choices.h"
@@ -81,13 +82,14 @@ static_assert(std::is_nothrow_move_constructible_v<ModelKey>);
 // loader refuses such an adapter before a key or fingerprint matters).
 [[nodiscard]] std::string content_sha256(const std::filesystem::path& path);
 
-// The files of a --lora adapter as the loader resolved them (artifact::PeftLoraAdapter::weights_path and config_path,
-// whether --lora named the folder or the weights file); empty for none.
+// The files of --lora's and --dynamic-lora's adapters as the loader resolved them (artifact::PeftLoraAdapter::weights_path and config_path,
+// whether the option named the folder or the weights file); empty for none.
 struct LoraFiles {
-    std::filesystem::path weights;
-    std::filesystem::path config;
-    // The configuration's bytes as the binding parsed them (PeftLoraAdapter::config_text), which the key's digest is
-    // taken of; empty: the file is read (RX-1234).
+    LoraFiles() = default;
+    explicit LoraFiles(const artifact::PeftLoraAdapter& adapter); // of a joined adapter both's
+    std::vector<std::filesystem::path> files;
+    // The configurations' bytes as the binding parsed them (PeftLoraAdapter::config_text), which the key's digest is
+    // taken of (RX-1234).
     std::string config_text;
 };
 

@@ -596,7 +596,7 @@ std::string usage_text(std::string_view program) {
         << "                             round's length (0..7; Qwen3.5/3.6 1..5 by adaptive-mtp where\n"
         << "                             qualified, else the model's fastest fixed length)\n"
         << "  --draft-model <path>       Qwen3.8-Flash-Next and Inkling 2 DFlash2: the drafter's companion artifact\n"
-        << "  --dynamic-lora PATH        conditional PEFT adapter (docs/lora.md)\n"
+        << "  --dynamic-lora PATH        PEFT adapter for the requests that --ablation-gate selects, beside --lora's (docs/lora.md)\n"
         << "  --ablation-gate FILE       fitted gate or gated sidecar for --dynamic-lora (docs/lora.md)\n"
         << "  --lora <path>              a LoRA adapter applied at runtime (PEFT\n"
         << "                             directory)\n"
@@ -1281,7 +1281,7 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " expert_state=" << env.expert_state
         << " lora=" << (env.lora_path.empty() ? "none" : env.lora_path)
         << " ablate=" << (env.ablate_sidecar_path.empty() ? "none" : env.ablate_sidecar_path)
-        << " dynamic_lora=" << (env.dynamic_lora ? "on" : "off")
+        << " dynamic_lora=" << (env.dynamic_lora_path.empty() ? "none" : env.dynamic_lora_path)
         << " dynamic_ablation=" << (env.dynamic_ablation ? "on" : "off")
         << " prefill_groups=" << (env.prefill_groups ? "on" : "off")
         << " ngram_volume=" << (env.ngram_volume_path.empty() ? "default" : env.ngram_volume_path)
@@ -1431,6 +1431,7 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << "    \"device_object_count\": " << env.load.device_object_count << ",\n"
         << "    \"host_object_count\": " << env.load.host_object_count << ",\n"
         << "    \"lora_adapter\": \"" << json_escape(env.load.lora_adapter) << "\",\n"
+        << "    \"dynamic_lora_adapter\": \"" << json_escape(env.load.dynamic_lora_adapter) << "\",\n"
         << "    \"loop_adapter\": \"" << json_escape(env.load.loop_adapter) << "\",\n"
         << "    \"ablate_sidecar\": \"" << json_escape(env.load.ablate_sidecar) << "\"\n"
         << "  },\n"
@@ -1497,7 +1498,7 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << "    \"expert_state\": \"" << json_escape(env.expert_state) << "\",\n"
         << "    \"lora\": \"" << json_escape(env.lora_path) << "\",\n"
         << "    \"ablate\": \"" << json_escape(env.ablate_sidecar_path) << "\",\n"
-        << "    \"dynamic_lora\": " << (env.dynamic_lora ? "true" : "false") << ",\n"
+        << "    \"dynamic_lora\": \"" << json_escape(env.dynamic_lora_path) << "\",\n"
         << "    \"dynamic_ablation\": " << (env.dynamic_ablation ? "true" : "false") << ",\n"
         << "    \"prefill_groups\": " << (env.prefill_groups ? "true" : "false") << ",\n"
         << "    \"ngram_volume\": \"" << json_escape(env.ngram_volume_path) << "\",\n"

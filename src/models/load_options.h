@@ -54,8 +54,9 @@ struct LoadOptions {
     bool expert_csf = false;
     // Qwen4 DFlash2: the companion artifact of the drafter (SpeculativeOptions::draft_model).
     std::filesystem::path draft_model;
-    // Qwen3.5 dense and Inkling 2: the LoRA adapter applied at runtime (EngineOptions::lora_path), empty for none.
-    std::filesystem::path lora;
+    // The LoRA adapter every request runs (EngineOptions::lora_path) and the one that only the requests a gate selects run, beside it
+    // (EngineOptions::dynamic_lora_path); empty for none.
+    std::filesystem::path lora, gated_lora;
     // Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B: the loop adapter applied at runtime and its pass count (EngineOptions::loop_adapter_path,
     // loop_passes), empty for none.
     std::filesystem::path loop_adapter;
@@ -65,7 +66,7 @@ struct LoadOptions {
     bool loop_prompt_split            = false; // EngineOptions::loop_prompt_split
     // Every model: the ablation sidecar applied at runtime (EngineOptions::ablate_sidecar_path), empty for none.
     std::filesystem::path ablate;
-    bool dynamic_lora = false;
+    bool dynamic_lora = false; // there is a gated_lora
     // dynamic_lora on the reproducible route: a request the gate leaves alone keeps its bits beside a selected one, so
     // an adapter module that moves the call's other columns to another kernel is refused.
     bool dynamic_lora_invariant = false;
@@ -188,14 +189,15 @@ struct LoadOptions {
             .expert_csf               = options.expert_csf,
             .draft_model              = options.speculative.draft_model,
             .lora                     = options.lora_path,
+            .gated_lora               = options.dynamic_lora_path,
             .loop_adapter             = options.loop_adapter_path,
             .loop_passes              = options.loop_passes,
             .loop_cd_omega            = options.loop_cd_omega,
             .loop_default_passes      = options.loop_default_passes,
             .loop_prompt_split        = options.loop_prompt_split,
             .ablate                   = options.ablate_sidecar_path,
-            .dynamic_lora             = options.dynamic_lora,
-            .dynamic_lora_invariant   = options.dynamic_lora && !options.fast_paths,
+            .dynamic_lora             = options.dynamic_lora(),
+            .dynamic_lora_invariant   = options.dynamic_lora() && !options.fast_paths,
             // The screens are Qwen4's (a Qwen3.5 Program compares these options with its loaded ones).
             .proposal_head_screen     = architecture == Architecture::Qwen4 &&
                                     options.purpose == EnginePurpose::Generation &&

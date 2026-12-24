@@ -235,7 +235,10 @@ public:
     void set_gate_mask(const std::uint8_t* lane_on) noexcept { gate_mask_ = lane_on; }
     // Whether the next calls run the cut instances (a lane of the call is cut, or a graph captures it, which any lane
     // may later replay); false: the plain instances, the stock model's bits for every column. Only with a gate mask.
-    void set_cut_call(bool cut) noexcept { cut_call_ = cut; }
+    void set_cut_call(bool cut) noexcept {
+        cut_call_ = cut;
+        if (lora_) { lora_->select(adapts_call()); }
+    }
     // A gate probe (--dynamic-ablation): while armed, the calls copy each of `layers`' output on its last visit at each
     // column of `columns` to the pinned host rows `host` ([layers][H] BF16, in `layers`' order), on the stream;
     // gate_captured() counts the copies.

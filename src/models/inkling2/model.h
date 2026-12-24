@@ -100,6 +100,9 @@ public:
     [[nodiscard]] const std::optional<VisionHostWeights>& vision_host() const noexcept { return vision_host_; }
     // --lora / --ablate (docs/lora.md, docs/ablate.md): the adapter and the sidecar read at load; null without one.
     [[nodiscard]] const LoraBinding* lora() const noexcept { return lora_ ? &*lora_ : nullptr; }
+    // With --dynamic-lora beside --lora: lora() is the two joined, which a request runs that the gate selects, and this the --lora adapter alone, which every other
+    // request runs (models/lora_pair.h). Null otherwise.
+    [[nodiscard]] const LoraBinding* always_lora() const noexcept { return always_lora_ ? &*always_lora_ : nullptr; }
     [[nodiscard]] const AblateSidecarBinding* ablate() const noexcept { return ablate_ ? &*ablate_ : nullptr; }
 
 private:
@@ -124,7 +127,7 @@ private:
     FrontendResources resources_;
     InstanceInfo info_;
     std::optional<VisionHostWeights> vision_host_;
-    std::optional<LoraBinding> lora_;
+    std::optional<LoraBinding> lora_, always_lora_;
     std::optional<AblateSidecarBinding> ablate_;
 };
 

@@ -134,6 +134,10 @@ void report_ablate_sidecar(const EngineOptions& options, const models::AblateSid
 // HybridContextCacheOptions::persistent_identity (RX-1262). Empty when the file cannot be named.
 [[nodiscard]] std::string process_binary_identity();
 
+// The startup log's lines on the adapters and the summary's names. `lora`: what a request runs that takes the most of them (Model::lora), as "<directory>: <what>";
+// `always`: under --dynamic-lora beside --lora, the --lora adapter alone (Model::always_lora), else empty.
+void report_adapters(const EngineOptions& options, const std::string& always, const std::string& lora, std::uint64_t device_bytes = 0); // 0: beside a loop adapter, whose line has the bytes
+void name_adapters(const EngineOptions& options, const std::string& always, const std::string& lora, LoadSummary& summary);
 // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): the startup log states the rule the gate applies.
 void report_ablation_gate(const EngineOptions& options, const artifact::AblateSidecar::Gate& gate);
 

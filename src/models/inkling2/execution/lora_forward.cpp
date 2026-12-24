@@ -49,6 +49,7 @@ ops::LoraTermTarget target_of(const LoraTerm& t, const std::uint16_t* u, std::in
     target.y_stride = y_stride;
     target.scale    = t.scale;
     target.u_stride = u_stride;
+    target.always   = t.always;
     return target;
 }
 
@@ -75,10 +76,11 @@ std::size_t LoraForward::device_bytes(std::int32_t rank, std::int32_t capacity, 
            (config.lora_embedding ? token_rows_bytes(config.hidden_size, capacity) + index_bytes(capacity) : 0) + (rank != 0 ? index_bytes(kHeadRows) : 0);
 }
 
-LoraForward::LoraForward(const LoraParameters& parameters, const TextConfig& config, std::int32_t capacity)
-    : p_(parameters), hidden_(static_cast<std::int32_t>(config.hidden_size)),
+LoraForward::LoraForward(const LoraParameters& parameters, const LoraParameters* always, const TextConfig& config, std::int32_t capacity)
+    : parameters_(parameters), always_(always != nullptr ? always : &none_), p_(&parameters), hidden_(static_cast<std::int32_t>(config.hidden_size)),
       query_(static_cast<std::int32_t>(config.query_width())), gate_rank_(static_cast<std::int32_t>(config.loop.message_rank)),
       capacity_(capacity), rank_(parameters.rank), inter_(static_cast<std::int32_t>(config.intermediate)), u_(device_bytes(parameters.rank, capacity, config)) {
+    none_.layers.resize(parameters.layers.size());
     auto* at = static_cast<std::uint8_t*>(u_.p) + slot_bytes(rank_, capacity_);
     if (config.expert_lora_gate_up) {
         expert_terms_ = reinterpret_cast<std::uint16_t*>(at);
@@ -130,7 +132,7 @@ void LoraForward::append_stack(const AttentionStack& s, bool aliased, ik::Projec
 }
 
 bool LoraForward::fold_attention_inputs(std::uint32_t layer, ik::ProjectionArgs& k2, bool prompt) const {
-    const LoraLayerTerms<LoraTerm>& l = p_.layers[layer];
+    const LoraLayerTerms<LoraTerm>& l = p_->layers[layer];
     // A decode call's K2 splits K by its total rows: A's rows would take other runs inside it than alone.
     if (!prompt || !l.attention_input() || !takes_bf16_rows(k2)) { return false; }
     const AttentionStack s = attention_stack(l);
@@ -142,7 +144,7 @@ bool LoraForward::fold_attention_inputs(std::uint32_t layer, ik::ProjectionArgs&
 }
 
 bool LoraForward::fold_output(std::uint32_t layer, ik::ProjectionArgs& wo) const {
-    const LoraTerm& t = p_.layers[layer].output;
+    const LoraTerm& t = p_->layers[layer].output;
     if (!t.present() || !takes_bf16_rows(wo) || wo.count >= ik::kMaxProjectionSegments) { return false; }
     append_segment(wo, t.a, t.rank, 0, slot(0));
     return true;
@@ -150,7 +152,7 @@ bool LoraForward::fold_output(std::uint32_t layer, ik::ProjectionArgs& wo) const
 
 bool LoraForward::fold_gate_down(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds,
                                  ik::ProjectionArgs& down) const {
-    const auto& gates = p_.layers[layer].gates;
+    const auto& gates = p_->layers[layer].gates;
     bool any          = false;
     int adapted       = 0;
     for (std::int32_t i = 0; i < kinds; ++i) {
@@ -169,7 +171,7 @@ bool LoraForward::fold_gate_down(std::uint32_t layer, std::int32_t first_kind, s
 void LoraForward::attention_inputs(std::uint32_t layer, std::int32_t columns, const std::uint16_t* xq,
                                    const std::uint16_t* xk, const std::uint16_t* xv, const AttentionOutputs& out,
                                    bool prompt, bool folded, cudaStream_t stream) const {
-    const LoraLayerTerms<LoraTerm>& l = p_.layers[layer];
+    const LoraLayerTerms<LoraTerm>& l = p_->layers[layer];
     if (!l.attention_input()) { return; }
     const AttentionStack s = attention_stack(l);
     const bool aliased     = xq == xk && xk == xv;
@@ -215,7 +217,7 @@ void LoraForward::attention_inputs(std::uint32_t layer, std::int32_t columns, co
 void LoraForward::attention_output(std::uint32_t layer, std::int32_t columns, const std::uint16_t* attention,
                                    std::uint16_t* out, bool prompt, bool folded, cudaStream_t stream,
                                    const std::uint8_t* enabled, const std::int32_t* slots) const {
-    const LoraTerm& t = p_.layers[layer].output;
+    const LoraTerm& t = p_->layers[layer].output;
     if (!t.present()) { return; }
     if (!folded) {
         ik::ProjectionArgs a{};
@@ -237,7 +239,7 @@ void LoraForward::attention_output(std::uint32_t layer, std::int32_t columns, co
 
 void LoraForward::router(std::uint32_t layer, std::int32_t columns, const std::uint16_t* x, float* logits, bool prompt, cudaStream_t stream,
                          const ops::LoraLaneMask& lanes) const {
-    const LoraTerm& t = p_.layers[layer].router;
+    const LoraTerm& t = p_->layers[layer].router;
     ik::ProjectionArgs a{};
     a.columns = columns;
     a.k       = hidden_;
@@ -281,7 +283,7 @@ void LoraForward::finish_experts(std::uint32_t layer, std::int32_t columns, bool
 void LoraForward::gate_down(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds, std::int32_t columns,
                             const std::uint16_t* gate_input, std::uint16_t* z, bool prompt, bool folded,
                             cudaStream_t stream) const {
-    const auto& gates = p_.layers[layer].gates;
+    const auto& gates = p_->layers[layer].gates;
     ik::ProjectionArgs a{};
     a.columns = columns;
     a.k       = 2 * hidden_;
@@ -303,7 +305,7 @@ void LoraForward::gate_down(std::uint32_t layer, std::int32_t first_kind, std::i
 
 void LoraForward::gate_outputs(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds, std::int32_t columns,
                                const std::uint16_t* z, float* fg, bool activated, bool prompt, cudaStream_t stream) const {
-    const auto& gates = p_.layers[layer].gates;
+    const auto& gates = p_->layers[layer].gates;
     ik::ProjectionArgs a{};
     a.columns = columns;
     a.k       = gate_rank_;
@@ -338,7 +340,7 @@ void LoraForward::head(std::int32_t columns, const std::uint16_t* x, float* logi
     static_assert(kSlots * 16 >= ops::kLoraMaxRank); // the slots at their least rank hold the U of any head
     WorkspaceArena arena(DeviceSpan{u_.p, slot_bytes(rank_, capacity_)});
     Tensor rows(logits, DType::FP32, {static_cast<std::int32_t>(vocabulary), columns});
-    add_head_lora(p_.head, Tensor(const_cast<std::uint16_t*>(x), DType::BF16, {hidden_, columns}), rows, arena, stream, lanes);
+    add_head_lora(p_->head, Tensor(const_cast<std::uint16_t*>(x), DType::BF16, {hidden_, columns}), rows, arena, stream, lanes);
 }
 
 void LoraForward::embed(const std::int32_t* tokens, std::int32_t columns, const std::uint16_t* table, std::int64_t vocabulary, const std::uint16_t* norm, std::uint16_t* out,
@@ -347,7 +349,7 @@ void LoraForward::embed(const std::int32_t* tokens, std::int32_t columns, const 
     Tensor rows(token_rows_, DType::BF16, {hidden_, columns});
     ops::embedding(ids, bf16_table(table, static_cast<std::int32_t>(vocabulary), hidden_), rows, stream);
     WorkspaceArena arena(DeviceSpan{u_.p, slot_bytes(rank_, capacity_)});
-    EmbeddingLora adapted = p_.embedding;
+    EmbeddingLora adapted = p_->embedding;
     adapted.lanes         = lanes;
     add_embedding_lora(adapted, ids, rows, arena, stream);
     ik::embed(each_, columns, token_rows_, norm, out, stream); // the norm of row t of the adapted rows
@@ -362,7 +364,7 @@ const std::int32_t* LoraForward::gather_lanes(std::span<const std::int32_t> colu
 }
 
 bool LoraForward::gate_output_terms(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds) const {
-    const auto& gates = p_.layers[layer].gates;
+    const auto& gates = p_->layers[layer].gates;
     for (std::int32_t i = 0; i < kinds; ++i) {
         if (gates[first_kind + i].outputs()) { return true; }
     }

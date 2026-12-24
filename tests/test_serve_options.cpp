@@ -747,16 +747,19 @@ int main() {
     {
         const auto conditional = parse({"infernix-serve", "model.ninfer", "--ablation-gate", "g.safetensors",
                                         "--dynamic-lora", "adapter"});
-        failures += check(conditional.dynamic_lora && conditional.dynamic_ablation &&
-                              conditional.lora_path == "adapter" && conditional.ablate_sidecar_path == "g.safetensors",
+        failures += check(conditional.dynamic_ablation && conditional.lora_path.empty() &&
+                              conditional.dynamic_lora_path == "adapter" && conditional.ablate_sidecar_path == "g.safetensors",
                           "a gate selects a conditional adapter in either flag order");
         for (const auto& conflict : std::vector<std::vector<std::string>>{
-                 {"--lora", "other"}, {"--ablate", "file"}, {"--dynamic-ablation", "off"}, {"--loop-adapter", "loop"}}) {
+                 {"--ablate", "file"}, {"--dynamic-ablation", "off"}}) {
             std::vector<std::string> args{"infernix-serve", "model.ninfer", "--dynamic-lora", "adapter",
                                           "--ablation-gate", "gate"};
             args.insert(args.end(), conflict.begin(), conflict.end());
             failures += check(!parse_error(args).empty(), "conflicting dynamic LoRA flags must fail");
         }
+        const auto beside = parse({"infernix-serve", "model.ninfer", "--dynamic-lora", "adapter", "--ablation-gate", "gate", "--lora", "harness", "--loop-adapter", "loop"});
+        failures += check(beside.lora_path == "harness" && beside.dynamic_lora_path == "adapter" && beside.dynamic_ablation && beside.loop_adapter_path == "loop",
+                          "an always-on adapter and a loop adapter stand beside a dynamic one");
         failures += check(!parse_error({"infernix-serve", "model.ninfer", "--dynamic-lora", "a"}).empty() &&
                               !parse_error({"infernix-serve", "model.ninfer", "--ablation-gate", "g"}).empty(),
                           "a dynamic LoRA needs both files");

@@ -472,6 +472,7 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
               {"fast_paths", s.fast_paths},
               {"lossless", s.lossless},
               {"lora_adapter", text_or_null(s.lora_adapter)},
+              {"dynamic_lora_adapter", text_or_null(s.dynamic_lora_adapter)},
               {"loop_adapter", text_or_null(s.loop_adapter)},
               {"ablate_sidecar", text_or_null(s.ablate_sidecar)}}},
         {"live",

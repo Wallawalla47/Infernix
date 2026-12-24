@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/host_memory.h"
 #include "core/startup.h"
+#include "models/lora_pair.h"
 #include "models/muse_glimmer/vision/tower.h"
 #include "core/vram_budget.h"
 #include "models/muse_glimmer/execution/dflash2_drafter.h"
@@ -131,8 +132,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
     refuse_inapplicable_options(o, option_models(OptionModel::MuseGlimmer), model_kind(OptionModel::MuseGlimmer).refusal_prefix);
     static_assert(kMaxLanes == kMaximumConcurrency, "Muse Glimmer's lane bound is every model's (validate_common_engine_options)");
     refuse(o.vision_offload == VisionOffload::On && !o.enable_vision, "--vision-offload on needs --vision");
-    refuse(o.dynamic_lora && (!o.dynamic_ablation || o.lora_path.empty() || o.ablate_sidecar_path.empty()),
-           "--dynamic-lora needs an adapter and --ablation-gate");
+    refuse(o.dynamic_lora() && (!o.dynamic_ablation || o.ablate_sidecar_path.empty()), "--dynamic-lora needs --ablation-gate");
     refuse(o.kv_window_cache && *o.kv_window_cache != KvCacheStorage::BFloat16,
            "--kv-dtype stores the global layers; the sliding windows stay bf16");
     refuse(o.max_context > kTargetMaxContext, "--max-context must be in [1,1048576]");
@@ -278,9 +278,9 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
 
 MuseGlimmerInstance::MuseGlimmerInstance(artifact::MaterializedArtifact&& target,
                                          std::optional<artifact::MaterializedArtifact>&& draft, const TextBindings& bindings,
-                                         const EngineOptions& options, const LoraBinding* lora,
+                                         const EngineOptions& options, const LoraBinding* lora, const LoraBinding* always_lora,
                                          const models::AblateSidecarBinding* ablate, std::string chat_template)
-    : backing(std::move(target)), draft_backing(std::move(draft)), trunk(bindings, backing, lora, ablate, {options.lossless, options.reference, options.logits_dtype == LogitsDtype::BF16}),
+    : backing(std::move(target)), draft_backing(std::move(draft)), trunk(bindings, backing, lora, ablate, {options.lossless, options.reference, options.logits_dtype == LogitsDtype::BF16}, always_lora),
       frontend(frontend_resources(backing, bindings.parameters.resources, std::move(chat_template)),
                FrontendOptions{.max_context             = options.max_context,
                                .thinking_budget_message = options.thinking_budget_message,
@@ -311,12 +311,13 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     artifact::Binder binder(reader);
     const auto embedding = options.embedding_host ? artifact::Residency::HostPinned : artifact::Residency::Device;
     const TextBindings bindings = bind_text(binder, embedding);
-    std::optional<LoraBinding> lora;
-    if (!options.lora_path.empty()) { lora.emplace(bind_lora(options.lora_path, options.lossless)); }
-    const std::size_t lora_bytes = !lora ? 0 : options.lossless ? lora->lossless_device_bytes() : lora->device_bytes();
+    const auto loras = models::bind_loras(options.lora_path, options.dynamic_lora_path, models::muse_glimmer::lora_parts(options.lossless), models::lora_module_key,
+                                          [&](auto adapter) { return bind_lora(std::move(adapter), options.lossless); });
+    const auto& lora             = loras.lora;
+    const std::size_t lora_bytes = (!lora ? 0 : options.lossless ? lora->lossless_device_bytes() : lora->device_bytes()) + (loras.always ? loras.always->device_bytes() : 0);
     std::optional<models::AblateSidecarBinding> ablate;
     if (!options.ablate_sidecar_path.empty()) {
-        if (options.dynamic_lora) {
+        if (options.dynamic_lora()) {
             ablate.emplace(models::bind_gate(options.ablate_sidecar_path, kTargetLayers, kTargetHiddenSize));
         } else {
             ablate.emplace(models::bind_ablate(options.ablate_sidecar_path, kTargetLayers, kTargetHiddenSize));
@@ -379,7 +380,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
                          .kv           = options.kv_cache,
                          .lora         = lora ? lora->rank : 0,
                          .bf16_logits  = options.logits_dtype == LogitsDtype::BF16,
-                         .dynamic_lora = options.dynamic_lora,
+                         .dynamic_lora = options.dynamic_lora(),
                          .gated        = options.dynamic_ablation};
         if (const auto columns = options.speculative.draft_tree_nodes[0]; columns != 0) { spec.lane_columns = columns; }
         spec.pages = minimum_pages(spec);
@@ -498,7 +499,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
 
     ConstructedMuseGlimmer out;
     out.instance = std::make_unique<MuseGlimmerInstance>(std::move(backing), std::move(draft_backing), bindings,
-                                                         options, lora ? &*lora : nullptr, ablate ? &*ablate : nullptr, std::move(chat_template));
+                                                         options, lora ? &*lora : nullptr, loras.always ? &*loras.always : nullptr, ablate ? &*ablate : nullptr, std::move(chat_template));
     auto& instance = *out.instance;
     StartupPhaseScope initialize(options.startup_observer, StartupPhase::ProgramInitialize);
     std::unique_ptr<DFlash2Drafter> drafter;
@@ -565,10 +566,9 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     load.architecture      = kTextArchitecture;
     load.model_name        = eight_bit ? "Muse Glimmer 1.5 30B INT8" : "Muse Glimmer 1.5 30B NVFP4";
     if (lora) {
-        const std::string source = lora->adapter->weights_path().parent_path().string(), what = lora->describe();
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "LoRA adapter %s: %s; %llu MiB of VRAM",
-                           source.c_str(), what.c_str(), static_cast<unsigned long long>((lora_bytes + (1U << 20) - 1) >> 20));
-        load.lora_adapter = source + ": " + what;
+        const auto named = [](const std::optional<LoraBinding>& of) { return !of ? std::string{} : of->adapter->weights_path().parent_path().string() + ": " + of->describe(); };
+        name_adapters(options, named(loras.always), named(lora), load);
+        report_adapters(options, named(loras.always), named(lora), lora_bytes);
     }
     if (ablate) {
         report_ablate_sidecar(options, &*ablate, reader.artifact_id());

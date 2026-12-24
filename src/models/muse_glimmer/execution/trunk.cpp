@@ -175,7 +175,7 @@ Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora, bool 
 } // namespace
 
 TextTrunk::TextTrunk(const TextBindings& binding, const artifact::MaterializedArtifact& storage,
-                     const LoraBinding* lora, const AblateSidecarBinding* ablate, TrunkRoute route)
+                     const LoraBinding* lora, const AblateSidecarBinding* ablate, TrunkRoute route, const LoraBinding* always_lora)
     : config_(binding.config), route_(route) {
     if ((route.lossless && ablate != nullptr) || (route.reference && !route.lossless)) {
         throw std::invalid_argument("Muse Glimmer: the lossless trunk takes no cut, and the reference is its own");
@@ -211,7 +211,8 @@ TextTrunk::TextTrunk(const TextBindings& binding, const artifact::MaterializedAr
         }
     }
     if (lora != nullptr && route.lossless) { lossless_lora_.emplace(*lora); }
-    if (lora != nullptr && !route.lossless) { lora_.emplace(*lora); }
+    if (always_lora != nullptr) { always_lora_.emplace(*always_lora); }
+    if (lora != nullptr && !route.lossless) { lora_.emplace(*lora, always_lora_ ? &*always_lora_ : nullptr); }
     dynamic_lora_ = ablate && ablate->gate_only();
     if (dynamic_lora_ && !lora) { throw std::logic_error("Muse Glimmer: a standalone gate needs its LoRA"); }
     ablate_ = prepare_ablate(ablate, kTargetLayers, kTargetHiddenSize);
@@ -263,7 +264,7 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     const float eps    = static_cast<float>(config_.rms_norm_eps);
     WorkspaceArena scratch(DeviceSpan{p + s.linear, s.bytes - s.linear});
     const Policy dense = Policy::A16ColumnInvariant; // as fast as A16Only at every width
-    const bool apply_lora = lora_ && (!dynamic_lora_ || call.selection != TrunkCall::Selection::Stock);
+    const LoraTerms* const terms = call_lora(call.selection != TrunkCall::Selection::Stock);
     ops::LoraLaneMask lanes{};
     if (dynamic_lora_ && call.selection == TrunkCall::Selection::ByLane) {
         if (!call.cut_lanes || brief) { throw std::logic_error("Muse: conditional LoRA needs complete lane rows"); }
@@ -271,7 +272,7 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     }
     // --lora: the adapter's terms of the projection just run.
     const auto adapt = [&](std::uint32_t layer, LoraSite site, const Tensor& from, Tensor& to) {
-        if (apply_lora) { lora_->add(layer, site, from, to, stream, lanes); }
+        if (terms != nullptr) { terms->add(layer, site, from, to, stream, lanes); }
     };
     // --ablate: what the sidecar takes out of a layer's normed branch before it joins x.
     using Lane         = AblateParameters::Lane;
@@ -326,8 +327,8 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
             CUDA_CHECK(cudaMemsetAsync(flags + state.lanes, 0xFF, row_count * sizeof(*flags), stream));
         }
         kernels::embedding(w.ids(), embedding_, normed, stream);
-        if (apply_lora && lora_->embedding().present()) {
-            EmbeddingLora adapted = lora_->embedding();
+        if (terms != nullptr && terms->embedding().present()) {
+            EmbeddingLora adapted = terms->embedding();
             adapted.lanes         = lanes;
             add_embedding_lora(adapted, Tensor(w.ids(), DType::I32, {rows}), normed, scratch, stream);
         }
@@ -436,7 +437,7 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         adapt(i, LoraSite::AttentionOutput, context, branch);
         {
             // A layer whose MLP the adapter leaves alone keeps the fused launches, which give the separate ones' bits.
-            const bool mlp_terms = apply_lora && lora_->adapts_mlp(i);
+            const bool mlp_terms = terms != nullptr && terms->adapts_mlp(i);
             const bool coded = !eight_bit_ && !mlp_terms && rows <= kEncodedRows;
             auto scope       = scratch.scope(); // ends before the next input's planes are placed
             residual_rms::NextPlanes codes;
@@ -522,21 +523,21 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
             from = branch.slice(1, 0, columns);
             kernels::take_rows(x, call.logit_rows, from, stream);
         }
-        const bool adapted = apply_lora && lora_->head().present();
+        const bool adapted = terms != nullptr && terms->head().present();
         if (adapted && lanes.enabled != nullptr) {
             if (call.logit_rows != nullptr ? call.logit_slots == nullptr : columns != rows) { throw std::logic_error("Muse: conditional LoRA needs the logits' lanes"); }
             if (call.logit_rows != nullptr) { lanes = {call.cut_lanes, call.logit_slots, 1}; }
         }
         if (call.winners != nullptr && call.logit_rows == nullptr && columns == rows && writes_winners(row_count, call.head_terms)) {
             ops::rmsnorm(from, final_norm_, static_cast<float>(config_.rms_norm_eps), false, last, stream);
-            if (adapted) { return adapted_head(last, w.head(), logits, call.winners, lanes, scratch, stream); }
+            if (adapted) { return adapted_head(terms->head(), last, w.head(), logits, call.winners, lanes, scratch, stream); }
             if (eight_bit_) { return eight_bit_head(last, w.head(), logits, call.winners, scratch, stream); }
             (call.head_terms ? ops::rg16_head_terms : ops::rg16_head)(last, head_, cap(), w.head(), logits, call.winners, scratch, stream);
             return;
         }
         if (adapted) {
             ops::rmsnorm(from, final_norm_, static_cast<float>(config_.rms_norm_eps), false, last, stream);
-            return adapted_head(last, nullptr, logits, nullptr, lanes, scratch, stream);
+            return adapted_head(terms->head(), last, nullptr, logits, nullptr, lanes, scratch, stream);
         }
         head(from, last, logits, call.head_terms, scratch, stream);
     }
@@ -554,7 +555,7 @@ void TextTrunk::eight_bit_head(const Tensor& normed, const ops::HeadColumn* colu
     ops::q8_g128_head(planes, head_, cap(), columns, logits, winners, scratch, stream);
 }
 
-void TextTrunk::adapted_head(const Tensor& normed, const ops::HeadColumn* columns, Tensor& logits, ops::HeadWinner* winners, const ops::LoraLaneMask& lanes, WorkspaceArena& scratch,
+void TextTrunk::adapted_head(const HeadLora& term, const Tensor& normed, const ops::HeadColumn* columns, Tensor& logits, ops::HeadWinner* winners, const ops::LoraLaneMask& lanes, WorkspaceArena& scratch,
                              cudaStream_t stream) const {
     // The sums before their cap, which the term joins as PEFT adds it; then the cap (and the rounding of --logits-dtype bf16) once.
     if (eight_bit_) {
@@ -565,7 +566,7 @@ void TextTrunk::adapted_head(const Tensor& normed, const ops::HeadColumn* column
     } else {
         ops::linear(normed, head_, logits, Policy::A16Only, scratch, stream);
     }
-    add_head_lora(lora_->head(), normed, logits, scratch, stream, lanes);
+    add_head_lora(term, normed, logits, scratch, stream, lanes);
     if (winners != nullptr) { return kernels::softcap_winners(logits, cap(), columns, winners, scratch, stream); }
     kernels::softcap_fp32(logits, cap().multiplier, cap().cap, cap().bf16, stream);
 }
@@ -589,9 +590,9 @@ void TextTrunk::head(const Tensor& columns, Tensor& logits, bool terms, DeviceSp
     auto* const base = static_cast<std::byte*>(workspace.data);
     Tensor normed(base, DType::BF16, {H, columns.ne[1]});
     WorkspaceArena scratch(DeviceSpan{base + normed_bytes, workspace.bytes - normed_bytes}); // throws where it falls short
-    if (lora_ && !dynamic_lora_ && lora_->head().present()) { // a scored text's under --dynamic-lora are the model's own
+    if (const LoraTerms* const adapter = call_lora(false); adapter != nullptr && adapter->head().present()) { // a scored text meets no gate
         ops::rmsnorm(columns, final_norm_, static_cast<float>(config_.rms_norm_eps), false, normed, stream);
-        return adapted_head(normed, nullptr, logits, nullptr, {}, scratch, stream);
+        return adapted_head(adapter->head(), normed, nullptr, logits, nullptr, {}, scratch, stream);
     }
     head(columns, normed, logits, terms, scratch, stream);
 }

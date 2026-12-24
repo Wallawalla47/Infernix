@@ -7,6 +7,7 @@
 #include "core/device.h"
 #include "core/weight_view.h"
 #include "infernix/ops/screened_head.h"
+#include "models/lora_pair.h"
 
 #include <algorithm>
 #include <initializer_list>
@@ -491,7 +492,7 @@ struct LoadPlan::Impl {
     std::optional<VisionHostWeights> vision_host; // --vision-offload on (block filled at materialization)
     FrontendResources resources;
     InstanceInfo info;
-    std::optional<LoraBinding> lora;             // LoadOptions::lora
+    std::optional<LoraBinding> lora, always_lora; // Model::lora, Model::always_lora
     std::optional<AblateSidecarBinding> ablate; // LoadOptions::ablate
     // The DFlash2 companion (--draft-model): its Reader, its plan, and the first of its weights in `pending` (after
     // every main-artifact weight).
@@ -509,6 +510,7 @@ const Config& LoadPlan::config() const { return impl_->config; }
 const FrontendResources& LoadPlan::resources() const { return impl_->resources; }
 const artifact::MaterializationPlan& LoadPlan::materialization() const { return impl_->materialization; }
 const LoraBinding* LoadPlan::lora() const { return impl_->lora ? &*impl_->lora : nullptr; }
+const LoraBinding* LoadPlan::always_lora() const { return impl_->always_lora ? &*impl_->always_lora : nullptr; }
 const AblateSidecarBinding* LoadPlan::ablate() const { return impl_->ablate ? &*impl_->ablate : nullptr; }
 std::uint64_t LoadPlan::device_bytes() const {
     return impl_->materialization.device_capacity_bytes + impl_->packed_bytes + impl_->q8_bytes + impl_->draft_bytes +
@@ -534,13 +536,14 @@ bool is_inkling2(const artifact::Reader& reader) {
 namespace {
 
 // --lora and --ablate: read from their files against the text configuration (host data).
-void bind_adapters(TextConfig& text, const LoadOptions& options, std::optional<LoraBinding>& lora,
+void bind_adapters(TextConfig& text, const LoadOptions& options, std::optional<LoraBinding>& lora, std::optional<LoraBinding>& always,
                    std::optional<AblateSidecarBinding>& ablate) {
-    lora.reset();
     ablate.reset();
     text.expert_lora_gate_up = text.expert_lora_down = text.lora_embedding = false;
-    if (!options.lora.empty()) {
-        lora = bind_lora(options.lora, text);
+    BoundLoras<LoraBinding> bound = bind_loras(options.lora, options.gated_lora, kLoraParts, lora_key, [&](auto adapter) { return bind_lora(std::move(adapter), text); });
+    lora                          = std::move(bound.lora);
+    always                        = std::move(bound.always);
+    if (lora) {
         if (options.lossless && (lora->experts || lora->tokens || std::any_of(lora->layers.begin(), lora->layers.end(), [](const LoraLayer& l) { return l.router.has_value(); }))) {
             throw artifact::ArtifactError("LoRA adapter " + options.lora.string() + " is refused: --lossless does not adapt the routed experts, the router, the output head or the token embedding");
         }
@@ -549,8 +552,12 @@ void bind_adapters(TextConfig& text, const LoadOptions& options, std::optional<L
     }
     if (options.dynamic_lora) {
         if (!lora || options.lossless) { throw artifact::ArtifactError("Inkling conditional LoRA requires a non-lossless adapter"); }
-        for (const auto& layer : lora->layers) {
-            if (layer.attention_input() || layer.any_gate()) {
+        // The terms on the attention inputs and the message gates reach every column of a call: a --lora adapter's may, beside this one.
+        const auto gated = [&](const std::optional<std::size_t>& m) { return m && lora->module(*m).rank > lora->module(*m).always; };
+        for (const LoraLayer& l : lora->layers) {
+            const std::optional<std::size_t> inputs[] = {l.query, l.relative, l.gate, l.sink, l.key, l.value, l.key_taps, l.value_taps};
+            const bool any_gate = std::ranges::any_of(l.gates, [&](const LoraGate& g) { return gated(g.down) || gated(g.forget) || gated(g.message); });
+            if (any_gate || std::ranges::any_of(inputs, gated)) {
                 throw artifact::ArtifactError("Inkling --dynamic-lora supports only self_attn.o_proj.linear, the routed experts, the router, the output head and the token embedding");
             }
         }
@@ -564,7 +571,7 @@ void bind_adapters(TextConfig& text, const LoadOptions& options, std::optional<L
 } // namespace
 
 void adopt_options(Model& model, const LoadOptions& options) {
-    bind_adapters(model.config_.text, options, model.lora_, model.ablate_);
+    bind_adapters(model.config_.text, options, model.lora_, model.always_lora_, model.ablate_);
     model.options_ = options;
 }
 
@@ -572,7 +579,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
-    bind_adapters(out->config.text, options, out->lora, out->ablate);
+    bind_adapters(out->config.text, options, out->lora, out->always_lora, out->ablate);
     artifact::Binder binder(reader);
     out->resources = bind_resources(binder, out->config.text);
     Bindings bindings(binder);
@@ -744,6 +751,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                                   std::move(backing), std::move(draft_backing), std::move(packed),
                                                   std::move(q8), std::move(draft_head), std::move(data->vision_host)));
     model->lora_        = std::move(data->lora);
+    model->always_lora_ = std::move(data->always_lora);
     model->ablate_      = std::move(data->ablate);
     model->head_screen_ = std::move(head_screen);
     return model;

@@ -431,6 +431,7 @@ std::string HttpServer::metrics_json_body() const {
     snapshot.fast_paths          = load.fast_paths;
     snapshot.lossless            = engine.lossless;
     snapshot.lora_adapter        = load.lora_adapter;
+    snapshot.dynamic_lora_adapter = load.dynamic_lora_adapter;
     snapshot.loop_adapter        = load.loop_adapter;
     snapshot.ablate_sidecar      = load.ablate_sidecar;
     snapshot.stats               = service_->runtime_stats();

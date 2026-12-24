@@ -140,14 +140,36 @@ void report_ablate_sidecar(const EngineOptions& options, const models::AblateSid
     }
 }
 
+void report_adapters(const EngineOptions& options, const std::string& always, const std::string& lora, std::uint64_t device_bytes) {
+    const std::string size = device_bytes == 0 ? "on every visit of its layers, beside the loop's updates"
+                                               : std::to_string((device_bytes + (1U << 20) - 1) >> 20) + " MiB of VRAM" + (always.empty() ? "" : " for both");
+    if (always.empty()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, options.dynamic_lora() ? "LoRA adapter of the requests the gate selects %s; %s" : "LoRA adapter %s; %s",
+                           lora.c_str(), size.c_str());
+        return;
+    }
+    publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "LoRA adapter of every request %s", always.c_str());
+    publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "LoRA adapter of the requests the gate selects, joined with it: %s; %s", lora.c_str(), size.c_str());
+}
+
+void name_adapters(const EngineOptions& options, const std::string& always, const std::string& lora, LoadSummary& summary) {
+    if (options.dynamic_lora()) {
+        summary.lora_adapter         = always;
+        summary.dynamic_lora_adapter = lora;
+    } else {
+        summary.lora_adapter = lora;
+    }
+}
+
 void report_ablation_gate(const EngineOptions& options, const artifact::AblateSidecar::Gate& gate) {
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "%s: each request runs on the stock model unless its gate score (%zu "
+                       "%s: each request runs on %s unless its gate score (%zu "
                        "layer(s), at the end of one of its user messages) reaches %.6g with thinking off or %.6g on, "
                        "and then with %s (its conversation's later requests too)",
-                       options.dynamic_lora ? "--dynamic-lora" : "--dynamic-ablation on",
+                       options.dynamic_lora() ? "--dynamic-lora" : "--dynamic-ablation on",
+                       options.lora_path.empty() ? "the stock model" : "the model with the --lora adapter",
                        gate.layers.size(), gate.threshold_off, gate.threshold_on,
-                       options.dynamic_lora ? "the LoRA adapter" : "the sidecar's cut");
+                       !options.dynamic_lora() ? "the sidecar's cut" : options.lora_path.empty() ? "the LoRA adapter" : "both adapters");
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "--dynamic-ablation gate calibration: %s",
                        gate.calibration.c_str());
 }

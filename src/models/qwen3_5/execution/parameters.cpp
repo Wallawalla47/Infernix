@@ -526,18 +526,31 @@ Parameters::Parameters(const Model& source) : model(source), expert_scales(offlo
     planned_loop_bytes = prepare_loop(model, text, loop_storage);
     // --lora: the adapter's factors beside the text layers' projections (and the loop's depth variants', requests
     // shallower than the visits), before the copies below take them.
-    planned_lora_bytes = prepare_lora(model, text, lora_factors) + prepare_moe_lora(model, text, moe_lora_factors);
-    if (const auto* binding = model.lora(); binding != nullptr && binding->tokens) {
+    const auto prepare_adapter = [&](const LoraBinding* binding, TextParameters& blocks, DeviceBuffer& moe, DeviceBuffer& tokens, HeadLora& head, EmbeddingLora& embedding) {
+        planned_lora_bytes += prepare_moe_lora(model, binding, blocks, moe);
+        if (binding == nullptr || !binding->tokens) { return; }
+        const std::byte* base = reinterpret_cast<const std::byte*>(std::uintptr_t{256}); // a plan-only model's: the workspace's plan reads the ranks, no call the address
         if (model.weights_resident()) {
-            token_lora_factors = DeviceBuffer(binding->tokens->bytes());
-            binding->tokens->upload([&](std::uint64_t at, const void* data, std::size_t n) { token_lora_factors.copy_from_host(data, n, at); });
-            head_lora      = binding->tokens->head(token_lora_factors.p);
-            embedding_lora = binding->tokens->embedding(token_lora_factors.p);
+            tokens = DeviceBuffer(binding->tokens->bytes());
+            binding->tokens->upload([&](std::uint64_t at, const void* data, std::size_t n) { tokens.copy_from_host(data, n, at); });
+            base = static_cast<const std::byte*>(tokens.p);
         } else {
             planned_lora_bytes += binding->tokens->bytes();
-            const auto* shapes = reinterpret_cast<const std::byte*>(std::uintptr_t{256}); // the workspace's plan reads the ranks, no call the address
-            head_lora          = binding->tokens->head(shapes);
-            embedding_lora     = binding->tokens->embedding(shapes);
+        }
+        head      = binding->tokens->head(base);
+        embedding = binding->tokens->embedding(base);
+    };
+    std::optional<TextParameters> alone; // the blocks with a --lora adapter's or a loop's sites and no gated adapter's
+    if (model.always_lora() != nullptr) {
+        alone.emplace();
+        alone->layers = text.layers, alone->loop_blocks = text.loop_blocks;
+    }
+    planned_lora_bytes = prepare_lora(model, text, alone ? &*alone : nullptr, lora_factors);
+    prepare_adapter(model.lora(), text, moe_lora_factors, token_lora_factors, head_lora, embedding_lora);
+    if (alone) {
+        prepare_adapter(model.always_lora(), *alone, always_moe_lora_factors, always_token_lora_factors, always_head_lora, always_embedding_lora);
+        for (auto [to, from] : {std::pair{&text.layers, &alone->layers}, std::pair{&text.loop_blocks, &alone->loop_blocks}}) {
+            for (std::size_t i = 0; i < to->size(); ++i) { (*to)[i].always_lora = std::make_shared<const AlwaysLora>(always_lora_of((*from)[i])); }
         }
     }
     // --ablate: the sidecar's direction and each layer's cuts (a plan-only model allocates nothing and counts them).

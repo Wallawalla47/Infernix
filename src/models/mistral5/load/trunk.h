@@ -41,9 +41,12 @@ struct TrunkPlan {
     // BF16 matrices packed after the load, and a bound on their bytes.
     std::vector<artifact::ObjectHandle> packed_objects;
     std::uint64_t packed_bytes = 0;
-    LoraBinding lora;
+    // What a call runs with --lora or --dynamic-lora: with both, the two adapters joined, and `always_lora` the --lora adapter alone for a call without a
+    // request that the gate selected (models/lora_pair.h; empty otherwise).
+    LoraBinding lora, always_lora;
     std::optional<AblateSidecarBinding> ablate;
 
+    [[nodiscard]] std::size_t lora_bytes() const { return lora.bytes + always_lora.bytes; }
     [[nodiscard]] std::size_t cut_bytes() const { return ablate ? ablate->device_bytes() : 0; }
     std::vector<GdpConstants> constants;
     std::vector<LayerBinding> layers;
@@ -85,13 +88,15 @@ struct TextTrunk {
     std::optional<runtime::expert_offload::ExpertStore> expert_store;
     LoadedMatrices converted;
     PackedWeights packed;
-    LoraParameters lora;
+    LoraParameters lora, always_lora; // TrunkPlan's
     bool dynamic_lora = false;
+    // The output head's and the embedding's terms of a call: `gated`, with a request that the gate selected or without a gate.
+    [[nodiscard]] const LoraParameters& call_lora(bool gated) const noexcept { return gated ? lora : always_lora; }
     std::optional<AblateParameters> ablate;
     std::optional<artifact::AblateSidecar::Gate> gate;
 
     [[nodiscard]] std::size_t adapter_bytes() const noexcept {
-        return lora.factors.bytes + (ablate ? ablate->direction.bytes : 0);
+        return lora.factors.bytes + always_lora.factors.bytes + (ablate ? ablate->direction.bytes : 0);
     }
     double conversion_seconds = 0;
     DeviceBuffer constants;
@@ -132,7 +137,7 @@ struct TrunkOptions {
     bool target_screen = false;
     std::filesystem::path lora_path;
     std::filesystem::path ablate_path;
-    bool dynamic_lora = false;
+    std::filesystem::path gated_lora_path; // --dynamic-lora, under ablate_path's gate
 };
 
 [[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options = {});

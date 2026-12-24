@@ -418,8 +418,7 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             }
             check(adapted.readout != plain["conv off"].readout, "LoRA positive control changes first-token readout");
             auto options = engine_options(artifact, sidecar, true, 2);
-            options.lora_path = adapter;
-            options.dynamic_lora = true;
+            options.dynamic_lora_path = adapter;
             infernix::Engine engine(options, infernix::test::engine_host());
             const Pair mixed = run_pair(engine);
             check(mixed.shared > 0 && mixed.off.gate && mixed.off.gate->cut && mixed.on.gate && !mixed.on.gate->cut,

@@ -49,6 +49,8 @@ inline constexpr std::array<LoraProjection, 8> kLoraProjections{{
     {"mlp.down_proj", LoraSite::MlpOutput, 0, kTargetIntermediate, kTargetHiddenSize},
 }};
 
+[[nodiscard]] constexpr artifact::PeftParts lora_parts(bool lossless) noexcept { return {.embedding = !lossless}; }
+
 struct LoraBinding {
     std::shared_ptr<const artifact::PeftLoraAdapter> adapter;
     // [layer][projection]: its module in the adapter.
@@ -57,6 +59,8 @@ struct LoraBinding {
     std::shared_ptr<const TokenLora> tokens; // the output head's and the token embedding's. Null: none.
 
     [[nodiscard]] std::uint32_t site_rank(std::uint32_t layer, LoraSite site) const; // its modules' largest, padded; 0: none
+    // Of a joined adapter (models/lora_pair.h): whether the --lora adapter alone adapts the site, whose factors its own LoraTerms then hold.
+    [[nodiscard]] bool always_alone(std::uint32_t layer, LoraSite site) const;
     [[nodiscard]] std::size_t device_bytes() const;                                  // LoraTerms' factors and workspace
     [[nodiscard]] std::size_t lossless_device_bytes() const;                         // LosslessLoraTerms' factors
     [[nodiscard]] std::string describe() const;
@@ -64,6 +68,7 @@ struct LoraBinding {
 
 // Reads the adapter's configuration and shapes; refuses, naming it, every module that is not one of the projections above in
 // a layer of the target, with its shape, the output head or the token embedding (which a lossless route does not take).
+[[nodiscard]] LoraBinding bind_lora(std::shared_ptr<const artifact::PeftLoraAdapter> adapter, bool lossless = false);
 [[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, bool lossless = false);
 
 // The most the adapter's term adds to a value of layer `layer`'s v_proj, for the inputs kernels::projection_bound takes:
@@ -75,7 +80,8 @@ class LoraTerms {
 public:
     static constexpr std::int32_t kColumns = 2048;
 
-    explicit LoraTerms(const LoraBinding& binding);
+    // `always`: for a joined adapter's binding, the --lora adapter's terms, which outlive these.
+    explicit LoraTerms(const LoraBinding& binding, const LoraTerms* always = nullptr);
     LoraTerms(const LoraTerms&)            = delete;
     LoraTerms& operator=(const LoraTerms&) = delete;
 

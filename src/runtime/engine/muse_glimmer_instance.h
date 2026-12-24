@@ -36,7 +36,8 @@ struct MuseGlimmerInstance {
 
     MuseGlimmerInstance(artifact::MaterializedArtifact&& target, std::optional<artifact::MaterializedArtifact>&& draft,
                         const models::muse_glimmer::TextBindings& bindings, const EngineOptions& options,
-                        const models::muse_glimmer::LoraBinding* lora, const models::AblateSidecarBinding* ablate,
+                        const models::muse_glimmer::LoraBinding* lora, const models::muse_glimmer::LoraBinding* always_lora,
+                        const models::AblateSidecarBinding* ablate,
                         std::string chat_template); // --chat-template's; empty: the artifact's
 };
 

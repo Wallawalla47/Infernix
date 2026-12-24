@@ -125,8 +125,10 @@ public:
     [[nodiscard]] const AblateSidecarBinding* ablate() const noexcept { return ablate_ ? &*ablate_ : nullptr; }
     // LoadOptions::loop_adapter (--loop-adapter, docs/looped-qwen.md): the adapter read at load; null without one.
     [[nodiscard]] const LoopAdapter* loop() const noexcept { return loop_ ? &*loop_ : nullptr; }
-    // LoadOptions::lora (--lora, docs/lora.md): the adapter bound to the stored layers at load; null without one.
+    // --lora or --dynamic-lora (docs/lora.md): the adapter bound to the stored layers at load; null without one. With both, what a request runs that the gate
+    // selects (the two joined), and always_lora() the --lora one alone, which every other request runs.
     [[nodiscard]] const LoraBinding* lora() const noexcept { return lora_ ? &*lora_ : nullptr; }
+    [[nodiscard]] const LoraBinding* always_lora() const noexcept { return always_lora_ ? &*always_lora_ : nullptr; }
 
 private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
@@ -158,7 +160,7 @@ private:
     std::optional<qwen3_5::VisionOverlayAssets> overlay_vision_;
     std::optional<AblateSidecarBinding> ablate_;
     std::optional<LoopAdapter> loop_;
-    std::optional<LoraBinding> lora_;
+    std::optional<LoraBinding> lora_, always_lora_;
 };
 
 } // namespace infernix::models::qwen4

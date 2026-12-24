@@ -373,6 +373,8 @@ struct LoadSummary {
     // EngineOptions::lora_path: the adapter applied, as "<directory>: <modules, rank, scale, factor type, base>";
     // empty without one.
     std::string lora_adapter;
+    // EngineOptions::dynamic_lora_path: the adapter of the requests the gate selects, likewise (beside lora_adapter: the two joined, as such a request runs them).
+    std::string dynamic_lora_adapter;
     // EngineOptions::loop_adapter_path: the loop adapter applied, as "<directory>: <passes, layers, ranks>"; empty
     // without one.
     std::string loop_adapter;

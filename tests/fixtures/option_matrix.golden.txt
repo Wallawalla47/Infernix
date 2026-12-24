@@ -486,6 +486,22 @@ qwen4-moe	--dynamic-lora adapter --ablation-gate gate.safetensors	ok
 inkling2	--dynamic-lora adapter --ablation-gate gate.safetensors	ok
 mistral5	--dynamic-lora adapter --ablation-gate gate.safetensors	ok
 muse-glimmer	--dynamic-lora adapter --ablation-gate gate.safetensors	ok
+qwen35-dense	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always	ok
+qwen35-moe	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always	ok
+qwen35-moe-offloaded	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always	ok
+flash-next	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always	ok
+qwen4-moe	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always	ok
+inkling2	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always	ok
+mistral5	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always	ok
+muse-glimmer	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always	ok
+qwen35-dense	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always --loop-adapter loop.safetensors	ok
+qwen35-moe	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always --loop-adapter loop.safetensors	ok
+qwen35-moe-offloaded	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always --loop-adapter loop.safetensors	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
+flash-next	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always --loop-adapter loop.safetensors	ok
+qwen4-moe	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always --loop-adapter loop.safetensors	ok
+inkling2	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always --loop-adapter loop.safetensors	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B)
+mistral5	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always --loop-adapter loop.safetensors	refused: Mistral 5: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B)
+muse-glimmer	--dynamic-lora adapter --ablation-gate gate.safetensors --lora always --loop-adapter loop.safetensors	refused: Muse Glimmer 1.5: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B)
 qwen35-dense	--a8-activations	ok
 qwen35-moe	--a8-activations	ok
 qwen35-moe-offloaded	--a8-activations	ok

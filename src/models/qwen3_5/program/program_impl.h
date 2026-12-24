@@ -907,6 +907,7 @@ public:
     void ablation_restart(std::uint32_t lane, RequestControl& request, std::uint32_t pass_end);
     std::vector<std::int32_t> gate_probe_columns_;
     std::vector<std::uint8_t> gate_probe_rows_;
+    std::vector<std::uint32_t> gate_taps_; // the gate's layers as the forward's taps name them
     std::uint64_t gate_split_passes_ = 0;
     DiagnosticObserver diagnostics_; // Program::set_diagnostics
     // A run-time warning for the Engine's observer, or stderr without one.

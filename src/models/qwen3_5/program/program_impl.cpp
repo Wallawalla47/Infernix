@@ -679,8 +679,8 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
                 execution::lossless_head(hidden, parameters.text.output_head.weight, logits, work, device.stream);
             } else {
                 execution::project(hidden, parameters.text.output_head, logits, work, device.stream);
-                // --lora; a scored text under --dynamic-lora is the model's own (AblateCutCall::None).
-                if (!parameters.model.options().dynamic_lora) { add_head_lora(parameters.head_lora, hidden, logits, work, device.stream); }
+                // --lora; a scored text meets no gate and takes no --dynamic-lora adapter (AblateCutCall::None).
+                add_head_lora(parameters.call_head_lora(!parameters.model.options().dynamic_lora), hidden, logits, work, device.stream);
             }
             CUDA_CHECK(cudaMemcpyAsync(target_ids.data, staged_targets.data(), target_ids.bytes(),
                                        cudaMemcpyHostToDevice, device.stream));
@@ -778,7 +778,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
                 0,
                 nullptr};
             schedule_state.hidden_states = hidden_sink ? &*hidden_sink : nullptr;
-            // --dynamic-lora: raw tokens meet no gate, so they run the stock model.
+            // --dynamic-lora: raw tokens meet no gate, so they run without its adapter.
             if (parameters.model.options().dynamic_lora) {
                 schedule_state.ablate_cut_call = execution::AblateCutCall::None;
             }

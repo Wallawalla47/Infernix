@@ -1,3 +1,4 @@
+#include "models/lora_pair.h"
 #include "models/qwen4/load.h"
 
 #include "artifact/binder.h"
@@ -677,7 +678,7 @@ struct LoadPlan::Impl {
     std::optional<LoopAdapter> loop;
     // LoadOptions::lora: the adapter, bound to the stored layers at planning so a refused one fails before the weights
     // load.
-    std::optional<LoraBinding> lora;
+    std::optional<LoraBinding> lora, always_lora; // Model::lora, Model::always_lora
     bool fit_head_screen      = false; // fits_head_screen: Parameters fit the LM head's screen at load
     bool fittable_head_screen = false; // fits_head_screen with LoadOptions::fit_lm_head_screen set
 };
@@ -739,6 +740,7 @@ const AblateSidecarBinding* LoadPlan::ablate() const { return impl_->ablate ? &*
 
 const LoopAdapter* LoadPlan::loop() const { return impl_->loop ? &*impl_->loop : nullptr; }
 const LoraBinding* LoadPlan::lora() const { return impl_->lora ? &*impl_->lora : nullptr; }
+const LoraBinding* LoadPlan::always_lora() const { return impl_->always_lora ? &*impl_->always_lora : nullptr; }
 
 std::optional<qwen3_5::execution::VisionPassGeometry> LoadPlan::vision_pass_geometry() const {
     if (!impl_->weights.vision || !impl_->config.vision) { return std::nullopt; }
@@ -877,8 +879,11 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->config.text.moe.shared_bank = reader.directory().bindings.contains("text/layers/0/moe/shared_expert");
     // --lora names the stored layers: bound before a loop adapter makes the text layers its visits (below), every
     // visit then taking its stored layer's modules (Parameters::prepare_lora).
-    if (!options.lora.empty()) {
-        out->lora                   = bind_lora(options.lora, out->config.text, !options.loop_adapter.empty());
+    if (BoundLoras<LoraBinding> bound = bind_loras(options.lora, options.gated_lora, lora_parts(out->config.text), lora_key,
+                                                   [&](auto adapter) { return bind_lora(std::move(adapter), out->config.text, !options.loop_adapter.empty()); });
+        bound.lora) {
+        out->lora                   = std::move(bound.lora);
+        out->always_lora            = std::move(bound.always);
         out->config.text.lora_rank = lora_padded_rank(out->lora->max_rank);
         if (out->lora->experts) {
             out->config.text.expert_lora_gate_up = out->lora->experts->gate_up();
@@ -891,11 +896,6 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         // With a loop adapter the sidecar is bound once the loop's passes are known (below).
         const auto& text = out->config.text;
         if (options.dynamic_lora) {
-            if (!out->lora) { throw std::invalid_argument("--dynamic-lora needs a PEFT adapter"); }
-            if (out->lora->rewrites()) {
-                throw ArtifactError("LoRA adapter " + options.lora.string() + " is refused under --dynamic-lora: it changes the hyper-connections or replaces the router, which Infernix rewrites "
-                                    "at startup for every request; --lora takes it");
-            }
             out->ablate = bind_gate(options.ablate, text.num_hidden_layers, text.hidden_size);
         } else {
             out->ablate = bind_ablate(options.ablate, text.num_hidden_layers, text.hidden_size);
@@ -1163,8 +1163,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
                 out->config.text.ggml_projections += blocks(layer.moe.shared_gate) + blocks(layer.moe.shared_down);
                 // A BF16 shared expert decodes gate_proj and up_proj in a SwiGLU that never rounds them; adapted, they are
                 // rounded for their terms (execution::Forward's shared_swiglu, docs/lora.md).
-                if (options.dynamic_lora_invariant && out->lora && stored(layer.moe.shared_gate).format == QType::BF16 &&
-                    (out->lora->layers[index].shared_gate || out->lora->layers[index].shared_up)) {
+                const auto rounds = [&](const std::optional<LoraBinding>& b) { return b && (b->layers[index].shared_gate || b->layers[index].shared_up); };
+                if (options.dynamic_lora_invariant && stored(layer.moe.shared_gate).format == QType::BF16 && rounds(out->lora) && !rounds(out->always_lora)) {
                     throw ArtifactError("--dynamic-lora with --reproducible takes no adapter on the shared expert's gate_proj or "
                                         "up_proj where the artifact stores them in BF16: a request the gate leaves alone would "
                                         "change beside a selected one; use the default route or --lora");
@@ -1276,8 +1276,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
                 passes.assign(out->config.text.stored_layers(), 0);
                 for (const LoopVisit& visit : out->config.text.loop->visits) { ++passes.at(visit.layer); }
             }
-            out->ablate = bind_ablate(options.ablate, out->config.text.stored_layers(), out->config.text.hidden_size,
-                                      passes);
+            out->ablate = options.dynamic_lora ? bind_gate(options.ablate, out->config.text.stored_layers(), out->config.text.hidden_size)
+                                               : bind_ablate(options.ablate, out->config.text.stored_layers(), out->config.text.hidden_size, passes);
         }
         out->loop = std::move(adapter);
     }
@@ -1523,6 +1523,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     model->ablate_ = std::move(data->ablate);
     model->loop_   = std::move(data->loop);
     model->lora_   = std::move(data->lora);
+    model->always_lora_ = std::move(data->always_lora);
     return model;
 }
 

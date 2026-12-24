@@ -960,7 +960,7 @@ template <class A>
 void Forward::project_output(A& a, const Tensor& x, const LinearParameters& p, Tensor& y,
                              const std::optional<LowRankUpdate>* lora, const std::optional<LowRankUpdate>* loop,
                              cudaStream_t s) {
-    const bool adapted = !stock_lora_call() && lora != nullptr && lora->has_value() && (*lora)->site != nullptr;
+    const bool adapted = lora != nullptr && lora->has_value() && (*lora)->site != nullptr;
     if (adapted && !eager_chunk_ && x.ne[1] <= kInvariantCallColumns && !p.is_ggml() &&
         ops::linear_lora_supported(p.weight, x.ne[1], p.policy, dense_routes())) {
         auto scope                  = a.scope();
@@ -1353,9 +1353,8 @@ void Forward::embed_impl(A& a, const ForwardBatch* batch, Tensor& residual) {
         } else {
             embed_tokens(batch->ids, parameters_.token_embedding, x0, s, experts_.error);
         }
-        if (parameters_.embedding_lora.present() && !stock_lora_call()) {
+        if (EmbeddingLora adapted = stock_lora_call() ? parameters_.always_embedding_lora : parameters_.embedding_lora; adapted.present()) {
             if (batch->ids.data == nullptr || batch->ids.numel() != T) { throw std::logic_error("Qwen4 forward: the embedding's LoRA term needs the call's token ids"); }
-            EmbeddingLora adapted = parameters_.embedding_lora;
             if (parameters_.model.options().dynamic_lora && cut_call_ == CutCall::Switched) { adapted.lanes = lora_lanes_; }
             add_embedding_lora(adapted, batch->ids, x0, a, s);
         }
@@ -1366,7 +1365,7 @@ void Forward::embed_impl(A& a, const ForwardBatch* batch, Tensor& residual) {
         if (batch->embedded_consumed != nullptr) { batch->embedded_consumed->record(s); }
     } else {
         (void)batch;
-        if (parameters_.embedding_lora.present()) { plan_scratch(a, token_lora_workspace_bytes(parameters_.embedding_lora.rank, T)); }
+        if (const EmbeddingLora& e = parameters_.embedding_lora; e.present()) { plan_scratch(a, token_lora_workspace_bytes(std::max(e.rank, e.always.rank), T)); }
     }
 }
 
@@ -1959,7 +1958,8 @@ void Forward::finish_impl(A& a, const ForwardBatch* batch, const FinishShape& sh
         (void)capture;
     }
     // An adapted head's rows all take their term: a screened call ranks its scores with them.
-    const bool adapted_head = parameters_.head_lora.present() && !stock_lora_call();
+    const HeadLora& head_lora = stock_lora_call() ? parameters_.always_head_lora : parameters_.head_lora;
+    const bool adapted_head   = head_lora.present();
     if (shape.screened_head) {
         if constexpr (kRuns<A>) {
             auto scope = a.scope();
@@ -1968,7 +1968,7 @@ void Forward::finish_impl(A& a, const ForwardBatch* batch, const FinishShape& sh
                 const bool lanes = parameters_.model.options().dynamic_lora && cut_call_ == CutCall::Switched;
                 if (lanes && final_x.ne[1] != T) { throw std::logic_error("Qwen4 forward: a gated head term needs every column's logits"); }
                 terms = a.alloc(DType::FP32, {logits->ne[0], logits->ne[1]});
-                head_lora_terms(parameters_.head_lora, final_x, terms, a, s, lanes ? lora_lanes_ : ops::LoraLaneMask{});
+                head_lora_terms(head_lora, final_x, terms, a, s, lanes ? lora_lanes_ : ops::LoraLaneMask{});
             }
             screened_text_head_logits(parameters_, final_x, *logits, a, s, batch->head_draw, adapted_head ? &terms : nullptr);
         } else {
@@ -1980,10 +1980,10 @@ void Forward::finish_impl(A& a, const ForwardBatch* batch, const FinishShape& sh
             if (adapted_head) {
                 const bool lanes = parameters_.model.options().dynamic_lora && cut_call_ == CutCall::Switched;
                 if (lanes && final_x.ne[1] != T) { throw std::logic_error("Qwen4 forward: a gated head term needs every column's logits"); }
-                add_head_lora(parameters_.head_lora, final_x, *logits, a, s, lanes ? lora_lanes_ : ops::LoraLaneMask{});
+                add_head_lora(head_lora, final_x, *logits, a, s, lanes ? lora_lanes_ : ops::LoraLaneMask{});
             }
         } else if (adapted_head) {
-            plan_scratch(a, token_lora_workspace_bytes(parameters_.head_lora.rank, final_x.ne[1]));
+            plan_scratch(a, token_lora_workspace_bytes(head_lora.rank, final_x.ne[1]));
         }
     }
 }
@@ -2003,7 +2003,7 @@ void Forward::head_logits(const Tensor& residuals, Tensor& logits) {
     }
     const Tensor final_x = mix(parameters_.final_mixer, residuals, nullptr);
     text_head_logits(parameters_, final_x, logits, work_, device_.stream);
-    if (!stock_lora_call()) { add_head_lora(parameters_.head_lora, final_x, logits, work_, device_.stream); }
+    add_head_lora(stock_lora_call() ? parameters_.always_head_lora : parameters_.head_lora, final_x, logits, work_, device_.stream);
 }
 
 Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, Tensor* into) {
@@ -2156,11 +2156,8 @@ void Forward::ple_impl(A& a, const PleParameters& p, Tensor& residual, const For
     Tensor kv = a.alloc(DType::BF16, {W + H, T});
     project(e, p.projection, kv, a, s);
     if (const LowRankUpdates* const lora = low_ranks(p.lora)[0]) { // --lora: after the projection's rounding, as every composed projection's term
-        auto terms                    = a.scope();
         const LowRankTarget targets[] = {{&lora->ple_key, kv.slice(0, 0, W)}, {&lora->ple_value, kv.slice(0, W, H)}};
-        const LoraSite* const site    = lora_site_of(targets);
-        const Tensor u                = lora_shrink_site(a, e, *site, s);
-        if constexpr (kRuns<A>) { lora_add_terms(u, *site, targets, s); }
+        lora_terms(a, e, targets, s);
     }
     Tensor key = a.alloc(DType::BF16, {W, T});
     Tensor value = a.alloc(DType::BF16, {H, T});
@@ -2528,8 +2525,7 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
     const Tensor gates = z.view({DV, NV * T});
     Tensor y = a.alloc(DType::BF16, {H, T});
     // The output projection's low-rank update reads the gated norm's BF16 output: no encoding producer then.
-    const bool output_update = !stock_lora_call() &&
-                               any_low_rank(updates, [](const LowRankUpdates& u) { return u.gdn_out.has_value(); });
+    const bool output_update = any_low_rank(updates, [](const LowRankUpdates& u) { return u.gdn_out.has_value(); });
     if (!output_update && !(scan_ != nullptr && eager_chunk_) && p.output.is_ggml() &&
         ops::ggml_a8_takes_encoded(p.output.ggml, VW, T, dense_routes(), p.output.input_perm, p.output.perm_block)) {
         // --a8-activations: the gated norm writes the output projection's 8-bit columns (no encoding launch; the
@@ -2574,7 +2570,8 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
         }
         scan_input(normed.view({VW, T}), scan_layer_, ActivationScan::Site::GdnOutput);
     }
-    project_output(a, normed.view({VW, T}), p.output, y, p.lora ? &p.lora->gdn_out : nullptr,
+    const LowRankUpdates* const own = call_updates(p.lora);
+    project_output(a, normed.view({VW, T}), p.output, y, own != nullptr ? &own->gdn_out : nullptr,
                    updates_ ? &updates_->gdn_out : nullptr, s);
     return y;
 }
@@ -2806,8 +2803,7 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
     Tensor gated = out.view({QW, T});
     Tensor y     = ws.alloc(DType::BF16, {H, T});
     // The output projection's low-rank update reads the gated BF16 output: no encoding producer then.
-    const bool output_update = !stock_lora_call() &&
-                               any_low_rank(updates, [](const LowRankUpdates& u) { return u.output.has_value(); });
+    const bool output_update = any_low_rank(updates, [](const LowRankUpdates& u) { return u.output.has_value(); });
     if (!output_update && producer_encodes(p.output, QW, T, dense_routes(), scan_ != nullptr && eager_chunk_)) {
         // The gate writes the output projection's input encoded (no encoding launch).
         ops::GgmlEncodedColumns encoded = alloc_encoded(ws, QW, T);
@@ -2834,7 +2830,8 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
         ops::sigmoid_mul(gate, gated, s);
         scan_input(gated, scan_layer_, ActivationScan::Site::QsaOutput);
     }
-    project_output(ws, gated, p.output, y, p.lora ? &p.lora->output : nullptr, updates_ ? &updates_->output : nullptr,
+    const LowRankUpdates* const own = call_updates(p.lora);
+    project_output(ws, gated, p.output, y, own != nullptr ? &own->output : nullptr, updates_ ? &updates_->output : nullptr,
                    s);
     return y;
 }
@@ -3085,23 +3082,25 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
                                                                                 expert_call_activation(p), source.wide_a16));
     // A --lora adapter's terms on the routed experts and a shared expert bank's job (ops::ExpertLoraHook): written once the route is known, read by the experts'
     // kernels.
-    ops::MoeExpertLora expert_lora{.factors = p.expert_lora, .shared = p.shared_bank_lora};
+    const ops::MoeExpertLora every{.factors = p.expert_lora, .shared = p.shared_bank_lora}; // of the calls' adapters the one with the most terms
+    ops::MoeExpertLora expert_lora = stock_lora_call() ? ops::MoeExpertLora{.factors = p.always_expert_lora, .shared = p.always_shared_bank_lora} : every;
     Tensor combine_u; // a wide combine's ranks of its down terms (ops::CombineLora::u)
     const bool terms_in_combine = inject != nullptr && T >= ops::kCombineLoraMinColumns && ops::combine_lora_takes(expert_lora);
-    if (expert_lora.present()) {
-        const std::int32_t rows = dim(m.intermediate), held = expert_lora.entries(K, T);
-        const Tensor terms      = expert_lora.gate_up() ? a.alloc(DType::BF16, {2 * rows, held}) : Tensor{};
-        const Tensor hidden_out = !expert_lora.down() ? Tensor{} : carried ? carry_.expert_h.slice(1, 0, held) : a.alloc(DType::BF16, {rows, held});
-        if (terms_in_combine) { combine_u = a.alloc(DType::FP32, {ops::kCombineLoraMaxRank, held}); }
+    if (every.present()) {
+        const std::int32_t rows = dim(m.intermediate), held = every.entries(K, T);
+        const Tensor terms      = every.gate_up() ? a.alloc(DType::BF16, {2 * rows, held}) : Tensor{};
+        const Tensor hidden_out = !every.down() ? Tensor{} : carried ? carry_.expert_h.slice(1, 0, held) : a.alloc(DType::BF16, {rows, held});
+        if (terms_in_combine || (inject != nullptr && T >= ops::kCombineLoraMinColumns && ops::combine_lora_takes(every))) { combine_u = a.alloc(DType::FP32, {ops::kCombineLoraMaxRank, held}); }
         if constexpr (kRuns<A>) {
-            if (!stock_lora_call()) {
+            if (expert_lora.present()) {
                 expert_lora.down_in_combine = terms_in_combine && !ablate_cut(layer, AblateParameters::Lane::Mlp, batch).active();
                 expert_lora.ids = static_cast<const std::int32_t*>(routing.ids.data);
-                source.lora     = {.terms   = static_cast<const std::uint16_t*>(terms.data),
-                                   .h       = static_cast<std::uint16_t*>(hidden_out.data),
-                                   .entries = held,
-                                   .inter   = rows,
-                                   .experts = p.expert_lora.present()};
+                source.lora     = {.terms       = expert_lora.gate_up() ? static_cast<const std::uint16_t*>(terms.data) : nullptr,
+                                   .h           = expert_lora.down() ? static_cast<std::uint16_t*>(hidden_out.data) : nullptr,
+                                   .entries     = expert_lora.entries(K, T),
+                                   .inter       = rows,
+                                   .experts     = expert_lora.factors.present(),
+                                   .always_only = stock_lora_call()};
                 if (parameters_.model.options().dynamic_lora && cut_call_ == CutCall::Switched) { source.lora.lanes = lora_lanes_; }
                 source.lora_call = &expert_lora;
                 if (ops::moe_experts_take_down(x, expert_lora, source, max_jobs, expert_ws.data, outputs)) {

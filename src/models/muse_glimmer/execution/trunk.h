@@ -119,7 +119,7 @@ struct TrunkRoute {
 class TextTrunk {
 public:
     TextTrunk(const TextBindings& binding, const artifact::MaterializedArtifact& storage,
-              const LoraBinding* lora = nullptr, const AblateSidecarBinding* ablate = nullptr, TrunkRoute route = {});
+              const LoraBinding* lora = nullptr, const AblateSidecarBinding* ablate = nullptr, TrunkRoute route = {}, const LoraBinding* always_lora = nullptr);
 
     // Workspace of calls of up to `rows` rows over all lanes; `split_rows`: the widest decode or verification call.
     [[nodiscard]] static std::size_t workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora, WeightPrecision weights);
@@ -150,7 +150,7 @@ private:
     void eight_bit_head(const Tensor& normed, const ops::HeadColumn* columns, Tensor& logits, ops::HeadWinner* winners, WorkspaceArena& scratch,
                         cudaStream_t stream) const;
     // The head's logits with a --lora adapter's term, for the columns `lanes` names, and with `winners` each column's of its request.
-    void adapted_head(const Tensor& normed, const ops::HeadColumn* columns, Tensor& logits, ops::HeadWinner* winners, const ops::LoraLaneMask& lanes, WorkspaceArena& scratch,
+    void adapted_head(const HeadLora& term, const Tensor& normed, const ops::HeadColumn* columns, Tensor& logits, ops::HeadWinner* winners, const ops::LoraLaneMask& lanes, WorkspaceArena& scratch,
                       cudaStream_t stream) const;
     [[nodiscard]] ops::HeadCap cap() const;
 
@@ -168,7 +168,13 @@ private:
     Weight embedding_, head_;
     Tensor final_norm_;
     std::array<Layer, kTargetLayers> layers_;
-    std::optional<LoraTerms> lora_; // --lora
+    std::optional<LoraTerms> lora_; // --lora; under --dynamic-lora a selected request's: that adapter's, joined with --lora's
+    std::optional<LoraTerms> always_lora_; // --lora's alone beside a --dynamic-lora adapter: every other request's
+    // The terms of a call that has a selected request, or of one that has none (null: none).
+    [[nodiscard]] const LoraTerms* call_lora(bool selected) const noexcept {
+        const auto& terms = selected || !dynamic_lora_ ? lora_ : always_lora_;
+        return terms ? &*terms : nullptr;
+    }
     std::optional<LosslessLoraTerms> lossless_lora_; // the same on the lossless route
     std::optional<AblateParameters> ablate_; // --ablate
     TrunkRoute route_;

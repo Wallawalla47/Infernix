@@ -34,6 +34,7 @@ public:
     [[nodiscard]] const std::optional<VisionHostWeights>& vision_host() const;
     // --lora / --ablate: read at planning (a broken one fails before the weights load, and a plan counts their VRAM).
     [[nodiscard]] const LoraBinding* lora() const;
+    [[nodiscard]] const LoraBinding* always_lora() const; // Model::always_lora
     [[nodiscard]] const AblateSidecarBinding* ablate() const;
 
 private:

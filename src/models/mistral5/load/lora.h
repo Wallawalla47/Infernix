@@ -51,7 +51,12 @@ struct LoraParameters {
 // The checkpoint numbers dense FFNs separately. Resolve PEFT names
 // against pattern positions before assigning physical output rows.
 [[nodiscard]] LoraBinding bind_lora(const TextConfig& cfg, std::span<const LayerBinding> layers,
+                                    std::shared_ptr<const artifact::PeftLoraAdapter> adapter, bool lossless);
+[[nodiscard]] LoraBinding bind_lora(const TextConfig& cfg, std::span<const LayerBinding> layers,
                                     const std::filesystem::path& path, bool lossless);
+[[nodiscard]] artifact::PeftParts lora_parts(bool lossless) noexcept;
+// A module's name in the checkpoint, for models/lora_pair.h: an export that counts blocks spells it otherwise.
+[[nodiscard]] std::string lora_key(const TextConfig& cfg, const std::string& module);
 [[nodiscard]] LoraParameters prepare_lora(const LoraBinding& binding, std::size_t blocks, bool upload);
 
 } // namespace infernix::models::mistral5

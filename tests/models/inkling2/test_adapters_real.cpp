@@ -13,7 +13,7 @@
 //  6. Generation under a nonzero adapter on all 24 layers (on the default, --q8-weights, --a8-activations,
 //     --a16-activations and --reproducible routes) and under a cut (default and --reproducible): DSpark gives plain
 //     decoding's tokens; on the reproducible route, a reply is the same alone and beside another request.
-// Checks 1 and 3 also run on those five routes.
+// Checks 1 and 3 also run on those five routes. `dynamic` as the argument runs section 7 alone.
 //  7. --dynamic-ablation on (reproducible route, DSpark, prefix cache): an ungated reply is the plain run's and a gated
 //     one the always-on cut's, alone and beside each other, under two sidecar shapes; a cut two-turn conversation the
 //     always-on one's with and without the prefix cache; a tool turn takes its user turn's decision (the decision
@@ -383,7 +383,8 @@ infernix::PreparedPrompt follow_up_prompt(infernix::Engine& engine, const std::s
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool all   = argc < 2 || std::string_view(argv[1]) != "dynamic";
     const char* path = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
     if (path == nullptr) {
         std::cout << "SKIP: INFERNIX_INKLING2_ARTIFACT is not set\n";
@@ -414,21 +415,24 @@ int main() {
             std::cout << name << ": --lora ok\n";
         };
         using Set = std::function<void(infernix::EngineOptions&)>;
-        const std::vector<std::pair<std::string, Set>> fast_routes = {
+        std::vector<std::pair<std::string, Set>> fast_routes = {
             {"default", [](infernix::EngineOptions&) {}},
             {"--q8-weights", [](infernix::EngineOptions& o) { o.q8_weights = true; }},
             {"--a8-activations", [](infernix::EngineOptions& o) { o.a8_activations = true; }},
             {"--a16-activations", [](infernix::EngineOptions& o) { o.expert_a16_activations = true; }},
             {"--reproducible", [](infernix::EngineOptions& o) { o.fast_paths = false; }},
         };
+        if (!all) { fast_routes.clear(); }
         for (const auto& [name, set] : fast_routes) { route(name.c_str(), set); }
-        route("lossless", [](infernix::EngineOptions& o) {
-            o.lossless   = true;
-            o.fast_paths = false;
-        });
+        if (all) {
+            route("lossless", [](infernix::EngineOptions& o) {
+                o.lossless   = true;
+                o.fast_paths = false;
+            });
+        }
 
         // 2. The adapted reproducible route, chunked two ways.
-        {
+        if (all) {
             infernix::EngineOptions o = scoring(artifact);
             o.fast_paths              = false;
             o.lora_path               = adapter;
@@ -457,6 +461,7 @@ int main() {
         // 3a. --lora and --ablate together (default and reproducible routes): a zero adapter beside a negligible cut
         // keeps the plain bits, the adapter beside a negligible cut the adapter's, and the full cut moves the adapter's.
         for (const bool reproducible : {false, true}) {
+            if (!all) { break; }
             const std::string name    = reproducible ? "--reproducible" : "default";
             infernix::EngineOptions o = scoring(artifact);
             o.fast_paths              = !reproducible;
@@ -478,7 +483,7 @@ int main() {
         // core's third pass) at the last prompt token, and a visit's output reaches only the visits after it. So an
         // mlp cut on layer 17's third pass (visit 41) leaves rows 0-16 unchanged and changes row 17; one on its first
         // pass (visit 17, before every second- and third-pass visit) leaves the prelude's rows 0-5 and changes row 6.
-        {
+        if (all) {
             infernix::EngineOptions o        = scoring(artifact);
             const std::vector<float>& number = cut_by.at("default");
             o.ablate_sidecar_path            = write_sidecar(temp.path / "lists", 1.0F, true);
@@ -511,7 +516,7 @@ int main() {
         }
 
         // 4. Hidden states.
-        {
+        if (all) {
             infernix::EngineOptions o       = scoring(artifact);
             const std::vector<float>& base  = bases.at("default");
             o.prefill_chunk                 = 16;
@@ -528,7 +533,7 @@ int main() {
         }
 
         // 5. --ablate on the lossless route is refused, by name.
-        {
+        if (all) {
             infernix::EngineOptions o = scoring(artifact);
             o.lossless                = true;
             o.fast_paths              = false;
@@ -547,10 +552,11 @@ int main() {
         // artifact) gives plain decoding's tokens: drafts are not adapted, and verification decides. On the reproducible route a reply is the same alone and beside another request.
         const std::filesystem::path everywhere = temp.path / "everywhere";
         write_adapter(everywhere, false, true);
-        const std::vector<std::pair<std::string, Set>> changes = {
+        std::vector<std::pair<std::string, Set>> changes = {
             {"--lora", [&](infernix::EngineOptions& o) { o.lora_path = everywhere; }},
             {"--ablate", [&](infernix::EngineOptions& o) { o.ablate_sidecar_path = full_cut; }},
         };
+        if (!all) { changes.clear(); }
         for (const auto& [change, adapt] : changes) {
             for (const auto& [name, set] : fast_routes) {
                 if (change == "--ablate" && name != "default" && name != "--reproducible") { continue; }
@@ -629,9 +635,9 @@ int main() {
                 const auto writer = temp.path / "attention_writer";
                 write_adapter(writer, false, true, 0.1F, true);
                 const auto paired = [&](infernix::EngineOptions o) {
-                    o.lora_path = writer;
-                    if (const char* path = std::getenv("INFERNIX_DYNAMIC_LORA"); path && *path) { o.lora_path = path; }
-                    o.dynamic_lora = o.dynamic_ablation;
+                    auto& adapter = o.dynamic_ablation ? o.dynamic_lora_path : o.lora_path;
+                    adapter = writer;
+                    if (const char* path = std::getenv("INFERNIX_DYNAMIC_LORA"); path && *path) { adapter = path; }
                     infernix::Engine engine = infernix::test::start_engine(o);
                     return reply_results(engine);
                 };
@@ -648,6 +654,24 @@ int main() {
                 }
                 require(changed, "Inkling writer must alter a reply");
                 std::cout << "dynamic LoRA: both independent arms matched\n";
+                // An adapter for every request beside it, on the attention inputs and message gates that a conditional one may not adapt, and on some of its outputs too.
+                const auto beside = [&](infernix::EngineOptions o) {
+                    o.lora_path = adapter;
+                    if (o.dynamic_ablation) { o.dynamic_lora_path = writer; }
+                    infernix::Engine engine = infernix::test::start_engine(o);
+                    return reply_results(engine);
+                };
+                const auto alone = beside(reproducible(1)), left = beside(dynamic(1, 1e30, "pair_never")), both = beside(dynamic(1, -1e30, "pair_every"));
+                bool moved = false, joined = false;
+                for (std::size_t i = 0; i < stock.size(); ++i) {
+                    moved |= alone[i].generated_token_ids != stock[i].generated_token_ids;
+                    joined |= both[i].generated_token_ids != alone[i].generated_token_ids && both[i].generated_token_ids != reference[i].generated_token_ids;
+                    require(left[i].ablation_gate && !left[i].ablation_gate->cut && left[i].generated_token_ids == alone[i].generated_token_ids,
+                            "beside a conditional adapter, an unselected reply is that of --lora alone");
+                    require(both[i].ablation_gate && both[i].ablation_gate->cut, "the pair's selected reply");
+                }
+                require(moved && joined, "the pair: each adapter must alter a reply");
+                std::cout << "dynamic LoRA beside --lora: unselected replies matched\n";
             }
             std::vector<infernix::GenerationResult> never, every;
             {

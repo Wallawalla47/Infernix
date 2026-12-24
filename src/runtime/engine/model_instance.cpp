@@ -107,7 +107,7 @@ void validate_common_engine_options(const EngineOptions& options, bool mistral5)
         throw std::invalid_argument("Engine media_preprocess_threads must be in [0,64]");
     }
     // The lossless route computes the model's own forward correctly rounded, and a cut is not part of it.
-    if (options.dynamic_lora && options.lossless) {
+    if (options.dynamic_lora() && options.lossless) {
         throw std::invalid_argument("--dynamic-lora does not combine with --lossless");
     }
     if (!options.ablate_sidecar_path.empty() && options.lossless) {
@@ -152,11 +152,10 @@ OptionModels option_models_of(models::Architecture architecture, bool offloaded_
 void validate_engine_options(const EngineOptions& options, models::Architecture architecture,
                              bool offloaded_experts) {
     validate_common_engine_options(options);
-    if (options.dynamic_lora &&
+    if (options.dynamic_lora() &&
         ((architecture != models::Architecture::Qwen3_5 && architecture != models::Architecture::Qwen4) ||
-         !options.dynamic_ablation || options.lora_path.empty() ||
-         options.ablate_sidecar_path.empty() || !options.loop_adapter_path.empty())) {
-        throw std::invalid_argument("--dynamic-lora requires a supported Qwen model, an adapter and --ablation-gate, without loops or lossless");
+         !options.dynamic_ablation || options.ablate_sidecar_path.empty())) {
+        throw std::invalid_argument("--dynamic-lora requires a supported Qwen model and --ablation-gate, without lossless");
     }
     // Qwen3.8-27B (dense Qwen3.5 family) and the Qwen4 family (Qwen3.8-Flash-Next, Qwen4-35B-A3B), whose loader
     // checks the rest (models/qwen4/loop.h).
@@ -198,8 +197,8 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
         throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, "
                                     "Qwen3.8-Flash-Next and Muse Glimmer 1.5 only (docs/ablate.md)");
     }
-    // A loop adapter's gate would read the looped model's rows, which no sidecar's gate was fitted on.
-    if (options.dynamic_ablation && architecture == models::Architecture::Qwen3_5 && !options.loop_adapter_path.empty()) {
+    // A sidecar's gate was not fitted on the looped model's rows. --dynamic-lora's may read them (docs/lora.md says to check its decisions).
+    if (options.dynamic_ablation && !options.dynamic_lora() && architecture == models::Architecture::Qwen3_5 && !options.loop_adapter_path.empty()) {
         throw std::invalid_argument("--dynamic-ablation on does not combine with --loop-adapter (docs/ablate.md)");
     }
     // The lossless route's passes have no probe: its prompts would never be gated.
@@ -370,14 +369,15 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     };
     // A LoRA adapter changes every adapted projection: its weights file and configuration name it as the artifact's
     // path, size and time do.
-    if (!options.lora_path.empty()) {
-        const std::filesystem::path weights = std::filesystem::is_directory(options.lora_path, error)
-                                                  ? options.lora_path / "adapter_model.safetensors"
-                                                  : options.lora_path;
+    const auto adapter_files = [&](const std::filesystem::path& path, const char* option) {
+        if (path.empty()) { return; }
+        const std::filesystem::path weights = std::filesystem::is_directory(path, error) ? path / "adapter_model.safetensors" : path;
         const std::filesystem::path config = weights.parent_path() / "adapter_config.json";
         // The configuration by content too: its alpha scales every module, and an edit can keep size and time.
-        out += ";lora=" + stamp(weights) + "|" + stamp(config) + "|cfg=" + content_sha256(config);
-    }
+        out += option + stamp(weights) + "|" + stamp(config) + "|cfg=" + content_sha256(config);
+    };
+    adapter_files(options.lora_path, ";lora=");
+    adapter_files(options.dynamic_lora_path, ";gated_lora=");
     // A loop adapter changes the layers' visits and every update: its weights and configuration files (the load found
     // them), its pass count and LoopCD weight name it. A request's own depth marks its blocks (prompt_block_keys).
     if (!options.loop_adapter_path.empty()) {
@@ -391,7 +391,7 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     // --dynamic-ablation: stock requests' state under the plain keys and cut requests' under the cut's, where an
     // always-on cut keeps cut state under the plain keys (the gate's own row and threshold change no cached bits).
     if (options.dynamic_ablation) { out += ";dynamic_ablation"; }
-    if (options.dynamic_lora) { out += ";dynamic_lora=" + content_sha256(options.ablate_sidecar_path); }
+    if (options.dynamic_lora()) { out += ";dynamic_lora=" + content_sha256(options.ablate_sidecar_path); }
     // Tail skip leaves experts out of decode and verification rounds, so the KV and state those rounds wrote
     // (endpoints, continued turns) differ from what a run without it computes, and the reverse.
     if (options.expert_tail_skip != 0) { out += ";tail_skip=" + std::to_string(options.expert_tail_skip); }
@@ -1213,7 +1213,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         (void)models::qwen3_5::select_fast_paths(configuration, options);
         // The architecture alone does not say so (validate_engine_options): no sidecar's gate was fitted on or checked
         // against the family's MoE models. --dynamic-lora sets the option too, for its own gate, and runs on them.
-        if (options.dynamic_ablation && !options.dynamic_lora &&
+        if (options.dynamic_ablation && !options.dynamic_lora() &&
             std::holds_alternative<models::qwen3_5::MoeConfig>(plan.config().text.ffn)) {
             throw std::invalid_argument("--dynamic-ablation on is not implemented for the Qwen3.5 family's MoE models "
                                         "(Qwen3.6-35B-A3B, Qwen3.5-122B-A10B): leave it out to run the sidecar's cut on "
@@ -1537,6 +1537,8 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         instance->shelf     = shelf;
         instance->shelf_key = key;
     }
+    // An adapter's line in the log and the summary; none for a null one or an empty optional.
+    const auto lora_name = [](const auto& of) { return !of ? std::string{} : of->source.string() + ": " + of->describe(); };
     // The adapter's VRAM as allocated (or, for Engine::plan, as it would be): the lossless route's layout is larger.
     if (const auto* loop = instance->model->loop()) {
         // The loop adapter's updates are its LoRA binding: one line for both.
@@ -1545,15 +1547,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
                            loop->describe().c_str(), instance->model->lora()->describe().c_str(),
                            static_cast<unsigned long long>((instance->parameters.adapter_bytes() + (1U << 20) - 1) >> 20));
         // A --lora adapter beside it: its modules ride in the loop's binding (the VRAM above counts them).
-        if (loop->user_lora) {
-            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                               "LoRA adapter %s: %s; on every visit of its layers, beside the loop's updates",
-                               loop->user_lora->source.string().c_str(), loop->user_lora->describe().c_str());
-        }
+        if (loop->user_lora) { report_adapters(options, lora_name(loop->always_user_lora), lora_name(loop->user_lora)); }
     } else if (const auto* lora = instance->model->lora()) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "LoRA adapter %s: %s; %llu MiB of VRAM",
-                           lora->source.string().c_str(), lora->describe().c_str(),
-                           static_cast<unsigned long long>((instance->parameters.lora_bytes() + (1U << 20) - 1) >> 20));
+        report_adapters(options, lora_name(instance->model->always_lora()), lora_name(lora), instance->parameters.lora_bytes());
     }
     // --ablate: the cut applied, and a warning when the sidecar was fitted on another artifact.
     report_ablate_sidecar(options, instance->model->ablate(), instance->model->info().artifact_id);
@@ -2041,11 +2037,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     summary.model_name   = instance->model->info().name;
     if (const auto* loop = instance->model->loop()) {
         summary.loop_adapter = loop->source.string() + ": " + loop->describe();
-        if (loop->user_lora) {
-            summary.lora_adapter = loop->user_lora->source.string() + ": " + loop->user_lora->describe();
-        }
+        if (loop->user_lora) { name_adapters(options, lora_name(loop->always_user_lora), lora_name(loop->user_lora), summary); }
     } else if (const auto* lora = instance->model->lora()) {
-        summary.lora_adapter = lora->source.string() + ": " + lora->describe();
+        name_adapters(options, lora_name(instance->model->always_lora()), lora_name(lora), summary);
     }
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();

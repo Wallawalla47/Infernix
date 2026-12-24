@@ -1,6 +1,7 @@
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/gdn.h"
+#include "models/qwen3_5/execution/lora_parameters.h"
 #include "models/qwen3_5/execution/lossless.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/offloaded_moe.h"
@@ -592,8 +593,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             "dynamic ablation gate probe");
         // A gate reading the last layer probes it untrimmed (TextContext::run_layers) when YC-01 trims its tail.
         const auto& layers = ablate->sidecar.gate->layers;
-        if (std::find(layers.begin(), layers.end(), static_cast<std::uint32_t>(config.num_hidden_layers - 1)) !=
-            layers.end()) {
+        if (std::any_of(layers.begin(), layers.end(), [&](std::uint32_t l) { return config.visit_of(l) + 1 == config.num_hidden_layers; })) {
             out.gate_untrimmed = add_tensor(builder, DType::BF16,
                                             {dimension(config.hidden_size), effective_prefill_chunk},
                                             "dynamic ablation untrimmed last layer");
@@ -799,14 +799,20 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             (void)workspace::post_mixer_hidden(layout, config, last);
             const ops::LinearRoutes ffn_routes = plan.execution_schedule.linear_routes;
             const ops::offloaded_moe::WideA16 expert_wide = plan.execution_schedule.expert_wide;
-            scratch(layout,
-                    std::max(execution::ffn_workspace_bytes(block.ffn, first, last, false,
-                                                            wide_verification, ffn_routes, expert_wide),
-                             execution::ffn_workspace_bytes(block.ffn, first, last, false, false,
-                                                            ffn_routes, expert_wide)));
+            const auto ffn_bytes = [&](const execution::FfnParameters& ffn) {
+                return std::max(execution::ffn_workspace_bytes(ffn, first, last, false, wide_verification, ffn_routes, expert_wide),
+                                execution::ffn_workspace_bytes(ffn, first, last, false, false, ffn_routes, expert_wide));
+            };
+            std::size_t bytes = ffn_bytes(block.ffn);
+            if (block.always_lora) { // a call without a selected request: fewer ranks, which a wide combine may take where the joined adapters' are too many
+                execution::BlockParameters alone = block;
+                execution::set_always_lora(alone, *block.always_lora);
+                bytes = std::max(bytes, ffn_bytes(alone.ffn));
+            }
+            scratch(layout, bytes);
         }
         if (!plan.causal_scoring) { linear_scratch(layout, text.output_head, first, last); }
-        scratch(layout, token_lora_workspace_bytes(std::max(parameters.head_lora.rank, parameters.embedding_lora.rank), last));
+        scratch(layout, token_lora_workspace_bytes(std::max(parameters.head_lora.rank, std::max(parameters.embedding_lora.rank, parameters.embedding_lora.always.rank)), last));
     };
     // Decode and verification calls run Parameters::decode_text: the column-invariant copy unless
     // batched_columns, which single-column-decode grants to one-column calls only, so a family that

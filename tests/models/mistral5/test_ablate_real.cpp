@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -100,8 +101,8 @@ void run(const char* path, bool full) {
         sw::TempDir adapter("nano_conditional");
         std::vector<sw::TensorSpec> tensors;
         int seed = 37;
-        const auto writer = [&](const std::string& path, std::uint64_t k, std::uint64_t out = 3072) {
-            const auto prefix = "base_model.model.layers." + path;
+        const auto writer = [&](const std::string& path, std::uint64_t k, std::uint64_t out = 3072, const char* layers = "layers.") {
+            const auto prefix = "base_model.model." + (layers + path);
             auto a = sw::pattern(4 * k, seed++);
             auto b = sw::pattern(4 * out, seed++);
             for (auto& x : a) { x *= 0.01F; }
@@ -133,7 +134,8 @@ void run(const char* path, bool full) {
             adapted = rows(fixed.generate(fixed.prepare(user(true)), observe()));
             check(adapted != control[0], "Nano adapter did not change logits");
         }
-        conditional.dynamic_lora = conditional.dynamic_ablation = true;
+        conditional.dynamic_lora_path = std::exchange(conditional.lora_path, {});
+        conditional.dynamic_ablation = true;
         conditional.ablate_sidecar_path = file;
         {
             Engine mixed(conditional);
@@ -146,6 +148,34 @@ void run(const char* path, bool full) {
             check(rows(high) == control[1], "Nano stock lane changed under a conditional LoRA");
             check(rows(mixed.generate(mixed.prepare_tokens(tokens), observe())) == control[0], "Nano lane reuse");
             std::puts("PASS Nano conditional PEFT: selected, stock and raw logits");
+        }
+        // An adapter for every request beside it, under the export's spelling of two projections that the conditional one names as the checkpoint does.
+        sw::TempDir always("nano_always");
+        tensors.clear();
+        writer("0.self_attn.q_proj", 3072, 3072, "model.layers.");
+        writer("0.self_attn.o_proj", 1536, 3072, "model.layers.");
+        writer("0.self_attn.k_proj", 3072, 9216, "model.layers.");
+        sw::write(always.path / "adapter_model.safetensors", tensors);
+        sw::write_json(always.path / "adapter_config.json", {{"peft_type", "LORA"}, {"r", 4}, {"lora_alpha", 4}, {"bias", "none"}});
+        auto plain      = o;
+        plain.lora_path = always.path;
+        History alone;
+        {
+            Engine fixed(plain);
+            alone = rows(fixed.generate(fixed.prepare(user(false)), observe()));
+            check(alone != control[1], "Nano's always-on adapter did not change logits");
+        }
+        conditional.lora_path = always.path;
+        {
+            Engine mixed(conditional);
+            auto a         = mixed.submit(mixed.prepare(user(true)), observe());
+            auto b         = mixed.submit(mixed.prepare(user(false)), observe());
+            const auto low = a.wait(), high = b.wait();
+            check(low.ablation_gate && low.ablation_gate->cut && high.ablation_gate && !high.ablation_gate->cut, "Nano: selection beside an always-on adapter");
+            check(rows(high) == alone, "Nano: an unselected lane differs from --lora alone");
+            check(rows(low) != adapted && rows(low) != control[0], "Nano: a selected lane has one adapter only");
+            check(rows(mixed.generate(mixed.prepare(user(true)), observe())) == rows(low), "Nano: a selected request alone and beside another");
+            std::puts("PASS Nano both adapters: unselected and selected logits");
         }
     }
     o.ablate_sidecar_path = bad;

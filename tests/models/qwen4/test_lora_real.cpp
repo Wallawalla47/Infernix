@@ -53,6 +53,10 @@
 //      strong one moves them, its effect on the default route follows the reproducible route's, and on the decode path
 //      (whose experts run other kernels, with the down terms inside them on the default route) the prefill path's; eight
 //      prompts together give each one's outcome alone, and drafting plain decoding's. `lora mixture` runs it alone.
+//  10. --lora beside --dynamic-lora, under a synthetic gate (thinking off always selected, on never): the strong adapter
+//      with section 9's gated, and section 9's with a gated one on out_proj and o_proj, so each of the two adapts what
+//      the other leaves alone. A request that the gate leaves alone gives the --lora run's outcome and a selected one
+//      moves; eight requests of both kinds together give each one's outcome alone. `lora pair` runs it alone.
 //
 // Runs on a resident-expert artifact (Dense8) and an offloaded one (FP8) alike. Skips (77) without
 // INFERNIX_QWEN4_ARTIFACT or when the artifact is not Qwen4-35B-A3B; INFERNIX_QWEN4_NGRAM names the n-gram volume.
@@ -451,7 +455,7 @@ Outcome outcome(const infernix::GenerationResult& r) {
 }
 
 struct Setup {
-    std::filesystem::path lora, sidecar, loop;
+    std::filesystem::path lora, sidecar, loop, gated_lora;
     bool dynamic = false, drafter = false, fast = false; // fast: the default route
 };
 
@@ -470,6 +474,7 @@ infernix::EngineOptions generation(const Setup& setup) {
     options.ablate_sidecar_path  = setup.sidecar;
     options.dynamic_ablation     = setup.dynamic;
     options.loop_adapter_path    = setup.loop;
+    options.dynamic_lora_path    = setup.gated_lora;
     if (setup.drafter) {
         const char* named = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
         options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
@@ -613,6 +618,46 @@ void mixture_section(const std::vector<infernix::TokenId>& window) {
     }
 }
 
+void pair_section() {
+    const std::filesystem::path projections = g_dir / "pair_projections", writers = g_dir / "pair_writers", mixture = g_dir / "pair_mixture";
+    write_adapter(projections, false);
+    write_adapter(writers, false, true, {"out_proj", "o_proj"});
+    write_mixture_adapter(mixture, false);
+    // Prompts 1, 3, 5 and 7 think, so the gate leaves them alone; the others it selects.
+    using Outcomes  = std::map<std::uint32_t, Outcome>;
+    const auto play = [](const std::string& name, const Setup& setup) {
+        std::printf("engine: %s\n", name.c_str());
+        infernix::Engine engine(generation(setup), infernix::test::engine_host());
+        Outcomes alone, together;
+        std::vector<infernix::GenerationHandle> handles;
+        for (std::uint32_t i = 0; i < 8; ++i) { alone[i] = outcome(engine.generate(engine.prepare(prompt(i, i % 2 == 1)), greedy())); }
+        for (std::uint32_t i = 0; i < 8; ++i) { handles.push_back(engine.submit(engine.prepare(prompt(i, i % 2 == 1)), greedy())); }
+        for (std::uint32_t i = 0; i < 8; ++i) { together[i] = outcome(handles[i].wait()); }
+        return std::pair{std::move(alone), std::move(together)};
+    };
+    const auto kind = [](const Outcomes& of, bool selected) {
+        Outcomes out;
+        for (const auto& [i, o] : of) {
+            if ((i % 2 == 0) == selected) { out.emplace(i, o); }
+        }
+        return out;
+    };
+    struct Pair {
+        const char* name;
+        std::filesystem::path always, gated;
+    };
+    for (const Pair& pair : {Pair{"the projections, the mixture's parts gated", projections, mixture}, Pair{"the mixture's parts, the writers gated", mixture, writers}}) {
+        const std::string name = std::string("10. ") + pair.name;
+        const Outcomes lora    = play(name + ": --lora alone", {.lora = pair.always}).first;
+        const auto [alone, together] = play(name + ": both", {.lora = pair.always, .sidecar = g_dir / "gated.safetensors", .gated_lora = pair.gated, .dynamic = true});
+        Comparison c = compare(kind(lora, false), alone);
+        check(keeps(c, 4), name + ": a request the gate leaves alone gives the --lora run's outcome" + c.differing);
+        check(moves(compare(kind(lora, true), alone), 4), name + ": the gated adapter moves a selected request's outcome");
+        c = compare(alone, together);
+        check(keeps(c, 8), name + ": eight requests of both kinds together give each one's outcome alone" + c.differing);
+    }
+}
+
 } // namespace
 
 INFERNIX_REAL_TEST(lora) {
@@ -660,6 +705,11 @@ INFERNIX_REAL_TEST(lora) {
         if (argc > 1 && std::string(argv[1]) == "mixture") {
             mixture_section(window);
             std::printf(failures == 0 ? "lora mixture: ok\n" : "lora mixture: %d failure(s)\n", failures);
+            return failures == 0 ? 0 : 1;
+        }
+        if (argc > 1 && std::string(argv[1]) == "pair") {
+            pair_section();
+            std::printf(failures == 0 ? "lora pair: ok\n" : "lora pair: %d failure(s)\n", failures);
             return failures == 0 ? 0 : 1;
         }
         std::map<Route, Scores> base, adapted;
@@ -817,6 +867,7 @@ INFERNIX_REAL_TEST(lora) {
             std::printf("  (8. skipped: INFERNIX_QWEN4_LOOP_ADAPTER is not set)\n");
         }
         mixture_section(window);
+        pair_section();
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());
         return 1;

@@ -648,9 +648,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     if (shelf && !plan_only) {
         if (plan.loop() == nullptr) {
             const models::qwen4::LoraBinding* lora = plan.lora();
-            const LoraFiles lora_files = lora != nullptr ? LoraFiles{lora->adapter->weights_path(), lora->adapter->config_path(),
-                                                                     lora->adapter->config_text()}
-                                                         : LoraFiles{};
+            const LoraFiles lora_files = lora != nullptr ? LoraFiles(*lora->adapter) : LoraFiles{};
             shelf_key   = model_key(models::Architecture::Qwen4, options, qwen4_load(false, resident_experts), reader, lora_files);
             shelf_lease = shelf->lease_offloaded(*shelf_key);
         } else {
@@ -948,6 +946,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // beside the dense weights (the Parameters allocate them before the frames).
     const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
                                   (plan.lora() != nullptr ? plan.lora()->device_bytes() : 0) +
+                                  (plan.always_lora() != nullptr ? plan.always_lora()->device_bytes() : 0) +
                                   (plan.loop() != nullptr ? plan.loop()->device_bytes() : 0);
     // The same as the load and the Parameters allocate them, each apart (start_device_bytes): the weights' arena, packed
     // block and companion arena, the parent copies, the sidecar's direction, the LoRA's factors, the loop's operands and
@@ -957,7 +956,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     if (fitted_screen != 0) { beside.push_back(fitted_screen); }
     if (dspine2_tables != 0) { beside.push_back(dspine2_tables); }
     if (plan.ablate() != nullptr) { beside.push_back(plan.ablate()->device_bytes()); }
-    if (plan.lora() != nullptr) { beside.push_back(plan.lora()->device_bytes()); }
+    for (const auto* lora : {plan.always_lora(), plan.lora()}) {
+        if (lora != nullptr) { beside.push_back(lora->device_bytes()); }
+    }
     if (const auto* loop = plan.loop()) {
         beside.push_back(loop->device_bytes() - loop->shared_split_bytes);
         beside.push_back(loop->shared_split_bytes);
@@ -1437,11 +1438,11 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                    std::to_string((loop->device_bytes() + (1U << 20) - 1) >> 20) + " MiB of VRAM");
     }
     if (const auto* lora = instance->model->lora()) {
-        report(options, DiagnosticLevel::Info,
-               "LoRA adapter " + lora->source().string() + ": " + lora->describe() + "; " +
-                   std::to_string((instance->parameters.lora_bytes() + (1U << 20) - 1) >> 20) + " MiB of VRAM" +
-                   (instance->model->loop() != nullptr ? "; on every visit of its layers, before the loop's updates"
-                                                       : ""));
+        const auto* always = instance->model->always_lora();
+        report_adapters(options, always != nullptr ? always->source().string() + ": " + always->describe() : std::string{},
+                        lora->source().string() + ": " + lora->describe() +
+                            (instance->model->loop() != nullptr ? "; on every visit of its layers, before the loop's updates" : ""),
+                        instance->parameters.lora_bytes());
     }
     // The chat template's tokens that open and end a user message, and <tool_response>, which marks Flash-Next's tool
     // results (rendered as user messages; models/ablate/turns.h): --dynamic-ablation's gate reads the user messages'
@@ -1739,7 +1740,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         summary.loop_adapter = loop->source.string() + ": " + loop->describe();
     }
     if (const auto* lora = instance->model->lora()) {
-        summary.lora_adapter = lora->source().string() + ": " + lora->describe();
+        const auto* always = instance->model->always_lora();
+        name_adapters(options, always != nullptr ? always->source().string() + ": " + always->describe() : std::string{}, lora->source().string() + ": " + lora->describe(), summary);
     }
     fill_load_stats(summary, stats, reused, start, instance->model->draft_storage_stats());
     summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul"};

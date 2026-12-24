@@ -589,6 +589,9 @@ std::string format_server_start_json(
                                                           {"lora_adapter", load.lora_adapter.empty()
                                                                                ? Json(nullptr)
                                                                                : Json(load.lora_adapter)},
+                                                          {"dynamic_lora_adapter", load.dynamic_lora_adapter.empty()
+                                                                                       ? Json(nullptr)
+                                                                                       : Json(load.dynamic_lora_adapter)},
                                                           {"loop_adapter", load.loop_adapter.empty()
                                                                                ? Json(nullptr)
                                                                                : Json(load.loop_adapter)},

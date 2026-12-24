@@ -3,6 +3,7 @@
 #include "artifact/views.h"
 #include "core/temporary_switches.h"
 #include "infernix/ops/vision_rope.h"
+#include "models/lora_pair.h"
 #include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
 #include "runtime/expert_offload/expert_bank.h"
 
@@ -43,12 +44,12 @@ std::size_t TrunkPlan::constant_bytes() const {
 }
 
 std::size_t TrunkPlan::device_bytes() const {
-    return direct.device_capacity_bytes + converted.bytes + packed_bytes + constant_bytes() + lora.bytes + cut_bytes();
+    return direct.device_capacity_bytes + converted.bytes + packed_bytes + constant_bytes() + lora_bytes() + cut_bytes();
 }
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options) {
     const auto& [lossless, reference, a8, a4_prompt, vision, stream_experts, draft, indexed, screen,
-                 target_screen, lora_path, ablate_path, dynamic_lora] = options;
+                 target_screen, lora_path, ablate_path, gated_lora_path] = options;
     if (a4_prompt && (lossless || a8)) { throw std::invalid_argument("invalid Mistral 5 A4 combination"); }
     if (a8 && lossless) { throw std::invalid_argument("native A8 and lossless execution are exclusive"); }
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
@@ -115,9 +116,12 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
         if (lossless) { throw std::invalid_argument("Mistral 5 exact arithmetic takes text only"); }
         plan.vision = bind_vision(binder, cfg, *vision != VisionOffload::Off);
     }
-    plan.lora = bind_lora(cfg, plan.layers, lora_path, lossless);
-    if (dynamic_lora) {
-        if (!plan.lora.adapter || lossless) { throw std::invalid_argument("Nano conditional LoRA requires native execution and an adapter"); }
+    BoundLoras<LoraBinding> bound = bind_loras(lora_path, gated_lora_path, lora_parts(lossless), [&cfg](const std::string& module) { return lora_key(cfg, module); },
+                                               [&](auto adapter) { return bind_lora(cfg, plan.layers, std::move(adapter), lossless); });
+    if (bound.lora) { plan.lora = std::move(*bound.lora); }
+    if (bound.always) { plan.always_lora = std::move(*bound.always); }
+    if (!gated_lora_path.empty()) {
+        if (lossless) { throw std::invalid_argument("Nano conditional LoRA requires native execution"); }
         plan.ablate = bind_gate(ablate_path, static_cast<std::uint32_t>(cfg.blocks.size()), cfg.hidden);
     } else if (!ablate_path.empty()) {
         if (lossless) { throw std::invalid_argument("Mistral 5 ablation requires native execution"); }
@@ -242,6 +246,8 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     std::vector<artifact::ObjectHandle> banks;
     std::vector<std::uint64_t> strides;
     trunk.lora = prepare_lora(plan.lora, plan.layers.size(), device != nullptr);
+    trunk.always_lora = prepare_lora(plan.always_lora, plan.layers.size(), device != nullptr);
+    for (LoraLayer& layer : trunk.always_lora.layers) { layer.always_only = true; }
     trunk.dynamic_lora = plan.ablate && plan.ablate->gate_only();
     if (device && plan.ablate) {
         trunk.ablate = prepare_ablate(&*plan.ablate, static_cast<std::uint32_t>(plan.layers.size()), trunk.config.hidden);

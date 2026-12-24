@@ -1,5 +1,7 @@
 #include "models/qwen4/lora.h"
 
+#include "models/lora_pair.h"
+
 #include "artifact/schema.h"
 #include "infernix/ops/lora.h"
 
@@ -39,8 +41,18 @@ constexpr const char* kAdapted =
 
 } // namespace
 
+artifact::PeftParts lora_parts(const TextConfig& text) noexcept { return {.experts = !text.lossless, .embedding = !text.lossless, .whole = !text.lossless}; }
+
+std::string lora_key(const std::string& module) {
+    std::string key = lora_module_key(module);
+    return key.find("hyper_connection") == std::string::npos ? key : std::string{}; // merged into the mixes' matrices
+}
+
 LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text, bool looped) {
-    auto adapter = std::make_shared<const artifact::PeftLoraAdapter>(path, artifact::PeftParts{.experts = !text.lossless, .embedding = !text.lossless, .whole = !text.lossless});
+    return bind_lora(std::make_shared<const artifact::PeftLoraAdapter>(path, lora_parts(text)), text, looped);
+}
+
+LoraBinding bind_lora(std::shared_ptr<const artifact::PeftLoraAdapter> adapter, const TextConfig& text, bool looped) {
     if (text.loops()) { throw std::logic_error("Qwen4 LoRA: bind the adapter to the stored layers, before the loop"); }
     LoraBinding binding;
     binding.lossless = text.lossless;

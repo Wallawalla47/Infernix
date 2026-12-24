@@ -24,6 +24,7 @@ struct LoraGroup {
     const void* a = nullptr;
     int k = 0, rank = 0, count = 0;
     std::array<LoraTerm, 4> terms{};
+    ops::LoraAlwaysRows always{}; // of a joined adapter (ops::LoraShrinkWeight::always)
 };
 
 struct LoraLayer {
@@ -34,6 +35,7 @@ struct LoraLayer {
     LoraGroup router;
     ops::ExpertLoraFactors experts{};
     ops::LoraLaneMask lanes{}; // set only in the call-local view for a mixed decode batch
+    bool always_only = false;  // ops::ExpertLoraHook::always_only
 };
 
 // Term scratch follows the base projection's transient workspace.

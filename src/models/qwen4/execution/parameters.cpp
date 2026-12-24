@@ -887,15 +887,16 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool parent_q8) : model(
         ablate = prepare_ablate(source.ablate(), c.num_hidden_layers, c.hidden_size); // nullopt without --ablate
     }
     // A --lora adapter's updates name the stored layers: set before the loop copies each stored layer to its visits.
-    prepare_lora();
+    if (const LoraBinding* always = model.always_lora()) { prepare_lora(*always, always_lora_, true); }
+    if (const LoraBinding* lora = model.lora()) { prepare_lora(*lora, lora_, false); }
     merge_lora_matrices();
     // Last: every step above reads each stored layer once (the repacks rewrite weights in place).
     prepare_loop();
 }
 
-void Parameters::prepare_lora() {
-    const LoraBinding* binding = model.lora();
-    if (binding == nullptr) { return; }
+// `always`: the --lora adapter alone beside --dynamic-lora's set, which is prepared after it and points to its layers.
+void Parameters::prepare_lora(const LoraBinding& bound, LoraSet& set, bool always) {
+    const LoraBinding* const binding = &bound;
     const TextConfig& c = model.config().text;
     if (layers.size() != binding->layers.size()) {
         throw std::logic_error("--lora: the adapter is bound to " + std::to_string(binding->layers.size()) +
@@ -940,9 +941,9 @@ void Parameters::prepare_lora() {
     if (size != binding->device_bytes()) {
         throw std::logic_error("--lora: the factors' device layout differs from the bytes the plan counted");
     }
-    lora_storage_ = DeviceBuffer(size);
-    lora_storage_.fill(0);
-    auto* base = static_cast<std::uint8_t*>(lora_storage_.p);
+    set.storage = DeviceBuffer(size);
+    set.storage.fill(0);
+    auto* base = static_cast<std::uint8_t*>(set.storage.p);
     // The q_proj modules, whose B rows go from Hugging Face's per-head order to the converter's parents.
     std::vector<bool> query(modules.size(), false);
     for (const LoraLayer& l : binding->layers) {
@@ -972,7 +973,7 @@ void Parameters::prepare_lora() {
             // A's rows r.. R stay zero (the buffer is zeroed): its r rows' planes are contiguous.
             std::vector<std::uint16_t> planes;
             if (!ops::lossless_lora_split3(a.data(), r, static_cast<std::int64_t>(m.in), planes)) { refuse("lora_A"); }
-            lora_storage_.copy_from_host(planes.data(), planes.size() * sizeof(std::uint16_t), placed[i].a);
+            set.storage.copy_from_host(planes.data(), planes.size() * sizeof(std::uint16_t), placed[i].a);
             std::vector<std::uint16_t> check;
             if (!ops::lossless_lora_split3(b.data(), static_cast<std::int64_t>(m.out), r, check)) { refuse("lora_B"); }
             std::vector<float> padded(std::size_t(m.out) * R, 0.0F);
@@ -980,36 +981,38 @@ void Parameters::prepare_lora() {
                 std::copy_n(b.begin() + static_cast<std::ptrdiff_t>(n * r), r,
                             padded.begin() + static_cast<std::ptrdiff_t>(n * R));
             }
-            lora_storage_.copy_from_host(padded.data(), padded.size() * sizeof(float), placed[i].b);
+            set.storage.copy_from_host(padded.data(), padded.size() * sizeof(float), placed[i].b);
         }
     } else {
-        lora_sites_.clear();
-        lora_sites_.reserve(sites.size()); // the updates point into it
+        set.sites.clear();
+        set.sites.reserve(sites.size()); // the updates point into it
         for (const LoraSiteLayout& s : sites) {
             const std::uint32_t R = s.rank;
-            lora_sites_.push_back(LoraSite{
+            set.sites.push_back(LoraSite{
                 .a    = {.a    = base + s.a_offset,
                          .rows = static_cast<std::int32_t>(s.modules.size() * R),
                          .k    = static_cast<std::int32_t>(s.in)},
                 .rank = static_cast<std::int32_t>(R)});
+            set.sites.back().a.always.module_rows = static_cast<std::int32_t>(R);
             for (std::size_t j = 0; j < s.modules.size(); ++j) {
                 const std::size_t i               = s.modules[j];
                 const artifact::PeftLoraModule& m = modules[i];
+                set.sites.back().a.always.always[j] = static_cast<std::int32_t>(m.always);
                 auto [a, b]                       = factors(i);
                 // A's rank rows from row j R of the stack (its rows to (j + 1) R stay zero), each s.in wide: zeros past the module's own width.
                 std::vector<std::uint16_t> stage(std::size_t(m.rank) * s.in, 0);
                 for (std::size_t e = 0; e < a.size(); ++e) { stage[e / m.in * s.in + e % m.in] = bf16_rn(a[e]); }
-                lora_storage_.copy_from_host(stage.data(), stage.size() * sizeof(std::uint16_t),
+                set.storage.copy_from_host(stage.data(), stage.size() * sizeof(std::uint16_t),
                                              s.a_offset + j * R * s.in * sizeof(std::uint16_t));
                 stage.assign(std::size_t(m.out) * R, 0);
                 for (std::uint64_t n = 0; n < m.out; ++n) {
                     for (std::uint32_t k = 0; k < m.rank; ++k) { stage[n * R + k] = bf16_rn(b[n * m.rank + k]); }
                 }
-                lora_storage_.copy_from_host(stage.data(), stage.size() * sizeof(std::uint16_t), s.b_offsets[j]);
+                set.storage.copy_from_host(stage.data(), stage.size() * sizeof(std::uint16_t), s.b_offsets[j]);
                 placed[i] = {.b          = s.b_offsets[j],
                              .rank       = R,
                              .u_offset   = static_cast<std::int32_t>(j * R),
-                             .site       = &lora_sites_.back(),
+                             .site       = &set.sites.back(),
                              .parent_row = static_cast<std::int32_t>(s.parent_rows[j])};
             }
         }
@@ -1034,25 +1037,26 @@ void Parameters::prepare_lora() {
     };
     const std::uint64_t QW = c.attention.query_width(), IQ = std::uint64_t(c.qsa.index_heads) * c.qsa.index_head_dim;
     if (binding->tokens) {
-        binding->tokens->upload([&](std::uint64_t at, const void* data, std::size_t bytes) { lora_storage_.copy_from_host(data, bytes, tokens_at + at); });
-        head_lora      = binding->tokens->head(base + tokens_at);
-        embedding_lora = binding->tokens->embedding(base + tokens_at);
+        binding->tokens->upload([&](std::uint64_t at, const void* data, std::size_t bytes) { set.storage.copy_from_host(data, bytes, tokens_at + at); });
+        (always ? always_head_lora : head_lora)           = binding->tokens->head(base + tokens_at);
+        (always ? always_embedding_lora : embedding_lora) = binding->tokens->embedding(base + tokens_at);
     }
     if (binding->experts) {
-        binding->experts->upload([&](std::uint64_t at, const void* data, std::size_t bytes) { lora_storage_.copy_from_host(data, bytes, experts_at + at); });
+        binding->experts->upload([&](std::uint64_t at, const void* data, std::size_t bytes) { set.storage.copy_from_host(data, bytes, experts_at + at); });
         for (std::size_t layer = 0; layer < layers.size(); ++layer) {
             if (!binding->experts->adapts(layer)) { continue; }
             MoeParameters& moe   = layers[layer].moe;
-            moe.expert_lora      = binding->experts->device(layer, base + experts_at);
-            moe.shared_bank_lora = binding->experts->device_shared(layer, base + experts_at);
-            if (moe.shared_bank_lora.present() && moe.shared_bank == nullptr) { throw std::logic_error("--lora: a shared expert bank's terms on a dense shared expert"); }
+            (always ? moe.always_expert_lora : moe.expert_lora) = binding->experts->device(layer, base + experts_at);
+            const ops::ExpertLoraFactors shared                 = binding->experts->device_shared(layer, base + experts_at);
+            (always ? moe.always_shared_bank_lora : moe.shared_bank_lora) = shared;
+            if (shared.present() && moe.shared_bank == nullptr) { throw std::logic_error("--lora: a shared expert bank's terms on a dense shared expert"); }
         }
     }
-    lora_layers_.assign(layers.size(), LowRankUpdates{});
+    set.layers.assign(layers.size(), LowRankUpdates{});
     for (std::size_t layer = 0; layer < layers.size(); ++layer) {
         const LoraLayer& l = binding->layers[layer];
         if (!l.any()) { continue; }
-        LowRankUpdates& u = lora_layers_[layer];
+        LowRankUpdates& u = set.layers[layer];
         const auto set = [&](const std::optional<std::size_t>& module, std::optional<LowRankUpdate>& into) {
             if (module) { into = update(*module); }
         };
@@ -1079,6 +1083,8 @@ void Parameters::prepare_lora() {
         set(l.router, u.router);
         set(l.ple_key, u.ple_key);
         set(l.ple_value, u.ple_value);
+        if (always) { continue; } // the joined set has every module of this one
+        if (!always_lora_.layers.empty() && model.always_lora()->layers[layer].any()) { u.always = &always_lora_.layers[layer]; }
         BlockParameters& block = layers[layer];
         if (u.ple_key || u.ple_value) { block.ple.value().lora = &u; }
         if (auto* attention = std::get_if<AttentionParameters>(&block.mixer)) {
@@ -1097,7 +1103,7 @@ void Parameters::prepare_lora() {
 }
 
 void Parameters::merge_lora_matrices() {
-    const LoraBinding* binding = model.lora();
+    const LoraBinding* binding = model.always_lora() != nullptr ? model.always_lora() : model.lora(); // a gated adapter has none (require_gateable)
     if (binding == nullptr || !binding->rewrites()) { return; }
     const auto& modules  = binding->adapter->modules();
     const auto aligned   = [](std::size_t bytes) { return (bytes + 255) / 256 * 256; };
@@ -1353,7 +1359,7 @@ void Parameters::prepare_loop() {
             moe.shared_up      = rg16(found->second[1], I, H, multipliers[1]);
             moe.shared_down    = rg16(record + 2 * plane, H, I, multipliers[2]);
             moe.shared_bank    = nullptr;
-            moe.shared_bank_lora = {}; // MoeParameters::lora has them
+            moe.shared_bank_lora = moe.always_shared_bank_lora = {}; // MoeParameters::lora has them
         }
     }
     this->loop = std::move(out);

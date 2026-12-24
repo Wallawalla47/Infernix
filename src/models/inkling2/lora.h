@@ -87,6 +87,10 @@ struct LoraBinding {
 
 // Reads `path` against the text configuration. Refuses, naming the module and why: anything but the projections above
 // or the routed experts, the router, the output head and the token embedding (vision and the drafter are not adapted), a shape that is not this model's, and a rank above ops::kLoraMaxRank.
+[[nodiscard]] LoraBinding bind_lora(std::shared_ptr<const artifact::PeftLoraAdapter> adapter, const TextConfig& text);
 [[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text);
+inline constexpr artifact::PeftParts kLoraParts{.experts = true, .embedding = true};
+// models/lora_pair.h's, with the original checkpoint's name of o_proj.linear.
+[[nodiscard]] std::string lora_key(const std::string& module);
 
 } // namespace infernix::models::inkling2

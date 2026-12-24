@@ -5,7 +5,8 @@
 
 namespace infernix::product {
 
-// Keep the two conditional inputs separate until all flags (including explicit "off") have been read.
+// --dynamic-lora PATH with --ablation-gate FILE, kept apart until every flag (an explicit "off" included) has been read. --lora may stand beside them: its adapter
+// runs in every request; so may a loop adapter.
 struct DynamicLoraOptions {
     std::string adapter;
     std::string gate;
@@ -17,15 +18,12 @@ struct DynamicLoraOptions {
         if (adapter.empty() || gate.empty()) {
             throw std::invalid_argument("--dynamic-lora PATH and --ablation-gate FILE must be given together");
         }
-        if (!options.lora_path.empty() || !options.ablate_sidecar_path.empty() || explicit_cut_mode ||
-            !options.loop_adapter_path.empty()) {
-            throw std::invalid_argument("--dynamic-lora conflicts with --lora, --ablate, --dynamic-ablation, "
-                                        "--loop-adapter");
+        if (!options.ablate_sidecar_path.empty() || explicit_cut_mode) {
+            throw std::invalid_argument("--dynamic-lora conflicts with --ablate and --dynamic-ablation");
         }
-        options.lora_path = adapter;
+        options.dynamic_lora_path = adapter;
         options.ablate_sidecar_path = gate;
         options.dynamic_ablation = true;
-        options.dynamic_lora = true;
     }
 };
 

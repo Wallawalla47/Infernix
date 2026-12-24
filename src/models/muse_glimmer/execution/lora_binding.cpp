@@ -21,8 +21,12 @@ std::string base_named(const artifact::PeftLoraAdapter& adapter) {
 } // namespace
 
 LoraBinding bind_lora(const std::filesystem::path& path, bool lossless) {
+    return bind_lora(std::make_shared<const artifact::PeftLoraAdapter>(path, lora_parts(lossless)), lossless);
+}
+
+LoraBinding bind_lora(std::shared_ptr<const artifact::PeftLoraAdapter> source, bool lossless) {
     LoraBinding binding;
-    binding.adapter     = std::make_shared<const artifact::PeftLoraAdapter>(path, artifact::PeftParts{.embedding = !lossless});
+    binding.adapter     = std::move(source);
     const auto& adapter = *binding.adapter;
     // The checkpoint's paths, or a text-only export's.
     static const std::regex kModule(R"(^model\.(language_model\.)?layers\.(\d+)\.(.+)$)");
@@ -85,11 +89,22 @@ std::uint32_t LoraBinding::site_rank(std::uint32_t layer, LoraSite site) const {
     return largest;
 }
 
+bool LoraBinding::always_alone(std::uint32_t layer, LoraSite site) const {
+    bool any = false;
+    for (std::size_t p = 0; p < kLoraProjections.size(); ++p) {
+        if (kLoraProjections[p].site != site || !layers[layer][p]) { continue; }
+        const artifact::PeftLoraModule& m = adapter->modules()[*layers[layer][p]];
+        if (m.always != m.rank) { return false; }
+        any = true;
+    }
+    return any;
+}
+
 std::size_t LoraBinding::device_bytes() const {
     std::size_t bytes = region(std::size_t{4} * rank * LoraTerms::kColumns * 2);
     for (std::uint32_t l = 0; l < kTargetLayers; ++l) {
         for (std::size_t p = 0; p < kLoraProjections.size(); ++p) {
-            if (!layers[l][p]) { continue; }
+            if (!layers[l][p] || always_alone(l, kLoraProjections[p].site)) { continue; }
             const std::size_t r = site_rank(l, kLoraProjections[p].site);
             bytes += r * kLoraProjections[p].in * 2; // a site's rows of A are one block, aligned as a whole
             bytes += region(r * kLoraProjections[p].out * 2) + kAlignment;

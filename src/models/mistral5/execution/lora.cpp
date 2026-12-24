@@ -42,7 +42,7 @@ void add_lora(const LoraGroup& g, const Tensor& x, Tensor& y, bool lossless, Wor
         }
         return;
     }
-    ops::lora_shrink(x, {g.a, rows, g.k, lanes}, u, stream);
+    ops::lora_shrink(x, {g.a, rows, g.k, lanes, g.always}, u, stream);
     ops::LoraTermArgs args{};
     args.columns = columns;
     args.rank = g.rank;

@@ -113,6 +113,8 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--media-preprocess-threads", "2"},
     {"--ablate", "sidecar.safetensors", "--dynamic-ablation", "on"},
     {"--dynamic-lora", "adapter", "--ablation-gate", "gate.safetensors"},
+    {"--dynamic-lora", "adapter", "--ablation-gate", "gate.safetensors", "--lora", "always"},
+    {"--dynamic-lora", "adapter", "--ablation-gate", "gate.safetensors", "--lora", "always", "--loop-adapter", "loop.safetensors"},
     {"--a8-activations"},
     {"--chat-template", "template.jinja"},
     {"--host-context-mib", "1024"},

@@ -81,12 +81,24 @@ std::pair<const Block*, std::string_view> logical_block(const TextConfig& cfg, s
 
 } // namespace
 
-LoraBinding bind_lora(const TextConfig& cfg, std::span<const LayerBinding> layers,
-                      const std::filesystem::path& path, bool lossless) {
+artifact::PeftParts lora_parts(bool lossless) noexcept { return {.experts = !lossless, .embedding = !lossless}; }
+
+std::string lora_key(const TextConfig& cfg, const std::string& module) {
+    if (TokenLora::names_head(module)) { return "lm_head"; }
+    if (const auto [block, leaf] = logical_block(cfg, module); block != nullptr) {
+        if (std::string known = checkpoint_name(*block, leaf); !known.empty()) { return known; }
+    }
+    return module;
+}
+
+LoraBinding bind_lora(const TextConfig& cfg, std::span<const LayerBinding> layers, const std::filesystem::path& path, bool lossless) {
+    return path.empty() ? LoraBinding{} : bind_lora(cfg, layers, std::make_shared<const artifact::PeftLoraAdapter>(path, lora_parts(lossless)), lossless);
+}
+
+LoraBinding bind_lora(const TextConfig& cfg, std::span<const LayerBinding> layers, std::shared_ptr<const artifact::PeftLoraAdapter> adapter, bool lossless) {
     LoraBinding binding;
-    if (path.empty()) { return binding; }
     binding.lossless = lossless;
-    binding.adapter = std::make_shared<artifact::PeftLoraAdapter>(path, artifact::PeftParts{.experts = !lossless, .embedding = !lossless});
+    binding.adapter = std::move(adapter);
     const auto& modules = binding.adapter->modules();
     std::unordered_map<std::string, std::size_t> remaining;
     std::optional<std::size_t> head;
@@ -97,11 +109,7 @@ LoraBinding bind_lora(const TextConfig& cfg, std::span<const LayerBinding> layer
             continue;
         }
         // The consolidated weights count positions in hybrid_layer_pattern, which a dense FFN also takes; the exports count blocks.
-        std::string name = m.module;
-        if (const auto [block, leaf] = logical_block(cfg, m.module); block != nullptr) {
-            if (std::string known = checkpoint_name(*block, leaf); !known.empty()) { name = std::move(known); }
-        }
-        if (!remaining.emplace(name, i).second || !m.rank || m.rank > ops::kLoraMaxRank) {
+        if (!remaining.emplace(lora_key(cfg, m.module), i).second || !m.rank || m.rank > ops::kLoraMaxRank) {
             throw std::invalid_argument("Mistral 5 LoRA requires unique modules of rank 1..128: " + m.module);
         }
     }
@@ -240,6 +248,8 @@ LoraParameters prepare_lora(const LoraBinding& binding, std::size_t blocks, bool
             term.first = part.first;
             term.rows = static_cast<int>(m.out);
             term.scale = m.scale;
+            group.always.module_rows = group.rank;
+            group.always.always[i] = static_cast<int>(m.always);
             if (!upload) { continue; }
             term.b = base + part.b;
             const auto& file = binding.adapter->file();

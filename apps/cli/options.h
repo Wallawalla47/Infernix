@@ -24,7 +24,7 @@ struct Options {
     std::uint32_t loop_default_passes = 0;   // --loop-default-passes: EngineOptions::loop_default_passes
     bool loop_prompt_split            = false; // --loop-prompt-split: EngineOptions::loop_prompt_split
     std::filesystem::path ablate_sidecar_path; // --ablate: EngineOptions::ablate_sidecar_path
-    bool dynamic_lora = false;
+    std::filesystem::path dynamic_lora_path; // --dynamic-lora: EngineOptions::dynamic_lora_path
     bool dynamic_ablation = false;             // --dynamic-ablation on: EngineOptions::dynamic_ablation
     std::filesystem::path chat_template_path;
     std::filesystem::path ngram_volume_path;

@@ -137,6 +137,62 @@ std::filesystem::path conditional_adapter(bool controls) {
     return folder;
 }
 
+// An adapter for every request beside conditional_adapter(false), and both written as one adapter: every scale is 1, so a projection they share has the ranks of one
+// after those of the other.
+struct AlwaysOn {
+    std::filesystem::path own, both;
+};
+
+AlwaysOn always_on_adapter() {
+    namespace sw = infernix::test::safetensors_writer;
+    struct Site {
+        const char* name;
+        std::uint64_t in, out;
+        int gated; // conditional_adapter's seed of its lora_A, 0 where it leaves the projection alone
+        bool own;
+    };
+    const Site sites[] = {{"0.linear_attn.in_proj_z", kHidden, 6144, 11, true}, {"0.linear_attn.out_proj", 6144, kHidden, 13, false}, {"1.mlp.up_proj", kHidden, 17408, 0, true},
+                          {"3.self_attn.q_proj", kHidden, 12288, 15, true},    {"3.self_attn.o_proj", 6144, kHidden, 17, true},       {"3.self_attn.v_proj", kHidden, 1024, 0, true},
+                          {"3.mlp.gate_proj", kHidden, 17408, 19, false},      {"3.mlp.down_proj", 17408, kHidden, 21, true}};
+    std::vector<sw::TensorSpec> own, both;
+    nlohmann::json ranks = nlohmann::json::object();
+    int seed             = 101;
+    const auto values    = [](std::uint64_t count, int from) {
+        auto v = sw::pattern(count, from);
+        for (auto& x : v) { x *= 0.02F; }
+        return v;
+    };
+    for (const Site& s : sites) {
+        const std::string path = std::string("model.language_model.layers.") + s.name, prefix = "base_model.model." + path;
+        std::vector<std::vector<float>> a, b; // four ranks each, the always-on adapter's first
+        if (s.own) {
+            a.push_back(values(4 * s.in, seed++)), b.push_back(values(4 * s.out, seed++));
+            own.push_back({prefix + ".lora_A.weight", "F32", {4, s.in}, a[0]});
+            own.push_back({prefix + ".lora_B.weight", "F32", {s.out, 4}, b[0]});
+        }
+        if (s.gated != 0) { a.push_back(values(4 * s.in, s.gated)), b.push_back(values(4 * s.out, s.gated + 1)); }
+        const std::uint64_t rank = 4 * a.size();
+        std::vector<float> rows, columns(s.out * rank);
+        for (std::size_t p = 0; p < a.size(); ++p) {
+            rows.insert(rows.end(), a[p].begin(), a[p].end());
+            for (std::uint64_t n = 0; n < s.out; ++n) { std::copy_n(b[p].begin() + static_cast<std::ptrdiff_t>(4 * n), 4, columns.begin() + static_cast<std::ptrdiff_t>(n * rank + 4 * p)); }
+        }
+        both.push_back({prefix + ".lora_A.weight", "F32", {rank, s.in}, std::move(rows)});
+        both.push_back({prefix + ".lora_B.weight", "F32", {s.out, rank}, std::move(columns)});
+        ranks[path] = rank;
+    }
+    const AlwaysOn out{g_dir / "always", g_dir / "both"};
+    for (const auto& [folder, tensors, config] : {std::tuple{out.own, &own, nlohmann::json{{"r", 4}, {"lora_alpha", 4}}},
+                                                  std::tuple{out.both, &both, nlohmann::json{{"r", 4}, {"lora_alpha", 4}, {"rank_pattern", ranks}, {"alpha_pattern", ranks}}}}) {
+        nlohmann::json all = config;
+        all.update({{"peft_type", "LORA"}, {"bias", "none"}});
+        std::filesystem::create_directories(folder);
+        sw::write(folder / "adapter_model.safetensors", *tensors);
+        sw::write_json(folder / "adapter_config.json", all);
+    }
+    return out;
+}
+
 std::filesystem::path write_sidecar() {
     namespace sw = infernix::test::safetensors_writer;
     g_dir = std::filesystem::temp_directory_path() / "infernix_qwen3_5_dynamic_ablation_real";
@@ -462,8 +518,7 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
         {
             // An adapter on the two controls: refused on the reproducible route, naming them, and run on the default one.
             auto options         = engine_options(artifact, sidecar, true, 1);
-            options.dynamic_lora = true;
-            options.lora_path    = conditional_adapter(true);
+            options.dynamic_lora_path = conditional_adapter(true);
             std::string why;
             try {
                 infernix::Engine engine(options, infernix::test::engine_host());
@@ -493,8 +548,7 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
                 always_on = budgeted(engine);
             }
             auto options         = engine_options(artifact, g_dir / "every.safetensors", true, 1);
-            options.dynamic_lora = true;
-            options.lora_path    = adapter;
+            options.dynamic_lora_path = adapter;
             infernix::Engine engine(options, infernix::test::engine_host());
             selected = budgeted(engine);
             check(selected.gate && selected.gate->cut && same(selected, always_on),
@@ -508,8 +562,7 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
                 options.fast_paths           = true;
                 options.fast_path_candidates = {infernix::FastPath::PrefillGroups};
                 options.prefill_chunk        = 0;
-                options.lora_path            = lora;
-                options.dynamic_lora         = dynamic;
+                (dynamic ? options.dynamic_lora_path : options.lora_path) = lora;
                 infernix::Engine engine(options, infernix::test::engine_host());
                 if (dynamic) { // the decision table knows both turns, so nothing is left to probe and the prompts may join
                     (void)run(engine, short_prompt(true));
@@ -548,8 +601,7 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             }
             check(adapted.readout != plain["conv off"].readout, "positive control: LoRA changes first-token scores");
             auto options = engine_options(artifact, sidecar, true, 2);
-            options.dynamic_lora = true;
-            options.lora_path = adapter;
+            options.dynamic_lora_path = adapter;
             infernix::Engine engine(options, infernix::test::engine_host());
             const Outcome first = run(engine, single(false));
             check(first.gate && first.gate->cut && first.gate->stock_prefill_tokens > 0 &&
@@ -567,6 +619,38 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             check(reused.gate && !reused.gate->cut && same(reused, plain["single on"]),
                   "lane reuse clears conditional LoRA");
             if (reused.gate) { lora_stock_score = reused.gate->score; }
+        }
+        // --lora beside --dynamic-lora, and with INFERNIX_TEST_LOOP_ADAPTER both beside that loop adapter: a request the gate leaves alone keeps the bits of an engine
+        // with --lora alone, and a selected one has those of an engine whose one adapter is both.
+        const AlwaysOn always_on = always_on_adapter();
+        std::vector<std::filesystem::path> loops{{}};
+        if (const char* path = std::getenv("INFERNIX_TEST_LOOP_ADAPTER"); path != nullptr && *path) { loops.emplace_back(path); }
+        for (const std::filesystem::path& loop : loops) {
+            const std::string at = loop.empty() ? "both adapters: " : "both adapters and a loop: ";
+            const auto start     = [&](std::uint32_t lanes, const std::filesystem::path& lora, bool gated) {
+                auto options              = engine_options(artifact, gated ? sidecar : std::filesystem::path{}, gated, lanes);
+                options.lora_path         = lora;
+                options.loop_adapter_path = loop;
+                if (gated) { options.dynamic_lora_path = conditional_adapter(false); }
+                return options;
+            };
+            Outcome left, chosen;
+            {
+                infernix::Engine engine(start(1, always_on.own, false), infernix::test::engine_host());
+                left = run(engine, conversation(true), kPairDecode);
+            }
+            {
+                infernix::Engine engine(start(1, always_on.both, false), infernix::test::engine_host());
+                chosen = run(engine, conversation(false), kPairDecode);
+            }
+            check(left.readout != plain["conv on"].readout, at + "positive control: the always-on adapter changes first-token scores");
+            infernix::Engine engine(start(2, always_on.own, true), infernix::test::engine_host());
+            const Pair pair = run_pair(engine);
+            check(pair.shared > 0 && pair.off.gate && pair.off.gate->cut && pair.on.gate && !pair.on.gate->cut, at + "a selected and an unselected request share decode rounds");
+            check(same(pair.on, left), at + "a request the gate leaves alone keeps the bits of --lora alone");
+            if (const char* named = std::getenv("INFERNIX_DYNAMIC_LORA"); named == nullptr || *named == 0) {
+                check(same(pair.off, chosen), at + "a selected request has the bits of both adapters written as one");
+            }
         }
 
         Outcome stock_single;
@@ -839,8 +923,7 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
                     adapted = run(engine, conversation(false), kPairDecode);
                 }
                 auto options = engine_options(artifact, sidecar, true, 2, drafter);
-                options.dynamic_lora = true;
-                options.lora_path = adapter;
+                options.dynamic_lora_path = adapter;
                 infernix::Engine engine(options, infernix::test::engine_host());
                 const auto pair = run_pair(engine);
                 check(pair.shared && engine.runtime_stats().speculative_draft_tokens > 0 &&

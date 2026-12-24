@@ -83,6 +83,8 @@ struct LowRankUpdates {
     std::optional<LowRankUpdate> query, query_gate, key, value, index_query, index_key, output;
     std::optional<LowRankUpdate> router, shared_score, shared_gate, shared_up, shared_down;
     std::optional<LowRankUpdate> ple_key, ple_value;
+    // Under --dynamic-lora beside --lora: the layer's updates of the --lora adapter alone; null: none.
+    const LowRankUpdates* always = nullptr;
 
     [[nodiscard]] bool gdn_input() const noexcept { return gdn_qkv || gdn_z || gdn_a || gdn_b; }
     [[nodiscard]] bool attention_input() const noexcept {
@@ -156,6 +158,7 @@ struct MoeParameters {
     // --lora: the routed experts' factors in device memory (none: not present()).
     ops::ExpertLoraFactors expert_lora{};
     ops::ExpertLoraFactors shared_bank_lora{}; // with shared_bank: its own
+    ops::ExpertLoraFactors always_expert_lora{}, always_shared_bank_lora{}; // LowRankUpdates::always
 };
 
 struct PleParameters {
@@ -249,6 +252,8 @@ public:
     const Model& model;
     HeadLora head_lora;           // --lora on the output head and the token embedding; nothing without
     EmbeddingLora embedding_lora;
+    HeadLora always_head_lora;    // LowRankUpdates::always
+    EmbeddingLora always_embedding_lora;
     Weight token_embedding; // BF16 (packed at load or not; or a GGUF import's IQ4_XS) rows in pinned host memory, read zero-copy
     Tensor output_head; // BF16 [H, V]: one vocabulary row per column (FP32 logits)
     // Recipe B's 8-bit head (q8_g32_fp16 [V, H], FP32 logits), a GGUF import's head (ggml blocks, FP32
@@ -280,7 +285,7 @@ public:
     // The device bytes beside the weights' arena the sidecar's direction takes (MemorySummary::adapter_bytes).
     [[nodiscard]] std::uint64_t ablate_bytes() const noexcept { return ablate ? ablate->direction.bytes : 0; }
     // The device bytes beside the weights' arena a --lora adapter's factors take (LoraBinding::device_bytes).
-    [[nodiscard]] std::uint64_t lora_bytes() const noexcept { return lora_storage_.bytes + merged_storage_.bytes; }
+    [[nodiscard]] std::uint64_t lora_bytes() const noexcept { return lora_.storage.bytes + always_lora_.storage.bytes + merged_storage_.bytes; }
     // The device bytes Parameters allocated itself beside the weights' arena (the derived scalars, the parent copies, the
     // fitted head screen, the sidecar's direction, the loop's and the adapter's operands): what the start checks landed
     // in device memory after the weights' own check (RX-1223). A lower bound: a buffer it does not name is not counted.
@@ -311,12 +316,14 @@ private:
     DeviceBuffer loop_shared_;  // LoopAdapter::shared_split_layers' gate and up planes
     // --lora: the adapter's factors (LoraBinding::device_bytes' layout: the sites' BF16 factors, or the lossless route's
     // planes and FP32 B), the fast routes' sites, and each stored layer's updates, which the layers' mixer and MoE
-    // parameters point to (their `lora`). Sized once (the pointers stay valid).
-    DeviceBuffer lora_storage_;
-    std::vector<LoraSite> lora_sites_;
-    std::vector<LowRankUpdates> lora_layers_;
+    // parameters point to (their `lora`, and its `always`). Sized once (the pointers stay valid).
+    struct LoraSet {
+        DeviceBuffer storage;
+        std::vector<LoraSite> sites;
+        std::vector<LowRankUpdates> layers;
+    } lora_, always_lora_; // Model::lora, Model::always_lora
 
-    void prepare_lora();
+    void prepare_lora(const LoraBinding& binding, LoraSet& set, bool always);
     void prepare_loop();
 };
 

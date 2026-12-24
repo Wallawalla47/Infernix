@@ -223,7 +223,8 @@ void offloaded_moe(const Tensor& hidden, const OffloadedMoeParameters& p, Tensor
                             .entries = expert_lora.entries(K, T),
                             .inter   = source.shape.intermediate,
                             .lanes   = p.lora.lanes,
-                            .experts = p.lora.experts.present()};
+                            .experts = p.lora.experts.present(),
+                            .always_only = p.lora.always_only};
         source.lora_call = &expert_lora;
     }
 

@@ -724,6 +724,13 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
         const auto scale           = [&](const std::optional<std::size_t>& m) {
             return m ? binding.module(*m).scale : 0.0F;
         };
+        // A site's always-on rows (PeftLoraModule::always): each module's, at its U offset (negative: not adapted).
+        const auto always_rows = [&](ops::LoraAlwaysRows& to, const SiteLayout& site, std::initializer_list<std::pair<const std::optional<std::size_t>*, std::int32_t>> modules) {
+            to.module_rows = site.rank;
+            for (const auto& [m, offset] : modules) {
+                if (m->has_value()) { to.always[offset / site.rank] = static_cast<std::int32_t>(site_always_ranks(binding, **m, static_cast<std::uint32_t>(site.split))); }
+            }
+        };
         for (std::size_t i = 0; i < binding.layers.size(); ++i) {
             const LoraLayer& layer = binding.layers[i];
             const LayerLayout& l   = layouts[t][i];
@@ -745,6 +752,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     }
                     LoraSiteParameters site;
                     site.a               = {at(l.input.a), l.input.a_rows, h};
+                    always_rows(site.a.always, l.input, {{&layer.query, l.q}, {&layer.key, l.k}, {&layer.value, l.v}});
                     site.addend.b        = at(l.input.b);
                     second_part(site.addend, l.input);
                     site.addend.rank     = l.input.rank;
@@ -762,6 +770,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     }
                     LoraSiteParameters site;
                     site.a               = {at(l.output.a), l.output.rank, qw};
+                    always_rows(site.a.always, l.output, {{&layer.output, 0}});
                     site.addend.b        = at(l.output.b);
                     second_part(site.addend, l.output);
                     site.addend.rank     = l.output.rank;
@@ -782,6 +791,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     }
                     LoraSiteParameters site;
                     site.a               = {at(l.gate_up.a), l.gate_up.a_rows, h};
+                    always_rows(site.a.always, l.gate_up, {{&layer.gate, l.gate}, {&layer.up, l.up}});
                     site.addend.b        = at(l.gate_up.b);
                     second_part(site.addend, l.gate_up);
                     site.addend.rank     = l.gate_up.rank;
@@ -798,6 +808,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     }
                     LoraSiteParameters site;
                     site.a               = {at(l.down.a), l.down.rank, inter};
+                    always_rows(site.a.always, l.down, {{&layer.down, 0}});
                     site.addend.b        = at(l.down.b);
                     second_part(site.addend, l.down);
                     site.addend.rank     = l.down.rank;
@@ -835,6 +846,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     }
                     LoraSiteParameters site;
                     site.a = {at(l.gdn_input.a), l.gdn_input.a_rows, h};
+                    always_rows(site.a.always, l.gdn_input, {{&layer.gdn_qkv, l.gqkv}, {&layer.gdn_z, l.gz}, {&layer.gdn_a, l.ga}, {&layer.gdn_b, l.gb}});
                     if (layer.gdn_projection()) {
                         site.addend.b        = at(l.gdn_input.b);
                         second_part(site.addend, l.gdn_input);
@@ -869,6 +881,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     }
                     LoraSiteParameters site;
                     site.a               = {at(l.gdn_output.a), l.gdn_output.rank, vw};
+                    always_rows(site.a.always, l.gdn_output, {{&layer.gdn_output, 0}});
                     site.addend.b        = at(l.gdn_output.b);
                     second_part(site.addend, l.gdn_output);
                     site.addend.rank     = l.gdn_output.rank;
@@ -885,8 +898,35 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
 
 } // namespace
 
-std::uint64_t prepare_moe_lora(const Model& model, TextParameters& text, DeviceBuffer& factors) {
-    const LoraBinding* binding = model.lora();
+namespace {
+
+ops::MoeLoraTerms* mixture_terms(FfnParameters& ffn) {
+    if (auto* offloaded = std::get_if<OffloadedMoeParameters>(&ffn)) { return &offloaded->lora; }
+    auto* resident = std::get_if<ops::SparseMoeWeights>(&ffn);
+    return resident != nullptr ? &resident->lora : nullptr;
+}
+
+} // namespace
+
+AlwaysLora always_lora_of(const BlockParameters& block) {
+    AlwaysLora out;
+    std::visit([&](const auto& mixer) { out.input = mixer.lora_input, out.output = mixer.lora_output; }, block.mixer);
+    if (const auto* gdn = std::get_if<GdnParameters>(&block.mixer)) { out.control = gdn->lora_control; }
+    if (const auto* dense = std::get_if<DenseParameters>(&block.ffn)) { out.gate_up = dense->lora_gate_up, out.down = dense->lora_down; }
+    FfnParameters ffn = block.ffn;
+    if (const ops::MoeLoraTerms* terms = mixture_terms(ffn)) { out.moe = *terms; }
+    out.moe.always_only = true;
+    return out;
+}
+
+void set_always_lora(BlockParameters& block, const AlwaysLora& always) {
+    std::visit([&](auto& mixer) { mixer.lora_input = always.input, mixer.lora_output = always.output; }, block.mixer);
+    if (auto* gdn = std::get_if<GdnParameters>(&block.mixer)) { gdn->lora_control = always.control; }
+    if (auto* dense = std::get_if<DenseParameters>(&block.ffn)) { dense->lora_gate_up = always.gate_up, dense->lora_down = always.down; }
+    if (ops::MoeLoraTerms* terms = mixture_terms(block.ffn)) { *terms = always.moe; }
+}
+
+std::uint64_t prepare_moe_lora(const Model& model, const LoraBinding* binding, TextParameters& text, DeviceBuffer& factors) {
     if (binding == nullptr || (!binding->moe && !binding->experts)) { return 0; }
     const std::uint64_t own = binding->moe ? binding->moe->bytes() : 0, bytes = own + (binding->experts ? binding->experts->bytes() : 0);
     // A plan-only model's operands keep their shapes at addresses no call reads.
@@ -923,7 +963,7 @@ std::uint64_t prepare_moe_lora(const Model& model, TextParameters& text, DeviceB
     return model.weights_resident() ? 0 : bytes;
 }
 
-std::uint64_t prepare_lora(const Model& model, TextParameters& text, DeviceBuffer& factors) {
+std::uint64_t prepare_lora(const Model& model, TextParameters& text, TextParameters* alone, DeviceBuffer& factors) {
     const LoraBinding* binding = model.lora();
     if (binding != nullptr && model.options().lossless) { return prepare_lossless_lora(model, text, factors); }
     std::vector<LoraTarget> targets;
@@ -933,6 +973,11 @@ std::uint64_t prepare_lora(const Model& model, TextParameters& text, DeviceBuffe
     const LoopAdapter* adapter = model.loop();
     if (adapter != nullptr && !text.loop_blocks.empty() && !adapter->depth_lora.modules.empty()) {
         targets.push_back({&adapter->depth_lora, &text.loop_blocks});
+    }
+    // The sites of a call without a request that the gate selected: a region that both have (a projection that only the --lora adapter or the loop adapts) stands once.
+    if (alone != nullptr) {
+        targets.push_back({model.always_lora(), &alone->layers});
+        if (adapter != nullptr && !alone->loop_blocks.empty() && !adapter->always_depth_lora.modules.empty()) { targets.push_back({&adapter->always_depth_lora, &alone->loop_blocks}); }
     }
     if (targets.empty()) { return 0; }
     return prepare_lora_blocks(model, targets, factors);

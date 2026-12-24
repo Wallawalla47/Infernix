@@ -86,19 +86,27 @@ struct LoraBinding {
 };
 
 // `shared_bank`: the artifact stores the mixture's shared expert in the routed experts' bank (OffloadedMoeWeights::shared_expert).
+[[nodiscard]] LoraBinding bind_lora(std::shared_ptr<const artifact::PeftLoraAdapter> adapter, const TextConfig& text, bool shared_bank = false);
 [[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text, bool shared_bank = false);
+// The parts of an adapter that the model takes (models/lora_pair.h).
+[[nodiscard]] artifact::PeftParts lora_parts(const TextConfig& text) noexcept;
 
-// --dynamic-lora on the reproducible route: refuses (artifact::ArtifactError) an adapter on in_proj_a or in_proj_b. They
-// run other kernels than the unadapted model (execution/gdn.cpp), so a request the gate leaves alone would change beside a
+// --dynamic-lora on the reproducible route: refuses (artifact::ArtifactError) an adapter on in_proj_a or in_proj_b of a layer where `always` (the --lora adapter
+// beside it, or null) has none there. They run other kernels than the unadapted model (execution/gdn.cpp), so a request the gate leaves alone would change beside a
 // selected one, whose round runs them for every column.
-void require_invariant_lora(const LoraBinding& binding);
+void require_invariant_lora(const LoraBinding& binding, const LoraBinding* always = nullptr);
 
 // A loop adapter's updates (`loop`, a binding over the visits or depth variants, load/loop.h) together with a --lora
 // adapter (`user`, bound to the stored layers): binding layer i takes stored layer layer_of[i]'s --lora modules beside
 // its own updates. A projection both adapt becomes one module whose rank holds the update first (its factors, scale and
 // bits as alone) and the --lora module from the next multiple of 16, its B multiplied by its scale over the update's;
-// a projection one adapts keeps that module. Refuses a merged rank above ops::kLoraMaxRank.
+// a projection one adapts keeps that module. The update's ranks are an always-on adapter's (PeftLoraModule::always), before those of `user` that are.
+// Refuses a merged rank above ops::kLoraMaxRank.
 [[nodiscard]] LoraBinding merge_lora(const LoraBinding& loop, const LoraBinding& user,
                                      std::span<const std::uint32_t> layer_of);
+
+// How many of module `index`'s rank rows, as a site stores them, every request takes (ops::LoraAlwaysRows). `split`: the site's (0: it keeps its modules' ranks as the
+// binding numbers them). A site with a split stores a --lora part from row `split`, also of a module that the loop leaves alone, whose own numbering starts at 0.
+[[nodiscard]] std::uint32_t site_always_ranks(const LoraBinding& binding, std::size_t index, std::uint32_t split);
 
 } // namespace infernix::models::qwen3_5

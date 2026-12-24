@@ -65,6 +65,7 @@ public:
     [[nodiscard]] const LoopAdapter* loop() const;
     // LoadOptions::lora: the adapter bound at planning (null without --lora), so a plan counts its factors.
     [[nodiscard]] const LoraBinding* lora() const;
+    [[nodiscard]] const LoraBinding* always_lora() const; // Model::always_lora
     // The vision linears as they will run (stored format, a load-time bf16_p12 packing included; fused QKV rows;
     // policy), so a resident Program plans its Vision encode window before the weights load (design §15B); none
     // without the vision tower. And an offloaded tower's staging bytes (0 when the tower is device-resident).

@@ -30,7 +30,10 @@ public:
     static constexpr std::int32_t kSlots = 8;
     static constexpr std::int32_t kHeadRows = 128; // of a head call (kMaxForwardColumns)
 
-    LoraForward(const LoraParameters& parameters, const TextConfig& config, std::int32_t capacity);
+    // `always`: a --lora adapter's factors alone, beside a gated one that `parameters` joins with it (Model::always_lora); null: none.
+    LoraForward(const LoraParameters& parameters, const LoraParameters* always, const TextConfig& config, std::int32_t capacity);
+    // The terms of the calls that follow: `parameters`', or of a call without a request that the gate selected, `always`'s (none without them).
+    void select(bool gated) noexcept { p_ = gated ? &parameters_ : always_; }
     [[nodiscard]] static std::size_t device_bytes(std::int32_t rank, std::int32_t capacity, const TextConfig& config);
 
     // K2's outputs, written by the projections at their [T][rows] buffers (query, relative, gate, sink, key, value and
@@ -68,19 +71,19 @@ public:
     [[nodiscard]] bool gate_output_terms(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds) const;
 
     // The router's FP32 logits [T][experts] from the mixture's input (BF16 [T][H]).
-    [[nodiscard]] bool adapts_router(std::uint32_t layer) const { return p_.layers[layer].router.present(); }
+    [[nodiscard]] bool adapts_router(std::uint32_t layer) const { return p_->layers[layer].router.present(); }
     void router(std::uint32_t layer, std::int32_t columns, const std::uint16_t* x, float* logits, bool prompt, cudaStream_t stream,
                 const ops::LoraLaneMask& lanes) const;
     // The routed experts' terms: nothing (not present()) for a layer the adapter leaves alone.
-    [[nodiscard]] ops::ExpertLoraFactors experts(std::uint32_t layer) const { return p_.experts.empty() ? ops::ExpertLoraFactors{} : p_.experts[layer]; }
+    [[nodiscard]] ops::ExpertLoraFactors experts(std::uint32_t layer) const { return p_->experts.empty() ? ops::ExpertLoraFactors{} : p_->experts[layer]; }
     // Once `ws` holds the call's routing: writes the gate and up terms and sets the call's hook in `ws`. `by_entry`: ops::w4a4_moe::moe_h_by_entry.
     void begin_experts(std::uint32_t layer, std::int32_t columns, const std::uint16_t* x, bool by_entry, ops::w4a4_moe::Workspace& ws, cudaStream_t stream,
                        const ops::LoraLaneMask& lanes) const;
     // The output head's term into the FP32 logits [T][V] of the final hidden states x (BF16 [T][H]), before their softcap.
-    [[nodiscard]] bool adapts_head() const noexcept { return p_.head.present(); }
+    [[nodiscard]] bool adapts_head() const noexcept { return p_->head.present(); }
     void head(std::int32_t columns, const std::uint16_t* x, float* logits, std::int64_t vocabulary, cudaStream_t stream, const ops::LoraLaneMask& lanes) const;
     // The token embedding with its term, then its norm, as ops::inkling2::embed gives the embedding without one.
-    [[nodiscard]] bool adapts_embedding() const noexcept { return p_.embedding.present(); }
+    [[nodiscard]] bool adapts_embedding() const noexcept { return p_->embedding.present(); }
     void embed(const std::int32_t* tokens, std::int32_t columns, const std::uint16_t* table, std::int64_t vocabulary, const std::uint16_t* norm, std::uint16_t* out, cudaStream_t stream,
                const ops::LoraLaneMask& lanes) const;
     // After the experts: the down rows' terms into their outputs [T * kTopK][H].
@@ -109,7 +112,10 @@ private:
         return static_cast<std::uint16_t*>(u_.p) + static_cast<std::size_t>(rows_before) * capacity_;
     }
 
-    const LoraParameters& p_;
+    const LoraParameters& parameters_;
+    LoraParameters none_; // no terms, for each layer
+    const LoraParameters* always_ = nullptr;
+    const LoraParameters* p_      = nullptr;
     std::int32_t hidden_, query_, gate_rank_, capacity_, rank_, inter_;
     DeviceBuffer u_; // [kSlots][capacity][rank] BF16, then the routed experts' planes
     std::uint16_t* expert_terms_ = nullptr; // [capacity * kTopK][2 I]
