@@ -287,6 +287,19 @@ int main() {
         const auto sparse = infernix::restrict_cores(machine_cores, 0b0001);
         check(sparse.size() == 1 && sparse[0].cpus == 0b0001, "cores outside a sparse cpuset were kept");
         check(infernix::restrict_cores(machine_cores, 0).size() == 3, "an unknown mask dropped cores");
+        // The fast and slow cores the round thread and the background threads are placed on: of the CPUs the process was
+        // given, and none where those are of one class, so that no thread leaves them.
+        using infernix::class_cpus;
+        for (const std::uint64_t all : {std::uint64_t{0b111111}, std::uint64_t{0}}) {
+            check(class_cpus(machine_cores, all, false) == 0b001111 && class_cpus(machine_cores, all, true) == 0b110000,
+                  "with every CPU allowed a class is all of its cores' CPUs");
+        }
+        check(class_cpus(machine_cores, 0b010010, false) == 0b000010 && class_cpus(machine_cores, 0b010010, true) == 0b010000,
+              "a class took CPUs outside the process's");
+        check(class_cpus(machine_cores, 0b001111, false) == 0 && class_cpus(machine_cores, 0b001111, true) == 0 &&
+                  class_cpus(machine_cores, 0b110000, false) == 0,
+              "CPUs of one class left a class to move threads to");
+        check(class_cpus({}, 0b1, true) == 0, "no topology: no class");
     }
 
     const auto cores = infernix::physical_cores();
@@ -319,12 +332,14 @@ int main() {
     check(infernix::set_current_thread_cpus(0) == 0, "an empty mask changes nothing");
 
     // A hybrid CPU's fastest and slowest cores (the round thread's and the host workers' placements): whole cores of
-    // the topology, apart, and both empty on a CPU of one class.
+    // the topology as far as this process may run on them, apart, and both empty on a CPU of one class.
     const std::uint64_t fast = infernix::fast_core_cpus(), slow = infernix::slow_core_cpus();
     check((fast & slow) == 0, "no logical CPU is both fast and slow");
     check((fast == 0) == (slow == 0), "a CPU of one class has neither; a hybrid CPU has both");
     check(((fast | slow) & ~seen) == 0, "the fast and slow CPUs are the topology's");
-    for (const infernix::PhysicalCore& core : cores) {
+    const std::uint64_t given = infernix::process_cpu_mask();
+    check(given == 0 || ((fast | slow) & ~given) == 0, "a fast or slow CPU is not this process's");
+    for (const infernix::PhysicalCore& core : infernix::restrict_cores(cores, given)) {
         check((core.cpus & fast) == 0 || (core.cpus & fast) == core.cpus, "a fast core's every logical CPU is fast");
         check((core.cpus & slow) == 0 || (core.cpus & slow) == core.cpus, "a slow core's every logical CPU is slow");
     }

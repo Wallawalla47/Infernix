@@ -16,7 +16,6 @@
 
 #    include <map>
 #    include <sstream>
-#    include <utility>
 #endif
 
 #include <algorithm>
@@ -24,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <utility>
 
 namespace infernix {
 namespace {
@@ -192,9 +192,24 @@ std::uint64_t set_current_thread_cpus(std::uint64_t cpus) noexcept {
 
 namespace {
 
-// The logical CPUs of the cores of the lowest (`slowest`) or highest efficiency class; 0 on a CPU of one class.
-std::uint64_t class_cpus(bool slowest) {
-    const std::vector<PhysicalCore> cores = physical_cores();
+#if defined(__linux__)
+// Linux keeps an affinity for each thread, which a new thread takes from its creator, and none for the process. Read
+// before main, and so before any thread is placed, it is the one taskset gave the process.
+const std::uint64_t g_start_cpus = process_cpu_mask();
+#endif
+
+std::uint64_t given_cpus() noexcept {
+#if defined(__linux__)
+    return g_start_cpus;
+#else
+    return process_cpu_mask();
+#endif
+}
+
+} // namespace
+
+std::uint64_t class_cpus(std::vector<PhysicalCore> cores, std::uint64_t allowed, bool slowest) {
+    cores = restrict_cores(std::move(cores), allowed);
     if (cores.empty()) { return 0; }
     std::uint8_t lowest = 255, highest = 0;
     for (const PhysicalCore& core : cores) {
@@ -209,15 +224,13 @@ std::uint64_t class_cpus(bool slowest) {
     return mask;
 }
 
-} // namespace
-
 std::uint64_t slow_core_cpus() {
-    static const std::uint64_t slow = class_cpus(true);
+    static const std::uint64_t slow = class_cpus(physical_cores(), given_cpus(), true);
     return slow;
 }
 
 std::uint64_t fast_core_cpus() {
-    static const std::uint64_t fast = class_cpus(false);
+    static const std::uint64_t fast = class_cpus(physical_cores(), given_cpus(), false);
     return fast;
 }
 

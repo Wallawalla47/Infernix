@@ -69,14 +69,19 @@ private:
     bool restored_ = false;
 };
 
+// Of the CPUs in `allowed` (0: unknown, any), the logical CPUs of the slowest or the fastest class of `cores`; 0 when
+// those cores are all of one class.
+[[nodiscard]] std::uint64_t class_cpus(std::vector<PhysicalCore> cores, std::uint64_t allowed, bool slowest);
+
 // The logical CPUs of a hybrid CPU's slowest cores (its E-cores): where background threads run,
-// leaving the fast cores to the threads serving requests. 0 on a CPU of one class or without a
-// topology (set_current_thread_cpus then changes nothing).
+// leaving the fast cores to the threads serving requests. Of the CPUs the process was started with alone (a taskset
+// holds for every thread). 0 where those are of one class or without a topology (set_current_thread_cpus then changes
+// nothing).
 [[nodiscard]] std::uint64_t slow_core_cpus();
 
 // The logical CPUs of a hybrid CPU's fastest cores (its P-cores): where the Engine's round thread runs when its
 // Program places it nowhere else, so the host's share of each round (reading results, staging and launching the next
-// graphs) never lands on a slow core. 0 on a CPU of one class or without a topology.
+// graphs) never lands on a slow core. The same limits and cases of 0 as slow_core_cpus.
 [[nodiscard]] std::uint64_t fast_core_cpus();
 
 } // namespace infernix
