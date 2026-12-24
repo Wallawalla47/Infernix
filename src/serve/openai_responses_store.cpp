@@ -40,9 +40,21 @@ std::size_t context_node_bytes(const std::vector<ChatTurn>& turns) {
     return bytes;
 }
 
+// A record keeps its own copy of the chain's tool identities, so each is charged: the entry with its node links, and
+// its strings.
+std::size_t identity_bytes(const std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities) {
+    std::size_t bytes = 0;
+    for (const auto& [engine_name, identity] : identities) {
+        bytes += sizeof(std::pair<const std::string, OpenAIResponsesFunctionIdentity>) + 2 * sizeof(void*) +
+                 engine_name.size() + identity.name.size() +
+                 (identity.wire_namespace ? identity.wire_namespace->size() : 0U);
+    }
+    return bytes;
+}
+
 std::size_t record_envelope_bytes(const StoredOpenAIResponse& record) {
-    std::size_t bytes =
-        sizeof(StoredOpenAIResponse) + record.id.size() + record.response.dump().size();
+    std::size_t bytes = sizeof(StoredOpenAIResponse) + record.id.size() + record.response.dump().size() +
+                        identity_bytes(record.tool_identities);
     for (const nlohmann::json& item : record.input_items) {
         bytes += sizeof(nlohmann::json) + item.dump().size();
     }
@@ -128,13 +140,14 @@ std::shared_ptr<const StoredOpenAIResponse> OpenAIResponsesStore::peek(const std
     return found == records_.end() ? std::shared_ptr<const StoredOpenAIResponse>{} : found->second.response;
 }
 
-void OpenAIResponsesStore::check_input_capacity(const OpenAIResponseContext& previous,
-                                                const std::vector<ChatTurn>& input_turns,
-                                                const std::vector<nlohmann::json>& input_items) const {
-    // The stored record's input-only cost: its envelope, the context it extends, and the input context node
-    // the commit appends (node + turns, as append_openai_response_context accounts it).
+void OpenAIResponsesStore::check_input_capacity(
+    const OpenAIResponseContext& previous, const std::vector<ChatTurn>& input_turns,
+    const std::vector<nlohmann::json>& input_items,
+    const std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& tool_identities) const {
+    // The stored record's input-only cost: its envelope and tool identities, the context it extends, and the input
+    // context node the commit appends (node + turns, as append_openai_response_context accounts it).
     std::size_t bytes = sizeof(StoredOpenAIResponse) + (previous ? previous->cumulative_bytes : 0U) +
-                        context_node_bytes(input_turns);
+                        context_node_bytes(input_turns) + identity_bytes(tool_identities);
     for (const nlohmann::json& item : input_items) { bytes += sizeof(nlohmann::json) + item.dump().size(); }
     if (bytes <= max_bytes_) { return; }
     ApiError error;

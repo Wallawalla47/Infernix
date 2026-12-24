@@ -7,6 +7,7 @@
 #include <iostream>
 #include <new>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // Allocation-failure seam: while g_fail_size is non-zero, an allocation of 16 bytes ending there fails.
@@ -163,7 +164,7 @@ int test_input_preflight_boundary() {
     const auto code_at = [&](std::size_t limit) {
         OpenAIResponsesStore store(4, limit);
         try {
-            store.check_input_capacity({}, turns, items);
+            store.check_input_capacity({}, turns, items, {});
         } catch (const ApiException& exception) {
             return exception.error().status == 400 ? exception.error().code : std::string("bad status");
         }
@@ -173,6 +174,43 @@ int test_input_preflight_boundary() {
     failures += check(code_at(exact).empty(), "input exactly at the store limit passes preflight");
     failures += check(code_at(exact - 1) == "response_store_capacity_exceeded",
                       "input one byte over the store limit is refused before generation");
+    return failures;
+}
+
+// The tool identities a record keeps count toward the byte limit, at admission and at commit, and eviction and
+// deletion give them back.
+int test_tool_identities_are_charged() {
+    std::unordered_map<std::string, OpenAIResponsesFunctionIdentity> identities;
+    for (int index = 0; index < 100; ++index) {
+        const std::string name = "tool_" + std::to_string(index);
+        identities.emplace("crm__" + name, OpenAIResponsesFunctionIdentity{.name = name, .wire_namespace = "crm"});
+    }
+    const std::size_t entries = identities.size() * sizeof(*identities.begin());
+    constexpr std::size_t kLimit = 1U << 16;
+
+    OpenAIResponsesStore store(64, kLimit);
+    int failures = 0;
+    std::vector<std::string> ids;
+    for (int index = 0; index < 8; ++index) {
+        StoredOpenAIResponse value = record("resp_" + std::to_string(index), {});
+        value.tool_identities      = identities;
+        ids.push_back(value.id);
+        store.put(std::move(value));
+        failures += check(store.bytes() >= store.size() * entries && store.bytes() <= kLimit,
+                          "the retained tool identities are not charged");
+    }
+    failures += check(store.size() < ids.size() && store.peek(ids.back()) != nullptr,
+                      "records whose tool identities exceed the limit were all kept");
+    for (const std::string& id : ids) { (void)store.erase(id); }
+    failures += check(store.size() == 0 && store.bytes() == 0, "deletion did not release the tool identities' bytes");
+
+    const OpenAIResponsesStore small(4, entries);
+    std::string code;
+    try {
+        small.check_input_capacity({}, {}, {}, identities);
+    } catch (const ApiException& exception) { code = exception.error().code; }
+    failures += check(code == "response_store_capacity_exceeded",
+                      "tool identities past the store's limit passed the preflight");
     return failures;
 }
 
@@ -209,6 +247,7 @@ int main() {
     failures += test_deep_chain_release();
     failures += test_oversized_record();
     failures += test_input_preflight_boundary();
+    failures += test_tool_identities_are_charged();
     failures += test_eviction_allocation_failure();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

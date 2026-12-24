@@ -1206,12 +1206,13 @@ int test_input_file_documents() {
     const auto big = parse_openai_responses_create_request(large, limits());
     OpenAIResponsesStore small(8, 4ULL << 20);
     const ApiError refused = api_error(
-        [&] { small.check_input_capacity({}, big.prompt.input_turns, big.prompt.input_items); });
+        [&] { small.check_input_capacity({}, big.prompt.input_turns, big.prompt.input_items, big.tool_identities); });
     failures += check(refused.status == 400 && refused.code == "response_store_capacity_exceeded" &&
                           refused.param == "store",
                       "a stored request past the store's budget was not refused before it ran");
     failures += check(api_error([&] {
-                          small.check_input_capacity({}, initial.prompt.input_turns, initial.prompt.input_items);
+                          small.check_input_capacity({}, initial.prompt.input_turns, initial.prompt.input_items,
+                                                     initial.tool_identities);
                       }).status == 0,
                       "a stored request within the store's budget was refused");
     return failures;
