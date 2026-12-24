@@ -2061,7 +2061,7 @@ Tensor Forward::ple_embedding_impl(A& a, const PleParameters& p, const ForwardBa
                 flush_eager(device_); // the layers before ple.layer run during the host's read (WDDM batches launches)
                 const DeviceFault fault{.word = experts_.error, .value = config_.ple.layer << 16U | kErrorRowGateTimeout};
                 upload_pinned_when(batch->ngram_rows.data, gate->pinned_rows, batch->ngram_rows.bytes(), gate->ready,
-                                   gate->expected, gate->wait_stats, gate->wait_row, fault, device_.stream);
+                                   gate->expected, gate->wait_stats, gate->wait_row, fault, device_.stream, kRowGateTimeoutNs);
             }
             return Tensor(batch->ngram_rows.data, DType::BF16, {dim(config_.ple.embed_dim), T});
         } else {
@@ -2082,7 +2082,7 @@ Tensor Forward::ple_embedding_impl(A& a, const PleParameters& p, const ForwardBa
             flush_eager(device_);
             const DeviceFault fault{.word = experts_.error, .value = config_.ple.layer << 16U | kErrorRowGateTimeout};
             upload_pinned_when(b.ngram_rows.data, gate->pinned_rows, b.ngram_rows.bytes(), gate->ready, gate->expected,
-                               gate->wait_stats, gate->wait_row, fault, s);
+                               gate->wait_stats, gate->wait_row, fault, s, kRowGateTimeoutNs);
         }
         const NgramRowFormat format = b.ngram_format.value_or(config_.ple.table.format);
         if (format == NgramRowFormat::Iq4Nl) {

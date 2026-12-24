@@ -1,23 +1,41 @@
-// The commit gate (verification rounds): ProgramImpl's members declared in program_impl.h.
+// Gated n-gram reads: ProgramImpl's members declared in program_impl.h.
 
+#include "models/qwen4/program/ngram_gate_testing.h"
 #include "models/qwen4/program/program_impl.h"
+
+namespace infernix::models::qwen4::testing {
+
+static std::atomic<std::chrono::milliseconds::rep> publication_delay_ms{0};
+
+void delay_next_ngram_publication(std::chrono::milliseconds delay) noexcept {
+    publication_delay_ms.store(delay.count(), std::memory_order_relaxed);
+}
+
+} // namespace infernix::models::qwen4::testing
 
 namespace infernix::models::qwen4::detail {
 
 void ProgramImpl::read_behind_gate(Lane& lane, std::uint32_t word, std::size_t bytes, const std::function<void()>& read) {
     GateRelease release_gate{this, word, bytes};
+    const auto start = Clock::now();
     device_.flush();
     const NgramVolume::Counters before = volume_.counters();
     read();
     const NgramVolume::Counters& after = volume_.counters();
+    if (testing::publication_delay_ms.load(std::memory_order_relaxed) > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(testing::publication_delay_ms.exchange(0)));
+    }
     release_gate.owner = nullptr;
     publish_pinned_word(gate_ready(), word);
     ++lane.gate.rounds;
     lane.gate.reads += after.reads - before.reads;
     lane.gate.read_ns += after.read_ns - before.read_ns;
-    if (after.read_ns - before.read_ns > kSlowGatedReadNs) {
-        diagnostic("n-gram rows behind the gate took " + std::to_string((after.read_ns - before.read_ns) / 1000000) +
-                       " ms (the GPU waited at layer 1)",
+    // Submission, scheduling and row assembly can delay publication even when the volume is fast.
+    // Only the device knows how much of that interval it spent waiting.
+    if (const auto ns = elapsed_ns(start); ns > kSlowGatedReadNs) {
+        diagnostic("n-gram rows behind the gate took " + std::to_string(ns / 1000000) +
+                       " ms to publish (" + std::to_string(after.reads - before.reads) + " volume reads in " +
+                       std::to_string((after.read_ns - before.read_ns) / 1000000) + " ms)",
                    DiagnosticLevel::Warning);
     }
 }

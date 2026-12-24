@@ -1595,8 +1595,7 @@ private:
     // other allocation is independent of the lane count, so one more lane costs these frames.
     void report_lane_cost(std::int32_t lanes, std::uint64_t record_stride) noexcept;
 
-    // Reports the finished request's n-gram row traffic (design 12.4). Every row is read on the host
-    // before the call that consumes it is launched.
+    // Reports the finished request's n-gram row traffic and GPU waits (design 12.4).
     void report_ngram(const Lane& lane) noexcept;
 
     std::uint32_t* gate_ready() const { return static_cast<std::uint32_t*>(gate_host_.data()); }

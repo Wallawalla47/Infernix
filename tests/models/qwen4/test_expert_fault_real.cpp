@@ -8,6 +8,9 @@
 // before any fault. Three requests run against two lanes, so
 // one may wait in the queue across the recovery.
 //
+// On Windows also hold back a plain decode's n-gram rows past the GPU's wait limit. This exercises
+// the real graph and error word without stalling the drive or exceeding the default Windows timeout.
+//
 // The fault is armed for the fourth check (one per prefill call or decode round, process-wide), so which round it
 // fails depends on how the three requests interleave.
 //
@@ -27,10 +30,13 @@
 #include "real_family.h"
 #include "scope_exit.h"
 #include "runtime/expert_offload/expert_offload.h"
+#include "models/qwen4/program/ngram_gate_testing.h"
 #include "dflash2_drafter.h"
 #include "models/engine_host.h"
 #include "infernix/engine.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -97,6 +103,9 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
         infernix::EngineOptions options;
         options.artifact_path = artifact;
         if (ngram != nullptr) { options.ngram_volume_path = ngram; }
+#ifdef _WIN32
+        if (drafter == nullptr) { options.ngram_residency = infernix::NgramResidency::Volume; }
+#endif
         if (drafter != nullptr) {
             options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
             options.speculative.draft_tokens = 7;
@@ -114,6 +123,12 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
         };
         infernix::Engine engine(options, infernix::test::engine_host());
 
+#ifdef _WIN32
+        using infernix::models::qwen4::testing::delay_next_ngram_publication;
+        const infernix::test::ScopeExit disarm([] { delay_next_ngram_publication(std::chrono::milliseconds(0)); });
+        // A delay like the longest read observed in #125 should warn and still complete.
+        if (drafter == nullptr) { delay_next_ngram_publication(std::chrono::milliseconds(155)); }
+#endif
         constexpr std::uint32_t kTokens = 48;
         const infernix::GenerationResult base = engine.generate(engine.prepare(story()), greedy(kTokens));
         const auto& baseline                  = base.generated_token_ids;
@@ -127,6 +142,34 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
         std::printf("  references: cold baseline, warm (%u prompt tokens reused)%s\n", warm.reused_prompt_tokens,
                     warm.generated_token_ids == baseline ? ", the same ids" : ", other ids");
         check(baseline.size() == kTokens, "the baseline generates its tokens");
+
+#ifdef _WIN32
+        if (drafter == nullptr) {
+            {
+                const std::lock_guard<std::mutex> lock(diagnostics_mutex);
+                check(std::any_of(diagnostics.begin(), diagnostics.end(), [](const std::string& line) {
+                          return line.find("ms to publish") != std::string::npos &&
+                                 line.find("volume reads") != std::string::npos;
+                      }), "slow publication within the bound completed and reported volume time separately");
+            }
+            // The baseline's rows are cached. A different prompt and continuation make a cold round.
+            auto cold = story();
+            cold.messages.front().parts.front().text = "List the first twenty prime numbers in descending order.";
+            std::string error;
+            delay_next_ngram_publication(std::chrono::milliseconds(900));
+            try {
+                (void)engine.generate(engine.prepare(cold), greedy(kTokens));
+            } catch (const std::exception& e) { error = e.what(); }
+            delay_next_ngram_publication(std::chrono::milliseconds(0));
+            check(error.find("GPU timed out waiting for n-gram rows after 500 ms") != std::string::npos,
+                  "late n-gram publication failed plain decode with the GPU timeout: " + error);
+            const auto recovered = engine.generate(engine.prepare(story()), greedy(kTokens));
+            check(recovered.reused_prompt_tokens == 0 && recovered.generated_token_ids == baseline,
+                  "after the gate timeout the Engine discarded the prefix and reproduced the cold baseline");
+            const std::lock_guard<std::mutex> lock(diagnostics_mutex);
+            diagnostics.clear(); // the expert fault below must report its own recovery
+        }
+#endif
 
         // The fault lands in the first rounds the three requests run (a verification round under the drafter).
         infernix::runtime::expert_offload::testing::set_expert_fault(4);

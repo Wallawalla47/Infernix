@@ -1089,7 +1089,7 @@ Each exchange has the same structure:
   writes `agent_error`, skips the computation (outputs are undefined), and the engine worker turns
   that round into an Engine-wide failure ([engine architecture §7.4](engine-architecture.md)). Host
   agents have a 2 s watchdog on `round_done` progress. Exception (n-gram S2, §12.3): the gate
-  before `ple_embed` (`upload_pinned_when`) waits up to 120 s, above Windows' 60 s disk timeout,
+  before `ple_embed` (`upload_pinned_when`) waits up to 500 ms on Windows or 120 s elsewhere,
   then reports through the device error word and skips its copy (a trap until 2026-10-31).
 
 ### 8.3 Per-layer kernel sequence and time budget
@@ -2180,7 +2180,7 @@ and measurements: §19.3.4.
 bigram, 8-15 the trigram; EOS closes windows and pads the start; vision placeholders hash as tokens)
 and `NgramVolume::read_rows` probes a direct-mapped, pageable 2^20-row cache (~170 MB, alive with
 the Program), reading each distinct missing 4 KiB block once through a 64-deep polled ring (S1).
-Prefill and forced-token calls read their rows before the launch and upload them with the io
+Prefill calls without a gate and forced-token calls read their rows before the launch and upload them with the io
 (`upload_pinned`: everything before the rows, the call's own columns' rows and the MTP and vision words after the
 rows; since 2026-12-14, candidates MR-12, not the whole layout, whose rows are sized for the widest call: on the 35B
 Dense8 with its FP8 volume a 6-token header call took 12.05-12.15 → 11.74-11.90 ms and the two-call continuing
@@ -2245,6 +2245,15 @@ followed by Xid 109 and a hung driver until a power cycle (Basalt #161, which ma
 and a trap names no site (#48's `cudaErrorIllegalInstruction`). The GGUF token embedding's id check
 (`kErrorTokenId`, zeros for that column) and the CPU expert wait without a heartbeat (2 s, then
 `kErrorHostSilent`) changed the same way; no device trap remains.
+
+**Windows row waits (2026-12-24, #125).** `kRowGateTimeoutNs` gives the GPU 500 ms from the start
+of polling at PLE, leaving headroom under WDDM's default two-second timeout. This applies to both
+direct BF16 and encoded rows in gated prefill, plain decode and verification. Other platforms keep
+120 s. The separate commit gate has no disk read and keeps its own bound. A slow host read can now
+cost the requests in the round on Windows. The GPU records the recoverable fault and drains while
+the host finishes the read. This neither cancels I/O nor guarantees that WDDM can preempt the graph.
+The reset in #125 followed a stall of unknown origin. The Windows `expert_fault` Engine test delays
+one plain decode publication by 900 ms and checks the timeout, prefix eviction and next cold result.
 
 ### 12.4 Exposure and its acceptance
 
@@ -6376,11 +6385,8 @@ a round later. A D2H bubble > 15 µs (events) would become an SM-write kernel li
 
 #### Stalls, errors and rejected options
 
-- **Slow reads stay a delay.** Reads block without deadline, as today; a stall now holds the GPU at
-  layer 1 instead of the engine before launch, for the same round time. The 120 s trap is above
-  Windows' default 60 s disk timeout, so the OS completes or fails the read first; it only turns a
-  producer bug into an error instead of a hang. Reads > 100 ms in a gated round emit a Warning
-  diagnostic (silent today).
+- **Slow reads.** The host read can outlast the GPU wait (§12.3). Gated decode and verification
+  rounds warn after a publication taking over 100 ms and report the volume read time separately.
 - **Errors keep their class.** The guard publishes, so the stream drains, then rethrows. Row-id and
   vocabulary errors (`out_of_range`, `invalid_argument`) take the `logic_error` recover path
   (`engine_core.h:2419-2435`: fail the active requests, `release_all`, keep the worker); I/O errors
@@ -6497,8 +6503,8 @@ unmeasured on G:) would hit a request's first gated round, and the slow-read war
   wait_row, stream)` and `publish_pinned_word` (`core/device`), as designed: ≤ 16 CTAs of 256
   threads, 32 KiB each; every CTA's thread 0 polls with `__nanosleep(200)`, then
   `__threadfence_system()`, then `__ldcv` loads in batches of eight 16-byte vectors; a wait records
-  its ns and a count in `wait_stats[2 * *wait_row]` (CTA 0); trap after 120 s (since 2026-10-31:
-  a `DeviceFault` word and no copy, §12.3). Test cases in
+  its ns and a count in `wait_stats[2 * *wait_row]` (CTA 0). On timeout the gate writes a
+  `DeviceFault` word and skips the copy (§12.3). Test cases in
   `infernix_device_test`: 2,560 / 12,800 / 327,680 B with a 2 ms producer delay over poison, a
   pre-published word (no wait), three graph replays with the old word left published, and a
   misaligned size. The 3-5 s producer-delay TDR probe was not run.
@@ -6510,7 +6516,7 @@ unmeasured on G:) would hit a request's first gated round, and the slow-read war
   only up to the rows, launches, enqueues the tail, flushes, reads the rest, publishes, then
   synchronizes; `GateRelease` publishes over zeroed rows if anything throws in between.
   `report_ngram` adds "G gated rounds: R NVMe reads (T ms) behind the gate, the GPU waited in W
-  (mean X us)"; a gated round's reads above 100 ms warn.
+  (mean X us)". A gated round warns when the host takes over 100 ms to publish its rows.
 - **Measured** (one binary, `TEMP-S2` toggle: A reads every row before the launch, B gated; cold
   CLI = new process each, n-gram and expert cold; RTX 5090, CUDA 13.4):
 
@@ -14310,7 +14316,7 @@ When the implementation lands:
 | Prefix cache: drafter state wrong after a resume; copy-engine FIFO (restores ahead of inputs: H2D FIFO measured, §19.2; bulk D2H ahead of per-round readbacks: unverified, prefix M0) | Lower acceptance, invisible at C = 1 greedy; stalled rounds | Bitwise drafter oracle D1, `mtp_cells`, counters; restores after the call's inputs; M0 decides `download_pinned` (§19.3.1) |
 | Vision: M-RoPE plumbing in every attention call, invisible below 2,051 tokens; lending across three streams; new BF16 routes also change Qwen3.5 and Quasar vision | Silent output change; corrupt frames; slower images | Bitwise text logits against HEAD, index-key taps, a mandatory > 2K case; load serial, lease waits, C = 2 stress; routes measured first, Qwen3.5 requalified (§19.3.2) |
 | Q8: T > 8 costs rest on one measured MMA point; K1b's redundant partial reads; Phase 1b moves tg512 baselines | Smaller gains | M1 sweep with per-shape thresholds; last-arriver fallback; identical-id workloads (§19.3.3) |
-| N-gram gate: a long spin under WDDM relies on compute preemption; a TDR resets the whole GPU | Display and other sessions reset | 120 s bound verified once with a 3-5 s delay on an idle GPU, else 2 s; past it the round fails through the error word, not a trap (§12.3) |
+| N-gram gate under WDDM | A TDR resets the display and other sessions | Limit the GPU wait to 500 ms on Windows and fail the round through the error word (§12.3) |
 | Gains near noise (n-gram) and a ±30 % C > 1 model (verification ~20 % optimistic) | Inconclusive steps | Measure-first gates (S0; S3 at ≥ 0.15 ms; concurrency S2 table); ABBA; S6 + S7 only if they beat the gate everywhere |
 | Tracks edit the same code | Conflicts, silent regressions | §19.3.0's rules and merge order: `ProgramImpl` declared in `program_impl.h` first (`54deaa2bc`); concurrency owns `cpu_plan`, `cpu_wait` and `stage_kernel` (S3-S5 before Q8 Phase 2 and prefix P7; one `cpu_wait` grid for copying and L2 warming); Q8 Phase 0 before S6, whose −1 skip covers the small dispatch and `moe_combine`; n-gram S1 owns `read_rows` (vision V6 adds no copy); vision's io-placement assertion and the text bit-identity gate after every merge; the prefix tier reserves Vision's pageable media budget (vision rev 2 pins only the tower) |
 | Concurrency S7: greedy output at C > 1 differs from C = 1 at near-ties once B·W > 8 | Concurrency-dependent output | Asked at the decision point after S5 (+20-30 % at C = 2, model); otherwise the gate stays (§19.3.5) |

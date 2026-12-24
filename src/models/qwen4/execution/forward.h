@@ -41,10 +41,19 @@ inline constexpr std::int32_t kMtpChunkColumns = 512;
 // (ops::qsa_attention's `unpack`); the narrower ones decode as they gather. Same bits.
 inline constexpr std::int32_t kQsaUnpackColumns = 512;
 
+// The n-gram producer may block on disk. On Windows give the GPU poll a fraction of WDDM's
+// default two-second timeout, leaving room for the rest of the submitted work. This bounds
+// the wait at PLE, not the host read or the duration of the whole graph.
+#ifdef _WIN32
+inline constexpr std::uint64_t kRowGateTimeoutNs = 500ULL * 1000 * 1000;
+#else
+inline constexpr std::uint64_t kRowGateTimeoutNs = kPinnedGateTimeoutNs;
+#endif
+
 // Faults the Forward's own kernels report in the experts' error word (ForwardExperts::error) instead
 // of trapping (core DeviceFault), as layer << 16 | code like the MoE's: codes above the MoE's
 // (ops/offloaded_sparse_moe/cpu/fetch_request.h) and every errno.
-inline constexpr std::uint32_t kErrorRowGateTimeout    = 0xFF10; // the n-gram rows were not published within kPinnedGateTimeoutNs
+inline constexpr std::uint32_t kErrorRowGateTimeout    = 0xFF10; // the n-gram rows were not published within kRowGateTimeoutNs
 inline constexpr std::uint32_t kErrorTokenId           = 0xFF11; // an id outside the vocabulary reached the token embedding
 inline constexpr std::uint32_t kErrorCommitGateTimeout = 0xFF12; // a gated commit was not released within kPinnedGateTimeoutNs
 
