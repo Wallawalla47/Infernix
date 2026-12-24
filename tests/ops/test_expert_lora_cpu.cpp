@@ -2,7 +2,8 @@
 //
 // The arithmetic: both forms, scalar and AVX2, give the bits of the reference sequence (expert_lora_math.h) at every family's expert shape. The worker team: an
 // adapted column of a W4A4 or a W4A16 job has the output of the contract written out here from the exact row sums (g' = bf16(g + term), u' likewise, h = act, the
-// down rows on h, then their term), on every ISA and worker count, beside columns and jobs the adapter leaves alone, which keep expert_forward's bits.
+// down rows on h, then their term), on every ISA and worker count, beside columns and jobs the adapter leaves alone, which keep expert_forward's bits. Where the
+// first ranks are an always-on adapter's, a column left out has the output of those ranks alone.
 
 #include "ops/common/canonical_math.h"
 #include "ops/expert_lora/cpu_expert_lora.h"
@@ -66,6 +67,20 @@ struct Factors {
         }
         if (down > 0) { f.down_a = down_a.data(), f.down_b = down_b.data(), f.down_rank = down, f.down_b_shared = shared; }
     }
+    // The factors with rows of A past the always-on ranks zero: what a column left out takes.
+    [[nodiscard]] Factors always_on() const {
+        Factors out(*this);
+        const auto cut = [](Halves& a, int ranks, int first, int rank, int kept, int in) {
+            for (std::size_t e = 0; ranks > 0 && e < a.size() / (static_cast<std::size_t>(ranks) * in); ++e) {
+                const auto at = a.begin() + static_cast<std::ptrdiff_t>((e * ranks + first) * in);
+                std::fill(at + static_cast<std::ptrdiff_t>(kept) * in, at + static_cast<std::ptrdiff_t>(rank) * in, std::uint16_t{0});
+            }
+        };
+        cut(out.in_a, f.in_rank, f.gate.first, f.gate.rank, f.gate.always, hidden), cut(out.in_a, f.in_rank, f.up.first, f.up.rank, f.up.always, hidden);
+        cut(out.down_a, f.down_rank, 0, f.down_rank, f.down_always, inter);
+        out.f.in_a = out.in_a.data(), out.f.down_a = f.down_a != nullptr ? out.down_a.data() : nullptr; // B stays this one's
+        return out;
+    }
     // The reference: a row range's FP32 chains, from expert_lora_math.h's own functions.
     [[nodiscard]] std::vector<float> chains(const std::uint16_t* a, bool a_shared, int a_ranks, int first, const std::uint16_t* b, bool b_shared, int rank, int in, int out,
                                             int expert, const std::uint16_t* v) const {
@@ -95,9 +110,11 @@ struct Factors {
     }
 };
 
-void test_arithmetic(const char* name, int hidden, int inter, int gate, int up, int down, bool gated, bool shared) {
+void test_arithmetic(const char* name, int hidden, int inter, int gate, int up, int down, bool gated, bool shared, bool always = false) {
     std::mt19937 rng(static_cast<unsigned>(hidden + inter + gate));
-    const Factors t(rng, hidden, inter, gate, up, down, gated, shared);
+    Factors of(rng, hidden, inter, gate, up, down, gated, shared);
+    if (always) { of.f.gate.always = gate / 2, of.f.up.always = (up + 1) / 2, of.f.down_always = (down + 1) / 2; }
+    const Factors t = always ? of.always_on() : of; // the reference; the calls take `of`
     const Halves x = random_halves(rng, static_cast<std::size_t>(hidden), 1.0F), h = random_halves(rng, static_cast<std::size_t>(inter), 1.0F);
     Halves y = random_halves(rng, static_cast<std::size_t>(hidden), 0.5F);
     y[3]     = 0x8000U;
@@ -107,7 +124,7 @@ void test_arithmetic(const char* name, int hidden, int inter, int gate, int up, 
         for (int e = 0; e < kExperts; e += kExperts - 1) {
             if (t.f.gate_up()) {
                 Halves got(static_cast<std::size_t>(inter) * (gated ? 2 : 1), 0x7FC0);
-                el::cpu_gate_up_terms(vector, t.f, e, x.data(), hidden, inter, got.data());
+                el::cpu_gate_up_terms(vector, of.f, e, x.data(), hidden, inter, got.data(), always);
                 wrong += got != t.terms(e, x.data());
                 Halves out(got.size()), want(got.size());
                 const Halves values = random_halves(rng, got.size(), 0.5F);
@@ -118,16 +135,16 @@ void test_arithmetic(const char* name, int hidden, int inter, int gate, int up, 
             }
             if (t.f.down()) {
                 Halves got = y, want = y;
-                el::cpu_add_down(vector, t.f, e, h.data(), hidden, inter, got.data());
+                el::cpu_add_down(vector, of.f, e, h.data(), hidden, inter, got.data(), always);
                 t.add_down(e, h.data(), want.data());
                 wrong += got != want;
                 const Halves none(static_cast<std::size_t>(inter), 0); // h = 0 leaves every bit, a negative zero's too
                 got = y;
-                el::cpu_add_down(vector, t.f, e, none.data(), hidden, inter, got.data());
+                el::cpu_add_down(vector, of.f, e, none.data(), hidden, inter, got.data(), always);
                 wrong += got != y;
             }
         }
-        check(wrong == 0, std::string(name) + (vector ? ", AVX2: " : ", scalar: ") + std::to_string(wrong) + " results differ from the reference");
+        check(wrong == 0, std::string(name) + (always ? ", always-on ranks" : "") + (vector ? ", AVX2: " : ", scalar: ") + std::to_string(wrong) + " results differ from the reference");
     }
 }
 
@@ -191,9 +208,11 @@ Halves adapted_output(const moe::ExpertShape& shape, const fixtures::Expert& exp
     return y;
 }
 
-void test_team(const char* name, const moe::ExpertShape& shape, bool a4, int gate, int up, int down) {
+void test_team(const char* name, const moe::ExpertShape& shape, bool a4, int gate, int up, int down, bool always = false) {
     std::mt19937 rng(static_cast<unsigned>(17 + shape.hidden + gate + down));
-    const Factors t(rng, shape.hidden, shape.intermediate, gate, up, down, true, false);
+    Factors t(rng, shape.hidden, shape.intermediate, gate, up, down, true, false);
+    if (always) { t.f.gate.always = gate / 2, t.f.up.always = up / 2, t.f.down_always = (down + 1) / 2; }
+    const Factors kept = t.always_on();
     std::vector<fixtures::Expert> pool;
     for (int i = 0; i < kExperts; ++i) { pool.push_back(a4 ? fixtures::random_expert(rng, i == 1) : fixtures::random_a16_expert(rng, shape)); }
     const auto hidden = static_cast<std::size_t>(shape.hidden);
@@ -212,6 +231,8 @@ void test_team(const char* name, const moe::ExpertShape& shape, bool a4, int gat
             std::uint16_t* y[1]       = {&j.want[static_cast<std::size_t>(c) * hidden]};
             if ((adapted >> c & 1U) != 0) {
                 std::copy_n(adapted_output(shape, e, a4, t, j.expert, x[0]).begin(), hidden, y[0]);
+            } else if (always) {
+                std::copy_n(adapted_output(shape, e, a4, kept, j.expert, x[0]).begin(), hidden, y[0]);
             } else if (a4) {
                 moe::expert_forward(moe::CpuIsa::kScalar, {e.record.data(), nullptr}, e.scales, 1, x, y);
             } else {
@@ -270,6 +291,10 @@ INFERNIX_OP_TEST(expert_lora_cpu) {
     test_arithmetic("Qwen3.5-122B", 3072, 1024, 0, 16, 64, true, false);
     test_arithmetic("Mistral 5 Nano", 768, 4096, 0, 8, 4, false, false);
     test_arithmetic("Inkling 2 Mini, down alone", 2304, 1152, 0, 0, 2, true, true);
+    test_arithmetic("Flash-Next", 2560, 640, 4, 5, 3, true, false, true);
+    test_arithmetic("Mistral 5 Nano", 768, 4096, 0, 8, 4, false, true, true);
+    test_team("W4A4 team, Flash-Next, always-on ranks", moe::kFlashNextShape, true, 4, 8, 2, true);
+    test_team("W4A16 team, Flash-Next, always-on ranks", moe::kFlashNextShape, false, 0, 6, 3, true);
     test_team("W4A4 team, Flash-Next", moe::kFlashNextShape, true, 4, 8, 2);
     test_team("W4A16 team, Flash-Next", moe::kFlashNextShape, false, 1, 1, 1);
     test_team("W4A16 team, down alone", moe::kFlashNextShape, false, 0, 0, 1);

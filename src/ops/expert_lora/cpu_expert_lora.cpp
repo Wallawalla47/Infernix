@@ -128,41 +128,44 @@ const std::uint16_t* of(const std::uint16_t* p, bool shared, int expert, std::pt
 
 } // namespace
 
-void cpu_gate_up_terms(bool vector, const ExpertLoraFactors& f, int expert, const std::uint16_t* x, int hidden, int inter, std::uint16_t* terms) {
+void cpu_gate_up_terms(bool vector, const ExpertLoraFactors& f, int expert, const std::uint16_t* x, int hidden, int inter, std::uint16_t* terms, bool always_only) {
     float u[kExpertLoraMaxRank];
     const std::uint16_t* a = of(f.in_a, f.in_a_shared, expert, static_cast<std::ptrdiff_t>(f.in_rank) * hidden);
     for (int j = 0; j < f.in_rank; ++j) { u[j] = product(vector, a + static_cast<std::ptrdiff_t>(j) * hidden, x, hidden); }
     const auto part = [&](const ExpertLoraFactors::Rows& rows, std::uint16_t* out) {
-        if (rows.b == nullptr) {
+        const int rank = always_only ? rows.always : rows.rank;
+        if (rows.b == nullptr || rank == 0) {
             std::fill_n(out, inter, std::uint16_t{0});
             return;
         }
         const std::uint16_t* b = of(rows.b, rows.shared, expert, static_cast<std::ptrdiff_t>(rows.rank) * inter);
 #if defined(INFERNIX_EXPERT_LORA_X86)
         if (vector && inter % kBlock == 0) {
-            terms8(b, inter, u + rows.first, rows.rank, out);
+            terms8(b, inter, u + rows.first, rank, out);
             return;
         }
 #endif
-        for (int i = 0; i < inter; ++i) { out[i] = canon::f32_to_bf16_rn(expand(b + i, inter, u + rows.first, rows.rank)); }
+        for (int i = 0; i < inter; ++i) { out[i] = canon::f32_to_bf16_rn(expand(b + i, inter, u + rows.first, rank)); }
     };
     if (f.gate_rows) { part(f.gate, terms); }
     part(f.up, terms + (f.gate_rows ? inter : 0));
 }
 
-void cpu_add_down(bool vector, const ExpertLoraFactors& f, int expert, const std::uint16_t* h, int hidden, int inter, std::uint16_t* y) {
+void cpu_add_down(bool vector, const ExpertLoraFactors& f, int expert, const std::uint16_t* h, int hidden, int inter, std::uint16_t* y, bool always_only) {
+    const int rank = always_only ? f.down_always : f.down_rank;
+    if (rank == 0) { return; }
     float u[kExpertLoraMaxRank];
     const std::uint16_t* a = of(f.down_a, f.down_a_shared, expert, static_cast<std::ptrdiff_t>(f.down_rank) * inter);
-    for (int j = 0; j < f.down_rank; ++j) { u[j] = product(vector, a + static_cast<std::ptrdiff_t>(j) * inter, h, inter); }
+    for (int j = 0; j < rank; ++j) { u[j] = product(vector, a + static_cast<std::ptrdiff_t>(j) * inter, h, inter); }
     const std::uint16_t* b = of(f.down_b, f.down_b_shared, expert, static_cast<std::ptrdiff_t>(f.down_rank) * hidden);
 #if defined(INFERNIX_EXPERT_LORA_X86)
     if (vector && hidden % kBlock == 0) {
-        add8(b, hidden, u, f.down_rank, y);
+        add8(b, hidden, u, rank, y);
         return;
     }
 #endif
     for (int i = 0; i < hidden; ++i) {
-        const float c = expand(b + i, hidden, u, f.down_rank);
+        const float c = expand(b + i, hidden, u, rank);
         if (c != 0.0F) { y[i] = canon::f32_to_bf16_rn(canon::add_rn(canon::bf16_to_f32(y[i]), c)); }
     }
 }

@@ -57,10 +57,10 @@ Halves values(std::mt19937& rng, std::size_t n, float size) {
 
 struct Case {
     int hidden, inter, top_k, columns, rank, shared_rank;
-    bool common_a, masked;
+    bool common_a, masked, always = false; // always: all ranks but the last are an always-on adapter's, which a column left out keeps
     [[nodiscard]] std::string name() const {
         return "H " + std::to_string(hidden) + ", top " + std::to_string(top_k) + ", " + std::to_string(columns) + " columns, ranks " + std::to_string(rank) + " + " +
-               std::to_string(shared_rank) + (common_a ? ", one A" : "") + (masked ? ", masked" : "");
+               std::to_string(shared_rank) + (common_a ? ", one A" : "") + (masked ? ", masked" : "") + (always ? ", always-on ranks" : "");
     }
 };
 
@@ -96,6 +96,7 @@ void run(const Case& c, unsigned seed) {
     ops::MoeExpertLora call;
     if (c.rank > 0) { call.factors.down_a = a.p, call.factors.down_b = b.p, call.factors.down_rank = c.rank, call.factors.down_a_shared = c.common_a, call.factors.down_b_shared = true; }
     if (c.shared_rank > 0) { call.shared.down_a = sa.p, call.shared.down_b = sb.p, call.shared.down_rank = c.shared_rank, call.shared.down_a_shared = call.shared.down_b_shared = true; }
+    if (c.always) { call.factors.down_always = std::max(c.rank - 1, 0), call.shared.down_always = std::max(c.shared_rank - 1, 0); }
     call.ids = dids.p;
     check(ops::combine_lora_takes(call) && call.entries(K, T) == entries, c.name() + ": the combine takes these factors");
     const ops::ExpertLoraHook hook{.h = h.p, .entries = entries, .inter = I, .lanes = lanes};
@@ -176,6 +177,13 @@ INFERNIX_OP_TEST(combine_lora) {
     }
     // Every expert's own A with lanes left out, whatever the counter gave.
     run({2048, 512, 8, 16, 2, 1, false, true}, ++seed);
+    for (const auto [hidden, inter, top_k] : {std::array{2048, 512, 8}, std::array{2560, 640, 10}, std::array{3072, 1024, 8}}) {
+        for (const int columns : {5, 17}) {
+            run({hidden, inter, top_k, columns, 3, 2, false, true, true}, ++seed);
+            run({hidden, inter, top_k, columns, 4, 0, true, true, true}, ++seed);
+            cases += 2;
+        }
+    }
     std::printf("%d cases, combine_lora: %s\n", cases + 1, g_failures == 0 ? "passed" : "FAILED");
     return g_failures == 0 ? 0 : 1;
 }

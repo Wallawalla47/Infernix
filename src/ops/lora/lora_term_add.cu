@@ -57,7 +57,10 @@ __device__ __forceinline__ void store_y(void* y, std::int32_t stride, int t, int
 
 __device__ __forceinline__ unsigned load_pair(const std::uint16_t* p) { return *reinterpret_cast<const unsigned*>(p); }
 
-template <int Steps, int MN, bool Fp32>
+// The values of ranks k and k + 1 below `ranks`; +0 for the others.
+__device__ __forceinline__ unsigned first_ranks(unsigned pair, int k, int ranks) { return k + 1 < ranks ? pair : k < ranks ? pair & 0xFFFFU : 0U; }
+
+template <int Steps, int MN, bool Fp32, bool Always>
 __device__ __forceinline__ void term_body(const TermParams& a) {
     constexpr int kRank = Steps * 16;
     const int lane = static_cast<int>(threadIdx.x & 31U), warp = static_cast<int>(threadIdx.x >> 5);
@@ -100,9 +103,8 @@ __device__ __forceinline__ void term_body(const TermParams& a) {
         // This lane's C fragment elements: rows g and g + 8, columns 2q and 2q + 1 of the 8-column fragment; its B
         // operand: U's column g of the fragment.
         const int c0 = t0 + mn * 8 + 2 * q, c1 = c0 + 1;
-        const auto live = [&](int c) {
-            return c < a.columns && (!a.enabled || (a.slots[c / a.width] >= 0 && a.enabled[a.slots[c / a.width]]));
-        };
+        const auto on = [&](int c) { return !a.enabled || (a.slots[c / a.width] >= 0 && a.enabled[a.slots[c / a.width]]); };
+        const auto live = [&](int c) { return c < a.columns && ((Always && t.always > 0) || on(c)); };
         const bool live0 = live(c0), live1 = live(c1);
         float acc[4];
         const bool read = !a.alone;
@@ -113,12 +115,14 @@ __device__ __forceinline__ void term_body(const TermParams& a) {
         const int token  = t0 + mn * 8 + g;
         const bool has_u = token < a.columns;
         const std::uint16_t* u_col = t.u + static_cast<std::int64_t>(has_u ? token : 0) * t.u_stride;
+        const int ranks = Always && has_u && !on(token) ? t.always : kRank;
         float c[4] = {0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
         for (int ks = 0; ks < Steps; ++ks) {
             const int k       = ks * 16 + 2 * q;
-            const unsigned u0 = has_u ? load_pair(u_col + k) : 0U;
-            const unsigned u1 = has_u ? load_pair(u_col + k + 8) : 0U;
+            unsigned u0       = has_u ? load_pair(u_col + k) : 0U;
+            unsigned u1       = has_u ? load_pair(u_col + k + 8) : 0U;
+            if constexpr (Always) { u0 = first_ranks(u0, k, ranks), u1 = first_ranks(u1, k + 8, ranks); }
             mma_bf16(c[0], c[1], c[2], c[3], b[ks][0], b[ks][1], b[ks][2], b[ks][3], u0, u1);
         }
 #pragma unroll
@@ -131,9 +135,10 @@ __device__ __forceinline__ void term_body(const TermParams& a) {
 }
 
 // Calls of at most kNarrowT columns: one CTA per 128 rows, fewer CTAs than the GPU has SMs.
-template <int Steps, bool Fp32>
+// Always: some target has always-on ranks under a lane selection.
+template <int Steps, bool Fp32, bool Always>
 __global__ void __launch_bounds__(kWarps * 32) lora_term_kernel(const TermParams a) {
-    term_body<Steps, 1, Fp32>(a);
+    term_body<Steps, 1, Fp32, Always>(a);
 }
 
 // The register budget ptxas compiles the wide instances for, as CTAs an SM (.minnctapersm). Read off the SASS with CUDA
@@ -142,34 +147,34 @@ __global__ void __launch_bounds__(kWarps * 32) lora_term_kernel(const TermParams
 // and 5 fit more CTAs at 5, 6 and 8 steps but issue fewer loads ahead of the MMAs: a trade only a GPU run can settle.
 constexpr int kWideMinCtas = 3;
 
-template <int Steps, bool Fp32>
+template <int Steps, bool Fp32, bool Always>
 __global__ void __launch_bounds__(kWarps * 32, kWideMinCtas) lora_term_wide_kernel(const TermParams a) {
-    term_body<Steps, kWideMN, Fp32>(a);
+    term_body<Steps, kWideMN, Fp32, Always>(a);
 }
 
-template <int Steps, bool Fp32>
+template <int Steps, bool Fp32, bool Always>
 void launch(const TermParams& p, unsigned rows_grid, int columns, cudaStream_t stream) {
     if (columns <= kNarrowT) {
         CUDA_CHECK(pdl::launch_consumer({dim3(rows_grid, 1), dim3(kWarps * 32), 0, stream},
-                                        lora_term_kernel<Steps, Fp32>, p));
+                                        lora_term_kernel<Steps, Fp32, Always>, p));
     } else {
         const unsigned tiles = static_cast<unsigned>((columns + kWideMN * 8 - 1) / (kWideMN * 8));
         CUDA_CHECK(pdl::launch_consumer({dim3(rows_grid, tiles), dim3(kWarps * 32), 0, stream},
-                                        lora_term_wide_kernel<Steps, Fp32>, p));
+                                        lora_term_wide_kernel<Steps, Fp32, Always>, p));
     }
 }
 
-template <bool Fp32>
+template <bool Fp32, bool Always>
 void launch_steps(const TermParams& p, int steps, unsigned rows_grid, int columns, cudaStream_t stream) {
     switch (steps) {
-    case 1: launch<1, Fp32>(p, rows_grid, columns, stream); break;
-    case 2: launch<2, Fp32>(p, rows_grid, columns, stream); break;
-    case 3: launch<3, Fp32>(p, rows_grid, columns, stream); break;
-    case 4: launch<4, Fp32>(p, rows_grid, columns, stream); break;
-    case 5: launch<5, Fp32>(p, rows_grid, columns, stream); break;
-    case 6: launch<6, Fp32>(p, rows_grid, columns, stream); break;
-    case 7: launch<7, Fp32>(p, rows_grid, columns, stream); break;
-    default: launch<8, Fp32>(p, rows_grid, columns, stream); break;
+    case 1: launch<1, Fp32, Always>(p, rows_grid, columns, stream); break;
+    case 2: launch<2, Fp32, Always>(p, rows_grid, columns, stream); break;
+    case 3: launch<3, Fp32, Always>(p, rows_grid, columns, stream); break;
+    case 4: launch<4, Fp32, Always>(p, rows_grid, columns, stream); break;
+    case 5: launch<5, Fp32, Always>(p, rows_grid, columns, stream); break;
+    case 6: launch<6, Fp32, Always>(p, rows_grid, columns, stream); break;
+    case 7: launch<7, Fp32, Always>(p, rows_grid, columns, stream); break;
+    default: launch<8, Fp32, Always>(p, rows_grid, columns, stream); break;
     }
 }
 
@@ -191,24 +196,25 @@ void lora_term_add(const LoraTermArgs& a, cudaStream_t stream) {
     p.columns = a.columns;
     p.alone = a.alone;
     int ctas  = 0;
+    bool always = false;
     for (int i = 0; i < a.count; ++i) {
         const LoraTermTarget& t = a.targets[i];
         if (t.b == nullptr || t.u == nullptr || t.y == nullptr || t.rows <= 0 || t.y_stride < t.rows ||
-            (t.u_stride != 0 && t.u_stride < a.rank) || reinterpret_cast<std::uintptr_t>(t.b) % 16 != 0 ||
+            (t.u_stride != 0 && t.u_stride < a.rank) || t.always < 0 || t.always > a.rank || reinterpret_cast<std::uintptr_t>(t.b) % 16 != 0 ||
             reinterpret_cast<std::uintptr_t>(t.u) % 4 != 0) {
             throw std::invalid_argument("lora_term_add: a target's B (16-byte aligned), U, y, rows or strides");
         }
         p.targets[i]          = t;
         p.targets[i].u_stride = t.u_stride != 0 ? t.u_stride : a.rank;
         p.cta_begin[i]        = ctas;
+        always                = always || (a.enabled != nullptr && t.always > 0);
         ctas += (t.rows + kTileRows - 1) / kTileRows;
     }
     const auto grid = static_cast<unsigned>(ctas);
-    if (a.fp32_out) {
-        launch_steps<true>(p, a.rank / 16, grid, a.columns, stream);
-    } else {
-        launch_steps<false>(p, a.rank / 16, grid, a.columns, stream);
-    }
+    const auto run = [&]<bool Always>() {
+        a.fp32_out ? launch_steps<true, Always>(p, a.rank / 16, grid, a.columns, stream) : launch_steps<false, Always>(p, a.rank / 16, grid, a.columns, stream);
+    };
+    always ? run.template operator()<true>() : run.template operator()<false>();
 }
 
 } // namespace infernix::ops

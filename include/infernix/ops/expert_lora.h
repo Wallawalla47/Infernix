@@ -33,11 +33,15 @@ struct ExpertLoraHook {
     std::int32_t inter         = 0;       // I
     LoraLaneMask lanes{};                 // the columns that take the terms (none named: all)
     bool experts = true;                  // the routed experts have factors: the CPU service computes their terms too
+    // The factors are an always-on adapter's alone, in a call without a request that the gate selected: the CPU service, which has them joined with the gated
+    // adapter's, takes its columns as left out (ExpertLoraFactors::Rows::always).
+    bool always_only = false;
 
     [[nodiscard]] bool present() const noexcept { return terms != nullptr || h != nullptr; }
 };
 
-// terms[:, entry] for every entry of `ids` (I32 [top_k, T], the route's experts): BF16 [2 I or I, top_k * T], zero in a column `lanes` leaves out. x BF16 [H, T].
+// terms[:, entry] for every entry of `ids` (I32 [top_k, T], the route's experts): BF16 [2 I or I, top_k * T], of the always-on ranks alone (none: zero) in a column
+// `lanes` leaves out. x BF16 [H, T].
 // With form.shared, T more entries follow: one a column of a shared expert with those factors. Either set may lack the factors of a use; its entries then take zero.
 struct ExpertLoraForm {
     const ExpertLoraFactors* shared = nullptr; // a shared expert's own factors (one expert), read during the call
@@ -49,7 +53,7 @@ void expert_lora_gate_up(const Tensor& x, const Tensor& ids, const ExpertLoraFac
                          const ExpertLoraForm& form = {});
 
 // outputs[:, entry] = bf16(outputs[:, entry] + Bd (Ad h[:, entry])) for every entry of `ids`: h BF16 [I, top_k * T], outputs BF16 [H, >= top_k * T]. A column
-// that `lanes` leaves out keeps its outputs.
+// that `lanes` leaves out takes the always-on ranks alone (none: it keeps its outputs).
 void expert_lora_down(const Tensor& h, const Tensor& ids, const ExpertLoraFactors& factors, const LoraLaneMask& lanes, Tensor& outputs, cudaStream_t stream,
                       const ExpertLoraForm& form = {});
 
@@ -68,6 +72,7 @@ struct CombineLora {
         const std::uint16_t* b = nullptr; // BF16 [rank, H]
         std::int32_t rank      = 0;       // 0: no term
         bool a_shared          = false;
+        std::int32_t always    = 0;       // ExpertLoraFactors::down_always
     };
     Part routed, shared;               // `shared`: the shared expert's output, whose h stands at entry top_k * T + column
     const std::uint16_t* h  = nullptr; // BF16 [I, entries]

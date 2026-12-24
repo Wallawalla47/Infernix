@@ -342,7 +342,7 @@ struct MoeExpertLora {
 // Whether a call's combine can add its down terms, and that combine's operands.
 [[nodiscard]] inline bool combine_lora_takes(const MoeExpertLora& call) noexcept { return call.down() && combine_lora_takes(call.factors) && combine_lora_takes(call.shared); }
 [[nodiscard]] inline CombineLora combine_lora(const MoeExpertLora& call, const ExpertLoraHook& hook, std::int32_t top_k, std::int32_t columns) noexcept {
-    const auto part = [](const ExpertLoraFactors& f) { return f.down() ? CombineLora::Part{f.down_a, f.down_b, f.down_rank, f.down_a_shared} : CombineLora::Part{}; };
+    const auto part = [](const ExpertLoraFactors& f) { return f.down() ? CombineLora::Part{f.down_a, f.down_b, f.down_rank, f.down_a_shared, f.down_always} : CombineLora::Part{}; };
     return {.routed = part(call.factors), .shared = part(call.shared), .h = hook.h, .ids = call.ids, .inter = hook.inter, .entries = top_k * columns, .lanes = hook.lanes};
 }
 

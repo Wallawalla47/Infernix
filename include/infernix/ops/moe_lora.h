@@ -19,6 +19,7 @@ struct MoeLoraTerms {
     ExpertLoraFactors experts{};
     ExpertLoraFactors shared_job{}; // a shared expert that runs as the routed call's last job, in place of gate_up, product and down
     LoraLaneMask lanes{}; // --dynamic-lora: the call's columns that take the experts' terms (the shrinks have their own copy)
+    bool always_only = false; // ExpertLoraHook::always_only
 
     [[nodiscard]] bool reads_input() const noexcept { return input.a != nullptr; }
     [[nodiscard]] bool any() const noexcept { return reads_input() || product.a != nullptr || experts.present() || shared_job.present(); }

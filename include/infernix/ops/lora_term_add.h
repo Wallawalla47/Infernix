@@ -31,6 +31,7 @@ struct LoraTermTarget {
     std::int32_t y_stride  = 0;       // y's elements a column (outputs that share a column: rows of a wider plane)
     float scale            = 0.0F;
     std::int32_t u_stride  = 0;       // U's elements a column (a stack of a site's modules); 0: the rank
+    std::int32_t always    = 0;       // with LoraTermArgs::enabled: the first ranks, which a disabled column's output takes too (an always-on adapter's beside a gated one)
 };
 
 struct LoraTermArgs {
@@ -39,7 +40,7 @@ struct LoraTermArgs {
     bool fp32_out        = false;
     LoraTermTarget targets[kMaxLoraTermTargets];
     std::int32_t count = 0;
-    // Optional device lane selection. One slot for every `width` columns, negative for padding. Disabled outputs stay untouched.
+    // Optional device lane selection. One slot for every `width` columns, negative for padding. Disabled outputs stay untouched, or take a target's always-on ranks alone.
     const std::uint8_t* enabled = nullptr;
     const std::int32_t* slots = nullptr;
     std::int32_t width = 1;

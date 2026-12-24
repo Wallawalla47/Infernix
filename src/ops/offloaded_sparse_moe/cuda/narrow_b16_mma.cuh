@@ -258,7 +258,7 @@ __global__ void __launch_bounds__(kB16DownThread, 1) down_b16_kernel(B16Args a) 
         for (int i = warp; i < count * rank; i += kB16DownWarps) {
             const int c = i / rank, j = i % rank;
             const bool on = expert_lora::column_on(a.lanes, moe::wide::entry_column(work.entry(c), a.top_k, a.dispatch.shared_first));
-            const float u = on ? expert_lora::warp_product(terms->a[0] + j * G::kIntermediate, reinterpret_cast<const std::uint16_t*>(sm.h[c]), G::kIntermediate) : 0.0F;
+            const float u = on || j < a.factors.down_always ? expert_lora::warp_product(terms->a[0] + j * G::kIntermediate, reinterpret_cast<const std::uint16_t*>(sm.h[c]), G::kIntermediate) : 0.0F;
             if (lane == 0) { terms->u[c][j] = u; }
         }
         __syncthreads();

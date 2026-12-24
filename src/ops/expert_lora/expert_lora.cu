@@ -32,8 +32,8 @@ __device__ __forceinline__ void shrink(const std::uint16_t* a, const std::uint16
 
 // One entry's gate and up terms: `x` its column, `f` the factors that hold its expert, `u` the CTA's own.
 __device__ __forceinline__ void gate_up_entry(const std::uint16_t* x, const ExpertLoraFactors& f, int expert, bool on, int hidden, int inter, int parts, float* u, uint4* out) {
-    on = on && f.in_a != nullptr;
-    if (on) {
+    const bool any = f.in_a != nullptr && (on || f.gate.always + f.up.always > 0);
+    if (any) {
         shrink(f.in_a + (f.in_a_shared ? 0 : static_cast<std::int64_t>(expert) * f.in_rank * hidden), x, hidden, f.in_rank, u);
         __syncthreads();
     }
@@ -42,9 +42,10 @@ __device__ __forceinline__ void gate_up_entry(const std::uint16_t* x, const Expe
         const int row                       = v * kBlock - (parts == 2 && part == 1 ? inter : 0);
         const ExpertLoraFactors::Rows& rows = part == 0 ? f.gate : f.up;
         std::uint16_t values[kBlock]        = {};
-        if (on && rows.b != nullptr) {
+        const int rank                      = on ? rows.rank : rows.always;
+        if (any && rows.b != nullptr && rank > 0) {
             float c[kBlock];
-            expert_lora::expand_block(rows.b + (rows.shared ? 0 : static_cast<std::int64_t>(expert) * rows.rank * inter), inter, row, u + rows.first, rows.rank, c);
+            expert_lora::expand_block(rows.b + (rows.shared ? 0 : static_cast<std::int64_t>(expert) * rows.rank * inter), inter, row, u + rows.first, rank, c);
 #pragma unroll
             for (int i = 0; i < kBlock; ++i) { values[i] = expert_lora::canon::f32_to_bf16_rn(c[i]); }
         }
@@ -72,17 +73,18 @@ __global__ void __launch_bounds__(kThreads)
 
 // One entry's down term, added to `out` or (alone) written there.
 __device__ __forceinline__ void down_entry(const std::uint16_t* h, const ExpertLoraFactors& f, int expert, bool on, int hidden, int inter, bool alone, float* u, uint4* out) {
-    if (!on || f.down_a == nullptr) {
+    const int rank = on ? f.down_rank : f.down_always;
+    if (rank == 0 || f.down_a == nullptr) {
         for (int v = static_cast<int>(threadIdx.x); alone && v < hidden / kBlock; v += kThreads) { out[v] = make_uint4(0U, 0U, 0U, 0U); }
         return;
     }
-    shrink(f.down_a + (f.down_a_shared ? 0 : static_cast<std::int64_t>(expert) * f.down_rank * inter), h, inter, f.down_rank, u);
+    shrink(f.down_a + (f.down_a_shared ? 0 : static_cast<std::int64_t>(expert) * f.down_rank * inter), h, inter, rank, u);
     __syncthreads();
     const std::uint16_t* b = f.down_b + (f.down_b_shared ? 0 : static_cast<std::int64_t>(expert) * f.down_rank * hidden);
     for (int v = static_cast<int>(threadIdx.x); v < hidden / kBlock; v += kThreads) {
         const uint4 before = alone ? make_uint4(0U, 0U, 0U, 0U) : out[v];
         float c[kBlock], y[kBlock];
-        expert_lora::expand_block(b, hidden, v * kBlock, u, f.down_rank, c);
+        expert_lora::expand_block(b, hidden, v * kBlock, u, rank, c);
         expert_lora::unpack(before, y);
         std::uint16_t values[kBlock];
 #pragma unroll

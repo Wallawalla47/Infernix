@@ -2,7 +2,8 @@
 //
 // Oracle: the CPU engine's output of each routed (column, expert) pair with the same factors (its own contract test: test_expert_lora_cpu), one column at a time.
 //   - The exact routes equal it bit for bit at every width, wherever the record lies: in VRAM, staged, or computed by the CPU miss service, whose y carries the terms
-//     and joins the entries the GPU adapts itself. Columns a lane mask leaves out equal the unadapted expert, beside adapted ones of the same expert.
+//     and joins the entries the GPU adapts itself. Columns a lane mask leaves out equal the unadapted expert, beside adapted ones of the same expert; where the first
+//     ranks are an always-on adapter's, they equal the expert with those alone, as does a call that has them alone (ExpertLoraHook::always_only).
 //   - The rounded routes (BF16 tiles, FP4 terms, 8-bit activations) are compared through their own error: with the adapter their distance to the exact adapted
 //     output stays within 1.5 times the distance of their unadapted output to the exact unadapted one, plus a BF16 rounding of the output.
 //   - On every route, factors whose B is zero leave the bits of the call without an adapter.
@@ -171,6 +172,7 @@ struct Ranks {
     int gate, up, down;
     float size; // of B
     int shared_gate = 0, shared_up = 0, shared_down = 0;
+    bool always = false; // the first half of every part's ranks are an always-on adapter's
 };
 
 // Random factors of `experts` experts.
@@ -202,10 +204,36 @@ struct Factors {
     }
 };
 
+// The always-on ranks of `f` alone.
+ops::ExpertLoraFactors kept(ops::ExpertLoraFactors f) { return f.gate.always = f.up.always = f.down_always = 0, f; }
+
 struct Adapter {
     Factors experts, shared;
     Adapter(const Family& f, const Ranks& r, std::mt19937& rng)
-        : experts(f, kExperts, r.gate, r.up, r.down, r.size, rng), shared(f, 1, r.shared_gate, r.shared_up, r.shared_down, r.size, rng) {}
+        : experts(f, kExperts, r.gate, r.up, r.down, r.size, rng), shared(f, 1, r.shared_gate, r.shared_up, r.shared_down, r.size, rng) {
+        for (ops::ExpertLoraFactors* f : {&experts.host, &shared.host}) {
+            if (r.always) { f->gate.always = (f->gate.rank + 1) / 2, f->up.always = (f->up.rank + 1) / 2, f->down_always = (f->down_rank + 1) / 2; }
+        }
+    }
+    // The always-on adapter by itself: the rows of A past its ranks are zero.
+    [[nodiscard]] Adapter always_on(const Family& f) const {
+        Adapter out(*this);
+        for (Factors* part : {&out.experts, &out.shared}) {
+            const ops::ExpertLoraFactors& h = part->host;
+            const auto cut = [](Halves& a, int ranks, int first, int rank, int keep, int in) {
+                for (std::size_t e = 0; ranks > 0 && e < a.size() / (static_cast<std::size_t>(ranks) * in); ++e) {
+                    const auto at = a.begin() + static_cast<std::ptrdiff_t>((e * ranks + first) * in);
+                    std::fill(at + static_cast<std::ptrdiff_t>(keep) * in, at + static_cast<std::ptrdiff_t>(rank) * in, std::uint16_t{0});
+                }
+            };
+            cut(part->in_a, h.in_rank, h.gate.first, h.gate.rank, h.gate.always, f.shape.hidden), cut(part->in_a, h.in_rank, h.up.first, h.up.rank, h.up.always, f.shape.hidden);
+            cut(part->down_a, h.down_rank, 0, h.down_rank, h.down_always, f.shape.intermediate);
+            part->host = kept(h);
+            if (h.in_a != nullptr) { part->host.in_a = part->in_a.data(), part->host.gate.b = h.gate.b != nullptr ? part->gate_b.data() : nullptr, part->host.up.b = h.up.b != nullptr ? part->up_b.data() : nullptr; }
+            if (h.down_a != nullptr) { part->host.down_a = part->down_a.data(), part->host.down_b = part->down_b.data(); }
+        }
+        return out;
+    }
 };
 
 struct FactorsOnDevice {
@@ -269,7 +297,7 @@ public:
 
     // `inside`: the down terms in the experts' own pass, where the route has them (`took_inside` says so).
     bool took_inside = false;
-    Halves run(const Route& route_of, Place place, const OnDevice* adapter, const ops::LoraLaneMask& lanes, moe::CpuMissService* service, bool captured, bool inside = false) {
+    Halves run(const Route& route_of, Place place, const OnDevice* adapter, const ops::LoraLaneMask& lanes, moe::CpuMissService* service, bool captured, bool inside = false, bool always_only = false) {
         const auto& shape = bank_.family.shape;
         std::vector<std::int32_t> frames(kExperts, -1);
         for (int e = 0; e < kExperts; ++e) {
@@ -307,7 +335,7 @@ public:
             lora.ids         = ids_.p;
             source.lora_call = &lora;
             source.lora      = {.terms = lora.gate_up() ? terms.p : nullptr, .h = lora.down() ? h.p : nullptr, .entries = lora.entries(K_, T_), .inter = shape.intermediate, .lanes = lanes,
-                                .experts = lora.factors.present()};
+                                .experts = lora.factors.present(), .always_only = always_only};
             took_inside = inside && ops::moe_experts_take_down(Tensor(dx_.p, DType::BF16, {shape.hidden, T_}), lora, source, max_jobs, workspace.p,
                                                                Tensor(out.p, DType::BF16, {shape.hidden, entries()}));
             if (took_inside) { lora.down_in_experts = true, source.lora.h = nullptr; }
@@ -421,13 +449,14 @@ double change(const Halves& a, const Halves& b, const Halves& c, const Halves& d
 }
 
 void test_family(const Family& family, const std::vector<int>& widths, unsigned seed) {
-    std::mt19937 rng(seed);
+    std::mt19937 rng(seed), always_rng(seed + 1000); // the always-on cases' own, so that the others keep their values
     const Bank bank(family, rng);
     moe::CpuExpertTeam team(bank.team());
     const int H = family.shape.hidden;
-    const std::vector<Ranks> routed_only{{"all three parts", 2, 3, 2, 0.5F}, {"down alone", 0, 0, 1, 0.5F}, {"up alone", 0, 4, 0, 0.5F}, {"zero B", 2, 2, 2, 0.0F}};
+    const std::vector<Ranks> routed_only{{"all three parts", 2, 3, 2, 0.5F}, {"down alone", 0, 0, 1, 0.5F}, {"up alone", 0, 4, 0, 0.5F}, {"zero B", 2, 2, 2, 0.0F},
+                                         {"an always-on half", 2, 3, 3, 0.5F, 0, 0, 0, true}};
     const std::vector<Ranks> with_shared{{"all parts of both", 2, 3, 2, 0.5F, 3, 1, 4}, {"down of both", 0, 0, 1, 0.5F, 0, 0, 2}, {"the shared expert alone", 0, 0, 0, 0.5F, 2, 2, 2},
-                                         {"the routed experts alone", 2, 0, 2, 0.5F}, {"routed down, shared gate", 0, 0, 2, 0.5F, 3, 0, 0}, {"zero B", 2, 2, 2, 0.0F, 2, 2, 2}};
+                                         {"the routed experts alone", 2, 0, 2, 0.5F}, {"routed down, shared gate", 0, 0, 2, 0.5F, 3, 0, 0}, {"zero B", 2, 2, 2, 0.0F, 2, 2, 2}, {"an always-on half of both", 2, 3, 3, 0.5F, 3, 1, 4, true}};
     const std::vector<Ranks>& adapters = family.job ? with_shared : routed_only;
     std::vector<Route> routes{{"exact", moe::NarrowA16::kExact, moe::WideA16::kExact, true}};
     if (family.kind == Kind::A16 && family.shape == moe::kFlashNextShape) {
@@ -470,12 +499,15 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
         for (int e = 0; e < entries; ++e) { ++per[static_cast<std::size_t>(call.expert(e))]; }
         const bool wide = *std::max_element(per.begin(), per.end()) > moe::kMaxColumns;
         for (const Ranks& ranks : adapters) {
-            const Adapter adapter(family, ranks, rng);
+            const Adapter adapter(family, ranks, ranks.always ? always_rng : rng);
             const OnDevice device(adapter);
             const Halves want = ranks.size == 0.0F ? stock : reference(&adapter);
+            const Adapter first(adapter.always_on(family)); // without always-on ranks: no term at all
+            const OnDevice first_device(first);
+            const Halves out  = ranks.always ? reference(&first) : stock;
             Halves masked     = want;
             for (int e = 0; e < entries; ++e) {
-                if (on[static_cast<std::size_t>(call.column(e) % 4)] == 0) { std::copy_n(stock.begin() + static_cast<std::ptrdiff_t>(e) * H, H, masked.begin() + static_cast<std::ptrdiff_t>(e) * H); }
+                if (on[static_cast<std::size_t>(call.column(e) % 4)] == 0) { std::copy_n(out.begin() + static_cast<std::ptrdiff_t>(e) * H, H, masked.begin() + static_cast<std::ptrdiff_t>(e) * H); }
             }
             for (const Route& route : routes) {
                 for (const Place place : {Place::Vram, Place::Staged, Place::Cpu, Place::Mixed}) {
@@ -507,6 +539,15 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
                     if (const std::string stray = call.written(); !stray.empty()) { throw std::runtime_error(label + ", without an adapter: the call wrote its operands:" + stray); }
                     if (exact) { check(base == stock, label + ": the call without an adapter differs from the CPU engine" + difference(base, stock)); }
                     serve(adapter.experts.host.present() ? &adapter.experts.host : nullptr);
+                    // No request selected: the always-on factors on the device, both adapters' with the CPU service. And the call with every request selected.
+                    Halves only, every;
+                    if (ranks.always) {
+                        only  = call.run(route, place, &first_device, {}, service.get(), false, false, true);
+                        every = call.run(route, place, &device, {}, service.get(), false);
+                        check(!exact || only == out, label + ", always-on factors alone: " + std::to_string(differing(only, out, H, entries)) + " of " + std::to_string(entries) + " entries differ from the CPU engine");
+                        check(only != every && only != base, label + ": the always-on ranks alone are another adapter than both, and than none");
+                        ++compared;
+                    }
                     for (const bool captured : {false, true}) {
                         if (captured && (columns > 8 || place == Place::Staged)) { continue; }
                         for (const bool lanes : {false, true}) {
@@ -520,7 +561,14 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
                                 inside += call.took_inside;
                             }
                             if (const std::string stray = call.written(); !stray.empty()) { throw std::runtime_error(at + ": the call wrote its operands:" + stray); }
-                            if (ranks.size == 0.0F) {
+                            if (ranks.always) { // on every route, bit for bit: a column left out as in the call with the always-on factors alone
+                                Halves expected = every;
+                                for (int e = 0; lanes && e < entries; ++e) {
+                                    if (on[static_cast<std::size_t>(call.column(e) % 4)] == 0) { std::copy_n(only.begin() + static_cast<std::ptrdiff_t>(e) * H, H, expected.begin() + static_cast<std::ptrdiff_t>(e) * H); }
+                                }
+                                check(got == expected, at + ": " + std::to_string(differing(got, expected, H, entries)) + " of " + std::to_string(entries) + " entries differ from the route's own calls");
+                                check(!exact || got == (lanes ? masked : want), at + ": entries differ from the CPU engine");
+                            } else if (ranks.size == 0.0F) {
                                 check(got == base, at + ": " + std::to_string(differing(got, base, H, entries)) + " of " + std::to_string(entries) + " entries lost the unadapted bits");
                             } else if (exact) {
                                 const Halves& expected = lanes ? masked : want;

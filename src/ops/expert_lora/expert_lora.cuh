@@ -75,12 +75,12 @@ __device__ __forceinline__ void combine_ranks(const CombineLora& c, int t, int t
     for (int i = warp; i < top_k * c.routed.rank; i += kWarps) {
         const int slot = i / c.routed.rank, j = i % c.routed.rank, entry = t * top_k + slot;
         const std::int64_t row = (c.routed.a_shared ? 0 : static_cast<std::int64_t>(c.ids[entry]) * c.routed.rank) + j;
-        const float value = on ? warp_product(c.routed.a + row * c.inter, c.h + static_cast<std::int64_t>(entry) * c.inter, c.inter) : 0.0F;
+        const float value = on || j < c.routed.always ? warp_product(c.routed.a + row * c.inter, c.h + static_cast<std::int64_t>(entry) * c.inter, c.inter) : 0.0F;
         if (first) { put(slot, j, value); }
     }
     for (int j = warp; j < c.shared.rank; j += kWarps) {
         const float value =
-            on ? warp_product(c.shared.a + static_cast<std::int64_t>(j) * c.inter, c.h + static_cast<std::int64_t>(c.entries + t) * c.inter, c.inter) : 0.0F;
+            on || j < c.shared.always ? warp_product(c.shared.a + static_cast<std::int64_t>(j) * c.inter, c.h + static_cast<std::int64_t>(c.entries + t) * c.inter, c.inter) : 0.0F;
         if (first) { put(top_k, j, value); }
     }
 }

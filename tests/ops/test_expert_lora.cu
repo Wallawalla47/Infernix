@@ -5,7 +5,8 @@
 //     many, so the terms depend on neither the call's width nor the entry's place in it;
 //   - PEFT's term in FP64 over the represented factors, within the bound of FP32 chains of these lengths and one BF16 rounding.
 // Shared factors give what the same factor stored for every expert gives. A column the mask leaves out has zero gate and up terms and keeps its outputs; an expert
-// with zero factors keeps its outputs' bits, a negative zero's among them.
+// with zero factors keeps its outputs' bits, a negative zero's among them. Where the first ranks are an always-on adapter's, a column left out has the terms of
+// those ranks alone.
 
 #include "infernix/ops/expert_lora.h"
 
@@ -97,6 +98,7 @@ struct Ranks {
     int gate, up, down;
     bool joint;                  // one A for the gate's and the up rows (PEFT's gate_up_proj)
     bool shared_in, shared_down; // Tinker's shared halves: A over x, B on the hidden width
+    int gate_always = 0, up_always = 0, down_always = 0; // the first ranks, which a column left out keeps
 };
 
 constexpr int kExperts = 12, kEmpty = 5; // expert kEmpty has zero factors
@@ -128,11 +130,11 @@ struct Truth {
 
     // Rows' terms by the reference sequence, and the FP64 value with its bound.
     void term(const Halves& a, int a_ranks, int first, const Halves& b, int rank, int in, int out, int expert, const std::uint16_t* v, std::vector<float>& c,
-              std::vector<double>& exact, std::vector<double>& bound) const {
+              std::vector<double>& exact, std::vector<double>& bound, int kept = 1 << 20) const { // the first `kept` ranks'
         std::vector<float> u(std::size_t(rank), 0.0F);
         std::vector<double> u64(u.size()), u_bound(u.size());
         constexpr double eps = 0x1p-24;
-        for (int j = 0; j < rank; ++j) {
+        for (int j = 0; j < std::min(rank, kept); ++j) {
             const std::uint16_t* row = a.data() + (std::size_t(expert) * a_ranks + first + j) * in;
             u[j]                     = el::row_product(row, v, in);
             double sum = 0, size = 0;
@@ -171,6 +173,7 @@ struct OnDevice {
         if (t.shape.gated && t.ranks.gate > 0) { f.gate = {gate_b.data, 0, t.ranks.gate, false}; }
         f.up     = {up_b.data, t.up_first(), t.ranks.up, false};
         f.down_a = down_a.data, f.down_b = down_b.data, f.down_rank = t.ranks.down, f.down_b_shared = t.ranks.shared_down;
+        f.gate.always = t.ranks.gate_always, f.up.always = t.ranks.up_always, f.down_always = t.ranks.down_always;
     }
 };
 
@@ -196,9 +199,11 @@ void run(const Shape& s, const Ranks& r, const std::vector<int>& widths, unsigne
     const Device<std::uint8_t> don(enabled);
     // The reference of every entry of the widest call.
     const int all = most * s.top_k;
-    std::vector<Halves> want_terms(static_cast<std::size_t>(all)), want_y(static_cast<std::size_t>(all));
+    std::vector<Halves> want_terms(static_cast<std::size_t>(all)), want_y(static_cast<std::size_t>(all)), out_terms(want_terms.size()), out_y(want_terms.size()); // out_: in a column left out
     std::atomic<int> outside{0};
-    parallel(all, [&](int entry) {
+    parallel(2 * all, [&](int item) {
+        const int entry = item % all;
+        const bool off  = item >= all;
         std::vector<float> c;
         std::vector<double> exact, bound;
         const int e = ids[std::size_t(entry)];
@@ -207,14 +212,14 @@ void run(const Shape& s, const Ranks& r, const std::vector<int>& widths, unsigne
             const bool gate = s.gated && part == 0;
             if (gate && r.gate == 0) { continue; }
             truth.term(truth.in_a, truth.in_rank, gate ? 0 : truth.up_first(), gate ? truth.gate_b : truth.up_b, gate ? r.gate : r.up, s.hidden, s.inter, e,
-                       x.data() + std::size_t(entry / s.top_k) * s.hidden, c, exact, bound);
+                       x.data() + std::size_t(entry / s.top_k) * s.hidden, c, exact, bound, !off ? 1 << 20 : gate ? r.gate_always : r.up_always);
             for (int i = 0; i < s.inter; ++i) {
                 terms[std::size_t(part) * s.inter + i] = canon::f32_to_bf16_rn(c[i]);
                 if (std::fabs(value(terms[std::size_t(part) * s.inter + i]) - exact[i]) > bound[i] + 0x1p-8 * (std::fabs(exact[i]) + bound[i])) { ++outside; }
             }
         }
-        want_terms[std::size_t(entry)] = terms;
-        truth.term(truth.down_a, r.down, 0, truth.down_b, r.down, s.inter, s.hidden, e, h.data() + std::size_t(entry) * s.inter, c, exact, bound);
+        (off ? out_terms : want_terms)[std::size_t(entry)] = terms;
+        truth.term(truth.down_a, r.down, 0, truth.down_b, r.down, s.inter, s.hidden, e, h.data() + std::size_t(entry) * s.inter, c, exact, bound, off ? r.down_always : 1 << 20);
         Halves out(static_cast<std::size_t>(s.hidden));
         for (int i = 0; i < s.hidden; ++i) {
             const std::uint16_t before = y[std::size_t(entry) * s.hidden + i];
@@ -222,7 +227,7 @@ void run(const Shape& s, const Ranks& r, const std::vector<int>& widths, unsigne
             const double sum           = value(before) + exact[i];
             if (std::fabs(value(out[i]) - sum) > bound[i] + 0x1p-8 * (std::fabs(sum) + bound[i])) { ++outside; }
         }
-        want_y[std::size_t(entry)] = out;
+        (off ? out_y : want_y)[std::size_t(entry)] = out;
     });
     const std::string label = std::string(s.name) + " gate " + std::to_string(r.gate) + " up " + std::to_string(r.up) + " down " + std::to_string(r.down);
     check(outside == 0, label + ": " + std::to_string(outside) + " values outside the FP64 bound");
@@ -240,10 +245,10 @@ void run(const Shape& s, const Ranks& r, const std::vector<int>& widths, unsigne
             int wrong_terms = 0, wrong_y = 0;
             for (int entry = 0; entry < entries; ++entry) {
                 for (int i = 0; i < parts * s.inter; ++i) {
-                    wrong_terms += got_terms[std::size_t(entry) * parts * s.inter + i] != (live(entry) ? want_terms[std::size_t(entry)][i] : std::uint16_t{0});
+                    wrong_terms += got_terms[std::size_t(entry) * parts * s.inter + i] != (live(entry) ? want_terms : out_terms)[std::size_t(entry)][i];
                 }
                 for (int i = 0; i < s.hidden; ++i) {
-                    wrong_y += got_y[std::size_t(entry) * s.hidden + i] != (live(entry) ? want_y[std::size_t(entry)][i] : y[std::size_t(entry) * s.hidden + i]);
+                    wrong_y += got_y[std::size_t(entry) * s.hidden + i] != (live(entry) ? want_y : out_y)[std::size_t(entry)][i];
                 }
             }
             check(wrong_terms == 0 && wrong_y == 0, label + ", " + std::to_string(width) + (masked ? " columns, masked: " : " columns: ") + std::to_string(wrong_terms) + " terms and " +
@@ -305,6 +310,10 @@ INFERNIX_OP_TEST(expert_lora) {
     run({"Qwen3.5-122B", 3072, 1024, 8, true}, {0, 16, 64, false, false, false}, widths, 5);
     run({"Mistral 5 Nano", 768, 4096, 10, false}, {0, 16, 4, false, false, false}, widths, 6);
     run({"Inkling 2 Mini", 2304, 1152, 8, true}, {3, 3, 3, true, false, false}, widths, 7);
+    // An always-on adapter's ranks first: of every part, of the up rows alone, of the down rows alone.
+    run({"Flash-Next", 2560, 640, 10, true}, {3, 5, 4, false, false, false, 1, 3, 2}, widths, 8);
+    run({"Qwen3.6-35B", 2048, 512, 8, true}, {8, 24, 4, false, true, true, 0, 8, 0}, widths, 9);
+    run({"Mistral 5 Nano", 768, 4096, 10, false}, {0, 6, 9, false, false, false, 0, 0, 5}, widths, 10);
     std::printf("%s\n", g_failures == 0 ? "expert_lora: passed" : "expert_lora: FAILED");
     return g_failures == 0 ? 0 : 1;
 }

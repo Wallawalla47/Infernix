@@ -62,7 +62,8 @@ struct CpuExpertJob {
     // A W4A4 team's (Options::a16_jobs) job on 16-bit activations (MissRequest::a16): the exact W4A16 route over
     // `scales` (the stored multipliers). Every job of a round has the same value.
     bool a16  = false;
-    // The layer's low-rank factors (host memory), the expert's place in them and the columns that take its terms (bit c: column c): their y holds all three.
+    // The layer's low-rank factors (host memory), the expert's place in them and the columns that take its terms (bit c: column c): their y holds all three. A column
+    // left out takes the always-on ranks alone (ExpertLoraFactors::Rows::always).
     const ExpertLoraFactors* lora = nullptr;
     int expert       = 0;
     unsigned adapted = 0;
@@ -142,6 +143,7 @@ private:
     void round(int w);
     // Job j's terms for its gate/up items, null when none of its columns has any.
     const CpuExpertTerms* terms_of(int j, CpuExpertTerms& terms) const;
+    [[nodiscard]] static unsigned termed_columns(const CpuExpertJob& job) noexcept; // the columns with any term, as bits
     void work_a16(int w);
     void work_a4r(int w);
     void work_a8(int w);

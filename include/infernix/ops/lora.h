@@ -51,12 +51,19 @@ inline constexpr std::int32_t kLoraMaxRank     = 128; // padded rank of one adap
 // rank 32 1.9 % and 64 0.6 % faster), so only the narrow ones are built.
 inline constexpr std::int32_t kLoraRoundedMaxRank = 64;
 
-// A gated shrink writes positive BF16 zero for inactive columns. slots[t / width] maps a
+// A gated shrink writes positive BF16 zero for inactive columns (but for LoraAlwaysRows). slots[t / width] maps a
 // compact verification column to its persistent lane. Both arrays are device-resident.
 struct LoraLaneMask {
     const std::uint8_t* enabled = nullptr;
     const std::int32_t* slots = nullptr;
     std::int32_t width = 0;
+};
+
+// The rows of a gated shrink that every column takes, active or not: an always-on adapter's, where a site joins it with a gated one. A site's modules stand in
+// order, `module_rows` rows each (0: the site is one module), and module i's first always[i] rows are the always-on adapter's.
+struct LoraAlwaysRows {
+    std::int32_t module_rows = 0;
+    std::int32_t always[4]{};
 };
 
 // A's rows for one input site: BF16 [rows, k] row-major (k fastest).
@@ -65,6 +72,7 @@ struct LoraShrinkWeight {
     std::int32_t rows  = 0; // a multiple of 16
     std::int32_t k     = 0; // a multiple of kLoraShrinkChunk, at most 24 groups; a partial group takes the split schedule
     LoraLaneMask lanes{};
+    LoraAlwaysRows always{}; // with `lanes`
 };
 
 /**

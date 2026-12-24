@@ -274,6 +274,61 @@ void alone_case(const Shape& shape, int rank, int T, std::uint32_t seed) {
     free_target(t);
 }
 
+// A disabled column takes a target's always-on ranks: the bits of a call that has those factors alone. An enabled one takes them all; a target without any
+// leaves a disabled column untouched.
+void always_case(const Shape& shape, int rank, int always, int T, std::uint32_t seed) {
+    std::mt19937 gen(seed);
+    Target both = make_target(shape, rank, T, gen, false), other = make_target(shape, rank, T, gen, false);
+    const int own = (always + 15) / 16 * 16;
+    Target alone  = make_target(shape, own, T, gen, false);
+    const std::size_t rows = both.b.size() / rank;
+    std::fill(alone.b.begin(), alone.b.end(), std::uint16_t{0});
+    for (std::size_t r = 0; r < rows; ++r) { std::copy_n(both.b.begin() + static_cast<std::ptrdiff_t>(r * rank), always, alone.b.begin() + static_cast<std::ptrdiff_t>(r * own)); }
+    for (int c = 0; c < T; ++c) { std::copy_n(both.u.begin() + static_cast<std::ptrdiff_t>(c) * rank, always, alone.u.begin() + static_cast<std::ptrdiff_t>(c) * own); }
+    alone.y16 = both.y16, alone.y32 = both.y32, alone.scale = both.scale;
+    up(alone.db, alone.b), up(alone.du, alone.u);
+    const auto run = [&](std::vector<Target*> targets, int ranks, const std::int32_t* slots, const std::uint8_t* flags) {
+        ops::LoraTermArgs a;
+        a.columns = T, a.rank = ranks, a.fp32_out = shape.fp32, a.enabled = flags, a.slots = slots;
+        for (Target* t : targets) {
+            reset_y(*t);
+            a.targets[a.count++] = op_target(*t, 0);
+        }
+        if (flags != nullptr) { a.targets[0].always = always; }
+        ops::lora_term_add(a, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "lora_term_add");
+        std::vector<std::vector<std::uint32_t>> out;
+        for (const Target* t : targets) {
+            auto& bits = out.emplace_back(static_cast<std::size_t>(T) * shape.stride);
+            if (shape.fp32) {
+                const auto y = down(t->dy32, bits.size());
+                std::memcpy(bits.data(), y.data(), bits.size() * 4);
+            } else {
+                const auto y = down(t->dy16, bits.size());
+                std::copy(y.begin(), y.end(), bits.begin());
+            }
+        }
+        return out;
+    };
+    std::vector<int> slots(T);
+    for (int c = 0; c < T; ++c) { slots[c] = c % 2; }
+    auto* map   = dalloc<int>(T);
+    auto* flags = dalloc<std::uint8_t>(2);
+    up(map, slots), up(flags, std::vector<std::uint8_t>{0, 1});
+    const auto got = run({&both, &other}, rank, map, flags), all = run({&both, &other}, rank, nullptr, nullptr), first = run({&alone}, own, nullptr, nullptr);
+    for (int c = 0; c < T; ++c) {
+        for (int e = 0; e < shape.stride; ++e) {
+            const std::size_t at = static_cast<std::size_t>(c) * shape.stride + e;
+            std::uint32_t before = 0;
+            shape.fp32 ? static_cast<void>(std::memcpy(&before, &other.y32[at], 4)) : static_cast<void>(before = other.y16[at]);
+            if (got[0][at] != (slots[c] == 1 ? all : first)[0][at]) { fail(slots[c] == 1 ? "an enabled column differs" : "a disabled column lacks the always-on ranks alone", rank, T, 0, e, c); }
+            if (got[1][at] != (slots[c] == 1 ? all[1][at] : before)) { fail("the target without always-on ranks", rank, T, 1, e, c); }
+        }
+    }
+    cudaFree(map), cudaFree(flags);
+    for (Target* t : {&both, &other, &alone}) { free_target(*t); }
+}
+
 void zero_b_case(const Shape& shape, int rank, int T, std::uint32_t seed) {
     std::mt19937 gen(seed);
     Target t = make_target(shape, rank, T, gen, true);
@@ -326,6 +381,9 @@ INFERNIX_OP_TEST(lora_term_add) {
     }
     for (const int rank : {16, 128}) {
         for (const int T : {1, 8, 16}) { alone_case({"head", 4100, 4112, 0, true}, rank, T, seed++); }
+    }
+    for (const auto [rank, always] : {std::pair{16, 1}, std::pair{32, 16}, std::pair{32, 23}, std::pair{48, 24}, std::pair{128, 100}}) {
+        for (const int T : {1, 6, 40}) { always_case(wo[0], rank, always, T, seed++), always_case({"router", 256, 256, 0, true}, rank, always, T, seed++); }
     }
     // Every other k-step count: each has its own compiled instances, narrow and wide, BF16 and FP32.
     for (const int rank : {32, 48, 80, 96, 112}) {

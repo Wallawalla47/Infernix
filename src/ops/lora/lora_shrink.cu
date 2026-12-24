@@ -68,7 +68,7 @@ template <int NT, int G, bool Gated, bool Partial = false>
 __global__ __launch_bounds__(kThreads * G) void lora_shrink_split_kernel(const __nv_bfloat16* x,
                                                                          const __nv_bfloat16* __restrict__ a,
                                                                          __nv_bfloat16* u, int rows, int k, int tokens,
-                                                                         LoraLaneMask lanes, int width) {
+                                                                         LoraLaneMask lanes, LoraAlwaysRows always, int width) {
     extern __shared__ __align__(16) unsigned char split_shared[];
     cg::cluster_group cluster = cg::this_cluster();
     // A rank writes its group sums into rank 0's shared memory, which is valid only once every CTA of the cluster has
@@ -167,7 +167,11 @@ __global__ __launch_bounds__(kThreads * G) void lora_shrink_split_kernel(const _
         for (int v = 0; v < 4; ++v) {
             const int row = rg + (v >= 2 ? 8 : 0), token = t0 + (v & 1);
             if (token < tokens) {
-                const bool active = !Gated || lanes.enabled[lanes.slots[token / lanes.width]] != 0;
+                bool active = true;
+                if constexpr (Gated) {
+                    active = lanes.enabled[lanes.slots[token / lanes.width]] != 0 ||
+                             (always.module_rows == 0 ? row < always.always[0] : row % always.module_rows < always.always[row / always.module_rows]);
+                }
                 u[static_cast<std::int64_t>(token) * rows + row] = __float2bfloat16_rn(active ? values[v] : 0.0F);
             }
         }
@@ -1227,7 +1231,7 @@ void launch_split_as(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cuda
     config.numAttrs         = count;
     CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, static_cast<const __nv_bfloat16*>(x.data),
                                   static_cast<const __nv_bfloat16*>(a.a), static_cast<__nv_bfloat16*>(u.data), a.rows,
-                                  a.k, tokens, a.lanes, x.ne[0]));
+                                  a.k, tokens, a.lanes, a.always, x.ne[0]));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1277,6 +1281,9 @@ void lora_shrink(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaStre
     if (a.lanes.enabled || a.lanes.slots || a.lanes.width) {
         if (!a.lanes.enabled || !a.lanes.slots || a.lanes.width <= 0 || x.ne[1] % a.lanes.width != 0) {
             fail("a lane mask needs flags, sequence slots and an integral number of rows");
+        }
+        if (a.always.module_rows < 0 || (a.always.module_rows > 0 && (a.always.module_rows > a.rows || (a.rows - 1) / a.always.module_rows > 3))) {
+            fail("the always-on rows need a site of at most four modules");
         }
         return detail::launch_split<true>(x, a, u, stream);
     }

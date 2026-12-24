@@ -719,12 +719,17 @@ void CpuExpertTeam::work_ggml_a8(int w) {
         });
 }
 
+unsigned CpuExpertTeam::termed_columns(const CpuExpertJob& job) noexcept {
+    return job.lora != nullptr && job.lora->any_always() ? (1U << job.ncols) - 1U : job.adapted;
+}
+
 const CpuExpertTerms* CpuExpertTeam::terms_of(int j, CpuExpertTerms& terms) const {
     const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
-    if (!lora_gate_up_ || job.adapted == 0) { return nullptr; }
+    const unsigned takes = termed_columns(job);
+    if (!lora_gate_up_ || takes == 0) { return nullptr; }
     terms.inter = shape_.intermediate;
     for (int c = 0; c < job.ncols; ++c) {
-        terms.column[c] = (job.adapted >> c & 1U) != 0 ? &terms_[(static_cast<std::size_t>(j) * kMaxColumns + c) * 2 * shape_.intermediate] : nullptr;
+        terms.column[c] = (takes >> c & 1U) != 0 ? &terms_[(static_cast<std::size_t>(j) * kMaxColumns + c) * 2 * shape_.intermediate] : nullptr;
     }
     return &terms;
 }
@@ -742,7 +747,8 @@ void CpuExpertTeam::work(int w) {
     const std::size_t inter = static_cast<std::size_t>(shape_.intermediate);
     if (lora_gate_up_) {
         each(next_terms_, [&](const CpuExpertJob& job, std::size_t c, std::size_t packed) {
-            expert_lora::cpu_gate_up_terms(vector, *job.lora, job.expert, job.x[c], shape_.hidden, shape_.intermediate, &terms_[packed * 2 * inter]);
+            expert_lora::cpu_gate_up_terms(vector, *job.lora, job.expert, job.x[c], shape_.hidden, shape_.intermediate, &terms_[packed * 2 * inter],
+                                           (job.adapted >> c & 1U) == 0);
         });
         barrier();
     }
@@ -750,7 +756,7 @@ void CpuExpertTeam::work(int w) {
     if (lora_down_) {
         barrier();
         each(next_added_, [&](const CpuExpertJob& job, std::size_t c, std::size_t packed) {
-            expert_lora::cpu_add_down(vector, *job.lora, job.expert, &hv_[packed * inter], shape_.hidden, shape_.intermediate, job.y[c]);
+            expert_lora::cpu_add_down(vector, *job.lora, job.expert, &hv_[packed * inter], shape_.hidden, shape_.intermediate, job.y[c], (job.adapted >> c & 1U) == 0);
         });
     }
 }
@@ -883,7 +889,7 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat h
             (ggml && job.csf != nullptr) || (mxfp4_ && (ggml || a16 || job.csf != nullptr)) ||
             (job.refs != nullptr) != raised || (raised && live_.empty()) ||
             (ggml && (!ggml_ || !ggml_cpu_supported(job.ggml, shape_))) ||
-            (job.adapted != 0 && (job.lora == nullptr || terms_.empty())) ||
+            (job.adapted != 0 && job.lora == nullptr) || (termed_columns(job) != 0 && terms_.empty()) ||
             (a8 && !mxfp4_ && (ggml ? xa_.empty() || job.ggml.gate_up == QType::FP8_E4M3FN_B128 : x8_.empty()))) {
             throw std::invalid_argument("CpuExpertTeam: invalid job");
         }
@@ -895,11 +901,12 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat h
     adapted_columns_.clear();
     lora_gate_up_ = lora_down_ = false;
     for (std::size_t j = 0; j < jobs.size(); ++j) {
-        if (jobs[j].adapted == 0) { continue; }
+        const unsigned takes = termed_columns(jobs[j]);
+        if (takes == 0) { continue; }
         lora_gate_up_ = lora_gate_up_ || jobs[j].lora->gate_up();
         lora_down_    = lora_down_ || jobs[j].lora->down();
         for (int c = 0; c < jobs[j].ncols; ++c) {
-            if ((jobs[j].adapted >> c & 1U) != 0) { adapted_columns_.push_back(static_cast<std::int32_t>(j * kMaxColumns + static_cast<std::size_t>(c))); }
+            if ((takes >> c & 1U) != 0) { adapted_columns_.push_back(static_cast<std::int32_t>(j * kMaxColumns + static_cast<std::size_t>(c))); }
         }
     }
     next_terms_.store(0, std::memory_order_relaxed);

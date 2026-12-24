@@ -211,6 +211,22 @@ int check_shrink() {
             u_d.copy_to_host(expected.data(), expected.size() * 2);
             std::fill_n(expected.begin() + width * shape.rows, width * shape.rows, std::uint16_t{0});
             failures += compare_bits(label + " mixed lanes", u.data(), expected.data(), u.size());
+            // An always-on adapter's rows, the first ones of each module, stay in the column left out.
+            const int modules = shape.rows % 64 == 0 ? 4 : shape.rows % 48 == 0 ? 3 : 1, own = shape.rows / modules;
+            gated.always      = {modules == 1 ? 0 : own, {own / 2 + 1, 0, own, 3}};
+            ops::lora_shrink(xt, gated, ut, nullptr);
+            test::cuda_synchronize();
+            std::vector<std::uint16_t> kept(u.size());
+            u_d.copy_to_host(kept.data(), kept.size() * 2);
+            ops::lora_shrink(xt, weight, ut, nullptr);
+            test::cuda_synchronize();
+            u_d.copy_to_host(expected.data(), expected.size() * 2);
+            for (int c = width; c < 2 * width; ++c) {
+                for (int j = 0; j < shape.rows; ++j) {
+                    if (j % own >= gated.always.always[j / own]) { expected[static_cast<std::size_t>(c) * shape.rows + j] = 0; }
+                }
+            }
+            failures += compare_bits(label + " with always-on rows", kept.data(), expected.data(), kept.size());
         }
         std::vector<std::uint16_t> widest;
         for (const std::int32_t t : widths) {

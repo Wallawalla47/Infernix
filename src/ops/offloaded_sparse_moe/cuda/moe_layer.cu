@@ -928,7 +928,9 @@ __device__ __forceinline__ void plan_barrier() {
 
 // What a request's column says beside its index: the service adds the experts' low-rank terms to it.
 __device__ __forceinline__ int adapted_flag(const MoeExpertSource& source, int column) {
-    return (source.lora.terms != nullptr || source.lora.h != nullptr) && source.lora.experts && expert_lora::column_on(source.lora.lanes, column) ? offloaded_moe::kAdaptedColumn : 0;
+    return (source.lora.terms != nullptr || source.lora.h != nullptr) && source.lora.experts && !source.lora.always_only && expert_lora::column_on(source.lora.lanes, column)
+               ? offloaded_moe::kAdaptedColumn
+               : 0;
 }
 
 // A message's words (miss_request.h): each stored once, and never as kMissingWord.
