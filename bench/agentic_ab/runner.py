@@ -484,9 +484,11 @@ class ExternalServe:
         self.request_log = os.path.join(arm_dir, "request_log.jsonl")
         self.serve_log = os.path.join(arm_dir, "serve.log")
         self.proc = None
+        self.engine_config = None
 
     def command(self):
-        """The server's command line and working directory; records the engine settings in self.flags."""
+        """The server's command line and working directory; records the engine settings in self.flags and, for an
+        engine that reads a configuration file, its contents in self.engine_config."""
         if CONTROL_KIND == "sglang":
             self.flags = [(a, None) for a in SGLANG_CMD[1:]]
             return list(SGLANG_CMD), os.getcwd()
@@ -507,6 +509,7 @@ class ExternalServe:
                 json.dump(cfg, f, indent=1)
             self.flags = [("%s.%s" % (section, k), str(v)) for section in ("server", "engine")
                           for k, v in cfg[section].items()]
+            self.engine_config = cfg
             return [BASALT_EXE, "serve", "--config", path], os.path.dirname(os.path.dirname(BASALT_EXE))
         with open(STRATA_CONFIG, encoding="utf-8") as f:
             cfg = json.load(f)
@@ -516,6 +519,7 @@ class ExternalServe:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=1)
         self.flags = [(a, None) for a in cfg["args"]]
+        self.engine_config = cfg
         return [STRATA_PYTHON, os.path.join(STRATA_DIR, "serve", "server.py"), "--engine", "strata",
                 "--config", path, "--host", HOST, "--port", str(PORT)], STRATA_DIR
 
@@ -1196,6 +1200,7 @@ def run_arm(name, exe, model, flags, plan, run_dir, ctx):
         write_client_log(arm_dir)
     with open(os.path.join(arm_dir, "arm.json"), "w", encoding="utf-8") as f:
         json.dump({"arm": name, "exe": exe, "flags": flags, "env": ARM_ENV[name], "wall_seconds": wall,
+                   "engine_config": serve.engine_config if external else None,
                    "prime": prime, "failures": client.failures if client else []}, f, indent=1)
     return start, (client.failures if client else [("arm", "did not run")])
 

@@ -152,7 +152,11 @@ Several workload seeds (`--seeds`) show how much a result depends on the particu
    `python analyze.py <run_dir>` re-renders a report from whichever arms the run directory holds;
    every arm is compared with the control. `python analyze.py --aggregate <out> <run_dir>...`
    re-renders the combined report, with each run's validity warnings (from its `summary.json`; one written
-   before they were kept there is named, and re-rendering that run records them).
+   before they were kept there is named, and re-rendering that run records them). It pools only runs of one
+   comparison, and names what differs otherwise: the run's settings (the expert state policy among them) and, per arm,
+   the executable, its flags, the environment the run set, an external engine's configuration contents (from
+   `arm.json`) and the logged build. Log locations are not compared. What a run folder does not record is listed
+   in the report as not compared.
 
 | Variable | Default |
 |---|---|

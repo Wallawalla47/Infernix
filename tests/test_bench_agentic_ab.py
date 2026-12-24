@@ -298,9 +298,102 @@ def test_the_combined_report_keeps_each_runs_validity_warnings(tmp_path, capsys)
     assert "does not record whether its arms sent the same requests" in (tmp_path / "report.md").read_text(encoding="utf-8")
 
 
+def arm_settings(**over):
+    """An arm.json as the runner writes it."""
+    meta = {"exe": "llama C:\\llama\\llama-server.exe", "flags": [["--ctx-size", None], ["1000", None]], "env": {},
+            "engine_config": None, "wall_seconds": 60.0}
+    meta.update(over)
+    return meta
+
+
+def seed_run(run_dir: Path, seed, control=None, treatment=None, config=(), build="b1"):
+    cfg = {"model": "m.infernix", "max_context": 100000, "bat_max_context": 100000, "scale": 1.0, "corpus_commit": "c",
+           "seed": seed, "agent_max_tokens": 100, "control_exe": "old.exe", "treatment_exe": "new.exe",
+           "expert_state_reset": "auto", **dict(config)}
+    run_dir.mkdir()
+    (run_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    for arm, meta in (("control", control or arm_settings()), ("treatment", treatment or arm_settings())):
+        make_arm(run_dir, arm, [client_row(seed, arm=arm)], [done_event(seed)],
+                 serve_log="build %s\n" % build if build else "ready\n")
+        (run_dir / arm / "arm.json").write_text(json.dumps(meta), encoding="utf-8")
+    analyze.main([str(run_dir)])
+    return str(run_dir)
+
+
+def combined(tmp_path, first=(), second=()):
+    dirs = [seed_run(tmp_path / "a", 1, **dict(first)), seed_run(tmp_path / "b", 2, **dict(second))]
+    analyze.main(["--aggregate", str(tmp_path), *dirs])
+    return (tmp_path / "report.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("changed, named", [
+    ({"control": arm_settings(flags=[["--ctx-size", None], ["2000", None]])}, "control flags"),
+    ({"treatment": arm_settings(env={"INFERNIX_TMP_X": "1"})}, "treatment environment"),
+    ({"control": arm_settings(engine_config={"engine": {"threads": 8}})}, "control engine configuration"),
+    ({"control": arm_settings(exe="llama D:\\other\\llama-server.exe")}, "control executable"),
+    ({"build": "b2"}, "treatment build"),
+    ({"config": {"expert_state_reset": "off"}}, "expert_state_reset"),
+])
+def test_runs_with_other_engine_settings_are_not_pooled(tmp_path, changed, named):
+    with pytest.raises(SystemExit, match=named):
+        combined(tmp_path, second=changed)
+
+
+def test_log_locations_do_not_make_two_comparisons(tmp_path):
+    def settings(run):
+        return arm_settings(
+            flags=[["--log-file", None], ["C:\\%s\\llama.txt" % run, None], ["--route-trace", "C:\\%s\\t" % run],
+                   ["--log=C:\\%s\\x" % run, None], ["--ctx-size", None], ["1000", None], ["engine.log_dir", run]],
+            engine_config={"log": "C:\\%s\\engine.log" % run, "args": ["--log-file", "C:\\%s\\y" % run, "--fast"]})
+
+    report = combined(tmp_path, {"control": settings("a")}, {"control": settings("b")})
+    assert "Validity warnings" not in report and "not recorded" not in report
+    assert analyze.arm_identity(str(tmp_path / "a"), "control")["flags"] == [["--ctx-size", None], ["1000", None]]
+    assert analyze.arm_identity(str(tmp_path / "a"), "control")["engine_config"] == {"args": ["--fast"]}
+
+
+def test_missing_identity_is_noted_and_older_runs_still_pool(tmp_path):
+    old = arm_settings()
+    del old["engine_config"]
+    dirs = [seed_run(tmp_path / "a", 1, config={"control_kind": "basalt"}, control=old, build=None),
+            seed_run(tmp_path / "b", 2, config={"control_kind": "basalt"})]
+    (tmp_path / "b" / "treatment" / "arm.json").unlink()
+    for run in ("a", "b"):                                     # summaries from before they carried the identity
+        path = tmp_path / run / "summary.json"
+        summary = json.loads(path.read_text(encoding="utf-8"))
+        del summary["identity"]
+        path.write_text(json.dumps(summary), encoding="utf-8")
+    analyze.main(["--aggregate", str(tmp_path), *dirs])
+    report = (tmp_path / "report.md").read_text(encoding="utf-8")
+    note = next(line for line in report.splitlines() if line.startswith("**Not recorded"))
+    assert "seed 1 control: engine configuration, build" in note
+    assert "seed 2 treatment: executable, flags, environment" in note
+    assert "Validity warnings" not in report
+
+
 # ---------------------------------------------------------------------------------------
 # runner.py: parsing and bookkeeping
 # ---------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind, name, content", [
+    ("basalt", "BASALT_CONFIG", {"server": {"host": "h", "port": 1}, "engine": {"threads": 4}, "cache": {"gib": 8}}),
+    ("strata", "STRATA_CONFIG", {"args": ["--threads", "4"], "model": "m.gguf"}),
+])
+def test_an_external_arm_records_its_configuration_contents(tmp_path, monkeypatch, kind, name, content):
+    config = tmp_path / "engine.json"
+    config.write_text(json.dumps(content), encoding="utf-8")
+    monkeypatch.setattr(runner, "CONTROL_KIND", kind)
+    monkeypatch.setattr(runner, name, str(config))
+    monkeypatch.setattr(runner, "STRATA_EXTRA_ARGS", [])
+    monkeypatch.setattr(runner, "STRATA_DIR", str(tmp_path))
+    monkeypatch.setattr(runner, "STRATA_PYTHON", "python.exe")
+    monkeypatch.setattr(runner, "BASALT_EXE", str(tmp_path / "bin" / "basalt.exe"))
+    serve = runner.ExternalServe(str(tmp_path))
+    serve.command()
+    recorded = serve.engine_config
+    for key in content:
+        if key != "server":                                    # the runner sets its own host and port there
+            assert recorded[key] == content[key]
 
 def test_split_args_keeps_quoted_paths_whole():  # DR-254
     assert runner.split_args('--a --model "D:\\Model Library\\x.infernix" --name="a b" --n=3') == [

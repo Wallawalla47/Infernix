@@ -78,14 +78,82 @@ def load_jsonl(path):
     return rows
 
 
+def arm_meta(run_dir, arm):
+    """The arm's arm.json as the runner wrote it, or {} when it was not kept."""
+    path = os.path.join(run_dir, arm, "arm.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def logged_build(run_dir, arm):
+    """The build identity the arm's serve logged, or None."""
+    path = os.path.join(run_dir, arm, "serve.log")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                # The whole build identity as the serve logs it (release tag, hash, `-dirty`), not a hash alone.
+                m = re.search(r"\bbuild (?=\S*\d)(\S+)(?: \(CUDA [^)]*\))?\s*$", ln)
+                if m:
+                    return m.group(1)
+    return None
+
+
+# Where an engine writes its logs: it differs from run to run and does not change what is measured. Matched against a
+# flag's or a configuration key's name (`--log-file`, `engine.log_dir`, `log`, `--route-trace`).
+LOG_LOCATION = re.compile(r"(?:^|[._-])(?:log(?:[._-](?:file|dir|path|jsonl))?|route[_-]trace)$")
+
+
+def without_log_locations(flags):
+    """A list of [name, value] flags less the log locations. An external engine's command line is recorded as single
+    words with no values, so there a location is the word after its flag."""
+    out, is_location = [], False
+    for name, value in flags:
+        if is_location and value is None and not name.startswith("-"):
+            is_location = False
+            continue
+        flag, joined, _ = name.partition("=")
+        is_location = (flag.startswith("-") or value is not None) and bool(LOG_LOCATION.search(flag))
+        if is_location:
+            is_location = value is None and not joined
+            continue
+        out.append([name, value])
+    return out
+
+
+def without_log_keys(config):
+    """An engine configuration less its log locations, those among an `args` list's words too."""
+    if isinstance(config, list):
+        return [without_log_keys(v) for v in config]
+    if not isinstance(config, dict):
+        return config
+    out = {k: without_log_keys(v) for k, v in config.items() if not LOG_LOCATION.search(k)}
+    if isinstance(out.get("args"), list):
+        out["args"] = [w for w, _ in without_log_locations([(str(w), None) for w in out["args"]])]
+    return out
+
+
+def arm_identity(run_dir, arm):
+    """What the arm ran, as far as the run directory records it: executable, effective flags, the environment the run
+    set for it, an external engine's configuration contents and the build its serve logged."""
+    meta = arm_meta(run_dir, arm)
+    identity = {k: meta[k] for k in ("exe", "env", "engine_config") if k in meta}
+    if "flags" in meta:
+        identity["flags"] = without_log_locations(meta["flags"])
+    if "engine_config" in identity:
+        identity["engine_config"] = without_log_keys(identity["engine_config"])
+    build = logged_build(run_dir, arm)
+    if build:
+        identity["build"] = build
+    return identity
+
+
 def load_arm(run_dir, arm):
     d = os.path.join(run_dir, arm)
     client = load_jsonl(os.path.join(d, "client.jsonl"))
     server = load_jsonl(os.path.join(d, "request_log.jsonl"))
-    meta = {}
-    if os.path.exists(os.path.join(d, "arm.json")):
-        with open(os.path.join(d, "arm.json"), encoding="utf-8") as f:
-            meta = json.load(f)
+    meta = arm_meta(run_dir, arm)
     done, errs, start, thr = {}, {}, None, []
     for o in server:
         ev = o.get("event")
@@ -150,18 +218,8 @@ def load_arm(run_dir, arm):
                 "rounds": spec.get("rounds"),
             })
         reqs.append(r)
-    build = "?"
-    serve_log = os.path.join(d, "serve.log")
-    if os.path.exists(serve_log):
-        with open(serve_log, encoding="utf-8", errors="replace") as f:
-            for ln in f:
-                # The whole build identity as the serve logs it (release tag, hash, `-dirty`), not a hash alone.
-                m = re.search(r"\bbuild (?=\S*\d)(\S+)(?: \(CUDA [^)]*\))?\s*$", ln)
-                if m:
-                    build = m.group(1)
-                    break
     return {"arm": arm, "requests": reqs, "events": events, "start": start,
-            "throughput": thr, "meta": meta, "errors": errs, "build": build}
+            "throughput": thr, "meta": meta, "errors": errs, "build": logged_build(run_dir, arm) or "?"}
 
 
 def mean(v):
@@ -753,12 +811,29 @@ def flag_str(flags):
 POOLING_KEYS = ("model", "control_model", "max_context", "scale", "corpus_commit", "control_kind",
                 "treatment_exe", "control_exe", "alt_exe", "treatment_flags", "control_flags",
                 "alt_flags", "alt_extra_flags", "sampling", "agent_max_tokens",
-                "control_label", "treatment_label", "alt_label")
+                "control_label", "treatment_label", "alt_label", "expert_state_reset", "basalt_exe", "strata_python")
+# The same for what each arm ran (arm_identity): the config above carries the flags the runner derived, not an external
+# engine's own settings, an arm's environment or which build an executable path held.
+IDENTITY_FIELDS = (("exe", "executable"), ("flags", "flags"), ("env", "environment"),
+                   ("engine_config", "engine configuration"), ("build", "build"))
 
 
 def pooling_differences(configs):
     """The POOLING_KEYS whose values differ between the runs' configs."""
     return [k for k in POOLING_KEYS if len({json.dumps(c.get(k), sort_keys=True) for c in configs}) > 1]
+
+
+def identity_differences(identities, arms):
+    """The arms' settings that differ between the runs ({arm: identity} each), among the runs that record them."""
+    return ["%s %s" % (arm, label) for arm in arms for field, label in IDENTITY_FIELDS
+            if len({json.dumps(i[arm][field], sort_keys=True) for i in identities if field in i[arm]}) > 1]
+
+
+def identity_gaps(identity, arm, config):
+    """The IDENTITY_FIELDS the run does not record for the arm, among those it should."""
+    has_config = arm == "control" and config.get("control_kind") in ("basalt", "strata")
+    return [label for field, label in IDENTITY_FIELDS
+            if field not in identity and (field != "engine_config" or has_config)]
 
 
 def aggregate(out_dir, run_dirs):
@@ -780,7 +855,9 @@ def aggregate(out_dir, run_dirs):
     if len(set(seeds)) != len(seeds):
         raise SystemExit("aggregate needs distinct workload seeds (a copy of one run is not another "
                          "observation); got %s" % seeds)
-    differing = pooling_differences([s["config"] for _, s in runs])
+    # A summary written before it carried the identity: read from its run directory.
+    identities = [s.get("identity") or {a: arm_identity(d, a) for a in arms} for d, s in runs]
+    differing = pooling_differences([s["config"] for _, s in runs]) + identity_differences(identities, arms)
     if differing:
         raise SystemExit("aggregate pools only runs of one comparison; these settings differ between "
                          "the runs: %s" % ", ".join(differing))
@@ -807,6 +884,14 @@ def aggregate(out_dir, run_dirs):
                         "again" % (seed, os.path.join(d, "summary.json")))
     if problems:
         L.append("**Validity warnings:** " + "; ".join(problems) + "\n")
+    gaps = []
+    for seed, (_, s), identity in zip(seeds, runs, identities):
+        for a in arms:
+            missing = identity_gaps(identity[a], a, s["config"])
+            if missing:
+                gaps.append("seed %d %s: %s" % (seed, a, ", ".join(missing)))
+    if gaps:
+        L.append("**Not recorded, so not compared between the seeds:** " + "; ".join(gaps) + "\n")
     L.append("## Headline (mean over seeds, min-max in brackets)\n")
     L += table_header(arms, "%s vs %s, per seed")
     for label, path, fmt, kind, divisor in headline_specs(first["control"]):
@@ -888,7 +973,7 @@ def main(argv):
     problems += mismatched
     # Kept with the figures: the report over several seeds reads only this file, and must warn too.
     summary = dict({"config": cfg, "cold_seeds": sorted(cold), "cold_big_seeds": sorted(big),
-                    "validity_warnings": problems}, **ms)
+                    "validity_warnings": problems, "identity": {a: arm_identity(run_dir, a) for a in arms}}, **ms)
     with open(os.path.join(run_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=1)
 
