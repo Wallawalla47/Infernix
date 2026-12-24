@@ -678,7 +678,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         // A topped-up pool's range (a member of its own: none of the elastic pool's growth and shrinking applies).
         kv_top_up_vmm_ = std::make_unique<VmmRange>(device_.device, plan_.kv, kKvChunkBytes);
         kv_span_       = DeviceSpan{kv_top_up_vmm_->base(), plan_.kv};
-        if (!map_kv(*kv_top_up_vmm_, plan_.kv_floor_pages)) {
+        if (!runtime::expert_offload::map_kv_chunks(*kv_top_up_vmm_, kv_chunks(plan_, plan_.kv_floor_pages),
+                                                    device_.stream, runtime::expert_offload::KvMapping::FixedFloor)) {
             throw std::runtime_error("Qwen4: the KV pool's pages do not fit");
         }
         allocated += kv_top_up_vmm_->mapped_bytes();

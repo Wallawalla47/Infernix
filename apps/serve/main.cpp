@@ -437,6 +437,15 @@ int main(int argc, char** argv) {
                                      !options.api_key.empty());
 
         const bool ok = server.listen();
+#ifdef _WIN32
+        // No requests remain. Under CPU saturation the repeated handoffs between the teardown
+        // thread and CUDA driver threads can take longer than the launcher's stop deadline.
+        // Give both sides a turn ahead of normal background work for the rest of this process.
+        // Respect non-default priority classes and keep cleanup best-effort if Windows refuses.
+        if (GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS) {
+            (void)SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        }
+#endif
         if (!ok) {
             operational_log.listen_failure(options.host, options.port);
             return 1;

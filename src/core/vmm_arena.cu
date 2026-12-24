@@ -2,6 +2,7 @@
 
 #include "core/cuda_vmm.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace infernix {
@@ -85,37 +86,53 @@ VmmRange::VmmRange(int device, std::size_t reserve_bytes, std::size_t chunk_byte
     if (reserved_ == 0) { throw std::invalid_argument("VMM range: nothing to reserve"); }
     // The handle table first: a failed allocation then leaves no address range reserved (a throwing constructor runs
     // no destructor to free it).
-    handles_.assign(reserved_ / chunk_, 0);
+    mappings_.resize(reserved_ / chunk_);
     vmm::check(cuMemAddressReserve(&base_, reserved_, chunk_, 0, 0), "cuMemAddressReserve");
 }
 
 VmmRange::~VmmRange() {
-    // As ~VmmArena: queued work may still use a chunk (a Program constructor that failed after map_kv enqueued the
+    // As ~VmmArena: queued work may still use a chunk (a Program constructor that failed after map_kv_chunks enqueued the
     // chunks' zeroing, before its first synchronize), so the device drains before anything is unmapped.
     if (mapped_ != 0) { (void)cudaDeviceSynchronize(); }
-    for (std::size_t chunk = 0; chunk < handles_.size(); ++chunk) {
-        if (handles_[chunk] == 0) { continue; }
-        (void)cuMemUnmap(base_ + chunk * chunk_, chunk_);
-        (void)cuMemRelease(handles_[chunk]);
+    for (std::size_t chunk = 0; chunk < chunk_count();) {
+        const Mapping& run = mappings_[chunk];
+        if (run.handle == 0) {
+            ++chunk;
+            continue;
+        }
+        // cuMemUnmap requires the exact range of the original cuMemMap.
+        (void)cuMemUnmap(base_ + chunk * chunk_, run.chunks * chunk_);
+        (void)cuMemRelease(run.handle);
+        chunk += run.chunks;
     }
     if (base_ != 0) { (void)cuMemAddressFree(base_, reserved_); }
 }
 
 bool VmmRange::map(std::size_t chunk) {
-    if (chunk >= handles_.size()) { throw std::out_of_range("VMM range: chunk outside the reservation"); }
-    if (handles_[chunk] != 0) { return true; }
+    if (chunk >= chunk_count()) { throw std::out_of_range("VMM range: chunk outside the reservation"); }
+    return mapped(chunk) || map_run(chunk, 1);
+}
+
+bool VmmRange::map_run(std::size_t first, std::size_t count) {
+    if (count == 0 || first >= chunk_count() || count > chunk_count() - first) {
+        throw std::out_of_range("VMM range: invalid mapping extent");
+    }
+    for (std::size_t chunk = first; chunk < first + count; ++chunk) {
+        if (mapped(chunk)) { throw std::logic_error("VMM range: overlapping mappings"); }
+    }
     CUmemGenericAllocationHandle handle{};
-    if (!map_device_chunk(base_ + chunk * chunk_, chunk_, device_, handle)) { return false; }
-    handles_[chunk] = handle;
-    ++mapped_;
+    if (!map_device_chunk(base_ + first * chunk_, count * chunk_, device_, handle)) { return false; }
+    std::fill_n(mappings_.data() + first, count, Mapping{handle, count});
+    mapped_ += count;
     return true;
 }
 
 void VmmRange::unmap(std::size_t chunk) {
-    if (chunk >= handles_.size() || handles_[chunk] == 0) { throw std::logic_error("VMM range: chunk not mapped"); }
+    if (chunk >= chunk_count() || !mapped(chunk)) { throw std::logic_error("VMM range: chunk not mapped"); }
+    if (mappings_[chunk].chunks != 1) { throw std::logic_error("VMM range: cannot unmap part of a run"); }
     vmm::check(cuMemUnmap(base_ + chunk * chunk_, chunk_), "cuMemUnmap");
-    vmm::check(cuMemRelease(handles_[chunk]), "cuMemRelease");
-    handles_[chunk] = 0;
+    vmm::check(cuMemRelease(mappings_[chunk].handle), "cuMemRelease");
+    mappings_[chunk] = {};
     --mapped_;
 }
 

@@ -10,11 +10,13 @@
 
 #include "core/vram_budget.h"
 #include "runtime/expert_offload/elastic_frames.h"
+#include "runtime/expert_offload/elastic_kv.h"
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/memory_plan.h"
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -99,6 +101,35 @@ int main() {
             // The frames at the average frame stay near the bytes mapped, so frames taken at the average free them.
             const std::uint64_t at_average = static_cast<std::uint64_t>(r.frames()) * r.frame_bytes();
             require(at_average <= mapped + slack, "a stopped grow left more frames than its bytes hold");
+        }
+
+        // A fixed KV floor backs two planes with a hole between them. Top-up fills that hole
+        // one chunk at a time, so a spill can return either chunk without disturbing the floor.
+        {
+            using namespace infernix::runtime::expert_offload;
+            constexpr std::array<std::uint8_t, 7> floor{1, 1, 1, 0, 0, 1, 1};
+            constexpr std::array<std::uint8_t, 7> full{1, 1, 1, 1, 1, 1, 1};
+            infernix::VmmRange range(0, floor.size() * kKvChunkBytes, kKvChunkBytes);
+            require(map_kv_chunks(range, floor, stream, KvMapping::FixedFloor), "KV floor did not fit");
+            require(range.mapped_bytes() == 5 * kKvChunkBytes && !range.mapped(3) && !range.mapped(4),
+                    "KV floor backed a hole");
+            auto* marker = static_cast<std::uint8_t*>(range.base()) + 3 * kKvChunkBytes - 1;
+            require(cudaMemsetAsync(marker, 0x5a, 1, stream) == cudaSuccess, "write KV floor marker");
+            require(map_kv_chunks(range, full, stream), "KV top-up did not fit");
+            require(cudaStreamSynchronize(stream) == cudaSuccess, "KV top-up did not finish");
+            bool refused = false;
+            try { range.unmap(1); } catch (const std::logic_error&) { refused = true; }
+            require(refused, "allowed a partial unmap of the fixed KV floor");
+            std::array<std::uint8_t, 2> bytes{};
+            require(cudaMemcpy(bytes.data(), marker, bytes.size(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                        bytes[0] == 0x5a && bytes[1] == 0,
+                    "top-up changed the KV floor or failed to zero a new chunk");
+            range.unmap(4);
+            range.unmap(3);
+            require(range.mapped_bytes() == 5 * kKvChunkBytes, "top-up rollback changed the KV floor size");
+            for (std::size_t c = 0; c < floor.size(); ++c) {
+                require(range.mapped(c) == (floor[c] != 0), "top-up rollback changed the KV floor mapping");
+            }
         }
 
         // shrink_bytes after a stopped grow: at least the growth unmapped, and no pool grew.

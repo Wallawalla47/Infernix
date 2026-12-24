@@ -44,8 +44,8 @@ private:
     std::vector<CUmemGenericAllocationHandle> chunks_;
 };
 
-// A reserved virtual range whose chunks are mapped individually, anywhere in it (an elastic pool
-// whose planes each grow at their own end: design §19.3.11). Unmapped chunks must never be
+// A reserved virtual range with individually releasable chunks and optional runs that stay
+// mapped for its lifetime (design §19.3.11). Unmapped chunks must never be
 // accessed. Not thread-safe; the owner orders every unmap after the device work that reads it.
 class VmmRange {
 public:
@@ -57,13 +57,16 @@ public:
     [[nodiscard]] void* base() const noexcept { return reinterpret_cast<void*>(base_); }
     [[nodiscard]] std::size_t chunk_bytes() const noexcept { return chunk_; }
     [[nodiscard]] std::size_t reserved_bytes() const noexcept { return reserved_; }
-    [[nodiscard]] std::size_t chunk_count() const noexcept { return handles_.size(); }
+    [[nodiscard]] std::size_t chunk_count() const noexcept { return mappings_.size(); }
     [[nodiscard]] std::size_t mapped_bytes() const noexcept { return mapped_ * chunk_; }
-    [[nodiscard]] bool mapped(std::size_t chunk) const noexcept { return handles_[chunk] != 0; }
+    [[nodiscard]] bool mapped(std::size_t chunk) const noexcept { return mappings_[chunk].handle != 0; }
 
     // Maps chunk `chunk`; false (nothing mapped) when the device has no memory for it.
     [[nodiscard]] bool map(std::size_t chunk);
-    // Releases chunk `chunk`; the caller has finished every device access to it.
+    // Maps a fresh contiguous run as one allocation. On exhaustion returns false with nothing
+    // mapped. A multi-chunk mapping can only be released as a whole, at destruction.
+    [[nodiscard]] bool map_run(std::size_t first, std::size_t count);
+    // Releases a single-chunk mapping; the caller has finished every device access to it.
     void unmap(std::size_t chunk);
 
 private:
@@ -72,7 +75,11 @@ private:
     std::size_t reserved_ = 0;
     std::size_t mapped_   = 0;
     CUdeviceptr base_     = 0;
-    std::vector<CUmemGenericAllocationHandle> handles_; // 0: unmapped
+    struct Mapping {
+        CUmemGenericAllocationHandle handle = 0;
+        std::size_t chunks = 0; // repeated across the run so no member can be partially unmapped
+    };
+    std::vector<Mapping> mappings_;
 };
 
 namespace testing {

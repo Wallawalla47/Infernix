@@ -269,6 +269,12 @@ page group g
 Planes have Engine-lifetime-stable backing but need not form one contiguous blob. A page group is the
 smallest Device unit of allocation, reservation, reference and transfer.
 
+For Qwen4 with resident experts and KV top-up, the initial pool stays mapped until teardown.
+Adjacent 2 MiB chunks of this fixed portion share a CUDA mapping of up to 128 MiB to reduce
+serial driver calls at shutdown. Allocation pressure halves the run down to a single chunk.
+Holes between planes stay unbacked. Top-up still maps each new chunk separately so spill
+rollback can return it, as does the elastic pool for independent shrinking.
+
 Physical IDs can be in any order. The allocator can prefer returning contiguous IDs to improve locality,
 but correctness, admission and kernel launch topology do not depend on contiguity. Fixed-size page
 groups produce no variable-size external fragmentation and need no Device compaction.

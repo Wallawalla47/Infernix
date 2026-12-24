@@ -35,8 +35,12 @@ inline constexpr std::size_t kKvChunkBytes = 2ULL << 20;
 [[nodiscard]] std::vector<std::uint8_t> kv_chunks(const DeviceKVPagePoolLayout& layout, std::size_t region_bytes,
                                                   std::uint32_t pages, LayoutRegion fixed = {});
 [[nodiscard]] std::uint64_t kv_chunk_bytes(std::span<const std::uint8_t> chunks) noexcept;
+// Only the fixed floor can combine adjacent chunks. Elastic growth and a speculative top-up
+// must be able to release any new chunk independently.
+enum class KvMapping { Individual, FixedFloor };
 // Maps (and zeroes) the chunks `need` names that `range` lacks; false when the device has no memory for one.
-[[nodiscard]] bool map_kv_chunks(VmmRange& range, std::span<const std::uint8_t> need, cudaStream_t stream);
+[[nodiscard]] bool map_kv_chunks(VmmRange& range, std::span<const std::uint8_t> need, cudaStream_t stream,
+                                 KvMapping mapping = KvMapping::Individual);
 
 class ElasticKv {
 public:

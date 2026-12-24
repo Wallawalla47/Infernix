@@ -172,8 +172,12 @@ disappears and serving continues. Ctrl+Break, closing the console window and `SI
 Stopping refuses new connections, and every running and queued request ends with an HTTP 503
 `service_unavailable` error, or an error event on a stream that has already started. The Engine
 then saves the prefix cache when `--prefix-cache-file` is set, while the bottom line shows
-`Closing: saving the prefix cache | Press Ctrl+C again to exit without saving`. The process exits
-after logging `server stopped` and the save result. One more Ctrl+C during the stop exits at once
+`Closing: saving the prefix cache | Press Ctrl+C again to exit without saving`. The `server stopped`
+line marks the end of HTTP serving. The Engine can still be finishing the save and releasing GPU
+memory. Wait for process exit before starting another model on that GPU. On Windows, after HTTP
+serving ends, a server running at normal priority requests above-normal priority for the rest of
+shutdown so CPU contention delays GPU cleanup less. Other priority classes are preserved.
+One more Ctrl+C during the stop exits at once
 without saving: an unfinished save stops, its temporary file is deleted, and the previous file is
 kept. Ctrl+C with console text selected only copies the text. Windows ends the
 process about 5 seconds after its console window is closed, so stop with Ctrl+C when a large Host

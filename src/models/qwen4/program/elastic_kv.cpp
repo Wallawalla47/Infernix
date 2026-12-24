@@ -11,10 +11,6 @@
 
 namespace infernix::models::qwen4::detail {
 
-bool ProgramImpl::map_kv(VmmRange& range, std::uint32_t pages) {
-    return runtime::expert_offload::map_kv_chunks(range, kv_chunks(plan_, pages), device_.stream);
-}
-
 std::uint32_t ProgramImpl::kv_mapped_pages(const VmmRange& range, std::uint32_t from) const {
     const auto covered = [&](std::uint32_t pages) {
         const auto need = kv_chunks(plan_, pages);
@@ -75,7 +71,7 @@ std::optional<KvTopUp> ProgramImpl::top_up_kv() {
         const std::size_t before = range.mapped_bytes();
         SpillGuard guard(*vram_);
         guard.begin();
-        if (!map_kv(range, target)) {
+        if (!runtime::expert_offload::map_kv_chunks(range, kv_chunks(plan_, target), device_.stream)) {
             out.refused = true;
             target      = kv_mapped_pages(range, out.floor_pages);
         }

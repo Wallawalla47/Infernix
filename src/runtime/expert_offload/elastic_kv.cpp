@@ -26,12 +26,27 @@ std::uint64_t kv_chunk_bytes(std::span<const std::uint8_t> chunks) noexcept {
     return static_cast<std::uint64_t>(std::count(chunks.begin(), chunks.end(), std::uint8_t{1})) * kKvChunkBytes;
 }
 
-bool map_kv_chunks(VmmRange& range, std::span<const std::uint8_t> need, cudaStream_t stream) {
-    for (std::size_t c = 0; c < need.size(); ++c) {
-        if (need[c] == 0 || range.mapped(c)) { continue; }
-        if (!range.map(c)) { return false; }
+bool map_kv_chunks(VmmRange& range, std::span<const std::uint8_t> need, cudaStream_t stream, KvMapping mapping) {
+    // Thousands of serial driver unmaps can hold up shutdown under CPU contention on Windows.
+    // Keep each allocation bounded and retry down to the original 2 MiB unit under pressure.
+    constexpr std::size_t kMaxRun = (128ULL << 20) / kKvChunkBytes;
+    for (std::size_t c = 0; c < need.size();) {
+        if (need[c] == 0 || range.mapped(c)) {
+            ++c;
+            continue;
+        }
+        std::size_t count = 1;
+        if (mapping == KvMapping::FixedFloor) {
+            while (count < kMaxRun && c + count < need.size() && need[c + count] && !range.mapped(c + count)) {
+                ++count;
+            }
+        }
+        while (count > 1 && !range.map_run(c, count)) { count /= 2; }
+        if (count == 1 && !range.map(c)) { return false; }
         // Nothing reads a page before it is written, but a zeroed chunk keeps stray reads finite.
-        CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(range.base()) + c * kKvChunkBytes, 0, kKvChunkBytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(range.base()) + c * kKvChunkBytes, 0,
+                                   count * kKvChunkBytes, stream));
+        c += count;
     }
     return true;
 }

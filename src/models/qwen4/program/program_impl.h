@@ -3274,8 +3274,6 @@ private:
     // fixed pool's graph reserve (internal_reserve), for the driver's and lazily loaded modules' memory.
     static constexpr std::uint64_t kTopUpKeptBytes = 128ULL << 20;
 
-    // Maps (and zeroes) the chunks of `range` pages [0, pages) need; false when the device has no memory.
-    bool map_kv(VmmRange& range, std::uint32_t pages);
     // The most pages [0, n) whose chunks `range` has all mapped (from `from`, up to the pool's planned pages).
     [[nodiscard]] std::uint32_t kv_mapped_pages(const VmmRange& range, std::uint32_t from) const;
 
