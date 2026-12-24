@@ -8,7 +8,7 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import type { Library, ModelArtifact, ModelConfig } from "@/lib/api-types";
-import { dynamicLoraPair, hasFlag, setFlag } from "@/lib/args";
+import { dynamicLoraPair, getFlagString, hasFlag, setFlag } from "@/lib/args";
 import { parseRepo } from "@/lib/utils";
 import { choicesFor, detectorFor } from "@/lib/dynamic-lora";
 import { useLibrary, useServeOptions, useTakesValue } from "@/lib/hooks";
@@ -29,13 +29,14 @@ function Setup({ model, config, library }: { model: ModelArtifact; config: Model
   const gates = library.sidecars.filter(g => g.gated && g.compatible_models.includes(model.key));
   const fitted = gates.filter(g => g.fitted_models.includes(model.key));
   const customTemplate = hasFlag(config.args, "--chat-template", takes);
-  const conflicts = ["--lora", "--ablate", "--dynamic-ablation", "--lossless", "--loop-adapter"]
+  const conflicts = ["--ablate", "--dynamic-ablation", "--lossless"]
     .filter(flag => hasFlag(config.args, flag, takes));
   const [custom, setCustom] = useState("");
   const [dialog, setDialog] = useState("");
   const [pending, setPending] = useState("");
   const [path, setPath] = useState(current.adapter);
   const [detector, setDetector] = useState<string>();
+  const [always, setAlways] = useState(getFlagString(config.args, "--lora", takes));
   const gate = detector ?? (current.gate || (!customTemplate && fitted.length === 1 ? fitted[0].path : ""));
   const installed = (repo: string) => library.adapters.find(a =>
     a.name.toLowerCase() === adapterFolderName(repo).toLowerCase());
@@ -49,6 +50,7 @@ function Setup({ model, config, library }: { model: ModelArtifact; config: Model
       if (!clear) for (const flag of conflicts) args = setFlag(args, flag, null, takes);
       args = setFlag(args, "--dynamic-lora", clear ? null : adapter.trim(), takes);
       args = setFlag(args, "--ablation-gate", clear ? null : gate.trim(), takes);
+      if (!clear) args = setFlag(args, "--lora", always || null, takes);
       return api.saveModelConfig(config.id, { args });
     },
     onSuccess: async (_, clear) => {
@@ -89,7 +91,17 @@ function Setup({ model, config, library }: { model: ModelArtifact; config: Model
     </Card>
     <DownloadsPanel />
     <Card className="gap-3 p-5">
-      <h2 className="font-semibold">3 · Pair with a request gate</h2>
+      <h2 className="font-semibold">3 · Keep another LoRA always on (optional)</h2>
+      <p className="text-sm text-muted-foreground">For example a coding-agent adapter. Every request runs with it, and a selected conversation runs with both. Check the gate's decisions with it: a gate is fitted without one.</p>
+      <select aria-label="Always-on LoRA" className={selectStyle} value={always} onChange={e => setAlways(e.target.value)}>
+        <option value="">None</option>
+        {adapters.filter(a => a.path === always || a.path !== adapter).map(a => <option key={a.key} value={a.path}>{a.name}</option>)}
+        {always && !adapters.some(a => a.path === always) && <option value={always}>Custom folder · verify base model</option>}
+      </select>
+      {always !== "" && always === adapter && <p className="text-sm">This is the conditional LoRA too: a selected conversation would apply it twice.</p>}
+    </Card>
+    <Card className="gap-3 p-5">
+      <h2 className="font-semibold">4 · Pair with a request gate</h2>
       <p className="text-sm text-muted-foreground">
         {download && <><a className={linkStyle} href={download.url} target="_blank" rel="noreferrer">{download.shared ? "Download a shared gate" : "Download the matching gate"}</a>. {download.shared && "Fitted on another conversion. Check its decisions before use. "}</>}
         Save the .safetensors file in a model folder and rescan, or paste its path below. A gated cut file works too. Only its detector is used.
@@ -128,7 +140,7 @@ export function AblationPage() {
     !model.missing_files.length && !model.option_support.unsupported.includes("--dynamic-lora"));
   const selected = items.find(x => x.config.id === id) ?? items[0];
   return <div className="mx-auto max-w-4xl space-y-5">
-    <PageHeader title="Dynamic LoRA" description="Start on the stock model. When the gate detects a likely refusal, replay the prompt with your LoRA and keep it active for that conversation." />
+    <PageHeader title="Dynamic LoRA" description="Requests run without this LoRA. When the gate detects a likely refusal, replay the prompt with your LoRA and keep it active for that conversation." />
     {library.error || options.error ? <p>{(library.error ?? options.error)?.message}</p>
       : !library.data || !options.data ? <p>Loading configurations…</p>
       : selected ? <>

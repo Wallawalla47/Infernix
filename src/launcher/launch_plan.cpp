@@ -300,7 +300,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     needs("--dynamic-lora", "--ablation-gate", set("--ablation-gate"));
     needs("--ablation-gate", "--dynamic-lora", set("--dynamic-lora"));
     if (set("--dynamic-lora")) {
-        for (const char* flag : {"--lora", "--ablate", "--dynamic-ablation", "--loop-adapter", "--lossless"}) {
+        for (const char* flag : {"--ablate", "--dynamic-ablation", "--lossless"}) {
             if (set(flag)) { warnings.push_back(std::string("--dynamic-lora conflicts with ") + flag); }
         }
     }
