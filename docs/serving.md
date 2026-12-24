@@ -788,7 +788,10 @@ waits for what follows it, since only a span that closes makes the call a quoted
 after the complete call, or after more calls, they are calls; when its closing backticks, or any other text, come after
 the call's `</tool_call>`, everything is content, and so is a call the output limit, a stop string or a cancellation
 ended the response at. These calls are read strictly, with or without `--tolerant-tool-calls`, and need the model's own
-form (`<function=NAME>`, then its parameters). A stream sends nothing from the token on until this is settled, then the
+form (`<function=NAME>`, then its parameters). A call that a value of such a call quotes is that value's text, as in any
+call, and on the constrained route the constraint opens no call at its token. The value is known by the model's framing:
+the function, the first parameter and the value each begin on a line of their own.
+A stream sends nothing from the token on until this is settled, then the
 whole calls or the withheld text. No constraint held such a call while it was written, so on the constrained route
 below it stays content where it names a `strict` tool or is one more than a request without parallel calls takes. A call
 at the end of the response that stays content for one of these reasons, or because it does not parse, is logged at

@@ -27,6 +27,8 @@ using TypeSet             = Contract::TypeSet;
 constexpr std::string_view kFunctionClose      = "</function>";
 constexpr std::string_view kInvokeClose        = "</invoke>";
 constexpr std::string_view kFunctionCallsClose = "</function_calls>";
+// The last two tags of a call with parameters before its `</tool_call>` (SpanCalls).
+constexpr std::string_view kLastTags = "</parameter></function>";
 
 struct RawParameter {
     std::string_view name;
@@ -1516,33 +1518,76 @@ void append_json_string_body(std::string& out, std::string_view text) {
 
 } // namespace
 
-void SpanCalls::open(std::size_t lead) noexcept {
-    clear();
-    state_ = State::Token;
-    lead_  = lead;
-    size_  = lead;
+bool SpanCalls::read_token(const MarkdownCodeTracker& code, std::size_t lead) noexcept {
+    if (inside()) { return false; }
+    if (complete()) {
+        open_next();
+        return false;
+    }
+    if (!code.token_in_open_span()) { return false; }
+    lead_ = lead;
+    size_ = lead;
+    open_next();
+    return true;
 }
 
 void SpanCalls::open_next() noexcept {
-    state_   = State::Token;
-    matched_ = 0;
+    const std::size_t lead_before = lead_, size_before = size_;
+    clear();
+    state_  = State::Token;
+    framed_ = true;
+    lead_   = lead_before;
+    size_   = size_before;
 }
 
-void SpanCalls::step(char byte) noexcept {
+bool SpanCalls::in_value() const noexcept {
+    // After the call's own last tags (outside a call the value quotes) its values are over: a model that leaves out the
+    // `</tool_call>` begins its next call there.
+    return inside() && framed_ && !closing_ && header_ == Header::Read &&
+           (quoted_ != 0 || last_tags_ != kLastTags.size());
+}
+
+// Reads for the function opener that makes a `<tool_call>` token inside the body a quoted call (the region parser's
+// quoted_call_at).
+void SpanCalls::quoted_opener(char byte, bool token) noexcept {
+    if (token) { quote_skip_ = static_cast<std::uint8_t>(kToolCallOpen.size()); }
+    if (quote_skip_ != 0) {
+        quote_probe_ = --quote_skip_ == 0 ? 1 : 0;
+        return;
+    }
+    if (quote_probe_ == 0 || (quote_probe_ == 1 && is_format_whitespace(byte))) { return; }
+    if (quote_probe_ == 2) { quote_invoke_ = byte == 'i'; }
+    const std::string_view opener = quote_invoke_ ? "<invoke" : "<function";
+    if (byte != opener[quote_probe_ - 1U]) {
+        quote_probe_ = 0; // no function follows the token: not a quoted call
+    } else if (quote_probe_ == opener.size()) {
+        quote_probe_ = 0;
+        ++quoted_;
+    } else {
+        ++quote_probe_;
+    }
+}
+
+void SpanCalls::step(char byte, bool token) noexcept {
     if (state_ == State::None) { return; }
     ++size_;
     // Reads `literal`, after white space where nothing of it is read yet: true once it is whole.
     const auto literal = [&](std::string_view text) {
-        if (matched_ == 0 && is_format_whitespace(byte)) { return false; }
+        if (matched_ == 0 && is_format_whitespace(byte)) {
+            line_ = byte == '\n';
+            return false;
+        }
         if (byte != text[matched_]) {
             clear();
             return false;
         }
+        if (matched_ == 0) { framed_ = framed_ && line_; }
         return ++matched_ == text.size();
     };
     const auto enter = [&](State state) {
         state_   = state;
         matched_ = 0;
+        line_    = false;
     };
     switch (state_) {
     case State::None: return;
@@ -1566,11 +1611,35 @@ void SpanCalls::step(char byte) noexcept {
         if (matched_ == 1) { closing_ = byte == '/'; }
         if (literal(closing_ ? kFunctionClose : std::string_view("<parameter"))) { enter(State::Body); }
         return;
-    case State::Body:
-        // `<` starts the closer and occurs nowhere else in it.
-        matched_ = byte == kToolClose[matched_] ? static_cast<std::uint8_t>(matched_ + 1) : byte == '<' ? 1 : 0;
-        if (matched_ == kToolClose.size()) { enter(State::Closed); }
+    case State::Body: {
+        // `<` starts each of the literals read here and occurs in them only where another of their tags begins.
+        const auto advance = [byte](std::uint8_t matched, std::string_view text) -> std::uint8_t {
+            if (matched != text.size() && byte == text[matched]) { return static_cast<std::uint8_t>(matched + 1); }
+            return byte == '<' ? 1 : 0;
+        };
+        const bool white = is_format_whitespace(byte);
+        if (header_ == Header::Name) {
+            if (byte == '>') { header_ = Header::End; }
+        } else if (header_ == Header::End) {
+            framed_ = framed_ && (byte == '\n' || byte == '\r');
+            header_ = Header::Read;
+        }
+        quoted_opener(byte, token);
+        if (!white || (last_tags_ != kParameterClose.size() && last_tags_ != kLastTags.size())) {
+            last_tags_ = advance(last_tags_, kLastTags);
+        }
+        if (!white) { quote_ended_ = false; }
+        matched_ = advance(matched_, kToolClose);
+        if (matched_ != kToolClose.size()) { return; }
+        if (quoted_ == 0) {
+            enter(State::Closed);
+        } else {
+            --quoted_;
+            matched_     = 0;
+            quote_ended_ = true;
+        }
         return;
+    }
     case State::Closed:
         if (!is_format_whitespace(byte)) { clear(); }
         return;
@@ -1583,23 +1652,18 @@ CallMarkers::Open CallMarkers::step(char byte, bool token, std::string* text) {
         if (marker_ != 0) { release_held(text); }
         if (!quotes_) { return Open::Token; }
         const MarkdownCodeTracker before = code_before_marker();
-        if (!before.quotes_token()) { return Open::Token; }
+        if (!span_calls_.quotes_token(before)) { return Open::Token; }
         // Quoted: its bytes continue as ordinary text below. Inside a code span still open they may be a call's.
-        if (span_calls_.complete()) {
-            span_calls_.open_next();
-        } else if (!span_calls_.inside() && before.token_in_open_span()) {
-            span_calls_.open(held_.size());
-            span_calls_code_ = code_;
-        }
+        if (span_calls_.read_token(before, held_.size())) { span_calls_code_ = code_; }
     }
-    span_calls_.step(byte);
+    span_calls_.step(byte, token);
     if (marker_ != 0) {
         held_.push_back(byte);
         ++marker_;
         const std::string_view tag = std::string_view(held_).substr(held_.size() - marker_);
         if (matches_bare_marker(tag)) {
-            // Quoted, or inside a `<tool_call>` that is text: text.
-            if ((quotes_ && code_before_marker().in_code()) || after_text_wrapper()) {
+            // Quoted, in a value of a call inside an open code span, or inside a `<tool_call>` that is text: text.
+            if ((quotes_ && code_before_marker().in_code()) || span_calls_.in_value() || after_text_wrapper()) {
                 release_held(text);
                 return Open::None;
             }
@@ -2184,8 +2248,8 @@ void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
                                "tool continuation must contain no completed calls");
     }
     // Whole calls the client wrote inside an open code span are the text of the answer it continues, never the model's
-    // calls; one it left open there may be.
-    if (markers_.span_calls().complete()) {
+    // calls; one it left open there, also right after a call its value quotes, may be.
+    if (markers_.span_calls().complete() && !markers_.span_calls().inside()) {
         markers_.clear_span_calls();
         span_text_.clear();
         span_tokens_.clear();

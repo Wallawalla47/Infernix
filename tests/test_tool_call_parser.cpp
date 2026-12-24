@@ -2006,6 +2006,25 @@ int test_calls_in_open_code_span() {
         const std::string stray = "Fix the ` first:";
         // A backtick in a value closes no quoted example: the call goes on, and the turn ends after it.
         expect(contract, tolerant, stray + tool_call("write", {{"path", "`date`.txt"}}), {stray, {"`date`.txt"}, "none"});
+        // A call that a value quotes is that value's text wherever its token stands, at a line's start too: the outer call
+        // runs with the document whole, never the quoted one. So is a quoted opener without its closer.
+        const std::string opener_alone = "grep -n '<tool_call>\n<function=write>' notes.txt";
+        for (const std::string& document : std::vector<std::string>{
+                 "Format:\n" + second + "\nEach call is its own region.", "Two calls:\n" + second + "\n" + call + "\nDone.", second,
+                 "Format:\n" + tool_call("remove", {{"path", b}}), "Run `ls`, then:\n<function=write>\n" + second + "\n", opener_alone}) {
+            const auto outer = tool_call("write", {{"path", document}});
+            expect(contract, tolerant, stray + outer, {stray, {document}, "none"});
+            expect(contract, tolerant, stray + outer + "\n" + second, {stray, {document, b}, "none"});
+            // Text after it: a quoted example, no call.
+            const std::string example = stray + outer + " Done.";
+            expect(contract, tolerant, example, {example, {}, document == opener_alone ? "trailing_content" : "none"});
+        }
+        // An example in an inline code span that stops short of its closer takes no later call for its text, and neither
+        // does a call that leaves out its `</tool_call>`.
+        const std::string shorthand = "Write `<tool_call><function=write><parameter=path>` before it.";
+        expect(contract, tolerant, shorthand + "\n" + second, {shorthand, {b}, "none"});
+        const std::string unclosed = stray + call.substr(0, call.find("\n</tool_call>"));
+        expect(contract, tolerant, unclosed + "\n" + second, {unclosed, {b}, "none"});
         // A quoted example, then the real call.
         const std::string example = "Use `" + call + "` like this. Now for real:";
         expect(contract, tolerant, example + second, {example, {b}, "none"});
@@ -2653,11 +2672,11 @@ int test_quoted_call_closers() {
 // after a quoted call), no quoted call runs: not as a later candidate once the value's call fails (H1), not
 // from open thinking, and the value's call is never read as complete with its value cut at a quoted call's
 // closers (H2). The value's call is complete with the document intact, or a truncation (tolerant, cut short)
-// of a prefix of it, flagged. Every prefix of the answer, strict and tolerant.
+// of a prefix of it, flagged. Every prefix of the answer, strict and tolerant. `before`: the answer's text before the call.
 int quoted_calls_never_run(const std::shared_ptr<const fi::ToolCallOutputContract>& contract,
-                           const std::string& document) {
-    const std::string label  = " [" + document.substr(0, document.find('\n')) + "]";
-    const std::string answer = "I'll write it.\n" + tool_call("write_file", {{"path", "docs/format.md"}, {"content", document}});
+                           const std::string& document, const std::string& before = "I'll write it.\n") {
+    const std::string label  = " [" + before.substr(0, before.find('\n')) + " " + document.substr(0, document.find('\n')) + "]";
+    const std::string answer = before + tool_call("write_file", {{"path", "docs/format.md"}, {"content", document}});
     int failures             = 0;
     for (const bool tolerant : {false, true}) {
         const auto whole = parse(answer, 64, *contract, tolerant);
@@ -2737,8 +2756,11 @@ std::shared_ptr<const fi::ToolCallOutputContract> weather_and_write_file() {
 
 int test_quoted_calls_in_a_value_never_run() {
     const auto quoted = [](std::string_view city) { return tool_call("get_weather", {{"city", city}}); };
-    return quoted_calls_never_run(weather_and_write_file(), "Two calls in one turn:\n" + quoted("Paris") + "\n" +
-                                                                quoted("Rome") + "\nEach call is its own region.");
+    const std::string document =
+        "Two calls in one turn:\n" + quoted("Paris") + "\n" + quoted("Rome") + "\nEach call is its own region.";
+    // Also where the call stands inside a code span that a stray backtick left open.
+    return quoted_calls_never_run(weather_and_write_file(), document) +
+           quoted_calls_never_run(weather_and_write_file(), document, "The stray ` is fixed:");
 }
 
 // A value quoting a call's closing lines and then a call: the later closer that shows the closing lines quoted lies

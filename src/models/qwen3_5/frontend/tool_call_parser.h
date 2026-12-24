@@ -150,24 +150,38 @@ private:
 // The calls the model wrote inside a code span that was still open (`` the stray ` here:<tool_call> ``), read as they
 // go on. A backtick run that never closes is text (CommonMark), so such a call may be real; a quoted example is
 // followed by the backticks that close its span. What follows tells them apart: the bytes from the `<tool_call>` token
-// on are SpanCalls while they are calls in the model's own form (`<function=NAME>`, then its parameters, up to the
-// first `</tool_call>`; then white space, or the next call's token), and any other byte ends the reading: a quoted
-// example. A backtick inside a value ends nothing (a shell command holds them). It only watches: the bytes are text
-// until the caller, at the end of the output or at a call that opens outside code, takes the calls instead.
+// on are SpanCalls while they are calls in the model's own form (`<function=NAME>`, then its parameters, up to its
+// `</tool_call>`; then white space, or the next call's token), and any other byte ends the reading: a quoted
+// example. A backtick inside a value ends nothing (a shell command holds them), and neither does a call the value quotes
+// (a token, then a function opener, up to its own `</tool_call>`, as the region parser reads it). It only watches: the
+// bytes are text until the caller, at the end of the output or at a call that opens outside code, takes the calls
+// instead. The grammar's companion (ToolCallRules) reads the answer's text with it too, so that the masks and the decoder
+// find the same tokens to be text.
 class SpanCalls {
 public:
-    // The token's first byte is the next one, after `lead` bytes of white space, which a call taken drops.
-    void open(std::size_t lead) noexcept;
-    // Another call's token begins at the next byte, after complete().
-    void open_next() noexcept;
-    void step(char byte) noexcept;
+    // Whether the model's `<tool_call>` token at the next byte is text: `code`, the code state before it, quotes it, or
+    // it stands in a value of a call read here (in_value()).
+    [[nodiscard]] bool quotes_token(const MarkdownCodeTracker& code) const noexcept {
+        return in_value() || code.quotes_token();
+    }
+    // That token is the next byte, and quotes_token(): it is a value's text, or the next call's after complete(), or it
+    // begins the calls where only an open code span quotes it (then true), after `lead` bytes of white space, which a call
+    // taken drops.
+    bool read_token(const MarkdownCodeTracker& code, std::size_t lead) noexcept;
+    // `token`: the model's `<tool_call>` token starts at `byte`.
+    void step(char byte, bool token) noexcept;
     void clear() noexcept { *this = {}; }
 
     [[nodiscard]] bool active() const noexcept { return state_ != State::None; }
-    // The bytes read are whole calls, then at most white space.
-    [[nodiscard]] bool complete() const noexcept { return state_ == State::Closed; }
+    // The bytes read are whole calls, then at most white space. After a call the value quotes, too, since that may have
+    // been this call's own closer (a value quoting an opener alone): the region parser tells.
+    [[nodiscard]] bool complete() const noexcept { return state_ == State::Closed || (inside() && quote_ended_); }
     // Past a call's `<function=NAME>` and the tag after it, before its `</tool_call>`.
     [[nodiscard]] bool inside() const noexcept { return state_ == State::Body; }
+    // Inside a parameter's value, or between two parameters, of a call that begins as the model frames one: the function,
+    // the first parameter and its value each on a line of their own. An example in an inline code span is not framed so,
+    // and where it stops short of its `</tool_call>` it does not take the call after it for its value's text.
+    [[nodiscard]] bool in_value() const noexcept;
     // The bytes read, the white space before the first token (lead()) included.
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
     [[nodiscard]] std::size_t lead() const noexcept { return lead_; }
@@ -182,12 +196,27 @@ private:
         Body,     // up to `</tool_call>`
         Closed,   // white space after it
     };
+    // The first parameter's opener in the body: `=NAME`, the byte after its `>`, or past both.
+    enum class Header : std::uint8_t { Name, End, Read };
+
+    void open_next() noexcept;
+    void quoted_opener(char byte, bool token) noexcept;
 
     State state_          = State::None;
-    bool closing_         = false; // Tag: `</` was read
+    bool closing_         = false; // Tag: `</` was read; Body: the call has no parameters
     std::uint8_t matched_ = 0;     // bytes of the state's literal read
-    std::size_t lead_     = 0;
-    std::size_t size_     = 0;
+    bool framed_          = false; // the call's openers so far begin a line each (in_value())
+    bool line_            = false; // the white space before the state's literal ends with a line break
+    // The body.
+    Header header_             = Header::Name;
+    std::uint8_t last_tags_    = 0;     // bytes read of a `</parameter>` and `</function>` with white space between them
+    std::uint8_t quote_skip_   = 0;     // bytes left of a `<tool_call>` token
+    std::uint8_t quote_probe_  = 0;     // 1 + the bytes read of the function opener after that token (0: none awaited)
+    bool quote_invoke_         = false; // that opener is `<invoke`
+    bool quote_ended_          = false; // a quoted call's closer was the last text read
+    std::uint32_t quoted_      = 0;     // the quoted calls open
+    std::size_t lead_          = 0;
+    std::size_t size_          = 0;
 };
 
 // The one reader of where a call opens in generated text: the model's `<tool_call>` token, unless it is quoted in

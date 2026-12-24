@@ -152,7 +152,8 @@ std::shared_ptr<const ToolMasks> make_tool_masks(const std::vector<std::string>&
 // `quotes`: in the answer's free text, a `<tool_call>` token inside Markdown code is a quoted example
 // (MarkdownCodeTracker::quotes_token, as the parser reads it): the text goes on; elsewhere, straight after a fence run
 // included, it opens a call. Masking the token there instead would change what the model writes. A call written after
-// a token quoted by a code span that never closes is read by the decoder alone (SpanCalls): its bytes are free text here.
+// a token quoted by a code span that never closes is the decoder's to read (SpanCalls): its bytes are free text here, and
+// so is a token in one of its values, a call that the value quotes, wherever it stands.
 class ToolCallRules final : public text::GrammarStateConstraint {
 public:
     ToolCallRules(std::shared_ptr<const CallFramingTable> table, std::shared_ptr<const ToolMasks> masks,
@@ -373,6 +374,7 @@ private:
         Phase phase = Phase::Text;
         ReasoningCursor reasoning;
         MarkdownCodeTracker code; // the free text's Markdown code state (`quotes`)
+        SpanCalls span;           // and the calls inside a code span still open, whose values keep their tokens
         CallFraming call;
         const CallShape* shape    = nullptr; // the call's tool
         std::ptrdiff_t previous   = -1;      // a strict call's last parameter index
@@ -707,7 +709,14 @@ private:
     }
 
     bool quoted(const Cursor& cursor, std::int32_t token) const noexcept {
-        return quotes_rule_ && token == tool_call_ && cursor.phase == Phase::Text && cursor.code.quotes_token();
+        return quotes_rule_ && token == tool_call_ && cursor.phase == Phase::Text && cursor.span.quotes_token(cursor.code);
+    }
+
+    // The free text's next bytes; `token`: they spell the `<tool_call>` token.
+    static void read_text(Cursor& cursor, std::string_view bytes, bool token) noexcept {
+        cursor.code.feed(bytes);
+        if (!cursor.span.active()) { return; }
+        for (std::size_t at = 0; at < bytes.size(); ++at) { cursor.span.step(bytes[at], token && at == 0); }
     }
 
     [[nodiscard]] bool turn_end(std::int32_t token) const noexcept {
@@ -750,7 +759,8 @@ private:
             return true;
         }
         if (quoted(cursor, token)) {
-            cursor.code.feed(kToolCallOpen); // text, spelled as the decoder publishes it
+            (void)cursor.span.read_token(cursor.code, 0);
+            read_text(cursor, kToolCallOpen, true); // text, spelled as the decoder publishes it
             return true;
         }
         if (token == tool_call_ && cursor.phase != Phase::Body) {
@@ -777,7 +787,7 @@ private:
         case Phase::Text:
             // Any token with bytes, or the turn's end; no other token without bytes is written.
             if (bytes.empty()) { return cursor.ended = turn_end(token); }
-            if (quotes_rule_) { cursor.code.feed(bytes); }
+            if (quotes_rule_) { read_text(cursor, bytes, false); }
             return true;
         case Phase::Branch:
         case Phase::Body:

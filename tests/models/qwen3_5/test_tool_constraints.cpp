@@ -342,6 +342,28 @@ void calls_in_open_spans(infernix::text::GrammarCompiler& compiled) {
     }
     // The grammar goes on holding the call it opened after the one in the span.
     require(!accepts(compiled, *bound, stray + call("a") + "\n" + call("b") + " Done."), "prose after the grammar's call was admitted");
+    // A token in a value of the call in the span, at a line's start too, is that value's text to both: the grammar opens no
+    // call there (a quoted one may name any tool), and the decoder runs the outer call with its document, never the quoted
+    // ones. A strict tool's call, which no grammar held, stays text, the quoted ones with it.
+    const std::string document = "Format:\n" + call("a", "other") + "\n" + call("b") + "\nDone.";
+    for (const bool strict : {false, true}) {
+        const auto tool = contract(schema({{"type", "string"}}), strict);
+        for (const std::string& after : {std::string(), std::string(" Done."), "\n" + call("c")}) {
+            const std::string text = stray + call(document) + after;
+            require(accepts(compiled, *tool, text), "the grammar opened a call at a token in a value of a call in an open code span");
+            std::vector<Json> wanted;
+            if (!strict && after != " Done.") { wanted.push_back(Json{{"x", document}}); }
+            if (after.starts_with('\n')) { wanted.push_back(Json{{"x", "c"}}); }
+            for (const std::size_t width : {std::size_t{1}, std::size_t{7}, text.size()}) {
+                frontend::ToolCallOutputDecoder decoder(tool, 64);
+                for (std::size_t at = 0; at < text.size(); at += width) { (void)feed(decoder, text, at, width); }
+                const auto terminal = decoder.finish();
+                std::vector<Json> read;
+                for (const auto& made : terminal.tool_calls) { read.push_back(Json::parse(made.arguments_json)); }
+                require(read == wanted, "a call quoted in a value of a call in an open code span ran, or cut that value");
+            }
+        }
+    }
 }
 
 // A raw value holds the whole call's closing lines when more value text follows (a file that documents

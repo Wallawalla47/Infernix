@@ -4408,7 +4408,8 @@ int test_tool_call_marker_by_token_identity() {
 }
 
 // A turn that ends right after a call behind a stray backtick on its line publishes the call (GitHub #123), on both
-// routes and in rounds of any width; a `</think>` token in the call's value is the value's, as in any call.
+// routes and in rounds of any width; a `</think>` token in the call's value is the value's, as in any call, and so is a
+// call it quotes.
 int test_call_in_open_code_span() {
     const Frontend frontend = make_frontend(resources());
     infernix::PromptInput input;
@@ -4429,17 +4430,22 @@ int test_call_in_open_code_span() {
             return frontend.make_output_session(prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {},
                                                 choice);
         };
-        std::vector<infernix::TokenId> tokens = fixture_tokens(before);
-        const auto append = [&](const std::vector<infernix::TokenId>& more) { tokens.insert(tokens.end(), more.begin(), more.end()); };
-        append(fixture_tokenizer().encode("<tool_call>\n<function=bash>\n<parameter=command>\ngrep "));
-        tokens.push_back(kFixtureThinkCloseToken);
-        append(fixture_tokenizer().encode(" t.jinja\n</parameter>\n</function>\n</tool_call>"));
-        tokens.push_back(eos);
-        for (const std::size_t round : {0U, 1U, 3U}) {
-            const Published turn = publish_rounds(make_session, tokens, round);
-            failures += check(turn.content == before &&
-                                  turn.calls == std::vector<std::string>{R"(bash {"command":"grep </think> t.jinja"})"},
-                              ("a call after a stray backtick on its line was published as text: [" + turn.content + "]").c_str());
+        // The markers in the call, a call that its value quotes included, are the model's tokens.
+        for (const std::string& command :
+             {std::string("grep </think> t.jinja"),
+              std::string("cat > format.md\n<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
+                          "</tool_call>\nThinking ends with </think>.")}) {
+            std::vector<infernix::TokenId> tokens = fixture_tokens(before);
+            const auto call = fixture_tokenizer().encode("<tool_call>\n<function=bash>\n<parameter=command>\n" + command +
+                                                         "\n</parameter>\n</function>\n</tool_call>");
+            tokens.insert(tokens.end(), call.begin(), call.end());
+            tokens.push_back(eos);
+            const std::string wanted = "bash " + nlohmann::json{{"command", command}}.dump();
+            for (const std::size_t round : {0U, 1U, 3U}) {
+                const Published turn = publish_rounds(make_session, tokens, round);
+                failures += check(turn.content == before && turn.calls == std::vector<std::string>{wanted},
+                                  ("a call after a stray backtick on its line was published as text: [" + turn.content + "]").c_str());
+            }
         }
     }
     return failures;
