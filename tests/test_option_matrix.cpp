@@ -116,6 +116,7 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--a8-activations"},
     {"--chat-template", "template.jinja"},
     {"--host-context-mib", "1024"},
+    {"--host-context-mib", "0"}, // the cache on the GPU alone, which only the Qwen3.5 family's can be
     {"--prefix-cache-file", "prefix.cache"},
     {"--prefix-cache-file", "prefix.cache", "--prefix-cache-save-mins", "5"},
     {"--cache-next-turn-ms", "100"},
@@ -243,6 +244,12 @@ const EngineRow kEngineRows[] = {
      [](EngineOptions& o) {
          o.enable_vision    = true;
          o.media_live_bytes = 0;
+     }},
+    // No cache, as the CLI and the benchmarks ask: its size of 0 is no question then.
+    {"no prefix cache, host_capacity_bytes 0",
+     [](EngineOptions& o) {
+         o.context_cache.enabled             = false;
+         o.context_cache.host_capacity_bytes = 0;
      }},
 };
 

@@ -422,7 +422,8 @@ Defaults per family ([recommended settings per model](cli.md#recommended-setting
 | Inkling 2 Mini | `--max-context auto`; for an artifact without the DSpark drafter, the DFlash2 companion found (`--draft-model`: `--spec auto` then drafts with it; beside DSpark it is left for you to choose, DSpark being faster in the agentic replay) |
 
 No family sets `--host-context-mib`: `infernix-serve`'s default (`auto`) gives the Host prefix cache all the RAM
-the model and its experts leave beyond `--ram-free-mib` ([serving guide](serving.md)).
+the model and its experts leave beyond `--ram-free-mib` ([serving guide](serving.md)). Only the Qwen3.5 and Qwen3.6
+models take `0` there; on the others the server refuses it, and the command preview says so.
 
 A 27B keeps all of its KV cache on the GPU, so its context is what the GPU holds beside the
 weights: the launcher sets `--max-context auto`, and the server sizes the context at startup to the

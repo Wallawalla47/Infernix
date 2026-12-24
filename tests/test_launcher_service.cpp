@@ -327,9 +327,17 @@ void test_kept_prefix_cache_needs_a_host_tier() {
         const Answer without = service.post(model + "/preview", {{"args", Json::array({"--host-context-mib", "0"})}});
         check(without.status == 200 && !holds(without.body["argv"], "--prefix-cache-file"),
               "IC-D16: the command of a configuration with --host-context-mib 0 names no prefix cache file");
+        const auto warned = [](const Answer& answer) {
+            const Json& warnings = answer.body["warnings"];
+            return std::any_of(warnings.begin(), warnings.end(), [](const Json& warning) {
+                return warning.get<std::string>().starts_with("--host-context-mib 0 is refused");
+            });
+        };
+        check(warned(without), "...and its preview says that this model refuses it");
         const Answer with = service.post(model + "/preview", {{"args", Json::array({"--host-context-mib", "4096"})}});
         check(with.status == 200 && holds(with.body["argv"], "--prefix-cache-file"),
               "...and that of one with a Host tier does");
+        check(!warned(with), "...without that warning");
     }
     std::error_code ignored;
     fs::remove_all(data, ignored);

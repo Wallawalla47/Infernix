@@ -510,6 +510,14 @@ qwen4-moe	--host-context-mib 1024	ok
 inkling2	--host-context-mib 1024	ok
 mistral5	--host-context-mib 1024	ok
 muse-glimmer	--host-context-mib 1024	ok
+qwen35-dense	--host-context-mib 0	ok
+qwen35-moe	--host-context-mib 0	ok
+qwen35-moe-offloaded	--host-context-mib 0	ok
+flash-next	--host-context-mib 0	refused: Qwen3.8-Flash-Next's prefix cache keeps its snapshots in the Host tier: --host-context-mib must be positive
+qwen4-moe	--host-context-mib 0	refused: Qwen3.8-Flash-Next's prefix cache keeps its snapshots in the Host tier: --host-context-mib must be positive
+inkling2	--host-context-mib 0	refused: Inkling 2: the prefix cache keeps its snapshots in the Host tier: --host-context-mib must be positive
+mistral5	--host-context-mib 0	refused: Mistral 5: --host-context-mib 0 leaves the prefix cache no room: its snapshots live in RAM alone. Give it a size (or auto), or turn the cache off with --no-prefix-reuse
+muse-glimmer	--host-context-mib 0	refused: Muse Glimmer 1.5: --host-context-mib 0 leaves the prefix cache no room: its snapshots live in RAM alone. Give it a size (or auto), or turn the cache off with --no-prefix-reuse
 qwen35-dense	--prefix-cache-file prefix.cache	ok
 qwen35-moe	--prefix-cache-file prefix.cache	ok
 qwen35-moe-offloaded	--prefix-cache-file prefix.cache	ok
@@ -710,3 +718,11 @@ qwen4-moe	engine: vision with media_live_bytes 0	refused: Engine media_live_byte
 inkling2	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
 mistral5	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
 muse-glimmer	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
+qwen35-dense	engine: no prefix cache, host_capacity_bytes 0	ok
+qwen35-moe	engine: no prefix cache, host_capacity_bytes 0	ok
+qwen35-moe-offloaded	engine: no prefix cache, host_capacity_bytes 0	ok
+flash-next	engine: no prefix cache, host_capacity_bytes 0	ok
+qwen4-moe	engine: no prefix cache, host_capacity_bytes 0	ok
+inkling2	engine: no prefix cache, host_capacity_bytes 0	ok
+mistral5	engine: no prefix cache, host_capacity_bytes 0	ok
+muse-glimmer	engine: no prefix cache, host_capacity_bytes 0	ok

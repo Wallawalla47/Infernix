@@ -1801,6 +1801,21 @@ void test_round7_option_and_advice() {
     check(strip_unsupported_options(serve_table(), zero_skip, q35).empty() && contains(zero_skip, {"--max-context", "auto"}),
           "automatic context stays with --expert-tail-skip 00");
 
+    // A prefix cache without RAM: the Qwen3.5 family keeps it on the GPU, every other family refuses the start.
+    for (const auto& [type, refused] : {std::pair{"qwen3_5_text", false}, std::pair{"qwen3_5_moe_text", false},
+                                        std::pair{"qwen4_exp_text", true}, std::pair{"qwen4_moe_text", true},
+                                        std::pair{"inkling2_loop_text", true}, std::pair{"mistral_large5", true},
+                                        std::pair{"muse_glimmer_text", true}}) {
+        ScannedModel model;
+        model.model_type = type;
+        check(refuses_zero_host_tier(model, {"--host-context-mib", "0"}) == refused,
+              (std::string("--host-context-mib 0 on ") + type).c_str());
+        check(!refuses_zero_host_tier(model, {"--host-context-mib", "4096"}) && !refuses_zero_host_tier(model, {}) &&
+                  !refuses_zero_host_tier(model, {"--host-context-mib", "0", "--no-prefix-reuse"}) &&
+                  !refuses_zero_host_tier(model, {"--host-context-mib", "0", "--causal-scoring"}),
+              (std::string("a size, or no prefix cache, on ") + type).c_str());
+    }
+
     // RX-399: no INT8 KV suggestion for a lossless start; the other fixes stay.
     ScannedModel dense;
     dense.family = "qwen3.8-27b";

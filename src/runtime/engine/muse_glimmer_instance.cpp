@@ -219,7 +219,8 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
     if (o.vision_offload == VisionOffload::Auto) { o.vision_offload = eight_bit && o.enable_vision ? VisionOffload::On : VisionOffload::Off; }
     if (o.prefill_chunk == 0) { o.prefill_chunk = o.lossless ? kLosslessChunk : kDefaultChunk; }
     auto& cache = o.context_cache;
-    if (scoring || !cache.enabled || cache.host_capacity_bytes == 0) {
+    refuse(!scoring && cache.enabled && cache.host_capacity_bytes == 0, kPrefixCacheNeedsHostTier);
+    if (scoring || !cache.enabled) {
         refuse(cache.ssd_capacity_bytes != 0 || !cache.hybrid.persistent_file.empty(),
                "the SSD tier and the prefix cache file need the prefix cache and its Host tier");
         cache                     = {};

@@ -137,7 +137,7 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
   ([measurements](ngram.md#automatic-window)). `--spec auto` copies by itself on one to four lanes; with eight requests at once other text
   loses 2.2 %. `--ngram-draft-tokens 0` turns it off. `--ngram-archive-mib` also copies from the session's earlier requests.
 - **Requests at once.** `--max-concurrency` takes 1 to 8. The requests share one pool of context memory and the prefix cache
-  (`--no-prefix-reuse` turns the cache off). The cache keeps prompts and replies: a next turn that sends the last reply back as the
+  (`--no-prefix-reuse` turns the cache off; `--host-context-mib` sizes it, from RAM, and takes no 0). The cache keeps prompts and replies: a next turn that sends the last reply back as the
   model wrote it, reasoning included, computes only what is new. A client that leaves the reasoning out has the answer computed
   again, as part of its next prompt.
   After a reply that calls a tool the conversation's state is kept for 30 seconds ahead of everything that waits for nobody

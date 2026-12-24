@@ -46,6 +46,9 @@ inline constexpr const char* kMaxContextAutoOffloaded =
     "reports the largest that fits)";
 inline constexpr const char* kMaxContextAutoScoring = "--max-context auto sizes a generation server: causal scoring takes N";
 inline constexpr const char* kMaxContextNoFit = "--max-context auto: no context fits beside the weights in the free VRAM";
+inline constexpr const char* kPrefixCacheNeedsHostTier =
+    "--host-context-mib 0 leaves the prefix cache no room: its snapshots live in RAM alone. Give it a size (or auto), or "
+    "turn the cache off with --no-prefix-reuse";
 
 // Whether `path` names an artifact by its extension: .infernix or .ninfer (the same v3 container; Infernix began as a
 // fork of NInfer), in any case, as Windows names files and as the launcher's scan finds them (RX-987).

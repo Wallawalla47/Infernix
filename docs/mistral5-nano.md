@@ -54,7 +54,8 @@ These were the fastest settings measured. All but the KV format are the defaults
 `--max-concurrency` takes 1 to 8 requests at once. They share one pool of context memory and the prefix cache, which keeps prompts
 and, by default, replies: a next turn that sends the last reply back as the model wrote it, reasoning included, computes only what is
 new. The model rounds a reply's state differently from a prompt that repeats it, so an output can then depend on what the cache holds.
-`--no-fast-path free-cache-resume` keeps prompts alone, as `--reproducible` and `--lossless` do.
+`--no-fast-path free-cache-resume` keeps prompts alone, as `--reproducible` and `--lossless` do. The cache lives in RAM
+(`--host-context-mib`, which takes no 0); `--no-prefix-reuse` turns it off.
 
 ## Speed
 

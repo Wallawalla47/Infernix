@@ -29,6 +29,14 @@ bool nonzero_count(const std::string& text) {
     return value != 0;
 }
 
+// --host-context-mib 0, as infernix-serve reads a size in MiB (serve_options.cpp parse_host_context_mib: decimal digits, a
+// fraction allowed): "0", "00", "0.0". Any other text is a size, `auto`, or left for the server to refuse.
+bool zero_host_tier(const Args& args) {
+    const std::optional<std::string> host = flag_value(args, "--host-context-mib");
+    return host && host->starts_with('0') && !host->ends_with('.') && host->find_first_not_of("0.") == std::string::npos &&
+           std::count(host->begin(), host->end(), '.') <= 1;
+}
+
 bool contains_text(const std::string& text, std::string_view needle) { return text.find(needle) != std::string::npos; }
 
 std::string recipe_of(const ScannedModel& model) { return lower(model.recipe.value_or("")); }
@@ -143,14 +151,23 @@ bool keeps_experts_offloaded(const Args& args) {
            (ram && *ram != "auto") || (skip && nonzero_count(*skip));
 }
 
-bool saves_prefix_cache(const Args& args) {
-    if (has_flag(args, "--no-prefix-reuse")) { return false; }
-    // Zero as infernix-serve reads a size in MiB (serve_options.cpp parse_host_context_mib: decimal digits, a fraction
-    // allowed): "0", "00", "0.0". Any other text is a size, `auto`, or left for the server to refuse.
-    const std::optional<std::string> host = flag_value(args, "--host-context-mib");
-    const bool zero = host && host->starts_with('0') && !host->ends_with('.') &&
-                      host->find_first_not_of("0.") == std::string::npos && std::count(host->begin(), host->end(), '.') <= 1;
-    return !zero;
+bool saves_prefix_cache(const Args& args) { return !has_flag(args, "--no-prefix-reuse") && !zero_host_tier(args); }
+
+bool refuses_zero_host_tier(const ScannedModel& model, const Args& args) {
+    switch (model_kind(model)) {
+    case ModelKind::Qwen35Dense:
+    case ModelKind::Qwen35Moe:
+    case ModelKind::Qwen35MoeOffloaded:
+    case ModelKind::Unknown:
+        return false;
+    case ModelKind::FlashNext:
+    case ModelKind::Inkling2:
+    case ModelKind::Mistral5:
+    case ModelKind::MuseGlimmer:
+        break;
+    }
+    // A scoring server and one without the cache have no use for the size.
+    return zero_host_tier(args) && !has_flag(args, "--no-prefix-reuse") && !has_flag(args, "--causal-scoring");
 }
 
 bool supports_context_auto(const ScannedModel& model, const Args& args) {

@@ -370,11 +370,13 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
                            o.use_cuda_graph && !o.lossless ? "captured target decode" : "eager execution");
     }
     auto& cache = o.context_cache;
-    if (!scoring && (!cache.enabled || cache.host_capacity_bytes == 0) &&
-        (!cache.hybrid.persistent_file.empty() || cache.ssd_capacity_bytes)) {
+    if (!scoring && cache.enabled && cache.host_capacity_bytes == 0) {
+        throw std::invalid_argument(std::string("Mistral 5: ") + kPrefixCacheNeedsHostTier);
+    }
+    if (!scoring && !cache.enabled && (!cache.hybrid.persistent_file.empty() || cache.ssd_capacity_bytes)) {
         throw std::invalid_argument("Mistral 5 prefix storage requires a host cache");
     }
-    if (scoring || !cache.enabled || cache.host_capacity_bytes == 0) {
+    if (scoring || !cache.enabled) {
         cache = ContextCacheOptions{.enabled = false};
         cache.host_capacity_bytes = 0;
     } else if (cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() < 0) {
