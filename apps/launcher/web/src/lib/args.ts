@@ -178,6 +178,19 @@ export function setFlag(
   return entriesToArgs(rest);
 }
 
+/** setFlag for an option the server refuses beside `excludes`: setting it removes them. */
+export function setExcluding(
+  args: readonly string[],
+  flag: string,
+  value: string | boolean | null,
+  excludes: readonly string[],
+  takesValue: TakesValue,
+): string[] {
+  const next = setFlag(args, flag, value, takesValue);
+  if (value === null || value === false || value === "") return next;
+  return excludes.reduce<string[]>((current, other) => setFlag(current, other, null, takesValue), next);
+}
+
 /** The parameters with each change made (a LoadSuggestion's). */
 export function applyChanges(
   args: readonly string[],

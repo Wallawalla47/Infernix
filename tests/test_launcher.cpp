@@ -508,6 +508,13 @@ void test_library() {
             Args routes{"--a16-activations", "--no-fast-path", "bf16-prompt-mma", "--reasoning-loop", "conclude"};
             check(strip_unsupported_options(serve_table(), routes, nano).empty() && routes.size() == 5,
                   "Nano route exclusions, 16-bit route and reasoning-loop guard reach its launch");
+            // It always reasons: the server refuses --no-thinking, so the form does not offer it and a saved one goes.
+            const Json refused = option_support_json(serve_table(), nano).at("unsupported");
+            Args quiet{"--no-thinking", "--reasoning-effort", "low"};
+            check(std::find(refused.begin(), refused.end(), "--no-thinking") != refused.end() &&
+                      strip_unsupported_options(serve_table(), quiet, nano) == std::vector<std::string>{"--no-thinking"} &&
+                      quiet == Args{"--reasoning-effort", "low"},
+                  "Nano cannot turn thinking off");
             Args cut{"--ablate", "cut.safetensors", "--dynamic-ablation", "on"};
             check(strip_unsupported_options(serve_table(), cut, nano).empty() && cut.size() == 4 &&
                   supports_option(serve_table(), nano, "--lora"), "Nano steering controls");

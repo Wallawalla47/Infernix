@@ -976,14 +976,11 @@ void refuse_unsupported_options(const ServeOptions& options, std::string_view ar
     // Engine's options cannot tell from their defaults (infernix/option_table.h); the Engine refuses the rest.
     const infernix::ModelKind* const kind = infernix::model_kind_of_architecture(architecture);
     if (kind == nullptr) { return; } // the load refuses an unknown architecture
-    if (kind->model == infernix::OptionModel::Mistral5 && options.enable_thinking == false) {
-        throw std::invalid_argument("Mistral 5 has no reasoning-off mode, so --no-thinking and --reasoning-effort none would refuse every request; use "
-                                    "--reasoning-effort low, its fastest effort");
-    }
     const infernix::GivenOption given[] = {
         {"--cpu-rates", options.cpu_rates_explicit},
         {"--expert-state", options.expert_state.has_value()},
         {"--reasoning-loop", options.reasoning_loop != infernix::ReasoningLoopAction::Off},
+        {"--no-thinking", options.enable_thinking == false}, // --reasoning-effort none too
         {"--preserve-thinking", options.preserve_thinking.has_value()},
         {"--tolerant-tool-calls", options.tolerant_tool_calls == true},
         {"--tool-parameter-names", options.tool_parameter_names == ToolParameterNames::Declared},

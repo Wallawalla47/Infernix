@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Hint } from "@/components/ui/tooltip";
-import { getFlag, getFlagValues, setFlag, setFlagValues, type TakesValue } from "@/lib/args";
+import { getFlag, getFlagValues, setExcluding, setFlagValues, type TakesValue } from "@/lib/args";
 import { typedValue, type AutoRule } from "@/lib/speculation";
 import { baseName, cleanPath, cn } from "@/lib/utils";
 
@@ -26,7 +26,7 @@ interface Base {
   usage?: string;
   /** A less common option: listed under the section's "More options" (open while one is set). */
   more?: boolean;
-  /** A switch's opposites: turning it on clears them (two flags that force opposite choices). */
+  /** Options the server refuses beside this one, or a switch's opposites: setting it clears them. */
   excludes?: string[];
 }
 
@@ -225,7 +225,7 @@ export function CommitInput({
 export function ControlField({ control, form }: { control: Control; form: FormContext }) {
   const { args, setArgs, takesValue } = form;
   const current = getFlag(args, control.flag, takesValue);
-  const set = (value: string | boolean | null) => setArgs(setFlag(args, control.flag, value, takesValue));
+  const set = (value: string | boolean | null) => setArgs(setExcluding(args, control.flag, value, control.excludes ?? [], takesValue));
 
   switch (control.kind) {
     case "switch":
@@ -234,14 +234,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
           <div className="flex sm:justify-end">
             <Switch
               checked={current !== undefined}
-              onCheckedChange={(checked) =>
-                setArgs(
-                  (checked ? (control.excludes ?? []) : []).reduce(
-                    (next, other) => setFlag(next, other, null, takesValue),
-                    setFlag(args, control.flag, checked, takesValue),
-                  ),
-                )
-              }
+              onCheckedChange={set}
               aria-label={control.label}
             />
           </div>

@@ -311,6 +311,9 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     needs("--prefix-cache-save-mins",
           "a prefix cache file (Settings, Keep each model's prefix cache, or --prefix-cache-file)",
           has_flag(args, "--prefix-cache-file") || prefix_cache_file(config_id, args).has_value());
+    if (has_flag(args, "--no-thinking") && flag_value(args, "--reasoning-effort").value_or("none") != "none") {
+        warnings.push_back("--reasoning-effort conflicts with --no-thinking");
+    }
     needs("--ngram-native-sessions", "--ngram-archive-mib", set("--ngram-archive-mib"));
     needs("--request-log-max-mib", "--request-log-jsonl", set("--request-log-jsonl"));
     needs("--request-log-keep", "--request-log-max-mib", set("--request-log-max-mib"));

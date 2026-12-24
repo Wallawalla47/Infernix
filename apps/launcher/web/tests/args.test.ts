@@ -2,7 +2,7 @@
 // quote is an error and not a silent swallow of the lines after it (RX-569, RX-570), and a flag the server knows to take
 // a value takes the next argument whatever it looks like (DR-386). Run by `npm test` (scripts/test.mjs).
 import {
-  applyChanges, argsToText, dynamicLoraPair, getFlagString, makeTakesValue, quoteArg, setConditionalAdapter, setFlag, tokenize,
+  applyChanges, argsToText, dynamicLoraPair, getFlagString, makeTakesValue, quoteArg, setConditionalAdapter, setExcluding, setFlag, tokenize,
 } from "@/lib/args";
 
 export function run(): string[] {
@@ -40,6 +40,16 @@ export function run(): string[] {
     const ready = pair("--ablation-gate", "my gate", "--dynamic-lora", "my adapter");
     check(!ready.missing && ready.adapter === "my adapter" && ready.gate === "my gate", "a complete pair can be sized");
     check(!pair("--chat-template", "--dynamic-lora").missing, "a flag-like filename is not a conditional adapter");
+  }
+
+  // Two options the server refuses together: setting one clears the other, unsetting it leaves the other alone.
+  {
+    const effort = setExcluding(["--no-thinking", "--vision"], "--reasoning-effort", "low", ["--no-thinking"], takesValue);
+    check(same(effort, ["--vision", "--reasoning-effort", "low"]), `an effort turns "thinking off" off: ${effort.join(" ")}`);
+    const off = setExcluding(effort, "--no-thinking", true, ["--reasoning-effort"], takesValue);
+    check(same(off, ["--vision", "--no-thinking"]), `and the other way round: ${off.join(" ")}`);
+    check(same(setExcluding(effort, "--no-thinking", false, ["--reasoning-effort"], takesValue), effort), "turning a switch off clears nothing");
+    check(same(setExcluding(off, "--reasoning-effort", null, ["--no-thinking"], takesValue), off), "nor does unsetting a value");
   }
 
   // IC-D20: a suggestion is its changes: applied one after the other they all hold, and what was edited since stays.

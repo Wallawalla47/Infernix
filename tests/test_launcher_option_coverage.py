@@ -3,8 +3,8 @@
 Every option infernix-serve accepts has a control in the form
 (apps/launcher/web/src/pages/configure/options.ts) or is one the launcher sets itself
 (LAUNCHER_FLAGS there); the form names no option the server lacks; and a control is a switch
-exactly where the server's option takes no value, a list exactly where it may be repeated. An
-option added to the server without a control fails here, so the launcher keeps offering
+exactly where the server's option takes no value, a list exactly where it may be repeated. Two
+options the server refuses together clear each other. An option added to the server without a control fails here, so the launcher keeps offering
 everything the server can do.
 
 Run with pytest, or directly: python tests/test_launcher_option_coverage.py
@@ -94,6 +94,29 @@ def test_switches_match_the_server() -> None:
         if kind == "switch" and flag not in known_switches:
             wrong.append(f"{flag}: a switch missing from KNOWN_SWITCHES in args.ts")
     assert not wrong, "; ".join(wrong)
+
+
+def form_excludes() -> dict[str, set[str]]:
+    """Flag -> the options its control clears when it is set."""
+    text = FORM_OPTIONS.read_text(encoding="utf-8")
+    found = {}
+    for control in re.split(r"\n\s*\{\s*\n\s*kind: ", text)[1:]:
+        flag = re.search(r'flag:\s*"(--[a-z0-9-]+)"', control)
+        excludes = re.search(r"excludes:\s*\[([^\]]*)\]", control)
+        if flag and excludes:
+            found[flag.group(1)] = set(re.findall(r'"(--[a-z0-9-]+)"', excludes.group(1)))
+    return found
+
+
+def test_options_the_server_refuses_together_clear_each_other() -> None:
+    server = SERVE_OPTIONS.read_text(encoding="utf-8")
+    pairs = re.findall(r'"(--[a-z0-9-]+) cannot be combined with (--[a-z0-9-]+)"', server)
+    assert pairs, "serve_options.cpp: no refused pair was found"
+    excludes = form_excludes()
+    wrong = [f"{a} and {b}" for a, b in pairs if b not in excludes.get(a, ()) or a not in excludes.get(b, ())]
+    assert not wrong, f"the server refuses these together, and the form offers them side by side: {wrong}"
+    one_way = [f"{a} -> {b}" for a, others in excludes.items() for b in others if a not in excludes.get(b, ())]
+    assert not one_way, f"controls that clear another which does not clear them: {one_way}"
 
 
 def test_the_support_table_names_only_server_options() -> None:

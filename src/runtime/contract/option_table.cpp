@@ -195,6 +195,9 @@ constexpr std::array kRules = {
     OptionRule{"--tool-parameter-names", kQwenModels | kMistral5, kInkling | kMuse,
                "declared limits the constrained tool route's parameter names; this model's has no such policy", nullptr},
     OptionRule{"--reasoning-loop", kAll & ~kInkling, kInkling, "stop and conclude: this model has no reasoning-loop guard (use off)", nullptr},
+    OptionRule{"--no-thinking", kAll & ~kMistral5, kMistral5,
+               "and --reasoning-effort none would refuse every request: this model has no reasoning-off mode (use --reasoning-effort "
+               "low, its fastest effort)", nullptr},
 };
 
 static_assert([] {
