@@ -5,6 +5,7 @@
 // allow (GitHub issue #48: 16 workers on 16 vCPUs starved the engine thread), and the rule that settles
 // the team's measured rates.
 
+#include "test_temp_path.h"
 #include "core/cpu_topology.h"
 #include "runtime/expert_offload/placement.h"
 
@@ -42,6 +43,37 @@ int main() {
     check(default_workers(6, 4) == 1 && default_workers(16, 2) == 1, "a tiny host keeps one worker");
     check(default_workers(16, 0) == 16, "an unknown CPU count keeps the configured team");
     check(default_workers(0, 16) == 0, "a disabled team stays off");
+
+    // A container's CPU limit (docker --cpus) sizes the team where it is below the CPUs the process may run on: the least
+    // quota of the cgroup and its ancestors, in whole CPUs and at least one.
+    {
+        using infernix::cgroup_cpu_limit;
+        using infernix::runtime::expert_offload::team_cpus;
+        const std::filesystem::path mount = infernix::test::unique_temp_path("cgroup_cpu");
+        const auto limit                  = [&](const std::filesystem::path& cgroup, const char* text) {
+            std::filesystem::create_directories(mount / cgroup);
+            std::ofstream(mount / cgroup / "cpu.max", std::ios::trunc) << text << '\n';
+            return cgroup_cpu_limit(mount.string(), "/pod/server");
+        };
+        check(cgroup_cpu_limit(mount.string(), "/pod/server") == 0, "no cpu.max: no limit");
+        check(limit("", "max 100000") == 0 && limit("pod/server", "max 100000") == 0, "max is no limit");
+        check(limit("pod/server", "800000 100000") == 8, "--cpus=8 is 8 CPUs");
+        check(limit("pod/server", "790000 100000") == 7, "a part of a CPU carries no spinning thread");
+        check(limit("pod/server", "20000 100000") == 1, "less than one CPU counts as one");
+        check(limit("pod/server", "3200000 200000") == 16 && limit("pod", "600000 100000") == 6,
+              "the least limit on the way to the root holds");
+        check(limit("pod", "2400000 100000") == 16, "a wider ancestor changed the limit");
+        check(cgroup_cpu_limit(mount.string(), "/") == 0, "the root took a child's limit");
+        std::filesystem::remove_all(mount);
+
+        check(team_cpus(32, 8) == 8 && default_workers(16, team_cpus(32, 8)) == 4, "16 workers under a limit of 8 CPUs become 4");
+        check(team_cpus(8, 16) == 8 && team_cpus(32, 0) == 32 && team_cpus(0, 0) == 0, "no limit, or a wider one, changes nothing");
+        check(team_cpus(0, 8) == 8, "a limit counts where the affinity is unknown");
+        // What this process gets (its own limit counts when this runs in a container with one).
+        const std::uint32_t cpus = team_cpus(infernix::process_logical_cpus(), infernix::process_cpu_limit());
+        check(infernix::runtime::expert_offload::cpu_placement({}, 16).workers == default_workers(16, cpus),
+              "the team is not sized for the CPUs the process gets");
+    }
 
     // The 122B's decode split: 256 / (1 + 1.46 C t), C t = C x record / link.
     using infernix::runtime::expert_offload::decode_link_share_256;

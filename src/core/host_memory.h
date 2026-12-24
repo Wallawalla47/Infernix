@@ -39,6 +39,8 @@ struct HostMemorySnapshot {
 
 // The cgroup v2 path of a /proc/self/cgroup reading (its "0::" line), or none (cgroup v1 alone).
 [[nodiscard]] std::optional<std::string> cgroup_v2_path(std::string_view proc_self_cgroup);
+// This process's (/proc/self/cgroup), or the hierarchy's root "/" when it names none.
+[[nodiscard]] std::string process_cgroup_v2_path();
 // The memory a cgroup v2 hierarchy mounted at mount still allows the cgroup at cgroup (a path from
 // cgroup_v2_path): the least memory.max less the memory in use over it and each ancestor up to the mount, so a finite
 // limit on a nested service cgroup holds under an unlimited root (RX-498). In use is memory.current less the file cache

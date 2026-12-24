@@ -1,5 +1,7 @@
 #include "core/cpu_topology.h"
 
+#include "core/host_memory.h"
+
 #if defined(_WIN32)
 #    ifndef WIN32_LEAN_AND_MEAN
 #        define WIN32_LEAN_AND_MEAN
@@ -12,15 +14,16 @@
 #    include <pthread.h>
 #    include <sched.h>
 
-#    include <fstream>
 #    include <map>
 #    include <sstream>
-#    include <string>
 #    include <utility>
 #endif
 
 #include <algorithm>
 #include <bit>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 
 namespace infernix {
 namespace {
@@ -124,6 +127,31 @@ std::uint64_t process_cpu_mask() noexcept {
         if (CPU_ISSET(c, &set)) { mask |= std::uint64_t{1} << c; }
     }
     return mask;
+#else
+    return 0;
+#endif
+}
+
+std::uint32_t cgroup_cpu_limit(const std::string& mount, std::string_view cgroup) {
+    std::uint64_t limit = 0;
+    const std::filesystem::path root(mount);
+    for (std::filesystem::path level = std::filesystem::path(std::string(cgroup)).relative_path();;
+         level = level.parent_path()) {
+        // "<quota> <period>" in microseconds, or "max <period>".
+        std::ifstream file((level.empty() ? root : root / level) / "cpu.max");
+        std::uint64_t quota = 0, period = 0;
+        if (file >> quota >> period && period != 0) {
+            const std::uint64_t cpus = std::max<std::uint64_t>(1, quota / period);
+            limit                    = limit == 0 ? cpus : std::min(limit, cpus);
+        }
+        if (level.empty()) { break; }
+    }
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(limit, std::numeric_limits<std::uint32_t>::max()));
+}
+
+std::uint32_t process_cpu_limit() {
+#if defined(__linux__)
+    return cgroup_cpu_limit("/sys/fs/cgroup", process_cgroup_v2_path());
 #else
     return 0;
 #endif

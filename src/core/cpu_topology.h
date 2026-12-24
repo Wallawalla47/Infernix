@@ -6,6 +6,8 @@
 // machines with more than 64 logical CPUs report no topology.
 
 #include <cstdint>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace infernix {
@@ -27,6 +29,14 @@ struct PhysicalCore {
 
 // The same CPUs as a mask (bits past 63 dropped); 0 when unknown.
 [[nodiscard]] std::uint64_t process_cpu_mask() noexcept;
+
+// The CPU time this process may use, as whole CPUs: a container's --cpus (cpu.max of its cgroup v2 and the ancestors)
+// limits time and leaves the affinity above as it is, and once its threads have used it up the kernel stops them all for
+// the rest of the period (100 ms). 0 without such a limit, as always on Windows.
+[[nodiscard]] std::uint32_t process_cpu_limit();
+// The same for the cgroup at `cgroup` (a path from cgroup_v2_path) of a hierarchy mounted at `mount`: the least quota
+// over period on the way to the mount. Rounded down, as a part of a CPU keeps no spinning thread running, and at least 1.
+[[nodiscard]] std::uint32_t cgroup_cpu_limit(const std::string& mount, std::string_view cgroup);
 
 // cores with each core cut to the CPUs of llowed and the cores left with none dropped (RX-499: a cpuset that
 // allows only some siblings, or some cores, must not pin a worker where the process may not run). llowed 0 (unknown)

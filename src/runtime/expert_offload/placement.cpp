@@ -47,13 +47,16 @@ std::int32_t link_share_256(const OffloadSwitches& switches, double link_bytes_p
 CpuPlacement cpu_placement(const OffloadSwitches& switches, std::uint32_t configured, bool engine_isolate) {
     CpuPlacement out;
     const std::uint32_t logical = process_logical_cpus();
-    out.workers                 = switches.workers > 0 ? switches.workers : default_workers(configured, logical);
-    // A default team cut down by a small host says so at startup.
-    const std::string capped = switches.workers == 0 && out.workers < configured
-                                   ? " (" + std::to_string(configured) + " by default; the process has " +
-                                         std::to_string(logical) + " logical CPUs and the team leaves " +
-                                         std::to_string(kReservedCpus) + " to the engine)"
-                                   : std::string();
+    const std::uint32_t allowed = team_cpus(logical, process_cpu_limit());
+    out.workers                 = switches.workers > 0 ? switches.workers : default_workers(configured, allowed);
+    // A default team cut down by a small host, or by a container's CPU limit, says so at startup.
+    const std::string capped =
+        switches.workers == 0 && out.workers < configured
+            ? " (" + std::to_string(configured) + " by default; " +
+                  (allowed == logical ? "the process has " + std::to_string(allowed) + " logical CPUs"
+                                      : "the process's CPU limit (cgroup cpu.max) is " + std::to_string(allowed) + " CPUs") +
+                  " and the team leaves " + std::to_string(kReservedCpus) + " to the engine)"
+            : std::string();
     out.announce = switches.placement != OffloadSwitches::Placement::kDefault || switches.workers > 0 || !capped.empty();
     if (switches.placement == OffloadSwitches::Placement::kDefault && !engine_isolate) {
         if (switches.workers > 0) {

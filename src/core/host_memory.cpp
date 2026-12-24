@@ -125,6 +125,13 @@ std::optional<std::string> cgroup_v2_path(std::string_view proc_self_cgroup) {
     return std::nullopt;
 }
 
+std::string process_cgroup_v2_path() {
+    std::ifstream file("/proc/self/cgroup");
+    std::string text, line;
+    while (std::getline(file, line)) { text += line + '\n'; }
+    return cgroup_v2_path(text).value_or("/");
+}
+
 std::optional<std::uint64_t> cgroup_memory_headroom(const std::string& mount, std::string_view cgroup) {
     std::optional<std::uint64_t> headroom;
     const std::filesystem::path root(mount);
@@ -177,14 +184,7 @@ HostMemorySnapshot host_memory_snapshot() {
     out.total_physical     = proc_kib_field("/proc/meminfo", "MemTotal:").value_or(0);
     out.available_physical = available_host_memory_bytes();
     // The process's own cgroup and its ancestors (RX-498): the root's limit alone missed a nested service's.
-    std::string own;
-    {
-        std::ifstream file("/proc/self/cgroup");
-        std::stringstream text;
-        text << file.rdbuf();
-        own = cgroup_v2_path(text.str()).value_or("/");
-    }
-    if (const auto headroom = cgroup_memory_headroom("/sys/fs/cgroup", own)) {
+    if (const auto headroom = cgroup_memory_headroom("/sys/fs/cgroup", process_cgroup_v2_path())) {
         out.available_physical = std::min(out.available_physical, *headroom);
     }
     out.available_commit = out.available_physical + proc_kib_field("/proc/meminfo", "SwapFree:").value_or(0);
