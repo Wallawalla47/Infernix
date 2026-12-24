@@ -2209,6 +2209,7 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
         }
         break;
     }
+    std::erase(visible, kHiddenClose); // read for the Markdown code above, never shown
     const auto suppressed = std::min(continuation_withheld_bytes_, visible.size());
     visible.erase(0, suppressed);
     continuation_withheld_bytes_ -= suppressed;

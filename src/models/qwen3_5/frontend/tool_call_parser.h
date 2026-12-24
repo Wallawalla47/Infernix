@@ -21,7 +21,8 @@ inline constexpr std::string_view kToolCallOpen = "<tool_call>";
 // Stands in the generated text for a `</think>` token that the answer does not show, where only the reader of the calls
 // can tell what it is: inside a call's value the value quotes it, anywhere else it is stray framing. No text holds this
 // byte (UTF-8, which the output session decodes to, never uses it). The reader takes it for white space between a call's
-// tags, spells it inside a value, and publishes nothing for it anywhere else.
+// tags, spells it inside a value, and publishes nothing for it anywhere else. To the Markdown code of the answer it is a
+// character of text, as the token's bytes are to the constrained route's masks.
 inline constexpr char kHiddenClose = '\xFE';
 
 // Generated text and the byte offsets, ascending, at which the model's `<tool_call>` token starts

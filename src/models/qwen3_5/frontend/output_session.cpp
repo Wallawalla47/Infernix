@@ -693,13 +693,16 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         // span still open may turn out to be one, so it keeps the token too (SpanCalls).
         // After a call's closer the value may still go on, for it may have quoted that closer. On the constrained route
         // everything from the first call on is the calls' (the masks take the token only as a value's text). On the free
-        // one only the parse at the output's end can tell, so the decoder gets the token as a hidden close.
+        // one only the parse at the output's end can tell, so the decoder gets the token as a hidden close. So it does on
+        // the constrained route before the first call: the masks read the token's bytes when they decide whether Markdown
+        // code quotes a `<tool_call>` after it, and the decoder has to find that call where they do.
         const bool in_call      = !impl_->preview_state.call_close.empty() ||
                                   (impl_->preview_state.called && impl_->tool_call_output.constrained()) ||
                                   (impl_->preview_state.calls && impl_->preview_state.calls->span_calls().inside());
         const bool stray_close  = reasoning_close && !impl_->preview_state.in_reasoning && !impl_->preserve_special &&
                                   !in_call && !impl_->constrained_content;
-        const bool hidden_close = stray_close && impl_->withhold_tool_call && impl_->preview_state.called;
+        const bool hidden_close = stray_close && impl_->withhold_tool_call &&
+                                  (impl_->preview_state.called || impl_->tool_call_output.constrained());
         const std::string_view bytes =
             stray_close || (!impl_->preserve_special && decoded.special) ? std::string_view{} : decoded.bytes;
         if (hidden_close) {

@@ -483,7 +483,9 @@ the output decoder applies): a `<tool_call>` token inside a fence, an indented c
 span stays text there, while one straight after a fence run (`MarkdownCodeTracker::quotes_token`) opens a
 call. A call written inside a code span still open may be a real one, which the decoder settles by what follows
 it (`SpanCalls`); the companion follows it with the same reader, so a token in one of its values, a call that the
-value quotes, stays text to both. The decoder publishes its spelling
+value quotes, stays text to both. A `</think>` token in the answer, which publishes nothing, is text to the
+companion's code state, so the output session hands the decoder a stand-in for it (`kHiddenClose`) and both open a
+later call at the same token. The decoder publishes a quoted call token's spelling
 as content, streamed or whole. Masking the token inside code instead would change what the model
 writes; until 2026-10-31 the grammar opened a call at any such token (candidates SY-01, TM-03).
 

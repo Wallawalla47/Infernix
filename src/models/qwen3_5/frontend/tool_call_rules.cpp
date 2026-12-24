@@ -716,6 +716,11 @@ private:
     static void read_text(Cursor& cursor, std::string_view bytes, bool token) noexcept {
         cursor.code.feed(bytes);
         if (!cursor.span.active()) { return; }
+        // Outside a call's body the decoder gets a `</think>` token as a hidden close.
+        if (bytes == kReasoningCloseMarker && !cursor.span.inside()) {
+            cursor.span.step(kHiddenClose, false);
+            return;
+        }
         for (std::size_t at = 0; at < bytes.size(); ++at) { cursor.span.step(bytes[at], token && at == 0); }
     }
 

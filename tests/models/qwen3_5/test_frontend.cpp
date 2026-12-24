@@ -3639,6 +3639,57 @@ int test_reasoning_close_after_a_quoted_closer(const Frontend& frontend) {
     return failures;
 }
 
+// On the constrained route a close token in the answer publishes nothing, but the masks read its bytes when they decide
+// whether Markdown code quotes a later `<tool_call>` token, and the decoder decides the same. Named in inline code it leaves
+// that code closed, so a call after it on its line is the grammar's, a strict tool's too. After a line break it is text on
+// the line that a span left open before it reaches, so a call right after it is free text, a call only where the turn ends
+// with it (the two disagreed there, and prose after that call ended the request with an error). White space around it still
+// belongs to the call.
+int test_call_after_a_reasoning_close_in_the_answer(const Frontend& frontend) {
+    const infernix::TokenId eos = frontend.default_stop_policy().token_ids.front();
+    const std::string call      = "<tool_call>\n<function=write>\n<parameter=text>\na\n</parameter>\n</function>\n</tool_call>";
+    const std::vector<std::string> made{R"(write {"text":"a"})"};
+    struct Case {
+        std::string text;
+        std::string content;
+        std::vector<std::string> calls;
+    };
+    const std::vector<Case> cases{
+        {"The `</think>` tag was missing, let me fix it:" + call, "The `` tag was missing, let me fix it:", made},
+        {"The ` is stray.\n</think>" + call + " Done.", "The ` is stray.\n" + call + " Done.", {}},
+        {"Fixed it.\n</think>\n\n" + call, "Fixed it.", made},
+    };
+    int failures = 0;
+    for (const bool strict : {false, true}) {
+        infernix::PromptInput input;
+        input.options.enable_thinking = false;
+        input.messages.push_back({.role  = infernix::ChatRole::User,
+                                  .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+        input.options.tool_jsons.push_back(
+            std::string(R"({"type":"function","function":{"name":"write","strict":)") + (strict ? "true" : "false") +
+            R"(,"parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}}})");
+        const auto prompt       = frontend.prepare(std::move(input));
+        const auto make_session = [&] { return frontend.make_output_session(prompt, {}); };
+        for (const Case& c : cases) {
+            // The markers as the model's own tokens.
+            std::vector<infernix::TokenId> tokens = fixture_tokenizer().encode(c.text);
+            tokens.push_back(eos);
+            for (const std::size_t round : {0U, 1U, 3U}) {
+                const std::string label = (strict ? " (strict): " : ": ") + c.text;
+                try {
+                    const Published turn = publish_rounds(make_session, tokens, round);
+                    failures += check(turn.content == c.content && turn.calls == c.calls,
+                                      ("a close token in the answer moved the call after it" + label + " gave [" + turn.content + "]")
+                                          .c_str());
+                } catch (const std::exception& error) {
+                    failures += check(false, ("a close token in the answer failed the turn" + label + ": " + error.what()).c_str());
+                }
+            }
+        }
+    }
+    return failures;
+}
+
 // IC-D9: a constraint on the answer admits the close token as text, so it publishes as generated (it was dropped, and the
 // answer no longer met its constraint). With thinking, only the token that ends the reasoning is framing. A turn whose
 // grammar covers its tool calls only keeps the rule for free text.
@@ -6087,6 +6138,7 @@ int main() try {
     failures += test_reasoning_close_in_a_constrained_answer(frontend);
     failures += test_reasoning_close_inside_a_call(frontend);
     failures += test_reasoning_close_after_a_quoted_closer(frontend);
+    failures += test_call_after_a_reasoning_close_in_the_answer(frontend);
     failures += test_reasoning_close_resolves_at_terminal(frontend);
     failures += test_thinking_tokens_without_budget(frontend);
     failures += test_reasoning_ban(frontend);
