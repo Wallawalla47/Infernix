@@ -11,6 +11,7 @@ namespace {
 std::size_t estimate_turn_bytes(const ChatTurn& turn) {
     std::size_t bytes = sizeof(ChatTurn) + turn.tool_call_id.size() + turn.reasoning_content.size();
     if (turn.tool_result_name) { bytes += turn.tool_result_name->size(); }
+    if (turn.tool_result_wire_namespace) { bytes += turn.tool_result_wire_namespace->size(); }
     for (const ContentPart& part : turn.content) {
         bytes += sizeof(ContentPart) + part.text.size() + part.type_raw.size() +
                  part.source.value.size() + part.source.media_type.size() +
@@ -24,7 +25,8 @@ std::size_t estimate_turn_bytes(const ChatTurn& turn) {
         }
     }
     for (const ToolCall& call : turn.tool_calls) {
-        bytes += sizeof(ToolCall) + call.id.size() + call.name.size() + call.arguments_json.size();
+        bytes += sizeof(ToolCall) + call.id.size() + call.name.size() + call.arguments_json.size() +
+                 (call.wire_namespace ? call.wire_namespace->size() : 0U);
     }
     for (const ToolDefinition& tool : turn.loaded_tools) {
         bytes += sizeof(ToolDefinition) + tool.name.size() + tool.description.size() +

@@ -438,6 +438,7 @@ ToolCall parse_function_call_item(
     call.id                                        = item.at("call_id").get<std::string>();
     const OpenAIResponsesFunctionIdentity identity = function_identity(item, "input");
     call.name = lower_function_identity(identity, identities, "input");
+    call.wire_namespace = identity.wire_namespace;
     if (!item.contains("arguments") || !item.at("arguments").is_string()) {
         bad_request("function_call arguments must be a JSON string", "input");
     }
@@ -478,6 +479,7 @@ ToolCall parse_custom_tool_call_item(
     call.id                                        = item.at("call_id").get<std::string>();
     const OpenAIResponsesFunctionIdentity identity = custom_identity(item, "input");
     call.name = lower_function_identity(identity, identities, "input");
+    call.wire_namespace = identity.wire_namespace;
     if (!item.contains("input") || !item.at("input").is_string()) {
         bad_request("custom_tool_call input must be a string", "input");
     }
@@ -543,6 +545,7 @@ ChatTurn parse_function_call_output_item(
     if (has_name) {
         asserted_identity     = custom ? custom_identity(item, "input") : function_identity(item, "input");
         turn.tool_result_name = lower_function_identity(*asserted_identity, identities, "input");
+        turn.tool_result_wire_namespace = asserted_identity->wire_namespace;
     }
     if (item.at("output").is_string()) {
         turn.content.push_back(

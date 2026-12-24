@@ -203,6 +203,8 @@ struct ToolCall {
     std::string name;
     std::string arguments_json;
     std::optional<ToolWireKind> wire_kind; // unset: the protocol's one kind
+    // The namespace of the call's Responses wire identity, when `name` is a flattened namespace__name (DR-013).
+    std::optional<std::string> wire_namespace = {};
 };
 
 using ToolChoiceMode = infernix::ToolChoiceMode;
@@ -218,6 +220,8 @@ struct ChatTurn {
     std::optional<std::string> tool_result_name;
     // The result's wire kind (ToolWireKind), verified against its call's the same way.
     std::optional<ToolWireKind> tool_result_wire_kind;
+    // The namespace `tool_result_name` was asserted in, verified against its call's the same way.
+    std::optional<std::string> tool_result_wire_namespace;
     bool tool_result_is_error = false;
     std::string reasoning_content; // assistant thinking carried across turns (round-tripped to the
                                    // template)

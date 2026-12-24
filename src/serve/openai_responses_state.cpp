@@ -7,6 +7,7 @@
 #include <iterator>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -39,6 +40,23 @@ bool has_user_query(const std::vector<ChatTurn>& turns) {
             return part.kind != ContentKind::Text || !part.text.empty();
         });
     });
+}
+
+// A result that names its call's flattened function in another namespace is refused as one request refuses it, where
+// the call and the result share one set of identities: judged against the call itself, before a later request's
+// declarations can give the name another namespace. A different flattened name is normalize_call_graph's to refuse.
+void check_result_namespaces(const std::vector<ChatTurn>& turns) {
+    std::unordered_map<std::string_view, const ToolCall*> calls;
+    for (const ChatTurn& turn : turns) {
+        for (const ToolCall& call : turn.tool_calls) { calls.emplace(call.id, &call); }
+        if (turn.role != ChatRole::Tool || !turn.tool_result_name) { continue; }
+        const auto found = calls.find(turn.tool_call_id);
+        if (found != calls.end() && found->second->name == *turn.tool_result_name &&
+            found->second->wire_namespace != turn.tool_result_wire_namespace) {
+            bad_request("function identity collision after namespace translation: '" + *turn.tool_result_name + "'",
+                        "input", "duplicate_tool_name");
+        }
+    }
 }
 
 std::vector<ChatTurn> normalize_call_graph(std::vector<ChatTurn> turns) {
@@ -178,6 +196,7 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
 
     std::vector<ChatTurn> context = flatten_openai_response_context(resolved.parent);
     context.insert(context.end(), request.input_turns.begin(), request.input_turns.end());
+    check_result_namespaces(context);
     if (!has_user_query(context)) {
         invalid_input("input must provide a user query when no previous response contains one");
     }

@@ -386,6 +386,7 @@ void append_round(BuiltOpenAIResponse& built, const OpenAIResponsesCreateRequest
         for (std::size_t index = 0; index < outcome.tool_calls.size(); ++index) {
             const infernix::GeneratedToolCall& call = outcome.tool_calls[index];
             const CallKind kind                     = call_kind(request, round, index);
+            const auto identity                     = request.tool_identities.find(call.name);
             // A custom call is stored as the Item shows it, its raw input as the one argument, exactly as a client
             // replaying the custom_tool_call Item gives it: stored and stateless replay feed the next turn the same
             // history (DR-183).
@@ -396,7 +397,9 @@ void append_round(BuiltOpenAIResponse& built, const OpenAIResponsesCreateRequest
                 .arguments_json = kind == CallKind::Custom && !custom_input_only(call.arguments_json)
                                       ? Json{{kCustomToolInputParameter, custom_tool_input(call.arguments_json)}}.dump()
                                       : call.arguments_json,
-                .wire_kind      = wire_kind(kind)});
+                .wire_kind      = wire_kind(kind),
+                .wire_namespace = identity != request.tool_identities.end() ? identity->second.wire_namespace
+                                                                            : std::nullopt});
         }
         if (!outcome.text.empty()) {
             ContentPart part;

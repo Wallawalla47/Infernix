@@ -2381,7 +2381,11 @@ identity of every tool it declared or loaded (`tools`, `additional_tools`, a `to
 a later Response that does not redeclare such a tool still returns its calls as that tool's Item
 type (`custom_tool_call` with its raw input, or `function_call`) in its namespace. A result Item must
 be of its call's kind (`custom_tool_call_output` for a custom call, `function_call_output` for a
-function call), with or without `name` (`invalid_tool_history`).
+function call), with or without `name` (`invalid_tool_history`). A `name` and `namespace` it carries are
+judged against its own call, whether that call is in the same request or a stored Response: another name is
+`invalid_tool_history`, and another namespace that flattens to the call's name (`crm__lookup` for `lookup` in
+`crm`) is `duplicate_tool_name`. Once a call is answered, a later Response may declare that flattened name
+anew.
 
 ## Decisions
 

@@ -954,9 +954,10 @@ int test_namespace_tools() {
                       }) == "invalid_tool_history",
                       "tool output identity must agree with its call_id");
 
+    ChatTurn stored_call                        = call_turn({{"call_stored_clock", "mcp__clock__now"}});
+    stored_call.tool_calls.front().wire_namespace = "mcp__clock"; // as a stored call keeps it
     store.put(stored_parent(append_openai_response_context(
-        {}, {text_turn(infernix::ChatRole::User, "time"),
-             call_turn({{"call_stored_clock", "mcp__clock__now"}})})));
+        {}, {text_turn(infernix::ChatRole::User, "time"), std::move(stored_call)})));
     const OpenAIResponsesCreateRequest stored_replay = parse_openai_responses_create_request(
         Json{{"model", "m"},
              {"previous_response_id", "resp_parent"},
@@ -2540,6 +2541,119 @@ int test_response_store_capacity_preflight() {
     return failures;
 }
 
+// A named tool result is judged against its call's wire identity, the same in one request and split over two.
+int test_result_identity_across_requests() {
+    int failures = 0;
+    OpenAIResponsesStore store(64, 1ULL << 20);
+    const Json user{{"type", "message"}, {"role", "user"}, {"content", "go"}};
+    // `space` empty: a top-level name.
+    const auto identified = [](Json object, const std::string& space, const std::string& name) {
+        object["name"] = name;
+        if (!space.empty()) { object["namespace"] = space; }
+        return object;
+    };
+    const auto declaration = [](const std::string& space, const std::string& name) {
+        const Json function{{"type", "function"}, {"name", name}, {"parameters", Json{{"type", "object"}}}};
+        if (space.empty()) { return function; }
+        return Json{{"type", "namespace"}, {"name", space}, {"tools", Json::array({function})}};
+    };
+    const auto result = [](const std::string& call_id) {
+        return Json{{"type", "function_call_output"}, {"call_id", call_id}, {"output", "ok"}};
+    };
+    const auto code = [&](const Json& body) {
+        return api_code([&] {
+            const OpenAIResponsesCreateRequest request = parse_openai_responses_create_request(body, limits());
+            (void)resolve_openai_responses_prompt(request.prompt, store);
+        });
+    };
+    const auto counted = [&](const Json& body) {
+        return api_code([&] {
+            (void)resolve_openai_responses_prompt(parse_openai_responses_input_tokens_request(body, limits()), store);
+        });
+    };
+    // Stores the Response a generation gives `body`; returns its call's id, when its last Item is a call.
+    const auto respond = [&](const std::string& id, const Json& body, const std::string& called) {
+        OpenAIResponsesCreateRequest request         = parse_openai_responses_create_request(body, limits());
+        const OpenAIResponsesResolvedPrompt resolved = resolve_openai_responses_prompt(request.prompt, store);
+        inherit_tool_identities(request, resolved);
+        GenerationOutcome outcome;
+        outcome.finish_reason = infernix::FinishReason::StopToken;
+        if (called.empty()) {
+            outcome.text = "done";
+        } else {
+            outcome.tool_calls.push_back(infernix::GeneratedToolCall{.name = called, .arguments_json = "{}"});
+        }
+        BuiltOpenAIResponse built = make_openai_response_object(id, 1, request, {}, outcome);
+        const std::string call_id = built.body.at("output").back().value("call_id", std::string());
+        StoredOpenAIResponse stored;
+        stored.id          = id;
+        stored.response    = std::move(built.body);
+        stored.input_items = request.prompt.input_items;
+        stored.context     = append_openai_response_context(
+            append_openai_response_context(resolved.parent, request.prompt.input_turns), std::move(built.output_history));
+        stored.tool_identities = request.tool_identities;
+        store.put(std::move(stored));
+        return call_id;
+    };
+
+    struct Case {
+        const char* call_space;
+        const char* call_name;
+        const char* result_space;
+        const char* result_name; // empty: the result names nothing
+        const char* expected;
+    };
+    int index = 0;
+    for (const Case& c : {Case{"crm", "lookup", "crm", "lookup", ""},
+                          Case{"crm", "lookup", "", "", ""},
+                          Case{"crm", "lookup", "", "crm__lookup", "duplicate_tool_name"},
+                          Case{"", "crm__lookup", "crm", "lookup", "duplicate_tool_name"},
+                          Case{"a__b", "c", "a", "b__c", "duplicate_tool_name"},
+                          Case{"crm", "lookup", "crm", "other", "invalid_tool_history"}}) {
+        const std::string label = std::string(c.call_space) + "/" + c.call_name + " answered as " + c.result_space + "/" +
+                                  c.result_name;
+        const Json call = identified(Json{{"type", "function_call"}, {"call_id", "c"}, {"arguments", "{}"}},
+                                     c.call_space, c.call_name);
+        const auto named = [&](const std::string& call_id) {
+            const Json item = result(call_id);
+            return *c.result_name == '\0' ? item : identified(item, c.result_space, c.result_name);
+        };
+        failures += check(code(Json{{"model", "m"}, {"input", Json::array({user, call, named("c")})}}) == c.expected,
+                          "one request: " + label);
+
+        const std::string parent = "resp_" + std::to_string(index++);
+        const std::string flat   = *c.call_space == '\0' ? c.call_name : std::string(c.call_space) + "__" + c.call_name;
+        const std::string call_id = respond(
+            parent,
+            Json{{"model", "m"}, {"input", "go"}, {"tools", Json::array({declaration(c.call_space, c.call_name)})}}, flat);
+        const Json child{{"model", "m"}, {"previous_response_id", parent}, {"input", Json::array({named(call_id)})}};
+        failures += check(code(child) == c.expected, "two requests: " + label);
+        failures += check(counted(child) == c.expected, "input_tokens: " + label);
+    }
+
+    // Once a call is closed, a later declaration may give its flattened name another identity.
+    const std::string first = respond(
+        "resp_open", Json{{"model", "m"}, {"input", "go"}, {"tools", Json::array({declaration("crm", "lookup")})}},
+        "crm__lookup");
+    (void)respond("resp_closed",
+                  Json{{"model", "m"}, {"previous_response_id", "resp_open"}, {"input", Json::array({result(first)})}},
+                  "");
+    const std::string second = respond("resp_again",
+                                       Json{{"model", "m"},
+                                            {"previous_response_id", "resp_closed"},
+                                            {"input", "again"},
+                                            {"tools", Json::array({declaration("", "crm__lookup")})}},
+                                       "crm__lookup");
+    const auto answer = [&](const std::string& space, const std::string& name) {
+        return code(Json{{"model", "m"},
+                         {"previous_response_id", "resp_again"},
+                         {"input", Json::array({identified(result(second), space, name)})}});
+    };
+    failures += check(answer("", "crm__lookup").empty(), "a redeclared name's result was refused");
+    failures += check(answer("crm", "lookup") == "duplicate_tool_name", "a result took the closed call's identity");
+    return failures;
+}
+
 int test_input_tokens_uses_shared_state_path() {
     OpenAIResponsesStore store(8, 1ULL << 20);
     store.put(stored_parent(
@@ -2849,6 +2963,7 @@ int main() try {
     failures += test_explicit_rejections();
     failures += test_input_file_documents();
     failures += test_response_store_capacity_preflight();
+    failures += test_result_identity_across_requests();
     failures += test_deferred_tools_and_hosted_search();
     failures += test_cancelled_stream_after_hosted_search_call();
     failures += test_client_tool_search_and_additional_tools();
