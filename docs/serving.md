@@ -912,7 +912,9 @@ Muse Glimmer addresses a message to a tool and frames the call in tags, `<atem:i
 are read as for the Qwen models, unions, references and the variants of a root union included. Where it admits none, a value that is JSON
 is published as the model wrote it, so a number keeps its digits; so is one that is none of the strings an `enum` or `const` lists beside
 another type. A `strict` tool with a parameter that mixes strings limited by a `pattern` or a length with another type but null is refused
-with HTTP 400, as the text would not say which of them it is. By default a message that is not one such call to the tool it
+with HTTP 400, as the text would not say which of them it is. Give a `strict` tool `additionalProperties:false`: where it allows further
+parameters, an optional one that the call has passed over can still come among them with any value, and the text of a further one is read
+as JSON where it is JSON, whatever type the schema gives it. By default a message that is not one such call to the tool it
 names is text. With `--tolerant-tool-calls on` the server also reads:
 
 - several invocations in one message, each a call;
@@ -1006,7 +1008,8 @@ control argument-value validation. Tool markers inside JSON strings remain ordin
 
 A function's `strict:true` also constrains its argument values against its schema. Its parameter
 root must reduce to a `type:"object"` schema with `additionalProperties:false`, including supported
-`allOf` and local-reference combinations.
+`allOf` and local-reference combinations. Inkling 2, Mistral 5 Nano and Muse Glimmer 1.5 also take one that
+leaves `additionalProperties` open.
 Properties are emitted in declaration order (on Inkling 2 in the order of their names, as its template
 writes a call back); optional properties may be omitted. Root
 const/enum/unions are not supported. Values use the supported JSON Schema subset described above.

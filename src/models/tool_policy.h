@@ -77,8 +77,8 @@ template <class Tool>
 [[nodiscard]] std::unique_ptr<text::GrammarCompiler> make_marker_grammar_compiler(const text::Tokenizer& tokenizer, std::vector<TokenId> markers,
                                                                                 std::vector<TokenId> eos, std::size_t cache_bytes);
 
-// A strict tool's parameter schema, prepared (text::prepare_json_schema). Refuses one whose root is not an object. Call it
-// inside tool_grammar.
+// A strict tool's parameter schema, prepared (text::prepare_json_schema), the object itself at its root. Refuses one that is not an
+// object schema: a union of them has no one list of parameters. Call it inside tool_grammar.
 [[nodiscard]] std::string strict_tool_schema(const std::string& name, const std::string& parameters, const std::string& pointer);
 
 // Runs `build` for the tool `name`, the request's `index`-th declaration: what goes wrong in its schema becomes a RequestError

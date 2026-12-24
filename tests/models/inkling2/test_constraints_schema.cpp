@@ -165,6 +165,40 @@ void references(infernix::text::GrammarCompiler& compiler, const ink::OutputMark
           "a reference to the parameters led to the call");
 }
 
+// A strict tool's whole schema is held, whatever its preparation has to reduce: numeric bounds, a oneOf, assertions that meet, references,
+// also where the parameters lie behind one, whose names are then sorted all the same. A schema that cannot be held is refused.
+void reduced_schemas(infernix::text::GrammarCompiler& compiler, const ink::OutputMarkers& markers) {
+    const std::string held =
+        R"({"type":"object","properties":{"size":{"type":"integer","minimum":1,"maximum":12},"mode":{"oneOf":[{"const":"fast"},{"type":"integer","minimum":100}]},)"
+        R"("name":{"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":3}]},"unit":{"$ref":"#/$defs/unit","enum":["c"]}},)"
+        R"("required":["size"],"additionalProperties":false,"$defs":{"unit":{"type":"string"}}})";
+    const auto takes_held = [&](const std::string& args) { return strict_call(compiler, markers, held, args); };
+    check(takes_held(R"({"mode":150,"name":"ab","size":12,"unit":"c"})") && takes_held(R"({"mode":"fast","size":1})"), "a strict call within its bounds");
+    for (const char* bad : {R"({"size":13})", R"({"size":0})", R"({"mode":99,"size":1})", R"({"mode":"slow","size":1})", R"({"name":"a","size":1})",
+                            R"({"name":"abcd","size":1})", R"({"size":1,"unit":"d"})", R"({"mode":"fast"})"}) {
+        check(!takes_held(bad), std::string("a strict call outside its schema: ") + bad);
+    }
+    const std::string behind =
+        R"({"$ref":"#/$defs/find","$defs":{"find":{"type":"object","properties":{"q":{"type":"string"},"limit":{"type":"integer","minimum":1},)"
+        R"("next":{"$ref":"#/$defs/find"}},"required":["q","limit"],"additionalProperties":false}}})";
+    const auto takes_behind = [&](const std::string& args) { return strict_call(compiler, markers, behind, args); };
+    check(takes_behind(R"({"limit":5,"q":"x"})") && takes_behind(R"({"limit":5,"next":{"q":"y","limit":6},"q":"x"})"), "a strict call behind a reference");
+    check(!takes_behind(R"({"q":"x","limit":5})") && !takes_behind(R"({"limit":0,"q":"x"})") && !takes_behind(R"({"limit":5,"next":{"q":"y","limit":0},"q":"x"})"),
+          "a strict call behind a reference lost its order or its bounds");
+    const auto refused = [&](const std::string& parameters, RequestErrorKind kind) {
+        ink::ToolPolicy policy;
+        policy.tools.push_back({.name = "set", .strict = true});
+        policy.tools.back().parameters = parameters;
+        try {
+            (void)ink::compile_turn_grammar(compiler, markers, {}, &policy, infernix::text::GrammarCompiler::Compile::Now);
+        } catch (const RequestError& error) { return error.kind() == kind; }
+        return false;
+    };
+    check(refused(R"({"anyOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"string"}}}]})", RequestErrorKind::InvalidToolConstraint) &&
+              refused(R"({"type":"object","properties":{"a":{"type":"integer","multipleOf":2}}})", RequestErrorKind::UnsupportedJsonSchema),
+          "a strict schema that cannot be held");
+}
+
 } // namespace
 
 int main() {
@@ -207,6 +241,7 @@ int main() {
         open_names(compiler, markers);
         argument_order(compiler, markers);
         references(compiler, markers);
+        reduced_schemas(compiler, markers);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         ++failures;

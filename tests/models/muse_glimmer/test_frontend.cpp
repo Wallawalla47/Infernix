@@ -965,6 +965,45 @@ void strict_unions(const muse::Frontend& f) {
             "a strict tool whose values can be told apart was refused");
 }
 
+// A strict tool's whole schema is held, whatever its preparation has to reduce: numeric bounds, a oneOf, assertions that meet, references,
+// also where the parameters themselves lie behind one. A schema that cannot be held is refused.
+void strict_schemas(const muse::Frontend& f) {
+    const std::string held =
+        R"({"type":"object","properties":{"size":{"type":"integer","minimum":1,"maximum":12},"mode":{"oneOf":[{"const":"fast"},{"type":"integer","minimum":100}]},)"
+        R"("name":{"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":3}]},"unit":{"$ref":"#/$defs/unit","enum":["c"]}},)"
+        R"("required":["size"],"additionalProperties":false,"$defs":{"unit":{"type":"string"}}})";
+    const std::string behind =
+        R"({"$ref":"#/$defs/set","$defs":{"set":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}})";
+    const auto line = [](std::string_view name, std::string_view value) {
+        return "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(value) + "</atem:parameter>\n";
+    };
+    const auto called = [&](const std::string& parameters, const std::string& lines) { // the call's arguments, or what became of it
+        const auto prepared = f.prepare(asked("Go", {R"({"type":"function","function":{"name":"set","strict":true,"parameters":)" + parameters + "}}"}));
+        try {
+            auto session   = f.make_output_session(prepared, {}, {});
+            const auto got = walk(f, session, atem("set", lines) + "<|eot|>");
+            return !got.legal ? std::string("illegal") : got.calls.size() == 1 ? got.calls[0].arguments_json : std::string("no call");
+        } catch (const RequestError& error) {
+            return std::string(error.kind() == RequestErrorKind::UnsupportedJsonSchema ? "unsupported: " : "refused: ") + error.what();
+        }
+    };
+    const auto is = [&](const std::string& parameters, const std::string& lines, std::string_view expected) {
+        const std::string got = called(parameters, lines);
+        require(got.starts_with(expected), lines + "gave " + got);
+    };
+    is(held, line("size", "12") + line("mode", "150") + line("name", "ab") + line("unit", "c"), R"({"size":12,"mode":150,"name":"ab","unit":"c"})");
+    is(held, line("size", "1") + line("mode", "fast"), R"({"size":1,"mode":"fast"})");
+    for (const std::string& bad : {line("size", "13"), line("size", "0"), line("size", "1") + line("mode", "99"), line("size", "1") + line("mode", "slow"),
+                                   line("size", "1") + line("name", "a"), line("size", "1") + line("name", "abcd"), line("size", "1") + line("unit", "d"),
+                                   line("mode", "fast")}) {
+        is(held, bad, "illegal");
+    }
+    is(behind, line("id", "7"), R"({"id":"7"})"); // a string, though it looks like a number
+    is(behind, "", "illegal");
+    is(R"({"anyOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"string"}}}]})", line("a", "x"), "refused");
+    is(R"({"type":"object","properties":{"a":{"type":"integer","multipleOf":2}}})", line("a", "2"), "unsupported");
+}
+
 // --tolerant-tool-calls: what a badly framed call means, and what stays text all the same. Strict, each of them is text.
 void tolerant_calls(const muse::Frontend& f) {
     using Reason        = ToolCallParseFallbackReason;
@@ -1409,7 +1448,7 @@ int main() {
         shared_beginnings(root);
         const std::pair<const char*, std::function<void()>> behaviours[] = {
             {"argument types", [&] { argument_types(f); }}, {"variant types", [&] { variant_types(f); }}, {"broken UTF-8", [&] { broken_utf8(f); }},
-            {"strict unions", [&] { strict_unions(f); }},   {"repeated names", [&] { repeated_names(f); }},
+            {"strict unions", [&] { strict_unions(f); }},   {"strict schemas", [&] { strict_schemas(f); }}, {"repeated names", [&] { repeated_names(f); }},
             {"tolerant calls", [&] { tolerant_calls(f); }},
             {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},

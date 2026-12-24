@@ -9,7 +9,9 @@
 // 2. The framing: the first mask admits [THINK] and no other marker, and not </s> before an answer; inside a prompt-
 //    opened [THINK] the first mask admits [/THINK] and not [THINK]; a token outside a mask is refused and the session
 //    goes on from its committed state.
-// 3. Refusals: custom stops, raw output, a regex answer beside tools, a named choice of an undeclared tool.
+// 3. A strict tool's schema is held whole: numeric bounds, a oneOf, assertions that meet, references.
+// 4. Refusals: custom stops, raw output, a regex answer beside tools, a named choice of an undeclared tool, a strict schema that
+//    cannot be held.
 
 #include "models/mistral5/frontend/frontend.h"
 #include "models/mistral5/frontend/python_json.h"
@@ -275,6 +277,58 @@ void open_names(const Context& c) {
           "a JSON answer took the calls away");
 }
 
+// A strict tool's whole schema is held, whatever its preparation has to reduce, also where the parameters lie behind a reference.
+void strict_schemas(const Context& c) {
+    const std::string held =
+        R"({"type":"object","properties":{"size":{"type":"integer","minimum":1,"maximum":12},"mode":{"oneOf":[{"const":"fast"},{"type":"integer","minimum":100}]},)"
+        R"("name":{"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":3}]},"unit":{"$ref":"#/$defs/unit","enum":["c"]}},)"
+        R"("required":["size"],"additionalProperties":false,"$defs":{"unit":{"type":"string"}}})";
+    const std::string behind =
+        R"({"$ref":"#/$defs/set","$defs":{"set":{"type":"object","properties":{"id":{"type":"string"},"next":{"$ref":"#"}},"required":["id"],"additionalProperties":false}}})";
+    const auto session = [&](const std::string& parameters) {
+        const auto prompt = c.frontend.prepare(question({R"({"type":"function","function":{"name":"set","strict":true,"parameters":)" + parameters + "}}"}));
+        return c.frontend.make_output_session(prompt, {}, {}, {}, {}, {.mode = ToolChoiceMode::Required});
+    };
+    const auto takes = [&](const std::string& parameters, const std::string& args) {
+        try {
+            auto s = session(parameters);
+            std::vector<TokenId> path{c.t.tool_calls};
+            for (const TokenId id : c.tokenizer.encode("set", {.parse_added_tokens = false})) { path.push_back(id); }
+            path.push_back(c.t.args);
+            for (const TokenId id : c.tokenizer.encode(args, {.parse_added_tokens = false})) { path.push_back(id); }
+            path.push_back(c.t.eos);
+            std::vector<std::uint32_t> mask(c.words);
+            for (const TokenId token : path) {
+                check(s.grammar_masks({}, mask, {}).dead == 0, "strict schemas: a reachable dead end");
+                if (!allowed(mask, token)) { return false; }
+                (void)s.preview_model({&token, 1}, 1024, FinishReason::OutputLimit);
+                (void)s.commit_preview();
+            }
+            const auto calls = s.take_tool_calls();
+            return calls.size() == 1 && calls[0].arguments_json == args;
+        } catch (const infernix::RequestError& error) {
+            std::cerr << error.what() << '\n';
+            return false;
+        }
+    };
+    check(takes(held, R"({"size":12,"mode":150,"name":"ab","unit":"c"})") && takes(held, R"({"size":1,"mode":"fast"})"), "a strict call within its bounds");
+    for (const char* bad : {R"({"size":13})", R"({"size":0})", R"({"size":1,"mode":99})", R"({"size":1,"mode":"slow"})", R"({"size":1,"name":"a"})",
+                            R"({"size":1,"name":"abcd"})", R"({"size":1,"unit":"d"})", R"({"mode":"fast"})"}) {
+        check(!takes(held, bad), std::string("a strict call outside its schema: ") + bad);
+    }
+    check(takes(behind, R"({"id":"7","next":{"id":"8"}})") && !takes(behind, R"({"id":7})") && !takes(behind, R"({"id":"7","next":{}})"),
+          "a strict call whose parameters lie behind a reference");
+    const auto refused = [&](const std::string& parameters, infernix::RequestErrorKind kind) {
+        try {
+            (void)session(parameters);
+        } catch (const infernix::RequestError& error) { return error.kind() == kind; }
+        return false;
+    };
+    check(refused(R"({"anyOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"string"}}}]})", infernix::RequestErrorKind::InvalidToolConstraint) &&
+              refused(R"({"type":"object","properties":{"a":{"type":"integer","multipleOf":2}}})", infernix::RequestErrorKind::UnsupportedJsonSchema),
+          "a strict schema that cannot be held");
+}
+
 struct Case {
     std::string name;
     infernix::PromptInput input;
@@ -303,6 +357,7 @@ int main() {
         c.words    = (tokenizer->vocab_size() + 31) / 32;
         declared_names(c);
         open_names(c);
+        strict_schemas(c);
         const auto marker_free = [&](const std::vector<std::uint32_t>& mask, std::initializer_list<TokenId> except) {
             for (const TokenId m : {c.t.think, c.t.think_end, c.t.tool_calls, c.t.args, c.t.eos}) {
                 if (allowed(mask, m) != (std::find(except.begin(), except.end(), m) != except.end())) { return false; }

@@ -45,6 +45,7 @@ ParameterTypes of_value(const Json& value) {
 
 // `open`: the schemas being read. One that leads back to itself says nothing.
 ParameterTypes admitted(const Json& schema, const Json& document, std::vector<const Json*>& open) {
+    if (schema.is_boolean() && !schema.get<bool>()) { return {0U, true}; }
     ParameterTypes out;
     if (!schema.is_object() || std::ranges::find(open, &schema) != open.end()) { return out; }
     open.push_back(&schema);
@@ -83,21 +84,57 @@ ParameterTypes admitted(const Json& schema, const Json& document, std::vector<co
     return out;
 }
 
-// A root union's branch as the object schema it names, through local references; null when it cannot be read.
-const Json* variant_object(const Json& branch, const Json& document) {
-    const Json* node = &branch;
-    std::vector<const Json*> seen;
-    while (node != nullptr && node->is_object() && node->contains("$ref")) {
-        if (std::ranges::find(seen, node) != seen.end()) { return nullptr; }
-        seen.push_back(node);
-        node = target(*node->find("$ref"), document);
-    }
-    return node != nullptr && node->is_object() ? node : nullptr;
+using Parameters = std::map<std::string, ParameterTypes>;
+
+void narrow(Parameters& parameters, const std::string& name, const ParameterTypes& types) {
+    if (const auto [entry, added] = parameters.emplace(name, types); !added) { entry->second.narrow(types); }
 }
 
-const Json* properties(const Json& object) {
-    const auto found = object.find("properties");
-    return found != object.end() && found->is_object() ? &*found : nullptr;
+void narrow(Parameters& parameters, const Parameters& others) {
+    for (const auto& [name, types] : others) { narrow(parameters, name, types); }
+}
+
+// The parameters an object schema declares; none when it cannot be read: it is no object, or its reference leads nowhere or back to it.
+std::optional<Parameters> declared(const Json& schema, const Json& document, std::vector<const Json*>& open) {
+    if (!schema.is_object() || std::ranges::find(open, &schema) != open.end()) { return std::nullopt; }
+    Parameters out;
+    open.push_back(&schema);
+    bool readable = true;
+    if (const auto reference = schema.find("$ref"); reference != schema.end()) {
+        const Json* const named_schema = target(*reference, document);
+        const auto parameters          = named_schema != nullptr ? declared(*named_schema, document, open) : std::nullopt;
+        readable                       = parameters.has_value();
+        if (parameters) { narrow(out, *parameters); }
+    }
+    if (const auto listed = schema.find("properties"); listed != schema.end() && listed->is_object()) {
+        for (const auto& [name, property] : listed->items()) {
+            std::vector<const Json*> read;
+            narrow(out, name, admitted(property, document, read));
+        }
+    }
+    if (const auto parts = schema.find("allOf"); parts != schema.end() && parts->is_array()) {
+        for (const Json& part : *parts) {
+            if (const auto parameters = declared(part, document, open)) { narrow(out, *parameters); }
+        }
+    }
+    for (const char* key : {"anyOf", "oneOf"}) {
+        const auto branches = schema.find(key);
+        if (branches == schema.end() || !branches->is_array()) { continue; }
+        Parameters united;
+        bool known = true; // a branch that cannot be read may give a name any type
+        for (const Json& branch : *branches) {
+            const auto parameters = declared(branch, document, open);
+            known                 = known && parameters.has_value();
+            if (!known) { break; }
+            for (const auto& [name, types] : *parameters) {
+                if (const auto [entry, added] = united.emplace(name, types); !added) { entry->second.widen(types); }
+            }
+        }
+        if (known) { narrow(out, united); }
+    }
+    open.pop_back();
+    if (!readable && !open.empty()) { return std::nullopt; } // the tool's own schema still has what stands beside the reference
+    return out;
 }
 
 } // namespace
@@ -132,35 +169,8 @@ void ParameterTypes::widen(const ParameterTypes& other) {
 
 ToolParameterTypes::ToolParameterTypes(std::string_view schema) {
     const Json document = Json::parse(schema, nullptr, false);
-    if (!document.is_object()) { return; }
-    const auto types_of = [&](const Json& property) {
-        std::vector<const Json*> open;
-        return admitted(property, document, open);
-    };
-    if (const Json* const listed = properties(document)) {
-        for (const auto& [name, property] : listed->items()) { types_.emplace(name, types_of(property)); }
-    }
-    for (const char* key : {"anyOf", "oneOf"}) {
-        const auto branches = document.find(key);
-        if (branches == document.end() || !branches->is_array()) { continue; }
-        std::map<std::string, ParameterTypes> united;
-        bool readable = true; // a branch that is not may give a name any type
-        for (const Json& branch : *branches) {
-            const Json* const object = variant_object(branch, document);
-            readable                 = readable && object != nullptr;
-            if (!readable) { break; }
-            const Json* const listed = properties(*object);
-            if (listed == nullptr) { continue; }
-            for (const auto& [name, property] : listed->items()) {
-                const ParameterTypes types = types_of(property);
-                if (const auto [entry, added] = united.emplace(name, types); !added) { entry->second.widen(types); }
-            }
-        }
-        if (!readable) { continue; }
-        for (const auto& [name, types] : united) {
-            if (const auto [entry, added] = types_.emplace(name, types); !added) { entry->second.narrow(types); }
-        }
-    }
+    std::vector<const Json*> open;
+    if (auto parameters = declared(document, document, open)) { types_ = std::move(*parameters); }
 }
 
 ParameterTypes ToolParameterTypes::of(const std::string& name) const {

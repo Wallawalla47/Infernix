@@ -8,8 +8,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace infernix::models {
 
@@ -35,13 +37,30 @@ std::unique_ptr<text::GrammarCompiler> make_marker_grammar_compiler(const text::
 }
 
 std::string strict_tool_schema(const std::string& name, const std::string& parameters, const std::string& pointer) {
-    using Json         = nlohmann::ordered_json;
-    std::string schema = text::prepare_json_schema(parameters);
-    const Json root    = Json::parse(schema);
-    if (!root.is_object() || root.value("type", Json()) != Json("object")) {
+    using Json          = nlohmann::ordered_json;
+    std::string schema  = text::prepare_json_schema(parameters);
+    const Json document = Json::parse(schema);
+    // The parameters' own schema: the document, or what its reference or its only `allOf` branch leads to. The preparation gives every schema
+    // it had to reduce (a numeric bound, a oneOf, assertions beside a reference) a root that refers to a definition.
+    const Json* root = &document;
+    for (std::vector<const Json*> seen; std::ranges::find(seen, root) == seen.end();) {
+        seen.push_back(root);
+        if (!root->is_object()) { break; }
+        if (const auto reference = root->find("$ref"); reference != root->end()) {
+            root = &document.at(Json::json_pointer(reference->get_ref<const std::string&>().substr(1)));
+        } else if (const auto parts = root->find("allOf"); parts != root->end() && parts->size() == 1) {
+            root = &parts->front();
+        }
+    }
+    if (!root->is_object() || root->value("type", Json()) != Json("object")) {
         refuse_tools("tool '" + name + "': a strict tool's parameters must be an object schema", pointer);
     }
-    return schema;
+    if (root == &document) { return schema; }
+    Json object = *root;
+    for (const char* definitions : {"$defs", "definitions"}) { // what the references in it name
+        if (const auto found = document.find(definitions); found != document.end()) { object[definitions] = *found; }
+    }
+    return object.dump();
 }
 
 xgrammar::Grammar tool_grammar(const std::string& name, std::size_t index,

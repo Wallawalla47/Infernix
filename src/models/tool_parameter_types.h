@@ -33,8 +33,9 @@ struct ParameterTypes {
 
 class ToolParameterTypes {
 public:
-    // `schema`: the tool's parameter schema as JSON text; empty, or not an object: it declares nothing. Declared are its `properties` and
-    // those of the variants of a root `anyOf` or `oneOf`, whose types are what any variant that has the name gives it.
+    // `schema`: the tool's parameter schema as JSON text; empty, or not an object: it declares nothing. Declared are its `properties`,
+    // those that a root `$ref` or `allOf` adds, and those of the variants of a root `anyOf` or `oneOf`, whose types are what any variant
+    // that has the name gives it.
     explicit ToolParameterTypes(std::string_view schema);
 
     [[nodiscard]] bool declares(const std::string& name) const { return types_.contains(name); }
