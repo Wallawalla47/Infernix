@@ -11,6 +11,7 @@
 #include "infernix/ops/lora_term_add.h"
 #include "infernix/ops/lossless_lora.h"
 #include "models/muse_glimmer/geometry.h"
+#include "models/token_lora.h"
 
 #include <cuda_runtime_api.h>
 
@@ -53,6 +54,7 @@ struct LoraBinding {
     // [layer][projection]: its module in the adapter.
     std::array<std::array<std::optional<std::size_t>, kLoraProjections.size()>, kTargetLayers> layers;
     std::uint32_t rank = 0; // the largest, padded to a multiple of 16
+    std::shared_ptr<const TokenLora> tokens; // the output head's and the token embedding's. Null: none.
 
     [[nodiscard]] std::uint32_t site_rank(std::uint32_t layer, LoraSite site) const; // its modules' largest, padded; 0: none
     [[nodiscard]] std::size_t device_bytes() const;                                  // LoraTerms' factors and workspace
@@ -61,8 +63,8 @@ struct LoraBinding {
 };
 
 // Reads the adapter's configuration and shapes; refuses, naming it, every module that is not one of the projections above in
-// a layer of the target, with its shape.
-[[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path);
+// a layer of the target, with its shape, the output head or the token embedding (which a lossless route does not take).
+[[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, bool lossless = false);
 
 // The most the adapter's term adds to a value of layer `layer`'s v_proj, for the inputs kernels::projection_bound takes:
 // |s| max_i |B_i| |A (1 + gain)| sqrt(K), in Euclidean and Frobenius norms. 0 where the adapter leaves the values alone.
@@ -80,6 +82,13 @@ public:
     // y [site rows, T] BF16 += the site's terms of x [site input, T] BF16; nothing where the adapter has none there.
     void add(std::uint32_t layer, LoraSite site, const Tensor& x, Tensor& y, cudaStream_t stream,
              ops::LoraLaneMask lanes = {}) const;
+    // Whether the layer has terms between or after the MLP's projections, which its fused launches do not make.
+    [[nodiscard]] bool adapts_mlp(std::uint32_t layer) const noexcept {
+        const auto& of = sites_[layer];
+        return of[static_cast<std::size_t>(LoraSite::MlpInput)].terms.count != 0 || of[static_cast<std::size_t>(LoraSite::MlpOutput)].terms.count != 0;
+    }
+    [[nodiscard]] const HeadLora& head() const noexcept { return head_; }
+    [[nodiscard]] const EmbeddingLora& embedding() const noexcept { return embedding_; }
     [[nodiscard]] std::size_t allocated_bytes() const noexcept { return memory_.bytes; }
 
 private:
@@ -91,6 +100,8 @@ private:
     DeviceBuffer memory_;
     std::uint16_t* shrunk_ = nullptr; // U: [4 ranks, kColumns]
     std::array<std::array<Site, kLoraSites>, kTargetLayers> sites_{};
+    HeadLora head_;
+    EmbeddingLora embedding_;
 };
 
 // The terms of --lossless (docs/maintainer/lossless-route.md): y <- bf16(fp32(y + fp32(fp32(B fp32(A x)) s))), each sum exact before

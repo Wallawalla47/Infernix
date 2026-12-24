@@ -55,7 +55,7 @@ set_tests_properties(infernix_muse_glimmer_text_forward_real_test PROPERTIES SKI
 # --lora: a PEFT adapter's modules bound to the target, its refusals, and its terms against an FP64 oracle.
 infernix_add_test(infernix_muse_glimmer_lora_binding_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_binding.cpp"
-  LIBRARIES infernix_muse_glimmer_contract infernix::json)
+  LIBRARIES infernix_model_loading infernix::json)
 
 infernix_add_test(infernix_muse_glimmer_lora_terms_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_terms.cpp"

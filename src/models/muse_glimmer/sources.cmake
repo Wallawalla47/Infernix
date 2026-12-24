@@ -1,12 +1,14 @@
 # Muse Glimmer 1.5. The config, the parameter binders and their host tests do not need the CUDA Ops or the Program.
 add_library(infernix_muse_glimmer_contract STATIC
   "${CMAKE_CURRENT_LIST_DIR}/config.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/execution/lora_binding.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/text_parameters.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/dflash2_parameters.cpp"
 )
 infernix_internal_includes(infernix_muse_glimmer_contract)
 target_link_libraries(infernix_muse_glimmer_contract PUBLIC infernix_artifact)
+
+# --lora binds the shared head and embedding units.
+target_sources(infernix_model_loading PRIVATE "${CMAKE_CURRENT_LIST_DIR}/execution/lora_binding.cpp")
 
 target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/frontend/constraints.cpp"

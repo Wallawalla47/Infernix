@@ -83,6 +83,12 @@ LoraTerms::LoraTerms(const LoraBinding& binding) : memory_(binding.device_bytes(
             }
         }
     }
+    if (binding.tokens) {
+        const std::size_t at = take(binding.tokens->bytes());
+        binding.tokens->upload([&](std::uint64_t offset, const void* data, std::size_t bytes) { memory_.copy_from_host(data, bytes, at + offset); });
+        head_      = binding.tokens->head(base + at);
+        embedding_ = binding.tokens->embedding(base + at);
+    }
 }
 
 void LoraTerms::add(std::uint32_t layer, LoraSite at, const Tensor& x, Tensor& y, cudaStream_t stream,

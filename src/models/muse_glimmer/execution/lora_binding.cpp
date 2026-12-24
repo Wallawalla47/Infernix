@@ -20,16 +20,22 @@ std::string base_named(const artifact::PeftLoraAdapter& adapter) {
 
 } // namespace
 
-LoraBinding bind_lora(const std::filesystem::path& path) {
+LoraBinding bind_lora(const std::filesystem::path& path, bool lossless) {
     LoraBinding binding;
-    binding.adapter     = std::make_shared<const artifact::PeftLoraAdapter>(path);
+    binding.adapter     = std::make_shared<const artifact::PeftLoraAdapter>(path, artifact::PeftParts{.embedding = !lossless});
     const auto& adapter = *binding.adapter;
     // The checkpoint's paths, or a text-only export's.
     static const std::regex kModule(R"(^model\.(language_model\.)?layers\.(\d+)\.(.+)$)");
     std::uint32_t largest = 0;
     std::string largest_module;
+    std::optional<std::size_t> head;
     for (std::size_t index = 0; index < adapter.modules().size(); ++index) {
         const artifact::PeftLoraModule& m = adapter.modules()[index];
+        if (!lossless && TokenLora::names_head(m.module)) {
+            if (head) { refuse(adapter, "it holds module '" + m.module + "' twice"); }
+            head = index;
+            continue;
+        }
         std::smatch match;
         const bool placed     = std::regex_match(m.module, match, kModule);
         const std::string leaf = placed ? match[3].str() : std::string{};
@@ -37,8 +43,8 @@ LoraBinding bind_lora(const std::filesystem::path& path) {
         if (found == kLoraProjections.end()) {
             refuse(adapter, "it adapts module '" + m.module +
                                 "'. Infernix adapts Muse Glimmer 1.5's text projections: self_attn.q_proj, k_proj, v_proj, gate_proj "
-                                "and o_proj, mlp.gate_proj, up_proj and down_proj; not the embeddings, the output head, the vision "
-                                "tower or the drafter");
+                                "and o_proj, mlp.gate_proj, up_proj and down_proj, the output head and the token embedding (not with "
+                                "--lossless); not the vision tower or the drafter");
         }
         const std::string digits = match[2].str();
         std::uint64_t layer      = std::numeric_limits<std::uint64_t>::max(); // kept by a number past 64 bits
@@ -60,7 +66,8 @@ LoraBinding bind_lora(const std::filesystem::path& path) {
             largest_module = m.module;
         }
     }
-    binding.rank = round_up16(largest);
+    if (head || adapter.embedding()) { binding.tokens = std::make_shared<const TokenLora>(adapter, head, kTargetVocabSize, kTargetHiddenSize); }
+    binding.rank = std::max(round_up16(largest), binding.tokens ? 16U : 0U);
     if (binding.rank > static_cast<std::uint32_t>(ops::kLoraMaxRank)) {
         refuse(adapter, "its rank is " + std::to_string(largest) + " (module '" + largest_module +
                             "'), and Infernix currently supports LoRA adapters up to rank " + std::to_string(ops::kLoraMaxRank));
@@ -88,7 +95,7 @@ std::size_t LoraBinding::device_bytes() const {
             bytes += region(r * kLoraProjections[p].out * 2) + kAlignment;
         }
     }
-    return region(bytes);
+    return region(bytes) + (tokens ? region(tokens->bytes()) : 0);
 }
 
 std::size_t LoraBinding::lossless_device_bytes() const {
@@ -116,6 +123,7 @@ std::string LoraBinding::describe() const {
         adapted += here != 0 ? 1 : 0;
     }
     const auto& modules = adapter->modules();
+    if (adapted == 0) { return tokens->describe() + ", " + adapter->dtype() + " factors"; }
     const auto [low, high] =
         std::ranges::minmax_element(modules, {}, [](const artifact::PeftLoraModule& m) { return m.rank; });
     const auto [weak, strong] =
@@ -126,7 +134,7 @@ std::string LoraBinding::describe() const {
                   low->rank != high->rank ? (" (from " + std::to_string(low->rank) + ")").c_str() : "",
                   static_cast<double>(strong->scale), weak->scale != strong->scale ? " (varies)" : "", adapter->dtype().c_str(),
                   adapter->base_model().empty() ? "unnamed" : adapter->base_model().c_str());
-    return line;
+    return tokens ? std::string(line) + "; " + tokens->describe() : std::string(line);
 }
 
 } // namespace infernix::models::muse_glimmer

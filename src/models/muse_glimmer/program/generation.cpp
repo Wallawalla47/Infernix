@@ -467,7 +467,7 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     const CallWords host{words_.data(), columns};
     if (CallWords::words(columns) > words_.size()) { throw std::logic_error("Muse Glimmer: a call wider than planned"); }
     std::array<std::uint32_t, kMaxLanes> counts{};
-    std::array<int, kMaxLanes> last{};
+    std::array<int, 2 * kMaxLanes> last{}; // of each row its last column, then its lane
     TrunkCall call;
     for (std::size_t r = 0; r < rows.size(); ++r) {
         Lane& l                         = lane(rows[r]);
@@ -483,10 +483,10 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
         const auto ids = std::span(host.ids(), columns).subspan(at.column, std::size_t{at.rows} * group.width);
         std::ranges::fill(ids, 0);
         std::copy(l.tokens.begin() + static_cast<std::ptrdiff_t>(begin), l.tokens.begin() + static_cast<std::ptrdiff_t>(end), ids.begin() + (begin - at.base));
-        last[r] = static_cast<int>(at.at(end - 1));
+        last[r] = static_cast<int>(at.at(end - 1)), last[batch + r] = static_cast<int>(rows[r].lane);
     }
-    const Tensor ends = plan_.count_ids.bind(backing_).slice(0, 0, static_cast<int>(batch));
-    upload_pinned(ends.data, last.data(), batch * sizeof(int), device_.stream);
+    const Tensor ends = plan_.count_ids.bind(backing_).slice(0, 0, static_cast<int>(2 * batch));
+    upload_pinned(ends.data, last.data(), 2 * batch * sizeof(int), device_.stream);
     call.batch       = group.rows;
     call.width       = group.width;
     call.aligned     = group.aligned;
@@ -500,6 +500,7 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     call.tables     = static_cast<const int*>(plan_.state.tables.bind(backing_).data);
     call.logits     = logits(batch);
     call.logit_rows = static_cast<const int*>(ends.data);
+    call.logit_slots = call.logit_rows + batch;
     call.whole      = !group.aligned || columns > static_cast<std::uint32_t>(plan_.sampled.shape[0]); // the workspace splits the rounds' calls
     call.cut_lanes  = cut_lanes();
     call.selection  = TrunkCall::Selection::ByLane;

@@ -9,6 +9,7 @@
 #include "ops/kv_cache/int8_g64_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_format.h"
+#include "ops/offloaded_sparse_moe/cuda/rg16_head.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -328,6 +329,23 @@ __global__ void softcap_fp32_kernel(float* logits, int n, float multiplier, floa
     if (i < n) { logits[i] = ops::softcapped(logits[i], multiplier, cap, bf16); }
 }
 
+// A block over kWinnerRows tokens of a column: their logits capped, and the best of those in play (rg16_winner_kernel joins the blocks').
+constexpr int kWinnerRows = 4096;
+__global__ void softcap_winners_kernel(float* logits, int vocabulary, ops::detail::Rg16HeadArgs args, int parts, int total) {
+    __shared__ unsigned long long best[warps];
+    const int part = static_cast<int>(blockIdx.x), column = static_cast<int>(blockIdx.y), end = min((part + 1) * kWinnerRows, vocabulary);
+    const ops::HeadColumn asked = args.columns[column];
+    float* const y              = logits + static_cast<std::size_t>(column) * vocabulary;
+    unsigned long long key      = 0ULL;
+    for (int i = part * kWinnerRows + static_cast<int>(threadIdx.x); i < end; i += threads) {
+        const float logit = ops::softcapped(y[i], args.cap.multiplier, args.cap.cap, args.cap.bf16);
+        y[i]              = logit;
+        key               = max(key, ops::detail::rg16_head_key(asked, logit, i));
+    }
+    key = ops::sampling_block_max_key(key, best);
+    if (threadIdx.x == 0) { args.best[static_cast<std::size_t>(part) * total + column] = key; }
+}
+
 __global__ void projection_bound_kernel(const std::uint8_t* codes, const std::uint8_t* scales, const Bf* gain, float* out, int first, int k) {
     __shared__ float parts[threads];
     const int tid = threadIdx.x, row = first + static_cast<int>(blockIdx.x);
@@ -450,6 +468,21 @@ void swiglu(const Tensor& packed, Tensor& result, cudaStream_t stream) {
 void add(Tensor& x, const Tensor& y, cudaStream_t stream) {
     const int n = x.ne[0] * x.ne[1];
     add_kernel<<<blocks(n), threads, 0, stream>>>(out(x), in(y), n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+std::size_t softcap_winners_workspace_bytes(std::int32_t vocabulary, std::int32_t columns) {
+    return static_cast<std::size_t>((vocabulary + kWinnerRows - 1) / kWinnerRows) * static_cast<std::size_t>(columns) * sizeof(unsigned long long) + 256;
+}
+
+void softcap_winners(Tensor& logits, const ops::HeadCap& cap, const ops::HeadColumn* columns, ops::HeadWinner* winners, WorkspaceArena& workspace, cudaStream_t stream) {
+    const int vocabulary = logits.ne[0], total = logits.ne[1], parts = (vocabulary + kWinnerRows - 1) / kWinnerRows;
+    if (logits.dtype != DType::FP32 || !logits.is_contiguous() || columns == nullptr || winners == nullptr) { throw std::invalid_argument("Muse Glimmer: invalid head winners"); }
+    auto scope = workspace.scope();
+    const ops::detail::Rg16HeadArgs args{cap, columns, static_cast<unsigned long long*>(workspace.alloc_bytes(softcap_winners_workspace_bytes(vocabulary, total) - 256).data)};
+    softcap_winners_kernel<<<dim3(static_cast<unsigned>(parts), static_cast<unsigned>(total)), threads, 0, stream>>>(static_cast<float*>(logits.data), vocabulary, args, parts, total);
+    CUDA_CHECK(cudaGetLastError());
+    ops::detail::rg16_winner_kernel<><<<total, ops::detail::kRg16WinnerThreads, 0, stream>>>(args.best, parts, total, winners);
     CUDA_CHECK(cudaGetLastError());
 }
 

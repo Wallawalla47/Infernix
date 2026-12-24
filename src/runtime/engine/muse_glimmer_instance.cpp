@@ -312,7 +312,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     const auto embedding = options.embedding_host ? artifact::Residency::HostPinned : artifact::Residency::Device;
     const TextBindings bindings = bind_text(binder, embedding);
     std::optional<LoraBinding> lora;
-    if (!options.lora_path.empty()) { lora.emplace(bind_lora(options.lora_path)); }
+    if (!options.lora_path.empty()) { lora.emplace(bind_lora(options.lora_path, options.lossless)); }
     const std::size_t lora_bytes = !lora ? 0 : options.lossless ? lora->lossless_device_bytes() : lora->device_bytes();
     std::optional<models::AblateSidecarBinding> ablate;
     if (!options.ablate_sidecar_path.empty()) {

@@ -2,9 +2,11 @@
 
 // The target forward's small kernels: everything between the shared linear and normalization Ops and its attention.
 
+#include "core/arena.h"
 #include "core/tensor.h"
-#include "infernix/ops/inkling2_attention.h"
 #include "core/weight.h"
+#include "infernix/ops/inkling2_attention.h"
+#include "infernix/ops/rg16_linear.h"
 
 #include <cuda_runtime_api.h>
 
@@ -69,5 +71,8 @@ void add(Tensor& x, const Tensor& y, cudaStream_t stream);
 // cap tanh(multiplier x / cap) in FP32: at the values the model's best tokens take, a BF16 step is 0.125 to 0.25.
 // bf16 (--logits-dtype bf16): the head's sums are rounded to BF16 first.
 void softcap_fp32(Tensor& logits, float multiplier, float cap, bool bf16, cudaStream_t stream);
+// The same, with every column's winner as ops::rg16_head gives it (rg16_linear.h) for its request `columns`; every logit is stored.
+[[nodiscard]] std::size_t softcap_winners_workspace_bytes(std::int32_t vocabulary, std::int32_t columns);
+void softcap_winners(Tensor& logits, const ops::HeadCap& cap, const ops::HeadColumn* columns, ops::HeadWinner* winners, WorkspaceArena& workspace, cudaStream_t stream);
 
 } // namespace infernix::models::muse_glimmer::kernels

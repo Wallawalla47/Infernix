@@ -163,7 +163,11 @@ Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora, bool 
     if (eight_bit) { cursor = std::max(cursor, (s.pack + product_bytes(rows) + kAlignment - 1) / kAlignment * kAlignment); }
     s.rope      = columns(kTargetHeadDim);
     s.activated = lora ? columns(I) : cursor;
-    s.linear    = take((eight_bit ? eight_bit_linear_bytes(static_cast<int>(rows)) : linear_bytes(static_cast<int>(rows))) + kAlignment);
+    std::size_t linear = eight_bit ? eight_bit_linear_bytes(static_cast<int>(rows)) : linear_bytes(static_cast<int>(rows));
+    if (lora) { // an adapted embedding's term, or an adapted head's and its winners
+        linear = std::max(linear, token_lora_workspace_bytes(ops::kLoraMaxRank, static_cast<int>(rows)) + kernels::softcap_winners_workspace_bytes(V, static_cast<int>(rows)));
+    }
+    s.linear    = take(linear + kAlignment);
     s.bytes     = cursor;
     return s;
 }
@@ -322,6 +326,11 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
             CUDA_CHECK(cudaMemsetAsync(flags + state.lanes, 0xFF, row_count * sizeof(*flags), stream));
         }
         kernels::embedding(w.ids(), embedding_, normed, stream);
+        if (apply_lora && lora_->embedding().present()) {
+            EmbeddingLora adapted = lora_->embedding();
+            adapted.lanes         = lanes;
+            add_embedding_lora(adapted, Tensor(w.ids(), DType::I32, {rows}), normed, scratch, stream);
+        }
         kernels::scale_free_rms(normed, x, eps, stream);
         if (call.embedded != nullptr) { (*call.embedded)(x); }
         kernels::prepare_rope_at(rope, w.positions(), static_cast<float>(config_.layers[0].rope_theta), stream);
@@ -426,7 +435,9 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         }
         adapt(i, LoraSite::AttentionOutput, context, branch);
         {
-            const bool coded = !eight_bit_ && !apply_lora && rows <= kEncodedRows;
+            // A layer whose MLP the adapter leaves alone keeps the fused launches, which give the separate ones' bits.
+            const bool mlp_terms = apply_lora && lora_->adapts_mlp(i);
+            const bool coded = !eight_bit_ && !mlp_terms && rows <= kEncodedRows;
             auto scope       = scratch.scope(); // ends before the next input's planes are placed
             residual_rms::NextPlanes codes;
             if (coded) {
@@ -439,7 +450,7 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
             if (eight_bit_) {
                 WorkspaceArena over(DeviceSpan{p + s.pack, product_bytes(live)});
                 const ops::Q8G128Planes product = ops::q8_g128_planes(over, I, static_cast<int>(live), input);
-                if (!apply_lora) {
+                if (!mlp_terms) {
                     ops::q8_g128_swiglu(codes.fixed, static_cast<int>(live), input, layer.gate_up, product, stream);
                 } else {
                     ops::q8_g128_linear(codes.fixed, input, layer.gate_up, gate_up, stream);
@@ -451,7 +462,7 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
                 adapt(i, LoraSite::MlpOutput, activated, branch);
             } else if (coded) {
                 ops::detail::rounded_mlp_fused_nvfp4_encoded(codes.codes, layer.gate_up, layer.down, branch, scratch, stream);
-            } else if (!apply_lora) {
+            } else if (!mlp_terms) {
                 ops::rounded_mlp_fused_nvfp4(normed, layer.gate_up, layer.down, branch, scratch, stream);
             } else {
                 ops::linear(normed, layer.gate_up, gate_up, Policy::AllowA4, scratch, stream);
@@ -511,11 +522,21 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
             from = branch.slice(1, 0, columns);
             kernels::take_rows(x, call.logit_rows, from, stream);
         }
+        const bool adapted = apply_lora && lora_->head().present();
+        if (adapted && lanes.enabled != nullptr) {
+            if (call.logit_rows != nullptr ? call.logit_slots == nullptr : columns != rows) { throw std::logic_error("Muse: conditional LoRA needs the logits' lanes"); }
+            if (call.logit_rows != nullptr) { lanes = {call.cut_lanes, call.logit_slots, 1}; }
+        }
         if (call.winners != nullptr && call.logit_rows == nullptr && columns == rows && writes_winners(row_count, call.head_terms)) {
             ops::rmsnorm(from, final_norm_, static_cast<float>(config_.rms_norm_eps), false, last, stream);
+            if (adapted) { return adapted_head(last, w.head(), logits, call.winners, lanes, scratch, stream); }
             if (eight_bit_) { return eight_bit_head(last, w.head(), logits, call.winners, scratch, stream); }
             (call.head_terms ? ops::rg16_head_terms : ops::rg16_head)(last, head_, cap(), w.head(), logits, call.winners, scratch, stream);
             return;
+        }
+        if (adapted) {
+            ops::rmsnorm(from, final_norm_, static_cast<float>(config_.rms_norm_eps), false, last, stream);
+            return adapted_head(last, nullptr, logits, nullptr, lanes, scratch, stream);
         }
         head(from, last, logits, call.head_terms, scratch, stream);
     }
@@ -531,6 +552,22 @@ void TextTrunk::eight_bit_head(const Tensor& normed, const ops::HeadColumn* colu
     const auto planes = ops::q8_g128_planes(scratch, H, normed.ne[1], ops::Q8G128Input::Bits16); // a prompt's last column too
     ops::q8_g128_encode(normed, planes, ops::Q8G128Input::Bits16, stream);
     ops::q8_g128_head(planes, head_, cap(), columns, logits, winners, scratch, stream);
+}
+
+void TextTrunk::adapted_head(const Tensor& normed, const ops::HeadColumn* columns, Tensor& logits, ops::HeadWinner* winners, const ops::LoraLaneMask& lanes, WorkspaceArena& scratch,
+                             cudaStream_t stream) const {
+    // The sums before their cap, which the term joins as PEFT adds it; then the cap (and the rounding of --logits-dtype bf16) once.
+    if (eight_bit_) {
+        auto scope        = scratch.scope();
+        const auto planes = ops::q8_g128_planes(scratch, H, normed.ne[1], ops::Q8G128Input::Bits16);
+        ops::q8_g128_encode(normed, planes, ops::Q8G128Input::Bits16, stream);
+        ops::q8_g128_linear(planes, ops::Q8G128Input::Bits16, head_, logits, stream);
+    } else {
+        ops::linear(normed, head_, logits, Policy::A16Only, scratch, stream);
+    }
+    add_head_lora(lora_->head(), normed, logits, scratch, stream, lanes);
+    if (winners != nullptr) { return kernels::softcap_winners(logits, cap(), columns, winners, scratch, stream); }
+    kernels::softcap_fp32(logits, cap().multiplier, cap().cap, cap().bf16, stream);
 }
 
 void TextTrunk::head(const Tensor& columns, Tensor& normed, Tensor& logits, bool terms, WorkspaceArena& scratch, cudaStream_t stream) const {
@@ -552,6 +589,10 @@ void TextTrunk::head(const Tensor& columns, Tensor& logits, bool terms, DeviceSp
     auto* const base = static_cast<std::byte*>(workspace.data);
     Tensor normed(base, DType::BF16, {H, columns.ne[1]});
     WorkspaceArena scratch(DeviceSpan{base + normed_bytes, workspace.bytes - normed_bytes}); // throws where it falls short
+    if (lora_ && !dynamic_lora_ && lora_->head().present()) { // a scored text's under --dynamic-lora are the model's own
+        ops::rmsnorm(columns, final_norm_, static_cast<float>(config_.rms_norm_eps), false, normed, stream);
+        return adapted_head(normed, nullptr, logits, nullptr, {}, scratch, stream);
+    }
     head(columns, normed, logits, terms, scratch, stream);
 }
 

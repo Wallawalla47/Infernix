@@ -20,6 +20,17 @@ void binds_and_refuses() {
     require(bound.describe().find("6 attention and 4 MLP projections in 2 layers, rank 40 (from 8)") != std::string::npos,
             "the description counts: " + bound.describe());
 
+    {
+        sw::TempDir other("muse_lora_head");
+        (void)write_adapter(other.path, {{"lm_head", 6656, 202048, 24}});
+        const LoraBinding head = bind_lora(other.path);
+        require(head.tokens && head.tokens->adapts_head() && !head.tokens->adapts_embedding() && head.device_bytes() >= head.tokens->bytes(), "the output head binds");
+        require(head.describe().find("output head, rank 24") == 0, "the description names it: " + head.describe());
+        bool refused = false;
+        try { (void)bind_lora(other.path, true); } catch (const artifact::ArtifactError&) { refused = true; }
+        require(refused, "a lossless route takes no head term");
+    }
+
     const auto refused = [](const Module& m, const std::string& needle) {
         sw::TempDir other("muse_lora_refusal");
         (void)write_adapter(other.path, {m});
@@ -32,8 +43,8 @@ void binds_and_refuses() {
         }
         throw std::runtime_error(m.path + ": accepted");
     };
-    refused({"lm_head", 6656, 1024}, "Infernix adapts Muse Glimmer 1.5's text projections");
-    refused({"model.language_model.embed_tokens", 1024, 6656}, "not the embeddings");
+    refused({"lm_head", 6656, 1024}, "another base model");
+    refused({"model.language_model.norm", 6656, 6656}, "Infernix adapts Muse Glimmer 1.5's text projections");
     refused({"model.vision_tower.layers.3.attn.q_proj", 1024, 1024}, "the vision tower");
     refused({kWhole + "mlp.experts", 6656, 6656}, "Infernix adapts");
     refused({"model.layers.52.mlp.up_proj", 6656, 19968}, "this model has 52 layers");

@@ -90,6 +90,7 @@ struct TrunkCall {
     const std::function<void(const Tensor&)>* embedded = nullptr;
     Tensor logits;                     // FP32 [V, n], the call's last n rows; no data: none
     const int* logit_rows   = nullptr; // [n], device: those rows instead of the last
+    const int* logit_slots  = nullptr; // [n], device, with logit_rows and Selection::ByLane: each row's state slot
     bool whole              = false;   // an unsplit attention: the workspace is sized for the rounds' rows alone
     bool aligned            = false;   // every row's first position is a multiple of four
     bool nodes              = false;   // a node call: width kNodeColumns, firsts() the lanes' frontiers
@@ -148,6 +149,9 @@ private:
     // An 8-bit head's; columns and winners as ops::q8_g128_head's.
     void eight_bit_head(const Tensor& normed, const ops::HeadColumn* columns, Tensor& logits, ops::HeadWinner* winners, WorkspaceArena& scratch,
                         cudaStream_t stream) const;
+    // The head's logits with a --lora adapter's term, for the columns `lanes` names, and with `winners` each column's of its request.
+    void adapted_head(const Tensor& normed, const ops::HeadColumn* columns, Tensor& logits, ops::HeadWinner* winners, const ops::LoraLaneMask& lanes, WorkspaceArena& scratch,
+                      cudaStream_t stream) const;
     [[nodiscard]] ops::HeadCap cap() const;
 
     void enqueue_lossless(const TrunkCall& call, const TargetStateLayout& state, DeviceSpan backing, DeviceSpan workspace,

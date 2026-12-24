@@ -16,6 +16,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -438,6 +439,41 @@ void swiglu_add_softcap(std::mt19937& random) {
     }
 }
 
+// The capped logits are softcap_fp32's bits, and a column's winner is its best token in play, the lowest id among equals.
+void softcap_winners(std::mt19937& random) {
+    constexpr int V = 202048, T = 5;
+    const ops::HeadCap cap{0.19611613513818404F, 20.F, false};
+    std::normal_distribution<float> normal(0.F, 30.F);
+    std::vector<float> logits(static_cast<std::size_t>(V) * T);
+    for (float& v : logits) { v = normal(random); }
+    std::array<int, T> best{7, 4095, 4096, 202047, 100000};
+    for (int t = 0; t < T; ++t) { logits[static_cast<std::size_t>(t) * V + best[static_cast<std::size_t>(t)]] = 200.F; }
+    logits[4 * static_cast<std::size_t>(V) + 150000] = 200.F; // an equal of the last column's, later
+    std::vector<ops::HeadColumn> asked(T);
+    asked[1].excluded[0] = best[1];
+    asked[2].stored      = 0; // stored all the same
+    Device<float> d_logits(logits), d_plain(logits);
+    Device<ops::HeadColumn> d_asked(asked);
+    Device<ops::HeadWinner> d_winners{std::vector<ops::HeadWinner>(T)};
+    Tensor capped(d_logits.data(), DType::FP32, {V, T}), plain(d_plain.data(), DType::FP32, {V, T});
+    tk::softcap_fp32(plain, cap.multiplier, cap.cap, false, nullptr);
+    Device<std::uint8_t> scratch(std::vector<std::uint8_t>(tk::softcap_winners_workspace_bytes(V, T)));
+    WorkspaceArena arena(DeviceSpan{scratch.data(), tk::softcap_winners_workspace_bytes(V, T)});
+    tk::softcap_winners(capped, cap, d_asked.data(), d_winners.data(), arena, nullptr);
+    const auto want = d_plain.read(), got = d_logits.read();
+    if (std::memcmp(want.data(), got.data(), want.size() * sizeof(float)) != 0) { throw std::runtime_error("softcap_winners: other logits than softcap_fp32's"); }
+    const auto winners = d_winners.read();
+    for (int t = 0; t < T; ++t) {
+        int expected = -1;
+        for (int i = 0; i < V; ++i) {
+            if (t == 1 && i == best[1]) { continue; }
+            if (expected < 0 || want[static_cast<std::size_t>(t) * V + i] > want[static_cast<std::size_t>(t) * V + expected]) { expected = i; }
+        }
+        const auto& w = winners[static_cast<std::size_t>(t)];
+        if (w.token != expected || w.score != want[static_cast<std::size_t>(t) * V + expected]) { throw std::runtime_error("softcap_winners: column " + std::to_string(t) + " has another winner"); }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -457,6 +493,7 @@ int main() {
         rotated_rows(random);
         store_rows(random);
         swiglu_add_softcap(random);
+        softcap_winners(random);
         std::cout << "OK Muse text kernels\n";
         return 0;
     } catch (const std::exception& error) {
