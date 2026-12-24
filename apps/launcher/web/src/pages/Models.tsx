@@ -21,7 +21,6 @@ import {
   Puzzle,
   RefreshCw,
   Scissors,
-  Search,
   SlidersHorizontal,
   Sparkles,
   Star,
@@ -59,7 +58,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
+import { SearchField } from "@/components/SearchField";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -1049,16 +1048,9 @@ export function ModelsPage() {
       ) : null}
 
       {total > 0 ? (
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-          <div className="relative w-full sm:max-w-xs">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search models and model ids"
-              className="pl-8"
-              aria-label="Search models"
-            />
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:flex">
+          <div className="col-span-2 min-w-0 sm:w-full sm:max-w-xs">
+            <SearchField value={query} onChange={setQuery} label="Search models and model ids" />
           </div>
           <Select value={family} onValueChange={(value) => setFamily(value as ModelFamily | "all")}>
             <SelectTrigger className="sm:w-52" aria-label="Family">
@@ -1126,8 +1118,18 @@ export function ModelsPage() {
           }
         />
       ) : models.length === 0 ? (
-        <div className="rounded-xl border border-dashed p-8 text-center text-sm text-muted-foreground">
-          No model matches the search.
+        <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed bg-card p-8 text-center text-sm">
+          No models match these filters.
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setQuery("");
+              setFamily("all");
+            }}
+          >
+            Clear filters
+          </Button>
         </div>
       ) : view === "grid" ? (
         <div className="grid gap-4 md:grid-cols-2 2xl:grid-cols-3">

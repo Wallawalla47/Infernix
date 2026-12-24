@@ -432,7 +432,10 @@ export function SettingsPage() {
             <CardDescription>Where coding tools and this page reach the launcher</CardDescription>
           </CardHeader>
           <CardContent className="divide-y">
-            <FieldRow label="Listen address" help="127.0.0.1 keeps it on this computer; 0.0.0.0 serves the network (create an API key first). Restart to apply.">
+            <FieldRow
+              label="Listen address"
+              help="Use 127.0.0.1 for this computer only, its LAN IP for one network, or 0.0.0.0 for all IPv4 interfaces. Create a key before sharing. Restart to apply."
+            >
               <CommitInput mono value={settings.host} ariaLabel="Listen address" onCommit={(text) => text.length > 0 && commitPatch({ host: text })} />
             </FieldRow>
             <NumberSetting
@@ -466,7 +469,7 @@ export function SettingsPage() {
             </FieldRow>
             <FieldRow
               label="Manage from other computers"
-              help="Allow this page and its management API from non-loopback addresses; once any API key exists, they sign in with an admin key; without a key, everyone who reaches the launcher can manage it. Turning it on takes a restart of the launcher; turning it off applies at once."
+              help="Allow the web interface and management API on other devices. Enabling this takes a launcher restart. Disabling it takes effect immediately. If any key exists, sign-in requires an Admin key. Without keys, anyone who can reach the launcher can manage it."
             >
               <div className="flex sm:justify-end">
                 <Switch
@@ -476,6 +479,26 @@ export function SettingsPage() {
                 />
               </div>
             </FieldRow>
+            <div className="space-y-1 pt-3 text-xs leading-relaxed text-muted-foreground">
+              <p className="font-medium text-foreground">Using a phone on your LAN</p>
+              <p>
+                Create an Admin key under API keys, set the listen address to the computer's LAN IP or 0.0.0.0,
+                enable management above and restart the launcher. On the same trusted network, open{" "}
+                <code className="break-all text-foreground">http://&lt;computer-LAN-IP&gt;:{settings.port}</code> and sign in.
+                HTTP is unencrypted.
+              </p>
+              {settings.allow_remote_admin && !settings.api_keys.some((key) => key.scope === "admin") ? (
+                <Alert variant="warning" className="mt-2">
+                  <TriangleAlert />
+                  <AlertTitle>{settings.api_keys.length ? "No Admin key" : "No sign-in required"}</AlertTitle>
+                  <AlertDescription className="text-xs">
+                    {settings.api_keys.length
+                      ? "API-only keys cannot sign in. Create an Admin key on the launcher computer."
+                      : "Anyone who can reach the launcher can manage it. Create an Admin key to require sign-in."}
+                  </AlertDescription>
+                </Alert>
+              ) : null}
+            </div>
           </CardContent>
         </Card>
 

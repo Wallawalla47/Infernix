@@ -145,10 +145,12 @@ export function ChatPage() {
           <div className="min-w-0 flex-1 basis-32 truncate text-sm font-semibold" title={chatTitle(chat)}>
             {chatTitle(chat)}
           </div>
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2 max-sm:contents">
             <ModelStatus configId={chat.model} />
-            <ModelPicker value={chat.model} onChange={(model) => setChatModel(qc, chat.id, model)} />
-            <ChatOptionsButton key={chat.id} chat={chat} onChange={(patch) => setChatSettings(qc, chat.id, patch)} />
+            <div className="flex min-w-0 items-center gap-2 max-sm:w-full">
+              <ModelPicker value={chat.model} onChange={(model) => setChatModel(qc, chat.id, model)} />
+              <ChatOptionsButton key={chat.id} chat={chat} onChange={(patch) => setChatSettings(qc, chat.id, patch)} />
+            </div>
           </div>
         </header>
         <Conversation entry={entry} className="flex-1" />
@@ -174,7 +176,7 @@ export function ChatPage() {
   }
 
   return (
-    <div className="flex h-[calc(100dvh-7rem)] min-h-[26rem] gap-4">
+    <div className="flex h-[calc(100dvh-5.5rem)] min-h-[26rem] gap-4 sm:h-[calc(100dvh-7rem)]">
       {wide ? (
         <aside className="flex w-64 shrink-0 flex-col overflow-hidden rounded-xl border bg-card">
           <ChatList selectedId={id} draft={draft} onSelect={select} onNew={newChat} onDeleted={onDeleted} />

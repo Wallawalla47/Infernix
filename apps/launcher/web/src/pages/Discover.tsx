@@ -10,12 +10,12 @@ import {
   ExternalLink,
   Library as LibraryIcon,
   Puzzle,
-  Search,
   Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/common";
+import { SearchField } from "@/components/SearchField";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -121,7 +121,7 @@ function EntryCard({
         {entry.notes ? <p className="text-xs text-muted-foreground">{entry.notes}</p> : null}
         {/* The button moves below the size and source when the card is too narrow for all three. */}
         <div className="mt-auto flex flex-wrap items-center gap-2 border-t pt-3">
-          <div className="flex min-w-0 flex-auto items-baseline gap-2">
+          <div className="flex min-w-0 flex-auto items-baseline gap-2 max-sm:basis-full">
             <span className="shrink-0 text-sm font-medium tabular-nums">
               {entry.approx_bytes > 0 ? `~${formatBytes(entry.approx_bytes)}` : "size on request"}
             </span>
@@ -130,7 +130,7 @@ function EntryCard({
                 href={`https://huggingface.co/${entry.source_repo}`}
                 target="_blank"
                 rel="noreferrer"
-                className="hidden min-w-0 truncate text-xs text-muted-foreground hover:text-foreground sm:inline"
+                className="min-w-0 truncate text-xs text-muted-foreground hover:text-foreground"
                 title={`Converted from ${entry.source_repo}`}
               >
                 from {entry.source_repo}
@@ -218,7 +218,7 @@ export function DiscoverPage() {
             <Input
               value={custom}
               onChange={(event) => setCustom(event.target.value)}
-              placeholder="Any Hugging Face repository: owner/name or https://huggingface.co/owner/name"
+              placeholder="Hugging Face URL or owner/name"
               className="font-mono text-xs"
               spellCheck={false}
               aria-label="Hugging Face repository"
@@ -249,16 +249,7 @@ export function DiscoverPage() {
 
         <TabsContent value="models" className="flex flex-col gap-5">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <div className="relative w-full sm:max-w-xs">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                placeholder="Search the catalog"
-                className="pl-8"
-                aria-label="Search the catalog"
-              />
-            </div>
+            <SearchField value={query} onChange={setQuery} label="Search the catalog" />
             <ToggleGroup
               type="single"
               value={source}
@@ -266,7 +257,7 @@ export function DiscoverPage() {
                 if (value === "all" || value === "infernix" || value === "ninfer") setSource(value);
               }}
               aria-label="Source"
-              className="sm:ml-auto"
+              className="sm:ml-auto sm:shrink-0 max-sm:[&>button]:grow"
             >
               <ToggleGroupItem value="all">All ({total})</ToggleGroupItem>
               <ToggleGroupItem value="infernix">Infernix conversions ({total - officialCount})</ToggleGroupItem>
@@ -281,7 +272,23 @@ export function DiscoverPage() {
               ))}
             </div>
           ) : groups.length === 0 ? (
-            <div className="rounded-xl border border-dashed p-8 text-center text-sm text-muted-foreground">Nothing matches.</div>
+            <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed bg-card p-8 text-center text-sm">
+              {catalog.isError ? "The catalog could not be loaded." : "No catalog entries match these filters."}
+              {catalog.isError ? (
+                <Button variant="outline" size="sm" onClick={() => void catalog.refetch()}>Retry</Button>
+              ) : query || source !== "all" ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setQuery("");
+                    setSource("all");
+                  }}
+                >
+                  Clear filters
+                </Button>
+              ) : null}
+            </div>
           ) : (
             groups.map(({ family, entries }) => (
               <section key={family} className="flex flex-col gap-3">

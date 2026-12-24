@@ -4,6 +4,7 @@ import { useMutation } from "@tanstack/react-query";
 import {
   ArrowRightLeft,
   Boxes,
+  CloudDownload,
   Pin,
   Play,
   Power,
@@ -27,6 +28,7 @@ import { Card } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Hint } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import { configPath } from "@/lib/configs";
 import { useLive } from "@/lib/events";
 import { formatContext, formatUptime, quantizationLabel } from "@/lib/format";
 import { useEndpoints, useLibrary, useNow, useSettings } from "@/lib/hooks";
@@ -80,6 +82,7 @@ export function StatusHero() {
   const pendingName = pending?.config.alias ?? pending?.model.name ?? null;
   const defaultKey = settings?.default_model ?? null;
   const defaultConfig = findConfig(library, defaultKey);
+  const emptyLibrary = state === "idle" && library?.models.length === 0 && !library.scanning;
   const title = instance?.alias ?? config?.alias ?? instance?.name ?? null;
   const engine = metrics?.engine ?? null;
   const noProgress = metrics?.live.no_progress_s ?? 0;
@@ -120,7 +123,7 @@ export function StatusHero() {
         <div className="flex min-w-0 flex-auto items-center gap-3">
           <StateBadge state={state} className="shrink-0" />
           <div className="min-w-0">
-            <div className="truncate text-lg leading-tight font-semibold tracking-tight md:text-xl" title={title ?? undefined}>
+            <div className="text-lg leading-tight font-semibold tracking-tight [overflow-wrap:anywhere] md:text-xl" title={title ?? undefined}>
               {title ?? "No model loaded"}
             </div>
             <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
@@ -141,7 +144,7 @@ export function StatusHero() {
                 </Hint>
               ) : null}
               {configName ? (
-                <Badge variant="secondary" title="Configuration">
+                <Badge variant="secondary" title="Configuration" className="max-w-full whitespace-normal [overflow-wrap:anywhere]">
                   {configName}
                 </Badge>
               ) : null}
@@ -149,16 +152,18 @@ export function StatusHero() {
                 <>
                   <Badge variant="outline">{model.family_label}</Badge>
                   {model.quantization ? <Badge variant="muted">{quantizationLabel(model.quantization)}</Badge> : null}
-                  {model.name !== title ? <span className="truncate">{model.name}</span> : null}
+                  {model.name !== title ? <span className="[overflow-wrap:anywhere] sm:truncate">{model.name}</span> : null}
                 </>
-              ) : attached ? null : (
-                <span>Load a model here, or send a request: the launcher loads whichever model a tool asks for.</span>
-              )}
+              ) : attached ? null : emptyLibrary ? (
+                <span>Add a folder in Models or download your first model from Discover.</span>
+              ) : state === "idle" ? (
+                <span>Choose a model or let the first request load it automatically.</span>
+              ) : null}
             </div>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           {active && attached ? (
             <Button variant="outline" size="sm" disabled={unload.isPending} onClick={requestUnload}>
               <Unplug />
@@ -168,7 +173,7 @@ export function StatusHero() {
           {active && !attached ? (
             <>
               {model ? (
-                <Button variant="outline" size="sm" onClick={() => navigate(`/models/${model.key}`)}>
+                <Button variant="outline" size="sm" onClick={() => navigate(configPath(config?.id ?? model.key))}>
                   <SlidersHorizontal />
                   Configure
                 </Button>
@@ -190,9 +195,9 @@ export function StatusHero() {
             </Button>
           ) : null}
           {state === "idle" && defaultConfig ? (
-            <Button size="sm" disabled={loading} onClick={() => load(defaultConfig.config.id, defaultConfig.config.alias)}>
+            <Button size="sm" className="max-w-full" disabled={loading} onClick={() => load(defaultConfig.config.id, defaultConfig.config.alias)}>
               <Play />
-              Load {defaultConfig.config.alias}
+              <span className="truncate" title={defaultConfig.config.alias}>Load {defaultConfig.config.alias}</span>
             </Button>
           ) : null}
           {state === "idle" || state === "failed" ? (
@@ -202,10 +207,18 @@ export function StatusHero() {
             </Button>
           ) : null}
           {state === "idle" || state === "failed" ? (
-            <Button variant={state === "idle" && !defaultConfig ? "default" : "outline"} size="sm" asChild>
+            <Button variant={state === "idle" && !defaultConfig && !emptyLibrary ? "default" : "outline"} size="sm" asChild>
               <Link to="/models">
                 <Boxes />
                 Models
+              </Link>
+            </Button>
+          ) : null}
+          {emptyLibrary ? (
+            <Button size="sm" asChild>
+              <Link to="/discover">
+                <CloudDownload />
+                Discover
               </Link>
             </Button>
           ) : null}
@@ -287,7 +300,7 @@ export function StatusHero() {
       ) : null}
 
       <div className="flex flex-col gap-2 border-t px-4 pt-3 text-xs lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 empty:hidden">
           {state === "ready" && instance?.ready_at ? <Chip label="Up" value={formatUptime(now - instance.ready_at)} /> : null}
           {idleFor !== null ? <Chip label="Unloads" value={`${untilUnload(idleFor)} if idle`} /> : null}
           {engine ? <Chip label="Context" value={formatContext(engine.max_context)} /> : null}
@@ -305,17 +318,20 @@ export function StatusHero() {
           ) : null}
           {!engine && model ? <Chip label="Context" value={formatContext((config ?? model.config).context_length)} /> : null}
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1">
-          <span className="flex min-w-0 items-center gap-1">
-            <span className="text-muted-foreground">OpenAI</span>
-            <code className="truncate font-mono">{endpoints.openai}</code>
-            <CopyButton text={endpoints.openai} size="icon-xs" toastMessage="OpenAI base URL copied" />
-          </span>
-          <span className="flex min-w-0 items-center gap-1">
-            <span className="text-muted-foreground">Anthropic</span>
-            <code className="truncate font-mono">{endpoints.anthropic}</code>
-            <CopyButton text={endpoints.anthropic} size="icon-xs" toastMessage="Anthropic base URL copied" />
-          </span>
+        <div className="flex min-w-0 flex-wrap gap-x-5 gap-y-1">
+          {[["OpenAI", endpoints.openai], ["Anthropic", endpoints.anthropic]].map(([name, url]) => (
+            <div key={name} className="flex min-w-0 items-center gap-2 max-sm:w-full">
+              <span className="shrink-0 text-muted-foreground max-sm:w-14">{name}</span>
+              <code className="min-w-0 select-all [overflow-wrap:anywhere]">{url}</code>
+              <CopyButton
+                text={url}
+                size="icon-xs"
+                className="text-primary-text max-sm:ml-auto"
+                aria-label={`Copy ${name} base URL`}
+                toastMessage={`${name} base URL copied`}
+              />
+            </div>
+          ))}
         </div>
       </div>
 

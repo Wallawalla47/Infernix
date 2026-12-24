@@ -47,7 +47,7 @@ export function Button({ className, variant, size, asChild = false, ...props }: 
   return (
     <Comp
       data-slot="button"
-      className={cn(buttonVariants({ variant, size, className }))}
+      className={cn(buttonVariants({ variant, size }), "pointer-coarse:min-h-10 pointer-coarse:min-w-10", className)}
       {...defaults}
       {...props}
     />

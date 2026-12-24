@@ -179,7 +179,7 @@ export function SystemGauges() {
           <Monitor className="size-4 text-muted-foreground" />
           System
         </h2>
-        <span className="min-w-0 truncate text-xs text-muted-foreground">
+        <span className="min-w-0 text-xs text-muted-foreground max-sm:order-last max-sm:w-full">
           {info ? `${info.cpu_name}${gpu ? ` · ${gpu.name ?? "GPU"}` : ""}` : "Reading the hardware…"}
         </span>
         <div className="ml-auto flex items-center gap-1.5">
@@ -190,14 +190,14 @@ export function SystemGauges() {
             </Badge>
           ))}
           <Hint label={showAll ? "Show processor, memory, GPU and VRAM only" : "Also show the temperatures, GPU power and PCIe traffic"}>
-            <Button variant="ghost" size="xs" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
+            <Button variant="outline" size="xs" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
               {showAll ? <ChevronUp /> : <ChevronDown />}
               {showAll ? "Fewer gauges" : "All gauges"}
             </Button>
           </Hint>
         </div>
       </div>
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]">
+      <div className="grid grid-cols-2 gap-2 sm:gap-3 md:grid-cols-[repeat(auto-fit,minmax(155px,1fr))]">
         <GaugeCard
           title="CPU"
           icon={Cpu}

@@ -38,7 +38,7 @@ export function ModelIdEditor({
       validate={(text) => aliasProblem(resolve(text), library, config.id)}
       onSave={(text) => saveAlias(resolve(text))}
       className={className}
-      textClassName={cn(size === "lg" ? "text-2xl font-semibold tracking-tight" : "text-sm font-semibold")}
+      textClassName={cn(size === "lg" ? "text-xl font-semibold tracking-tight max-sm:whitespace-normal max-sm:[overflow-wrap:anywhere] sm:text-2xl" : "text-sm font-semibold")}
       inputClassName={size === "lg" ? "h-9 text-base sm:w-96" : undefined}
       extra={
         custom ? (

@@ -1,12 +1,12 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDownToLine, ChevronRight, Search, X } from "lucide-react";
+import { ArrowDownToLine, ChevronRight } from "lucide-react";
 
 import { Highlight } from "@/components/ConsolePanel";
 import { CopyButton } from "@/components/CopyButton";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { SearchField } from "@/components/SearchField";
 import { Hint } from "@/components/ui/tooltip";
 import type { ApiEventFields, EventCategory, EventLevel, EventRecord } from "@/lib/api-types";
 import { useLive } from "@/lib/events";
@@ -122,7 +122,7 @@ function Chip({ label, on, onToggle }: { label: string; on: boolean; onToggle: (
       aria-pressed={on}
       onClick={onToggle}
       className={cn(
-        "rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+        "rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors pointer-coarse:min-h-8",
         on ? "border-primary/40 bg-primary/10 text-foreground" : "text-muted-foreground hover:text-foreground",
       )}
     >
@@ -134,7 +134,7 @@ function Chip({ label, on, onToggle }: { label: string; on: boolean; onToggle: (
 /** One request on one line: route, status, duration, model and client. */
 function ApiSummary({ fields, query }: { fields: ApiEventFields; query: string }) {
   return (
-    <span className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden whitespace-nowrap">
+    <span className="flex min-w-0 flex-1 items-center gap-x-2.5 overflow-hidden whitespace-nowrap max-sm:basis-full max-sm:flex-wrap">
       <span className="shrink-0">
         <Highlight text={`${fields.method} ${fields.path}`} query={query} />
       </span>
@@ -204,7 +204,7 @@ function EventRow({
   };
   return (
     <>
-      <div className={cn("flex items-start gap-3", expandable && "cursor-pointer")} onClick={onRowClick}>
+      <div className={cn("flex items-start gap-x-3 max-sm:flex-wrap max-sm:py-1", expandable && "cursor-pointer")} onClick={onRowClick}>
         <span className="flex h-5 w-3.5 shrink-0 items-center">
           {expandable ? (
             <button
@@ -230,11 +230,11 @@ function EventRow({
         >
           {LEVEL_TEXT[record.level] ?? record.level}
         </Badge>
-        <span className="hidden w-16 shrink-0 text-muted-foreground select-none sm:inline">{record.category}</span>
+        <span className="shrink-0 text-muted-foreground select-none sm:w-16">{record.category}</span>
         {api ? (
           <ApiSummary fields={api} query={query} />
         ) : (
-          <span className={cn("min-w-0 flex-1 break-words whitespace-pre-wrap", record.level === "debug" && "text-muted-foreground")}>
+          <span className={cn("min-w-0 flex-1 break-words whitespace-pre-wrap max-sm:basis-full", record.level === "debug" && "text-muted-foreground")}>
             <Highlight text={record.message} query={query} />
           </span>
         )}
@@ -338,26 +338,7 @@ export function EventLogPanel({ className, heightClass = "h-[26rem]" }: { classN
             />
           ))}
         </div>
-        <div className="relative ml-auto w-full min-w-40 sm:w-56">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search the events"
-            className="h-8 pl-8 text-xs"
-            aria-label="Search the events"
-          />
-          {query.length > 0 ? (
-            <button
-              type="button"
-              className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-              onClick={() => setQuery("")}
-              aria-label="Clear the search"
-            >
-              <X className="size-3.5" />
-            </button>
-          ) : null}
-        </div>
+        <SearchField compact value={query} onChange={setQuery} label="Search the events" />
         <Hint label={follow ? "Following new records" : "Jump to the newest record"}>
           <Button
             variant={follow ? "secondary" : "ghost"}
@@ -421,7 +402,9 @@ export function EventLogPanel({ className, heightClass = "h-[26rem]" }: { classN
         ) : (
           <span className="flex-1" />
         )}
-        <span className="hidden shrink-0 sm:inline">{follow ? "Following" : "Paused (scroll to the bottom to follow)"}</span>
+        <span className="shrink-0">
+          {follow ? "Following" : <>Paused<span className="max-sm:hidden"> (scroll to the bottom to follow)</span></>}
+        </span>
       </div>
     </div>
   );

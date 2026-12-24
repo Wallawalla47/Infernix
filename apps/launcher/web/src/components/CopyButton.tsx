@@ -8,6 +8,7 @@ import { copyText } from "@/lib/utils";
 export function CopyButton({
   text,
   label,
+  "aria-label": ariaLabel,
   toastMessage,
   size = "icon-sm",
   variant = "ghost",
@@ -16,6 +17,7 @@ export function CopyButton({
   text: string;
   /** Visible label; without it the button is an icon with an accessible name. */
   label?: string;
+  "aria-label"?: string;
   toastMessage?: string;
   size?: ButtonProps["size"];
   variant?: ButtonProps["variant"];
@@ -44,7 +46,7 @@ export function CopyButton({
       size={label ? (size === "icon-sm" ? "sm" : size) : size}
       className={className}
       onClick={() => void onClick()}
-      aria-label={label ? undefined : "Copy"}
+      aria-label={ariaLabel ?? (label ? undefined : "Copy")}
     >
       {copied ? <Check className="text-success" /> : <Copy />}
       {label ? <span>{copied ? "Copied" : label}</span> : null}

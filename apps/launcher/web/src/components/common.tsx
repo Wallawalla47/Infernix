@@ -211,7 +211,7 @@ export function CardIndex({ container }: { container: RefObject<HTMLElement | nu
           key={title}
           type="button"
           onClick={() => go(index)}
-          className="shrink-0 rounded-md border px-2 py-1 text-xs font-medium whitespace-nowrap text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          className="shrink-0 rounded-md border px-2 py-1 text-xs font-medium whitespace-nowrap text-muted-foreground transition-colors hover:bg-accent hover:text-foreground pointer-coarse:min-h-9"
         >
           {title}
         </button>

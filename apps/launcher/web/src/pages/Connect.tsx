@@ -260,15 +260,15 @@ export function ConnectPage() {
             <div>
               <div className="mb-1 text-xs font-medium text-muted-foreground">OpenAI base URL (Chat Completions, Responses)</div>
               <div className="flex items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2">
-                <code className="min-w-0 flex-1 truncate font-mono text-sm">{endpoints.openai}</code>
-                <CopyButton text={endpoints.openai} size="icon-xs" toastMessage="OpenAI base URL copied" />
+                <code className="min-w-0 flex-1 text-sm select-all [overflow-wrap:anywhere]">{endpoints.openai}</code>
+                <CopyButton text={endpoints.openai} size="icon-xs" aria-label="Copy OpenAI base URL" toastMessage="OpenAI base URL copied" />
               </div>
             </div>
             <div>
               <div className="mb-1 text-xs font-medium text-muted-foreground">Anthropic base URL (Messages)</div>
               <div className="flex items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2">
-                <code className="min-w-0 flex-1 truncate font-mono text-sm">{endpoints.anthropic}</code>
-                <CopyButton text={endpoints.anthropic} size="icon-xs" toastMessage="Anthropic base URL copied" />
+                <code className="min-w-0 flex-1 text-sm select-all [overflow-wrap:anywhere]">{endpoints.anthropic}</code>
+                <CopyButton text={endpoints.anthropic} size="icon-xs" aria-label="Copy Anthropic base URL" toastMessage="Anthropic base URL copied" />
               </div>
             </div>
             <div className="flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-sm">

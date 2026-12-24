@@ -7,10 +7,12 @@
 import { useRef, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { CircleHelp } from "lucide-react";
+import { Popover } from "radix-ui";
 
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Hint } from "@/components/ui/tooltip";
+import { useMediaQuery } from "@/lib/hooks";
 import { cn } from "@/lib/utils";
 
 const CX = 100;
@@ -135,7 +137,7 @@ export function Gauge({
       aria-valuemax={max}
       aria-valuenow={hasValue ? value : undefined}
       aria-valuetext={valueText}
-      className={cn("relative mx-auto w-full max-w-[14rem]", className)}
+      className={cn("relative mx-auto w-full max-w-[11.5rem]", className)}
     >
       <svg viewBox="0 0 200 162" className="block h-auto w-full" aria-hidden="true">
         {/* track */}
@@ -227,6 +229,35 @@ export function Gauge({
 
 const TONE_WORD: Record<Exclude<GaugeTone, "normal">, string> = { warning: "High", critical: "Critical" };
 
+function GaugeHelp({ title, hint }: { title: string; hint: ReactNode }) {
+  const touch = useMediaQuery("(hover: none)");
+  const trigger = (
+    <button
+      type="button"
+      aria-label={`About ${title}`}
+      className="-my-1 flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground pointer-coarse:size-8"
+    >
+      <CircleHelp className="size-3.5" />
+    </button>
+  );
+  if (!touch) return <Hint label={<span className="block max-w-xs leading-relaxed">{hint}</span>}>{trigger}</Hint>;
+  return (
+    <Popover.Root>
+      <Popover.Trigger asChild>{trigger}</Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content
+          collisionPadding={12}
+          sideOffset={4}
+          aria-label={title}
+          className="z-50 w-72 max-w-[calc(100vw-1.5rem)] rounded-lg border bg-popover p-3 text-sm leading-relaxed text-popover-foreground shadow-md"
+        >
+          {hint}
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  );
+}
+
 /** A dial in a card: title (with an optional explanation), the dial, sub-labels and an optional
  * history sparkline beneath. A reading past a limit is named top right ("High", "Critical"). */
 export function GaugeCard({
@@ -251,16 +282,19 @@ export function GaugeCard({
 }) {
   const tone = gaugeTone(gauge.value, gauge.warnAt, gauge.criticalAt);
   return (
-    <Card className={cn("min-w-0 gap-1 overflow-hidden px-0 py-3", className)}>
-      <div className="flex min-h-5 items-center justify-between gap-2 px-3">
-        <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
-          {Icon ? <Icon className="size-3.5 shrink-0" /> : null}
-          <span className="truncate">{title}</span>
-          {hint ? (
-            <Hint label={<span className="block max-w-xs leading-relaxed">{hint}</span>}>
-              <CircleHelp className="size-3 shrink-0 cursor-help opacity-70" aria-label="About this gauge" />
-            </Hint>
-          ) : null}
+    // Share the header, dial and caption rows so adjacent readings line up even when text wraps.
+    <Card
+      className={cn(
+        "grid grid-cols-1 grid-rows-subgrid gap-1 overflow-hidden px-0 py-3",
+        footer ? "row-span-4" : "row-span-3",
+        className,
+      )}
+    >
+      <div className="flex min-h-5 flex-wrap items-center justify-between gap-1 px-2 sm:px-3">
+        <span className="flex min-w-0 items-center gap-1 text-xs font-semibold">
+          {Icon ? <Icon className="size-3.5 shrink-0 text-primary-text" /> : null}
+          <span className="[overflow-wrap:anywhere]">{title}</span>
+          {hint ? <GaugeHelp title={title} hint={hint} /> : null}
         </span>
         {tone !== "normal" ? <Badge variant={tone === "critical" ? "critical" : "warning"}>{TONE_WORD[tone]}</Badge> : aside}
       </div>

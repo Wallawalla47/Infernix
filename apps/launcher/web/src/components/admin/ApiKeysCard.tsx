@@ -232,7 +232,7 @@ export function ApiKeysCard({ settings, className }: { settings: Settings; class
               <li>With no keys, the OpenAI and Anthropic endpoints (/v1) need none.</li>
               <li>With any key, every tool must send one (Authorization: Bearer, x-api-key or api-key).</li>
               <li>This page never needs a key on the computer running the launcher (Chat included).</li>
-              <li>An admin key also signs in to manage the launcher from another computer (Manage from other computers, below).</li>
+              <li>An Admin key also signs in from another device when Manage from other computers is on under Launcher server.</li>
             </ul>
           </div>
         </div>

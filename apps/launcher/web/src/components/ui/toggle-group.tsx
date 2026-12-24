@@ -7,7 +7,7 @@ export function ToggleGroup({ className, ...props }: React.ComponentProps<typeof
   return (
     <ToggleGroupPrimitive.Root
       data-slot="toggle-group"
-      className={cn("inline-flex w-fit items-center rounded-md border bg-background p-0.5 shadow-xs dark:bg-input/20", className)}
+      className={cn("inline-flex w-fit max-w-full flex-wrap items-center rounded-md border bg-background p-0.5 shadow-xs dark:bg-input/20", className)}
       {...props}
     />
   );

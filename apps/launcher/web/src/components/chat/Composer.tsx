@@ -183,7 +183,7 @@ export function Composer({
           </span>
         </Hint>
         {!support.allowed && support.note ? (
-          <span className="min-w-0 truncate text-[11px] text-muted-foreground">{support.note}</span>
+          <span className="min-w-0 text-[11px] text-muted-foreground sm:truncate">{support.note}</span>
         ) : null}
         <div className="ml-auto flex shrink-0 items-center gap-2">
           <span className={cn("hidden text-[11px] text-muted-foreground xl:inline", busy && "xl:hidden")}>

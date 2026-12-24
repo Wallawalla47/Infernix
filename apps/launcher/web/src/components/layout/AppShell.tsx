@@ -72,7 +72,7 @@ function pageTitle(pathname: string): string {
 
 function NavList({ compact = false, onNavigate }: { compact?: boolean; onNavigate?: () => void }) {
   return (
-    <nav className={cn("flex flex-col gap-0.5", compact ? "items-center" : "px-2")} aria-label="Main">
+    <nav className={cn("flex shrink-0 flex-col gap-1", compact ? "items-center" : "px-3")} aria-label="Main">
       {NAV.map((item) => {
         const link = (
           <NavLink
@@ -83,17 +83,17 @@ function NavList({ compact = false, onNavigate }: { compact?: boolean; onNavigat
             aria-label={compact ? item.label : undefined}
             className={({ isActive }) =>
               cn(
-                "group flex items-center rounded-md text-sm font-medium transition-colors",
-                compact ? "size-10 justify-center" : "gap-2.5 px-2.5 py-2",
+                "group relative flex items-center rounded-lg text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                compact ? "size-10 justify-center" : "h-11 gap-3 px-3 md:h-10",
                 isActive
-                  ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                  ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground before:absolute before:left-0 before:h-5 before:w-0.5 before:rounded-full before:bg-primary"
                   : "text-sidebar-foreground/75 hover:bg-sidebar-accent/60 hover:text-sidebar-foreground",
               )
             }
           >
             {({ isActive }) => (
               <>
-                <item.icon className={cn("size-4", isActive ? "text-primary" : "text-muted-foreground group-hover:text-foreground")} />
+                <item.icon className={cn("size-[18px]", isActive ? "text-primary-text" : "text-muted-foreground group-hover:text-foreground")} />
                 {compact ? null : item.label}
               </>
             )}
@@ -139,7 +139,7 @@ function LiveStatus() {
   const rate = metrics?.live.tok_s ?? null;
   const generating = metrics?.live.state === "generating" || metrics?.live.state === "reading";
   return (
-    <div className="mx-2 rounded-lg border bg-card/60 p-3">
+    <div className="mx-3 rounded-xl border bg-card p-3 shadow-xs">
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
         <StateDot state={state} />
         <span>{STATE_LABELS[state]}</span>
@@ -148,19 +148,21 @@ function LiveStatus() {
       <div className="mt-1.5 truncate text-sm font-medium" title={instance?.name ?? undefined}>
         {instance?.alias ?? instance?.name ?? "No model loaded"}
       </div>
-      <div className="mt-1 text-xs text-muted-foreground tabular-nums">
-        {state === "ready" ? (generating && rate !== null ? formatTokS(rate) : "Idle, ready for requests") : instance?.phase || " "}
-      </div>
+      {state === "ready" || instance?.phase ? (
+        <div className="mt-1 text-xs text-muted-foreground tabular-nums [overflow-wrap:anywhere]">
+          {state === "ready" ? (generating && rate !== null ? formatTokS(rate) : "Idle, ready for requests") : instance?.phase}
+        </div>
+      ) : null}
       <IncidentLine />
-      {launcher ? <div className="mt-2 text-[10px] text-muted-foreground/70">Launcher {launcher.version}</div> : null}
+      {launcher ? <div className="mt-2 border-t pt-2 text-[11px] text-muted-foreground">Launcher {launcher.version}</div> : null}
     </div>
   );
 }
 
 function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   return (
-    <div className="flex h-full flex-col gap-4 py-4">
-      <div className="px-4">
+    <div className="flex h-full flex-col gap-4 overflow-y-auto overscroll-contain pb-4">
+      <div className="flex h-14 shrink-0 items-center border-b border-sidebar-border px-5">
         <Logo />
       </div>
       <NavList onNavigate={onNavigate} />
@@ -175,8 +177,8 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
  * screen, for one), so the page keeps its width. */
 function CompactSidebarContent() {
   return (
-    <div className="flex h-full flex-col items-center gap-4 py-4">
-      <Logo compact />
+    <div className="flex h-full flex-col items-center gap-4 overflow-y-auto overscroll-contain pb-4">
+      <Logo compact className="h-14 w-full shrink-0 justify-center border-b border-sidebar-border" />
       <NavList compact />
       <div className="mt-auto flex flex-col items-center gap-1">
         <IncidentIcon />
@@ -229,12 +231,12 @@ function EndpointMenu() {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="sm" className="hidden sm:inline-flex">
+        <Button variant="outline" size="sm" className="max-sm:size-10 max-sm:px-0" aria-label="Endpoints">
           <Plug />
-          Endpoints
+          <span className="hidden sm:inline">Endpoints</span>
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-80">
+      <DropdownMenuContent align="end" className="w-80 max-w-[calc(100vw-1rem)]">
         <DropdownMenuLabel>Copy a base URL</DropdownMenuLabel>
         {rows.map((row) => (
           <DropdownMenuItem key={row.label} onSelect={() => void copy(row.label, row.url)}>
@@ -330,7 +332,7 @@ export function AppShell({ children }: { children?: ReactNode }) {
       </Sheet>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-3 border-b bg-background/80 px-4 backdrop-blur-md md:px-6">
+        <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-card/90 px-3 backdrop-blur-md md:gap-3 md:px-6">
           <Button variant="ghost" size="icon-sm" className="md:hidden" aria-label="Open the menu" onClick={() => setMenuOpen(true)}>
             <Menu />
           </Button>
@@ -343,7 +345,7 @@ export function AppShell({ children }: { children?: ReactNode }) {
           </div>
         </header>
         <OfflineBanner />
-        <main className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 px-4 py-5 md:px-6 md:py-6">{children ?? <Outlet />}</main>
+        <main className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 px-3 py-4 sm:px-4 sm:py-5 md:px-6 md:py-6">{children ?? <Outlet />}</main>
       </div>
     </div>
   );

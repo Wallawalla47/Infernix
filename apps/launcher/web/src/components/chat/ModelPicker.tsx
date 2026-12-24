@@ -28,7 +28,7 @@ export function ModelPicker({ value, onChange }: { value: string | null; onChang
   const missing = value !== null && findConfig(library, value) === null;
   return (
     <Select value={value ?? LOADED} onValueChange={(next) => onChange(next === LOADED ? null : next)}>
-      <SelectTrigger size="sm" className="w-56 max-w-full sm:w-64" aria-label="Model">
+      <SelectTrigger size="sm" className="max-w-full max-sm:flex-1 sm:w-64" aria-label="Model">
         <SelectValue />
       </SelectTrigger>
       <SelectContent className="max-h-96 min-w-64">

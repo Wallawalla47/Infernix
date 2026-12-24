@@ -82,6 +82,7 @@ One page, top to bottom:
 
 - **Status**: the loaded model, its state (idle, starting with the latest startup line, ready,
   stopping, failed with the reason), uptime, and a pending switch with the requests it waits for.
+  **Configure** opens the configuration currently running, including a named one.
   When the Engine holds requests and has completed nothing for 30 seconds, a warning says for how
   long (`live.no_progress_s`; it heals itself after two minutes by failing the running requests,
   [serving](serving.md)), and **Stalls healed** counts the times it did.
@@ -592,6 +593,21 @@ IP address).
 The launcher does not answer LM Studio's or Ollama's own APIs (`/api/v1/models`, `/api/tags`), nor
 llama.cpp's unless asked ([llama.cpp endpoints](#llamacpp-endpoints)), so tools that probe them
 treat it as a generic OpenAI-compatible server.
+
+#### Using a phone or tablet on your LAN
+
+1. On the launcher computer, create an **Admin** key under **Settings → API keys** and keep it
+   for sign-in. Creating the first key also means coding tools must start sending a key.
+2. Under **Settings → Launcher server**, set **Listen address** to the computer's LAN IP or
+   `0.0.0.0` (all IPv4 interfaces). Turn on **Manage from other computers** and restart the launcher.
+   Command-line `--host` and `--port` override saved values. Leave management off for API-only access.
+3. From a device on the same network, open the computer's LAN IP and port in a browser,
+   for example `http://192.168.1.20:1234`, and sign in with the Admin key. Use the actual IP even
+   when listening on `0.0.0.0`. The connection uses unencrypted HTTP. Keep it on a trusted network.
+
+The menu at the top left opens the same pages as the desktop sidebar. The plug icon opens
+**Endpoints**. Tap a gauge's question mark to read its explanation. Wide tables scroll sideways
+inside their panels. Folder pickers refer to the computer running the launcher.
 
 ### llama.cpp endpoints
 

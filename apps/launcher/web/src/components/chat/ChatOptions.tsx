@@ -144,7 +144,7 @@ export function ChatOptionsButton({ chat, onChange }: { chat: Chat; onChange: (p
           align="end"
           sideOffset={6}
           collisionPadding={12}
-          className="z-50 w-[min(24rem,calc(100vw-2rem))] rounded-lg border bg-popover p-4 text-popover-foreground shadow-lg outline-none"
+          className="z-50 max-h-(--radix-popover-content-available-height) w-[min(24rem,calc(100vw-2rem))] overflow-y-auto rounded-lg border bg-popover p-4 text-popover-foreground shadow-lg outline-none"
         >
           <OptionsForm chat={chat} onChange={onChange} />
         </Popover.Content>

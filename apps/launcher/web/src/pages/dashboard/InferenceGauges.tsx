@@ -62,8 +62,8 @@ export function InferenceGauges() {
         <span className="text-xs text-muted-foreground">
           {empty
             ? instance?.state === "starting"
-              ? "waiting for the server to become ready"
-              : "no model serving: the dials wake up with the first requests"
+              ? "Waiting for the server"
+              : "Readings appear as requests arrive"
             : `over the ${(stats?.recentLabel ?? "Last 10").toLowerCase()} requests`}
         </span>
         {live ? (
@@ -77,7 +77,7 @@ export function InferenceGauges() {
           </div>
         ) : null}
       </div>
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]">
+      <div className="grid grid-cols-2 gap-2 sm:gap-3 md:grid-cols-[repeat(auto-fit,minmax(155px,1fr))]">
         <GaugeCard
           title="Decode"
           icon={Zap}

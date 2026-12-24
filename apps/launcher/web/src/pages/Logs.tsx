@@ -21,7 +21,7 @@ export function LogsPage() {
   const tab: LogTab = params.get("tab") === "events" ? "events" : "console";
 
   return (
-    <div className="flex h-[calc(100dvh-7.5rem)] min-h-[28rem] flex-col gap-4">
+    <div className="flex h-[calc(100dvh-5.5rem)] min-h-[40rem] flex-col gap-4 sm:h-[calc(100dvh-7.5rem)] sm:min-h-[28rem]">
       <PageHeader
         title="Logs"
         description={

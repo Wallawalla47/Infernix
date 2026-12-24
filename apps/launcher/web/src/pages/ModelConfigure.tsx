@@ -1195,7 +1195,7 @@ export function ModelConfigurePage() {
   };
 
   return (
-    <div className="flex flex-col gap-5 pb-24">
+    <div className="flex flex-col gap-5 pb-36 sm:pb-24">
       <div className="flex flex-col gap-4">
         <Button variant="ghost" size="sm" className="w-fit" onClick={() => goTo("/models")}>
           <ArrowLeft />
@@ -1311,7 +1311,7 @@ export function ModelConfigurePage() {
       ) : (
         <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(0,26rem)]">
           <div className="flex min-w-0 flex-col gap-5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs text-muted-foreground">
                 A section's badge counts the options this configuration sets in it.
               </span>
@@ -1518,7 +1518,7 @@ export function ModelConfigurePage() {
       {/* Save bar: always reachable, highlighted when there are unsaved changes. */}
       {/* Starts after the sidebar: the icon rail below lg, the full sidebar from lg (AppShell). */}
       <div className="fixed inset-x-0 bottom-0 z-20 border-t bg-background/90 backdrop-blur-md md:left-16 lg:left-60">
-        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center gap-2 px-4 py-3 md:px-6">
+        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center gap-2 px-3 py-3 md:px-6">
           <span className={cn("text-sm", dirty ? "font-medium text-foreground" : "text-muted-foreground")}>
             {dirty ? "Unsaved changes" : "All changes saved"}
           </span>
@@ -1530,7 +1530,7 @@ export function ModelConfigurePage() {
                 ? `${sibling.name} of this model is loaded: Save and load switches to ${config.name}.`
                 : "Saved settings apply at the next load."}
           </span>
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center gap-2 max-sm:[&>button]:px-2 max-sm:[&>button]:text-xs">
             <Button
               variant="ghost"
               size="sm"

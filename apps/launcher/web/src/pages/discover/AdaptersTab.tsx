@@ -6,13 +6,13 @@
 
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Download, ExternalLink, Heart, Library as LibraryIcon, LoaderCircle, Lock, Puzzle, Search, Sparkles } from "lucide-react";
+import { Download, ExternalLink, Heart, Library as LibraryIcon, LoaderCircle, Lock, Puzzle, Sparkles } from "lucide-react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { SearchField } from "@/components/SearchField";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Hint } from "@/components/ui/tooltip";
@@ -226,17 +226,7 @@ export function AdaptersTab({ onDownload }: { onDownload: (repo: string) => void
       </Alert>
 
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-        <div className="relative w-full sm:max-w-xs">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            placeholder="Search adapters on Hugging Face"
-            className="pl-8"
-            aria-label="Search adapters on Hugging Face"
-            maxLength={100}
-          />
-        </div>
+        <SearchField value={text} onChange={setText} label="Search adapters on Hugging Face" maxLength={100} />
         {found.isFetching ? <LoaderCircle className="size-4 animate-spin text-muted-foreground" aria-label="Searching" /> : null}
         <ToggleGroup
           type="single"
@@ -245,7 +235,7 @@ export function AdaptersTab({ onDownload }: { onDownload: (repo: string) => void
             if (value) setBase(value);
           }}
           aria-label="Base model"
-          className="sm:ml-auto"
+          className="max-sm:grid max-sm:w-full max-sm:grid-cols-2 sm:ml-auto sm:shrink-0"
         >
           {BASES.map((item) => (
             <ToggleGroupItem key={item.repo} value={item.repo}>

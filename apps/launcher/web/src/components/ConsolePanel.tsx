@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDownToLine, Copy, Download, Eraser, Search, X } from "lucide-react";
+import { ArrowDownToLine, Copy, Download, Eraser } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { SearchField } from "@/components/SearchField";
 import { Hint } from "@/components/ui/tooltip";
 import type { LogLevel, LogLine } from "@/lib/api-types";
 import { clearLogView, useLive } from "@/lib/events";
@@ -166,7 +166,7 @@ export function ConsolePanel({
               aria-pressed={enabled[filter.key]}
               onClick={() => setEnabled((old) => ({ ...old, [filter.key]: !old[filter.key] }))}
               className={cn(
-                "rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                "rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors pointer-coarse:min-h-8",
                 enabled[filter.key]
                   ? "border-primary/40 bg-primary/10 text-foreground"
                   : "text-muted-foreground hover:text-foreground",
@@ -176,26 +176,7 @@ export function ConsolePanel({
             </button>
           ))}
         </div>
-        <div className="relative ml-auto w-full min-w-40 sm:w-56">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search the log"
-            className="h-8 pl-8 text-xs"
-            aria-label="Search the log"
-          />
-          {query.length > 0 ? (
-            <button
-              type="button"
-              className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-              onClick={() => setQuery("")}
-              aria-label="Clear the search"
-            >
-              <X className="size-3.5" />
-            </button>
-          ) : null}
-        </div>
+        <SearchField compact value={query} onChange={setQuery} label="Search the log" />
         <div className="flex items-center gap-0.5">
           <Hint label={follow ? "Following new lines" : "Jump to the newest line"}>
             <Button
@@ -264,7 +245,7 @@ export function ConsolePanel({
                   data-index={item.index}
                   ref={virtualizer.measureElement}
                   className={cn(
-                    "absolute top-0 left-0 flex w-full gap-3 px-3 hover:bg-muted/50",
+                    "absolute top-0 left-0 flex w-full gap-x-3 px-3 hover:bg-muted/50 max-sm:flex-wrap max-sm:py-1",
                     launcher && "border-l-2 border-primary/70 bg-primary/5 pl-2.5",
                   )}
                   style={{ transform: `translateY(${item.start}px)` }}
@@ -277,7 +258,7 @@ export function ConsolePanel({
                   </span>
                   <span
                     className={cn(
-                      "min-w-0 flex-1 break-words whitespace-pre-wrap",
+                      "min-w-0 flex-1 break-words whitespace-pre-wrap max-sm:basis-full",
                       launcher ? "text-foreground" : line.level === "debug" || line.level === "trace" ? "text-muted-foreground" : "",
                     )}
                   >
