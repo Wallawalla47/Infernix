@@ -1224,6 +1224,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
             return static_cast<std::uint32_t>(std::min<std::uint64_t>(cap, std::max<std::uint64_t>(cpu_jobs, upper)));
         }();
         std::vector<ops::offloaded_moe::CpuMissService::Layer> service_layers;
+        const LoraBinding* adapter = parameters_.model.lora();
         for (const execution::BlockParameters* stored : stored_layer_parameters()) {
             const execution::BlockParameters& layer = *stored;
             service_layers.push_back({.records       = reinterpret_cast<const std::uint8_t*>(layer.moe.bank->planes.records),
@@ -1234,7 +1235,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
                                       .ggml          = ggml_format(*layer.moe.bank),
                                       .decode_scales = layer.moe.bank->decode_scales.empty()
                                                            ? nullptr
-                                                           : layer.moe.bank->decode_scales.data()});
+                                                           : layer.moe.bank->decode_scales.data(),
+                                      .lora          = adapter != nullptr && adapter->experts ? adapter->experts->host(service_layers.size()) : nullptr});
         }
         cpu_service_ = std::make_unique<ops::offloaded_moe::CpuMissService>(
             std::move(service_layers),

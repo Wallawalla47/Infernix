@@ -5,6 +5,7 @@
 #include "infernix/ops/hyper_connection.h"
 #include "artifact/peft_lora.h"
 #include "infernix/ops/lossless_lora.h"
+#include "models/qwen4/execution/merged_lora.h"
 #include "infernix/ops/dspine2.h"
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/ggml_rows.h"
@@ -887,6 +888,7 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool parent_q8) : model(
     }
     // A --lora adapter's updates name the stored layers: set before the loop copies each stored layer to its visits.
     prepare_lora();
+    merge_lora_matrices();
     // Last: every step above reads each stored layer once (the repacks rewrite weights in place).
     prepare_loop();
 }
@@ -931,6 +933,10 @@ void Parameters::prepare_lora() {
     } else {
         sites = binding->site_layout(&size);
     }
+    const std::uint64_t experts_at = size;
+    if (binding->experts) { size += binding->experts->bytes(); }
+    const std::uint64_t tokens_at = size;
+    if (binding->tokens) { size += binding->tokens->bytes(); }
     if (size != binding->device_bytes()) {
         throw std::logic_error("--lora: the factors' device layout differs from the bytes the plan counted");
     }
@@ -990,9 +996,9 @@ void Parameters::prepare_lora() {
                 const std::size_t i               = s.modules[j];
                 const artifact::PeftLoraModule& m = modules[i];
                 auto [a, b]                       = factors(i);
-                // A's rank rows from row j R of the stack (its rows to (j + 1) R stay zero), contiguous.
-                std::vector<std::uint16_t> stage(a.size());
-                for (std::size_t e = 0; e < a.size(); ++e) { stage[e] = bf16_rn(a[e]); }
+                // A's rank rows from row j R of the stack (its rows to (j + 1) R stay zero), each s.in wide: zeros past the module's own width.
+                std::vector<std::uint16_t> stage(std::size_t(m.rank) * s.in, 0);
+                for (std::size_t e = 0; e < a.size(); ++e) { stage[e / m.in * s.in + e % m.in] = bf16_rn(a[e]); }
                 lora_storage_.copy_from_host(stage.data(), stage.size() * sizeof(std::uint16_t),
                                              s.a_offset + j * R * s.in * sizeof(std::uint16_t));
                 stage.assign(std::size_t(m.out) * R, 0);
@@ -1027,6 +1033,21 @@ void Parameters::prepare_lora() {
                              .down3 = base + placed[i].a};
     };
     const std::uint64_t QW = c.attention.query_width(), IQ = std::uint64_t(c.qsa.index_heads) * c.qsa.index_head_dim;
+    if (binding->tokens) {
+        binding->tokens->upload([&](std::uint64_t at, const void* data, std::size_t bytes) { lora_storage_.copy_from_host(data, bytes, tokens_at + at); });
+        head_lora      = binding->tokens->head(base + tokens_at);
+        embedding_lora = binding->tokens->embedding(base + tokens_at);
+    }
+    if (binding->experts) {
+        binding->experts->upload([&](std::uint64_t at, const void* data, std::size_t bytes) { lora_storage_.copy_from_host(data, bytes, experts_at + at); });
+        for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+            if (!binding->experts->adapts(layer)) { continue; }
+            MoeParameters& moe   = layers[layer].moe;
+            moe.expert_lora      = binding->experts->device(layer, base + experts_at);
+            moe.shared_bank_lora = binding->experts->device_shared(layer, base + experts_at);
+            if (moe.shared_bank_lora.present() && moe.shared_bank == nullptr) { throw std::logic_error("--lora: a shared expert bank's terms on a dense shared expert"); }
+        }
+    }
     lora_layers_.assign(layers.size(), LowRankUpdates{});
     for (std::size_t layer = 0; layer < layers.size(); ++layer) {
         const LoraLayer& l = binding->layers[layer];
@@ -1055,19 +1076,96 @@ void Parameters::prepare_lora() {
         set(l.shared_up, u.shared_up);
         set(l.shared_down, u.shared_down);
         set(l.shared_score, u.shared_score);
+        set(l.router, u.router);
+        set(l.ple_key, u.ple_key);
+        set(l.ple_value, u.ple_value);
         BlockParameters& block = layers[layer];
+        if (u.ple_key || u.ple_value) { block.ple.value().lora = &u; }
         if (auto* attention = std::get_if<AttentionParameters>(&block.mixer)) {
             if (u.attention_input() || u.output) { attention->lora = &u; }
         } else if (auto* gdn = std::get_if<GdnParameters>(&block.mixer)) {
             if (u.gdn_input() || u.gdn_out) { gdn->lora = &u; }
         }
-        if (u.shared() || u.shared_score) {
-            if (block.moe.shared_bank != nullptr) {
-                throw std::logic_error("--lora: a shared expert bank's projections take no update (bind_lora)");
+        if (u.shared() || u.routing()) {
+            // On a shared expert bank these are for the loop's visits that run it dense (prepare_loop); the others take shared_bank_lora.
+            if (u.shared() && block.moe.shared_bank != nullptr && model.loop() == nullptr) {
+                throw std::logic_error("--lora: a shared expert bank's projections take their terms with the routed experts' (bind_lora)");
             }
             block.moe.lora = &u;
         }
     }
+}
+
+void Parameters::merge_lora_matrices() {
+    const LoraBinding* binding = model.lora();
+    if (binding == nullptr || !binding->rewrites()) { return; }
+    const auto& modules  = binding->adapter->modules();
+    const auto aligned   = [](std::size_t bytes) { return (bytes + 255) / 256 * 256; };
+    const std::size_t E  = model.config().text.moe.experts, H = model.config().text.hidden_size;
+    const auto rank_rows = static_cast<std::int32_t>(model.config().text.hc.rank);
+    // Every matrix of a mix the adapter touches: a mix's matrices keep one format between them.
+    struct Work {
+        Weight* weight;
+        std::vector<MergedModule> modules;
+    };
+    std::vector<Work> work;
+    const auto plan = [&](HyperConnectionParameters& hc, const LoraMix& mix) {
+        if (!mix.any()) { return; }
+        const auto part = [&](Work& into, const std::optional<std::size_t>& module, std::int32_t row) {
+            if (module) { into.modules.push_back({&modules[*module], row}); }
+        };
+        Work down{&hc.down.weight, {}}, up{&hc.up.weight, {}};
+        part(down, mix.down, 0), part(up, mix.up, 0);
+        if (hc.inject) {
+            Work inject{&hc.inject->weight, {}};
+            part(inject, mix.inject, 0);
+            work.push_back(std::move(inject));
+        } else {
+            part(down, mix.inject, rank_rows);
+        }
+        work.push_back(std::move(down)), work.push_back(std::move(up));
+    };
+    std::size_t bytes = 0, routers = 0;
+    for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+        plan(layers[layer].attn_hc, binding->layers[layer].attn_hc);
+        plan(layers[layer].mlp_hc, binding->layers[layer].mlp_hc);
+        routers += binding->layers[layer].whole_router || binding->layers[layer].whole_score ? 1U : 0U;
+    }
+    plan(final_mixer, binding->final_mixer);
+    for (const Work& w : work) { bytes += aligned(merged_weight_bytes(*w.weight)); }
+    const std::size_t router_bytes = aligned((E + 1) * H * sizeof(std::uint16_t));
+    merged_storage_ = DeviceBuffer(bytes + routers * router_bytes);
+    auto* at        = static_cast<std::uint8_t*>(merged_storage_.p);
+    for (const Work& w : work) {
+        const std::size_t own = aligned(merged_weight_bytes(*w.weight));
+        *w.weight             = merge_lora(*w.weight, *binding->adapter, w.modules, at);
+        at += own;
+    }
+    // The router's rows and the score's as one [E + 1, H] block, the ones the adapter leaves alone copied.
+    for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+        const LoraLayer& l = binding->layers[layer];
+        if (!l.whole_router && !l.whole_score) { continue; }
+        MoeParameters& moe = layers[layer].moe;
+        const auto place   = [&](const std::optional<std::size_t>& whole, Tensor& rows, std::size_t first) {
+            void* const to = at + first * H * sizeof(std::uint16_t);
+            if (whole) {
+                const std::vector<float> values = binding->adapter->file().read_f32(binding->adapter->whole_weights()[*whole].tensor);
+                std::vector<std::uint16_t> bits(values.size());
+                std::transform(values.begin(), values.end(), bits.begin(), bf16_rn);
+                CUDA_CHECK(cudaMemcpy(to, bits.data(), bits.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice));
+            } else {
+                CUDA_CHECK(cudaMemcpy(to, rows.data, rows.bytes(), cudaMemcpyDeviceToDevice));
+            }
+            Tensor own = rows;
+            own.data   = to;
+            rows       = own;
+        };
+        if (moe.router.dtype != DType::BF16 || !moe.router.is_contiguous() || moe.shared_score.dtype != DType::BF16) { throw std::invalid_argument("--lora: a router in a form Infernix does not replace"); }
+        place(l.whole_router, moe.router, 0);
+        place(l.whole_score, moe.shared_score, E);
+        at += router_bytes;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
 }
 
 void Parameters::prepare_loop() {
@@ -1255,6 +1353,7 @@ void Parameters::prepare_loop() {
             moe.shared_up      = rg16(found->second[1], I, H, multipliers[1]);
             moe.shared_down    = rg16(record + 2 * plane, H, I, multipliers[2]);
             moe.shared_bank    = nullptr;
+            moe.shared_bank_lora = {}; // MoeParameters::lora has them
         }
     }
     this->loop = std::move(out);

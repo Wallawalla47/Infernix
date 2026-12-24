@@ -921,6 +921,7 @@ private:
         Tensor weights;               // FP32 [top_k, T]
         Tensor gate;                  // FP32 [T]
         Tensor shared;                // BF16 [H, T]: the dense shared expert's output (unused with a shared job)
+        Tensor ids, expert_h;         // with a --lora adapter's down terms on experts: I32 [top_k, T], BF16 [I, (top_k + shared job) * T]
         ops::MoeCombinePending moe;   // the deferred combine's operands
     } carry_;
     [[nodiscard]] bool combine_mix_takes(const HyperConnectionParameters& p, std::int32_t T) const;

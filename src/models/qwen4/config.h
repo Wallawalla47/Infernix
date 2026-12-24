@@ -277,6 +277,9 @@ struct TextConfig {
     // Set by the load plan with --lora: the adapter's largest rank padded to four (LoraBinding::max_rank), whose U the
     // Forward's workspace holds (Forward::workspace_bytes: the fast routes pad it to 16); 0 without an adapter.
     std::uint32_t lora_rank = 0;
+    // With it, whether some layer's routed experts take gate or up terms, and down terms: the MoE call's workspace then holds the terms, and h.
+    // `expert_lora_shared`: also a shared expert bank's own, whose entries follow the routed ones.
+    bool expert_lora_gate_up = false, expert_lora_down = false, expert_lora_shared = false;
 
     [[nodiscard]] bool loops() const noexcept { return loop && loop->looping(); }
     [[nodiscard]] std::uint32_t stored_layers() const noexcept {

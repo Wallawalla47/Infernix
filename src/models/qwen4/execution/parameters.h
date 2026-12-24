@@ -77,11 +77,12 @@ struct LowRankUpdate {
 // two or more passes, a coda visit) or a --lora adapter's stored layer's (Parameters::prepare_lora). Targets that share
 // a down share its rank rows: `query` adds to the query parent's rows and `query_gate` to the gate parent's (q_proj's
 // update), `index_query` and `index_key` to the QSA indexer's two parts (index_qk_proj's, --lora only). `router` adds
-// to the experts' FP32 logits (a loop's only), `shared_score` to the shared expert's FP32 score (--lora only).
+// to the experts' FP32 logits, `shared_score` to the shared expert's FP32 score (--lora only).
 struct LowRankUpdates {
     std::optional<LowRankUpdate> gdn_qkv, gdn_z, gdn_a, gdn_b, gdn_out;
     std::optional<LowRankUpdate> query, query_gate, key, value, index_query, index_key, output;
     std::optional<LowRankUpdate> router, shared_score, shared_gate, shared_up, shared_down;
+    std::optional<LowRankUpdate> ple_key, ple_value;
 
     [[nodiscard]] bool gdn_input() const noexcept { return gdn_qkv || gdn_z || gdn_a || gdn_b; }
     [[nodiscard]] bool attention_input() const noexcept {
@@ -149,9 +150,12 @@ struct MoeParameters {
     // (TextConfig::design_reference) adds a W4A4 bank's input scales in input_*. [E + 1] with shared_bank.
     const ops::offloaded_moe::ExpertScales* lossless_scales = nullptr;
     ops::offloaded_moe::LosslessExpertDesign lossless_design = ops::offloaded_moe::LosslessExpertDesign::kNone;
-    // --lora: the stored layer's updates of the shared expert (gate_proj, up_proj, down_proj) and its score
-    // (shared_expert_gate); null without.
+    // --lora: the stored layer's updates of the shared expert (gate_proj, up_proj, down_proj), its score
+    // (shared_expert_gate) and the router; null without.
     const LowRankUpdates* lora = nullptr;
+    // --lora: the routed experts' factors in device memory (none: not present()).
+    ops::ExpertLoraFactors expert_lora{};
+    ops::ExpertLoraFactors shared_bank_lora{}; // with shared_bank: its own
 };
 
 struct PleParameters {
@@ -159,6 +163,7 @@ struct PleParameters {
     Tensor key_norm, query_norm, conv_norm; // BF16 [S*H]
     Tensor convolution;                     // BF16 [S*H, K]
     Tensor ngram_scale; // BF16 [1] (FP8 tables) or FP32 [1] (NVFP4); empty for IQ4_NL and BF16 tables
+    const LowRankUpdates* lora = nullptr; // --lora on key_proj and value_proj; null without
 };
 
 // The MTP drafter (design §11.2).
@@ -242,6 +247,8 @@ public:
     Parameters& operator=(const Parameters&) = delete;
 
     const Model& model;
+    HeadLora head_lora;           // --lora on the output head and the token embedding; nothing without
+    EmbeddingLora embedding_lora;
     Weight token_embedding; // BF16 (packed at load or not; or a GGUF import's IQ4_XS) rows in pinned host memory, read zero-copy
     Tensor output_head; // BF16 [H, V]: one vocabulary row per column (FP32 logits)
     // Recipe B's 8-bit head (q8_g32_fp16 [V, H], FP32 logits), a GGUF import's head (ggml blocks, FP32
@@ -273,20 +280,23 @@ public:
     // The device bytes beside the weights' arena the sidecar's direction takes (MemorySummary::adapter_bytes).
     [[nodiscard]] std::uint64_t ablate_bytes() const noexcept { return ablate ? ablate->direction.bytes : 0; }
     // The device bytes beside the weights' arena a --lora adapter's factors take (LoraBinding::device_bytes).
-    [[nodiscard]] std::uint64_t lora_bytes() const noexcept { return lora_storage_.bytes; }
+    [[nodiscard]] std::uint64_t lora_bytes() const noexcept { return lora_storage_.bytes + merged_storage_.bytes; }
     // The device bytes Parameters allocated itself beside the weights' arena (the derived scalars, the parent copies, the
     // fitted head screen, the sidecar's direction, the loop's and the adapter's operands): what the start checks landed
     // in device memory after the weights' own check (RX-1223). A lower bound: a buffer it does not name is not counted.
     [[nodiscard]] std::uint64_t derived_device_bytes() const noexcept {
         return scales_.bytes + prompt_scales_.bytes + decode_scales_.bytes + lossless_scales_.bytes +
                gdn_value_perm_.bytes + parent_q8_.bytes + head_screen_.bytes + loop_storage_.bytes +
-               loop_shared_.bytes + lora_storage_.bytes + dspine2_tables_.bytes + ablate_bytes();
+               loop_shared_.bytes + lora_bytes() + dspine2_tables_.bytes + ablate_bytes();
     }
 
 private:
     // The DSpine2 drafter's tables of the target's head and embedding (DSpine2Operands::head_rows ..).
     void derive_dspine2_tables();
     DeviceBuffer dspine2_tables_;
+    // --lora: the hyper-connection matrices with the adapter merged in and the router rows it replaces, which the layers then read in place of the weights' own.
+    void merge_lora_matrices();
+    DeviceBuffer merged_storage_;
     // Device copy of every layer's ExpertScales, [layers][E], and the lossless route's.
     DeviceBuffer scales_;
     DeviceBuffer prompt_scales_; // MoeConfig::a4_prompts: the W4A4 prompt calls' scalars, laid out as scales_

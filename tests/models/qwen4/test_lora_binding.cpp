@@ -6,7 +6,8 @@
 // in_proj_z, in_proj_a, in_proj_b and out_proj, the attention layers' q_proj, k_proj, v_proj, indexer.index_qk_proj and
 // o_proj, and the shared expert's gate_proj, up_proj, down_proj and shared_expert_gate. q_proj's lora_B rows go from
 // the per-head [query | gate] order to the converter's query and gate parents (tools/convert/qwen4.py qsa_attention).
-// Everything else is refused by name: Qwen3.8-Flash-Next, the router, the routed experts, a shared expert bank's
+// The router's rows stand before the score's in the shared expert's input site; the routed experts bind apart (models/expert_lora_bank.h).
+// Everything else is refused by name: a shared expert bank's
 // modules, the embeddings and head, a layer past the model, a mixer of the other kind, a wrong shape, a module twice,
 // a rank above 128.
 
@@ -53,6 +54,7 @@ TextConfig text_config() {
     TextConfig text;
     text.architecture_name       = "Qwen4MoeForCausalLM";
     text.hidden_size             = 8;
+    text.vocab_size              = 5000;
     text.num_hidden_layers       = 4;
     text.attention.heads         = 2;
     text.attention.kv_heads      = 1;
@@ -63,7 +65,11 @@ TextConfig text_config() {
     text.gdn.key_head_dim        = 2;
     text.gdn.value_heads         = 2;
     text.gdn.value_head_dim      = 2;
+    text.hc                      = {.streams = 4, .rank = 4};
+    text.ple.layer               = 1;
+    text.ple.embed_dim           = 8;
     text.moe.experts             = 6;
+    text.moe.intermediate        = 4;
     text.moe.shared_intermediate = 4;
     text.layer_types             = {MixerKind::Gdn, MixerKind::Gdn, MixerKind::Gdn, MixerKind::Attention};
     return text;
@@ -107,11 +113,13 @@ void conditional_writers() {
     flash.architecture_name = "Qwen4ExpForCausalLM";
     const auto binding = bind_lora(dir.path, flash);
     require(binding.layers.size() == flash.num_hidden_layers, "Flash-Next conditional adapter");
-    // The shared expert's down_proj reads its input in chunks of 256: Qwen4-35B-A3B's 512 values, not Flash-Next's 640.
-    flash.moe.shared_intermediate = 512;
-    require_lora_widths(binding, flash);
-    flash.moe.shared_intermediate = 640;
-    rejects([&] { require_lora_widths(binding, flash); }, "down_proj", "a shared down of 640 inputs");
+    // The shared expert's down_proj: Qwen4-35B-A3B's 512 inputs, Flash-Next's 640 (padded to the shrink's next chunk), not a width off its 16-value steps.
+    for (const std::uint32_t width : {512U, 640U}) {
+        flash.moe.shared_intermediate = width;
+        require_lora_widths(binding, flash);
+    }
+    flash.moe.shared_intermediate = 650;
+    rejects([&] { require_lora_widths(binding, flash); }, "down_proj", "a shared down of 650 inputs");
     LoraBinding without = binding;
     for (auto& layer : without.layers) { layer.shared_down.reset(); }
     require_lora_widths(without, flash);
@@ -157,7 +165,7 @@ void binds_every_projection() {
                 described.find("in_proj_qkv x2") != std::string::npos &&
                 described.find("rank 3-16") != std::string::npos,
             "the description: " + described);
-    // The fast routes: each site (the modules that read one input) as its stacked A [modules x R, in] and, for each
+    // The fast routes: each site (the modules that read one input) as its stacked A [modules x R, in rounded up to 256] and, for each
     // parent projection a module of it adapts, B [the parent's rows, R] in BF16 (its modules' rows in order, each
     // rounded up to 16, zero where the adapter leaves a module out), R the site's largest rank padded to 16. The
     // lossless route: each module's A as three BF16 planes [rank padded to 4, 3 in] (ranks 3 and 6 pad to 4 and 8) and
@@ -185,7 +193,7 @@ void binds_every_projection() {
                 if (part.module < 0) { continue; }
                 const Module& m = modules[static_cast<std::size_t>(part.module)];
                 R               = std::max<std::uint64_t>(R, (m.rank + 15) / 16 * 16);
-                in              = m.in;
+                in              = (m.in + 255) / 256 * 256;
                 ++count;
             }
         }
@@ -241,15 +249,78 @@ void refuses(const std::string& label, const TextConfig& text, const std::vector
     rejects([&] { (void)bind_lora(dir.path, text); }, needle, label);
 }
 
+void binds_a_mixture() {
+    const TextConfig text = text_config();
+    sw::TempDir dir("qwen4_lora_mixture");
+    write_adapter(dir.path, {{kAttn + "mlp.gate", 8, 6, 3}, {kAttn + "mlp.shared_expert_gate", 8, 1}, {kGdn + "mlp.shared_expert_gate", 8, 1},
+                             {kAttn + "mlp.experts.0.gate_proj", 8, 4}, {kAttn + "mlp.experts.5.down_proj", 4, 8}});
+    const LoraBinding binding = bind_lora(dir.path, text);
+    require(binding.layers[3].router && binding.layers[3].shared_score && !binding.layers[1].router, "the router binds");
+    require(binding.experts && binding.experts->adapts(3) && !binding.experts->adapts(1) && binding.experts->host(3)->gate.b != nullptr && binding.experts->host(3)->up.b == nullptr &&
+                binding.experts->host(3)->down(),
+            "the routed experts bind");
+    std::uint64_t bytes = 0;
+    const auto sites    = binding.site_layout(&bytes);
+    require(binding.device_bytes() == bytes + binding.experts->bytes(), "the experts' factors are counted");
+    require(sites.size() == 2 && sites[0].parent_rows == std::vector<std::uint32_t>{0} && sites[1].parent_rows == std::vector<std::uint32_t>{0, 16},
+            "the score's row follows the router's sixteen, and stands alone without a router");
+    TextConfig exact = text;
+    exact.lossless   = true;
+    rejects([&] { (void)bind_lora(dir.path, exact); }, "experts", "the lossless route takes no routed experts");
+    sw::TempDir router("qwen4_lora_router");
+    write_adapter(router.path, {{kAttn + "mlp.gate", 8, 6}});
+    rejects([&] { (void)bind_lora(router.path, exact); }, "router", "the lossless route takes no router");
+}
+
 void refuses_the_rest() {
     const TextConfig text = text_config();
-    refuses("the router", text, {{kAttn + "mlp.gate", 8, 6}}, "router");
-    refuses("a routed expert", text, {{kAttn + "mlp.experts.0.gate_proj", 8, 4}}, "routed experts");
+    refuses("another model's experts", text, {{kAttn + "mlp.experts.0.gate_proj", 16, 4}}, "experts");
+    refuses("another MLP module", text, {{kAttn + "mlp.gate_proj", 8, 4}}, "MLP module");
     TextConfig bank        = text;
     bank.moe.shared_bank   = true;
-    refuses("a shared expert bank", bank, {{kAttn + "mlp.shared_expert.up_proj", 8, 4}}, "expert bank");
-    refuses("the embeddings", text, {{"model.language_model.embed_tokens", 8, 16}}, "embed_tokens");
-    refuses("the head", text, {{"lm_head", 8, 16}}, "lm_head");
+    {
+        // A shared expert in the experts' bank takes its terms with theirs; a loop adapter's dense visits need them as the dense projections' too.
+        const sw::TempDir dir("qwen4_lora_shared_bank");
+        write_adapter(dir.path, {{kAttn + "mlp.shared_expert.up_proj", 8, 4}, {kAttn + "mlp.shared_expert.down_proj", 4, 8}});
+        const LoraBinding b = bind_lora(dir.path, bank), looped = bind_lora(dir.path, bank, true);
+        require(b.experts && b.experts->shared() && b.experts->gate_up() && b.experts->down() && b.experts->host(3) == nullptr && b.device_bytes() == b.experts->bytes() &&
+                    b.describe().find("shared expert of 1 layers (up x1, down x1)") != std::string::npos,
+                "a shared expert bank binds with the experts: " + b.describe());
+        require(!b.layers[3].shared_up && looped.layers[3].shared_up && looped.layers[3].shared_down && looped.experts && looped.experts->shared(), "a loop's visits take both forms");
+        bank.lossless = true;
+        rejects([&] { (void)bind_lora(dir.path, bank); }, "expert bank", "the lossless route takes no terms on a shared expert bank");
+    }
+    {
+        // The hyper-connections, the per-layer embeddings and the final mix, by their shapes in this configuration.
+        const std::uint64_t W = text.residual_width(), R = text.hc.rank, S = text.hc.streams;
+        const std::string ple = "model.language_model.layers." + std::to_string(text.ple.layer) + ".ple.";
+        sw::TempDir dir("qwen4_lora_mixes");
+        write_adapter(dir.path, {{kAttn + "attn_hyper_connection.input_mix_weight_down", W, R}, {kAttn + "attn_hyper_connection.block_inject_weight", W, S},
+                                 {kAttn + "mlp_hyper_connection.input_mix_weight_up", R, W}, {"model.language_model.hyper_connection_mixer.input_mix_weight_up", R, W},
+                                 {ple + "key_proj", text.ple.embed_dim, W}, {ple + "value_proj", text.ple.embed_dim, text.hidden_size}});
+        const LoraBinding b = bind_lora(dir.path, text);
+        std::uint64_t bytes = 0;
+        const auto sites    = b.site_layout(&bytes);
+        require(b.rewrites() && b.final_mixer.up && !b.final_mixer.down && b.layers[text.ple.layer].ple_key && b.layers[text.ple.layer].ple_value, "the mixes and the embeddings' projections bind");
+        require(sites.size() == 1 && sites[0].kind == LoraSiteKind::Ple && sites[0].modules.size() == 2 && bytes == b.device_bytes(), "the merged modules are no site");
+        require(b.describe().find("hyper-connection down x1") != std::string::npos && b.describe().find("PLE key_proj x1") != std::string::npos, "the description: " + b.describe());
+        TextConfig exact = text;
+        exact.lossless   = true;
+        rejects([&] { (void)bind_lora(dir.path, exact); }, "--lossless does not adapt", "the lossless route takes no mix");
+    }
+    refuses("another mix", text, {{kAttn + "attn_hyper_connection.input_mix_weight_down", text.hidden_size, text.hc.rank}}, "another base model");
+    refuses("the mixer's injection", text, {{"model.language_model.hyper_connection_mixer.block_inject_weight", text.residual_width(), text.hc.streams}}, "hyper_connection_mixer");
+    refuses("an embedding adapted as a projection", text, {{"model.language_model.embed_tokens", 8, 5000}}, "embed_tokens");
+    refuses("another model's head", text, {{"lm_head", 8, 16}}, "lm_head");
+    {
+        sw::TempDir dir("qwen4_lora_head");
+        write_adapter(dir.path, {{"lm_head", 8, 5000}});
+        const LoraBinding b = bind_lora(dir.path, text);
+        require(b.tokens && b.tokens->adapts_head() && !b.tokens->adapts_embedding() && b.describe().find("output head") != std::string::npos, "the output head binds: " + b.describe());
+        TextConfig exact = text;
+        exact.lossless   = true;
+        rejects([&] { (void)bind_lora(dir.path, exact); }, "lm_head", "the lossless route takes no head");
+    }
     refuses("a layer past the model", text, {{"model.language_model.layers.4.self_attn.k_proj", 8, 2}},
             "this model has 4 layers");
     refuses("a layer past 64 bits", text, {{"model.language_model.layers.99999999999999999999.self_attn.k_proj", 8, 2}},
@@ -288,6 +359,7 @@ int main(int argc, char** argv) {
         conditional_writers();
         binds_every_projection();
         reorders_query_rows();
+        binds_a_mixture();
         refuses_the_rest();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << "\n";

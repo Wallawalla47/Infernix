@@ -873,11 +873,18 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
+    // Where the shared expert lies decides how an adapter's modules on it bind (bind_lora); the layers' bindings confirm it below.
+    out->config.text.moe.shared_bank = reader.directory().bindings.contains("text/layers/0/moe/shared_expert");
     // --lora names the stored layers: bound before a loop adapter makes the text layers its visits (below), every
     // visit then taking its stored layer's modules (Parameters::prepare_lora).
     if (!options.lora.empty()) {
-        out->lora                   = bind_lora(options.lora, out->config.text);
+        out->lora                   = bind_lora(options.lora, out->config.text, !options.loop_adapter.empty());
         out->config.text.lora_rank = lora_padded_rank(out->lora->max_rank);
+        if (out->lora->experts) {
+            out->config.text.expert_lora_gate_up = out->lora->experts->gate_up();
+            out->config.text.expert_lora_down    = out->lora->experts->down();
+            out->config.text.expert_lora_shared  = out->lora->experts->shared();
+        }
         if (!options.lossless) { require_lora_widths(*out->lora, out->config.text); }
     }
     if (!options.ablate.empty() && options.loop_adapter.empty()) {
@@ -885,6 +892,10 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         const auto& text = out->config.text;
         if (options.dynamic_lora) {
             if (!out->lora) { throw std::invalid_argument("--dynamic-lora needs a PEFT adapter"); }
+            if (out->lora->rewrites()) {
+                throw ArtifactError("LoRA adapter " + options.lora.string() + " is refused under --dynamic-lora: it changes the hyper-connections or replaces the router, which Infernix rewrites "
+                                    "at startup for every request; --lora takes it");
+            }
             out->ablate = bind_gate(options.ablate, text.num_hidden_layers, text.hidden_size);
         } else {
             out->ablate = bind_ablate(options.ablate, text.num_hidden_layers, text.hidden_size);
@@ -1085,10 +1096,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
                 throw ArtifactError("Qwen4: a shared expert bank must be one nvfp4_mul record in nvfp4_expert_rg16_v1");
             }
         }
-        if (shared_banks != 0 && shared_banks != out->weights.layers.size()) {
+        if (shared_banks != (out->config.text.moe.shared_bank ? out->weights.layers.size() : 0)) {
             throw ArtifactError("Qwen4: every layer or none stores its shared expert as a bank");
         }
-        out->config.text.moe.shared_bank = shared_banks != 0;
     }
     {
         // One bank kind for every layer: NVFP4, block-FP8, or (exactly in a GGUF import) ggml banks.
