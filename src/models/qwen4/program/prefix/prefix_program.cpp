@@ -1405,6 +1405,8 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
     lane.prefix.owned.clear();
     lane.prefix.captures.clear();
     lane.prefix.superseded.clear();
+    lane.prefix.first_reuse.reset();
+    lane.prefix.deepest_paused = 0;
     lane.prefix.withdraw  = false;
     lane.prefix.abandoned = false;
     lane.prefix.path.clear();

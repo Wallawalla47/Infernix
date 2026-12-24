@@ -1930,8 +1930,9 @@ void ProgramImpl::hybrid_finish_lane(SequenceState& sequence, bool endpoint,
     if (created != nullptr && lane.publish) {
         // The prompt tokens past the resume frontier whose state this sequence's snapshots made
         // reusable (Anthropic's cache_creation_input_tokens).
-        const std::uint32_t deepest = std::min(lane.deepest_snapshot, lane.prompt_tokens);
-        *created                    = deepest > lane.resume_frontier ? deepest - lane.resume_frontier : 0U;
+        const std::uint32_t deepest = std::min(std::max(lane.deepest_snapshot, lane.deepest_paused), lane.prompt_tokens);
+        const std::uint32_t reused  = lane.first_reuse.value_or(lane.resume_frontier);
+        *created                    = deepest > reused ? deepest - reused : 0U;
     }
     hybrid_release_lane(sequence.lane);
 }

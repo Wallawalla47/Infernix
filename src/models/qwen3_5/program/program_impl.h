@@ -354,6 +354,10 @@ struct HybridPublished {
     // from what was cached before it (superseded snapshots are evicted first).
     std::vector<HybridSuperseded> superseded;
     std::uint64_t saves = 0; // the cache file's saves at its admission
+    // For the count of prompt tokens it made reusable (FinishResult::cache_created_prompt_tokens), once it was paused: what
+    // its first binding reused, and its deepest snapshot up to the pause.
+    std::optional<std::uint32_t> first_reuse;
+    std::uint32_t deepest_paused = 0;
 };
 
 // A paused request: its ledger, frontier and request-level state. Its lane's state and KV were

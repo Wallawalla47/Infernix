@@ -277,6 +277,8 @@ bool ProgramImpl::start_pause(SequenceHandle sequence) {
     // nothing past the span's start (its taps did), and the walk is abandoned with the lane.
     const bool walking = walk_.active && walk_.lane == index;
     device_.synchronize();
+    pause_timings_     = final_timings(lane);
+    pause_speculative_ = lane.speculative;
     auto saved           = std::make_unique<ResumeStateImpl>();
     saved->generated     = lane.replay || lane.phase == Phase::Decode;
     saved->target        = lane.replay ? lane.prefill_end : lane.state_tokens;
@@ -294,7 +296,9 @@ bool ProgramImpl::start_pause(SequenceHandle sequence) {
     if (prefix_ && !lane.prefix.withdraw) {
         // Its captures stay known for a withdrawal after its resume. The slot goes on naming the latest: its copy-out has to
         // land before the slot is written again.
-        saved->published = std::move(static_cast<PrefixPublished&>(lane.prefix));
+        lane.prefix.first_reuse    = lane.prefix.first_reuse.value_or(lane.prefix.reused);
+        lane.prefix.deepest_paused = std::max(lane.prefix.deepest_paused, lane.prefix.deepest);
+        saved->published           = std::move(static_cast<PrefixPublished&>(lane.prefix));
         if (std::exchange(lane.prefix.captured, false)) {
             saved->published.captures.push_back(lane.prefix.capture);
             lane.prefix.capture_lent = true;
@@ -407,6 +411,8 @@ ContextProgress ProgramImpl::poll_context(runtime::CancellationFlagView cancella
         out.advanced  = true;
         out.complete  = true;
         out.published = true;
+        out.request_timings     = pause_timings_;
+        out.request_speculative = std::move(pause_speculative_);
         out.paused.emplace(std::move(*pause_));
         pause_.reset();
         return out;

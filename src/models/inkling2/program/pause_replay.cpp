@@ -12,6 +12,12 @@ bool ProgramImpl::start_pause(SequenceHandle sequence) {
         wait_ns_ += elapsed_ns(wait);
     }
     settle_prefill_events(lane, true); // synchronized above: the copy below holds no events
+    {
+        CommitRowResult stats;
+        speculative_of(lane, stats);
+        pause_timings_     = timings(lane);
+        pause_speculative_ = std::move(stats.speculative);
+    }
     auto saved       = std::make_unique<ResumeStateImpl>();
     saved->target    = lane.replay ? lane.replay_target : lane.processed;
     saved->generated = lane.replay || lane.processed >= lane.prompt_tokens;

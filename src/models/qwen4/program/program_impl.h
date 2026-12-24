@@ -177,6 +177,10 @@ struct PrefixPublished {
     // evicted first), so a resend resumes from them.
     std::vector<runtime::prefix_cache::SnapshotRef> superseded;
     std::uint64_t saves = 0; // the cache file's saves at its admission
+    // For the count of prompt tokens it made reusable (FinishResult::cache_created_prompt_tokens), once it was paused: what
+    // its first binding reused, and its deepest snapshot up to the pause.
+    std::optional<std::uint32_t> first_reuse;
+    std::uint32_t deepest_paused = 0;
 };
 
 // One lane's prefix-cache state.
@@ -4408,6 +4412,8 @@ private:
     std::vector<std::uint32_t> row_ids_;
     std::optional<std::uint32_t> transaction_lane_;
     std::optional<ResumeState> pause_; // the open Pause transaction's result
+    GenerationTimings pause_timings_;  // its request's times and drafting so far
+    SpeculativeStats pause_speculative_;
     bool replaying_ = false;           // the open binding replays toward a paused frontier
     std::uint64_t next_epoch_          = 0;
     std::uint64_t next_transaction_    = 0;

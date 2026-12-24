@@ -812,8 +812,9 @@ FinishResult ProgramImpl::finish_lane(SequenceHandle sequence, bool release_lane
         // The prompt tokens past the reused prefix that this request's accepted captures made
         // reusable for a later request (Anthropic's cache_creation_input_tokens).
         if (const Lane& lane = lanes_[index]; prefix_ && lane.prefix.reuse) {
-            const std::uint32_t deepest     = std::min(lane.prefix.deepest, lane.prompt_tokens);
-            out.cache_created_prompt_tokens = deepest > lane.prefix.reused ? deepest - lane.prefix.reused : 0U;
+            const std::uint32_t deepest     = std::min(std::max(lane.prefix.deepest, lane.prefix.deepest_paused), lane.prompt_tokens);
+            const std::uint32_t reused      = lane.prefix.first_reuse.value_or(lane.prefix.reused);
+            out.cache_created_prompt_tokens = deepest > reused ? deepest - reused : 0U;
         }
         if (release_lane) {
             release(index);

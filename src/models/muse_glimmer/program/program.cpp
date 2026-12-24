@@ -550,6 +550,8 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
         result.kind = ContextProgress::Kind::Pause;
         const auto slot = pause_->lane;
         Lane& l         = lane(*std::exchange(pause_, std::nullopt));
+        result.request_timings     = l.timings;
+        result.request_speculative = l.speculation;
         if (result.published && captures_reply(l, 1)) { capture_reply(l, slot, true); }
         runtime::paged_prefix::CacheLedger::Paused published;
         release_prefix(l, result.published ? &published : nullptr);

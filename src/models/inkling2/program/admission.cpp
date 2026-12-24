@@ -499,6 +499,8 @@ ContextProgress ProgramImpl::poll_context(runtime::CancellationFlagView cancella
         out.advanced  = true;
         out.complete  = true;
         out.published = true;
+        out.request_timings     = pause_timings_;
+        out.request_speculative = std::move(pause_speculative_);
         out.paused.emplace(std::move(*pause_));
         pause_.reset();
         return out;

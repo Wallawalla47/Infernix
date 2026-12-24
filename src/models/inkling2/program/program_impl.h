@@ -2134,6 +2134,8 @@ private:
     } round_events_;
     std::optional<std::uint32_t> binding_;
     std::optional<ResumeState> pause_;   // a pause the Engine has not polled yet (start_pause)
+    GenerationTimings pause_timings_;    // its request's times and drafting so far
+    SpeculativeStats pause_speculative_;
     // The CUDA graphs instantiated so far and the device memory they took (instantiate_graph).
     std::atomic<std::uint64_t> graph_bytes_{0};
     std::atomic<std::uint32_t> graph_executables_{0};

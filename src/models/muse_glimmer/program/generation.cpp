@@ -266,8 +266,9 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
             fill_context(fill);
         }
     }
+    // The prompt's tokens this call computes with the cut: none past its end (forced tokens, a replayed reply).
+    if (l.gate.cut()) { l.gate.cut_tokens += std::min(l.processed + count, l.prompt) - std::min(l.processed, l.prompt); }
     l.processed += count;
-    if (l.gate.cut()) { l.gate.cut_tokens = std::max(l.gate.cut_tokens, std::min(l.processed, l.prompt) - l.prefix.base); }
     // While the GPU computes the call: a few ms at most, however long a cached prefix is. A call whose token is drawn next
     // waits for the draw's launch (draw).
     if (logit_rows == 0) { index_tokens(l, s.lane, kIndexedPerCall); }
@@ -525,10 +526,8 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
                 fills[r].count = 0;
             }
         }
+        if (l.gate.cut()) { l.gate.cut_tokens += std::min(l.processed + counts[r], l.prompt) - std::min(l.processed, l.prompt); }
         l.processed += counts[r];
-        if (l.gate.cut()) {
-            l.gate.cut_tokens = std::max(l.gate.cut_tokens, std::min(l.processed, l.prompt) - l.prefix.base);
-        }
         publish_prefix(l, rows[r].lane);
         PrefillProgress& progress             = result.lanes[r];
         progress.summary.prompt_tokens        = l.prompt;

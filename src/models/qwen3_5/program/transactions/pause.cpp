@@ -1,6 +1,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "core/device.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -55,7 +56,10 @@ bool ProgramImpl::start_pause(SequenceHandle handle, runtime::ExecutionTiming* o
     // published; the resume binding restores the deepest cached state up to the frontier and
     // replays the rest of the ledger.
     if (hybrid_ && lane < max_concurrency && !withdrawn) {
-        saved->published = std::move(static_cast<HybridPublished&>(hybrid_lanes_[lane]));
+        HybridLaneState& held = hybrid_lanes_[lane];
+        held.first_reuse      = held.first_reuse.value_or(held.resume_frontier);
+        held.deepest_paused   = std::max(held.deepest_paused, held.deepest_snapshot);
+        saved->published      = std::move(static_cast<HybridPublished&>(held));
     }
     hybrid_release_lane(state.lane);
     release_sequence_kv(state);
