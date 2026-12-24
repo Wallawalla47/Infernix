@@ -349,7 +349,8 @@ bool integral_number(std::string_view token) {
 // property declares (tool_parameter_types.h; any type when it declares none, a string never: a string value is its text)
 // and its text otherwise. A number is an integer property's value only when it is integral (integral_number); a fraction there is
 // text, as for any type its property does not declare. JSON values keep their text as written (CallJson), so a number
-// keeps its digits. No entity is decoded: the value is the model's text. False when a value is not valid UTF-8 text.
+// keeps its digits. No entity is decoded: the value is the model's text. False when a value is not valid UTF-8 text, or holds
+// the escape of a lone surrogate, which a call block's arguments may not hold either (close_call).
 bool notation_arguments(const NotationInvoke& call, const DeclaredTool& tool, std::string& out) {
     const ToolParameterTypes declared(tool.parameters);
     out = "{";
@@ -380,7 +381,7 @@ bool notation_arguments(const NotationInvoke& call, const DeclaredTool& tool, st
         return false; // not valid UTF-8
     }
     out.push_back('}');
-    return true;
+    return text::json_object_text(out);
 }
 
 } // namespace

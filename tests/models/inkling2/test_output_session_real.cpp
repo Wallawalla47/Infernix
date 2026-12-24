@@ -504,6 +504,15 @@ void notation_cases(const Harness& h) {
               "notation: integer property given " + value + ": " +
                   (turn.calls.empty() ? std::string("no call") : turn.calls.front().arguments_json));
     }
+    // The escape of a lone surrogate makes the block text, as it does a call block; a pair's escapes are a character.
+    for (const auto& [value, call] : {std::pair{std::string(R"(["\ud83d"])"), false}, std::pair{std::string(R"(["\ud83d\ude00"])"), true}}) {
+        ink::OutputSession session(settings(true));
+        const std::string invoke = "<invoke name=\"edit_file\">\n<parameter name=\"flags\">" + value + "</parameter>\n</invoke>";
+        const Turn turn          = Harness::run(session, cat({M, CX, h.encode(invoke), E, EOS}), 3, true);
+        check(call ? turn.calls.size() == 1 && turn.calls.front().arguments_json == "{\"flags\":" + value + "}" && turn.content.empty()
+                   : turn.calls.empty() && turn.content == invoke,
+              "notation: a surrogate's escape in " + value);
+    }
     // A property's types are also those its union, its references and a root union's variants name: Pydantic writes an
     // optional string as a union with null.
     const std::string schema =
