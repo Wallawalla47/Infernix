@@ -582,7 +582,8 @@ declared with `strict: true`, `parallel_tool_calls: false`, and the protection o
   false`, any XML in thinking, `tool_choice: none`, a block cut by the output limit or followed by the limit, and a
   block a stop string ends (matched as if never held). A value ends at the `</parameter>` that a parameter or
   `</invoke>` follows (one quoted inside the value is the value's); it is the model's text, entities undecoded;
-  `string="true"` keeps it as a string; otherwise it is the JSON it holds when that is a type its property declares
+  `string="true"` keeps it as a string; otherwise it is the JSON it holds when that is a type its property declares,
+  in itself or through a union, `allOf`, a local `$ref` or the variants of a root union
   (any when it declares none; a number is an `integer` property's value only when its decimals make it an integer, so
   `1.0` and `10e-1` are numbers and `1.5` is text, digits kept either way) and a string otherwise. Such a block
   publishes nothing until it is decided; text then

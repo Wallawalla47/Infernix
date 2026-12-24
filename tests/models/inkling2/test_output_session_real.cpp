@@ -504,6 +504,38 @@ void notation_cases(const Harness& h) {
               "notation: integer property given " + value + ": " +
                   (turn.calls.empty() ? std::string("no call") : turn.calls.front().arguments_json));
     }
+    // A property's types are also those its union, its references and a root union's variants name: Pydantic writes an
+    // optional string as a union with null.
+    const std::string schema =
+        R"({"type":"object","$defs":{"id":{"type":"string"},"unit":{"enum":["1","2"]},)"
+        R"("b":{"properties":{"label":{"type":["string","null"]},"size":{"type":"number"}}}},"properties":{)"
+        R"("optional":{"anyOf":[{"type":"string"},{"type":"null"}]},"one":{"oneOf":[{"$ref":"#/$defs/unit"},{"type":"null"}]},)"
+        R"("all":{"allOf":[{"$ref":"#/$defs/id"}],"description":"d"},"named":{"$ref":"#/$defs/id"},)"
+        R"("count":{"anyOf":[{"type":"integer"},{"type":"null"}]},"either":{"type":["string","integer"]},)"
+        R"("loose":{"anyOf":[{"type":"string"},{}]},"plain":{}},)"
+        R"("anyOf":[{"properties":{"kind":{"const":"a"},"label":{"type":"string"}}},{"$ref":"#/$defs/b"}]})";
+    struct Typed {
+        const char *name, *value, *expected; // the published value
+    };
+    const Typed typed[] = {
+        {"optional", "123", R"("123")"},   {"optional", "true", R"("true")"}, {"optional", R"({"a":1})", R"("{\"a\":1}")"},
+        {"optional", "null", "null"},      {"one", "1", R"("1")"},            {"one", "null", "null"},
+        {"all", "123", R"("123")"},        {"all", "null", R"("null")"},      {"named", "[1]", R"("[1]")"},
+        {"count", "5", "5"},               {"count", "1.5", R"("1.5")"},      {"count", "null", "null"},
+        {"either", "5", "5"},              {"loose", "5", "5"},               {"plain", "true", "true"},
+        {"label", "2026", R"("2026")"},    {"label", "null", "null"},         {"size", "2.50", "2.50"},
+        {"kind", "7", R"("7")"},           {"undeclared", "7", "7"}};
+    for (const Typed& t : typed) {
+        auto s           = h.settings(Json::array({"find"}));
+        s.notation_tools = {ink::DeclaredTool{.name = "find", .parameters = schema}};
+        ink::OutputSession session(std::move(s));
+        const std::string invoke = "<invoke name=\"find\">\n<parameter name=\"" + std::string(t.name) + "\">" + t.value +
+                                   "</parameter>\n</invoke>";
+        const Turn turn = Harness::run(session, cat({M, CX, h.encode(invoke), E, EOS}), 3, true);
+        const std::string got = turn.calls.size() == 1 ? turn.calls.front().arguments_json : "no call";
+        check(got == "{\"" + std::string(t.name) + "\":" + t.expected + "}", "notation: " + std::string(t.name) + " given " +
+                                                                                 t.value + ": " + got);
+    }
 }
 
 } // namespace

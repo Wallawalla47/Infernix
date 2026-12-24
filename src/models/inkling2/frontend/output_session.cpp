@@ -1,6 +1,7 @@
 #include "models/inkling2/frontend/output_session.h"
 
 #include "models/output_text.h"
+#include "models/tool_parameter_types.h"
 #include "models/turn_grammar.h"
 #include "runtime/contract/execution.h"
 #include "text/grammar.h"
@@ -298,43 +299,16 @@ private:
     std::size_t i_ = 0;
 };
 
-// The JSON types a property of `schema` (the tool's parameter schema, JSON text) declares: its "type" (a name or an
-// array of names), else the types of its enum / const values; empty when it declares none.
-std::vector<std::string> declared_types(const nlohmann::ordered_json& schema, const std::string& property) {
-    std::vector<std::string> types;
-    if (!schema.is_object() || !schema.contains("properties") || !schema["properties"].is_object() ||
-        !schema["properties"].contains(property) || !schema["properties"][property].is_object()) {
-        return types;
-    }
-    const auto& p = schema["properties"][property];
-    const auto add_value_type = [&](const nlohmann::ordered_json& v) {
-        types.push_back(v.is_string() ? "string" : v.is_boolean() ? "boolean" : v.is_number() ? "number"
-                        : v.is_null() ? "null" : v.is_array() ? "array" : "object");
-    };
-    if (p.contains("type") && p["type"].is_string()) {
-        types.push_back(p["type"].get<std::string>());
-    } else if (p.contains("type") && p["type"].is_array()) {
-        for (const auto& t : p["type"]) {
-            if (t.is_string()) { types.push_back(t.get<std::string>()); }
-        }
-    } else if (p.contains("enum") && p["enum"].is_array()) {
-        for (const auto& v : p["enum"]) { add_value_type(v); }
-    } else if (p.contains("const")) {
-        add_value_type(p["const"]);
-    }
-    return types;
-}
-
 // The JSON type of a value text CallJson accepted.
-std::string value_type(std::string_view text) {
+unsigned value_type(std::string_view text) {
     const std::size_t at = skip_space(text, 0);
     const char c         = at < text.size() ? text[at] : '\0';
-    if (c == '{') { return "object"; }
-    if (c == '[') { return "array"; }
-    if (c == '"') { return "string"; }
-    if (c == 't' || c == 'f') { return "boolean"; }
-    if (c == 'n') { return "null"; }
-    return "number";
+    if (c == '{') { return ParameterTypes::kObject; }
+    if (c == '[') { return ParameterTypes::kArray; }
+    if (c == '"') { return ParameterTypes::kString; }
+    if (c == 't' || c == 'f') { return ParameterTypes::kBoolean; }
+    if (c == 'n') { return ParameterTypes::kNull; }
+    return ParameterTypes::kNumber;
 }
 
 // Whether a JSON number token (CallJson-accepted, no surrounding space) is a mathematical integer, read from its
@@ -372,12 +346,12 @@ bool integral_number(std::string_view token) {
 
 // A notation call's arguments as JSON text: a value marked string="true" is its text; one marked string="false" is
 // the JSON it holds (its text when it holds none); otherwise the value is the JSON it holds when that is a type its
-// property declares (any type when it declares none, a string never: a string value is its text) and its text
-// otherwise. A number is an integer property's value only when it is integral (integral_number); a fraction there is
+// property declares (tool_parameter_types.h; any type when it declares none, a string never: a string value is its text)
+// and its text otherwise. A number is an integer property's value only when it is integral (integral_number); a fraction there is
 // text, as for any type its property does not declare. JSON values keep their text as written (CallJson), so a number
 // keeps its digits. No entity is decoded: the value is the model's text. False when a value is not valid UTF-8 text.
 bool notation_arguments(const NotationInvoke& call, const DeclaredTool& tool, std::string& out) {
-    const nlohmann::ordered_json schema = nlohmann::ordered_json::parse(tool.parameters, nullptr, false);
+    const ToolParameterTypes declared(tool.parameters);
     out = "{";
     try {
         for (const NotationInvoke::Parameter& p : call.parameters) {
@@ -385,19 +359,17 @@ bool notation_arguments(const NotationInvoke& call, const DeclaredTool& tool, st
             out += nlohmann::json(p.name).dump();
             out.push_back(':');
             const bool json = p.string_flag != "true" && CallJson(p.value).whole_value();
-            const std::vector<std::string> types =
-                p.string_flag.empty() ? declared_types(schema, p.name) : std::vector<std::string>{};
-            const std::string type = json ? value_type(p.value) : std::string();
+            const unsigned types    = p.string_flag.empty() ? declared.of(p.name).bits : ParameterTypes::kAny;
+            const unsigned type     = json ? value_type(p.value) : 0U;
             const std::size_t first = skip_space(p.value, 0);
             std::size_t last        = p.value.size();
             while (last > first && std::string_view(" \t\n\r").find(p.value[last - 1]) != std::string_view::npos) {
                 --last;
             }
             const std::string_view token(p.value.data() + first, last - first);
-            const bool admitted = json && (type != "string" || p.string_flag == "false") &&
-                                  (types.empty() || std::find(types.begin(), types.end(), type) != types.end() ||
-                                   (type == "number" && std::find(types.begin(), types.end(), "integer") != types.end() &&
-                                    integral_number(token)));
+            const bool admitted = json && (type != ParameterTypes::kString || p.string_flag == "false") &&
+                                  ((types & type) != 0 || (type == ParameterTypes::kNumber &&
+                                                           (types & ParameterTypes::kInteger) != 0 && integral_number(token)));
             if (admitted) {
                 out.append(token);
             } else {

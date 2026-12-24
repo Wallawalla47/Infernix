@@ -658,7 +658,7 @@ no cached prefix that external requests could hit.
 | Native parameters and fixed model calls | the family's `execution/` |
 | Program planning, stores, context and model transactions | the family's `program/` |
 | Frontend and model state layout | the family's `frontend/`, and `state/` where it has one |
-| What the frontends share | `src/models/*.h`: published output and stop strings (`published_output.*`), a turn's matcher (`turn_grammar.*`), tool choice and marker grammars (`tool_policy.*`), the reasoning-loop guard (`reasoning_loop.*`), the media cache |
+| What the frontends share | `src/models/*.h`: published output and stop strings (`published_output.*`), a turn's matcher (`turn_grammar.*`), tool choice and marker grammars (`tool_policy.*`), the types of a tool's parameters (`tool_parameter_types.*`), the reasoning-loop guard (`reasoning_loop.*`), the media cache |
 | Tensors, arenas, graphs, physical KV and raw transfers | `src/core/` |
 | Generic artifact framing and materialization | `src/artifact/` |
 | Closed compute and state-transition Ops | `src/ops/`, `include/infernix/ops/` |
