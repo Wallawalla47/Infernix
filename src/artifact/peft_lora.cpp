@@ -317,6 +317,88 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path, const PeftPa
     }
 }
 
+namespace {
+
+// [out, rank a + rank b]: `a` beside `b`, each times its factor.
+std::vector<float> beside(const std::vector<float>& a, std::size_t rank_a, float times_a, const std::vector<float>& b, std::size_t rank_b, float times_b, std::size_t out_rows) {
+    std::vector<float> out(out_rows * (rank_a + rank_b));
+    for (std::size_t i = 0; i < out_rows; ++i) {
+        float* row = out.data() + i * (rank_a + rank_b);
+        for (std::size_t j = 0; j < rank_a; ++j) { row[j] = a[i * rank_a + j] * times_a; }
+        for (std::size_t j = 0; j < rank_b; ++j) { row[rank_a + j] = b[i * rank_b + j] * times_b; }
+    }
+    return out;
+}
+
+} // namespace
+
+PeftLoraAdapter::PeftLoraAdapter(std::shared_ptr<const PeftLoraAdapter> always_on, std::shared_ptr<const PeftLoraAdapter> gated,
+                                 const std::function<std::string(const std::string&)>& key)
+    : config_path_(gated->config_path_), config_text_(always_on->config_text_ + "\n" + gated->config_text_), base_model_(gated->base_model_),
+      peft_version_(gated->peft_version_), dtype_(always_on->dtype_ == gated->dtype_ ? gated->dtype_ : always_on->dtype_ + " and " + gated->dtype_),
+      rslora_(gated->rslora_), always_on_(std::move(always_on)), gated_(std::move(gated)) {
+    const std::shared_ptr<const PeftLoraAdapter> a = always_on_, g = gated_;
+    std::map<std::string, SafetensorsFile::Computed> tensors;
+    // One adapter's factor as it is, under a name of its own.
+    const auto own = [&](const std::shared_ptr<const PeftLoraAdapter>& of, const std::string& tensor) {
+        std::string name = (of == a ? "always-on:" : "gated:") + tensor;
+        tensors[name]    = {of->file_->tensor(tensor).shape, [of, tensor] { return of->file_->read_f32(tensor); }};
+        return name;
+    };
+    // One scale for both: the always-on adapter's, whose factors then stay what they are alone.
+    struct Scales {
+        float scale, always_on, gated;
+    };
+    const auto scales = [](float s_a, float s_g) { return s_a != 0.0F ? Scales{s_a, 1.0F, s_g / s_a} : Scales{s_g, 0.0F, 1.0F}; };
+    const auto differ = [&](const std::string& module) {
+        return ArtifactError("LoRA adapters " + a->weights_path().parent_path().string() + " and " + g->weights_path().parent_path().string() + " do not fit one model: module '" +
+                             module + "' has other sizes in each");
+    };
+    std::map<std::string, std::size_t> at; // key -> index into modules_
+    for (const PeftLoraModule& m : a->modules_) {
+        const std::string name = key(m.module);
+        if (name.empty()) { continue; }
+        at.emplace(name, modules_.size());
+        PeftLoraModule& to = modules_.emplace_back(m);
+        to.a_tensor        = own(a, m.a_tensor);
+        to.b_tensor        = own(a, m.b_tensor);
+        to.always          = m.rank;
+    }
+    for (const PeftLoraModule& m : g->modules_) {
+        const auto found = at.find(key(m.module));
+        if (found == at.end()) {
+            PeftLoraModule& to = modules_.emplace_back(m);
+            to.a_tensor        = own(g, m.a_tensor);
+            to.b_tensor        = own(g, m.b_tensor);
+            continue;
+        }
+        PeftLoraModule& to = modules_[found->second];
+        if (to.in != m.in || to.out != m.out || to.rank != to.always) { throw differ(m.module); } // (a rank past the first's: the gated adapter names the projection twice)
+        const Scales s             = scales(to.scale, m.scale);
+        const std::string first_a  = to.a_tensor.substr(to.a_tensor.find(':') + 1), first_b = to.b_tensor.substr(to.b_tensor.find(':') + 1);
+        const std::uint32_t r_a    = to.rank, r_g = m.rank;
+        const std::uint64_t in     = m.in, out = m.out;
+        tensors.erase(to.a_tensor);
+        tensors.erase(to.b_tensor);
+        to.a_tensor          = "both:" + first_a;
+        to.b_tensor          = "both:" + first_b;
+        tensors[to.a_tensor] = {{r_a + r_g, in}, [=, second = m.a_tensor] { 
+                                    std::vector<float> rows = a->file_->read_f32(first_a);
+                                    const std::vector<float> below = g->file_->read_f32(second);
+                                    rows.insert(rows.end(), below.begin(), below.end());
+                                    return rows;
+                                }};
+        tensors[to.b_tensor] = {{out, r_a + r_g}, [=, second = m.b_tensor] {
+                                    return beside(a->file_->read_f32(first_b), r_a, s.always_on, g->file_->read_f32(second), r_g, s.gated, out);
+                                }};
+        to.rank += m.rank;
+        to.scale = s.scale;
+    }
+    embedding_ = g->embedding_ ? g->embedding_ : a->embedding_;
+    for (const auto* of : {&a, &g}) { expert_pairs_.insert(expert_pairs_.end(), (*of)->expert_pairs_.begin(), (*of)->expert_pairs_.end()); }
+    file_ = std::make_unique<SafetensorsFile>(g->weights_path(), std::move(tensors));
+}
+
 std::pair<double, float> PeftLoraAdapter::scaling(const std::string& path, std::uint64_t factors) const {
     // PEFT's per-module rank and alpha: the pattern's when one matches the module path, else r and lora_alpha.
     const std::string source         = config_path_.parent_path().string(), refused = "LoRA adapter " + file_->path().string() + " is refused: ";
@@ -363,6 +445,7 @@ PeftLoraAdapter::~PeftLoraAdapter() = default;
 std::uint64_t PeftLoraAdapter::weights_bytes() const noexcept { return file_->file_bytes(); }
 
 std::uint64_t PeftLoraAdapter::parameter_count() const noexcept {
+    if (gated_ != nullptr) { return always_on_->parameter_count() + gated_->parameter_count(); }
     std::uint64_t count = 0;
     for (const auto& m : modules_) { count += m.rank * (m.in + m.out); }
     for (const auto& pair : expert_pairs_) { count += file_->tensor(pair.a_tensor).elements() + file_->tensor(pair.b_tensor).elements(); }

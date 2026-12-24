@@ -98,6 +98,7 @@ void scale_rows(Matrix& m, const std::vector<double>& size, std::size_t experts)
 
 struct Pair {
     Matrix a, b; // b by rank
+    std::size_t always = 0; // the first ranks that are an always-on adapter's
 };
 
 // A module's factors, its scale in A, each stored once where the experts have it in common.
@@ -115,10 +116,32 @@ Pair pair_of(const artifact::PeftExperts& experts, const artifact::PeftExpertMod
     return p;
 }
 
+// Two adapters' factors of the same rows: the always-on one's ranks, then the gated one's. Either may be absent.
+Matrix stacked(Matrix a, Matrix b);
+std::optional<Pair> joined(std::optional<Pair> always_on, std::optional<Pair> gated) {
+    if (always_on) { always_on->always = always_on->a.rank; }
+    if (!always_on || !gated) { return always_on ? std::move(always_on) : std::move(gated); }
+    return Pair{stacked(std::move(always_on->a), std::move(gated->a)), stacked(std::move(always_on->b), std::move(gated->b)), always_on->always};
+}
+
+// A pair over the gate's rows and then the up projection's as a pair of each, with the same A.
+std::pair<Pair, Pair> halves(Pair p) {
+    const std::size_t I = p.b.width / 2;
+    Matrix half[2];
+    for (std::size_t h = 0; h < 2; ++h) {
+        half[h] = {std::vector<float>(p.b.v.size() / 2), p.b.experts, p.b.rank, I};
+        for (std::size_t e = 0; e < p.b.experts; ++e) {
+            for (std::size_t j = 0; j < p.b.rank; ++j) { std::copy_n(p.b.row(e, j) + h * I, I, half[h].row(e, j)); }
+        }
+    }
+    return {Pair{p.a, std::move(half[0]), p.always}, Pair{std::move(p.a), std::move(half[1]), p.always}};
+}
+
 // A shared expert's module as a bank of one expert.
 Pair pair_of(const artifact::PeftLoraAdapter& adapter, const artifact::PeftLoraModule& m) {
     Pair p{{adapter.file().read_f32(m.a_tensor), 1, m.rank, m.in}, by_rank(adapter.file().read_f32(m.b_tensor), 1, m.out, m.rank)};
     for (float& v : p.a.v) { v *= m.scale; }
+    p.always = m.always;
     return p;
 }
 
@@ -142,47 +165,52 @@ ExpertLoraBank::ExpertLoraBank(std::shared_ptr<const artifact::PeftLoraAdapter> 
     : layers_(layers), gated_(geometry.gated) {
     if (!shared.empty() && shared.size() != layers) { throw std::logic_error("expert LoRA: the shared expert's modules do not cover the layers"); }
     if (adapter->expert_pairs().empty() && std::ranges::none_of(shared, &SharedExpertModules::any)) { return; }
-    const artifact::PeftExperts experts(*adapter, geometry);
+    // One adapter's modules, a layer's by the rows they adapt. A joined adapter has two such sources, the always-on one first.
+    struct Source {
+        artifact::PeftExperts experts;
+        struct Parts {
+            const artifact::PeftExpertModule* of[4]{};
+        };
+        std::vector<Parts> parts;
+        [[nodiscard]] const artifact::PeftExpertModule* part(std::size_t layer, ExpertPart p) const { return parts[layer].of[static_cast<std::size_t>(p)]; }
+    };
     const auto refuse = [&](const std::string& what) {
         throw artifact::ArtifactError("LoRA adapter " + adapter->weights_path().parent_path().string() + " is refused: " + what);
     };
-    // A layer's modules by the rows they adapt.
-    struct Parts {
-        const artifact::PeftExpertModule* of[4]{};
-    };
-    std::vector<Parts> parts(layers);
-    bool fused = false;
-    for (const artifact::PeftExpertModule& m : experts.modules()) {
-        const std::size_t layer = layer_of(m.module);
-        if (layer >= layers) { refuse("module '" + m.module + "' names a layer this model does not have"); }
-        auto& slot = parts[layer].of[static_cast<std::size_t>(m.part)];
-        if (slot != nullptr) { refuse("it adapts the same rows of the experts of '" + m.module + "' twice"); }
-        slot  = &m;
-        fused = fused || (m.form == artifact::PeftExpertModule::Form::Fused && m.rank > 1);
-    }
-    const auto part = [&](std::size_t layer, ExpertPart p) { return parts[layer].of[static_cast<std::size_t>(p)]; };
-    for (std::size_t layer = 0; layer < layers; ++layer) {
-        const auto *both = part(layer, ExpertPart::GateUp), *gate = part(layer, ExpertPart::Gate), *up = part(layer, ExpertPart::Up);
-        if (both != nullptr && (gate != nullptr || up != nullptr)) { refuse("it adapts the gate and up rows of '" + both->module + "' both together and apart"); }
-        const std::uint32_t over_x = both != nullptr ? both->rank : (gate != nullptr ? gate->rank : 0) + (up != nullptr ? up->rank : 0);
-        const std::uint32_t over_h = part(layer, ExpertPart::Down) != nullptr ? part(layer, ExpertPart::Down)->rank : 0;
-        if (std::max(over_x, over_h) > static_cast<std::uint32_t>(ops::kExpertLoraMaxRank)) {
-            refuse("its routed experts take " + std::to_string(std::max(over_x, over_h)) + " ranks over one input in layer " + std::to_string(layer) + ", and Infernix takes at most " +
-                   std::to_string(ops::kExpertLoraMaxRank));
+    std::vector<std::unique_ptr<Source>> sources;
+    const auto add = [&](const artifact::PeftLoraAdapter& of) {
+        Source& source = *sources.emplace_back(new Source{artifact::PeftExperts(of, geometry), std::vector<Source::Parts>(layers)});
+        bool fused     = false;
+        for (const artifact::PeftExpertModule& m : source.experts.modules()) {
+            const std::size_t layer = layer_of(m.module);
+            if (layer >= layers) { refuse("module '" + m.module + "' names a layer this model does not have"); }
+            auto& slot = source.parts[layer].of[static_cast<std::size_t>(m.part)];
+            if (slot != nullptr) { refuse("it adapts the same rows of the experts of '" + m.module + "' twice"); }
+            slot  = &m;
+            fused = fused || (m.form == artifact::PeftExpertModule::Form::Fused && m.rank > 1);
         }
-    }
-    if (fused) {
-        order_ = experts.order() == artifact::FusedOrder::RankExpert ? "lora_B by rank then expert" : "lora_B by expert then rank";
-        if (!experts.order_decided()) { order_ += " (PEFT's order; the values do not tell)"; }
+        for (std::size_t layer = 0; layer < layers; ++layer) {
+            const auto *both = source.part(layer, ExpertPart::GateUp), *gate = source.part(layer, ExpertPart::Gate), *up = source.part(layer, ExpertPart::Up);
+            if (both != nullptr && (gate != nullptr || up != nullptr)) { refuse("it adapts the gate and up rows of '" + both->module + "' both together and apart"); }
+        }
+        if (fused) {
+            order_ = source.experts.order() == artifact::FusedOrder::RankExpert ? "lora_B by rank then expert" : "lora_B by expert then rank";
+            if (!source.experts.order_decided()) { order_ += " (PEFT's order; the values do not tell)"; }
+        }
+    };
+    if (adapter->gated() != nullptr) {
+        add(*adapter->always_on());
+        add(*adapter->gated());
+    } else {
+        add(*adapter);
     }
 
     const auto pack = [&](std::size_t index) {
         Layer& to = layers_[index];
         std::vector<std::pair<std::size_t*, Matrix>> blocks;
-        const auto *both = part(index, ExpertPart::GateUp), *gate = part(index, ExpertPart::Gate), *up = part(index, ExpertPart::Up), *down = part(index, ExpertPart::Down);
         blocks.reserve(10);
-        const auto rows  = [&](std::optional<Rows>& slot, Matrix b, std::int32_t first) {
-            slot = Rows{0, first, static_cast<std::int32_t>(b.rank), b.experts == 1};
+        const auto rows  = [&](std::optional<Rows>& slot, Matrix b, std::int32_t first, std::size_t always) {
+            slot = Rows{0, first, static_cast<std::int32_t>(b.rank), b.experts == 1, static_cast<std::int32_t>(always)};
             blocks.emplace_back(&slot->at, std::move(b));
         };
         const auto input = [&](Factors& of, Matrix a) {
@@ -195,44 +223,71 @@ ExpertLoraBank::ExpertLoraBank(std::shared_ptr<const artifact::PeftLoraAdapter> 
             if (gate && up) {
                 const auto first = static_cast<std::int32_t>(gate->a.rank);
                 input(of, stacked(std::move(gate->a), std::move(up->a)));
-                rows(of.gate, std::move(gate->b), 0);
-                rows(of.up, std::move(up->b), first);
+                rows(of.gate, std::move(gate->b), 0, gate->always);
+                rows(of.up, std::move(up->b), first, up->always);
             } else if (gate || up) {
                 Pair p = std::move(gate ? *gate : *up);
                 input(of, std::move(p.a));
-                rows(gate ? of.gate : of.up, std::move(p.b), 0);
+                rows(gate ? of.gate : of.up, std::move(p.b), 0, p.always);
             }
         };
         const auto lower = [&](Factors& of, Pair p) {
             of.down_rank     = static_cast<std::int32_t>(p.a.rank);
+            of.down_always   = static_cast<std::int32_t>(p.always);
             of.down_a_shared = p.a.experts == 1;
             of.down_b_shared = p.b.experts == 1;
             blocks.emplace_back(&of.down_a, std::move(p.a));
             blocks.emplace_back(&of.down_b, std::move(p.b));
         };
-        const auto of_experts = [&](const artifact::PeftExpertModule* m) { return m != nullptr ? std::optional<Pair>(pair_of(experts, *m)) : std::nullopt; };
-        if (both != nullptr) { // one A for both; the gate's rows are the first half of B
-            Pair p              = pair_of(experts, *both);
-            const std::size_t I = p.b.width / 2;
-            Matrix halves[2];
-            for (std::size_t half = 0; half < 2; ++half) {
-                halves[half] = {std::vector<float>(p.b.v.size() / 2), p.b.experts, p.b.rank, I};
-                for (std::size_t e = 0; e < p.b.experts; ++e) {
-                    for (std::size_t j = 0; j < p.b.rank; ++j) { std::copy_n(p.b.row(e, j) + half * I, I, halves[half].row(e, j)); }
-                }
+        const auto of_part = [&](const Source& source, ExpertPart p) {
+            const artifact::PeftExpertModule* m = source.part(index, p);
+            return m != nullptr ? std::optional<Pair>(pair_of(source.experts, *m)) : std::nullopt;
+        };
+        // The factors over the experts' input. One A for both rows stays one where no other adapter adds ranks to it; joined, each use has its own.
+        const auto over_x = [&](const Source& source) {
+            return source.part(index, ExpertPart::GateUp) != nullptr || source.part(index, ExpertPart::Gate) != nullptr || source.part(index, ExpertPart::Up) != nullptr;
+        };
+        const Source *first = sources.front().get(), *second = sources.size() > 1 ? sources.back().get() : nullptr;
+        if (second == nullptr || !over_x(*first) || !over_x(*second)) {
+            const bool gated     = second != nullptr && !over_x(*first);
+            const Source& source = gated ? *second : *first;
+            const auto alone     = [&](std::optional<Pair> p) { return second != nullptr && !gated ? joined(std::move(p), std::nullopt) : std::move(p); };
+            if (std::optional<Pair> p = alone(of_part(source, ExpertPart::GateUp))) {
+                const std::size_t always = p->always;
+                auto [gate, up]          = halves(std::move(*p));
+                input(to.experts, std::move(gate.a));
+                rows(to.experts.gate, std::move(gate.b), 0, always);
+                rows(to.experts.up, std::move(up.b), 0, always);
+            } else {
+                apart(to.experts, alone(of_part(source, ExpertPart::Gate)), alone(of_part(source, ExpertPart::Up)));
             }
-            input(to.experts, std::move(p.a));
-            rows(to.experts.gate, std::move(halves[0]), 0);
-            rows(to.experts.up, std::move(halves[1]), 0);
         } else {
-            apart(to.experts, of_experts(gate), of_experts(up));
+            const auto split = [&](const Source& source) {
+                std::pair<std::optional<Pair>, std::optional<Pair>> out;
+                if (std::optional<Pair> p = of_part(source, ExpertPart::GateUp)) {
+                    auto [gate, up] = halves(std::move(*p));
+                    out             = {std::move(gate), std::move(up)};
+                } else {
+                    out = {of_part(source, ExpertPart::Gate), of_part(source, ExpertPart::Up)};
+                }
+                return out;
+            };
+            auto [gate_a, up_a] = split(*first);
+            auto [gate_g, up_g] = split(*second);
+            apart(to.experts, joined(std::move(gate_a), std::move(gate_g)), joined(std::move(up_a), std::move(up_g)));
         }
-        if (down != nullptr) { lower(to.experts, pair_of(experts, *down)); }
+        std::optional<Pair> down = of_part(*first, ExpertPart::Down);
+        if (second != nullptr) { down = joined(std::move(down), of_part(*second, ExpertPart::Down)); }
+        if (down) { lower(to.experts, std::move(*down)); }
         if (!shared.empty()) {
             const SharedExpertModules& own = shared[index];
             const auto of_shared = [&](const std::optional<std::size_t>& m) { return m ? std::optional<Pair>(pair_of(*adapter, adapter->modules().at(*m))) : std::nullopt; };
             apart(to.shared, of_shared(own.gate), of_shared(own.up));
             if (own.down) { lower(to.shared, *of_shared(own.down)); }
+        }
+        if (const std::int32_t most = std::max(to.experts.in_rank, to.experts.down_rank); most > ops::kExpertLoraMaxRank) {
+            refuse("its routed experts take " + std::to_string(most) + " ranks over one input in layer " + std::to_string(index) + (second != nullptr ? " with the always-on adapter's" : "") +
+                   ", and Infernix takes at most " + std::to_string(ops::kExpertLoraMaxRank));
         }
         std::size_t size = 0;
         for (auto& [at, m] : blocks) {
@@ -281,7 +336,7 @@ ops::ExpertLoraFactors ExpertLoraBank::factors(const Factors& l, const std::uint
     ops::ExpertLoraFactors f;
     f.gate_rows     = gated_;
     const auto rows = [&](const std::optional<Rows>& r) {
-        return r ? ops::ExpertLoraFactors::Rows{base + r->at, r->first, r->rank, r->shared} : ops::ExpertLoraFactors::Rows{};
+        return r ? ops::ExpertLoraFactors::Rows{base + r->at, r->first, r->rank, r->shared, r->always} : ops::ExpertLoraFactors::Rows{};
     };
     if (l.in_rank > 0) {
         f.in_a = base + l.in_a, f.in_rank = l.in_rank, f.in_a_shared = l.in_shared;
@@ -290,7 +345,7 @@ ops::ExpertLoraFactors ExpertLoraBank::factors(const Factors& l, const std::uint
     }
     if (l.down_rank > 0) {
         f.down_a = base + l.down_a, f.down_b = base + l.down_b, f.down_rank = l.down_rank;
-        f.down_a_shared = l.down_a_shared, f.down_b_shared = l.down_b_shared;
+        f.down_a_shared = l.down_a_shared, f.down_b_shared = l.down_b_shared, f.down_always = l.down_always;
     }
     return f;
 }

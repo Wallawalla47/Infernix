@@ -33,7 +33,9 @@ MoeLora::MoeLora(const artifact::PeftLoraAdapter& adapter, std::span<const MoeLo
             for (const auto* m : modules) {
                 if (m->has_value()) { s.rank = std::max(s.rank, up16(all[**m].rank)), s.k = static_cast<std::int32_t>(all[**m].in); }
             }
+            s.always.module_rows = s.rank;
             for (const auto* m : modules) {
+                if (m->has_value()) { s.always.always[s.rows / s.rank] = static_cast<std::int32_t>(all[**m].always); }
                 offsets.push_back(m->has_value() ? s.rows : -1);
                 s.rows += m->has_value() ? s.rank : 0;
             }
@@ -95,7 +97,7 @@ void MoeLora::upload(const std::function<void(std::uint64_t, const void*, std::s
 ops::MoeLoraTerms MoeLora::device(std::size_t layer, const void* base) const {
     const Layer& l  = layers_.at(layer);
     const auto at   = [&](std::size_t values) -> const void* { return static_cast<const std::uint8_t*>(base) + l.offset + values * sizeof(std::uint16_t); };
-    const auto shrink = [&](const std::optional<Site>& s) { return s ? ops::LoraShrinkWeight{at(s->a), s->rows, s->k, {}} : ops::LoraShrinkWeight{}; };
+    const auto shrink = [&](const std::optional<Site>& s) { return s ? ops::LoraShrinkWeight{at(s->a), s->rows, s->k, {}, s->always} : ops::LoraShrinkWeight{}; };
     const auto addend = [&](const std::optional<Parent>& p, const std::optional<Site>& s) {
         ops::LoraAddend out;
         if (!p) { return out; }

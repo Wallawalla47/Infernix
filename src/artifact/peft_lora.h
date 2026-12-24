@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,6 +30,8 @@ struct PeftLoraModule {
     std::uint64_t out   = 0; // B's rows
     double alpha        = 0; // as configured (reported only; it may lie outside FP32's range where scale does not)
     float scale         = 0; // alpha / rank, or alpha / sqrt(rank) with rsLoRA (PEFT's `scaling`)
+    // Of two adapters joined (the constructor from two): the first ranks, which are the always-on adapter's. 0 otherwise.
+    std::uint32_t always = 0;
 };
 
 // The two factors of a module that PeftLoraModule does not describe (a mixture's routed experts: PeftExperts, artifact/peft_experts.h).
@@ -68,6 +71,13 @@ public:
     // `path`: the adapter's directory, or its .safetensors file (adapter_config.json must lie beside it). A GGUF
     // adapter (llama.cpp's export) is refused by name.
     explicit PeftLoraAdapter(const std::filesystem::path& path, const PeftParts& parts = {});
+    // What a request runs that both adapters apply to: W x + s_a B_a (A_a x) + s_g B_g (A_g x). A projection that both adapt is one module of both ranks, the
+    // always-on adapter's first (PeftLoraModule::always of them) with its own factors and scale, the gated one's B multiplied by s_g / s_a; any other module is
+    // the one adapter's. `key` gives a module path's name in the model, so that two spellings of one projection meet; an always-on module it gives none for is
+    // left out (what that adapter changes in the weights themselves, for every request). Whole weights are left out alike. The routed experts' pairs and the
+    // embeddings are not joined here: ExpertLoraBank and TokenLora read them from always_on() and gated(), and embedding() says only that there is one.
+    PeftLoraAdapter(std::shared_ptr<const PeftLoraAdapter> always_on, std::shared_ptr<const PeftLoraAdapter> gated,
+                    const std::function<std::string(const std::string&)>& key);
     ~PeftLoraAdapter();
     PeftLoraAdapter(const PeftLoraAdapter&)            = delete;
     PeftLoraAdapter& operator=(const PeftLoraAdapter&) = delete;
@@ -98,6 +108,9 @@ public:
     // The stored element type of the factors ("F32", "BF16" or "F16"; one type for every factor).
     // The factors' stored type, or each of them ("BF16 and F32").
     [[nodiscard]] const std::string& dtype() const noexcept { return dtype_; }
+    // The two adapters this one joins; null for one read from a file.
+    [[nodiscard]] const std::shared_ptr<const PeftLoraAdapter>& always_on() const noexcept { return always_on_; }
+    [[nodiscard]] const std::shared_ptr<const PeftLoraAdapter>& gated() const noexcept { return gated_; }
 
 private:
     std::filesystem::path config_path_;
@@ -115,6 +128,7 @@ private:
     std::string base_model_, peft_version_, dtype_;
     bool rslora_                = false;
     std::int64_t weights_mtime_ = 0;
+    std::shared_ptr<const PeftLoraAdapter> always_on_, gated_;
 };
 
 } // namespace infernix::artifact

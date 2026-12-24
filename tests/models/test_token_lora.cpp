@@ -6,12 +6,15 @@
 // 2. The embedding: row' = bf16(row + s B A[:, token]), the token's own column of A.
 // 3. Under a lane mask only the columns of an enabled lane change, a lane holding `width` columns; the others keep their bits.
 // 4. Another model's head or embedding is refused, naming the module.
+// 5. Two adapters joined (models/lora_pair.h): a column of an enabled lane has the terms of both, within the same bounds, and every other column the always-on
+//    adapter's, bit for bit those of a call with that adapter alone.
 //
 // Criterion: the term's error is that of U's rounding to BF16 (2^-8 of each |A x|, the head's only) and of the FP32 sums; the output adds its own rounding.
 
 #include "artifact/safetensors_writer.h"
 #include "artifact/schema.h"
 #include "core/device.h"
+#include "models/lora_pair.h"
 #include "models/token_lora.h"
 #include "ops/common/canonical_math.h"
 
@@ -176,6 +179,86 @@ void embedding(const models::EmbeddingLora& terms, const Adapter& adapter, std::
     }
 }
 
+// Both parts of a call over `columns` columns on fixed inputs: FP32 logits, then embedding rows.
+struct Outputs {
+    std::vector<float> logits;
+    std::vector<std::uint16_t> rows;
+};
+
+Outputs both_parts(const models::HeadLora& h, models::EmbeddingLora e, const std::vector<std::uint16_t>& x, const std::vector<float>& y, const std::vector<std::int32_t>& ids,
+                   const std::vector<std::uint16_t>& rows, const ops::LoraLaneMask& lanes) {
+    const auto columns = static_cast<std::int32_t>(ids.size());
+    DeviceBuffer dx(x.size() * 2), dy(y.size() * 4), di(ids.size() * 4), dr(rows.size() * 2), scratch(models::token_lora_workspace_bytes(std::max({h.rank, e.rank, e.always.rank}), columns));
+    dx.copy_from_host(x.data(), dx.bytes, 0), dy.copy_from_host(y.data(), dy.bytes, 0), di.copy_from_host(ids.data(), di.bytes, 0), dr.copy_from_host(rows.data(), dr.bytes, 0);
+    WorkspaceArena arena(DeviceSpan{scratch.p, scratch.bytes});
+    Tensor logits(dy.p, DType::FP32, {static_cast<std::int32_t>(kVocabulary), columns}), out(dr.p, DType::BF16, {static_cast<std::int32_t>(kWidth), columns});
+    models::add_head_lora(h, Tensor(dx.p, DType::BF16, {static_cast<std::int32_t>(kWidth), columns}), logits, arena, nullptr, lanes);
+    e.lanes = lanes;
+    models::add_embedding_lora(e, Tensor(di.p, DType::I32, {columns}), out, arena, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    return {read<float>(dy, y.size()), read<std::uint16_t>(dr, rows.size())};
+}
+
+void pair(std::mt19937& rng) {
+    constexpr int kColumns = 6;
+    const sw::TempDir first("token_lora_always"), second("token_lora_gated");
+    const Adapter factors[2] = {write_adapter(first.path, rng, kVocabulary), write_adapter(second.path, rng, kVocabulary)};
+    const auto open   = [](const sw::TempDir& dir) { return std::make_shared<const artifact::PeftLoraAdapter>(dir.path, artifact::PeftParts{.embedding = true}); };
+    const auto always = open(first);
+    const auto joined = models::join_adapters(always, open(second), models::lora_module_key);
+    const models::TokenLora one(*always, 0, kVocabulary, kWidth), two(*joined, 0, kVocabulary, kWidth);
+    DeviceBuffer d1(one.bytes()), d2(two.bytes());
+    one.upload([&](std::uint64_t at, const void* data, std::size_t bytes) { d1.copy_from_host(data, bytes, at); });
+    two.upload([&](std::uint64_t at, const void* data, std::size_t bytes) { d2.copy_from_host(data, bytes, at); });
+    std::vector<std::uint16_t> x(kWidth * kColumns), rows(kWidth * kColumns);
+    for (auto* v : {&x, &rows}) {
+        for (auto& h : *v) { h = ops::canon::f32_to_bf16_rn(std::normal_distribution<float>()(rng)); }
+    }
+    const std::vector<float> y = random_values(rng, kVocabulary * kColumns, 3.0F);
+    std::vector<std::int32_t> ids(kColumns);
+    for (auto& id : ids) { id = std::uniform_int_distribution<std::int32_t>(0, kVocabulary - 1)(rng); }
+    const Lanes lanes(kColumns, 1);
+    const Outputs alone = both_parts(one.head(d1.p), one.embedding(d1.p), x, y, ids, rows, {}), got = both_parts(two.head(d2.p), two.embedding(d2.p), x, y, ids, rows, lanes.mask);
+    const double head_scale = static_cast<double>(kAlpha) / kHeadRank, embedding_scale = static_cast<double>(kAlpha) / kEmbeddingRank;
+    for (int c = 0; c < kColumns; ++c) {
+        const std::size_t at = static_cast<std::size_t>(c) * kVocabulary, row = static_cast<std::size_t>(c) * kWidth;
+        if (!lanes.on(c)) {
+            require(std::memcmp(&got.logits[at], &alone.logits[at], kVocabulary * 4) == 0, "the pair's head: a column left out lacks the always-on adapter's bits");
+            require(std::memcmp(&got.rows[row], &alone.rows[row], kWidth * 2) == 0, "the pair's embedding: a column left out lacks the always-on adapter's bits");
+            continue;
+        }
+        std::vector<double> want(kVocabulary, 0.0), error(kVocabulary, 0.0);
+        for (const Adapter& f : factors) {
+            for (std::uint32_t j = 0; j < kHeadRank; ++j) {
+                double u = 0, size = 0;
+                for (std::size_t k = 0; k < kWidth; ++k) {
+                    const double p = rounded(f.head_a[j * kWidth + k]) * value(x[row + k]);
+                    u += p, size += std::abs(p);
+                }
+                for (std::size_t n = 0; n < kVocabulary; ++n) {
+                    const double b = rounded(f.head_b[n * kHeadRank + j]);
+                    want[n] += b * u, error[n] += std::abs(b) * (std::ldexp(std::abs(u), -8) + std::ldexp(size, -20));
+                }
+            }
+        }
+        for (std::size_t n = 0; n < kVocabulary; ++n) {
+            const double sum = static_cast<double>(y[at + n]) + head_scale * want[n], bound = head_scale * error[n] + std::ldexp(std::abs(sum) + std::abs(y[at + n]), -21);
+            require(std::abs(static_cast<double>(got.logits[at + n]) - sum) <= bound, "the pair's head: row " + std::to_string(n) + " of a selected column");
+        }
+        for (std::size_t n = 0; n < kWidth; ++n) {
+            double sum = 0, size = std::abs(value(rows[row + n]));
+            for (const Adapter& f : factors) {
+                for (std::uint32_t j = 0; j < kEmbeddingRank; ++j) {
+                    const double p = embedding_scale * rounded(f.embedding_b[n * kEmbeddingRank + j]) * rounded(f.embedding_a[j * kVocabulary + static_cast<std::size_t>(ids[static_cast<std::size_t>(c)])]);
+                    sum += p, size += std::abs(p);
+                }
+            }
+            sum += value(rows[row + n]);
+            require(std::abs(value(got.rows[row + n]) - sum) <= std::ldexp(size, -7), "the pair's embedding: row " + std::to_string(n) + " of a selected column"); // two roundings
+        }
+    }
+}
+
 void refuses(const std::string& needle, std::uint64_t vocabulary, std::uint64_t width, const artifact::PeftLoraAdapter& adapter, std::optional<std::size_t> head) {
     try {
         (void)models::TokenLora(adapter, head, vocabulary, width);
@@ -214,6 +297,7 @@ int main() {
             refuses("embed_tokens", kVocabulary, kWidth + 256, adapter, std::nullopt);
             refuses("lm_head", kPadded + 1, kWidth, adapter, 0);
         }
+        pair(rng);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << "\n";
         return 1;

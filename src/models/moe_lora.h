@@ -48,6 +48,7 @@ private:
     struct Site {
         std::size_t a = 0;
         std::int32_t rows = 0, k = 0, rank = 0;
+        ops::LoraAlwaysRows always{};
     };
     struct Layer {
         std::vector<std::uint16_t> data;

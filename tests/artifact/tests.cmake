@@ -20,6 +20,11 @@ infernix_add_test(infernix_expert_lora_bank_test CPU
   SOURCES "${PROJECT_SOURCE_DIR}/tests/models/test_expert_lora_bank.cpp"
   LIBRARIES infernix_model_loading infernix::json)
 
+# --lora beside --dynamic-lora: the two adapters as a selected request runs them (models/lora_pair.h).
+infernix_add_test(infernix_lora_pair_test CPU
+  SOURCES "${PROJECT_SOURCE_DIR}/tests/models/test_lora_pair.cpp"
+  LIBRARIES infernix_model_loading infernix::json)
+
 # The ablation sidecar reader (--ablate, docs/ablate.md) on synthetic sidecars: every refusal names its cause.
 infernix_add_test(infernix_artifact_ablate_sidecar_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ablate_sidecar.cpp"

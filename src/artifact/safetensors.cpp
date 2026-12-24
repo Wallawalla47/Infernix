@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 
 namespace infernix::artifact {
@@ -147,9 +148,18 @@ SafetensorsFile::SafetensorsFile(const std::filesystem::path& path)
     }
 }
 
+SafetensorsFile::SafetensorsFile(std::filesystem::path path, std::map<std::string, Computed> tensors) : path_(std::move(path)), computed_(std::move(tensors)) {
+    for (const auto& [name, tensor] : computed_) {
+        SafetensorsTensor& t = tensors_[name];
+        t.dtype              = "F32";
+        t.shape              = tensor.shape;
+        t.bytes              = t.elements() * sizeof(float);
+    }
+}
+
 SafetensorsFile::~SafetensorsFile() = default;
 
-std::uint64_t SafetensorsFile::file_bytes() const noexcept { return file_->bytes(); }
+std::uint64_t SafetensorsFile::file_bytes() const noexcept { return file_ != nullptr ? file_->bytes() : 0; }
 
 const SafetensorsTensor& SafetensorsFile::tensor(const std::string& name) const {
     const auto found = tensors_.find(name);
@@ -161,11 +171,17 @@ void SafetensorsFile::read_into(const SafetensorsTensor& tensor, std::span<std::
     if (destination.size() != tensor.bytes) {
         throw std::invalid_argument("safetensors read: destination size does not match the tensor");
     }
+    if (file_ == nullptr) { throw std::logic_error("safetensors read: a computed tensor has no stored bytes"); }
     file_->read_exact(tensor.offset, destination);
 }
 
 std::vector<float> SafetensorsFile::read_f32(const std::string& name) const {
     const SafetensorsTensor& t = tensor(name);
+    if (const auto own = computed_.find(name); own != computed_.end()) {
+        std::vector<float> values = own->second.values();
+        if (values.size() != t.elements()) { throw std::logic_error("safetensors read: a computed tensor's values do not fill its shape"); }
+        return values;
+    }
     std::vector<float> values(static_cast<std::size_t>(t.elements()));
     // An adapter's or a loop's factors are finite numbers: a word with an all-ones exponent (infinity or NaN) would
     // poison every output that reads them while the file reads as loaded (DR RX-943). Tested on the stored words, which

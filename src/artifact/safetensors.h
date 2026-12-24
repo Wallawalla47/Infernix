@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -29,6 +30,13 @@ struct SafetensorsTensor {
 class SafetensorsFile {
 public:
     explicit SafetensorsFile(const std::filesystem::path& path);
+    // Tensors that are computed when they are read (two adapters' factors joined): F32 of the given shapes, by name. `path` names their source in messages;
+    // nothing is stored, so read_into refuses them.
+    struct Computed {
+        std::vector<std::uint64_t> shape;
+        std::function<std::vector<float>()> values;
+    };
+    SafetensorsFile(std::filesystem::path path, std::map<std::string, Computed> tensors);
     ~SafetensorsFile();
     SafetensorsFile(const SafetensorsFile&)            = delete;
     SafetensorsFile& operator=(const SafetensorsFile&) = delete;
@@ -48,6 +56,7 @@ private:
     std::filesystem::path path_;
     std::unique_ptr<InputFile> file_;
     std::map<std::string, SafetensorsTensor> tensors_;
+    std::map<std::string, Computed> computed_;
     std::map<std::string, std::string> metadata_;
 };
 

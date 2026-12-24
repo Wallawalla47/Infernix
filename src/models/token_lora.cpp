@@ -55,48 +55,60 @@ TokenLora::TokenLora(const artifact::PeftLoraAdapter& adapter, std::optional<std
     if (head) {
         const artifact::PeftLoraModule& m = adapter.modules().at(*head);
         shape(m.module, m.in, m.out, width, vocabulary, m.in == width && padded_vocabulary(m.out));
-        head_rank_ = padded(m.module, m.rank), head_ranks_ = m.rank, head_scale_ = m.scale;
+        head_rank_ = padded(m.module, m.rank), head_ranks_ = m.rank, head_scale_ = m.scale, head_always_ = static_cast<std::int32_t>(m.always);
         head_a_    = reserve(static_cast<std::size_t>(head_rank_) * width);
         head_b_    = reserve(static_cast<std::size_t>(up16(vocabulary)) * head_rank_);
         const std::vector<float> a = adapter.file().read_f32(m.a_tensor);
         std::transform(a.begin(), a.end(), data_.begin() + static_cast<std::ptrdiff_t>(head_a_), artifact::peft_factor_to_bf16);
         put_b(head_b_, adapter.file().read_f32(m.b_tensor), vocabulary, m.rank, head_rank_);
     }
-    if (const auto& e = adapter.embedding()) {
+    const auto embed = [&](const artifact::PeftLoraAdapter& of, Embedding& to) {
+        const auto& e = of.embedding();
+        if (!e) { return; }
         if (!e->module.ends_with("embed_tokens") && !e->module.ends_with("tok_embeddings") && !e->module.ends_with("llm.embed")) {
             refuse("it adapts the embedding '" + e->module + "', which is not the token embedding");
         }
         shape(e->module, e->vocabulary, e->width, vocabulary, width, e->width == width && padded_vocabulary(e->vocabulary));
-        embedding_rank_ = padded(e->module, e->rank), embedding_ranks_ = e->rank, embedding_scale_ = e->scale;
-        embedding_a_    = reserve(static_cast<std::size_t>(vocabulary) * embedding_rank_);
-        embedding_b_    = reserve(static_cast<std::size_t>(up16(width)) * embedding_rank_);
-        const std::vector<float> a = adapter.file().read_f32(e->a_tensor); // [rank, vocabulary]: a token's ranks stand together here
+        to.rank = padded(e->module, e->rank), to.ranks = e->rank, to.scale = e->scale;
+        to.a    = reserve(static_cast<std::size_t>(vocabulary) * to.rank);
+        to.b    = reserve(static_cast<std::size_t>(up16(width)) * to.rank);
+        const std::vector<float> a = of.file().read_f32(e->a_tensor); // [rank, vocabulary]: a token's ranks stand together here
         for (std::uint64_t t = 0; t < vocabulary; ++t) {
-            for (std::uint32_t j = 0; j < e->rank; ++j) { data_[embedding_a_ + t * static_cast<std::size_t>(embedding_rank_) + j] = artifact::peft_factor_to_bf16(a[j * e->vocabulary + t]); }
+            for (std::uint32_t j = 0; j < e->rank; ++j) { data_[to.a + t * static_cast<std::size_t>(to.rank) + j] = artifact::peft_factor_to_bf16(a[j * e->vocabulary + t]); }
         }
-        put_b(embedding_b_, adapter.file().read_f32(e->b_tensor), width, e->rank, embedding_rank_);
+        put_b(to.b, of.file().read_f32(e->b_tensor), width, e->rank, to.rank);
+    };
+    if (adapter.gated() != nullptr) {
+        embed(*adapter.always_on(), embedding_always_);
+        embed(*adapter.gated(), embedding_);
+    } else {
+        embed(adapter, embedding_);
     }
 }
 
 HeadLora TokenLora::head(const void* base) const {
     if (!adapts_head()) { return {}; }
     const auto* at = static_cast<const std::uint16_t*>(base);
-    return {.a = {at + head_a_, head_rank_, width_, {}}, .b = at + head_b_, .rows = vocabulary_, .rank = head_rank_, .scale = head_scale_};
+    return {.a = {at + head_a_, head_rank_, width_, {}, {0, {head_always_}}}, .b = at + head_b_, .rows = vocabulary_, .rank = head_rank_, .scale = head_scale_};
 }
 
 EmbeddingLora TokenLora::embedding(const void* base) const {
     if (!adapts_embedding()) { return {}; }
     const auto* at = static_cast<const std::uint16_t*>(base);
-    return {.a = bf16_table(at + embedding_a_, vocabulary_, embedding_rank_), .b = at + embedding_b_, .width = width_, .rank = embedding_rank_,
-            .scale = embedding_scale_};
+    EmbeddingLora out{.width = width_};
+    if (embedding_.rank > 0) {
+        out.a = bf16_table(at + embedding_.a, vocabulary_, embedding_.rank), out.b = at + embedding_.b, out.rank = embedding_.rank, out.scale = embedding_.scale;
+    }
+    if (const Embedding& e = embedding_always_; e.rank > 0) { out.always = {bf16_table(at + e.a, vocabulary_, e.rank), at + e.b, e.rank, e.scale}; }
+    return out;
 }
 
-std::size_t TokenLora::workspace_bytes(std::int32_t columns) const { return token_lora_workspace_bytes(std::max(head_rank_, embedding_rank_), columns); }
+std::size_t TokenLora::workspace_bytes(std::int32_t columns) const { return token_lora_workspace_bytes(std::max({head_rank_, embedding_.rank, embedding_always_.rank}), columns); }
 
 std::string TokenLora::describe() const {
     std::string out;
     if (adapts_head()) { out = "output head, rank " + std::to_string(head_ranks_); }
-    if (adapts_embedding()) { out += (out.empty() ? "" : "; ") + std::string("token embedding, rank ") + std::to_string(embedding_ranks_); }
+    if (adapts_embedding()) { out += (out.empty() ? "" : "; ") + std::string("token embedding, rank ") + std::to_string(embedding_.ranks + embedding_always_.ranks); }
     return out;
 }
 
@@ -149,18 +161,21 @@ void add_embedding_lora(const EmbeddingLora& e, const Tensor& ids, Tensor& rows,
     if (!e.present()) { return; }
     const auto columns = static_cast<std::int32_t>(ids.numel());
     if (rows.dtype != DType::BF16 || rows.ne[0] != e.width || rows.ne[1] != columns) { throw std::logic_error("the embedding's LoRA term: rows of another shape"); }
-    auto scope = workspace.scope();
-    Tensor u   = workspace.alloc(DType::BF16, {e.rank, columns});
-    ops::embedding(ids.view({columns}), e.a, u, stream); // the token's ranks, bit for bit
-    ops::LoraTermArgs args{};
-    args.columns = columns, args.rank = e.rank;
-    args.targets[0] = {.b = e.b, .u = static_cast<const std::uint16_t*>(u.data), .y = rows.data, .rows = e.width, .y_stride = static_cast<std::int32_t>(rows.nb[1] / 2), .scale = e.scale,
-                       .u_stride = e.rank};
-    args.count = 1;
-    if (e.lanes.enabled != nullptr) {
-        args.enabled = e.lanes.enabled, args.slots = e.lanes.slots, args.width = std::max(e.lanes.width, 1);
-    }
-    ops::lora_term_add(args, stream);
+    const auto add = [&](const Weight& a, const std::uint16_t* b, std::int32_t rank, float scale, const ops::LoraLaneMask& lanes) {
+        if (b == nullptr) { return; }
+        auto scope = workspace.scope();
+        Tensor u   = workspace.alloc(DType::BF16, {rank, columns});
+        ops::embedding(ids.view({columns}), a, u, stream); // the token's ranks, bit for bit
+        ops::LoraTermArgs args{};
+        args.columns = columns, args.rank = rank;
+        args.targets[0] = {.b = b, .u = static_cast<const std::uint16_t*>(u.data), .y = rows.data, .rows = e.width, .y_stride = static_cast<std::int32_t>(rows.nb[1] / 2), .scale = scale,
+                           .u_stride = rank};
+        args.count = 1;
+        if (lanes.enabled != nullptr) { args.enabled = lanes.enabled, args.slots = lanes.slots, args.width = std::max(lanes.width, 1); }
+        ops::lora_term_add(args, stream);
+    };
+    add(e.always.a, e.always.b, e.always.rank, e.always.scale, {});
+    add(e.a, e.b, e.rank, e.scale, e.lanes);
 }
 
 } // namespace infernix::models

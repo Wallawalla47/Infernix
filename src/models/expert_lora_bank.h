@@ -29,7 +29,8 @@ public:
     // Reads, scales and rounds every expert factor of the adapter. `layer_of` gives a module path's stored layer (it throws for a path the model does not have);
     // a layer's modules must adapt different rows. Factors every expert has in common are stored once, also those that are one direction times a number of the
     // expert's own (what a refusal direction gives), the number then in the other factor. The adapter's refusals are ArtifactErrors that name it. `shared`: each
-    // layer's modules of a shared expert in the bank (empty: none), their shapes checked.
+    // layer's modules of a shared expert in the bank (empty: none), their shapes checked. Of a joined adapter (PeftLoraAdapter::always_on) each adapter's factors are
+    // brought into this form alone, so the always-on one's keep the values they have without the other, and stand first (ops::ExpertLoraFactors::Rows::always).
     ExpertLoraBank(std::shared_ptr<const artifact::PeftLoraAdapter> adapter, const artifact::ExpertGeometry& geometry, std::size_t layers,
                    const std::function<std::size_t(const std::string&)>& layer_of, std::span<const SharedExpertModules> shared = {});
 
@@ -58,11 +59,12 @@ private:
         std::size_t at = 0; // values from the layer's start
         std::int32_t first = 0, rank = 0;
         bool shared = false;
+        std::int32_t always = 0;
     };
     struct Factors {
         std::optional<Rows> gate, up;
         std::size_t in_a = 0, down_a = 0, down_b = 0;
-        std::int32_t in_rank = 0, down_rank = 0;
+        std::int32_t in_rank = 0, down_rank = 0, down_always = 0;
         bool in_shared = false, down_a_shared = false, down_b_shared = false;
     };
     struct Layer {
@@ -78,7 +80,7 @@ private:
     std::uint64_t bytes_ = 0;
     bool gated_ = true, gate_up_ = false, down_ = false, shared_ = false;
     int max_rank_ = 0;
-    std::string order_; // how a fused lora_B was read, empty without one
+    std::string order_; // how a fused lora_B was read, empty without one (a joined adapter: the gated one's)
 };
 
 } // namespace infernix::models

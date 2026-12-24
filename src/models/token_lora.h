@@ -33,19 +33,27 @@ struct HeadLora {
 };
 
 struct EmbeddingLora {
+    // The term of an always-on adapter beside a gated one: every column takes it, before the gated adapter's own (which may be absent).
+    struct Always {
+        Weight a{};
+        const std::uint16_t* b = nullptr;
+        std::int32_t rank      = 0;
+        float scale            = 0;
+    } always;
     Weight a{};                       // BF16 [vocabulary, rank]: a token's row
     const std::uint16_t* b = nullptr; // BF16 [width rounded up to 16][rank]
     std::int32_t width = 0, rank = 0;
     float scale = 0;
     ops::LoraLaneMask lanes{};        // --dynamic-lora: the columns that take the term (none named: all)
 
-    [[nodiscard]] bool present() const noexcept { return b != nullptr; }
+    [[nodiscard]] bool present() const noexcept { return b != nullptr || always.b != nullptr; }
 };
 
 class TokenLora {
 public:
     // `head`: the adapter's module on the output head, if any; its embedding from adapter.embedding(). `vocabulary` and `width` are the model's: an adapter for
-    // another base model is refused (artifact::ArtifactError), naming the module. A checkpoint may pad its vocabulary: the rows past the model's are left out.
+    // another base model is refused (artifact::ArtifactError), naming the module. A checkpoint may pad its vocabulary: the rows past the model's are left out. Of a
+    // joined adapter (PeftLoraAdapter::always_on) the head holds both adapters' ranks and the embedding a term of each.
     TokenLora(const artifact::PeftLoraAdapter& adapter, std::optional<std::size_t> head, std::uint64_t vocabulary, std::uint64_t width);
 
     // The adapter's module on the output head: Hugging Face's lm_head, or a checkpoint's own name.
@@ -53,7 +61,7 @@ public:
 
     [[nodiscard]] bool empty() const noexcept { return data_.empty(); }
     [[nodiscard]] bool adapts_head() const noexcept { return head_rank_ > 0; }
-    [[nodiscard]] bool adapts_embedding() const noexcept { return embedding_rank_ > 0; }
+    [[nodiscard]] bool adapts_embedding() const noexcept { return embedding_.rank > 0 || embedding_always_.rank > 0; }
     [[nodiscard]] std::uint64_t bytes() const noexcept { return data_.size() * sizeof(std::uint16_t); } // of a device copy
     void upload(const std::function<void(std::uint64_t, const void*, std::size_t)>& write) const { if (!empty()) { write(0, data_.data(), bytes()); } }
     [[nodiscard]] HeadLora head(const void* base) const;
@@ -64,11 +72,18 @@ public:
 
 private:
     std::vector<std::uint16_t> data_;
-    std::size_t head_a_ = 0, head_b_ = 0, embedding_a_ = 0, embedding_b_ = 0; // values
-    std::int32_t head_rank_ = 0, embedding_rank_ = 0;                          // padded
+    struct Embedding {
+        std::size_t a = 0, b = 0; // values
+        std::int32_t rank   = 0;  // padded
+        std::uint32_t ranks = 0;  // the adapter's
+        float scale         = 0;
+    };
+    std::size_t head_a_ = 0, head_b_ = 0; // values
+    std::int32_t head_rank_ = 0, head_always_ = 0; // padded; of them an always-on adapter's
     std::int32_t vocabulary_ = 0, width_ = 0;
-    std::uint32_t head_ranks_ = 0, embedding_ranks_ = 0;                       // the adapter's
-    float head_scale_ = 0, embedding_scale_ = 0;
+    std::uint32_t head_ranks_ = 0; // the adapter's
+    float head_scale_ = 0;
+    Embedding embedding_, embedding_always_;
 };
 
 // BF16 rows [rows, width] as an embedding table.
