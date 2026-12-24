@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Boxes,
   CloudDownload,
@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   FileInput,
+  FolderMinus,
   FolderOpen,
   FolderPlus,
   HardDrive,
@@ -518,7 +519,7 @@ function modelNames(library: Library, keys: readonly string[]): string {
 }
 
 /** Library bytes, other used space and free space on a folder's drive. */
-function FolderCard({ dir }: { dir: ModelDir }) {
+function FolderStats({ dir }: { dir: ModelDir }) {
   const known = dir.total_bytes !== null && dir.free_bytes !== null && dir.total_bytes > 0;
   const total = dir.total_bytes ?? 0;
   const free = dir.free_bytes ?? 0;
@@ -527,70 +528,126 @@ function FolderCard({ dir }: { dir: ModelDir }) {
   const pct = (bytes: number) => (known ? `${Math.max(0, Math.min(100, (bytes / total) * 100))}%` : "0%");
   const other = known ? Math.max(0, total - free - dir.library_bytes) : 0;
   return (
-    <Card className="gap-2 py-3">
+    <>
+      <div className="text-xs text-muted-foreground">
+        {dir.exists
+          ? `${dir.models} model${dir.models === 1 ? "" : "s"} · ${dir.drafters} drafter${dir.drafters === 1 ? "" : "s"} · ${dir.ngram_volumes} n-gram volume${dir.ngram_volumes === 1 ? "" : "s"}`
+          : "Folder not found"}
+        {dir.error ? <span className="text-critical"> · {dir.error}</span> : null}
+      </div>
+      {known ? (
+        <>
+          <div
+            className="flex h-2 w-full overflow-hidden rounded-full bg-muted"
+            role="img"
+            aria-label={`${formatBytes(dir.library_bytes)} in the library, ${formatBytes(other)} other files, ${formatBytes(free)} free of ${formatBytes(total)}`}
+          >
+            <div className="h-full bg-primary" style={{ width: pct(dir.library_bytes) }} />
+            <div className="h-full bg-muted-foreground/35" style={{ width: pct(other) }} />
+          </div>
+          <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5 text-xs">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="size-2 rounded-sm bg-primary" />
+              <span className="font-medium tabular-nums">{formatBytes(dir.library_bytes)}</span>
+              <span className="text-muted-foreground">in the library</span>
+            </span>
+            <span
+              className={cn(
+                "tabular-nums",
+                tone === "critical" ? "font-medium text-critical" : tone === "warning" ? "font-medium text-warning" : "text-muted-foreground",
+              )}
+            >
+              {formatBytes(free)} free of {formatBytes(total)}
+            </span>
+          </div>
+        </>
+      ) : (
+        <div className="text-xs text-muted-foreground">
+          <span className="font-medium text-foreground tabular-nums">{formatBytes(dir.library_bytes)}</span> in the library ·
+          drive space unknown
+        </div>
+      )}
+    </>
+  );
+}
+
+function FolderCard({ path, dir }: { path: string; dir: ModelDir | undefined }) {
+  const queryClient = useQueryClient();
+  const remove = useMutation({
+    mutationFn: api.removeDir,
+    onSuccess: (_, removedPath) => {
+      toast.success(`Removed ${removedPath} from the search list. Files are untouched.`);
+      void queryClient.invalidateQueries({ queryKey: ["settings"] });
+    },
+  });
+
+  return (
+    <Card className="py-3">
       <CardContent className="flex flex-col gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <HardDrive className="size-4 shrink-0 text-muted-foreground" />
-          <Hint label={dir.path}>
-            <span className="cursor-default truncate font-mono text-xs">{dir.path}</span>
-          </Hint>
+          <span className="min-w-0 flex-1 font-mono text-xs break-all">{path}</span>
+          <Button
+            variant="outline"
+            size="xs"
+            aria-label={`Remove ${path} from the search list`}
+            disabled={remove.isPending}
+            onClick={() => remove.mutate(path)}
+          >
+            <FolderMinus />
+            Remove
+          </Button>
         </div>
-        <div className="text-xs text-muted-foreground">
-          {dir.exists
-            ? `${dir.models} model${dir.models === 1 ? "" : "s"} · ${dir.drafters} drafter${dir.drafters === 1 ? "" : "s"} · ${dir.ngram_volumes} n-gram volume${dir.ngram_volumes === 1 ? "" : "s"}`
-            : "Folder not found"}
-          {dir.error ? <span className="text-critical"> · {dir.error}</span> : null}
-        </div>
-        {known ? (
-          <>
-            <div
-              className="flex h-2 w-full overflow-hidden rounded-full bg-muted"
-              role="img"
-              aria-label={`${formatBytes(dir.library_bytes)} in the library, ${formatBytes(other)} other files, ${formatBytes(free)} free of ${formatBytes(total)}`}
-            >
-              <div className="h-full bg-primary" style={{ width: pct(dir.library_bytes) }} />
-              <div className="h-full bg-muted-foreground/35" style={{ width: pct(other) }} />
-            </div>
-            <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5 text-xs">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="size-2 rounded-sm bg-primary" />
-                <span className="font-medium tabular-nums">{formatBytes(dir.library_bytes)}</span>
-                <span className="text-muted-foreground">in the library</span>
-              </span>
-              <span
-                className={cn(
-                  "tabular-nums",
-                  tone === "critical" ? "font-medium text-critical" : tone === "warning" ? "font-medium text-warning" : "text-muted-foreground",
-                )}
-              >
-                {formatBytes(free)} free of {formatBytes(total)}
-              </span>
-            </div>
-          </>
-        ) : (
-          <div className="text-xs text-muted-foreground">
-            <span className="font-medium text-foreground tabular-nums">{formatBytes(dir.library_bytes)}</span> in the library ·
-            drive space unknown
-          </div>
-        )}
+        {dir ? <FolderStats dir={dir} /> : <p className="text-xs text-muted-foreground">Not scanned yet</p>}
       </CardContent>
     </Card>
   );
 }
 
-function Folders({ library }: { library: Library }) {
-  if (library.dirs.length === 0) return null;
+function Folders({ paths, dirs, actions }: { paths: string[]; dirs: ModelDir[]; actions: ReactNode }) {
+  const { data: settings } = useSettings();
+  const queryClient = useQueryClient();
+  const depth = useMutation({
+    mutationFn: (value: string) => api.saveSettings({ scan_depth: Number(value) }),
+    onSuccess: (saved, value) => {
+      void queryClient.invalidateQueries({ queryKey: ["settings"] });
+      if (saved.scan_depth === Number(value)) toast.success("Scan depth saved");
+      else toast.error(`The launcher kept the scan depth at ${saved.scan_depth}`);
+    },
+  });
+  const scanned = new Map(dirs.map((dir) => [dir.path, dir]));
+
   return (
-    <section className="flex flex-col gap-3">
-      <div>
+    <section aria-label="Model folders" className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-sm font-semibold">Model folders</h2>
-        <p className="text-xs text-muted-foreground">
-          What the library holds in each folder and the space left on its drive. Manage the folders under Settings.
+        {actions}
+        {settings ? (
+          <div className="flex items-center gap-2 text-xs text-muted-foreground sm:ml-auto">
+            Scan depth
+            <Select value={String(settings.scan_depth)} disabled={depth.isPending} onValueChange={(value) => depth.mutate(value)}>
+              <SelectTrigger size="sm" className="w-16 text-foreground" aria-label="Scan depth">
+                <SelectValue>{String(settings.scan_depth)}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {[0, 1, 2, 3, 4, 5, 6].map((level) => (
+                  <SelectItem key={level} value={String(level)}>
+                    {String(level)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        ) : null}
+        <p className="w-full text-xs text-muted-foreground">
+          {paths.length === 0
+            ? "No folders in the search list."
+            : "Removing a folder from the search list leaves its files on disk."}
         </p>
       </div>
       <div className="grid gap-3 md:grid-cols-2 2xl:grid-cols-3">
-        {library.dirs.map((dir) => (
-          <FolderCard key={dir.path} dir={dir} />
+        {paths.map((path) => (
+          <FolderCard key={path} path={path} dir={scanned.get(path)} />
         ))}
       </div>
     </section>
@@ -923,6 +980,7 @@ function matches(model: ModelArtifact, needle: string): boolean {
 
 export function ModelsPage() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { data: library, isLoading } = useLibrary();
   const { data: settings } = useSettings();
   const instance = useLive((live) => live.instance);
@@ -940,7 +998,10 @@ export function ModelsPage() {
   const rescan = useMutation({ mutationFn: api.rescan, onSuccess: () => toast.info("Rescanning the model folders") });
   const addDir = useMutation({
     mutationFn: (path: string) => api.addDir(path),
-    onSuccess: (_, path) => toast.success(`Added ${path}; scanning it now`),
+    onSuccess: (_, path) => {
+      toast.success(`Added ${path}. Scanning it now.`);
+      void queryClient.invalidateQueries({ queryKey: ["settings"] });
+    },
   });
 
   const families = useMemo(() => {
@@ -994,6 +1055,20 @@ export function ModelsPage() {
   const total = library?.models.length ?? 0;
   const configCount = library?.models.reduce((count, model) => count + model.configs.length, 0) ?? 0;
   const defaultId = settings?.default_model ?? null;
+  // A slow or unreachable drive can hold up a scan. The saved paths are editable immediately.
+  const paths = settings?.model_dirs ?? library?.dirs.map((dir) => dir.path) ?? [];
+  const folderActions = (
+    <>
+      <Button variant="outline" size="sm" onClick={() => setPicker(true)}>
+        <FolderPlus />
+        Add folder
+      </Button>
+      <Button variant="outline" size="sm" disabled={rescan.isPending || library?.scanning} onClick={() => rescan.mutate()}>
+        <RefreshCw className={cn(library?.scanning && "animate-spin")} />
+        {library?.scanning ? "Scanning…" : "Rescan"}
+      </Button>
+    </>
+  );
 
   return (
     <div className="flex flex-col gap-5">
@@ -1001,19 +1076,12 @@ export function ModelsPage() {
         title="Models"
         description={
           library
-            ? `${total} model${total === 1 ? "" : "s"} (${configCount} configuration${configCount === 1 ? "" : "s"}), ${library.drafters.length} drafter${library.drafters.length === 1 ? "" : "s"} and ${library.ngram_volumes.length} n-gram volume${library.ngram_volumes.length === 1 ? "" : "s"} in ${library.dirs.length} folder${library.dirs.length === 1 ? "" : "s"}`
+            ? `${total} model${total === 1 ? "" : "s"} (${configCount} configuration${configCount === 1 ? "" : "s"}), ${library.drafters.length} drafter${library.drafters.length === 1 ? "" : "s"} and ${library.ngram_volumes.length} n-gram volume${library.ngram_volumes.length === 1 ? "" : "s"} in ${paths.length} folder${paths.length === 1 ? "" : "s"}`
             : "Artifacts found in your model folders"
         }
         actions={
           <>
-            <Button variant="outline" size="sm" disabled={rescan.isPending || library?.scanning} onClick={() => rescan.mutate()}>
-              <RefreshCw className={cn(library?.scanning && "animate-spin")} />
-              {library?.scanning ? "Scanning…" : "Rescan"}
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => setPicker(true)}>
-              <FolderPlus />
-              Add folder
-            </Button>
+            {folderActions}
             <Button variant="outline" size="sm" onClick={() => setImporting(true)}>
               <FileInput />
               Import launch script
@@ -1096,10 +1164,10 @@ export function ModelsPage() {
       ) : total === 0 ? (
         <EmptyState
           icon={Boxes}
-          title={library && library.dirs.length > 0 ? "No models in your folders yet" : "Add a folder with Infernix models"}
+          title={paths.length > 0 ? "No models in your folders yet" : "Add a folder with Infernix models"}
           description={
-            library && library.dirs.length > 0
-              ? "The launcher looks for .infernix and .ninfer artifacts, DFlash2 drafters and n-gram volumes in the folders listed under Settings. Download a model, or add the folder that holds yours."
+            paths.length > 0
+              ? "The launcher looks for .infernix and .ninfer artifacts, DFlash2 drafters and n-gram volumes in the folders below. Download a model, or add the folder that holds yours."
               : "Point the launcher at the folders that hold .infernix or .ninfer artifacts, or download a supported model from Hugging Face."
           }
           actions={
@@ -1141,7 +1209,7 @@ export function ModelsPage() {
         <ConfigTable models={models} instance={instance} defaultId={defaultId} actions={actions} />
       )}
 
-      {library ? <Folders library={library} /> : null}
+      {settings || library ? <Folders paths={paths} dirs={library?.dirs ?? []} actions={folderActions} /> : null}
       {library ? <Companions library={library} actions={actions} /> : null}
 
       <PathPicker

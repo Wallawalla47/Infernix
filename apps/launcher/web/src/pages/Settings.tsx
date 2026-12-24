@@ -6,12 +6,10 @@ import {
   CircleX,
   Download,
   FolderOpen,
-  FolderPlus,
   Info,
   Monitor,
   Moon,
   Palette,
-  RefreshCw,
   RotateCcw,
   RotateCw,
   Save,
@@ -20,7 +18,6 @@ import {
   ShieldCheck,
   Sun,
   Terminal,
-  Trash2,
   TriangleAlert,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -213,7 +210,6 @@ export function SettingsPage() {
   const serveOptions = useServeOptions();
   const { theme, setTheme } = useTheme();
   const cards = useRef<HTMLDivElement>(null);
-  const [folderPicker, setFolderPicker] = useState(false);
   const [downloadPicker, setDownloadPicker] = useState(false);
   const [logPicker, setLogPicker] = useState(false);
   const openLogFolder = useOpenLogFolder();
@@ -232,22 +228,6 @@ export function SettingsPage() {
       else toast.success("Saved");
     },
   });
-  const addDir = useMutation({
-    mutationFn: (path: string) => api.addDir(path),
-    onSuccess: (_, path) => {
-      toast.success(`Added ${path}; scanning it now`);
-      void queryClient.invalidateQueries({ queryKey: ["settings"] });
-    },
-  });
-  const removeDir = useMutation({
-    mutationFn: (path: string) => api.removeDir(path),
-    onSuccess: (_, path) => {
-      toast.success(`Removed ${path} (its files are untouched)`);
-      void queryClient.invalidateQueries({ queryKey: ["settings"] });
-    },
-  });
-  const rescan = useMutation({ mutationFn: api.rescan, onSuccess: () => toast.info("Rescanning the model folders") });
-
   if (isLoading || !settings) {
     return (
       <div className="flex flex-col gap-4">
@@ -266,7 +246,6 @@ export function SettingsPage() {
     if (refusedNumbers(value, next).length > 0) throw new Error("not accepted");
     return next;
   };
-  const dirInfo = (path: string) => library?.dirs.find((dir) => dir.path === path) ?? null;
   const system = state?.system ?? null;
   const logs = state?.logs ?? null;
   const watching = settings.watchdog;
@@ -288,84 +267,6 @@ export function SettingsPage() {
       ) : null}
 
       <div ref={cards} className="grid gap-5 xl:grid-cols-2">
-        <Card className="gap-2 xl:col-span-2">
-          <CardHeader>
-            <CardTitle>
-              <SectionCardTitle icon={FolderOpen}>Model folders</SectionCardTitle>
-            </CardTitle>
-            <CardDescription>
-              Scanned for .infernix and .ninfer models, DFlash2 drafters and n-gram volumes, including subfolders.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-3">
-            {settings.model_dirs.length === 0 ? (
-              <div className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
-                No folders yet. Add the folders that hold your artifacts, or download a model from Discover.
-              </div>
-            ) : (
-              <ul className="divide-y rounded-lg border">
-                {settings.model_dirs.map((path) => {
-                  const info = dirInfo(path);
-                  return (
-                    <li key={path} className="flex flex-wrap items-center gap-3 px-3 py-2.5">
-                      {info && !info.exists ? (
-                        <CircleX className="size-4 shrink-0 text-critical" aria-label="missing" />
-                      ) : (
-                        <CircleCheck className="size-4 shrink-0 text-success" aria-label="found" />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate font-mono text-xs">{path}</div>
-                        <div className="text-xs text-muted-foreground">
-                          {info
-                            ? info.exists
-                              ? `${info.models} model${info.models === 1 ? "" : "s"} · ${info.drafters} drafter${info.drafters === 1 ? "" : "s"} · ${info.ngram_volumes} n-gram volume${info.ngram_volumes === 1 ? "" : "s"}`
-                              : "Folder not found"
-                            : "Not scanned yet"}
-                          {info?.error ? <span className="text-critical"> · {info.error}</span> : null}
-                        </div>
-                      </div>
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        aria-label={`Remove ${path}`}
-                        disabled={removeDir.isPending}
-                        onClick={() => removeDir.mutate(path)}
-                      >
-                        <Trash2 />
-                      </Button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-            <div className="flex flex-wrap items-center gap-2">
-              <Button variant="outline" size="sm" onClick={() => setFolderPicker(true)}>
-                <FolderPlus />
-                Add folder
-              </Button>
-              <Button variant="outline" size="sm" disabled={rescan.isPending || library?.scanning} onClick={() => rescan.mutate()}>
-                <RefreshCw className={library?.scanning ? "animate-spin" : undefined} />
-                Rescan
-              </Button>
-              <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-                Scan depth
-                <CommitInput
-                  type="number"
-                  className="h-8 w-16"
-                  value={String(settings.scan_depth)}
-                  min={0}
-                  max={6}
-                  ariaLabel="Scan depth"
-                  onCommit={(text) => {
-                    const next = Number(text);
-                    return Number.isInteger(next) && next >= 0 ? commitPatch({ scan_depth: next }) : false;
-                  }}
-                />
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
         <Card className="gap-1">
           <CardHeader>
             <CardTitle>
@@ -923,13 +824,6 @@ export function SettingsPage() {
         </Card>
       </div>
 
-      <PathPicker
-        open={folderPicker}
-        onOpenChange={setFolderPicker}
-        title="Add a model folder"
-        confirmLabel="Add this folder"
-        onSelect={(path) => addDir.mutate(path)}
-      />
       <PathPicker
         open={downloadPicker}
         onOpenChange={setDownloadPicker}

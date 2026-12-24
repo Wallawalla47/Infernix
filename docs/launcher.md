@@ -182,8 +182,12 @@ on the launcher's own port or while a model of its own is loaded or loading.
 
 ## Model folders and detection
 
-Add folders under **Settings → Model folders** (or **Models → Add folder**). Each is scanned two
-folder levels deep, reading file headers only:
+On **Models**, choose **Add folder** at the top or under **Model folders**. Choose **Remove**
+beside a folder to take it off the search list, even if the folder is missing or unreachable.
+This leaves the folder and its files on disk.
+
+Under **Model folders**, **Scan depth** sets how many levels of subfolders to search in every
+folder (0 to 6, default 2). Choose **Rescan** to check again. The launcher reads file headers only:
 
 - **Models**: `.infernix` and `.ninfer` v3 artifacts with a text component, recognised by family
   (Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.6-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B). The first part of
