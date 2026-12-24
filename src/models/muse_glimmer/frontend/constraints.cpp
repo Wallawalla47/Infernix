@@ -1,5 +1,6 @@
 #include "models/muse_glimmer/frontend/constraints.h"
 
+#include "models/tool_parameter_types.h"
 #include "text/json_schema.h"
 #include "text/open_tool_name.h"
 #include "text/tokenizer.h"
@@ -23,11 +24,21 @@ using Json = nlohmann::ordered_json;
 
 std::vector<TokenId> markers() { return {kMessageStart, kMessageBody, kEndMessage}; }
 
-// A call's parameter lines: the strict tool's schema (its root an object), or any.
+// A call's parameter lines: the strict tool's schema (its root an object), or any. A value is bare text, so the call's reader could not
+// tell a string that a pattern or a length limits from another value beside it, and would break the schema: such a tool is refused.
 xgrammar::Grammar parameters(const DeclaredTool& tool) {
     return tool_grammar(tool.name, tool.declaration_index, [&](const std::string& pointer) {
         std::string schema = R"({"type":"object"})";
-        if (tool.strict) { schema = strict_tool_schema(tool.name, tool.parameters.empty() ? schema : tool.parameters, pointer); }
+        if (tool.strict) {
+            schema = strict_tool_schema(tool.name, tool.parameters.empty() ? schema : tool.parameters, pointer);
+            const ToolParameterTypes declared(tool.parameters);
+            for (const auto& [name, types] : declared.all()) {
+                if (types.mixes_strings() && !types.listed && types.limited) {
+                    refuse_tools("strict tool '" + tool.name + "' parameter '" + name +
+                                     "' mixes strings that a pattern or a length limits with other value types", pointer);
+                }
+            }
+        }
         return xgrammar::JSONSchemaToGrammar(schema, false, std::nullopt, std::pair<std::string, std::string>{", ", ": "}, false,
                                              std::nullopt, false, xgrammar::JSONFormat::kAtemXML);
     });

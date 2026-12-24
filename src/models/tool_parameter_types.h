@@ -4,9 +4,11 @@
 // say whether it is a number. Used by Inkling 2's XML notation and Muse Glimmer's tags; the Qwen frontend reads its tools' types by the
 // same rules (qwen3_5/frontend/tool_contract.cpp).
 
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
+#include <vector>
 
 namespace infernix::models {
 
@@ -18,7 +20,13 @@ struct ParameterTypes {
     static constexpr unsigned kAny     = 255;
     unsigned bits = kAny; // `number` admits the integers too
     bool known    = false;
+    // The strings among them: these alone where `const` or `enum` lists them, else those that a pattern or a length allows (`limited`),
+    // else any.
+    std::optional<std::vector<std::string>> listed;
+    bool limited = false;
 
+    // Whether a text may be a string or a value of another type but null.
+    [[nodiscard]] bool mixes_strings() const { return known && (bits & kString) != 0 && (bits & ~(kString | kNull)) != 0; }
     void narrow(const ParameterTypes& other);
     void widen(const ParameterTypes& other); // known only when both are
 };
@@ -31,9 +39,10 @@ public:
 
     [[nodiscard]] bool declares(const std::string& name) const { return types_.contains(name); }
     [[nodiscard]] ParameterTypes of(const std::string& name) const; // any for a name it does not declare
+    [[nodiscard]] const std::map<std::string, ParameterTypes>& all() const noexcept { return types_; }
 
 private:
-    std::unordered_map<std::string, ParameterTypes> types_;
+    std::map<std::string, ParameterTypes> types_;
 };
 
 } // namespace infernix::models

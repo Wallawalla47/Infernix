@@ -888,6 +888,39 @@ void variant_types(const muse::Frontend& f) {
     require(text("set", "free", "3") == R"({"free":3})" && text("odd", "name", "3") == R"({"name":3})", "a variant that leaves a type open takes JSON");
 }
 
+// What a strict tool returns is what its schema admits, also where a parameter mixes strings with another type.
+void strict_unions(const muse::Frontend& f) {
+    const auto tool = [](const std::string& properties) {
+        return R"({"type":"function","function":{"name":"set","strict":true,"parameters":{"type":"object","properties":{)" + properties +
+               R"(},"additionalProperties":false}}})";
+    };
+    const auto prepared = f.prepare(asked("Go", {tool(
+        R"("width":{"anyOf":[{"type":"string","enum":["auto","7"]},{"type":"integer"}]},"level":{"enum":["off",5,null]},"any":{"type":["string","integer"]},)"
+        R"("short":{"anyOf":[{"type":"string","minLength":1},{"type":"boolean"}]})")}));
+    const auto text = [&](std::string_view name, std::string_view body) {
+        auto session   = f.make_output_session(prepared, {}, {});
+        const auto got = walk(f, session, atem("set", "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(body) + "</atem:parameter>\n") + "<|eot|>");
+        require(got.legal && got.calls.size() == 1, std::string(name) + ": the strict call was not taken");
+        return got.calls[0].arguments_json;
+    };
+    require(text("width", "5") == R"({"width":5})" && text("level", "5") == R"({"level":5})" && text("level", "null") == R"({"level":null})",
+            "a strict value came back as a string that its enum does not have");
+    require(text("width", "auto") == R"({"width":"auto"})" && text("width", "7") == R"({"width":"7"})" && text("level", "off") == R"({"level":"off"})",
+            "a listed string changed its type");
+    require(text("any", "5") == R"({"any":"5"})" && text("short", "true") == R"({"short":"true"})", "text that the string's schema takes is a string");
+    // Where a pattern or a length decides, bare text does not say which of the types it is.
+    const auto refused = [&](const std::string& property) {
+        try {
+            (void)f.make_output_session(f.prepare(asked("Go", {tool(property)})), {}, {});
+        } catch (const RequestError& error) { return error.kind() == RequestErrorKind::InvalidToolConstraint; }
+        return false;
+    };
+    require(refused(R"("a":{"anyOf":[{"type":"string","pattern":"^a"},{"type":"integer"}]})") && refused(R"("a":{"anyOf":[{"type":"string","maxLength":3},{"type":"integer"}]})"),
+            "a strict tool whose values cannot be told apart was accepted");
+    require(!refused(R"("a":{"anyOf":[{"type":"string","pattern":"^a"},{"type":"null"}]})") && !refused(R"("a":{"type":"string","maxLength":3},"b":{"type":"integer"})"),
+            "a strict tool whose values can be told apart was refused");
+}
+
 // --tolerant-tool-calls: what a badly framed call means, and what stays text all the same. Strict, each of them is text.
 void tolerant_calls(const muse::Frontend& f) {
     using Reason        = ToolCallParseFallbackReason;
@@ -1299,6 +1332,7 @@ int main() {
         shared_beginnings(root);
         const std::pair<const char*, std::function<void()>> behaviours[] = {
             {"argument types", [&] { argument_types(f); }}, {"variant types", [&] { variant_types(f); }}, {"broken UTF-8", [&] { broken_utf8(f); }},
+            {"strict unions", [&] { strict_unions(f); }},
             {"tolerant calls", [&] { tolerant_calls(f); }},
             {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},

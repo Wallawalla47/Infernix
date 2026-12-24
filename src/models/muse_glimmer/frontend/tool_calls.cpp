@@ -118,13 +118,15 @@ public:
     [[nodiscard]] bool declares(const std::string& key) const { return types_.declares(key); }
 
     // A value's JSON text. The template writes a string argument bare and any other as JSON, so `123` alone does not say which it is: the
-    // property's schema does. Where it admits a string the body is one, but for `null` where that is admitted too. An undeclared or
-    // untyped property takes JSON where the body is JSON.
+    // property's schema does. Where it admits a string the body is one, but for `null` where that is admitted too, and for JSON that is
+    // none of the strings an enum lists beside another type. An undeclared or untyped property takes JSON where the body is JSON.
     [[nodiscard]] std::string value(const std::string& key, std::string_view raw) const {
         const ParameterTypes types = types_.of(key);
         const auto body            = trim(raw);
         if (types.known && (types.bits & ParameterTypes::kString) != 0) {
-            return (types.bits & ParameterTypes::kNull) != 0 && body == "null" ? "null" : json_string(raw);
+            if ((types.bits & ParameterTypes::kNull) != 0 && body == "null") { return "null"; }
+            const bool listed = !types.listed || std::ranges::find(*types.listed, raw) != types.listed->end();
+            if (listed || !types.mixes_strings()) { return json_string(raw); }
         }
         if (text::json_text_nesting(body) > text::kMaxJsonNesting) { malformed("ATEM parameter too deeply nested"); }
         return !body.starts_with('"') && json_value(body) ? std::string(body) : json_string(raw);
