@@ -839,7 +839,8 @@ void argument_types(const muse::Frontend& f) {
     const auto prepared = f.prepare(asked("Go", {
         R"({"type":"function","function":{"name":"set","parameters":{"type":"object","$defs":{"id":{"type":"string"}},"properties":{)"
         R"("plain":{"type":"string"},"nullable":{"type":["string","null"]},"unit":{"enum":["1","2"]},"either":{"anyOf":[{"type":"string"},{"type":"null"}]},)"
-        R"("named":{"$ref":"#/$defs/id"},"count":{"type":"integer"},"flag":{"type":"boolean"},"loose":{}}}}})"}));
+        R"("named":{"$ref":"#/$defs/id"},"count":{"type":"integer"},"flag":{"type":"boolean"},"loose":{},)"
+        R"("zip":{"type":["string","integer"],"maxLength":5},"code":{"type":["string","integer"],"pattern":"^[0-9]+$"}}}}})"}));
     const auto text = [&](std::string_view name, std::string_view body) {
         auto session   = f.make_output_session(prepared, {}, {}, {}, {}, kFree);
         const auto got = walk(f, session, atem("set", "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(body) +
@@ -857,14 +858,17 @@ void argument_types(const muse::Frontend& f) {
     require(value("plain", "null") == Json("null") && value("nullable", "null").is_null() && value("either", "null").is_null(), "null");
     require(value("count", "3") == Json(3) && value("flag", "true") == Json(true), "a number or a boolean became text");
     require(value("loose", "3") == Json(3) && value("other", "[1]") == Json::array({1}), "an untyped argument takes JSON");
-    // JSON is published as it was written: a parser would round these numbers, or refuse the last one.
-    for (const char* body : {"18446744073709551617", "3.14159265358979323846", "1.50", "[123456789012345678901, {\"a\": 1e400}]"}) {
+    require(value("zip", "12345") == Json("12345") && value("code", "7") == Json("7"), "a string that its limits allow became a number");
+    require(value("zip", "123456") == Json(123456), "a number too long for the strings beside it stayed text");
+    // JSON is published as it was written: a parser would round these numbers.
+    for (const char* body : {"18446744073709551617", "3.14159265358979323846", "1.50", "[123456789012345678901, {\"a\": 1e300}]"}) {
         for (const char* name : {"count", "loose", "other"}) {
             const std::string got = text(name, " " + std::string(body) + "\n");
             require(got == "{\"" + std::string(name) + "\":" + body + "}", "a number lost its digits: " + got);
         }
     }
-    for (const char* body : {"1,\"b\":2", "1}", "01", "\"1\"", "[1", "1 2", "", " "}) {
+    // Nor is a number no double holds, a short commit hash among them: a client would read infinity, and the history could not be read.
+    for (const char* body : {"1,\"b\":2", "1}", "01", "\"1\"", "[1", "1 2", "", " ", "12e4567", "[1e400]"}) {
         require(text("loose", body) == "{\"loose\":" + Json(body).dump() + "}", std::string("text that is no JSON value: ") + body);
     }
 }
@@ -952,17 +956,21 @@ void strict_unions(const muse::Frontend& f) {
     require(text("width", "auto") == R"({"width":"auto"})" && text("width", "7") == R"({"width":"7"})" && text("level", "off") == R"({"level":"off"})",
             "a listed string changed its type");
     require(text("any", "5") == R"({"any":"5"})" && text("short", "true") == R"({"short":"true"})", "text that the string's schema takes is a string");
-    // Where a pattern or a length decides, bare text does not say which of the types it is.
-    const auto refused = [&](const std::string& property) {
-        try {
-            (void)f.make_output_session(f.prepare(asked("Go", {tool(property)})), {}, {});
-        } catch (const RequestError& error) { return error.kind() == RequestErrorKind::InvalidToolConstraint; }
-        return false;
+    // Where a pattern or a length limits the strings, text that is a value of the other type is one.
+    const auto limited = f.prepare(asked("Go", {tool(
+        R"("id":{"anyOf":[{"type":"string","pattern":"^a[0-9]*$"},{"type":"integer"}]},"tags":{"anyOf":[{"type":"string","maxLength":5},{"type":"array","items":{"type":"integer"}}]},)"
+        R"("month":{"anyOf":[{"type":"string","maxLength":3},{"type":"integer","minimum":1,"maximum":12}]},)"
+        R"("code":{"$ref":"#/properties/a%3Cb%3E"},"a<b>":{"type":"string"})")}));
+    const auto one = [&](std::string_view name, std::string_view body) {
+        auto session   = f.make_output_session(limited, {}, {});
+        const auto got = walk(f, session, atem("set", "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(body) + "</atem:parameter>\n") + "<|eot|>");
+        require(got.legal && got.calls.size() == 1, std::string(name) + ": the strict call was not taken");
+        return got.calls[0].arguments_json;
     };
-    require(refused(R"("a":{"anyOf":[{"type":"string","pattern":"^a"},{"type":"integer"}]})") && refused(R"("a":{"anyOf":[{"type":"string","maxLength":3},{"type":"integer"}]})"),
-            "a strict tool whose values cannot be told apart was accepted");
-    require(!refused(R"("a":{"anyOf":[{"type":"string","pattern":"^a"},{"type":"null"}]})") && !refused(R"("a":{"type":"string","maxLength":3},"b":{"type":"integer"})"),
-            "a strict tool whose values can be told apart was refused");
+    require(one("id", "a7") == R"({"id":"a7"})" && one("id", "7") == R"({"id":7})" && one("tags", "[1, 2]") == R"({"tags":[1, 2]})" &&
+                one("tags", "true") == R"({"tags":"true"})" && one("month", "40") == R"({"month":"40"})",
+            "a value beside limited strings came back as another type");
+    require(one("code", "7") == R"({"code":"7"})", "a string behind an encoded reference became a number");
 }
 
 // A strict tool's whole schema is held, whatever its preparation has to reduce: numeric bounds, a oneOf, assertions that meet, references,

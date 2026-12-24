@@ -911,8 +911,9 @@ Muse Glimmer addresses a message to a tool and frames the call in tags, `<atem:i
 `<atem:parameter name="KEY">` a value, inside `<atem:function_calls>`. The parameter's schema says whether bare text is a string: its types
 are read as for the Qwen models, unions, references and the variants of a root union included. Where it admits none, a value that is JSON
 is published as the model wrote it, so a number keeps its digits; so is one that is none of the strings an `enum` or `const` lists beside
-another type. A `strict` tool with a parameter that mixes strings limited by a `pattern` or a length with another type but null is refused
-with HTTP 400, as the text would not say which of them it is. Give a `strict` tool `additionalProperties:false`: where it allows further
+another type. Beside strings that a length limits, text that is too short or too long for them and is a value of another type the
+parameter admits is that value. A `pattern` is not tried: beside strings one limits, that holds for all such text of a `strict` tool.
+A number past the range of a double is text. Give a `strict` tool `additionalProperties:false`: where it allows further
 parameters, an optional one that the call has passed over can still come among them with any value, and the text of a further one is read
 as JSON where it is JSON, whatever type the schema gives it. By default a message that is not one such call to the tool it
 names is text. With `--tolerant-tool-calls on` the server also reads:

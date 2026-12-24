@@ -4,6 +4,7 @@
 // say whether it is a number. Used by Inkling 2's XML notation and Muse Glimmer's tags; the Qwen frontend reads its tools' types by the
 // same rules (qwen3_5/frontend/tool_contract.cpp).
 
+#include <cstddef>
 #include <map>
 #include <optional>
 #include <string>
@@ -20,10 +21,14 @@ struct ParameterTypes {
     static constexpr unsigned kAny     = 255;
     unsigned bits = kAny; // `number` admits the integers too
     bool known    = false;
-    // The strings among them: these alone where `const` or `enum` lists them, else those that a pattern or a length allows (`limited`),
-    // else any.
+    // The strings among them: these alone where `const` or `enum` lists them, else those of `shortest` to `longest` characters that,
+    // with `patterned`, a pattern or another rule that is not read here allows as well.
     std::optional<std::vector<std::string>> listed;
-    bool limited = false;
+    static constexpr std::size_t kAnyLength = static_cast<std::size_t>(-1);
+    std::size_t shortest = 0, longest = kAnyLength;
+    bool patterned = false;
+    // Whether some text may be none of them. A text of another type has a character or more, so a shortest length of one leaves none out.
+    [[nodiscard]] bool limited() const { return patterned || shortest > 1 || longest != kAnyLength; }
 
     // Whether a text may be a string or a value of another type but null.
     [[nodiscard]] bool mixes_strings() const { return known && (bits & kString) != 0 && (bits & ~(kString | kNull)) != 0; }

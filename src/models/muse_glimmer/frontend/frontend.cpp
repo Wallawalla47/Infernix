@@ -44,7 +44,11 @@ void checkpoint(const PreparationControl& control) { check_preparation_control(c
 
 Json object(std::string_view source, std::string_view context) {
     if (!text::json_object_text(source)) { throw std::invalid_argument(std::string(context) + " must be a JSON object"); }
-    return text::parse_json_numbers(source).value;
+    try {
+        return text::parse_json_numbers(source).value;
+    } catch (const Json::exception&) {
+        throw std::invalid_argument(std::string(context) + " must hold no number past the range of a double; send it as a string");
+    }
 }
 
 std::string_view role_name(ChatRole role) {

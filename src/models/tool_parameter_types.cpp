@@ -1,5 +1,7 @@
 #include "models/tool_parameter_types.h"
 
+#include "text/schema_reference.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -16,9 +18,13 @@ const Json* target(const Json& reference, const Json& document) {
     if (!reference.is_string()) { return nullptr; }
     const auto& pointer = reference.get_ref<const std::string&>();
     if (pointer != "#" && !pointer.starts_with("#/")) { return nullptr; }
-    try {
-        return &document.at(Json::json_pointer(pointer.substr(1)));
-    } catch (const Json::exception&) { return nullptr; }
+    // Percent-decoded, as the schema's preparation reads it, else as it is spelled.
+    for (const auto& path : {text::decode_reference_pointer(std::string_view(pointer).substr(1)), std::optional(pointer.substr(1))}) {
+        try {
+            if (path) { return &document.at(Json::json_pointer(*path)); }
+        } catch (const Json::exception&) {} // it leads nowhere
+    }
+    return nullptr;
 }
 
 unsigned named(const Json& type) {
@@ -60,10 +66,14 @@ ParameterTypes admitted(const Json& schema, const Json& document, std::vector<co
         if (const auto nullable = schema.find("nullable"); nullable != schema.end() && *nullable == true) { bits |= ParameterTypes::kNull; }
         out.narrow({bits, true});
     }
-    // A text of another type has a character or more, so a shortest length of one leaves none out.
-    const auto shortest = schema.find("minLength");
-    out.limited         = out.limited || schema.contains("pattern") || schema.contains("maxLength") ||
-                  (shortest != schema.end() && shortest->is_number() && *shortest > 1);
+    const auto length = [&](const char* key) -> std::optional<std::size_t> {
+        const auto bound = schema.find(key);
+        if (bound == schema.end() || !bound->is_number() || *bound < 0) { return std::nullopt; }
+        return static_cast<std::size_t>(std::min(bound->get<double>(), 1e15));
+    };
+    out.shortest  = std::max(out.shortest, length("minLength").value_or(0));
+    out.longest   = std::min(out.longest, length("maxLength").value_or(ParameterTypes::kAnyLength));
+    out.patterned = out.patterned || schema.contains("pattern");
     if (const auto value = schema.find("const"); value != schema.end()) { out.narrow(of_value(*value)); }
     if (const auto values = schema.find("enum"); values != schema.end() && values->is_array()) {
         ParameterTypes members{0U, true};
@@ -141,8 +151,10 @@ std::optional<Parameters> declared(const Json& schema, const Json& document, std
 
 void ParameterTypes::narrow(const ParameterTypes& other) {
     bits &= other.bits;
-    known   = known || other.known;
-    limited = limited || other.limited;
+    known     = known || other.known;
+    shortest  = std::max(shortest, other.shortest);
+    longest   = std::min(longest, other.longest);
+    patterned = patterned || other.patterned;
     if (!listed) {
         listed = other.listed;
     } else if (other.listed) {
@@ -152,15 +164,19 @@ void ParameterTypes::narrow(const ParameterTypes& other) {
 
 void ParameterTypes::widen(const ParameterTypes& other) {
     if ((bits & kString) == 0) {
-        listed  = other.listed;
-        limited = other.limited;
+        listed    = other.listed;
+        shortest  = other.shortest;
+        longest   = other.longest;
+        patterned = other.patterned;
     } else if ((other.bits & kString) != 0) {
-        const bool any = (!listed && !limited) || (!other.listed && !other.limited);
+        const bool any = (!listed && !limited()) || (!other.listed && !other.limited());
         if (listed && other.listed) {
             listed->insert(listed->end(), other.listed->begin(), other.listed->end());
         } else {
+            patterned = !any && (patterned || other.patterned || listed || other.listed);
+            shortest  = any ? 0 : std::min(shortest, other.shortest);
+            longest   = any ? kAnyLength : std::max(longest, other.longest);
             listed.reset();
-            limited = !any;
         }
     }
     bits |= other.bits;

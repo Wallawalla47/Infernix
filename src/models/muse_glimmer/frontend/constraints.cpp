@@ -1,7 +1,6 @@
 #include "models/muse_glimmer/frontend/constraints.h"
 
 #include "models/output_text.h"
-#include "models/tool_parameter_types.h"
 #include "text/json_schema.h"
 #include "text/open_tool_name.h"
 #include "text/tokenizer.h"
@@ -86,14 +85,29 @@ public:
         current_ = committed_ = std::make_shared<Cursor>();
     }
 
-    // Between two values only a token with a quote ends a name. No token holds a whole parameter tag, so none does inside a value.
+    // Between two values only a token with a quote ends a name. No token holds a whole parameter tag, so none does inside a value, and
+    // before a tag has begun none ends one.
     void filter(std::span<std::uint32_t> mask) override {
-        if (!current_ || current_->at != At::Tags || !current_->given) { return; }
+        if (!current_ || current_->at != At::Tags || !current_->given || current_->tail.empty()) { return; }
+        const std::vector<std::string>& given = *current_->given;
+        const bool named                      = current_->tail.starts_with(kName);
+        const std::string_view name           = named ? std::string_view(current_->tail).substr(kName.size()) : std::string_view();
+        const auto begins                     = [&](const std::string& other) { return other.starts_with(name); };
+        if (named && std::ranges::none_of(given, begins)) { return; }
+        const auto repeats = [&](const std::string& bytes) {
+            if (!named) {
+                Cursor probe = *current_;
+                return !read(probe, bytes);
+            }
+            const auto rest = std::string_view(bytes).substr(0, bytes.find('"'));
+            return std::ranges::any_of(given, [&](const std::string& other) {
+                return other.size() == name.size() + rest.size() && other.starts_with(name) && other.ends_with(rest);
+            });
+        };
         for (std::size_t w = 0; w < quotes_->size(); ++w) {
             for (std::uint32_t bits = mask[w] & (*quotes_)[w]; bits != 0; bits &= bits - 1) {
                 const int bit = std::countr_zero(bits);
-                Cursor probe  = *current_;
-                if (!read(probe, (*vocabulary_)[32 * w + static_cast<std::size_t>(bit)])) { mask[w] &= ~(1U << bit); }
+                if (repeats((*vocabulary_)[32 * w + static_cast<std::size_t>(bit)])) { mask[w] &= ~(1U << bit); }
             }
         }
     }
@@ -130,20 +144,12 @@ public:
     void discard() noexcept override { current_ = committed_; }
 };
 
-// A call's parameter lines: the strict tool's schema (its root an object), or any. A value is bare text, so the call's reader could not
-// tell a string that a pattern or a length limits from another value beside it, and would break the schema: such a tool is refused.
+// A call's parameter lines: the strict tool's schema (its root an object), or any.
 xgrammar::Grammar parameters(const DeclaredTool& tool) {
     return tool_grammar(tool.name, tool.declaration_index, [&](const std::string& pointer) {
         std::string schema = R"({"type":"object"})";
         if (tool.strict) {
             schema = strict_tool_schema(tool.name, tool.parameters.empty() ? schema : tool.parameters, pointer);
-            const ToolParameterTypes declared(tool.parameters);
-            for (const auto& [name, types] : declared.all()) {
-                if (types.mixes_strings() && !types.listed && types.limited) {
-                    refuse_tools("strict tool '" + tool.name + "' parameter '" + name +
-                                     "' mixes strings that a pattern or a length limits with other value types", pointer);
-                }
-            }
         }
         return xgrammar::JSONSchemaToGrammar(schema, false, std::nullopt, std::pair<std::string, std::string>{", ", ": "}, false,
                                              std::nullopt, false, xgrammar::JSONFormat::kAtemXML);

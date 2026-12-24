@@ -88,10 +88,27 @@ bool whole_utf8(std::string_view text) {
 
 std::string json_string(std::string_view raw) { return Json(std::string(raw)).dump(); }
 
-// Whether `body` is one JSON value: judged as the only member of an object, whose check takes a number of any size.
+// Whether `body` is one JSON value: judged as the only member of an object, whose check takes a number of any precision. One past the
+// range of a double (`12e4567`, a short commit hash) is text: the client's parser would make it infinite, and the next request with it
+// could not be read.
 bool json_value(std::string_view body) {
     std::vector<std::string> keys;
-    return text::json_object_text("{\"\":" + std::string(body) + "}", &keys) && keys.size() == 1;
+    return text::json_object_text("{\"\":" + std::string(body) + "}", &keys) && keys.size() == 1 && Json::accept(body);
+}
+
+// Whether `body` is a JSON value of one of the `types` that are no strings.
+bool other_value(std::string_view body, unsigned types) {
+    if (text::json_text_nesting(body) > text::kMaxJsonNesting) { return false; }
+    const Json value = Json::parse(body, nullptr, false);
+    switch (value.type()) {
+    case Json::value_t::boolean: return (types & ParameterTypes::kBoolean) != 0;
+    case Json::value_t::number_integer:
+    case Json::value_t::number_unsigned: return (types & ParameterTypes::kInteger) != 0;
+    case Json::value_t::number_float: return (types & ParameterTypes::kNumber) != 0;
+    case Json::value_t::object: return (types & ParameterTypes::kObject) != 0;
+    case Json::value_t::array: return (types & ParameterTypes::kArray) != 0;
+    default: return false;
+    }
 }
 
 // A call's arguments as JSON text. A value that is JSON stays as the model wrote it, so a number keeps its digits.
@@ -113,20 +130,30 @@ private:
 // What a tool's schema says of its values.
 class Schema {
 public:
-    Schema(const ToolDeclarations& tools, const std::string& tool) : types_(tools.schemas.contains(tool) ? tools.schemas.at(tool) : std::string()) {}
+    Schema(const ToolDeclarations& tools, const std::string& tool)
+        : types_(tools.schemas.contains(tool) ? tools.schemas.at(tool) : std::string()),
+          strict_(std::ranges::any_of(tools.tools, [&](const DeclaredTool& declared) { return declared.strict && declared.name == tool; })) {}
 
     [[nodiscard]] bool declares(const std::string& key) const { return types_.declares(key); }
 
     // A value's JSON text. The template writes a string argument bare and any other as JSON, so `123` alone does not say which it is: the
-    // property's schema does. Where it admits a string the body is one, but for `null` where that is admitted too, and for JSON that is
-    // none of the strings an enum lists beside another type. An undeclared or untyped property takes JSON where the body is JSON.
+    // property's schema does. Where it admits a string the body is one, but for `null` where that is admitted too, and beside another
+    // type for JSON that is none of the strings an enum lists, and for a value of that type whose text is too short or too long for the
+    // strings. A pattern is not tried: beside strings one limits, a strict tool's text that is a value of the other type is that value.
+    // An undeclared or untyped property takes JSON where the body is JSON.
     [[nodiscard]] std::string value(const std::string& key, std::string_view raw) const {
         const ParameterTypes types = types_.of(key);
         const auto body            = trim(raw);
         if (types.known && (types.bits & ParameterTypes::kString) != 0) {
             if ((types.bits & ParameterTypes::kNull) != 0 && body == "null") { return "null"; }
             const bool listed = !types.listed || std::ranges::find(*types.listed, raw) != types.listed->end();
-            if (listed || !types.mixes_strings()) { return json_string(raw); }
+            bool other        = false;
+            if (!types.listed && types.limited() && types.mixes_strings()) {
+                const auto length = static_cast<std::size_t>(std::ranges::count_if(raw, [](char c) { return (c & 0xC0) != 0x80; }));
+                const bool fits   = length >= types.shortest && length <= types.longest;
+                other             = (!fits || (types.patterned && strict_)) && other_value(body, types.bits);
+            }
+            if ((listed && !other) || !types.mixes_strings()) { return json_string(raw); }
         }
         if (text::json_text_nesting(body) > text::kMaxJsonNesting) { malformed("ATEM parameter too deeply nested"); }
         return !body.starts_with('"') && json_value(body) ? std::string(body) : json_string(raw);
@@ -141,6 +168,7 @@ public:
 
 private:
     ToolParameterTypes types_;
+    bool strict_;
 };
 
 GeneratedToolCall parse_atem(std::string_view recipient, std::string_view input, const ToolDeclarations& tools) {
