@@ -1579,7 +1579,11 @@ void test_load_advice() {
                               "512 MiB of the model's dense weights were placed in shared system memory by the driver's sysmem fallback: free VRAM "
                               "and start again",
                               "Muse Glimmer: the CUDA graphs spilled to system memory", "Mistral 5 CUDA graphs spilled to system memory",
-                              "Qwen4: the KV pool's pages do not fit"}) {
+                              "Qwen4: the KV pool's pages do not fit",
+                              "--expert-a4-activations runs Qwen4-35B-A3B's prompt experts W4A4 on resident banks only: drop the offload option "
+                              "(--expert-csf) or free the VRAM their 18 GB need",
+                              "this artifact's routed experts are W4A4 by their checkpoint, and they were not made resident: drop the offload option "
+                              "(--expert-csf) or free the VRAM the experts need, or run them on 16-bit activations (--a16-activations)"}) {
         check(classify_load_failure(error) == "vram", (std::string("a VRAM failure: ") + error).c_str());
     }
     for (const char* error : {"--expert-ram-mib 70000 asks for more Host RAM than is free or pinnable now",

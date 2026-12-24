@@ -225,6 +225,10 @@ void test_script_surroundings() {
     // `set X=` removes X: kept as an empty value, CUDA_VISIBLE_DEVICES would hide every GPU.
     cmd = one("set CUDA_VISIBLE_DEVICES=0\r\nset CUDA_VISIBLE_DEVICES=\r\ninfernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
     check(!env_value(cmd, "CUDA_VISIBLE_DEVICES").has_value(), "set X= removes the variable");
+    // From there %X% is nothing: not the text "%X%", which infernix-serve refuses, nor the computer's value.
+    cmd = one("set EXTRA=\r\nset PATH=\r\ninfernix-serve.exe m.ninfer %EXTRA% %PATH%\r\n", ScriptShell::Cmd);
+    check(cmd.artifact == "m.ninfer" && cmd.args.empty() && !env_value(cmd, "EXTRA") && !env_value(cmd, "PATH"),
+          "an optional variable a batch script cleared gives no argument");
 
     // The script's own arguments: infernix-serve would refuse the words as they stand.
     cmd = one("infernix-serve.exe m.ninfer --max-context %1 --lm-head-draft %* %~f2\r\n", ScriptShell::Cmd);
@@ -254,6 +258,12 @@ void test_script_surroundings() {
               script_shell("infernix-serve m.infernix ^\r\n --threads 4", "") == ScriptShell::Cmd &&
               script_shell("infernix-serve /m/x.infernix --chat-template 'a b'", "") == ScriptShell::Sh,
           "a pasted command line with a drive path or a caret is cmd's");
+    // Git Bash: the drive path is quoted and the lines end in a backslash, which cmd does not join.
+    const std::string bash = "infernix-serve \"D:\\m\\x.infernix\" \\\n  --max-context 65536 \\\n  --lm-head-draft\n";
+    check(script_shell(bash, "") == ScriptShell::Sh, "a pasted command continued with backslashes is a shell's");
+    sh = one(bash, script_shell(bash, ""));
+    check(sh.artifact == "D:\\m\\x.infernix" && sh.args == Args({"--max-context", "65536", "--lm-head-draft"}),
+          "...and keeps its path and the options of every line");
 }
 
 void test_script_artifact_match() {

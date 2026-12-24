@@ -223,7 +223,7 @@ std::optional<std::string> classify_load_failure(std::string_view error) {
     static const std::regex vram(
         R"(KV (capacity|headroom) requires|runtime reservation requires|(does|do) not fit in (the free )?device memory|)"
         R"(cudaErrorMemoryAllocation|out of (device )?memory|exceeds? available VRAM|exceeded startup VRAM|)"
-        R"(of VRAM is free|in the free VRAM|fits the free device memory|more than the planned memory|)"
+        R"(of VRAM is free|in the free VRAM|free the VRAM|fits the free device memory|more than the planned memory|)"
         R"(sysmem fallback|placed device memory in system RAM|spilled to system memory|KV pool's pages do not fit)",
         std::regex::icase);
     if (std::regex_search(text, ram)) { return std::string("ram"); }

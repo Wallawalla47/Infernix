@@ -666,7 +666,10 @@ ScriptShell script_shell(std::string_view text, std::string_view file_name) {
         lowered.starts_with("set ") || lowered.find(".exe") != std::string::npos) {
         return ScriptShell::Cmd;
     }
-    // A pasted command line: a drive path (whose backslashes a shell would take out) or cmd's line continuation.
+    // A pasted command line: a shell's line continuation (Git Bash, with a drive path in quotes as well), else a drive
+    // path (whose backslashes a shell would take out) or cmd's line continuation.
+    static const std::regex continued(R"([ \t]\\\r?\n)");
+    if (std::regex_search(lowered, continued)) { return ScriptShell::Sh; }
     static const std::regex windows(R"((^|[\s"'=])[a-z]:\\|\^[ \t]*\r?\n)");
     return std::regex_search(lowered, windows) ? ScriptShell::Cmd : ScriptShell::Sh;
 }
@@ -756,9 +759,10 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
                     if (equals != std::string::npos && equals > 0) {
                         const std::string name = body.substr(0, equals);
                         std::string value = expand_cmd(body.substr(equals + 1), line_vars, line_relative, relative, inherited, outside);
-                        if (value.empty()) { // `set X=` removes X
-                            vars.erase(lower(name));
+                        if (value.empty()) { // `set X=` removes X: from here %X% is nothing, whatever the environment holds
+                            vars[lower(name)].clear();
                             relative_vars.erase(lower(name));
+                            outside_vars.erase(lower(name));
                             unset_env(env, name, true);
                             continue;
                         }
