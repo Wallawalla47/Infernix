@@ -20,7 +20,8 @@ To convert Mistral's checkpoint yourself, see [weight conversion](weight-convers
 - **RAM:** the experts and the token embedding take 46.1 GiB of page-locked memory, so 64 GB is the practical minimum. With
   less, or with `--expert-ram-mib`, the engine reads part of the experts from the drive, which is slower.
 - **Drive:** 62.9 GB, on an NVMe drive.
-- **Engine:** a build from `main` of 20 December 2026 or later, or a release after `windows-2026.12.15`.
+- **Engine:** `windows-2026.12.21` or later, better `windows-2026.12.25`: it has a fix for a crash while loading this model that one user
+  reported ([#120](https://github.com/Wallawalla47/Infernix/issues/120)).
 
 `infernix-serve <model> --plan -` reports what fits on your machine without loading the model.
 

@@ -182,7 +182,8 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
 
 ## 8-bit weights
 
-The second form of this model has its text matrices in 8 bits, from the BF16 release, instead of Meta's 4-bit ones. It is for quality
+The second form of this model has its text matrices in 8 bits, from the BF16 release, instead of Meta's 4-bit ones. It needs
+`windows-2026.12.25` or later. It is for quality
 ([measurements](maintainer/muse-glimmer-1.5-bring-up.md#55-the-8-bit-weights)):
 
 | | 8-bit | 4-bit (Meta's NVFP4) |
