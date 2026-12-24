@@ -133,6 +133,39 @@ int main() {
                               "1234 bytes") != std::string::npos,
                       "empty OpenAI 413 did not become a payload-limit error");
 
+    // cpp-httplib refuses a web form's body over 8 KiB with the same empty 413. The body is within the server's limit, so
+    // the answer names the content type to send. A form over the server's limit is the payload limit's, also when part of
+    // it was read, and so is a JSON body.
+    ServeOptions roomy;
+    roomy.max_request_bytes = 100000;
+    const auto refuse       = [&](const char* path, const char* type, std::size_t read, std::size_t length) {
+        httplib::Request request;
+        request.path = path;
+        request.body.assign(read, 'x');
+        request.set_header("Content-Type", type);
+        request.set_header("Content-Length", std::to_string(length));
+        httplib::Response response;
+        response.status = 413;
+        (void)infernix::serve::handle_unrendered_http_error(roomy, request, response);
+        return response;
+    };
+    for (const char* type : {"application/x-www-form-urlencoded", "Application/X-WWW-Form-Urlencoded ; charset=UTF-8"}) {
+        const httplib::Response form = refuse("/v1/chat/completions", type, 9000, 9000);
+        const Json error             = Json::parse(form.body).at("error");
+        failures += check(form.status == 415 && error.at("code") == "unsupported_content_type" &&
+                              error.at("message").get<std::string>().find("Content-Type: application/json") != std::string::npos &&
+                              error.at("message").get<std::string>().find("100000") == std::string::npos,
+                          "a JSON body sent as a web form was refused for a limit it did not exceed");
+        const httplib::Response message = refuse("/v1/messages", type, 9000, 9000);
+        failures += check(message.status == 415 && Json::parse(message.body).at("error").at("type") == "invalid_request_error" &&
+                              message.has_header("request-id"),
+                          "a form refused on the Anthropic route lost its envelope");
+        failures += check(refuse("/v1/responses", type, 99000, 200000).status == 413,
+                          "a form over the server's own limit was not refused for that limit");
+    }
+    failures += check(refuse("/v1/responses", "application/json", 99000, 200000).status == 413,
+                      "a JSON body over the server's limit was not refused for that limit");
+
     httplib::Request missing_messages_request;
     missing_messages_request.path = "/v1/messages/missing";
     httplib::Response missing_messages_response;

@@ -1466,7 +1466,10 @@ queue (subject to the queue timeout), and one it cannot lend with the request's 
 reserved and nothing else running also returns HTTP 400 `media_budget_exceeded` (fewer or smaller
 images, or a shorter conversation, fit); the server keeps serving either way. HTTP 413 `request_too_large` is reserved for a raw request
 body that exceeds `--max-request-mib` before JSON parsing; it is not used for model-context or media
-resource errors. A body whose JSON nests arrays or objects more than 256 levels deep is refused at
+resource errors. Send the body with `Content-Type: application/json`: one sent as a web form
+(`application/x-www-form-urlencoded`, what `curl -d` sends without that header) is read up to 8 KiB, and a longer one is
+HTTP 415 `unsupported_content_type`.
+A body whose JSON nests arrays or objects more than 256 levels deep is refused at
 parsing with HTTP 400 (`invalid_request_error`, "request body JSON nests arrays or objects deeper
 than 256 levels"). The same bound holds inside a history tool call's `arguments` string (Chat
 `tool_calls` and `function_call`, Responses `function_call` and `tool_search_call` Items), which the

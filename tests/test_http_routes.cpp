@@ -295,6 +295,34 @@ int main() {
                           "--cors did not expose Retry-After to a page");
     }
 
+    // A body over cpp-httplib's 8 KiB for a web form, within the server's limit: as JSON it reaches the parser, as a form (what
+    // curl -d sends) it is refused for its content type. A short form still reaches the parser.
+    {
+        struct IdleBackend : infernix::serve::test::LoopbackBackend {
+            using LoopbackBackend::LoopbackBackend;
+            infernix::serve::GenerationOutcome run(infernix::serve::PreparedRequest&, const infernix::serve::StreamSink*,
+                                                   std::function<bool()>) override {
+                throw std::logic_error("a refused body ran a generation");
+            }
+        } backend("form-model");
+        const infernix::serve::test::LoopbackServer loopback(backend);
+        httplib::Client client("127.0.0.1", loopback.port());
+        const auto answer = [&](std::size_t size, const char* type) {
+            const auto result = client.Post("/v1/chat/completions", std::string(size, 'x'), type);
+            return result ? std::to_string(result->status) + " " + result->body : std::string("no answer");
+        };
+        const char* form             = "application/x-www-form-urlencoded";
+        const std::string long_form  = answer(9000, form);
+        const std::string long_json  = answer(9000, "application/json");
+        const std::string short_form = answer(100, form);
+        failures += check(long_form.starts_with("415 ") && long_form.find("unsupported_content_type") != std::string::npos,
+                          ("a 9,000-byte form was not refused for its content type: " + long_form).c_str());
+        failures += check(long_json.starts_with("400 ") && short_form.starts_with("400 ") &&
+                              long_json.find("not valid JSON") != std::string::npos &&
+                              short_form.find("not valid JSON") != std::string::npos,
+                          ("a body did not reach the JSON parser: " + long_json + " / " + short_form).c_str());
+    }
+
     if (failures == 0) { std::cout << "http routes tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

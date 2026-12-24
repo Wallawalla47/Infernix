@@ -40,7 +40,8 @@ void write_anthropic_error(httplib::Response& response, const ApiError& error,
 
 // cpp-httplib invokes the error handler for every application response with status >= 400. Only
 // an empty 413 is its own pre-routing payload-limit rejection; application-authored errors must be
-// left untouched.
+// left untouched. That rejection is also cpp-httplib's own limit on a web form's body, which a JSON body sent without its
+// content type meets: a 415 that names the type to send, since the server's limit was not exceeded.
 httplib::Server::HandlerResponse handle_unrendered_http_error(const ServeOptions& options,
                                                               const httplib::Request& request,
                                                               httplib::Response& response);

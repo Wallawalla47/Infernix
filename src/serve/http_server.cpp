@@ -77,6 +77,21 @@ bool is_openai_path(std::string_view path) {
     return path.starts_with("/v1/") && !is_anthropic_path(path);
 }
 
+// The content type of a web form, which curl's -d sends unless the command names another. cpp-httplib parses such a body
+// into parameters, so it holds one to a small limit of its own, whatever set_payload_max_length allows.
+constexpr std::string_view kFormContentType = "application/x-www-form-urlencoded";
+
+// Whether the 413 cpp-httplib set is that limit's: a form's body, read whole within the server's own limit.
+bool refused_as_form(const httplib::Request& request, std::size_t max_request_bytes) {
+    std::string type = request.get_header_value("Content-Type");
+    type             = type.substr(0, type.find(';'));
+    type.erase(type.find_last_not_of(" \t") + 1U);
+    std::transform(type.begin(), type.end(), type.begin(),
+                   [](unsigned char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); });
+    return type == kFormContentType && request.body.size() > CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH &&
+           request.get_header_value_u64("Content-Length") <= max_request_bytes;
+}
+
 void ensure_http_request_id(const httplib::Request& request, httplib::Response& response) {
     if (is_anthropic_path(request.path) && !response.has_header("request-id")) {
         response.set_header("request-id", new_anthropic_request_id());
@@ -132,7 +147,14 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const ServeOptions
     if (!response.body.empty()) { return httplib::Server::HandlerResponse::Unhandled; }
 
     ApiError error;
-    if (response.status == 413) {
+    if (response.status == 413 && refused_as_form(request, options.max_request_bytes)) {
+        error.status  = 415;
+        error.type    = "invalid_request_error";
+        error.code    = "unsupported_content_type";
+        error.message = "the request body was sent as " + std::string(kFormContentType) + ", which is read up to " +
+                        std::to_string(CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH) +
+                        " bytes only; send the JSON body with the header Content-Type: application/json";
+    } else if (response.status == 413) {
         error.status  = 413;
         error.type    = "invalid_request_error";
         error.code    = "request_too_large";
