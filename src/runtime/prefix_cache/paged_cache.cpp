@@ -324,10 +324,18 @@ bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, std::span<const
         make_lossless_room(host_.image_slabs + (tail ? 1U : 0U) + blocks);
     }
     auto reserved = index_->reserve_host_image(tail, capture.claim);
+    if (!reserved && capture.keeps_source && index_->valid(*capture.supersedes)) {
+        // The next turn needs this snapshot, a repeated one the source: the source's room before none at all.
+        const pc::SnapshotRef source = *capture.supersedes;
+        capture.source_superseded    = index_->supersede(source);
+        reserved                     = index_->reserve_host_image(tail, capture.claim);
+        if (!reserved && std::exchange(capture.source_superseded, false) && index_->valid(source)) { index_->unsupersede(source); }
+    }
     if (!reserved) {
         ++counters_.taps_skipped;
         return false;
     }
+    const std::optional<pc::SnapshotRef> gave_way = capture.source_superseded ? capture.supersedes : std::nullopt;
     pc::HostImageHold image(*index_, std::move(*reserved));
     // The anchor must outlive the copy: the capturing lane may release its path before it lands.
     pc::NodeRetention anchor;
@@ -375,6 +383,7 @@ bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, std::span<const
         (void)cudaStreamSynchronize(transfer_);
         if (start != nullptr) { recycle(start); }
         for (const cudaEvent_t event : {pending.read, pending.tail, pending.done}) { recycle(event); }
+        if (gave_way && index_->valid(*gave_way)) { index_->unsupersede(*gave_way); }
         throw;
     }
     captures_.back().image = image.release(); // poll publishes it
@@ -483,9 +492,24 @@ void PrefixCache::poll() {
         if (result.created) { ++counters_.taps_created; }
         // Only a published snapshot replaces the source: a publication that made none leaves the source its lineage's
         // resume point.
-        if (c.capture.supersedes && result.snapshot.valid() && index_->valid(*c.capture.supersedes) &&
-            *c.capture.supersedes != result.snapshot && index_->supersede(*c.capture.supersedes)) {
-            result.superseded = c.capture.supersedes;
+        if (c.capture.source_superseded) {
+            if (result.snapshot.valid()) {
+                result.superseded = c.capture.supersedes;
+            } else if (index_->valid(*c.capture.supersedes)) {
+                index_->unsupersede(*c.capture.supersedes);
+            }
+        } else if (c.capture.supersedes && result.snapshot.valid() && index_->valid(*c.capture.supersedes) &&
+                   *c.capture.supersedes != result.snapshot) {
+            if (c.capture.keeps_source) {
+                index_->keep_behind(result.snapshot, *c.capture.supersedes, c.capture.kind != pc::SnapshotKind::Endpoint);
+            } else {
+                // The endpoint of a turn that paused while it wrote: the turn's start passes from the pause's snapshot to it.
+                const pc::SnapshotRef start = c.capture.kind == pc::SnapshotKind::Endpoint
+                                                  ? index_->kept_source(*c.capture.supersedes)
+                                                  : pc::SnapshotRef{};
+                if (index_->supersede(*c.capture.supersedes)) { result.superseded = c.capture.supersedes; }
+                if (start.valid()) { index_->keep_behind(result.snapshot, start); }
+            }
         }
         if (c.capture.anchor.valid()) { index_->unretain_node(c.capture.anchor); }
         if (!c.forgotten) { published_[c.capture.id] = result; }

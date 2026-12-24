@@ -5,6 +5,9 @@
 //   superseded   a request that continues a snapshot and supersedes it fails: its own snapshot and block go, and the one
 //                it superseded is its lineage's resume point again.
 //   completed    the same request without a failure keeps both, the older one superseded.
+//   start        a reply that is its turn's only snapshot leaves the one the turn resumed from: another request with the turn's
+//                prompt starts there. A pause's snapshot passes it on to the reply's, and the idle pass keeps its own source.
+//   undelivered  a snapshot only on the SSD tier, whose parts find no room on the Host, gives way to the deepest one above the SSD.
 //   held         an entry another lane maps stays until that lane releases it.
 //   paused       a request that fails after a pause and a resume leaves nothing it published before the pause either; one
 //                dropped while paused keeps its entries and no capture result.
@@ -24,6 +27,10 @@
 #include "runtime/prefix_cache/paged_cache.h"
 
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <limits>
+#include <thread>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -62,7 +69,9 @@ struct Fixture {
     std::vector<TokenId> tokens;
     std::vector<std::uint64_t> hashes;
 
-    explicit Fixture(std::size_t image_bytes = kImageBytes, std::uint64_t host_bytes = std::uint64_t{8} << 20U) : image(image_bytes) {
+    explicit Fixture(std::size_t image_bytes = kImageBytes, std::uint64_t host_bytes = std::uint64_t{8} << 20U,
+                     const std::filesystem::path& ssd = {})
+        : image(image_bytes) {
         LayoutBuilder builder;
         const DeviceKVPagePoolLayout layout = plan_device_kv_page_pool(
             builder, {.page_group_count = kPages,
@@ -75,6 +84,10 @@ struct Fixture {
         paged::PrefixCacheConfig config;
         config.model_name = "test";
         config.kv_pages   = kPages;
+        if (!ssd.empty()) {
+            config.ssd_bytes     = std::uint64_t{64} << 20U;
+            config.ssd_directory = ssd;
+        }
         cache             = std::make_unique<paged::PrefixCache>(config, *pool, images, host_bytes, device.stream);
         for (std::uint32_t i = 0; i < 4 * pc::kBlockTokens; ++i) { tokens.push_back(static_cast<TokenId>(1000 + i)); }
         hashes = pc::block_lookup_hashes(tokens, {});
@@ -160,6 +173,188 @@ void superseded(bool failed) {
         check(f.cache->index().snapshot(older).superseded, "the older snapshot stays superseded");
     }
     check(f.cache->known_captures() == 0, "no capture result is kept");
+}
+
+void start(bool pauses, bool background) {
+    std::printf("== start%s%s\n", pauses ? ", paused while it writes" : "", background ? ", the idle pass" : "");
+    Fixture f;
+    Fixture::Request first;
+    f.publish_block(first);
+    const pc::SnapshotRef began = f.publish_snapshot(first, std::nullopt);
+    (void)f.release(first, false);
+    // The turn: its prompt ends one token past the block it resumed from, its reply two blocks on.
+    std::vector<pc::NodeRef> path{f.cache->index().snapshot(began).anchor};
+    f.cache->index().acquire_path(path);
+    f.cache->index().note_hit(began, true, !background);
+    Fixture::Request turn{.path = path, .publication = {}, .pages = {}};
+    paged::LaneUse use;
+    use.resume = use.source = began;
+    use.base                = pc::kBlockTokens;
+    std::vector<DeviceKVPageLease> pages(4);
+    std::uint64_t id = 100;
+    const auto reply = [&](bool pausing) {
+        f.publish_block(turn);
+        use.path = turn.path;
+        const auto frontier = static_cast<std::uint32_t>(turn.path.size()) * pc::kBlockTokens;
+        const bool taken    = paged::capture_lane(*f.cache, use,
+                                                  {.id = ++id, .lane = 0, .frontier = frontier, .kind = background ? pc::SnapshotKind::Tap : pc::SnapshotKind::Endpoint,
+                                                   .ends = true, .prompt = background ? 0U : pc::kBlockTokens + 1, .background = background, .resume_point = pausing},
+                                                  f.tokens, pages, f.device.stream);
+        f.cache->drain();
+        const auto result = f.cache->capture_result(id);
+        if (!taken || !result) { throw std::runtime_error("the capture published nothing"); }
+        return result->snapshot;
+    };
+    pc::SnapshotRef latest = reply(pauses);
+    if (pauses) {
+        f.cache->index().note_hit(latest, false); // the resume
+        use.resume             = latest;
+        const auto pause_point = latest;
+        latest                 = reply(false);
+        check(f.cache->index().snapshot(pause_point).superseded, "the reply's snapshot supersedes the pause's");
+    }
+    const auto& index = f.cache->index();
+    check(!index.snapshot(began).superseded && index.kept_source(latest) == began, "the snapshot the turn began from stays behind the turn's own");
+    f.cache->index().note_hit(latest);
+    check(index.snapshot(began).superseded, "the next turn supersedes it");
+    f.cache->index().release_path(turn.path);
+}
+
+// The idle pass takes two snapshots: its source stays behind the later one, where the next turn resumes, and that turn releases it.
+void pass_of_two() {
+    std::printf("== the idle pass, two snapshots\n");
+    Fixture f;
+    Fixture::Request first;
+    f.publish_block(first);
+    const pc::SnapshotRef began = f.publish_snapshot(first, std::nullopt);
+    (void)f.release(first, false);
+    std::vector<pc::NodeRef> path{f.cache->index().snapshot(began).anchor};
+    f.cache->index().acquire_path(path);
+    f.cache->index().note_hit(began, true, false);
+    Fixture::Request pass{.path = path, .publication = {}, .pages = {}};
+    paged::LaneUse use;
+    use.resume = use.source = began;
+    use.base                = pc::kBlockTokens;
+    std::vector<DeviceKVPageLease> pages(4);
+    std::vector<pc::SnapshotRef> taken;
+    for (std::uint64_t id = 1; id <= 2; ++id) {
+        f.publish_block(pass);
+        use.path = pass.path;
+        if (!paged::capture_lane(*f.cache, use,
+                                 {.id = id, .lane = 0, .frontier = static_cast<std::uint32_t>(pass.path.size()) * pc::kBlockTokens, .kind = pc::SnapshotKind::Tap,
+                                  .ends = id == 2, .background = true},
+                                 f.tokens, pages, f.device.stream)) {
+            throw std::runtime_error("the test's Host tier is too small");
+        }
+        f.cache->drain();
+        taken.push_back(f.cache->capture_result(id)->snapshot);
+    }
+    pc::PrefixCacheIndex& index = f.cache->index();
+    check(!index.snapshot(began).superseded && index.kept_source(taken[1]) == began, "the source stays behind the later snapshot");
+    index.note_hit(taken[1]);
+    check(index.snapshot(began).superseded, "the next turn, resumed there, releases it");
+    index.check_invariants();
+    index.release_path(pass.path);
+}
+
+// A Host tier full of images nothing displaces but the turn's own start: the reply's snapshot takes that one's room.
+void full_tier() {
+    std::printf("== a full Host tier\n");
+    Fixture f(kImageBytes, std::uint64_t{1} << 20U);
+    pc::PrefixCacheIndex& index = f.cache->index();
+    Fixture::Request first;
+    f.publish_block(first);
+    const pc::SnapshotRef began = f.publish_snapshot(first, std::nullopt);
+    std::vector<pc::NodeRef> path{index.snapshot(began).anchor};
+    index.acquire_path(path);
+    (void)f.release(first, false);
+    index.note_hit(began);
+    std::vector<pc::HostImageReservation> images;
+    {
+        const pc::SnapshotPin keeps(index, began);
+        while (auto image = index.reserve_host_image(false, std::numeric_limits<double>::infinity())) { images.push_back(std::move(*image)); }
+    }
+    Fixture::Request turn{.path = path, .publication = {}, .pages = {}};
+    f.publish_block(turn);
+    paged::LaneUse use;
+    use.resume = use.source = began;
+    use.base                = pc::kBlockTokens;
+    use.path                = turn.path;
+    std::vector<DeviceKVPageLease> pages(4);
+    const auto reply = [&](std::uint64_t id) {
+        return paged::capture_lane(*f.cache, use,
+                                   {.id = id, .lane = 0, .frontier = 2 * pc::kBlockTokens, .kind = pc::SnapshotKind::Endpoint, .ends = true, .prompt = pc::kBlockTokens + 1},
+                                   f.tokens, pages, f.device.stream);
+    };
+    {
+        const pc::SnapshotPin keeps(index, began);
+        check(!reply(1), "no room at all: the reply takes no snapshot");
+        check(!index.snapshot(began).superseded && use.resume == began, "and the turn's start is as it was");
+    }
+    const bool taken = reply(2);
+    f.cache->drain();
+    const auto result = f.cache->capture_result(2);
+    check(taken && result && result->created && !index.valid(began), "the turn's start gives way to the reply");
+    for (pc::HostImageReservation& image : images) { index.release_host_image(std::move(image)); }
+    index.check_invariants();
+    index.release_path(turn.path);
+}
+
+void undelivered() {
+    std::printf("== undelivered\n");
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "infernix_paged_prefix_ssd";
+    std::filesystem::create_directories(folder);
+    {
+        Fixture f(kImageBytes, std::uint64_t{1} << 20U, folder);
+        pc::PrefixCacheIndex& index = f.cache->index();
+        Fixture::Request request;
+        f.publish_block(request);
+        const pc::SnapshotRef shallow = f.publish_snapshot(request, std::nullopt);
+        f.publish_block(request);
+        const pc::SnapshotRef deep = f.publish_snapshot(request, std::nullopt);
+        (void)f.release(request, false);
+        // Half of the Host tier taken by images: the SSD tier writes only while more than a quarter would be lost.
+        std::vector<pc::HostImageReservation> images;
+        while (2 * index.host_lossless_slabs() > index.host_slab_limit()) {
+            auto image = index.reserve_host_image(false, std::numeric_limits<double>::infinity());
+            if (!image) { break; }
+            images.push_back(std::move(*image));
+        }
+        for (int i = 0; i < 500 && index.snapshot(deep).ssd != pc::CopyState::Resident; ++i) {
+            (void)f.cache->poll_ssd();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        check(index.snapshot(deep).ssd == pc::CopyState::Resident, "the deeper snapshot is on the SSD");
+        // The Host tier filled by images nothing displaces, the shallow snapshot and its block pinned: the deep one's Host copies go.
+        const std::vector<pc::NodeRef> pinned{index.snapshot(shallow).anchor};
+        index.acquire_path(pinned);
+        const pc::SnapshotPin keeps(index, shallow);
+        while (auto image = index.reserve_host_image(false, std::numeric_limits<double>::infinity())) { images.push_back(std::move(*image)); }
+        f.cache->drain();
+        const auto match = index.match(f.tokens, f.hashes, {}, static_cast<std::uint32_t>(f.tokens.size()));
+        const bool there = match.candidates.size() == 2 && match.candidates[0].snapshot == deep && match.candidates[0].ssd_bytes != 0 &&
+                           match.candidates[1].snapshot == shallow && match.candidates[1].ssd_bytes == 0;
+        check(there, "the deeper snapshot is only on the SSD, the other on the Host");
+        if (there) {
+            // Asked again while a write is in flight, which could still make room, as the Engine does.
+            bool waiting = true;
+            std::vector<paged::SourceCandidate> sources;
+            for (int i = 0; i < 500 && waiting; ++i) {
+                waiting = false;
+                sources = paged::offer_sources(*f.cache, match, 0, static_cast<std::uint32_t>(f.tokens.size()), waiting);
+                if (waiting) {
+                    (void)f.cache->poll_ssd();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
+            check(!waiting && sources.size() == 2 && sources[0].quote && sources[0].quote->snapshot == shallow && sources[1].reused_tokens == 0,
+                  "the request is offered the shallower one, then the root");
+        }
+        for (pc::HostImageReservation& image : images) { index.release_host_image(std::move(image)); }
+        index.release_path(pinned);
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(folder, ignored);
 }
 
 void held() {
@@ -367,6 +562,12 @@ int main() {
     try {
         superseded(true);
         superseded(false);
+        start(false, false);
+        start(true, false);
+        start(false, true);
+        pass_of_two();
+        full_tier();
+        undelivered();
         held();
         paused();
         ended(false);

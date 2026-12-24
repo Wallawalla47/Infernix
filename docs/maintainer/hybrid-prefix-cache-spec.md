@@ -1231,14 +1231,21 @@ and no transfer reads it (the node is unpinned), the node adopts the sequence's 
 returns to the pool, so a recomputed block never occupies two pages. Pinning the old copy beside the
 private page would turn evictable cache, which admission counted as room, into a second resident
 page per block: a long replay in a pool sized to one context would then exhaust it before its first
-decode unit. Only a copy that is already pinned leaves the page private (`Duplicate`, freed at
-finish). A Host-only node likewise adopts the recomputed page as its Device copy.
+decode unit. Where the copy is pinned, by another sequence that computed or mapped the block beside this one, the sequence's
+row maps the cached page from there on, behind its queued work, and its private page returns to the pool: the block would
+otherwise hold two pages until both sequences had ended, and the longer one would meet the end of a pool of one context below
+its limit. A page stays private (`Duplicate`, freed at finish) while a restore still fills the cached copy, and with
+Qwen4's MTP drafter where the block's last MTP cell encodes another next token. A Host-only node likewise adopts the
+recomputed page as its Device copy.
 A recomputation need not repeat the earlier bits: the default route's kernels depend on the call's
 width, and a resume recomputes on another call grid. So when an unpinned node adopts the page, its
 Host copy of the earlier computation goes, and the write-through backs the new page; otherwise Host
 restores and saved files would serve the earlier bits beside snapshots taken from the new page. A
 pinned node keeps its Host copy, whose slab a restore copy may be reading. `--reproducible`
-recomputes identical bits, so there the drop changes nothing but a Host write. KV-write elision,
+recomputes identical bits, so there the drop changes nothing but a Host write. For that to hold, the Qwen families
+publish on that route only what whole prefill calls computed, up to the last multiple of the prefill chunk the prompt has
+reached: the blocks of a prompt's shorter last call may differ from those a longer prompt computes there, and a sharer
+would read them. Nothing is lost, as a request resumes only at those positions. KV-write elision,
 which maps the existing pages and discards those writes, is an optional optimisation (§12.4).
 
 ### 7.6 Block commit (prefill and decode)
@@ -1636,7 +1643,7 @@ breakpoint or structural boundary, or at the divergence of coalesced requests, �
 by conversations, so it is superseded only while no other conversation has continued from it: while
 the tree below it is a single chain. Until then it is just its lineage's snapshot.
 
-**A turn's own start is kept (Qwen3.5 and Qwen4, 2026-12-23, IC-D63).** An endpoint that is its turn's only snapshot does
+**A turn's own start is kept (every family; Qwen3.5 and Qwen4 since 2026-12-23).** An endpoint that is its turn's only snapshot does
 not supersede the one the turn resumed from at once: until the next turn resumes at the endpoint, this one may be asked for
 again (a regenerated, changed or cancelled reply), and it starts there. `keep_behind` records the source with the
 endpoint, and the first counted hit on the endpoint supersedes it, with the endpoints passed (a decision's hit does not: it
@@ -1644,9 +1651,18 @@ leaves the conversation where it is). So a conversation holds two images between
 first a full Host tier gave up, and a repeated last turn then recomputed most of its conversation. Of the pair the source
 is the cheaper: a kept endpoint is valued at a quarter of what it saves (`kRepeatShare`; 2 to 4 % of recorded agent turns
 were repeated), without its hits and never above the new endpoint, and that endpoint as if the source were gone. It gives
-way at once where the endpoint would otherwise find no room. A turn that pauses while it writes keeps its start behind the
+way at once where the endpoint would otherwise find no room. A conversation's first reply, which follows the prompt's own
+snapshot and keeps no start, competes in a full tier by its value alone: the few tokens it saves are then worth less than
+another conversation's start. A turn that pauses while it writes keeps its start behind the
 pause's snapshot, and its endpoint takes it over (`kept_source`). The link is not saved in the cache file: after a restart
-the source is an ordinary retained snapshot.
+the source is an ordinary retained snapshot. On Qwen3.5 without a Host tier the source is kept only while a Device slot is free:
+its slot would else be another conversation's only snapshot.
+
+The idle pass (§7.9) does not move the conversation on either: what it resumed from, the turn's tap, its reply's endpoint or its
+start, stays behind the pass's own snapshot until a client's request resumes there, and that hit supersedes the whole chain.
+The pass took its snapshot from the history as the next prompt will hold it, so a tap kept so is valued like a kept endpoint
+(`covers`). A pass that takes several snapshots hands it on to the latest, where the next turn resumes. It gives way at once
+where the pass's snapshot would otherwise find no room.
 
 **Passed endpoints.** When a lineage supersedes the snapshot it resumed from, every `Endpoint`
 whose nearest snapshot above it is that one, that has never been resumed from, and whose path the
@@ -1842,20 +1858,23 @@ conversations' admissions push its blocks off the Device (KVFlow, NeurIPS 2025; 
 
 - When a finished request produced tool calls (`OutputSession::has_tool_calls`), the Engine holds
   what its next turn resumes from: the endpoint the finish published (an echoing client) and the
-  prompt's last tap (a client re-rendering the reply), until `N` seconds have passed. A reply too
+  prompt's last tap (a client re-rendering the reply), or, where the reply is the turn's only
+  snapshot, the start kept behind it (§9.3), until `N` seconds have passed. A reply too
   short for an endpoint (fewer than 64 tokens past the deepest snapshot) holds the deepest snapshot
   the lane resumed from or published instead.
 - The holds share the queue holds' ranks after every queued request's source, earliest deadline
   first, within `kMaxQueueHolds`, and so share their effect: the held paths' Device copies are
   evicted after every unheld entry, and a held snapshot is never a Host victim. A hold ends when
-  the conversation's next request binds from one of its snapshots, or at its deadline; it never
+  the conversation's next request binds from one of its snapshots, or at its deadline, for which an
+  idle Engine wakes once (so that `--ram-resize auto` can give the memory back); it never
   blocks an admission or a unit reservation.
 - The idle pass over such a turn (§7.9) computes the history the client may send instead. What it
   leaves is held the same way (`EngineCore`: `Request::after_tool_call`).
 - Every family but Qwen3.5 takes its snapshots straight to the Host, and they publish once their
   copies land, after the lane may have been reused. `ToolHolds` (`runtime/prefix_cache/queue_holds.h`)
   therefore keeps the ids of a finished request's last two captures and holds each as it lands. The
-  idle pass does not end a hold when it binds from it: a pass that yields leaves nothing in its place.
+  idle pass does not end a hold when it binds from it: a pass that yields leaves nothing in its place. One that completes
+  replaces the hold it started from.
   Qwen4's lane slot may still hold the image of a held capture (`resident_capture`), so the hold
   gives the capture's result back to the lane at its end.
 - A hold changes which snapshot a conversation's next turn resumes from, not how any computation

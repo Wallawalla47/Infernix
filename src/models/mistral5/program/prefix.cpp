@@ -144,7 +144,7 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     std::optional<std::size_t> chosen;
     if (!match.candidates.empty()) { chosen = index.choose(match, source_limit(base, resume)).candidate; }
     if (!resume && await_sibling(base, chosen ? match.candidates[*chosen].frontier : 0U)) { return {}; }
-    return paged::offer_sources(*prefix_, match, chosen, waiting_for_ssd_);
+    return paged::offer_sources(*prefix_, std::move(match), chosen, source_limit(base, resume), waiting_for_ssd_);
 }
 
 // No sources: the Engine asks again at each of that lane's prompt calls.
@@ -220,7 +220,8 @@ bool Program::make_room(std::uint32_t pages) {
 }
 
 void Program::restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate& source, bool resumed) {
-    const auto numbers = paged::restore_source(*prefix_, *pool_, source, l.prefix, l.permit, l.pages, slot, device_.stream, resumed);
+    const auto numbers = paged::restore_source(*prefix_, *pool_, source, l.prefix, l.permit, l.pages, slot, device_.stream, resumed,
+                                               l.options.publish_endpoint && !l.options.background);
     auto* row = static_cast<int*>(plan_.pages.bind(backing_).data) + slot * plan_.pages_per_lane;
     upload_pinned(row, numbers.data(), numbers.size() * sizeof(int), device_.stream);
     l.processed = l.prefix.base;
@@ -244,21 +245,23 @@ bool Program::captures_generated(const Lane& l, std::uint32_t gain) const noexce
            !(plan_.mtp && l.processed % pc::kBlockTokens == 0) && l.processed >= p.deepest() + gain;
 }
 
-void Program::capture_generated(Lane& l, std::uint32_t slot, std::uint32_t gain) {
+void Program::capture_generated(Lane& l, std::uint32_t slot, std::uint32_t gain, bool pausing) {
     if (!captures_generated(l, gain)) { return; }
     auto& p = l.prefix;
     const std::span<const TokenId> ledger(l.tokens);
     p.cut_extras = p.identity->ledger_extras(ledger, plan_.mtp);
     p.cut_hashes = pc::block_lookup_hashes(ledger, p.cut_extras);
-    capture_state(l, slot, pc::SnapshotKind::Endpoint);
+    capture_state(l, slot, pc::SnapshotKind::Endpoint, pausing);
 }
 
-void Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind) {
+void Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind, bool pausing) {
     auto& p = l.prefix;
     if (!ledger_.usable() || (flags_ && static_cast<int*>(flags_->data())[slot])) { return; }
     const pc::PromptKeys keys{l.tokens, p.cut_hashes.empty() ? p.identity->block_hashes : p.cut_hashes,
                               p.cut_extras.empty() ? p.identity->block_extras : p.cut_extras};
-    (void)paged::capture_ledger(*prefix_, p, keys, l.pages, {.id = ++next_capture_, .lane = slot, .frontier = l.processed, .kind = kind, .ends = kind == pc::SnapshotKind::Endpoint},
+    (void)paged::capture_ledger(*prefix_, p, keys, l.pages,
+                                {.id = ++next_capture_, .lane = slot, .frontier = l.processed, .kind = kind, .ends = kind == pc::SnapshotKind::Endpoint,
+                                 .prompt = l.prompt, .background = l.options.background, .resume_point = pausing},
                                 device_.stream, [&](std::size_t i, DeviceKVPageHandle shared) {
         const int page = static_cast<int>(pool_->page_number(shared));
         auto* row = static_cast<int*>(plan_.pages.bind(backing_).data) + slot * plan_.pages_per_lane;

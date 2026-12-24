@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "runtime/prefix_cache/block_hash.h"
+#include "runtime/prefix_cache/source_policy.h"
 #include "runtime/prefix_cache/ssd_write_budget.h"
 
 #include <utility>
@@ -68,19 +69,26 @@ PrefixCacheConfig lane_cache_config(const ContextCacheOptions& options, std::str
     return config;
 }
 
-std::vector<SourceCandidate> offer_sources(PrefixCache& cache, const pc::MatchResult& match, std::optional<std::size_t> chosen, bool& waiting) {
+std::vector<SourceCandidate> offer_sources(PrefixCache& cache, pc::MatchResult match, std::optional<std::size_t> chosen,
+                                           std::uint32_t prompt_tokens, bool& waiting) {
     SourceCandidate root;
     root.cached_block_tokens = static_cast<std::uint32_t>(match.path.size()) * pc::kBlockTokens;
     if (!chosen) { return {root}; }
-    const pc::MatchCandidate& c = match.candidates[*chosen];
-    if (c.ssd_bytes != 0) {
-        const pc::SsdTier::Promotion promotion = cache.promote(c.snapshot);
+    if (match.candidates[*chosen].ssd_bytes != 0) {
+        const pc::SsdTier::Promotion promotion = cache.promote(match.candidates[*chosen].snapshot);
         if (promotion == pc::SsdTier::Promotion::Pending) {
             waiting = true;
             return {};
         }
-        if (promotion == pc::SsdTier::Promotion::Unavailable) { return {root}; }
+        if (promotion == pc::SsdTier::Promotion::Unavailable) {
+            // The Host tier cannot take it now, or a failed read dropped it: the best source above the SSD serves instead
+            // (hybrid-prefix-cache-spec §5.7).
+            std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) { return c.ssd_bytes != 0 || !cache.index().valid(c.snapshot); });
+            chosen = cache.index().choose(match, prompt_tokens).candidate;
+            if (!chosen) { return {root}; }
+        }
     }
+    const pc::MatchCandidate& c = match.candidates[*chosen];
     auto quote      = std::make_shared<PrefixQuote>();
     quote->snapshot = c.snapshot;
     quote->path.assign(match.path.begin(), match.path.begin() + c.path_blocks);
@@ -116,7 +124,7 @@ std::optional<QuotePins> pin_quote(PrefixCache& cache, const PrefixQuote& quote,
 
 std::vector<int> restore_source(PrefixCache& cache, DeviceKVPagePool& pool, const SourceCandidate& source, LaneUse& use,
                                 DeviceKVPageReservation& permit, std::vector<DeviceKVPageLease>& pages, std::uint32_t lane, cudaStream_t stream,
-                                bool resumed) {
+                                bool resumed, bool moves_on) {
     const PrefixQuote& quote     = *source.quote;
     pc::PrefixCacheIndex& index  = cache.index();
     const std::uint32_t frontier = source.reused_tokens;
@@ -145,7 +153,7 @@ std::vector<int> restore_source(PrefixCache& cache, DeviceKVPagePool& pool, cons
     use.source = quote.snapshot;
     use.resume = quote.snapshot;
     use.path   = quote.path;
-    index.note_hit(quote.snapshot, !resumed);
+    index.note_hit(quote.snapshot, !resumed, moves_on);
     if (!resumed) {
         ++cache.counters().admissions;
         cache.counters().reused_tokens += frontier;
@@ -166,11 +174,17 @@ bool capture_lane(PrefixCache& cache, LaneUse& use, const CaptureAt& at, std::sp
         c.tail_page = pages[blocks].valid() ? pages[blocks].handle() : cache.page(cache.index().node(use.path[blocks]).device_id);
     }
     c.kind       = at.kind;
-    c.claim      = cache.index().estimate_priority(use.deepest(), at.frontier, !c.tail.empty(), use.path);
+    c.claim      = at.resume_point ? pc::kResumePointClaim
+                                   : cache.index().estimate_priority(use.deepest(), at.frontier, !c.tail.empty(), use.path);
     c.supersedes = use.resume; // the lineage resumes from the newer state
+    // An endpoint that is its turn's only snapshot: the turn may be asked for again, and starts at the source. Not a paused
+    // turn's own resume point past its prompt, which passes on what it kept itself (PrefixCache::poll).
+    c.keeps_source = use.resume && cache.index().valid(*use.resume) &&
+                     (at.background || (at.kind == pc::SnapshotKind::Endpoint && at.frontier >= at.prompt &&
+                                        cache.index().snapshot(*use.resume).frontier < at.prompt));
     if (!cache.capture(at.lane, std::move(c), std::span<const pc::NodeRef>(use.path).first(blocks), stream)) { return false; }
     use.captured = at.frontier;
-    use.resume.reset();
+    if (!at.background) { use.resume.reset(); } // the idle pass's latest snapshot, where the next turn resumes, keeps the source
     use.captures.push_back(at.id);
     if (at.ends) {
         if (!tail.empty() && pages[blocks].valid()) { cache.hold_tail(at.id, std::move(pages[blocks])); }

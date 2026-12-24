@@ -712,10 +712,18 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
 void ProgramImpl::hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) {
     if (!hybrid_) { return; }
     const std::array<pc::SnapshotRef, 2> sources = std::exchange(hybrid_finished_sources_, {});
+    const pc::SnapshotRef from                   = std::exchange(hybrid_finished_from_, {});
     const pc::PrefixCacheIndex& index            = hybrid_->index();
     if (std::none_of(sources.begin(), sources.end(),
                      [&](pc::SnapshotRef source) { return index.valid(source); })) {
         return;
+    }
+    // The idle pass over a turn that ended in a tool call leaves a later state of the same conversation, which replaces the
+    // hold it started from (ToolHolds::place).
+    if (from.valid()) {
+        std::erase_if(hybrid_tool_holds_, [&](const HybridToolHold& hold) {
+            return std::find(hold.sources.begin(), hold.sources.end(), from) != hold.sources.end();
+        });
     }
     hybrid_tool_holds_.push_back(HybridToolHold{.sources = sources, .deadline = deadline});
     std::stable_sort(hybrid_tool_holds_.begin(), hybrid_tool_holds_.end(),
@@ -1320,12 +1328,14 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
     lane_state.active           = true;
     lane_state.publish          = publish;
     lane_state.publish_endpoint = base.summary.publish_endpoint;
+    lane_state.background       = base.background;
     lane_state.path_hash        = full == 0 ? pc::kRootLookupHash : hb.path_hash;
     lane_state.trailing_extra   = trailing_extra_key(prompt, ranges);
     lane_state.deepest_snapshot = reuse;
     lane_state.prompt_tokens    = n;
     lane_state.resume_snapshot  = reuse != 0 ? quote.snapshot : pc::SnapshotRef{};
     lane_state.resume_frontier  = reuse;
+    lane_state.source_snapshot  = lane_state.resume_snapshot;
     lane_state.latest_snapshot  = lane_state.resume_snapshot;
     lane_state.latest_frontier  = reuse;
     lane_state.last_capture     = reuse;
@@ -1339,13 +1349,14 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
     ++counters.admissions;
     if (reuse != 0) {
         // A resume is the request admitted before, recovering: no GDSF frequency.
-        index.note_hit(quote.snapshot, tx.resume == nullptr, base.summary.publish_endpoint);
+        index.note_hit(quote.snapshot, tx.resume == nullptr, base.summary.publish_endpoint && !base.background);
         ++counters.snapshot_hits;
         counters.reused_tokens += reuse;
         index.unpin_snapshot(quote.snapshot);
         hb.snapshot_pinned = false;
-        // The lane resumes its own conversation now: a hold for its next turn has served.
-        if (std::erase_if(hybrid_tool_holds_, [&](const HybridToolHold& hold) {
+        // The lane resumes its own conversation now: a hold for its next turn has served. The idle pass is no client: one that
+        // yields leaves nothing in the hold's place (hybrid-prefix-cache-spec §9.7).
+        if (!base.background && std::erase_if(hybrid_tool_holds_, [&](const HybridToolHold& hold) {
                 return std::find(hold.sources.begin(), hold.sources.end(), quote.snapshot) !=
                        hold.sources.end();
             }) != 0) {
@@ -1550,8 +1561,8 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             lane.tap_snapshot = published.snapshot;
             lane.tap_frontier = tap.frontier;
         }
-        (void)hybrid_->start_snapshot_host_write(published.snapshot, device.stream,
-                                                 device.transfer_stream);
+        const bool written = hybrid_->start_snapshot_host_write(published.snapshot, device.stream, device.transfer_stream);
+        if (lane.background) { hybrid_keep_pass_source(lane, sequence, published.snapshot, written); }
         // Continuous write-through: the blocks up to this tap are now reachable from a snapshot, so they go to the
         // Host tier as the prefill passes them (about 34 MB a 1,024-token chunk on the 27B's INT8 KV, behind the
         // chunk on the transfer stream) and not in one batch when the lane releases. A pause or a finish then
@@ -1566,6 +1577,30 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             } catch (...) {} // as at release: a refused or failed write leaves the blocks for the release's batch
         }
     }
+}
+
+void ProgramImpl::hybrid_keep_pass_source(HybridLaneState& lane, SequenceState& sequence, pc::SnapshotRef snapshot, bool written) {
+    pc::PrefixCacheIndex& index = hybrid_->index();
+    if (lane.resume_snapshot.valid()) {
+        if (!written && hybrid_->host_tier()) {
+            // It gives way only where the pass's own snapshot finds no room.
+            (void)hybrid_supersede_resume(lane, lane.deepest_snapshot, sequence.ledger);
+            (void)hybrid_->start_snapshot_host_write(snapshot, device.stream, device.transfer_stream);
+            return;
+        }
+        lane.pass_source = std::exchange(lane.resume_snapshot, pc::SnapshotRef{});
+    }
+    if (!lane.pass_source.valid() || !index.valid(lane.pass_source)) { return; }
+    if (!written && hybrid_->host_tier()) { // a later snapshot of the pass: likewise
+        const bool changed = index.supersede(lane.pass_source);
+        if (hybrid_->start_snapshot_host_write(snapshot, device.stream, device.transfer_stream)) {
+            lane.pass_source = {};
+            return;
+        }
+        if (changed && index.valid(lane.pass_source)) { index.unsupersede(lane.pass_source); }
+    }
+    // The pass's latest snapshot keeps it: an earlier one is superseded by this one.
+    if (index.valid(lane.pass_source)) { index.keep_behind(snapshot, lane.pass_source, true); }
 }
 
 bool ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t frontier,
@@ -1596,13 +1631,19 @@ std::optional<HybridPendingTap> ProgramImpl::hybrid_reserve_tap(SequenceState& s
     pc::PrefixCacheIndex& index   = hybrid_->index();
     HybridCacheCounters& counters = hybrid_->counters();
     no_room                       = true;
-    // Superseded first so the slot can come from the lineage; undone if the tap is not taken.
-    const HybridSupersession superseded{
-        .resume = hybrid_supersede_resume(lane, frontier, sequence.ledger),
+    // Superseded first so the slot can come from the lineage; undone if the tap is not taken. The idle pass's source gives way
+    // only where the tap finds no slot otherwise (hybrid_keep_pass_source).
+    const bool keeps_source = lane.background && hybrid_keeps_start();
+    HybridSupersession superseded{
+        .resume = keeps_source ? HybridSuperseded{} : hybrid_supersede_resume(lane, frontier, sequence.ledger),
         .tap    = hybrid_supersede_tap(lane, frontier),
     };
-    const std::optional<std::uint32_t> slot = index.acquire_device_slot(
-        index.estimate_priority(lane.last_capture, frontier, frontier % kBlock != 0, lane.path));
+    const double claim = index.estimate_priority(lane.last_capture, frontier, frontier % kBlock != 0, lane.path);
+    std::optional<std::uint32_t> slot = index.acquire_device_slot(claim);
+    if (!slot && keeps_source) {
+        superseded.resume = hybrid_supersede_resume(lane, frontier, sequence.ledger);
+        slot              = index.acquire_device_slot(claim);
+    }
     if (!slot) {
         hybrid_undo_supersession(lane, superseded);
         if (!retry) {
@@ -1736,6 +1777,10 @@ std::uint32_t ProgramImpl::hybrid_wide_step_limit(std::uint32_t lane, std::uint3
                                        tokens);
     }
     return tokens;
+}
+
+bool ProgramImpl::hybrid_keeps_start() const noexcept {
+    return hybrid_->host_tier() || hybrid_->index().free_device_slots() != 0;
 }
 
 HybridSuperseded ProgramImpl::hybrid_supersede_resume(HybridLaneState& lane,
@@ -1877,6 +1922,11 @@ void ProgramImpl::hybrid_finish_lane(SequenceState& sequence, bool endpoint,
     const HybridLaneState& lane     = hybrid_lanes_[sequence.lane];
     hybrid_finished_sources_[0]     = published.valid() ? published : lane.latest_snapshot;
     hybrid_finished_sources_[1]     = lane.tap_snapshot;
+    // A turn whose only state is its reply: a client that does not send the reply back as it was resumes where the turn began.
+    if (!lane.tap_snapshot.valid() && published.valid()) { hybrid_finished_sources_[1] = hybrid_->index().kept_source(published); }
+    // And the idle pass's own snapshot keeps what the pass started from.
+    if (lane.background && !hybrid_finished_sources_[1].valid() && lane.pass_source.valid()) { hybrid_finished_sources_[1] = lane.pass_source; }
+    hybrid_finished_from_ = lane.source_snapshot;
     if (created != nullptr && lane.publish) {
         // The prompt tokens past the resume frontier whose state this sequence's snapshots made
         // reusable (Anthropic's cache_creation_input_tokens).
@@ -1944,10 +1994,13 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_endpoint(SequenceState& sequence, bo
                 // at the endpoint (keep_behind) and gives way only where the endpoint finds no room otherwise.
                 // Not a paused turn's own resume point past its prompt: a repeated turn cannot start there, and the start
                 // that one kept passes to this endpoint.
+                // Without a Host tier it stays only while a slot is free: the endpoint's slot would else be another
+                // conversation's only snapshot.
                 pc::SnapshotRef kept, start;
-                if (kind == pc::SnapshotKind::Endpoint && lane_state.resume_snapshot.valid() && index.valid(lane_state.resume_snapshot)) {
+                if ((kind == pc::SnapshotKind::Endpoint || lane_state.background) && lane_state.resume_snapshot.valid() &&
+                    index.valid(lane_state.resume_snapshot)) {
                     if (lane_state.resume_frontier < lane_state.prompt_tokens) {
-                        kept = lane_state.resume_snapshot;
+                        if (hybrid_keeps_start()) { kept = lane_state.resume_snapshot; }
                     } else {
                         start = index.kept_source(lane_state.resume_snapshot);
                     }
@@ -2054,7 +2107,8 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_endpoint(SequenceState& sequence, bo
                                 (void)write();
                             }
                             if (lane_state.resume_snapshot.valid() && index.valid(lane_state.resume_snapshot)) {
-                                index.keep_behind(published.snapshot, std::exchange(lane_state.resume_snapshot, pc::SnapshotRef{}));
+                                index.keep_behind(published.snapshot, std::exchange(lane_state.resume_snapshot, pc::SnapshotRef{}),
+                                                  lane_state.background);
                             } else if (start.valid() && index.valid(start)) {
                                 index.keep_behind(published.snapshot, start);
                             }

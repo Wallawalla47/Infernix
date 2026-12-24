@@ -233,21 +233,25 @@ void PrefixCacheIndex::note_hit(SnapshotRef snapshot, bool counted, bool moves_o
         retain_again(snapshot.index);
     }
     if (!counted || !moves_on) { return; }
-    const SnapshotRef source = std::exchange(entry.behind, SnapshotRef{});
-    if (source.valid() && valid(source)) {
+    // The idle pass keeps a reply's endpoint behind its own snapshot, and that endpoint may keep the start of its turn.
+    for (SnapshotRef source = std::exchange(entry.behind, SnapshotRef{}); source.valid() && valid(source);) {
+        const SnapshotRef start = std::exchange(snapshots_[source.index].behind, SnapshotRef{});
         (void)supersede(source, path_tokens(entry, snapshots_[source.index].frontier));
+        source = start;
     }
 }
 
-void PrefixCacheIndex::keep_behind(SnapshotRef snapshot, SnapshotRef source) {
+void PrefixCacheIndex::keep_behind(SnapshotRef snapshot, SnapshotRef source, bool covers) {
     if (snapshot == source) { return; }
     Snapshot& entry = require(snapshot);
     if (require(source).frontier >= entry.frontier) { return; }
     entry.behind = source;
-    if (snapshots_[source.index].kind != SnapshotKind::Endpoint) { return; }
-    snapshots_[source.index].kept_for = snapshot;
+    const SnapshotKind kind = snapshots_[source.index].kind;
+    if (kind != SnapshotKind::Endpoint && !(covers && kind == SnapshotKind::Tap)) { return; }
+    const SnapshotRef before = std::exchange(snapshots_[source.index].kept_for, snapshot);
     update_priority(source.index);
     update_priority(snapshot.index);
+    if (before.valid() && before != snapshot && valid(before)) { update_priority(before.index); } // valued without it until now
 }
 
 SnapshotRef PrefixCacheIndex::kept_source(SnapshotRef snapshot) const {
@@ -257,6 +261,12 @@ SnapshotRef PrefixCacheIndex::kept_source(SnapshotRef snapshot) const {
 
 bool PrefixCacheIndex::kept_behind(const Snapshot& snapshot) const noexcept {
     return !snapshot.superseded && snapshot.kept_for.valid() && valid(snapshot.kept_for) && !snapshots_[snapshot.kept_for.index].superseded;
+}
+
+void PrefixCacheIndex::update_dependent(std::uint32_t index) {
+    update_priority(index);
+    // An endpoint is valued against what lies above the start kept behind it, and the start by the endpoint.
+    if (kept_behind(snapshots_[index])) { update_priority(snapshots_[index].kept_for.index); }
 }
 
 std::vector<TokenId> PrefixCacheIndex::path_tokens(const Snapshot& snapshot, std::uint32_t from) const {
@@ -1725,7 +1735,7 @@ void PrefixCacheIndex::adjust_retained(std::uint32_t anchor, int delta) {
 void PrefixCacheIndex::revalue_around(std::uint32_t index,
                                       std::span<const std::uint32_t> dependents) {
     update_priority(index);
-    for (const std::uint32_t other : dependents) { update_priority(other); }
+    for (const std::uint32_t other : dependents) { update_dependent(other); }
     const std::uint32_t ancestor = retained_ancestor(index);
     if (ancestor != kNoId) { update_priority(ancestor); }
 }
@@ -1830,7 +1840,7 @@ void PrefixCacheIndex::remove_snapshot(std::uint32_t index) {
     --snapshot_count_;
     if (anchor != kNoId) { adjust_live(anchor, -1); }
     if (release_tail) { backend_->release_device_block(tail_device); }
-    for (const std::uint32_t other : dependents) { update_priority(other); }
+    for (const std::uint32_t other : dependents) { update_dependent(other); }
     if (retained_above != kNoId) { update_priority(retained_above); } // what it kept behind among them: an ordinary one again
     // A retained snapshot on another branch that shared path blocks with this one has them to itself again.
     if (retained) { revalue_sibling(anchor, kNoId, 0); }

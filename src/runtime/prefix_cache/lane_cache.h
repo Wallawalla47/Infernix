@@ -73,8 +73,8 @@ struct SourceCandidate {
 
 // The sources of a request that matched `match`: the chosen candidate, then the root. None, with `waiting` set, while the
 // candidate's state is read back from the SSD tier.
-[[nodiscard]] std::vector<SourceCandidate> offer_sources(PrefixCache& cache, const prefix_cache::MatchResult& match,
-                                                         std::optional<std::size_t> chosen, bool& waiting);
+[[nodiscard]] std::vector<SourceCandidate> offer_sources(PrefixCache& cache, prefix_cache::MatchResult match,
+                                                         std::optional<std::size_t> chosen, std::uint32_t prompt_tokens, bool& waiting);
 
 // Copies what `chosen` still has only on the Host or the SSD tier to spare pages while its request waits for a lane
 // (hybrid-prefix-cache-spec §6.6). `spare_only`: only from room no waiting request's blocks hold. Returns the blocks started, or
@@ -107,7 +107,7 @@ template <class CanRestore, class Taps>
 struct LaneUse : Publication {
     std::vector<prefix_cache::NodeRef> path;         // pinned blocks, root first
     std::optional<prefix_cache::SnapshotRef> source; // the snapshot it started from
-    std::optional<prefix_cache::SnapshotRef> resume; // the same, until its first capture supersedes it
+    std::optional<prefix_cache::SnapshotRef> resume; // the same, until its first capture supersedes it (the idle pass's never does)
     std::vector<prefix_cache::PlannedTap> taps;      // the snapshots its prompt still has to take
     std::uint32_t base = 0, captured = 0;            // the frontier it started from; its deepest snapshot
     bool finished = false;                           // its request came to its end: a tool-call hold may keep what it leaves
@@ -126,9 +126,10 @@ struct QuotePins {
 // Puts the state of `source` on the lane, behind the calls on `stream`, and makes the lane's path its own (the caller then
 // releases its PathPin). `pages` gets the lane's leases by logical page: an empty one where the cache's page is mapped.
 // Returns the physical pages for the lane's execution table. `resumed`: a paused request, whose hit was counted before.
+// `moves_on`: PrefixCacheIndex::note_hit's.
 [[nodiscard]] std::vector<int> restore_source(PrefixCache& cache, DeviceKVPagePool& pool, const SourceCandidate& source, LaneUse& use,
                                               DeviceKVPageReservation& permit, std::vector<DeviceKVPageLease>& pages, std::uint32_t lane,
-                                              cudaStream_t stream, bool resumed);
+                                              cudaStream_t stream, bool resumed, bool moves_on);
 
 // Publishes the lane's full blocks up to `blocks` that are not on its `path` yet. Where the cache holds an identical block, the
 // lane reads that page from now on and gives its own back: `remap(block, page)` writes the lane's execution table on
@@ -163,6 +164,9 @@ struct CaptureAt {
     std::uint32_t frontier = 0;
     prefix_cache::SnapshotKind kind = prefix_cache::SnapshotKind::Tap;
     bool ends = false;
+    std::uint32_t prompt = 0;     // the lane's prompt: an endpoint past it leaves the start of its turn behind it
+    bool background      = false; // the Engine's idle pass, which does not move the conversation on: likewise
+    bool resume_point    = false; // a paused request's own: admitted over anything not pinned or held
 };
 bool capture_lane(PrefixCache& cache, LaneUse& use, const CaptureAt& at, std::span<const TokenId> tokens,
                   std::span<DeviceKVPageLease> pages, cudaStream_t stream);

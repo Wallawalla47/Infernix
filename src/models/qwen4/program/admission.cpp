@@ -170,6 +170,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     if (selection) {
         lane.prefix.reuse  = q.summary.publish_continuation;
         lane.prefix.publish_endpoint = q.summary.publish_endpoint;
+        lane.prefix.background       = q.summary.background;
         lane.prefix.hashes = data.block_hashes;
         lane.prefix.extras = data.block_extras;
         lane.prefix.trailing_extra = ablation_trailing_extra(data, cut);

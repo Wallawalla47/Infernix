@@ -362,8 +362,11 @@ public:
     // endpoints the lineage went past. A superseded snapshot is the first a full Host tier gives up, and then such a
     // request would compute most of its conversation (IC-D63). An endpoint kept so is valued at kRepeatShare of what it
     // saves and never above `snapshot`, and that one as if the other were not there: the pair gives up the one the next
-    // turn hardly ever needs.
-    void keep_behind(SnapshotRef snapshot, SnapshotRef source);
+    // turn hardly ever needs. So is a tap where `covers`: the next turn resumes at `snapshot` whatever its client sends back
+    // (the idle pass took it from the history as the next prompt will hold it).
+    void keep_behind(SnapshotRef snapshot, SnapshotRef source, bool covers = false);
+    // Device snapshot slots nothing occupies.
+    [[nodiscard]] std::uint32_t free_device_slots() const noexcept { return free_slots_; }
     // What keep_behind set for the snapshot and no hit has released; invalid: nothing. A turn paused while it writes keeps
     // its start behind the pause's snapshot, and its endpoint takes it over from there.
     [[nodiscard]] SnapshotRef kept_source(SnapshotRef snapshot) const;
@@ -1053,6 +1056,8 @@ private:
     void set_device(Node& node, CopyState state) noexcept;
     void set_slot(std::uint32_t slot, SlotState state) noexcept;
     void update_priority(std::uint32_t snapshot);
+    // update_priority for a snapshot whose nearest retained one above changed, and for the one it is kept behind.
+    void update_dependent(std::uint32_t index);
     // Whether the retained snapshot is an endpoint kept behind a retained one (keep_behind).
     [[nodiscard]] bool kept_behind(const Snapshot& snapshot) const noexcept;
     // The tokens of a snapshot's path from position `from` to its frontier.

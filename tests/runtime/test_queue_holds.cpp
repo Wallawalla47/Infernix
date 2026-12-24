@@ -35,7 +35,13 @@ struct Cache {
     };
     struct Index {
         std::set<std::uint32_t> gone, endpoints;
+        std::map<std::uint32_t, std::uint32_t> starts; // of a reply's state: where its turn began
         [[nodiscard]] bool valid(pc::SnapshotRef ref) const { return ref.valid() && !gone.contains(ref.index); }
+        [[nodiscard]] pc::SnapshotRef kept_source(pc::SnapshotRef ref) const {
+            const auto start = starts.find(ref.index);
+            return start != starts.end() && valid({.index = start->second, .generation = 1}) ? pc::SnapshotRef{.index = start->second, .generation = 1}
+                                                                                            : pc::SnapshotRef{};
+        }
         [[nodiscard]] View snapshot(pc::SnapshotRef ref) const {
             return {endpoints.contains(ref.index) ? pc::SnapshotKind::Endpoint : pc::SnapshotKind::Tap};
         }
@@ -110,6 +116,24 @@ void life() {
             "the conversation's return ends it, whichever of the two it resumes from");
 }
 
+// A turn whose only state is its reply: where it began is held with it, for a client that does not send the reply back as it was.
+void start() {
+    Cache cache;
+    pc::ToolHolds holds;
+    holds.enable(true);
+    cache.entries.endpoints = {2};
+    cache.entries.starts    = {{2, 1}};
+    finish(holds, cache, {2}, snapshot(1));
+    holds.place(cache, later());
+    require(held(holds, cache) == Numbers{2, 1}, "the turn's start is held after its reply");
+    holds.resumed(cache, snapshot(1));
+    require(held(holds, cache).empty(), "a return to the start ends the hold too");
+    finish(holds, cache, {2}, snapshot(1));
+    holds.place(cache, later());
+    cache.entries.gone = {1};
+    require(held(holds, cache) == Numbers{2}, "a start that went away is left out");
+}
+
 void landing() {
     Cache cache;
     pc::ToolHolds holds;
@@ -170,6 +194,7 @@ int main() {
     try {
         queue();
         life();
+        start();
         landing();
         deadline();
         source();

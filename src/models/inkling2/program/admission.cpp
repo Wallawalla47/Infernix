@@ -114,30 +114,40 @@ std::vector<SourceCandidate> ProgramImpl::sources(const RequestBasePlan& base, c
         return excluded(spans, c.frontier) || c.filling_blocks != 0 || (gate_limit && c.frontier > *gate_limit) ||
                (cut && c.path_blocks == 0);
     });
-    std::optional<std::size_t> picked;
-    if (r != nullptr) {
-        for (std::size_t i = 0; i < match.candidates.size(); ++i) {
-            if (!picked || match.candidates[i].frontier > match.candidates[*picked].frontier) { picked = i; }
+    const auto pick = [&]() -> std::optional<std::size_t> {
+        std::optional<std::size_t> best;
+        if (r != nullptr) {
+            for (std::size_t i = 0; i < match.candidates.size(); ++i) {
+                if (!best || match.candidates[i].frontier > match.candidates[*best].frontier) { best = i; }
+            }
+        } else if (!match.candidates.empty()) {
+            best = prefix_->index().choose(match, n).candidate;
         }
-    } else if (!match.candidates.empty()) {
-        picked = prefix_->index().choose(match, n).candidate;
-    }
+        return best;
+    };
+    std::optional<std::size_t> picked = pick();
     // A fresh request sharing more with a prefilling sibling than the cache serves now waits for its snapshot
     // (await_sibling): no sources, and the Engine quotes it again at each of the sibling's prefill boundaries.
     if (r == nullptr && await_sibling(b, picked ? match.candidates[*picked].frontier : 0U)) { return {}; }
     if (!picked) { return {root}; }
-    const pc::MatchCandidate& c = match.candidates[*picked];
-    if (c.ssd_bytes != 0) {
+    if (match.candidates[*picked].ssd_bytes != 0) {
         // Part of it is only on the SSD tier (hybrid-prefix-cache-spec §5.7): the quote starts the read and the
-        // request waits for it (no sources: hybrid_source_pending), or starts at the root when the Host tier cannot
-        // take it. The cost model already weighed the read.
-        const pc::SsdTier::Promotion promotion = prefix_->promote(c.snapshot);
+        // request waits for it (no sources: hybrid_source_pending), or takes the best source above the SSD when the Host
+        // tier cannot take it. The cost model already weighed the read.
+        const pc::SsdTier::Promotion promotion = prefix_->promote(match.candidates[*picked].snapshot);
         if (promotion == pc::SsdTier::Promotion::Pending) {
             prefix_ssd_wait_ = true;
             return {};
         }
-        if (promotion == pc::SsdTier::Promotion::Unavailable) { return {root}; }
+        if (promotion == pc::SsdTier::Promotion::Unavailable) {
+            std::erase_if(match.candidates, [&](const pc::MatchCandidate& other) {
+                return other.ssd_bytes != 0 || !prefix_->index().valid(other.snapshot);
+            });
+            picked = pick();
+            if (!picked) { return {root}; }
+        }
     }
+    const pc::MatchCandidate& c = match.candidates[*picked];
     auto quote      = std::make_shared<QuoteImpl>();
     quote->snapshot = c.snapshot;
     quote->frontier = c.frontier;
@@ -352,7 +362,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         if (quote == nullptr) {
             zero_lane_state(idx); // a fresh state
         } else {
-            bind_snapshot(idx, *quote, k);
+            bind_snapshot(idx, *quote, k, r != nullptr);
             pins->path.release(); // the lane's now (released with it)
         }
         lane.prefix.base = frontier;
@@ -401,7 +411,7 @@ void ProgramImpl::rebuild_counts(std::uint32_t idx) {
     upload_pinned(lane_counts(idx), penalty_host_.data(), penalty_host_.size() * 4, device_.stream);
 }
 
-void ProgramImpl::bind_snapshot(std::uint32_t idx, const QuoteImpl& quote, std::uint32_t k) {
+void ProgramImpl::bind_snapshot(std::uint32_t idx, const QuoteImpl& quote, std::uint32_t k, bool resumed) {
     Lane& lane = lanes_[idx];
     namespace pc                 = runtime::prefix_cache;
     pc::PrefixCacheIndex& index  = prefix_->index();
@@ -445,7 +455,7 @@ void ProgramImpl::bind_snapshot(std::uint32_t idx, const QuoteImpl& quote, std::
     lane.prefix.resume  = quote.snapshot;
     lane.prefix.source  = quote.snapshot;
     lane.processed      = quote.frontier;
-    index.note_hit(quote.snapshot);
+    index.note_hit(quote.snapshot, !resumed, lane.options.publish_endpoint && !lane.options.background);
     // Its conversation is back; the Engine's idle pass over it is no client.
     if (!lane.options.background) { tool_holds_.resumed(*prefix_, quote.snapshot); }
     ++prefix_->counters().admissions;

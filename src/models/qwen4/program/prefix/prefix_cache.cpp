@@ -563,7 +563,7 @@ void PrefixCache::poll() {
                 // Nothing replaced the source: it stays its lineage's resume point.
                 if (c.capture.source_superseded) { index_->unsupersede(*c.capture.supersedes); }
             } else if (c.capture.keeps_source && !c.capture.source_superseded) {
-                index_->keep_behind(result.snapshot, *c.capture.supersedes);
+                index_->keep_behind(result.snapshot, *c.capture.supersedes, c.capture.kind != pc::SnapshotKind::Endpoint);
             } else if (*c.capture.supersedes != result.snapshot) {
                 // The endpoint of a turn that paused while it wrote: the turn's start passes from the pause's snapshot to it.
                 const pc::SnapshotRef start = c.capture.kind == pc::SnapshotKind::Endpoint

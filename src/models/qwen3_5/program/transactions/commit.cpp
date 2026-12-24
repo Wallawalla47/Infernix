@@ -666,6 +666,7 @@ void ProgramImpl::hybrid_reset_cache() noexcept {
     // in the rebuilt one: PrefixIndexConfig::first_generation).
     hybrid_withdrawal_         = {};
     hybrid_finished_sources_   = {};
+    hybrid_finished_from_      = {};
     hybrid_tool_holds_changed_ = !hybrid_tool_holds_.empty();
     hybrid_tool_holds_.clear();
 }

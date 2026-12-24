@@ -150,14 +150,22 @@ void ProgramImpl::capture_tap(std::uint32_t idx, std::uint32_t F, runtime::prefi
     // serves only a request diverging before it, so it goes first when the Host tier is full. Without this, the
     // source's hits outranked the new snapshot and a full tier evicted the lineage's newest state at every turn
     // (agentic sessions resumed turns back, 2026-12-02). The lane's later captures stay retained beside it (where
-    // edits and side calls over the history diverge); a pause's endpoint, keyed for its own resume, supersedes none.
-    const bool supersedes = !resume_point && p.resume.has_value();
-    if (supersedes) { c.supersedes = p.resume; }
+    // edits and side calls over the history diverge). Where replies are cached, a pause's endpoint past the prompt keeps the
+    // turn's start, and the reply's endpoint takes that over (PrefixCache::poll). Else it serves the pause's own resume alone.
+    const bool supersedes = p.resume.has_value() && (!resume_point || (o_.reply_cache && F >= lane.prompt_tokens));
+    if (supersedes) {
+        c.supersedes = p.resume;
+        // A reply that is its turn's only capture leaves the turn's start behind it until the next turn resumes at the reply:
+        // the turn may be asked for again. So does the Engine's idle pass, which does not move the conversation on.
+        c.keeps_source = prefix_->index().valid(*p.resume) &&
+                         (lane.options.background || (kind == pc::SnapshotKind::Endpoint && F >= lane.prompt_tokens &&
+                                                      prefix_->index().snapshot(*p.resume).frontier < lane.prompt_tokens));
+    }
     const std::uint64_t id = c.id;
     // The path's Device-only blocks go to the Host tier behind the image (the lane's next call waits only for the
     // image).
     if (prefix_->capture(idx, std::move(c), std::span<const pc::NodeRef>(p.path).first(k), device_.stream)) {
-        if (supersedes) { p.resume.reset(); }
+        if (supersedes && !lane.options.background) { p.resume.reset(); } // the idle pass's latest snapshot keeps the source
         p.capture = id;
         p.captures.push_back(id);
         // An endpoint ends the lane's request: its own partial page goes back to the pool once it has been copied.

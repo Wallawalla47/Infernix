@@ -123,6 +123,9 @@ public:
                 hold.landed[i]    = result.has_value();
                 if (result && index.valid(result->snapshot) && (endpoints || index.snapshot(result->snapshot).kind != SnapshotKind::Endpoint)) {
                     out.add(result->snapshot);
+                    // Where the turn began, if the reply is its only state: a client that does not send the reply back as it was
+                    // resumes there.
+                    if (const SnapshotRef start = index.kept_source(result->snapshot); start.valid()) { out.add(start); }
                 }
             }
             if (hold.captures[0] == 0 && index.valid(*hold.source)) { out.add(*hold.source); }
@@ -164,7 +167,8 @@ private:
             if (hold.captures[0] == 0) { return hold.source == snapshot; }
             return std::ranges::any_of(hold.captures, [&](std::uint64_t id) {
                 const auto result = id != 0 ? cache.capture_result(id) : std::nullopt;
-                return result && result->snapshot == snapshot;
+                return result && (result->snapshot == snapshot ||
+                                  (cache.index().valid(result->snapshot) && cache.index().kept_source(result->snapshot) == snapshot));
             });
         };
         const auto ended = std::erase_if(holds_, [&](const Hold& hold) {

@@ -101,7 +101,7 @@ pc::MatchResult Program::usable_prefixes(const RequestBasePlan& base, const Resu
         match = prefix_->index().match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, base.limits.prompt_tokens);
     }
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-        return c.filling_blocks != 0 || !prompt.can_restore(c.frontier) || (unread && c.frontier > *unread) ||
+        return !prompt.can_restore(c.frontier) || (unread && c.frontier > *unread) ||
                (gate.cut() && c.frontier < pc::kBlockTokens) || // no block key tells it from a stock request's
                (resume != nullptr && c.frontier > resume->frontier());
     });
@@ -124,10 +124,18 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     auto match  = usable_prefixes(base, resume);
     const std::span<const TokenId> tokens = source_tokens(base, resume);
     if (prefix_->await_extended_capture(match.path, tokens)) { match = usable_prefixes(base, resume); }
+    const auto filling = [](const pc::MatchCandidate& c) { return c.filling_blocks != 0; };
+    if (prefix_->prefetch_landing() && std::ranges::any_of(match.candidates, filling)) {
+        // A batch takes milliseconds, and skipping it would pick a shallower source.
+        prefix_->await_prefetch();
+        match = usable_prefixes(base, resume);
+    }
+    std::erase_if(match.candidates, filling);
     std::optional<std::size_t> chosen;
-    if (!match.candidates.empty()) { chosen = index.choose(match, static_cast<std::uint32_t>(tokens.size())).candidate; }
+    const auto count = static_cast<std::uint32_t>(tokens.size());
+    if (!match.candidates.empty()) { chosen = index.choose(match, count).candidate; }
     if (resume == nullptr && await_sibling(base, chosen ? match.candidates[*chosen].frontier : 0U)) { return {}; }
-    return paged::offer_sources(*prefix_, match, chosen, waiting_for_ssd_);
+    return paged::offer_sources(*prefix_, std::move(match), chosen, count, waiting_for_ssd_);
 }
 
 // A prompt cut in two costs its first token 11 ms (a 270-token chat, RTX 5090, 2026-12-21): the call, and this.
@@ -159,7 +167,8 @@ std::optional<std::uint32_t> Program::hybrid_prefetch(const RequestBasePlan& bas
     if (has_context_transaction() || prefix_->restore_open()) { return {}; }
     prefix_->poll();
     if (prefix_->prefetch_landing()) { return {}; }
-    const auto match = usable_prefixes(base, nullptr); // none whose blocks are still landing
+    auto match = usable_prefixes(base, nullptr);
+    std::erase_if(match.candidates, [](const pc::MatchCandidate& c) { return c.filling_blocks != 0; });
     return paged::prefetch_source(*prefix_, match, prefix_->index().choose(match, base.limits.prompt_tokens).candidate, spare_only);
 }
 
@@ -212,7 +221,8 @@ int* Program::page_table(std::uint32_t slot) {
 }
 
 void Program::restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate& source, bool resumed) {
-    l.mapped = paged::restore_source(*prefix_, *pool_, source, l.prefix, l.permit, l.pages, slot, device_.stream, resumed);
+    l.mapped = paged::restore_source(*prefix_, *pool_, source, l.prefix, l.permit, l.pages, slot, device_.stream, resumed,
+                                     l.options.publish_endpoint && !l.options.background);
     upload_pinned(page_table(slot), l.mapped.data(), l.mapped.size() * sizeof(int), device_.stream);
     l.processed = l.prefix.base;
     // Its conversation is back; the Engine's idle pass over it is no client.
@@ -257,7 +267,9 @@ void Program::publish_prefix(Lane& l, std::uint32_t slot) {
             continue;
         }
         const auto kind = tap.boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap;
-        (void)paged::capture_lane(*prefix_, p, {.id = ++next_capture_, .lane = slot, .frontier = at, .kind = kind}, l.tokens, l.pages, device_.stream);
+        (void)paged::capture_lane(*prefix_, p,
+                                  {.id = ++next_capture_, .lane = slot, .frontier = at, .kind = kind, .background = l.options.background},
+                                  l.tokens, l.pages, device_.stream);
     }
 }
 
@@ -271,14 +283,15 @@ bool Program::captures_reply(const Lane& l, std::uint32_t gain) const noexcept {
            !(l.gate.cut() && l.processed < pc::kBlockTokens); // no block key would tell it from a stock request's
 }
 
-void Program::capture_reply(Lane& l, std::uint32_t slot) noexcept {
+void Program::capture_reply(Lane& l, std::uint32_t slot, bool pausing) noexcept {
     try {
         const std::span<const TokenId> ledger(l.tokens);
         const auto extras = ledger_extras(l);
         const auto hashes = pc::block_lookup_hashes(ledger, extras);
         // Each round's commit gave the drafter's ring its columns, and a round's rejected rows lie within the target's spare unit.
         (void)paged::capture_ledger(*prefix_, l.prefix, {ledger, hashes, extras}, l.pages,
-                                    {.id = ++next_capture_, .lane = slot, .frontier = l.processed, .kind = pc::SnapshotKind::Endpoint, .ends = true},
+                                    {.id = ++next_capture_, .lane = slot, .frontier = l.processed, .kind = pc::SnapshotKind::Endpoint, .ends = true,
+                                     .prompt = l.prompt, .background = l.options.background, .resume_point = pausing},
                                     device_.stream, [&](std::size_t block, DeviceKVPageHandle page) { map_shared(l, slot, block, page); });
     } catch (const std::exception& error) {
         if (diagnostics_.callback) {

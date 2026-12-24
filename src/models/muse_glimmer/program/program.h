@@ -384,7 +384,7 @@ private:
     // The state after a reply, or at a pause past the prompt, under the keys of a later prompt that holds the reply: whether it is worth
     // keeping, at least `gain` tokens past the lane's deepest snapshot, and the snapshot. A failure costs the snapshot alone.
     [[nodiscard]] bool captures_reply(const Lane& l, std::uint32_t gain) const noexcept;
-    void capture_reply(Lane& l, std::uint32_t slot) noexcept;
+    void capture_reply(Lane& l, std::uint32_t slot, bool pausing = false) noexcept;
     // What a request may start from: its prompt, or a reply paused past it, whose last token is pending.
     [[nodiscard]] bool resumes_reply(const RequestBasePlan& base, const ResumeState* resume) const noexcept {
         return plan_.spec.replies && resume != nullptr && resume->frontier() >= base.limits.prompt_tokens;

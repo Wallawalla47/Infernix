@@ -177,6 +177,11 @@ public:
         runtime::prefix_cache::SnapshotKind kind = runtime::prefix_cache::SnapshotKind::Tap;
         double claim = 0.0; // the new snapshot's estimate_priority
         std::optional<runtime::prefix_cache::SnapshotRef> supersedes;
+        // `supersedes` stays behind the new snapshot instead (PrefixCacheIndex::keep_behind): the turn it began may be asked
+        // for again, until the next one resumes at the new snapshot. It gives way where the capture finds no room otherwise.
+        bool keeps_source = false;
+        // Set by capture(): the source gave way before the copy, so a publication that makes nothing retains it again.
+        bool source_superseded = false;
     };
     // Returns false when no slabs could be reserved for its claim (the capture is skipped).
     [[nodiscard]] bool capture(std::uint32_t lane, Capture&& capture, std::span<const runtime::prefix_cache::NodeRef> path,

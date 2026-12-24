@@ -142,7 +142,7 @@ bool ProgramImpl::bind_cut_source(std::uint32_t index) {
     const std::uint32_t need = own + host_only;
     if (pool_->available_pages() < need && (!room_possible(index, need) || !make_room(need))) { return false; }
     reserve_pages(index, own);
-    bind_snapshot(index, quote, k);
+    bind_snapshot(index, quote, k, false);
     (void)pins.release(); // the lane's now (released with it)
     return true;
 }

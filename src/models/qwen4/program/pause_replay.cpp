@@ -135,6 +135,7 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
     if (selection) {
         lane.prefix.reuse          = b.reuse;
         lane.prefix.publish_endpoint = b.summary.publish_endpoint;
+        lane.prefix.background       = b.summary.background;
         lane.prefix.hashes         = ledger.block_hashes;
         lane.prefix.extras         = prompt.block_extras;
         lane.prefix.trailing_extra = ablation_trailing_extra(prompt, r.ablation.cut());

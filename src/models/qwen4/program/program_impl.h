@@ -185,6 +185,7 @@ struct LanePrefix : PrefixPublished {
     // ResolvedExecutionOptions::publish_endpoint: a /v1/decide request's finish leaves no endpoint (its blocks and taps
     // still publish); a pause's own resume point is captured regardless (RX-1280).
     bool publish_endpoint = true;
+    bool background       = false; // ResolvedExecutionOptions::background: the idle pass does not move the conversation on
     std::vector<runtime::prefix_cache::NodeRef> path; // pinned once each: mapped, then published blocks
     std::uint32_t page_base = 0;                       // logical block of lane.pages[0]
     std::uint32_t deepest   = 0;                       // frontier of the lineage's deepest snapshot

@@ -2410,6 +2410,22 @@ void test_endpoint_keeps_its_source() {
         require(index.snapshot(start).superseded && !index.kept_source(done).valid(), "the next turn releases it");
         index.check_invariants();
     }
+    // The idle pass resumes from a reply's endpoint and moves nothing on: the endpoint stays behind the pass's own snapshot, and the
+    // turn's start behind the endpoint. The next turn, resumed from the pass's, releases both.
+    {
+        const auto whole = make_tokens(256, 313);
+        const SnapshotRef start = host_endpoint(index, backend, {whole.begin(), whole.begin() + 64});
+        const SnapshotRef reply = host_endpoint(index, backend, {whole.begin(), whole.begin() + 128});
+        index.keep_behind(reply, start);
+        index.note_hit(reply, true, false);
+        const SnapshotRef pass = host_endpoint(index, backend, {whole.begin(), whole.begin() + 192});
+        index.keep_behind(pass, reply, true);
+        require(!index.snapshot(start).superseded && !index.snapshot(reply).superseded, "the idle pass supersedes nothing");
+        index.note_hit(pass);
+        require(index.snapshot(start).superseded && index.snapshot(reply).superseded && !index.snapshot(pass).superseded,
+                "the next turn supersedes the reply's endpoint and the start of its turn");
+        index.check_invariants();
+    }
     // The lineage's next turn on: its source is the endpoint before.
     const SnapshotRef last = host_endpoint(index, backend, longest);
     index.keep_behind(last, end);
@@ -2471,6 +2487,39 @@ void test_kept_source_value() {
     require(!last.valid(pair[1]) && last.snapshot(pair[0]).priority == single.snapshot(ordinary).priority,
             "a source left alone has its full value back");
     last.check_invariants();
+    // Both follow the snapshot above them: once that has gone, the endpoint saves the whole prefix, and the source its quarter.
+    const auto pair_below = [&](bool above_goes) {
+        RecordingBackend above_backend;
+        PrefixCacheIndex above(ssd_config(64, 0), above_backend);
+        CacheCostModel dear;
+        dear.token_seconds = 1.0e-3;
+        above.set_cost(dear);
+        const SnapshotRef top   = host_endpoint(above, above_backend, {longest.begin(), longest.begin() + 512});
+        const SnapshotRef start = host_endpoint(above, above_backend, first);
+        const SnapshotRef reply = host_endpoint(above, above_backend, longest);
+        if (!above_goes) { (void)above.supersede(top); }
+        above.keep_behind(reply, start);
+        if (above_goes) { (void)above.supersede(top); }
+        above.check_invariants();
+        return std::array{above.snapshot(start).priority, above.snapshot(reply).priority};
+    };
+    require(pair_below(true) == pair_below(false), "the pair's values follow the snapshot above them");
+    // The kept source passes from one snapshot of the idle pass to the next: the first is then valued with it above, as any other.
+    const auto passed_on = [&](bool twice) {
+        RecordingBackend pass_backend;
+        PrefixCacheIndex pass(ssd_config(64, 0), pass_backend);
+        CacheCostModel dear;
+        dear.token_seconds = 1.0e-3;
+        pass.set_cost(dear);
+        const SnapshotRef start = host_endpoint(pass, pass_backend, {longest.begin(), longest.begin() + 512});
+        const SnapshotRef one   = host_endpoint(pass, pass_backend, first);
+        const SnapshotRef two   = host_endpoint(pass, pass_backend, longest);
+        if (twice) { pass.keep_behind(one, start, true); }
+        pass.keep_behind(two, start, true);
+        pass.check_invariants();
+        return pass.snapshot(one).priority;
+    };
+    require(passed_on(true) == passed_on(false), "a snapshot that no longer keeps the source is valued as any other");
 }
 
 void test_ssd_write_back_and_demotion() {

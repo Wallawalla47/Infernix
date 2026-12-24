@@ -265,12 +265,14 @@ std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
     if (prefix_) {
         const bool reuse            = lane.prefix.reuse;
         const bool publish_endpoint = lane.prefix.publish_endpoint;
+        const bool background       = lane.prefix.background;
         // The stock pass's pins and pages go; its published blocks and captures stay the cache's (stock state).
         prefix_release(lane);
         lane.pages.clear();
         lane.reservation.reset();
         lane.prefix.reuse          = reuse;
         lane.prefix.publish_endpoint = publish_endpoint;
+        lane.prefix.background       = background;
         lane.prefix.hashes         = keyed.block_hashes;
         lane.prefix.extras         = keyed.block_extras;
         lane.prefix.trailing_extra = ablation_trailing_extra(data, true);

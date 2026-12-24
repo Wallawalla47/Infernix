@@ -446,6 +446,11 @@ struct HybridLaneState : HybridPublished {
     std::uint32_t publish_frontier = std::numeric_limits<std::uint32_t>::max();
     // Its logits went non-finite (set by the commit that discards its row): the release withdraws what it published.
     bool withdraw = false;
+    // The Engine's idle pass: it prepares the conversation's next turn and does not move it on, so what it resumed from (the
+    // last turn's start, or its reply) stays behind its snapshots until a client's request resumes at one of them.
+    bool background = false;
+    runtime::prefix_cache::SnapshotRef pass_source; // the same, once a snapshot of the pass keeps it
+    runtime::prefix_cache::SnapshotRef source_snapshot; // what it resumed from, whatever has become of it since
 };
 
 class ProgramImpl {
@@ -1140,6 +1145,8 @@ public:
     // (an echoing client) and its prompt's last tap (a client re-rendering the reply). Invalid
     // where none was published.
     std::array<runtime::prefix_cache::SnapshotRef, 2> hybrid_finished_sources_{};
+    // The snapshot that request resumed from: a hold that names it gives way to the finished request's own.
+    runtime::prefix_cache::SnapshotRef hybrid_finished_from_;
     // Tool-call holds: endpoints held after every queued request's source until their deadline,
     // the earliest deadline first.
     struct HybridToolHold {
@@ -1273,6 +1280,11 @@ public:
     HybridSuperseded hybrid_supersede_resume(HybridLaneState& lane, std::uint32_t frontier,
                                              std::span<const TokenId> ledger);
     HybridSuperseded hybrid_supersede_tap(HybridLaneState& lane, std::uint32_t frontier);
+    // Whether a snapshot may keep the one its lane resumed from beside it (PrefixCacheIndex::keep_behind).
+    [[nodiscard]] bool hybrid_keeps_start() const noexcept;
+    // After a snapshot of the idle pass: its source stays behind it, unless the Host tier had no room for both (`written`).
+    void hybrid_keep_pass_source(HybridLaneState& lane, SequenceState& sequence, runtime::prefix_cache::SnapshotRef snapshot,
+                                 bool written);
     // The deeper snapshot was not published (no slot, no image, a dropped tap, a failed
     // publication): what it superseded is the lineage's resume point again, unless the lane has
     // published a deeper snapshot since.

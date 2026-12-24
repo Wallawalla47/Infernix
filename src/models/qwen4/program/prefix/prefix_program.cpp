@@ -828,7 +828,7 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
             cache.release_path(to_anchor);
             if (k > 1) { cache.acquire_path(to_anchor.first(k - 1)); }
         }
-        cache.note_hit(*s.snapshot, !resumed, lane.prefix.publish_endpoint);
+        cache.note_hit(*s.snapshot, !resumed, lane.prefix.publish_endpoint && !lane.prefix.background);
         cache.unpin_snapshot(*s.snapshot); // the restore batch holds its own pin while it lands
         lane.prefix.resume  = s.snapshot;
         lane.prefix.deepest = s.frontier;
@@ -1200,12 +1200,14 @@ prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uin
     // The request's first capture supersedes the snapshot it resumed from, which then serves only
     // requests diverging before this one. Its own earlier captures stay retained: its ladder taps and
     // its system-block boundary are where edits and side calls over the history diverge (§19.3.1).
-    if (!lane.prefix.captured && lane.prefix.resume) {
+    if ((!lane.prefix.captured || lane.prefix.background) && lane.prefix.resume) {
         c.supersedes   = *lane.prefix.resume;
         // Where a repeated turn starts: not a paused turn's own resume point past its prompt, which passes on what it kept
         // itself (PrefixCache::poll). A pause inside the prompt leaves a deeper start.
-        c.keeps_source = kind == pc::SnapshotKind::Endpoint && F >= lane.prompt_tokens && prefix_->index().valid(*lane.prefix.resume) &&
-                         prefix_->index().snapshot(*lane.prefix.resume).frontier < lane.prompt_tokens;
+        // Nor does the Engine's idle pass move the conversation on: its latest snapshot, where the next turn resumes, keeps it.
+        c.keeps_source = prefix_->index().valid(*lane.prefix.resume) &&
+                         (lane.prefix.background || (kind == pc::SnapshotKind::Endpoint && F >= lane.prompt_tokens &&
+                                                     prefix_->index().snapshot(*lane.prefix.resume).frontier < lane.prompt_tokens));
     }
     if (lane.prefix.resume && prefix_->index().valid(*lane.prefix.resume)) {
         // On a shortage of Host room: a deeper state of the path replaces the source for every client. A first
@@ -1401,6 +1403,7 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
     lane.prefix.reused    = 0;
     lane.prefix.reuse     = false;
     lane.prefix.publish_endpoint = true;
+    lane.prefix.background       = false;
     lane.prefix.close_endpoint = false;
     lane.prefix.follow         = PrefixFollow::Unknown;
     lane.prefix.lineage_echo   = false;
