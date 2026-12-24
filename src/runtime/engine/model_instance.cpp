@@ -1212,8 +1212,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         const models::qwen3_5::FastPathConfiguration configuration = models::qwen3_5::fast_path_configuration(plan, options);
         (void)models::qwen3_5::select_fast_paths(configuration, options);
         // The architecture alone does not say so (validate_engine_options): no sidecar's gate was fitted on or checked
-        // against the family's MoE models.
-        if (options.dynamic_ablation && std::holds_alternative<models::qwen3_5::MoeConfig>(plan.config().text.ffn)) {
+        // against the family's MoE models. --dynamic-lora sets the option too, for its own gate, and runs on them.
+        if (options.dynamic_ablation && !options.dynamic_lora &&
+            std::holds_alternative<models::qwen3_5::MoeConfig>(plan.config().text.ffn)) {
             throw std::invalid_argument("--dynamic-ablation on is not implemented for the Qwen3.5 family's MoE models "
                                         "(Qwen3.6-35B-A3B, Qwen3.5-122B-A10B): leave it out to run the sidecar's cut on "
                                         "every request (docs/ablate.md)");
