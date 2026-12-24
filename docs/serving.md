@@ -3218,7 +3218,9 @@ null`; either way the record carries `prefix_miss_diagnostic_failed: true`, whic
 own and absent otherwise.
 
 Both also give the earlier request's `earlier_engine_request_id` and `earlier_context_tokens`, and
-this request's `reused_tokens` and `computed_prefill_tokens`.
+this request's `reused_tokens` and `computed_prefill_tokens`. A response of several generations (server-side tools)
+gives the miss of the generation that lost the most reuse; its `model_thinking_tokens` and `thinking_budget` are the
+generations' summed, each of which had the budget.
 
 `label` is the request's `X-Infernix-Request-Label` header, or `null` without one: a client
 (`tools/bench/run_serve_corpus.py` sends `run_serve_corpus`) marks its traffic so that benchmark

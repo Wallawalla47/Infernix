@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -64,6 +66,32 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
         into.recovered_from_reasoning = into.recovered_from_reasoning || round.recovered_from_reasoning;
         if (into.fallback_reason == infernix::ToolCallParseFallbackReason::None) {
             into.fallback_reason = round.fallback_reason;
+        }
+    };
+    // The lost reuse the response's prefill tells of: that of the generation that lost the most, the earliest of equals. A
+    // continuation reuses the prompt before it and has none, so it is usually the first generation's.
+    std::optional<PrefixMiss> miss;
+    const auto fold_miss = [&miss](const std::optional<PrefixMiss>& round) {
+        if (round && (!miss || round->lost_reuse_tokens > miss->lost_reuse_tokens)) { miss = round; }
+    };
+    // The thinking counts add over the generations. Each had a budget of its own, so the budgets add too, and the control
+    // was applied when any generation's was. A reasoning loop is the first generation's that met one.
+    infernix::ThinkingBudgetStats thinking;
+    const auto fold_thinking = [&thinking](const infernix::ThinkingBudgetStats& round) {
+        if (round.configured_budget) {
+            const std::uint64_t budgets =
+                std::uint64_t{thinking.configured_budget.value_or(0U)} + *round.configured_budget;
+            thinking.configured_budget =
+                static_cast<std::uint32_t>(std::min(budgets, std::uint64_t{std::numeric_limits<std::uint32_t>::max()}));
+        }
+        thinking.model_thinking_tokens += round.model_thinking_tokens;
+        thinking.injected_tokens += round.injected_tokens;
+        thinking.applied = thinking.applied || round.applied;
+        if (round.loop_detected && !thinking.loop_detected) {
+            thinking.loop_detected        = true;
+            thinking.loop_thinking_tokens = round.loop_thinking_tokens;
+            thinking.loop_coverage        = round.loop_coverage;
+            thinking.loop_run_on_chars    = round.loop_run_on_chars;
         }
     };
     // The draft archive's generation the response reports: the last generation's, or, when it published none, the
@@ -135,6 +163,9 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
         total.prefilled_tokens += earlier.prefilled_tokens;
         total.ablated = total.ablated || earlier.ablated;
         fold_gate(earlier.ablation_gate);
+        fold_miss(earlier.prefix_miss);
+        total.prefix_miss_diagnostic_failed = total.prefix_miss_diagnostic_failed || earlier.prefix_miss_diagnostic_failed;
+        fold_thinking(earlier.thinking);
         total.timings.prepare_seconds += earlier.timings.prepare_seconds;
         total.timings.vision_seconds += earlier.timings.vision_seconds;
         // Vision-offload time and traffic are per-generation work, so the response's are the sums.
@@ -197,6 +228,10 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
     }
     fold_gate(total.ablation_gate);
     total.ablation_gate = gate;
+    fold_miss(total.prefix_miss);
+    total.prefix_miss = std::move(miss);
+    fold_thinking(total.thinking);
+    total.thinking = thinking;
     // The response's first token came from the first generation.
     total.timings.first_token_seconds = rounds.front().outcome.timings.first_token_seconds;
     // The first public output is the earliest generation's that emitted one: its snapshot (Engine-submission clock,
