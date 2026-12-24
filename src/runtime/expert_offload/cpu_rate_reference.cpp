@@ -107,12 +107,12 @@ std::optional<CpuRateReference> load_cpu_rate_reference(const std::filesystem::p
     return std::nullopt;
 }
 
-void save_cpu_rate_reference(const std::filesystem::path& path, const std::string& key, const SettledCpuRates& rates) {
+std::string save_cpu_rate_reference(const std::filesystem::path& path, const std::string& key, const SettledCpuRates& rates) {
     // The quiet readings' best, never a busy reading's (DR-467): a reference stands for the quiet machine.
     if (path.empty() || rates.readings.empty() || rates.confirmed || rates.busy_share >= 0.0 || rates.unverified ||
         key.find_first_of("\t\n\r") != std::string::npos || !std::isfinite(rates.quiet_experts) ||
         !std::isfinite(rates.quiet_columns) || rates.quiet_experts <= 0.0 || rates.quiet_columns <= 0.0) {
-        return;
+        return {};
     }
     try {
         const std::filesystem::path& file = path;
@@ -123,13 +123,14 @@ void save_cpu_rate_reference(const std::filesystem::path& path, const std::strin
             // would drop every other key's reference (DR-681).
             if (!in.is_open()) {
                 std::error_code error;
-                if (std::filesystem::exists(file, error) || error) { return; }
+                if (std::filesystem::exists(file, error) || error) { return "cannot read " + file.string(); }
             }
             std::string line;
             while (std::getline(in, line)) {
                 if (!line.empty() && line.rfind(key + '\t', 0) != 0) { kept.push_back(line); }
             }
-            if (in.bad()) { return; } // a read error part-way: the rows read are not the whole registry
+            // A read error part-way: the rows read are not the whole registry.
+            if (in.bad()) { return "cannot read " + file.string(); }
         }
         char numbers[96];
         std::snprintf(numbers, sizeof(numbers), "\t%.0f\t%.0f\t", rates.quiet_experts, rates.quiet_columns);
@@ -140,10 +141,11 @@ void save_cpu_rate_reference(const std::filesystem::path& path, const std::strin
             std::ofstream out(temporary.path(), std::ios::trunc);
             for (const std::string& line : kept) { out << line << '\n'; }
             out.close();
-            if (out.fail()) { return; }
+            if (out.fail()) { return "writing " + temporary.path().string() + " failed"; }
         }
         temporary.publish();
-    } catch (...) {}
+    } catch (const std::exception& error) { return error.what(); }
+    return {};
 }
 
 } // namespace infernix::runtime::expert_offload

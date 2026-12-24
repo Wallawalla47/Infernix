@@ -1,11 +1,14 @@
 // core/temporary_sibling.h (candidates RX-91): the file a save writes before its rename is one it creates under a new
 // name, so files it did not create stay: `<target>.tmp`, a name of its own pattern already taken (the next is used),
 // a running process's file and names that only resemble the pattern. A dead process's leftover is removed; the
-// object removes its own file unless published, and publishing replaces the target.
+// object removes its own file unless published, and publishing replaces the target. A target whose own path fits and
+// whose temporary name would not is saved under a shorter one, and a path Windows refuses is reported with its length.
 
 #include "test_temp_path.h"
 #include "core/temporary_sibling.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -101,6 +104,45 @@ int main() {
             check(!std::filesystem::exists(temporary.path()), "the published file is renamed");
         }
         check(read(target) == "new", "publishing replaces the target");
+
+        // The longest name the system takes in this folder: 255 characters, and on Windows 259 for the whole path (this
+        // program does not ask for long paths, so the system's setting changes nothing here).
+        std::size_t longest = 255;
+#ifdef _WIN32
+        longest = std::min(longest, 258 - std::filesystem::absolute(directory).native().size());
+#endif
+        const std::filesystem::path deep = directory / std::string(longest, 'n');
+        write(deep, "old");
+        check(read(deep) == "old", "the longest name does not open");
+        std::string prefix;
+        {
+            infernix::TemporarySibling temporary(deep);
+            const std::string name = temporary.path().filename().string();
+            prefix                 = name.substr(0, name.find('.') + 1);
+            check(prefix.starts_with("infernix-") && name == prefix + std::to_string(own_pid()) + "-0.tmp",
+                  "a target too long to add to has the shorter temporary name: " + name);
+            write(temporary.path(), "new");
+            temporary.publish();
+        }
+        check(read(deep) == "new", "a target too long to add to is replaced");
+        write(directory / (prefix + "2147483600-0.tmp"), "stale");
+        write(directory / "infernix-0.2147483600-0.tmp", "other");
+        { const infernix::TemporarySibling temporary(deep); }
+        check(!std::filesystem::exists(directory / (prefix + "2147483600-0.tmp")), "a dead process's shorter name is removed");
+        check(read(directory / "infernix-0.2147483600-0.tmp") == "other", "another target's shorter name is kept");
+        check(infernix::path_length_note(deep).empty(), "a path that opens has no note");
+#ifdef _WIN32
+        // Past the limit nothing can stand at the target: the message says how long it is and what allows it.
+        const std::filesystem::path beyond = directory / std::string(longest + 5, 'n');
+        const std::string length           = std::to_string(std::filesystem::absolute(beyond).native().size());
+        std::string message;
+        try {
+            infernix::TemporarySibling temporary(beyond);
+            temporary.publish();
+        } catch (const std::system_error& error) { message = error.what(); }
+        check(message.find(length + " characters") != std::string::npos && message.find("LongPathsEnabled") != std::string::npos,
+              "a path past the limit is refused without its length: " + message);
+#endif
 
         // A directory that does not exist: the constructor throws and creates nothing.
         bool threw = false;

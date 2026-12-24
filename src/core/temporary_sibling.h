@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <string>
 #include <system_error>
 
 namespace infernix {
@@ -10,8 +11,11 @@ namespace infernix {
 // clash), so no file it did not create is opened, truncated or removed: a file the user keeps at `<target>.tmp`, or
 // another job's, stays. The destructor removes the file unless publish() renamed it.
 //
+// Where that name is longer than the system takes and the target's is not (a model deep in a Hugging Face cache on
+// Windows: 259 characters for the whole path), it is `infernix-<hash of the target's name>.<pid>-<n>.tmp`.
+//
 // A process that ends inside a save leaves its file. The constructor first removes such files of this target: names
-// of this pattern whose process no longer runs (one that still runs, this one included, may be writing its own).
+// of these patterns whose process no longer runs (one that still runs, this one included, may be writing its own).
 class TemporarySibling {
 public:
     // Throws std::system_error when the file cannot be created. `mode` is the POSIX creation mode (umask applies).
@@ -33,5 +37,10 @@ private:
     std::filesystem::path path_;
     bool owned_ = false;
 };
+
+// What a message about a file that could not be opened or replaced adds when its path is longer than Windows takes
+// without its long path setting (the system's own text is "cannot find the path specified"): the length and the setting.
+// Empty otherwise, and elsewhere.
+[[nodiscard]] std::string path_length_note(const std::filesystem::path& path);
 
 } // namespace infernix

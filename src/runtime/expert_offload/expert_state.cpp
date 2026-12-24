@@ -59,7 +59,7 @@ std::string save_expert_state(const std::filesystem::path& path, std::string_vie
         if (!out) { return "writing " + temporary->path().string() + " failed"; }
     }
     std::error_code error;
-    if (!temporary->publish(error)) { return "cannot replace " + path.string(); }
+    if (!temporary->publish(error)) { return "cannot replace " + path.string() + path_length_note(path); }
     return {};
 }
 

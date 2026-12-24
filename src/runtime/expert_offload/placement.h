@@ -230,9 +230,9 @@ inline constexpr double kRateSettleRise  = 0.03; // a reading still recovering: 
 // (beside the saved expert state); nothing when there is none, or for another key. Read errors read as none.
 [[nodiscard]] std::optional<CpuRateReference> load_cpu_rate_reference(const std::filesystem::path& path, const std::string& key);
 // Records `rates` as `key`'s reference in `path` (the other keys' lines kept), dated today. Only a full, quiet settle
-// may write one (SettledCpuRates::confirmed empty, busy_share < 0). Write errors are ignored: a start without a
-// reference settles in full.
-void save_cpu_rate_reference(const std::filesystem::path& path, const std::string& key, const SettledCpuRates& rates);
+// may write one (SettledCpuRates::confirmed empty, busy_share < 0). Returns why it could not be written, empty when it was
+// or when there is nothing to record: the next start then settles in full.
+std::string save_cpu_rate_reference(const std::filesystem::path& path, const std::string& key, const SettledCpuRates& rates);
 // The machine part of a reference key: the CPU's brand string, its logical CPUs and the RAM's size in GiB.
 [[nodiscard]] std::string cpu_rate_machine_key();
 

@@ -197,7 +197,9 @@ int main() {
         settled.quiet_experts = 19'500.0;
         settled.quiet_columns = 48'000.0;
         settled.readings      = {19'000.0, 19'500.0};
-        save_cpu_rate_reference(file, "a", settled);
+        check(save_cpu_rate_reference(file, "a", settled).empty(), "a saved reference reports no error");
+        check(!save_cpu_rate_reference(file.parent_path() / "infernix_no_such_folder" / "x", "a", settled).empty(),
+              "a reference that cannot be saved says why");
         settled.experts = settled.quiet_experts = 9'000.0;
         save_cpu_rate_reference(file, "b", settled);
         auto loaded = load_cpu_rate_reference(file, "a");

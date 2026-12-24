@@ -68,8 +68,38 @@ bool parse_name(NativeView name, NativeView prefix, unsigned long& pid) noexcept
     return parsed.ec == std::errc{};
 }
 
-// Creates `path` exclusively; false when it exists, throws on any other failure.
-bool create_exclusive(const std::filesystem::path& path, [[maybe_unused]] unsigned mode) {
+// `infernix-<8 hex digits>.`: the FNV-1a hash of the target's name stands for a name too long to add to.
+std::filesystem::path::string_type hashed_prefix(NativeView target) {
+    using Char         = std::filesystem::path::value_type;
+    std::uint32_t hash = 2166136261U;
+    for (const Char c : target) { hash = (hash ^ (static_cast<std::uint32_t>(c) & 0xFFFFU)) * 16777619U; }
+    std::filesystem::path::string_type prefix;
+    for (const char c : std::string_view("infernix-")) { prefix += static_cast<Char>(c); }
+    for (int shift = 28; shift >= 0; shift -= 4) { prefix += static_cast<Char>("0123456789abcdef"[(hash >> shift) & 15U]); }
+    prefix += static_cast<Char>('.');
+    return prefix;
+}
+
+#ifdef _WIN32
+// The whole path's length where Windows refuses it without the long path setting (MAX_PATH counts the end's zero), else 0.
+std::size_t over_length(const std::filesystem::path& path) {
+    std::error_code error;
+    const std::size_t length = std::filesystem::absolute(path, error).native().size();
+    return !error && length >= MAX_PATH ? length : 0;
+}
+#endif
+
+// Whether creating `path` failed for its length.
+bool too_long([[maybe_unused]] const std::filesystem::path& path, [[maybe_unused]] const std::error_code& error) {
+#ifdef _WIN32
+    return over_length(path) != 0;
+#else
+    return error == std::errc::filename_too_long;
+#endif
+}
+
+// Creates `path` exclusively; false when it exists, or with `error` set on any other failure.
+bool create_exclusive(const std::filesystem::path& path, [[maybe_unused]] unsigned mode, std::error_code& error) {
 #ifdef _WIN32
     // Not content-indexed, as DirectScratchFile creates its files (a prefix cache save opens this one, existing, and
     // its attributes stay).
@@ -77,15 +107,17 @@ bool create_exclusive(const std::filesystem::path& path, [[maybe_unused]] unsign
                                 nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         const DWORD code = ::GetLastError();
-        if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) { return false; }
-        throw std::system_error(static_cast<int>(code), std::system_category(), "creating " + path.string());
+        if (code != ERROR_FILE_EXISTS && code != ERROR_ALREADY_EXISTS) {
+            error = std::error_code(static_cast<int>(code), std::system_category());
+        }
+        return false;
     }
     ::CloseHandle(file);
 #else
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, static_cast<mode_t>(mode));
     if (fd < 0) {
-        if (errno == EEXIST) { return false; }
-        throw std::system_error(errno, std::generic_category(), "creating " + path.string());
+        if (errno != EEXIST) { error = std::error_code(errno, std::generic_category()); }
+        return false;
     }
     ::close(fd);
 #endif
@@ -96,8 +128,9 @@ bool create_exclusive(const std::filesystem::path& path, [[maybe_unused]] unsign
 
 TemporarySibling::TemporarySibling(const std::filesystem::path& target, unsigned mode) : target_(target) {
     const std::filesystem::path directory = target.has_parent_path() ? target.parent_path() : std::filesystem::path(".");
-    std::filesystem::path::string_type prefix = target.filename().native();
-    prefix += static_cast<std::filesystem::path::value_type>('.');
+    using String        = std::filesystem::path::string_type;
+    const String named  = target.filename().native() + static_cast<std::filesystem::path::value_type>('.');
+    const String hashed = hashed_prefix(target.filename().native());
     // Files earlier processes left in a save (they ended inside it).
     std::error_code error;
     for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
@@ -105,24 +138,29 @@ TemporarySibling::TemporarySibling(const std::filesystem::path& target, unsigned
         std::error_code ignored;
         // Only a regular file is a leftover: this helper creates no other kind (an empty folder of that name is not
         // its own, DR-586).
-        if (parse_name(it->path().filename().native(), prefix, pid) && it->is_regular_file(ignored) && !process_runs(pid)) {
+        const std::filesystem::path name = it->path().filename();
+        if ((parse_name(name.native(), named, pid) || parse_name(name.native(), hashed, pid)) &&
+            it->is_regular_file(ignored) && !process_runs(pid)) {
             std::filesystem::remove(it->path(), ignored);
         }
     }
-    for (std::uint32_t n = 0;; ++n) {
-        std::filesystem::path name(prefix);
-        name += std::to_string(current_process()) + "-" + std::to_string(n) + ".tmp";
-        std::filesystem::path candidate = directory / name;
-        if (create_exclusive(candidate, mode)) {
-            path_  = std::move(candidate);
-            owned_ = true;
-            return;
-        }
-        if (n == 1023) {
-            throw std::system_error(std::make_error_code(std::errc::file_exists),
-                                    "no free temporary name beside " + target.string());
+    for (const String* prefix : {&named, &hashed}) {
+        for (std::uint32_t n = 0; n < 1024; ++n) {
+            std::filesystem::path name(*prefix);
+            name += std::to_string(current_process()) + "-" + std::to_string(n) + ".tmp";
+            std::filesystem::path candidate = directory / name;
+            std::error_code failure;
+            if (create_exclusive(candidate, mode, failure)) {
+                path_  = std::move(candidate);
+                owned_ = true;
+                return;
+            }
+            if (!failure) { continue; } // taken: the next n
+            if (prefix == &named && too_long(candidate, failure)) { break; }
+            throw std::system_error(failure, "creating " + candidate.string() + path_length_note(candidate));
         }
     }
+    throw std::system_error(std::make_error_code(std::errc::file_exists), "no free temporary name beside " + target.string());
 }
 
 TemporarySibling::~TemporarySibling() {
@@ -143,8 +181,19 @@ bool TemporarySibling::publish(std::error_code& error) noexcept {
 void TemporarySibling::publish() {
     std::error_code error;
     if (!publish(error)) {
-        throw std::filesystem::filesystem_error("replacing " + target_.string(), path_, target_, error);
+        throw std::filesystem::filesystem_error("replacing " + target_.string() + path_length_note(target_), path_, target_,
+                                                error);
     }
+}
+
+std::string path_length_note([[maybe_unused]] const std::filesystem::path& path) {
+#ifdef _WIN32
+    if (const std::size_t length = over_length(path); length != 0) {
+        return " (a path of " + std::to_string(length) + " characters; Windows takes at most " + std::to_string(MAX_PATH - 1) +
+               " unless its LongPathsEnabled setting is on)";
+    }
+#endif
+    return {};
 }
 
 } // namespace infernix

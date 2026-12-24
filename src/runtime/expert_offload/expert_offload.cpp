@@ -659,7 +659,10 @@ void ExpertOffload::measure_cpu_rate_settled() {
     const SettledCpuRates rates =
         settle_cpu_rates([this] { return measure_cpu_rate(); }, {}, reference ? &*reference : nullptr);
     if (!reference_path.empty() && !overlapped_engine(engines_before)) {
-        save_cpu_rate_reference(reference_path, reference_key, rates);
+        const std::string unsaved = save_cpu_rate_reference(reference_path, reference_key, rates);
+        if (!unsaved.empty()) {
+            diagnostic("CPU rates not saved, the next start settles them in full again: " + unsaved, DiagnosticLevel::Warning);
+        }
     }
     const bool measured         = !rates.readings.empty();
     if (measured) {

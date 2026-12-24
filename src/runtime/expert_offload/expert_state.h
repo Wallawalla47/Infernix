@@ -23,7 +23,7 @@ struct ExpertStateLoad {
     std::string message; // why nothing was loaded
 };
 
-// Writes `state` to `path` through `path.tmp` and a rename; returns an error message, empty on success.
+// Writes `state` to `path` through a new file beside it and a rename; returns an error message, empty on success.
 [[nodiscard]] std::string save_expert_state(const std::filesystem::path& path, std::string_view identity,
                                             const SavedState& state);
 

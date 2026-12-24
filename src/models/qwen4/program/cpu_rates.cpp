@@ -265,7 +265,10 @@ runtime::expert_offload::SettledCpuRates ProgramImpl::settle_cpu_rates_for(std::
             rates.note += "; another Engine of this process was running, so these rates are not kept";
         }
         if (!reference_path.empty() && !shared) {
-            runtime::expert_offload::save_cpu_rate_reference(reference_path, reference_key, rates);
+            const std::string unsaved = runtime::expert_offload::save_cpu_rate_reference(reference_path, reference_key, rates);
+            if (!unsaved.empty()) {
+                diagnostic("CPU rates not saved, the next start measures them again: " + unsaved, DiagnosticLevel::Warning);
+            }
         }
         if (options_.expert_slot_pool && !rates.readings.empty() && rates.busy_share < 0.0 && !shared) {
             options_.expert_slot_pool->note_cpu_rates(pool_key, {.experts = rates.experts,
