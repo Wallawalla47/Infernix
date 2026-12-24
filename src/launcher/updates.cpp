@@ -189,32 +189,46 @@ std::string update_hand_over_script(const UpdateHandOver& h) {
         }
         return out;
     };
+    const std::string system = "\"%SystemRoot%\\System32\\"; // cmd expands it: not through batch()
     const std::string copy_options = " /E /R:" + std::to_string(h.retries) + " /W:" + std::to_string(h.wait_seconds) +
                                      " /NFL /NDL /NJH /NJS /NP >nul";
     std::string script =
         "@echo off\r\n"
-        "chcp 65001>nul\r\n" // the file is UTF-8, which cmd reads only in code page 65001
+        + system + "chcp.com\" 65001>nul\r\n" // the file is UTF-8, which cmd reads only in code page 65001
         "rem Infernix update: written by infernix-launcher\r\n"
         "set \"PID=" + std::to_string(h.wait_pid) + "\"\r\n"
         ":wait\r\n"
-        "tasklist /FI \"PID eq %PID%\" /NH 2>nul | find \" %PID% \" >nul\r\n"
+        + system + "tasklist.exe\" /FI \"PID eq %PID%\" /NH 2>nul | " + system + "find.exe\" \" %PID% \" >nul\r\n"
         "if not errorlevel 1 (\r\n"
-        "  timeout /t 1 /nobreak >nul\r\n"
+        "  " + system + "timeout.exe\" /t 1 /nobreak >nul\r\n"
         "  goto wait\r\n"
         ")\r\n" +
-        batch("robocopy \"" + h.release + "\" \"" + h.install + "\"" + copy_options) + "\r\n"
+        system + "robocopy.exe\"" + batch(" \"" + h.release + "\" \"" + h.install + "\"" + copy_options) + "\r\n"
         "if errorlevel 8 goto rollback\r\n" +
         batch("rmdir /s /q \"" + h.backup + "\" 2>nul") + "\r\n";
     if (!h.start_new.empty()) { script += batch(h.start_new) + "\r\n"; }
     script += "exit /b 0\r\n"
               ":rollback\r\n" +
-              batch("robocopy \"" + h.backup + "\" \"" + h.install + "\"" + copy_options) + "\r\n";
+              system + "robocopy.exe\"" + batch(" \"" + h.backup + "\" \"" + h.install + "\"" + copy_options) + "\r\n";
     for (const std::string& added : h.added) {
         script += batch("del /f /q \"" + h.install + "\\" + added + "\" 2>nul") + "\r\n";
     }
+    if (!h.failed_note.empty()) { script += ">" + batch("\"" + h.failed_note + "\"") + " echo " + h.version + "\r\n"; }
     if (!h.start_old.empty()) { script += batch(h.start_old) + "\r\n"; }
     script += "exit /b 1\r\n";
     return script;
+}
+
+std::optional<std::string> take_failed_update(const std::filesystem::path& note) {
+    std::string version;
+    {
+        std::ifstream in(note, std::ios::binary);
+        if (!in) { return std::nullopt; }
+        std::getline(in, version);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(note, ignored);
+    return trim(version);
 }
 
 std::optional<std::string> release_version(std::string_view build_or_tag) {
@@ -431,7 +445,19 @@ void ModelUpdates::check_now() {
 
 // --- Infernix --------------------------------------------------------------------------------
 
+namespace {
+
+constexpr const char* kFailedNote = "update-not-installed.txt"; // in the work folder
+
+} // namespace
+
 InfernixUpdate::InfernixUpdate(Options options) : options_(std::move(options)) {
+    if (const std::optional<std::string> version = take_failed_update(options_.work_dir / kFailedNote)) {
+        install_failure_ = "Infernix " + (version->empty() ? std::string("update") : *version) +
+                           " was not installed: a file in " + path_utf8(options_.install_dir) +
+                           " could not be replaced, so the previous version was put back. Close every program that runs "
+                           "from that folder (infernix-serve started by hand, infernix in a terminal), then update again.";
+    }
     worker_ = std::thread([this] { run(); });
 }
 
@@ -446,6 +472,11 @@ void InfernixUpdate::shutdown() {
     cancel_ = true;
     cv_.notify_all();
     if (worker_.joinable()) { worker_.join(); }
+}
+
+std::optional<std::string> InfernixUpdate::install_failure() const {
+    std::lock_guard lock(mutex_);
+    return install_failure_;
 }
 
 Json InfernixUpdate::state() const {
@@ -489,6 +520,7 @@ Json InfernixUpdate::state_locked(bool install_dir_writable) const {
             {"state", phase_},
             {"progress", progress},
             {"checked_at", checked_at_ ? Json(*checked_at_) : Json(nullptr)},
+            {"install_failure", install_failure_ ? Json(*install_failure_) : Json(nullptr)},
             {"error", error_ ? Json(*error_) : Json(nullptr)}};
 }
 
@@ -515,6 +547,7 @@ void InfernixUpdate::download() {
         requested_version_  = latest_.value("version", "update");
         download_requested_ = true;
         cancel_             = false;
+        install_failure_.reset();
     }
     cv_.notify_all();
 }
@@ -566,8 +599,11 @@ void InfernixUpdate::check_now() {
         checked_at_ = now_ms();
         if (phase_ == "checking") { phase_ = "idle"; }
         if (!result.error.empty() || result.status != 200) {
-            error_ = result.error.empty() ? "GitHub answered HTTP " + std::to_string(result.status)
-                                          : "cannot reach GitHub: " + result.error;
+            error_ = !result.error.empty() ? "cannot reach GitHub: " + result.error
+                     : result.status == 403 || result.status == 429
+                         ? "GitHub answers only so many requests an hour from one address (HTTP " + std::to_string(result.status) +
+                               "): check again later"
+                         : "GitHub answered HTTP " + std::to_string(result.status);
         } else if (std::optional<Json> release = parse_release(result.body)) {
             // A zip that is ready belongs to the release it was fetched for: when the latest release is another (or
             // its asset is), the zip is dropped, so that what is confirmed and what is installed cannot differ.
@@ -756,7 +792,9 @@ void InfernixUpdate::install() {
     hand_over.install   = target;
     hand_over.backup    = path_utf8(backup);
     hand_over.start_new = "start \"\" /D \"" + target + "\" \"" + target + "\\infernix-launcher.exe\"" + arguments;
-    hand_over.start_old = hand_over.start_new; // the same file, restored
+    hand_over.start_old   = hand_over.start_new; // the same file, restored
+    hand_over.version     = version;
+    hand_over.failed_note = path_utf8(options_.work_dir / kFailedNote);
     const std::string script = update_hand_over_script(hand_over);
     const std::filesystem::path script_path = options_.work_dir / "apply-update.bat";
     try {

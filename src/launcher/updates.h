@@ -54,14 +54,20 @@ struct UpdateHandOver {
     std::vector<std::string> added;       // prepare_update_rollback's result
     std::string start_new;                // the command line that starts the updated launcher ("" in tests)
     std::string start_old;                // the same for the launcher a rollback restores ("" in tests)
+    std::string version;                  // the release's version, letters, digits, '.' and '-' only
+    std::string failed_note;              // the file a rollback leaves, holding `version` (take_failed_update; "": none)
     int retries      = 10;                // robocopy /R and /W for each copy
     int wait_seconds = 2;
 };
 
 // The hand-over script (cmd, UTF-8): waits for `wait_pid` to exit, copies the release over the install folder (copy,
 // not mirror: the memory file, logs and chats stay), and on success drops the backup and starts the new launcher; on
-// failure restores the backup, removes the added files, starts the old launcher and exits 1.
+// failure restores the backup, removes the added files, leaves the note, starts the old launcher and exits 1. It calls
+// Windows' own tools by their full paths: another `find` or `timeout` first in PATH (Git's) would end the wait early.
 [[nodiscard]] std::string update_hand_over_script(const UpdateHandOver& hand_over);
+
+// The note a rolled-back update left (UpdateHandOver::failed_note), read once: the version that was not installed.
+[[nodiscard]] std::optional<std::string> take_failed_update(const std::filesystem::path& note);
 
 // The launcher's command-line arguments (without the program) as the updated launcher gets them: it starts in the
 // install folder, so the folders and files they name (--data-dir, --serve, --ui-dir) are made absolute here, against the
@@ -125,6 +131,8 @@ public:
     ~InfernixUpdate();
 
     [[nodiscard]] Json state() const;
+    // Why the update that started this launcher again was not installed, if one was not.
+    [[nodiscard]] std::optional<std::string> install_failure() const;
     void check();
     // Downloads the latest release's zip (throws std::runtime_error when there is nothing to get).
     void download();
@@ -148,6 +156,7 @@ private:
     std::string phase_    = "idle"; // idle checking downloading ready installing failed
     std::optional<std::int64_t> checked_at_;
     std::optional<std::string> error_;
+    std::optional<std::string> install_failure_; // until the next download is asked for
     Json latest_ = nullptr;
     // What a download fetches, fixed when it was asked for (a check that runs meanwhile may learn another release).
     Json requested_asset_ = nullptr;
