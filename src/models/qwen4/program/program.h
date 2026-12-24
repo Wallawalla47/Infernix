@@ -399,6 +399,8 @@ inline constexpr std::int32_t kOffloadedTreeColumns = 8;
 // --ngram-draft-tokens auto: the longest copies there are (ProgramOptions::ngram_draft_tokens). A round takes the part of a copy
 // that pays (ProgramImpl::copy_choice).
 inline constexpr std::uint32_t kAutoCopies = 15;
+// On the reproducible route: the longest whose round gives every column the bits it has alone (at most 8 columns).
+inline constexpr std::uint32_t kInvariantCopies = 7;
 
 struct ProgramOptions {
     std::uint32_t max_context     = 0;

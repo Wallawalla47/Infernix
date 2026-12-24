@@ -557,6 +557,15 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                    "proposals are off");
         }
     }
+    // The reproducible route: how long a copy is follows from measured round times and from the other requests, so its round must
+    // give a column the same bits at every length. The attention does up to 8 columns (ops/qsa: kSmallCallColumns), one pending
+    // token and seven copied.
+    if (!options.fast_paths && options.speculative.ngram_draft_tokens > models::qwen4::kInvariantCopies) {
+        report(options, options.speculative.ngram_draft_tokens_set ? DiagnosticLevel::Warning : DiagnosticLevel::Info,
+               "--reproducible: copy proposals of up to " + std::to_string(models::qwen4::kInvariantCopies) + " drafts, not " +
+                   std::to_string(options.speculative.ngram_draft_tokens) + ": longer ones would make the output depend on timing");
+        options.speculative.ngram_draft_tokens = models::qwen4::kInvariantCopies;
+    }
     // DFlash2 trees: with the experts resident a tree round's paths verify up to 16 columns together and replay CUDA
     // Graphs captured at startup; on offloaded banks (Flash-Next; a Qwen4-35B-A3B kept off the card) up to 8, DFlash2's
     // widest chain verification (models::qwen4::kOffloadedTreeColumns), launched eagerly, so a second path fits only
