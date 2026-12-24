@@ -996,6 +996,9 @@ void tolerant_calls(const muse::Frontend& f) {
         {"the tag names the tool", "<atem:function_calls><atem:invoke name=\"note\">" + close, "note{};", Reason::None, "nota"},
         {"the header names the tool", "<atem:function_calls><atem:invoke name=\"sett\">" + city + close, R"(set{"city":"Paris"};)"},
         {"an undeclared tool", "<atem:function_calls><atem:invoke name=\"other\">" + close, "other{};", Reason::None, "other"},
+        {"a namespace before a declared tool", open + city + days + close, both, Reason::None, "functions.set"},
+        {"a namespace in the tag too", "<atem:function_calls>\n<atem:invoke name=\"functions.set\">\n" + city + days + close, both, Reason::None, "functions.set"},
+        {"a namespace of no declared tool", "<atem:function_calls><atem:invoke name=\"functions.other\">" + close, "", Reason::InvalidToolName, "functions.other"},
         {"every closing tag skipped", open + "<atem:parameter name=\"city\">Paris\n<atem:parameter name=\"days\">3\n" + close, both},
         {"the last closing tag skipped", open + days + "<atem:parameter name=\"city\">Paris\n" + close, R"(set{"days":3,"city":"Paris"};)"},
         {"text after it", open + city + close + "\nDone.", R"(set{"city":"Paris"};)", Reason::TruncatedTail},
@@ -1335,6 +1338,8 @@ void open_names(const muse::Frontend& f) {
     require(legal(open, {.mode = ToolChoiceMode::Required}, turn("Bash", any)), "a required call to an undeclared tool");
     require(!legal(open, {.allowed_names = std::vector<std::string>{"mcp__a__b"}}, turn("Bash", any)), "a named choice called another tool");
     require(!legal(open, {.mode = ToolChoiceMode::None}, turn("Bash", any)), "tool choice none called");
+    // A name the API does not take back would end the conversation.
+    require(legal(open, kFree, turn("other", any)) && !legal(open, kFree, turn("functions.other", any)), "a call that cannot be sent back");
     const auto json = OutputConstraint::json_object();
     require(legal(closed, kFree, turn("mcp__a__b", good), json) && legal(open, kFree, turn("Bash", any), json), "a JSON answer took the calls away");
 }

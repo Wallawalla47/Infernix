@@ -8,6 +8,7 @@
 // (--tolerant-tool-calls) also reads what a model meant by a body it framed badly, as the other parsers do (docs/serving.md):
 //
 //   - several invocations in one body, each a call;
+//   - a declared tool's name behind a namespace, `functions.NAME`;
 //   - a missing wrapper, invocation opener or closing tag around complete parameters, a tag's name with other quotes or none, and a
 //     body that is the arguments' JSON object;
 //   - a value without its closing tag, up to the next line that opens a parameter the tool declares and the call has not given, else
@@ -50,7 +51,7 @@ struct ToolCallRead {
 
 [[nodiscard]] ToolCallRead read_tool_call(std::string_view recipient, std::string_view body, const ToolDeclarations& tools);
 // `cut`: the output's limit ended the message.
-[[nodiscard]] ToolCallRead recover_tool_calls(std::string_view recipient, std::string_view body, const ToolDeclarations& tools, bool cut);
+[[nodiscard]] ToolCallRead recover_tool_calls(std::string_view addressed, std::string_view body, const ToolDeclarations& tools, bool cut);
 // The calls a reasoning ends with: from one of its wrappers on it holds nothing but whole calls to declared tools.
 [[nodiscard]] std::vector<GeneratedToolCall> calls_at_end(std::string_view reasoning, const ToolDeclarations& tools);
 inline constexpr std::string_view kCallsOpener = "<atem:function_calls>";

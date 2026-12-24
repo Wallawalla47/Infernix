@@ -139,11 +139,22 @@ struct OutputSession::Impl {
         for (GeneratedToolCall& call : calls) { p.calls.push_back(std::move(call)); }
     }
 
+    // Whether the client can send a call of this name back: the API takes letters, digits, `_` and `-`.
+    bool callable(const GeneratedToolCall& call) const {
+        constexpr std::string_view kNameBytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+        return settings.declarations->schemas.contains(call.name) ||
+               (!call.name.empty() && call.name.size() <= settings.output.tool_name_max_length &&
+                call.name.find_first_not_of(kNameBytes) == call.name.npos);
+    }
+
     // Reads the message to a tool that ends here; `cut`: at the output's limit. False: it was published as text.
     bool read_calls(Preview& p, bool cut) const {
         auto& s           = p.next;
         ToolCallRead read = tolerant() ? recover_tool_calls(s.recipient, s.tool_body, *settings.declarations, cut)
                                        : read_tool_call(s.recipient, s.tool_body, *settings.declarations);
+        if (!std::ranges::all_of(read.calls, [&](const GeneratedToolCall& call) { return callable(call); })) {
+            read = {.reason = ToolCallParseFallbackReason::InvalidToolName};
+        }
         if (read.calls.empty()) {
             publish_call_text(p, read.reason);
             return false;

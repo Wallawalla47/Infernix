@@ -918,8 +918,9 @@ names is text. With `--tolerant-tool-calls on` the server also reads:
 - several invocations in one message, each a call;
 - a missing wrapper, invocation opener or closing tag around complete parameters, tag names in other quotes or none, and a message that
   is the arguments' JSON object;
-- a tag that names another tool than the message does: the declared one of the two is called. A tool neither of them declares stays a
-  call for the client to judge;
+- a tag that names another tool than the message does: the declared one of the two is called. A tool the request does not declare stays a
+  call for the client to judge, if its name is one the API takes back (letters, digits, `_` and `-`), else text;
+- a declared tool's name behind a namespace, such as `functions.NAME`;
 - a value without its closing tag, up to the next line that opens a parameter the tool declares and the call has not given, else to the
   invocation's end. A message that can be read with every value ending at its first closing tag is read that way.
 

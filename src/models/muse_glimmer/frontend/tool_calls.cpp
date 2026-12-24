@@ -203,6 +203,13 @@ std::string_view without_cut_tag(std::string_view body, std::initializer_list<st
     return std::ranges::any_of(tags, [&](std::string_view tag) { return tag.starts_with(tail); }) ? body.substr(0, from) : body;
 }
 
+// The declared tool a name means: the name itself, or the part behind its last dot (`functions.lookup`, as the template's examples write
+// a tool of a namespace). The name as it is where the request declares neither.
+std::string_view declared_name(std::string_view name, const ToolDeclarations& tools) {
+    const std::string_view last = name.substr(name.rfind('.') + 1);
+    return !tools.schemas.contains(std::string(name)) && tools.schemas.contains(std::string(last)) ? last : name;
+}
+
 struct Invocation {
     GeneratedToolCall call;
     bool cut = false; // it ends where the output's limit cut it
@@ -217,7 +224,8 @@ std::optional<Invocation> recover_invocation(std::string_view recipient, std::st
         const auto written = tag_name(at);
         if (!written) { return std::nullopt; }
         // The message's header and the tag name one tool. Where they do not, the declared one of them is meant.
-        if (*written != recipient && (tools.schemas.contains(*written) || !tools.schemas.contains(std::string(recipient)))) { name = *written; }
+        const std::string tagged(declared_name(*written, tools));
+        if (tagged != recipient && (tools.schemas.contains(tagged) || !tools.schemas.contains(name))) { name = tagged; }
     } else if (!at.starts_with(kParameter)) {
         return std::nullopt;
     }
@@ -305,14 +313,18 @@ ToolCallRead read_tool_call(std::string_view recipient, std::string_view body, c
     } catch (const std::invalid_argument&) { return {.reason = Reason::MalformedStructure}; }
 }
 
-ToolCallRead recover_tool_calls(std::string_view recipient, std::string_view body, const ToolDeclarations& tools, bool cut) {
+ToolCallRead recover_tool_calls(std::string_view addressed, std::string_view body, const ToolDeclarations& tools, bool cut) {
+    const std::string_view recipient = declared_name(addressed, tools);
     if (cut) { // the limit may lie inside a character
         std::string pending(body);
         (void)consume_generated_utf8(pending);
         body.remove_suffix(pending.size());
     }
     if (tools.allow_undeclared || tools.schemas.contains(std::string(recipient))) {
-        if (auto strict = read_tool_call(recipient, body, tools); !strict.calls.empty()) { return strict; }
+        if (auto strict = read_tool_call(recipient, body, tools); !strict.calls.empty()) {
+            strict.recovered = recipient != addressed;
+            return strict;
+        }
     }
     if (!whole_utf8(body)) { return {.reason = Reason::MalformedStructure}; }
     const std::string_view whole = trim(body);
