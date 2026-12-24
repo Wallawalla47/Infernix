@@ -285,7 +285,10 @@ bool ProgramImpl::start_pause(SequenceHandle sequence) {
     saved->counted       = lane.counted_tokens;
     save_request(lane, *saved);
     // A replaying lane short of its frontier publishes what it has rebuilt so far.
-    if (!walking) { prefix_finish(lane, index, true); }
+    // Rows with no packed form may lie in what the request published: the resume computes them again, and its next
+    // sampled round fails it if they still have none.
+    withdraw_unpackable(index);
+    if (!walking && !lane.prefix.withdraw) { prefix_finish(lane, index, true); }
     saved->capture = lane.prefix.capture;
     if (prefix_ && !lane.prefix.withdraw) {
         // Its captures stay known for a withdrawal after its resume. The slot goes on naming the latest: its copy-out has to

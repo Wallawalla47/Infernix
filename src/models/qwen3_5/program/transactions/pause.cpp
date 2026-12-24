@@ -21,6 +21,9 @@ bool ProgramImpl::start_pause(SequenceHandle handle, runtime::ExecutionTiming* o
     timing.begin_wait();
     device.synchronize();
     timing.end_wait();
+    // Rows with no packed form may lie in what the request published: the resume computes them again, and its next
+    // sampled round fails it if they still have none.
+    const bool withdrawn = withdraw_unpackable(state);
     control.recovery.reset();
     if (control.permit) { settle_unit(lane); }
     if (control.prefill && control.prefill->vision) {
@@ -30,7 +33,7 @@ bool ProgramImpl::start_pause(SequenceHandle handle, runtime::ExecutionTiming* o
     if (control.replay) { control.replay->vision.reset(); }
     // Before the replay's lifecycle is unwound below: the snapshot is taken at the state's own frontier. A lane the
     // gate cut publishes none: its aborted stock pass moved its state past its cursor (and its resume is keyed apart).
-    if (!control.ablation_restart) { hybrid_publish_pause(state, control); }
+    if (!control.ablation_restart && !withdrawn) { hybrid_publish_pause(state, control); }
     auto saved      = std::make_unique<ResumeStateImpl>();
     saved->frontier = control.lifecycle == Lifecycle::Prefilling  ? control.prefill->cursor
                       : control.lifecycle == Lifecycle::Replaying ? control.replay_target
@@ -51,7 +54,7 @@ bool ProgramImpl::start_pause(SequenceHandle handle, runtime::ExecutionTiming* o
     // The lane's committed blocks stay in the prefix cache, with its pause snapshot where one was
     // published; the resume binding restores the deepest cached state up to the frontier and
     // replays the rest of the ledger.
-    if (hybrid_ && lane < max_concurrency) {
+    if (hybrid_ && lane < max_concurrency && !withdrawn) {
         saved->published = std::move(static_cast<HybridPublished&>(hybrid_lanes_[lane]));
     }
     hybrid_release_lane(state.lane);

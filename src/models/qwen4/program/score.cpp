@@ -274,6 +274,10 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             output.candidate_logprobs.insert(output.candidate_logprobs.end(), floats + candidate_logprobs_at,
                                              floats + candidate_logprobs_at + static_cast<std::size_t>(columns) * per_position);
         }
+        if (options_.kv_cache == KvCacheStorage::Bf16Packed && std::exchange(*unpackable_flag(0), 0) != 0) {
+            throw std::runtime_error("a K or V row of the scored text has more values outside its exponent window than "
+                                     "--kv-dtype bf16p can store exactly (--kv-dtype bf16 stores every row)");
+        }
         if (const std::exception_ptr failure = release_sequence()) { std::rethrow_exception(failure); }
     } catch (...) {
         scoring_               = false;

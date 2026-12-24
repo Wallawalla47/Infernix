@@ -703,6 +703,9 @@ public:
     std::optional<PinnedHostBuffer> unpackable_flags;
     void clear_unpackable(const SequenceState& sequence) const noexcept;
     [[nodiscard]] bool take_unpackable(const SequenceState& sequence) const noexcept;
+    // Before a lane is released or paused, with the device synchronized: a flag no sampled round has read (the request
+    // ends or pauses inside its prompt) marks what the request published for withdrawal. Returns whether it is marked.
+    bool withdraw_unpackable(const SequenceState& sequence) noexcept;
 
     VisionHandoffState vision_handoff;
     std::array<SequenceState, kMaximumConcurrency> sequences;

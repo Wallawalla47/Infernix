@@ -597,7 +597,9 @@ AbortResult ProgramImpl::abort(SequenceHandle handle) noexcept {
         abort_context();
     }
     if (requests[lane].lifecycle != Lifecycle::Empty) {
-        hybrid_finish_lane(sequences[lane], synchronized && endpoint_consistent(requests[lane], sequences[lane]));
+        const bool withdrawn = synchronized && withdraw_unpackable(sequences[lane]);
+        hybrid_finish_lane(sequences[lane],
+                           synchronized && !withdrawn && endpoint_consistent(requests[lane], sequences[lane]));
     }
     clear_lane(sequences[lane], requests[lane]);
     out.status = runtime::ConsumeStatus::Consumed;
@@ -612,6 +614,8 @@ bool ProgramImpl::recover_after_failure() noexcept {
         device.synchronize();
     } catch (...) { return false; }
     abort_context();
+    // A mask's upload may be what failed: its slot is recorded as holding the new mask before the copy.
+    std::fill(grammar_held.begin(), grammar_held.end(), nullptr);
     // Offloaded experts: a round that failed an expert read left undefined outputs, which prefix
     // entries it published may hold.
     bool failed_round = false;
@@ -625,7 +629,9 @@ bool ProgramImpl::recover_after_failure() noexcept {
     // failed round publishes no endpoint: the round's state is undefined.
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
         if (requests[lane].lifecycle == Lifecycle::Empty) { continue; }
-        hybrid_finish_lane(sequences[lane], !failed_round && endpoint_consistent(requests[lane], sequences[lane]));
+        const bool withdrawn = withdraw_unpackable(sequences[lane]);
+        hybrid_finish_lane(sequences[lane],
+                           !failed_round && !withdrawn && endpoint_consistent(requests[lane], sequences[lane]));
         clear_lane(sequences[lane], requests[lane]);
     }
     if (failed_round) { hybrid_reset_cache(); }

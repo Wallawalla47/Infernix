@@ -244,6 +244,12 @@ void ProgramImpl::keep_proposer(Lane& lane) noexcept {
     lane.proposer.reset();
 }
 
+void ProgramImpl::withdraw_unpackable(std::uint32_t index) {
+    if (options_.kv_cache != KvCacheStorage::Bf16Packed || scoring_) { return; }
+    device_.synchronize();
+    if (std::exchange(*unpackable_flag(index), 0) != 0) { lanes_[index].prefix.withdraw = true; }
+}
+
 void ProgramImpl::release(std::uint32_t index) noexcept {
     Lane& lane = lanes_[index];
     if (continuing_calls_ != 0) {
@@ -276,6 +282,9 @@ void ProgramImpl::release(std::uint32_t index) noexcept {
     if (!prefilling_besides(index)) {
         try { return_wide_work(); } catch (...) {}
     }
+    try {
+        withdraw_unpackable(index);
+    } catch (...) { lane.prefix.withdraw = true; } // a failed device: whether the lane's rows are whole is unknown
     prefix_release(lane);
     lane.pages.clear();
     lane.reservation.reset();

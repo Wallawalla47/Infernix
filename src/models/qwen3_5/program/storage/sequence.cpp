@@ -237,6 +237,14 @@ bool ProgramImpl::take_unpackable(const SequenceState& state) const noexcept {
     return set;
 }
 
+bool ProgramImpl::withdraw_unpackable(const SequenceState& state) noexcept {
+    const bool set = take_unpackable(state);
+    if (!hybrid_ || state.lane >= max_concurrency) { return set; }
+    HybridLaneState& lane = hybrid_lanes_[state.lane];
+    lane.withdraw         = lane.withdraw || set;
+    return lane.withdraw;
+}
+
 void ProgramImpl::set_device_i32(Tensor& tensor, std::int32_t value) {
     CUDA_CHECK(
         cudaMemcpyAsync(tensor.data, &value, sizeof(value), cudaMemcpyHostToDevice, device.stream));

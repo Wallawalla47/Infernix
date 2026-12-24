@@ -82,6 +82,17 @@ inline void set_nonfinite_fault(std::uint32_t rows) noexcept { nonfinite_fault_r
     return false;
 }
 
+// Fault injection for engine-level tests of --kv-dtype bf16p: the next prompt call that leaves a prompt incomplete
+// reports a row with no packed form, as its append would. One shot, process-wide.
+inline std::atomic<bool>& unpackable_prompt_fault() noexcept {
+    static std::atomic<bool> armed{false};
+    return armed;
+}
+inline void request_unpackable_prompt_fault() noexcept { unpackable_prompt_fault().store(true); }
+[[nodiscard]] inline bool take_unpackable_prompt_fault() noexcept {
+    return unpackable_prompt_fault().load(std::memory_order_relaxed) && unpackable_prompt_fault().exchange(false);
+}
+
 // Stall injection for the Engine's no-progress watch (candidates ZK-02): while held, the worker admits and
 // binds requests but executes no unit (control, decode, prefill, Replay), as an Engine whose units wait on
 // something that never comes. Process-wide.

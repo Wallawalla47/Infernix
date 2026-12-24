@@ -3485,6 +3485,10 @@ private:
     // rows (lanes + r - 1, r < kNgramTreeMaximumPaths).
     static constexpr std::uint32_t kUnpackableFlags = kMaximumConcurrency + kNgramTreeMaximumPaths - 1;
     PinnedHostBuffer unpackable_flags_{sizeof(std::int32_t) * kUnpackableFlags};
+    // --kv-dtype bf16p, before a lane is released or paused: waits for the calls that may still write the lane's flag (a
+    // prompt call of resident experts returns while it runs, and the next request of the lane clears the word), and one no
+    // sampled round has read (the request ends or pauses inside its prompt) marks what the request published for withdrawal.
+    void withdraw_unpackable(std::uint32_t index);
     [[nodiscard]] std::int32_t* unpackable_flag(std::uint32_t lane) const noexcept {
         return static_cast<std::int32_t*>(unpackable_flags_.data()) + lane;
     }

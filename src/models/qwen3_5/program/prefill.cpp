@@ -494,7 +494,14 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle handle,
             staged.reported                = staged.admitted;
         }
     }
-    if (!progress.complete) { settle_unit(lane); }
+    if (!progress.complete) {
+        const SequenceState& sequence = sequences[lane];
+        if (std::int32_t* const flag = sequence.kv ? decoder->text_kv.unpackable(text_kv_addresses->bound_row(sequence.kv->text)) : nullptr;
+            flag != nullptr && runtime::testing::take_unpackable_prompt_fault()) {
+            *flag = 1;
+        }
+        settle_unit(lane);
+    }
     return progress;
 }
 

@@ -146,6 +146,9 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
     } else if (!last) {
         apply_vram_target(false); // host-only for resident experts: no VRAM control, and no KV shrink while busy
     }
+    if (!last && options_.kv_cache == KvCacheStorage::Bf16Packed && runtime::testing::take_unpackable_prompt_fault()) {
+        *unpackable_flag(index) = 1;
+    }
 
     return prefill_progress(lane, index, begin, width, static_cast<std::uint32_t>(width), last, promotions, start);
 }
@@ -858,7 +861,8 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
         if (pending_transaction_ == 0 && lanes_[index].phase != Phase::Free &&
             lanes_[index].phase != Phase::Published && !(walk_.active && walk_.lane == index)) {
             lanes_[index].prefix.abandoned = true;
-            prefix_finish(lanes_[index], index);
+            withdraw_unpackable(index);
+            if (!lanes_[index].prefix.withdraw) { prefix_finish(lanes_[index], index); }
         }
         release(index);
         out.status = runtime::ConsumeStatus::Consumed;
@@ -887,6 +891,7 @@ bool ProgramImpl::recover_after_failure() noexcept {
         round_width_         = 1;
         deferred_.pending    = false; // the failed round's cache update
         next_waits_          = {};    // a call that failed before its forward pass: its waits name the released lane's events
+        std::fill(grammar_held_.begin(), grammar_held_.end(), nullptr); // recorded before a mask's upload, which may have failed
         device_.synchronize();
         clear_front_exchange();
         if (cpu_service_ && !cpu_service_->reset()) { return false; }
