@@ -257,6 +257,8 @@ private:
     // Where a request naming `name` goes: pinned model, a route, a model id, or the unknown-name
     // policy; `routed_by` says which.
     [[nodiscard]] std::optional<std::string> route_request(const std::string& name, std::string& routed_by) const;
+    // The folder of the prefix cache files it keeps, in its data folder.
+    static constexpr std::string_view kPrefixCacheFolder = "launcher-prefix-cache";
     [[nodiscard]] std::optional<std::filesystem::path> prefix_cache_file(const std::string& config_id, const Args& args) const;
     // A configuration's own parameters completed with what the launcher adds to them (prefix_cache_file, whose folder is
     // created): what a load, its preview, its plan and an exported script all pass. The managed flags are not among them.

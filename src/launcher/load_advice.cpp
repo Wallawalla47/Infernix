@@ -218,7 +218,7 @@ std::optional<std::string> classify_load_failure(std::string_view error) {
         R"(asks for more Host RAM|needs RAM for at least|pinned expert slots|page-lock only|could (not )?be page-locked|)"
         R"(page-locking [0-9.]+ GiB more|cudaHostRegister of|cudaMallocHost failed|VirtualAlloc of|mmap of|)"
         R"(exceed available RAM|exceeds available host commit|the pinned weights and the Host tier need|)"
-        R"(of physical Host memory is available|bad_alloc|bad allocation|commit limit|paging file)",
+        R"(of physical (Host )?memory is available|bad_alloc|bad allocation|commit limit|paging file)",
         std::regex::icase);
     static const std::regex vram(
         R"(KV (capacity|headroom) requires|runtime reservation requires|(does|do) not fit in (the free )?device memory|)"

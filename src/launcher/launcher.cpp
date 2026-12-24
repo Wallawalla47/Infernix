@@ -891,7 +891,7 @@ std::optional<std::filesystem::path> Launcher::prefix_cache_file(const std::stri
     }
     std::string name = config_id;
     std::replace(name.begin(), name.end(), '@', '-');
-    return options_.data_dir / "launcher-prefix-cache" / (name + ".cache");
+    return options_.data_dir / kPrefixCacheFolder / (name + ".cache");
 }
 
 Args Launcher::completed_args(const std::string& config_id, Args args) const {

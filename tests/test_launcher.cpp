@@ -1583,6 +1583,8 @@ void test_load_advice() {
     for (const char* error : {"--expert-ram-mib 70000 asks for more Host RAM than is free or pinnable now",
                               "pinned weights need 45.10 GiB, later pins 0.00 GiB and a 4.00 GiB reserve (--ram-free-mib), but only 40.00 GiB of "
                               "physical Host memory is available",
+                              "--ngram-residency ram needs 5120 MiB of RAM with the table, the planned memory and --ram-free-mib, and only 2048 MiB of "
+                              "physical memory is available",
                               "Mistral 5 weights and host context exceed available RAM", "Mistral 5 execution exceeds available host commit",
                               "Mistral 5 SSD tier needs at least 96 pinned expert slots including staging",
                               "the pinned weights could not be page-locked (cudaHostRegister of 9000000000 bytes failed: out of memory)",

@@ -23,7 +23,13 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
         std::vector<std::string> warnings;
         split_equals_forms(command.args, takes);
         const std::optional<std::string> alias = flag_value(command.args, "--model-id");
-        const std::vector<std::string> removed = strip_managed_flags(command.args, takes);
+        std::vector<std::string> removed = strip_managed_flags(command.args, takes);
+        // A script the launcher exported names the file it keeps for that configuration (completed_args). Another one gets its own.
+        if (const auto kept = flag_value(command.args, "--prefix-cache-file");
+            kept && utf8_path(*kept).parent_path().filename() == kPrefixCacheFolder) {
+            remove_flag(command.args, "--prefix-cache-file", takes);
+            removed.emplace_back("--prefix-cache-file");
+        }
         complete_former_switches(command.args); // NInfer's and earlier releases' bare --tolerant-tool-calls meant on
         if (!removed.empty()) {
             std::string list;

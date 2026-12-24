@@ -371,6 +371,10 @@ void test_every_command_names_the_kept_prefix_cache() {
             const std::string text = script.status == 200 ? script.body.value("text", "") : std::string();
             check(text.find("--prefix-cache-file") != std::string::npos && text.find(file) != std::string::npos,
                   std::string("the script names it (") + shell + "), got " + text);
+            // Read back it is another configuration's: that one gets a file of its own.
+            const Answer read = service.post("/launcher/api/scripts/import", {{"text", text}, {"file_name", std::string("export.") + (*shell == 's' ? "sh" : "bat")}});
+            check(read.status == 200 && read.body["commands"].size() == 1 && read.body["commands"][0]["args"] == args,
+                  "an exported script read back keeps the first configuration's cache file: " + read.body.dump());
         }
         check(service.get(model + "/config").body["args"] == args, "the configuration itself does not take it in");
     }
