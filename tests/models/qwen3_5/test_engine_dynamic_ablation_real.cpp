@@ -667,6 +667,28 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
                   "a request behind a restart is admitted while the others run");
             (void)outcome(c.wait(&discard));
             check(outcome(b.wait(), 1200).gate->cut && !outcome(a.wait(), 1200).gate->cut, "the first two requests");
+            // A restart of a long prompt computes it again, which is no recovery: another request is admitted meanwhile, not once
+            // the prompt is back where the gate cut it.
+            infernix::PromptInput input = single(false);
+            input.messages.front().parts.front().text = infernix::test::resume_probe_text("harbour pilots and their boats", 200) + "\nDescribe a pilot's day.";
+            infernix::PreparedPrompt prepared = engine.prepare(std::move(input));
+            infernix::PreparedPrompt next = engine.prepare(short_prompt(true));
+            const std::uint64_t length = prepared.summary().prompt_tokens, before = engine.runtime_stats().computed_prefill_tokens;
+            const auto computed = [&] { return engine.runtime_stats().computed_prefill_tokens - before; };
+            infernix::GenerationHandle beside = engine.submit(engine.prepare(single(true)), greedy(1200)); // it decodes meanwhile
+            infernix::GenerationHandle d = engine.submit(std::move(prepared), greedy());
+            // The first pass ends within the prompt's length and the other prompt's few tokens: past that it is the second one.
+            for (int i = 0; i < 20000 && computed() <= length + 100; ++i) { std::this_thread::sleep_for(std::chrono::microseconds(500)); }
+            const std::uint64_t asked    = computed();
+            infernix::GenerationHandle e = engine.submit(std::move(next), greedy(), infernix::OutputConsumerMode::Streaming);
+            const bool admitted          = e.await_admission({}, std::chrono::steady_clock::now() + std::chrono::seconds(20));
+            const std::uint64_t again    = computed();
+            std::printf("    prompt %llu; %llu tokens computed when the next request came, %llu when it was admitted\n",
+                        static_cast<unsigned long long>(length), static_cast<unsigned long long>(asked), static_cast<unsigned long long>(again));
+            check(admitted && asked < length + length / 2 && again < length + length * 3 / 4,
+                  "a request is admitted while a long prompt the gate cut is computed again");
+            (void)outcome(e.wait(&discard));
+            check(outcome(d.wait()).gate->cut && !outcome(beside.wait(), 1200).gate->cut, "the long prompt completes with the cut, the other without");
         }
         {
             // A conversation with an image: its first turn stays stock and leaves state past the image. The gate cuts the

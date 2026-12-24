@@ -155,8 +155,11 @@ void ProgramImpl::plan_binding_units(ContextTransaction& tx, const RequestBasePl
         if (backend_kv_cache()) {
             coverage.backend_frontier = std::max(coverage.backend_frontier, resume->frontier());
         }
+        // A --dynamic-ablation restart recovers nothing past the binding: its cut prompt is new work, during which
+        // fresh requests are admitted, so the first unit past the source clears the permit (settle_unit).
         tx.recovery           = RecoveryPermit{.coverage      = coverage,
-                                               .frontier      = resume->frontier(),
+                                               .frontier      = resume->impl_->control.ablation_restart ? tx.reuse_frontier
+                                                                                                        : resume->frontier(),
                                                .ledger_tokens = resumed_sequence.ledger.size()};
         tx.reservation_demand = coverage;
         // A request that holds its whole extent (the reproducible route: ExecutionSchedule::held_extent) keeps it
