@@ -252,8 +252,12 @@ std::vector<Message> normalize(std::vector<Message> messages) {
     return out;
 }
 
+// The publisher's validator stops at 64 characters. The APIs take 256 (serve/request.h's kMaximumToolNameLength), clients send
+// longer ones than 64, and the encoding writes a name as text, so Nano takes what the APIs take.
+constexpr std::size_t kMaximumNameLength = 256;
+
 bool function_name_ok(std::string_view name) {
-    if (name.empty() || name.size() > 64) { return false; }
+    if (name.empty() || name.size() > kMaximumNameLength) { return false; }
     return std::all_of(name.begin(), name.end(), [](char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
     });
@@ -314,8 +318,8 @@ void validate(const std::vector<Message>& messages, bool whole_chat) {
             for (const ToolCall& call : m.calls) {
                 if (call.id.empty() || call.id == "null") { refuse("tool call ids must be non-empty and not 'null'"); }
                 if (!function_name_ok(call.name)) {
-                    refuse("Function name must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum "
-                           "length of 64.");
+                    refuse("Function name '" + std::string(call.name) + "' must be a-z, A-Z, 0-9, or contain underscores and dashes, with a "
+                           "maximum length of " + std::to_string(kMaximumNameLength) + ".");
                 }
             }
             if (m.prefix && i + 1 != messages.size()) { refuse("Assistant message with prefix True must be last message"); }
@@ -350,7 +354,8 @@ std::string tools_json(std::span<const std::string> tool_jsons) {
         const pyjson::Value* description = member(*function, "description");
         const pyjson::Value* parameters  = member(*function, "parameters");
         if (name == nullptr || name->kind != pyjson::Value::Kind::String || !function_name_ok(name->text)) {
-            refuse("Function name must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 64.");
+            refuse("Function name '" + (name != nullptr && name->kind == pyjson::Value::Kind::String ? std::string(name->text) : std::string()) +
+                   "' must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of " + std::to_string(kMaximumNameLength) + ".");
         }
         if (description != nullptr && description->kind != pyjson::Value::Kind::String) {
             refuse("a tool's description must be a string");

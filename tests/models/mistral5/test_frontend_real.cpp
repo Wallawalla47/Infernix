@@ -476,6 +476,25 @@ int main() {
                   "null members of a tool");
         }
 
+        // A tool's name as long as the APIs take it (256), declared and in a call; one longer is refused by name.
+        {
+            const auto encoded = [&](std::size_t length) {
+                const std::string name(length, 'n');
+                infernix::ChatMessage call{.role = ChatRole::Assistant};
+                call.tool_calls = {{.id = "abc123def", .name = name, .arguments_json = "{}"}};
+                const std::vector<infernix::ChatMessage> turns{hi.front(), std::move(call), tool_result("abc123def", "done")};
+                return frontend.encode(PromptInput{.messages = turns,
+                                                   .options  = {.tool_jsons = {R"({"type": "function", "function": {"name": ")" + name + "\"}}"}}}).ids;
+            };
+            check(!encoded(65).empty() && !encoded(256).empty(), "a tool name past the publisher's 64 characters");
+            std::string refusal;
+            try {
+                (void)encoded(257);
+            } catch (const std::exception& error) { refusal = error.what(); }
+            check(refusal.find(std::string(257, 'n')) != std::string::npos && refusal.find("256") != std::string::npos,
+                  "a longer one is refused by its name: " + refusal);
+        }
+
         // Refusals of what later slices build, and the context limit.
         {
             // The answer opener (/v1/decide; owner decision 2026-12-18): the empty [THINK][/THINK] ends the prompt;
