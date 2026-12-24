@@ -448,7 +448,9 @@ artifacts of Qwen4-35B-A3B, whose experts all stay in VRAM.
 On Windows `infernix_qwen4_expert_fault_real_test` also runs plain decode with the n-gram table on
 the volume. It delays publication of one round's rows by 155 ms to check the warning, then by 900 ms
 on a different request to check the GPU timeout. The next request must reuse no prefix and return
-the cold baseline's token IDs on the same Engine.
+the cold baseline's token IDs on the same Engine. It then holds back a gated prompt call's rows by
+900 ms: the call fails, and with an assumed drive of 20,000 reads per second the same delay is never
+taken, because the call reads its rows before the launch, and the token IDs are those of the gated call.
 
 `infernix_qwen4_vision_lend_real_test` (an artifact with the vision tower) uses a test hook that limits the
 expert frames a Vision window may be lent (the image request waits or is refused alone with

@@ -159,7 +159,8 @@ against 212.8-213.8 on the bit-exact artifact. Drafted decode moved with each ta
 
 On Windows the GPU waits at most 500 ms for the host to publish n-gram rows, including during plain
 decode with `--spec off`. If it times out, the Engine fails the affected work and clears the prefix
-cache once the host read returns. The drive can take longer to respond. See
+cache once the host read returns. The drive can take longer to respond. A long prompt call on a drive
+too slow for that wait reads its rows before the GPU starts it. See
 [diagnosing slow n-gram reads](qwen3_8-flash-next.md#diagnosing-slow-n-gram-reads) for logging options.
 
 ## Run

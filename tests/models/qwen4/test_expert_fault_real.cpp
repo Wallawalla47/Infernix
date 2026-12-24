@@ -10,6 +10,8 @@
 //
 // On Windows also hold back a plain decode's n-gram rows past the GPU's wait limit. This exercises
 // the real graph and error word without stalling the drive or exceeding the default Windows timeout.
+// The same for a gated prompt call, and then as on a drive too slow for that wait: the prompt call reads its rows
+// before the launch, completes, and gives the gated call's ids.
 //
 // The fault is armed for the fourth check (one per prefill call or decode round, process-wide), so which round it
 // fails depends on how the three requests interleave.
@@ -166,6 +168,41 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
             const auto recovered = engine.generate(engine.prepare(story()), greedy(kTokens));
             check(recovered.reused_prompt_tokens == 0 && recovered.generated_token_ids == baseline,
                   "after the gate timeout the Engine discarded the prefix and reproduced the cold baseline");
+
+            // A long prompt call reads about ten blocks a token, on a slow drive for longer than the GPU waits: it
+            // reads them before the launch there, not behind the gate.
+            using namespace infernix::models::qwen4::testing;
+            const infernix::test::ScopeExit reset([] {
+                delay_next_gated_prompt_rows(std::chrono::milliseconds(0));
+                assume_ngram_read_rate(0.0);
+            });
+            const auto notes = [](const std::string& topic) {
+                auto input       = story();
+                std::string text = "Summarise these notes about " + topic + ".\n";
+                for (int i = 1; i <= 100; ++i) {
+                    text += "Note " + std::to_string(i) + ": " + topic + " entry " + std::to_string(i * 7919 % 1000) +
+                            " was checked twice.\n";
+                }
+                input.messages.front().parts.front().text = std::move(text);
+                return input;
+            };
+            const auto reference = engine.generate(engine.prepare(notes("harbour tides")), greedy(kTokens));
+            // The hook reaches a gated prompt call: on this drive the call is gated, and a late read fails it.
+            error.clear();
+            delay_next_gated_prompt_rows(std::chrono::milliseconds(900));
+            try {
+                (void)engine.generate(engine.prepare(notes("mountain huts")), greedy(kTokens));
+            } catch (const std::exception& e) { error = e.what(); }
+            check(!gated_prompt_rows_delay_armed() &&
+                      error.find("GPU timed out waiting for n-gram rows after 500 ms") != std::string::npos,
+                  "late rows failed a gated prompt call with the GPU timeout: " + error);
+            // The same delay on a drive of 20,000 reads a second: no gated call takes it, and the ids are the same.
+            assume_ngram_read_rate(20000.0);
+            delay_next_gated_prompt_rows(std::chrono::milliseconds(900));
+            const auto slow = engine.generate(engine.prepare(notes("harbour tides")), greedy(kTokens));
+            check(gated_prompt_rows_delay_armed(), "on a slow drive the prompt call read its rows before the launch");
+            check(slow.reused_prompt_tokens == 0 && slow.generated_token_ids == reference.generated_token_ids,
+                  "and gave the gated call's ids");
             const std::lock_guard<std::mutex> lock(diagnostics_mutex);
             diagnostics.clear(); // the expert fault below must report its own recovery
         }

@@ -183,9 +183,9 @@ void ProgramImpl::report_ngram(const Lane& lane) noexcept {
     } catch (...) {}
 }
 
-void ProgramImpl::probe_ngram_volume() const noexcept {
+void ProgramImpl::probe_ngram_volume() noexcept {
     constexpr double kSlowReadsPerSecond = 200000.0;
-    constexpr double kReadsPerPromptToken = 10.0;
+    ngram_reads_per_second_              = 0.0;
     if (options_.ngram_in_ram) {
         try {
             if (const std::string why = volume_.resident_lock_failure(); !why.empty()) {
@@ -200,9 +200,10 @@ void ProgramImpl::probe_ngram_volume() const noexcept {
     try {
         const NgramVolume::ReadProbe probe = volume_.probe_reads();
         if (probe.reads == 0) { return; }
-        const double rate = probe.reads_per_second();
+        const double rate       = probe.reads_per_second();
+        ngram_reads_per_second_ = rate;
         // Seconds a 100K-token prompt spends reading rows at this rate.
-        const double per_100k = 1e5 * kReadsPerPromptToken / rate;
+        const double per_100k = NgramVolume::prompt_read_seconds(1e5, rate);
         char text[480];
         if (rate >= kSlowReadsPerSecond) {
             std::snprintf(text, sizeof text,

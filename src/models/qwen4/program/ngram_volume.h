@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -66,6 +67,13 @@ public:
         [[nodiscard]] double reads_per_second() const noexcept { return seconds > 0.0 ? static_cast<double>(reads) / seconds : 0.0; }
     };
     [[nodiscard]] ReadProbe probe_reads(std::size_t reads = 16384, double max_seconds = 2.0) const;
+    // Distinct blocks a token of new prompt text reads (design §19.3.8 F9: 1.27M for 128K tokens).
+    static constexpr double kReadsPerPromptToken = 10.0;
+    // Seconds `tokens` tokens of new prompt text spend reading at a probed rate; infinite without one.
+    [[nodiscard]] static constexpr double prompt_read_seconds(double tokens, double reads_per_second) noexcept {
+        return reads_per_second > 0.0 ? tokens * kReadsPerPromptToken / reads_per_second
+                                      : std::numeric_limits<double>::infinity();
+    }
     static constexpr std::size_t kReadThreads      = 8;  // threads of a large call
     static constexpr std::size_t kParallelInFlight = 16; // blocks in flight per thread of a large call
 

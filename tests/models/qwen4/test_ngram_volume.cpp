@@ -426,6 +426,11 @@ int main() {
         check(volume.counters().rows == before.rows && volume.counters().reads == before.reads &&
                   volume.counters().hits == before.hits && volume.cached(many) && !volume.cached(with_new),
               "the read probe leaves the counters and the row cache unchanged");
+        // Ten blocks a token: a 16,384-token call reads 163,840, and a drive without a measured rate never finishes.
+        check(q4::NgramVolume::prompt_read_seconds(16384.0, 327680.0) == 0.5 &&
+                  q4::NgramVolume::prompt_read_seconds(4096.0, 81920.0) == 0.5 &&
+                  q4::NgramVolume::prompt_read_seconds(256.0, 0.0) > 1e30,
+              "a prompt call's read time follows from the probed rate");
 
         // Two rows of one cache slot (the slot is a hash of the row id; brute-force a collision).
         const auto slot_of = [](std::uint32_t row) { return (row * 2654435761U) >> 12U; };
