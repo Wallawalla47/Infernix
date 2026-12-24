@@ -3,6 +3,7 @@
 #include "models/output_text.h"
 #include "text/json_schema.h"
 #include "text/json_input.h"
+#include "text/schema_reference.h"
 
 #include <nlohmann/json.hpp>
 
@@ -76,13 +77,25 @@ bool compile_direct_types(const Json& type_definition, TypeSet& types) {
     return types.bits != 0;
 }
 
+// What a local reference ("#" or "#/...") names: its pointer percent-decoded, as the schema's preparation reads it, else as it is
+// spelled. Throws as `at` does where it leads nowhere.
+const Json& referenced(const Json& document, const std::string& reference) {
+    const std::string spelled = reference.substr(1);
+    if (const auto decoded = text::decode_reference_pointer(spelled); decoded && *decoded != spelled) {
+        try {
+            return document.at(Json::json_pointer(*decoded));
+        } catch (const Json::exception&) {} // a key that holds the escape itself
+    }
+    return document.at(Json::json_pointer(spelled));
+}
+
 const Json& resolve(const Json& node, const Json& document, std::set<std::string>& seen) {
     if (!node.is_object()) return node;
     if (node.contains("$ref") && node["$ref"].is_string()) {
         const auto ref = node["$ref"].get<std::string>();
         if ((ref != "#" && !ref.starts_with("#/")) || !seen.insert(ref).second)
             fail("tool schema requires resolvable local references");
-        return resolve(document.at(Json::json_pointer(ref.substr(1))), document, seen);
+        return resolve(referenced(document, ref), document, seen);
     }
     if (node.contains("allOf") && node["allOf"].is_array() && node["allOf"].size() == 1)
         return resolve(node["allOf"][0], document, seen);
@@ -129,7 +142,7 @@ TypeDomain type_domain(const Json& schema, const Json& document, std::set<const 
         const Json* target  = nullptr;
         if (pointer == "#" || pointer.starts_with("#/")) {
             try {
-                target = &document.at(Json::json_pointer(pointer.substr(1)));
+                target = &referenced(document, pointer);
             } catch (const Json::exception&) {
                 // A missing target narrows nothing.
             }
@@ -187,7 +200,7 @@ const Json* variant_object(const Json& branch, const Json& document) {
         const auto& pointer = ref.get_ref<const std::string&>();
         if (pointer != "#" && !pointer.starts_with("#/")) return nullptr;
         try {
-            node = &document.at(Json::json_pointer(pointer.substr(1)));
+            node = &referenced(document, pointer);
         } catch (const Json::exception&) { return nullptr; }
     }
     return node->is_object() ? node : nullptr;

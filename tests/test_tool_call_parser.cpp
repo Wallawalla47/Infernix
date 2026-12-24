@@ -2422,9 +2422,11 @@ int test_reference_and_value_type_hints() {
         {"type", "object"},
         {"$defs",
          {{"Status", {{"type", "string"}, {"enum", Json::array({"1", "2"})}}},
+          {"Id<string>", {{"type", "string"}}},
           {"Loop", {{"$ref", "#/$defs/Loop"}}}}},
         {"properties",
          {{"by_ref", {{"$ref", "#/$defs/Status"}}},
+          {"by_encoded_ref", {{"$ref", "#/$defs/Id%3Cstring%3E"}}},
           {"enum_text", {{"enum", Json::array({"1", "2"})}}},
           {"constant", {{"const", "x"}}},
           {"wrapped",
@@ -2441,7 +2443,7 @@ int test_reference_and_value_type_hints() {
     failures += check(constrained && constrained->constrained,
                       "default tool choice did not constrain the calls");
     if (!constrained) { return failures; }
-    const std::vector<std::string_view> hinted   = {"by_ref", "enum_text", "constant", "wrapped"};
+    const std::vector<std::string_view> hinted   = {"by_ref", "by_encoded_ref", "enum_text", "constant", "wrapped"};
     const std::vector<std::string_view> unhinted = {"unresolved", "cyclic"};
     // Each value, and its JSON as the unhinted parameters infer it from the text.
     const std::vector<std::pair<std::string_view, std::string_view>> values = {
