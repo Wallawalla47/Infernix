@@ -1007,12 +1007,20 @@ int test_history_tool_call_arguments() {
                 check(refused(arguments, "are not a JSON object"),
                       "non-object history tool-call arguments were not refused as invalid input");
         }
-        // RX-1232: a number the DOM would round is refused, not replayed as another value; exact numbers are kept.
-        for (const std::string arguments :
-             {R"({"id":340282366920938463463374607431768211455})", R"({"x":[0.1234567890123456789012345]})",
-              R"({"n":{"id":18446744073709551616}})"}) {
-            failures += check(refused(arguments, "cannot carry exactly"),
-                              "a history tool-call number a double cannot hold was not refused");
+        // A number the DOM would round is rendered as it was written, at the top, in an array and in an object.
+        const std::pair<std::string, std::string> kept[] = {
+            {R"({"id":340282366920938463463374607431768211455})", "340282366920938463463374607431768211455"},
+            {R"({"pi":-3.14159265358979323846})", "-3.14159265358979323846"},
+            {R"({"x":[0.1234567890123456789012345, 1]})", "[0.1234567890123456789012345, 1]"},
+            {R"({"n":{"id":18446744073709551616}})", R"({"id": 18446744073709551616})"},
+            {R"({"id":18446744073709551615})", "18446744073709551615"},
+            {R"({"wei":100000000000000000000})", "100000000000000000000"}};
+        failures += check(refused(R"({"x":1e400})", "past the range of a double"), "a number no double holds is not refused by name");
+        for (const auto& [arguments, number] : kept) {
+            const std::string message = refusal(arguments);
+            const std::string text    = message.empty() ? compiled.render(history(arguments), {}).text : std::string();
+            if (text.find(number) == std::string::npos) { std::cerr << arguments << ": " << message << text << '\n'; }
+            failures += check(text.find(number) != std::string::npos, "a history tool-call number is not repeated as it was written");
         }
         for (const std::string arguments :
              {R"({"id":9223372036854775807,"low":-9223372036854775808,"p":0.1,"q":1.50,"e":1e2})"}) {

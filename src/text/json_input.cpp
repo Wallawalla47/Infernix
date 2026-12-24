@@ -17,7 +17,7 @@ std::string escape(std::string_view key) {
 
 class NumberSax {
 public:
-    explicit NumberSax(ParsedJsonNumbers& result) : result_(result), dom_(result.value) {}
+    NumberSax(ParsedJsonNumbers& result, bool spelled) : result_(result), dom_(result.value), spelled_(spelled) {}
 
     bool null() {
         scalar();
@@ -36,15 +36,18 @@ public:
 
     bool number_unsigned(Json::number_unsigned_t value) {
         scalar();
+        if (spelled_ && value > static_cast<Json::number_unsigned_t>(INT64_MAX)) { return text(std::to_string(value)); }
         return dom_.number_unsigned(value);
     }
 
     bool number_float(Json::number_float_t value, const Json::string_t& source) {
         clear_value();
-        if (!xgrammar::NumberSpellingPreserved(source, value))
-            result_.inexact_numbers.insert(pointer());
+        const bool exact = xgrammar::NumberSpellingPreserved(source, value);
+        if (!exact) result_.inexact_numbers.insert(pointer());
         advance();
-        return dom_.number_float(value, source);
+        // A whole number here is past 64 bits: the double's own spelling of it has an exponent.
+        const bool whole = source.find_first_of(".eE") == source.npos;
+        return spelled_ && (!exact || whole) ? text(source) : dom_.number_float(value, source);
     }
 
     bool string(Json::string_t& value) {
@@ -98,6 +101,11 @@ private:
         std::string key;
     };
 
+    bool text(const std::string& number) {
+        Json::binary_t bytes(std::vector<std::uint8_t>(number.begin(), number.end()));
+        return dom_.binary(bytes);
+    }
+
     std::string pointer() const {
         std::string path;
         for (const auto& frame : stack_)
@@ -136,6 +144,7 @@ private:
         decltype(nlohmann::detail::input_adapter(std::declval<std::string_view>()));
     nlohmann::detail::json_sax_dom_parser<Json, InputAdapter> dom_;
     std::vector<Frame> stack_;
+    bool spelled_;
 };
 
 std::optional<std::string> find(const Json& node, const std::string& path, const std::set<std::string>& inexact,
@@ -176,9 +185,9 @@ std::optional<std::string> find(const Json& node, const std::string& path, const
 }
 } // namespace
 
-ParsedJsonNumbers parse_json_numbers(std::string_view source) {
+ParsedJsonNumbers parse_json_numbers(std::string_view source, bool spelled) {
     ParsedJsonNumbers parsed;
-    NumberSax sax(parsed);
+    NumberSax sax(parsed, spelled);
     Json::sax_parse(source, &sax);
     return parsed;
 }

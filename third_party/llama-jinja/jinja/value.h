@@ -330,6 +330,10 @@ struct value_float_t : public value_t {
         val_flt = v;
         val_int = float_to_int(v);
     }
+    // A number of the input that a double rounds: it computes as `v` and is written as `text`.
+    value_float_t(double v, std::string text) : value_float_t(v) { spelling = std::move(text); }
+
+    std::string spelling; // empty: the double's own
 
     std::uint32_t kinds() const noexcept override { return kind; }
 

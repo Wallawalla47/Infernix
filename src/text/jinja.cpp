@@ -59,7 +59,12 @@ jinja::value convert(const nlohmann::ordered_json& input, std::string& pointer, 
         result = mk_val<value_bool>(input.get<bool>());
     else if (input.is_number_float())
         result = mk_val<value_float>(input.get<double>());
-    else if (input.is_number_unsigned()) {
+    else if (input.is_binary()) { // a number as it was written (parse_json_numbers, `spelled`)
+        const auto& bytes = input.get_binary();
+        std::string text(bytes.begin(), bytes.end());
+        const double number = nlohmann::ordered_json::parse(text).get<double>();
+        result              = mk_val<value_float>(number, std::move(text));
+    } else if (input.is_number_unsigned()) {
         const auto number = input.get<std::uint64_t>();
         if (number > INT64_MAX) throw std::invalid_argument("Template integer exceeds int64");
         result = mk_val<value_int>(static_cast<std::int64_t>(number));

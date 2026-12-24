@@ -1499,11 +1499,11 @@ than 256 levels"). The same bound holds inside a history tool call's `arguments`
 body's parse cannot see: HTTP 400 at that argument's path. A history tool call whose arguments are
 not a JSON object (malformed JSON, or another JSON value such as `null` or an array; empty
 arguments are a call without parameters) cannot be rendered and is refused with HTTP 400
-`invalid_prompt`, naming the call. On the Qwen models so is one holding a number the prompt would have to round (an
-integer beyond 64 bits, or a decimal, that a double does not hold exactly):
-their templates render a parsed document, so such a number would reach the model changed; send it
-as a string. The other models' prompts carry it rounded to a double (Nano keeps an integer of any length), so send it as
-a string there too where its digits matter.
+`invalid_prompt`, naming the call. A number a double does not hold exactly (an integer beyond 64 bits, or a long decimal)
+is repeated to the Qwen models as it was written, where the arguments arrive as text (Chat Completions and Responses).
+Anthropic Messages sends them as a JSON object, whose numbers are read as doubles. The other models' prompts carry it
+rounded to a double (Nano keeps an integer of any length), so send it as a string there where its digits matter. A number
+past the range of a double is refused.
 
 ## OpenAI prompt caching
 

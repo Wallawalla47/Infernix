@@ -54,24 +54,21 @@ Json history_arguments(const ToolCall& call) {
     }
     text::ParsedJsonNumbers parsed;
     try {
-        parsed = text::parse_json_numbers(call.arguments_json);
+        // A number whose spelling a double or an int64 cannot keep (a 20-digit ID, a 30-digit decimal) is rendered as it is
+        // written, not as another value: the model wrote some of them itself, and its next prompt then repeats its tokens.
+        parsed = text::parse_json_numbers(call.arguments_json, /*spelled=*/true);
     } catch (const Json::exception&) {
         // The SAX parse reports its error as the base exception, without the byte: the ordinary parse names it.
         try {
             [[maybe_unused]] const auto unused = Json::parse(call.arguments_json); // GCC ignores a (void) cast here
         } catch (const Json::parse_error& error) {
             throw std::invalid_argument(subject + " are not valid JSON (byte " + std::to_string(error.byte) + ")");
+        } catch (const Json::exception&) {
+            throw std::invalid_argument(subject + " hold a number past the range of a double; send it as a string");
         }
         throw std::invalid_argument(subject + " are not valid JSON");
     }
     if (!parsed.value.is_object()) throw std::invalid_argument(subject + " are not a JSON object");
-    // The template renders the DOM, which holds a number as a double or a 64-bit integer: one whose spelling
-    // they cannot keep (a 20-digit ID, a 30-digit decimal) would be replayed to the model as another value, so
-    // the request is refused rather than changed (RX-1232).
-    if (!parsed.inexact_numbers.empty()) {
-        throw std::invalid_argument(subject + " hold a number (at " + *parsed.inexact_numbers.begin() +
-                                    ") that a double cannot carry exactly; send it as a string");
-    }
     return std::move(parsed.value);
 }
 

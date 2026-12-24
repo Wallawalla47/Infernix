@@ -17,7 +17,8 @@ Values follow Jinja2 3.1.6 where the base did not: `attribute=` filters (`map`, 
 `dictsort` fold case unless `case_sensitive`; mappings compare by content in any key order;
 `%` takes the divisor's sign; `int` and `float` convert the whole text. Integers are exact int64:
 arithmetic that leaves int64 is a template error (Jinja2 would widen it), `int` of a number
-outside int64 gives its default, and an int/float comparison is exact, never through a double.
+outside int64 gives its default, and an int/float comparison is exact, never through a double. A float of
+the input may keep the text it was written as, which it is then rendered as.
 
 A render can report which items of its input each piece of output was written for
 (`render_state::track_items`). The caller numbers the items in a field of `value_t` that no template
