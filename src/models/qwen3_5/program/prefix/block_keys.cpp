@@ -66,11 +66,15 @@ std::uint64_t accumulate_vision(std::uint64_t cumulative, std::uint64_t key) noe
     return mix64(cumulative == 0 ? kVisionExtraSeed : cumulative, key);
 }
 
+std::uint64_t prompt_loop_key(const PreparedPromptData& prompt, std::uint64_t key) noexcept {
+    if (prompt.loop_cd_off) { key = mix64(kLoopCdOffSeed, key); }
+    if (prompt.loop_mark != 0) { key = mix64(mix64(kLoopDepthSeed, prompt.loop_mark), key); }
+    return key;
+}
+
 std::uint64_t prompt_identity_extra(const PreparedPromptData& prompt, std::uint64_t vision) noexcept {
-    std::uint64_t extra = prompt.loop_cd_off ? mix64(kLoopCdOffSeed, vision) : vision;
-    if (prompt.loop_mark != 0) { extra = mix64(mix64(kLoopDepthSeed, prompt.loop_mark), extra); }
-    if (prompt.ablation_cut) { extra = ablate::cut_extra(extra); }
-    return extra;
+    const std::uint64_t extra = prompt_loop_key(prompt, vision);
+    return prompt.ablation_cut ? ablate::cut_extra(extra) : extra;
 }
 
 void prompt_block_keys(const PreparedPromptData& prompt, std::vector<std::uint64_t>& hashes,

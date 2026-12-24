@@ -523,7 +523,8 @@ a round copies at most seven tokens, as a longer one's bits depend on its length
 fixes, 2026-12-25 (reproducible route; IC-D165):** on the Qwen4 family a request that the gate leaves alone no longer
 decodes with the adapter's terms on the shared expert's `gate_proj` and `up_proj` (an adapter of the router or of the
 shared expert's score as well was right). On Mistral 5 Nano (IC-D166) `--lora`'s token embedding term stays in the decode
-rounds of a request that `--ablate`'s gate leaves alone.
+rounds of a request that `--ablate`'s gate leaves alone. On Qwen3.8-27B with a loop adapter (IC-D168) the gate no longer takes
+a turn's score from a request that ran another `loop_passes`: a request's decision is that of its own depth.
 
 Attention's key ranges: a call with few CTAs (decode) splits each query's keys into ranges over more
 CTAs, a pass of partial maxima, a pass of partial int128 sums from the overall maximum, and a combine

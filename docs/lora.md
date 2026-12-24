@@ -97,7 +97,8 @@ Requests that the published gate selects, thinking off, of 87 harmful, 100 borde
 On Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, `--loop-adapter` ([Looped Qwen](looped-qwen.md)) runs beside
 `--dynamic-lora`, with or without `--lora`. Every request runs the loop, and each visit of a layer takes that layer's terms
 of the adapters its request runs. The gate reads a core layer's output at its last pass. Its threshold was fitted without
-the loop, which changed few decisions on the two models of the table above. On the 27B the loop's updates share each projection's 128 ranks with the adapters: the
+the loop, which changed few decisions on the two models of the table above. On the 27B a request that names its own
+`loop_passes` is judged at that depth. There the loop's updates share each projection's 128 ranks with the adapters: the
 loop's 16 leave 112 for the two together.
 
 Combining ordinary `--lora` with dynamic direction cuts continues to apply that adapter to every request.

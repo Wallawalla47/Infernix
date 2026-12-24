@@ -2938,6 +2938,22 @@ int test_prefix_block_keys(const Frontend& frontend) {
                           before_image ? "a block before the image carried a Vision key"
                                        : "a block from the image on did not identify the image");
     }
+    // IC-D168: a gate's score of a turn is kept under the loop that the request ran, as its blocks are: another depth, or LoopCD off, is another key.
+    {
+        using infernix::models::qwen3_5::PreparedPromptData;
+        constexpr std::uint64_t kTurn = 0x1234567890abcdefULL;
+        PreparedPromptData full, one, two, cd_off;
+        one.loop_mark      = 1;
+        two.loop_mark      = 2;
+        cd_off.loop_cd_off = true;
+        std::vector<std::uint64_t> keys;
+        for (const PreparedPromptData* prompt : {&full, &one, &two, &cd_off}) {
+            keys.push_back(infernix::models::qwen3_5::detail::prompt_loop_key(*prompt, kTurn));
+        }
+        failures += check(keys[0] == kTurn, "a turn at the loop's full depth lost its plain key");
+        std::sort(keys.begin(), keys.end());
+        failures += check(std::adjacent_find(keys.begin(), keys.end()) == keys.end(), "two loop depths share a turn's key");
+    }
     // RX-1049: a raw-ID prompt that carries the image's placeholder tokens but no image agrees with a prompt that has
     // the image only up to the image's first token, whichever of the two waits.
     {

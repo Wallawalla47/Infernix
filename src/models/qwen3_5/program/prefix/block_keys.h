@@ -25,6 +25,11 @@ struct VisionTokenRange {
 
 [[nodiscard]] std::uint64_t accumulate_vision(std::uint64_t cumulative, std::uint64_t key) noexcept;
 
+// `key` marked with the loop the prompt runs: its passes, where they are fewer than the adapter's (PreparedPromptData::loop_mark), and a run
+// without LoopCD-Hidden (loop_cd_off). What a prompt computes depends on both, so neither its blocks nor a gate's score of one of its turns
+// (ablate::GateTurn) may stand for a prompt of another depth. A prompt of the full depth, or of a model without a loop, keeps `key`.
+[[nodiscard]] std::uint64_t prompt_loop_key(const PreparedPromptData& prompt, std::uint64_t key) noexcept;
+
 // A block's extra key with the prompt's own identity mixed into its Vision key: a prompt that runs without
 // LoopCD-Hidden (PreparedPromptData::loop_cd_off) marks every block, so no state crosses between the two.
 [[nodiscard]] std::uint64_t prompt_identity_extra(const PreparedPromptData& prompt, std::uint64_t vision) noexcept;
