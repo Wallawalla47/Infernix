@@ -1382,6 +1382,20 @@ void ProgramImpl::hybrid_publish_blocks(SequenceState& sequence) {
         std::min<std::uint32_t>(frontier, static_cast<std::uint32_t>(sequence.ledger.size()));
     frontier                 = std::min(frontier, lane.publish_frontier);
     const std::uint32_t full = frontier / kBlock;
+    // Blocks another sequence computed beside this one: the lane reads the cached pages from here on and gives its own back.
+    // Kept, each such block held two pages for as long as both were mapped, and the longer request met the end of the pool
+    // below its context.
+    std::vector<LogicalKVPageHandle> shared, shared_backend;
+    std::uint32_t shared_first = 0;
+    const auto share           = [&] {
+        if (shared.empty()) { return; }
+        text_kv_addresses->share_pages(sequence.kv->text, shared_first, shared, device.stream);
+        if (!shared_backend.empty()) {
+            backend_kv_addresses->share_pages(*sequence.kv->backend, shared_first, shared_backend, device.stream);
+        }
+        shared.clear();
+        shared_backend.clear();
+    };
     while (lane.path.size() < full) {
         const auto block = static_cast<std::uint32_t>(lane.path.size());
         const std::span<const TokenId> tokens(
@@ -1398,7 +1412,22 @@ void ProgramImpl::hybrid_publish_blocks(SequenceState& sequence) {
         lane.path.push_back(result.node);
         if (result.device_attached) { lane.owned.push_back(result.node); }
         lane.path_hash = hash;
+        bool shares = false;
+        if (const pc::NodeView node = hybrid_->index().node(result.node);
+            !result.device_attached && node.device == pc::CopyState::Resident) {
+            const HybridBlockPages cached = hybrid_->block(node.device_id);
+            shares = cached.backend.has_value() == sequence.kv->backend.has_value() &&
+                     text_kv_addresses->can_share_page(sequence.kv->text, block, cached.text) &&
+                     (!cached.backend || backend_kv_addresses->can_share_page(*sequence.kv->backend, block, *cached.backend));
+            if (shares) {
+                if (shared.empty()) { shared_first = block; }
+                shared.push_back(cached.text);
+                if (cached.backend) { shared_backend.push_back(*cached.backend); }
+            }
+        }
+        if (!shares) { share(); }
     }
+    share();
     if (!lane.pending.empty()) { hybrid_publish_pending(sequence, false); }
 }
 

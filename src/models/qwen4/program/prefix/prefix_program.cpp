@@ -1071,13 +1071,29 @@ std::uint32_t ProgramImpl::prefix_frontier(const Lane& lane, bool finishing) con
 
 void ProgramImpl::prefix_publish(Lane& lane, std::uint32_t frontier) {
     if (!prefix_ || !lane.prefix.reuse) { return; }
-    // Without free cache resume only blocks prefill computed are published: decode's KV differs.
-    if (!options_.free_cache_resume) { frontier = std::min(frontier, lane.prompt_tokens); }
+    // Without free cache resume only what whole prefill calls computed is published. Decode's KV differs, and so may that of
+    // the prompt's shorter last call: another request that computes the same blocks in a call of another width would read
+    // these pages for its own, and its reply would depend on this one. A request resumes at those boundaries alone.
+    if (!options_.free_cache_resume) { frontier = std::min(frontier, lane.prompt_tokens) / resume_grid() * resume_grid(); }
     pc::PrefixCacheIndex& cache = prefix_->index();
     // Blocks past the prompt (generated output) chain their lookup hash from the previous block's
     // and carry the prompt's trailing Vision key, as Qwen3.5's publication does.
     const std::uint32_t blocks =
         std::min<std::uint32_t>(frontier, static_cast<std::uint32_t>(lane.history.size())) / kBlock;
+    // Blocks another lane computed beside this one: the lane reads the cached pages from here on (behind its queued calls) and
+    // gives its own back. Kept, each such block held two pages for as long as both were mapped, and the longer request met
+    // the end of the pool below its context.
+    std::vector<DeviceKVPageHandle> shared;
+    std::uint32_t shared_first = 0;
+    const auto share           = [&] {
+        if (shared.empty()) { return; }
+        tables_->publish(lane.row.handle(), shared_first, std::span<const DeviceKVPageHandle>(shared),
+                         device_.stream);
+        const std::span<DeviceKVPageLease> own(lane.pages.data() + (shared_first - lane.prefix.page_base), shared.size());
+        prefix_->order_page_reuse(own);
+        for (DeviceKVPageLease& page : own) { (void)page.release(); }
+        shared.clear();
+    };
     while (lane.prefix.path.size() < blocks) {
         const auto b = static_cast<std::uint32_t>(lane.prefix.path.size());
         const pc::NodeRef parent = b == 0 ? pc::NodeRef{} : lane.prefix.path.back();
@@ -1102,7 +1118,16 @@ void ProgramImpl::prefix_publish(Lane& lane, std::uint32_t frontier) {
             prefix_->insert_block(parent, lane.prefix.hashes[b], tokens, extra, lease, attach, next);
         lane.prefix.path.push_back(result.node);
         if (result.device_attached) { lane.prefix.owned.push_back(result.node); }
+        // Not a page whose last MTP cell encodes another continuation (`attach`).
+        const pc::NodeView node = cache.node(result.node);
+        if (!result.device_attached && attach && lease.valid() && node.device == pc::CopyState::Resident) {
+            if (shared.empty()) { shared_first = b; }
+            shared.push_back(prefix_->page(node.device_id));
+        } else {
+            share();
+        }
     }
+    share();
 }
 
 // A tap or endpoint snapshot of the lane's state at its frontier F = state_tokens (Host-born). False when the Host

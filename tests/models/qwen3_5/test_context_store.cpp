@@ -528,6 +528,47 @@ void test_long_page_prefix_fork(infernix::DeviceContext& device) {
            "the long branch closes all ownership");
 }
 
+// A block another sequence computed beside this one takes one page: the address maps the cached page and gives its own back.
+void test_share_pages(infernix::DeviceContext& device) {
+    KVFixture fixture(8, 4, 2, 4);
+    infernix::DeviceKVPagePool& physical_pages         = *fixture.physical_pages;
+    const infernix::KVExecutionTablePool& physical_tables = *fixture.physical_tables;
+    store::LogicalKVPageStore& pages                   = *fixture.pages;
+    store::KVAddressSpaceStore& addresses              = *fixture.addresses;
+    const auto first  = addresses.create_active(3, 0, device.stream);
+    const auto second = addresses.create_active(3, 1, device.stream);
+    expect(first && second, "side-by-side allocation");
+    for (const auto& address : {*first, *second}) {
+        addresses.ensure_mapped_to_tokens(address, 130, device.stream);
+        addresses.commit_frontier(address, 130);
+    }
+    device.synchronize();
+    const auto mapped = read_block_table(physical_tables, 0, 3), before = read_block_table(physical_tables, 1, 3);
+    const std::array shared{addresses.logical_page(*first, 0), addresses.logical_page(*first, 1)};
+    const auto own = addresses.logical_page(*second, 0);
+    expect(addresses.can_share_page(*second, 0, shared[0]) && addresses.can_share_page(*second, 1, shared[1]) &&
+               !addresses.can_share_page(*second, 2, addresses.logical_page(*first, 2)) && !addresses.can_share_page(*first, 0, shared[0]),
+           "whole committed pages of another address can be shared, a partial one and its own cannot");
+    pages.pin_source(own);
+    expect(!addresses.can_share_page(*second, 0, shared[0]), "not in place of a page a transfer still reads");
+    pages.unpin_source(own);
+    expect(physical_pages.allocated_pages() == 6, "each block has two pages");
+    addresses.share_pages(*second, 0, shared, device.stream);
+    device.synchronize();
+    const auto after = read_block_table(physical_tables, 1, 3);
+    expect(after[0] == mapped[0] && after[1] == mapped[1] && after[2] == before[2] && physical_pages.allocated_pages() == 4 &&
+               pages.address_references(shared[0]) == 2 && !pages.valid(own) && addresses.committed_frontier(*second) == 130,
+           "the address reads the other's pages, and its own are free");
+    // The first goes, as when its request ends: the pages stay for the second, which grows and ends as before.
+    addresses.deactivate(*first);
+    expect(addresses.release(*first) && physical_pages.allocated_pages() == 3 && pages.address_references(shared[0]) == 1, "the shared pages outlive the first address");
+    addresses.ensure_mapped_to_tokens(*second, 190, device.stream);
+    addresses.commit_frontier(*second, 190);
+    addresses.settle_growth(*second, 190);
+    addresses.deactivate(*second);
+    expect(addresses.release(*second) && physical_pages.allocated_pages() == 0 && physical_pages.reserved_pages() == 0, "nothing is left behind");
+}
+
 } // namespace
 
 int main() {
@@ -544,6 +585,7 @@ int main() {
         test_state_store(device);
         test_kv_store(device);
         test_page_prefix_fork(device);
+        test_share_pages(device);
         test_long_page_prefix_fork(device);
         device.synchronize();
     } catch (const std::exception& error) {

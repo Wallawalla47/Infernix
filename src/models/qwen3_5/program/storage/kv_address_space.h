@@ -575,6 +575,41 @@ public:
         return membership(address, logical_page);
     }
 
+    // Whether `shared`, a whole committed page with the rows of the same tokens, can stand in for the address's page `page`
+    // (share_pages): not while anything but this address holds the own page.
+    [[nodiscard]] bool can_share_page(KVAddressSpaceHandle handle, std::uint32_t page, LogicalKVPageHandle shared) const {
+        const Address& address = require_active(handle);
+        constexpr auto columns = static_cast<std::uint32_t>(kPagedKVPageSize);
+        if (page >= address.committed_frontier / columns) { return false; }
+        const LogicalKVPageHandle own = membership(address, page);
+        return own != shared && pages_->can_retain_reference(shared, false) && pages_->device_resident(shared) &&
+               pages_->committed_columns(shared) == columns && pages_->address_references(own) == 1 && pages_->source_pins(own) == 0;
+    }
+
+    // Maps `shared` in place of the address's pages from `first` on, each as can_share_page allows, behind the work queued on
+    // `stream` (which may still read the own pages), and gives the own pages back to the pool.
+    void share_pages(KVAddressSpaceHandle handle, std::uint32_t first, std::span<const LogicalKVPageHandle> shared, cudaStream_t stream) {
+        Address& address = require_active(handle);
+        publish_scratch_.clear();
+        for (std::uint32_t i = 0; i < shared.size(); ++i) {
+            if (!can_share_page(handle, first + i, shared[i])) { throw std::logic_error("KV page cannot be shared"); }
+            publish_scratch_.push_back(pages_->physical(shared[i]));
+            (void)directory_slot(address.directory, first + i); // a shared directory chunk is copied before anything changes
+        }
+        if (shared.empty()) { return; }
+        tables_->publish(address.row->handle(), first, publish_scratch_, stream);
+        for (std::uint32_t i = 0; i < shared.size(); ++i) {
+            const LogicalKVPageHandle own = membership(address, first + i);
+            pages_->retain_reference(shared[i], false);
+            pages_->protect_coverage(shared[i], static_cast<std::uint32_t>(kPagedKVPageSize));
+            pages_->retain_active_reference(shared[i]);
+            directory_slot(address.directory, first + i) = shared[i];
+            pages_->release_active_reference(own);
+            if (pages_->writer_references(own) != 0) { pages_->set_writer(own, false); }
+            if (!pages_->release_reference(own, false)) { std::terminate(); }
+        }
+    }
+
     [[nodiscard]] bool can_release(KVAddressSpaceHandle handle) const noexcept {
         if (!valid(handle)) { return false; }
         const Address& address = addresses_[handle.index_];
