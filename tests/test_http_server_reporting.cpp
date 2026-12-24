@@ -39,7 +39,11 @@ int check(bool condition, const std::string& message) {
 
 class ReportingBackend final : public GenerationBackend {
 public:
-    ReportingBackend() { engine_options_.context_cache.hybrid.device_snapshot_slots = 1; }
+    // `ngram_draft_tokens`: the copy window the Engine resolved.
+    explicit ReportingBackend(std::uint32_t ngram_draft_tokens = 0) {
+        engine_options_.context_cache.hybrid.device_snapshot_slots = 1;
+        engine_options_.speculative.ngram_draft_tokens              = ngram_draft_tokens;
+    }
 
     void set_stats(const infernix::RuntimeStats& stats) {
         std::lock_guard lock(mutex_);
@@ -148,8 +152,9 @@ private:
 class TestServer {
 public:
     TestServer(GenerationBackend& backend, bool throwing_sink, std::uint32_t stats_interval_ms,
-               std::string throwing_token = " done") {
+               std::string throwing_token = " done", const infernix::SpeculativeOptions& speculative = {}) {
         ServeOptions options;
+        options.speculative           = speculative;
         options.host                  = "127.0.0.1";
         options.port                  = free_loopback_port();
         options.log_stats_interval_ms = stats_interval_ms;
@@ -302,6 +307,25 @@ int failure_duration_and_state() {
     return failures;
 }
 
+// The statistics show n-gram drafting as the Engine resolved it, not as the command line gave it: a window --spec auto
+// chose by itself is on, and --ngram-draft-tokens auto that chose none is off.
+int resolved_ngram_drafting() {
+    int failures = 0;
+    infernix::SpeculativeOptions automatic;
+    automatic.backend_auto            = true;
+    automatic.ngram_draft_tokens_auto = true;
+    for (const std::uint32_t window : {0U, 63U}) {
+        for (const infernix::SpeculativeOptions& given : {infernix::SpeculativeOptions{}, automatic}) {
+            ReportingBackend backend(window);
+            TestServer server(backend, false, 0, " done", given);
+            const Json metrics = server.metrics_json();
+            failures += check(metrics.contains("session_stats") && metrics["session_stats"]["ngram_enabled"] == (window != 0),
+                              "the statistics' n-gram drafting is not the Engine's window of " + std::to_string(window));
+        }
+    }
+    return failures;
+}
+
 // RX-331: with the reporter running, the live rates follow a workload and then return to zero.
 int idle_rates() {
     int failures = 0;
@@ -342,6 +366,7 @@ int main() {
         failures += accept_field_lines();
         failures += failure_duration_and_state();
         failures += idle_rates();
+        failures += resolved_ngram_drafting();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

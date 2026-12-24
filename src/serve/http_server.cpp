@@ -254,9 +254,8 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
                      options_.request_log_rotation) {
     // Always aggregated (GET /metrics?format=json reports them); drawn only on a terminal panel.
     const bool draw_panel = options_.log_stats_panel && panel != nullptr && panel->enabled();
-    console_stats_        = std::make_unique<ConsoleStatsPanel>(
-        draw_panel ? std::move(panel) : nullptr, options_.speculative.ngram_draft_tokens != 0 ||
-                                                     options_.speculative.ngram_draft_tokens_auto);
+    console_stats_        = std::make_unique<ConsoleStatsPanel>(draw_panel ? std::move(panel) : nullptr,
+                                                         false); // attach reads it from the Engine
     server_.new_task_queue = [this] { return new_http_worker_pool(options_); };
     server_.set_socket_options(configure_http_server_socket);
     // Every accepted connection sends at once (TCP_NODELAY): a stream writes one small event at a time, and with
@@ -835,6 +834,7 @@ void HttpServer::attach(GenerationBackend& service) {
         [&service](std::string_view text) { return service.tokenize_text(text); });
     service_                            = &service;
     metrics_.configure(public_model_id_, service.engine_options(), memory, baseline);
+    console_stats_->set_ngram_enabled(service.engine_options().speculative.ngram_draft_tokens != 0);
     request_jsonl_.write_server_start(options_, service.engine_options(),
                                       service.sampling_defaults(), public_model_id_, load, memory);
 }

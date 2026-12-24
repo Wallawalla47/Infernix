@@ -253,6 +253,11 @@ ConsoleStatsPanel::ConsoleStatsPanel(std::shared_ptr<product::TerminalPanel> pan
     state_.ngram_enabled = ngram_enabled;
 }
 
+void ConsoleStatsPanel::set_ngram_enabled(bool enabled) {
+    std::lock_guard lock(mutex_);
+    state_.ngram_enabled = enabled;
+}
+
 void ConsoleStatsPanel::request_done(const GenerationOutcome& outcome) {
     const ConsoleRequestSample sample = make_console_request_sample(outcome);
     Frame frame;

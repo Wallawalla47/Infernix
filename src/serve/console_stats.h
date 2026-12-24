@@ -89,6 +89,9 @@ public:
 
     ConsoleStatsPanel(std::shared_ptr<product::TerminalPanel> panel, bool ngram_enabled);
 
+    // Once the Engine has resolved its options: --ngram-draft-tokens auto, and --spec auto by itself, choose there.
+    void set_ngram_enabled(bool enabled);
+
     void request_done(const GenerationOutcome& outcome);
     void request_failure(const RequestFailure& failure);
     void request_rejected(const RequestFailure& failure);

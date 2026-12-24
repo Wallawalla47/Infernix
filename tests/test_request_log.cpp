@@ -257,6 +257,15 @@ int main() {
             server.at("engine").at("context_cost").at("preset_path") == "local-costs.json",
         "resolved context-cost layers missing");
     failures += check(server.at("engine").at("prefix_reuse") == true, "prefix-reuse state missing");
+    {
+        // A scoring Engine turns the prefix cache off whatever the command line says.
+        infernix::EngineOptions scoring = engine_options;
+        scoring.context_cache.enabled   = false;
+        const Json record               = Json::parse(format_server_start_json(
+            "serve-test", 1000, options, scoring, sampling_defaults, "deployment-alias", load, memory, environment,
+            std::uint64_t{123456}));
+        failures += check(record.at("engine").at("prefix_reuse") == false, "server_start's prefix reuse is not the Engine's");
+    }
     failures += check(
         server.at("engine").at("context_cache").at("device_snapshot_slots") == 2 &&
             server.at("engine").at("context_cache").at("total_device_state_slots") == 4 &&

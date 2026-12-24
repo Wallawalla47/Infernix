@@ -2868,7 +2868,7 @@ more than ten have completed, one over the last ten:
 | decode | aggregate decode throughput in tok/s: output tokens after the first / decode seconds, where each batched decode round's time is split across the requests in it, so concurrent requests add up rather than each showing its per-stream rate |
 | batch | mean decode batch size, each decode round weighted by its duration; decode / batch is the per-stream rate. The throughput record's `batch` counts rounds equally over its interval instead |
 | `<DRAFTER>`, acc/rnd | model-drafter (MTP or DFlash) accepted / drafted tokens, and accepted tokens per model-drafted round; n-gram rounds are excluded |
-| ngram, ng rnds | n-gram accepted / drafted tokens and verification rounds, shown only when `--ngram-draft-tokens` enables n-gram drafting |
+| ngram, ng rnds | n-gram accepted / drafted tokens and verification rounds, shown only when the server drafts n-gram copies: with `--ngram-draft-tokens N`, or a window `auto` or `--spec auto` chose at startup |
 | archive | n-gram archive accepted / drafted tokens, shown once the archive has drafted |
 
 The table is 66 columns wide without n-gram drafting, and 84 with it (93 with the archive column),
