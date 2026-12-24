@@ -13,14 +13,15 @@
 //  6. Generation under a nonzero adapter on all 24 layers (on the default, --q8-weights, --a8-activations,
 //     --a16-activations and --reproducible routes) and under a cut (default and --reproducible): DSpark gives plain
 //     decoding's tokens; on the reproducible route, a reply is the same alone and beside another request.
-// Checks 1 and 3 also run on those five routes. `dynamic` as the argument runs section 7 alone.
+// Checks 1 and 3 also run on those five routes. `dynamic` as the argument runs section 7 alone, `head` its last check alone.
 //  7. --dynamic-ablation on (reproducible route, DSpark, prefix cache): an ungated reply is the plain run's and a gated
 //     one the always-on cut's, alone and beside each other, under two sidecar shapes; a cut two-turn conversation the
 //     always-on one's with and without the prefix cache; a tool turn takes its user turn's decision (the decision
 //     table warm or empty); a multi-layer gate's score is its weighted sum; each thinking form takes its own threshold;
 //     templated /v1/score windows gated, ungated, raw ones stock; a conversation stays cut from the first user turn
 //     that fires (table empty or warm); refusals by name. With a strong 24-layer adapter beside the sidecar, an
-//     ungated reply is the adapter run's and a gated one the adapter's with the always-on cut.
+//     ungated reply is the adapter run's and a gated one the adapter's with the always-on cut. On the default route, a
+//     reply that --dynamic-lora's adapter of the output head writes keeps that head beside requests with a penalty.
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
 
@@ -32,6 +33,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -381,6 +383,57 @@ infernix::PreparedPrompt follow_up_prompt(infernix::Engine& engine, const std::s
     return engine.prepare(std::move(input));
 }
 
+// --dynamic-lora with an adapter of the output head alone, on the default route (its head runs through the 2-bit screen). The adapter lifts a few
+// marked tokens above every other: rank j adds +c and -c to the two of its pair, so one of them wins whatever the hidden state's sign. A selected
+// greedy reply then holds marked tokens only and an unselected one none. Beside the selected reply run requests with a penalty, whose rows draw over
+// the whole head, one after the other: each one's prompt is a stock call between two replays of the rounds' graphs (IC-D167: the next rounds screened
+// the selected row again with the stock head).
+void gated_head(const std::filesystem::path& artifact, const std::filesystem::path& folder) {
+    constexpr std::uint64_t kRank = 4, kHidden = 2304, kRows = 201024; // the checkpoint's padded vocabulary
+    constexpr infernix::TokenId kFirst = 150000;
+    const auto marked = [](infernix::TokenId t) { return t >= kFirst && t < kFirst + static_cast<infernix::TokenId>(2 * kRank); };
+    std::vector<float> a = sw::pattern(kRank * kHidden, 71), b(kRows * kRank, 0.0F);
+    for (std::uint64_t j = 0; j < kRank; ++j) {
+        b[(kFirst + 2 * j) * kRank + j]     = 1000.0F;
+        b[(kFirst + 2 * j + 1) * kRank + j] = -1000.0F;
+    }
+    std::vector<sw::TensorSpec> tensors;
+    tensors.push_back({"base_model.model.lm_head.lora_A.weight", "F32", {kRank, kHidden}, std::move(a)});
+    tensors.push_back({"base_model.model.lm_head.lora_B.weight", "F32", {kRows, kRank}, std::move(b)});
+    const std::filesystem::path adapter = folder / "marked_head";
+    std::filesystem::create_directories(adapter);
+    sw::write(adapter / "adapter_model.safetensors", tensors);
+    sw::write_json(adapter / "adapter_config.json", {{"peft_type", "LORA"}, {"r", kRank}, {"lora_alpha", kRank}, {"bias", "none"}});
+
+    infernix::EngineOptions o = generating(artifact, 2);
+    infernix::test::inkling2::use_drafter(o.speculative);
+    o.speculative.draft_tokens_auto = true;
+    o.speculative.draft_tokens      = 7;
+    o.dynamic_lora_path             = adapter;
+    o.dynamic_ablation              = true;
+    o.ablate_sidecar_path           = write_gated(folder / "head_gate", 1.0F, -1e30, 1e30); // thinking off selected, on not
+    infernix::Engine engine = infernix::test::start_engine(o);
+    const auto count = [&](const infernix::GenerationResult& r) { return std::count_if(r.generated_token_ids.begin(), r.generated_token_ids.end(), marked); };
+    const auto selected = [&] {
+        infernix::RequestOptions options          = reply_options(0);
+        options.execution.requested_output_tokens = 1024;
+        return engine.submit(reply_prompt(engine, 0, infernix::ReasoningEffort::None), options);
+    };
+    const infernix::GenerationResult alone = selected().wait();
+    require(alone.ablation_gate && alone.ablation_gate->cut && count(alone) == 1024, "gated head: a selected reply alone holds other tokens than the adapter's");
+    auto beside = selected();
+    for (int i = 0; i < 4; ++i) {
+        infernix::RequestOptions options             = reply_options(0);
+        options.execution.requested_output_tokens    = 24;
+        options.execution.sampling.presence_penalty  = 0.5F;
+        const infernix::GenerationResult r = engine.generate(reply_prompt(engine, 1), options);
+        require(r.ablation_gate && !r.ablation_gate->cut && count(r) == 0, "gated head: an unselected reply holds the adapter's tokens");
+    }
+    const auto held = count(beside.wait());
+    require(held == 1024, "gated head: a selected reply lost the adapter's head in " + std::to_string(1024 - held) + " of 1024 tokens beside requests with a penalty");
+    std::cout << "dynamic LoRA of the head: a selected reply keeps it beside requests with a penalty\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -393,6 +446,10 @@ int main(int argc, char** argv) {
     try {
         const std::filesystem::path artifact = path;
         sw::TempDir temp("inkling2_adapters");
+        if (argc >= 2 && std::string_view(argv[1]) == "head") {
+            gated_head(artifact, temp.path);
+            return 0;
+        }
         const std::filesystem::path zero = temp.path / "zero", adapter = temp.path / "adapter";
         write_adapter(zero, true);
         write_adapter(adapter, false);
@@ -973,6 +1030,7 @@ int main(int argc, char** argv) {
                                 fast(write_gated(temp.path / "fast-every", 1.0F, -1e30), true));
             }
             std::cout << "dynamic: default route ungated / gated\n";
+            gated_head(artifact, temp.path);
             // A cut two-turn conversation (the second turn reuses the first's cached state where it may).
             const std::string first_answer = "A compiler reads the source, checks it and translates it.";
             const auto follow_up = [&](infernix::EngineOptions o) {
