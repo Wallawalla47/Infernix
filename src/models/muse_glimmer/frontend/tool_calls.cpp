@@ -1,6 +1,7 @@
 #include "models/muse_glimmer/frontend/tool_calls.h"
 
 #include "models/output_text.h"
+#include "models/tool_parameter_types.h"
 #include "text/json_input.h"
 
 #include <algorithm>
@@ -85,66 +86,6 @@ bool whole_utf8(std::string_view text) {
     return consume_generated_utf8(pending) == text && pending.empty();
 }
 
-// The kinds of value a schema admits, as far as a bare parameter body needs them: a string, null, and any other. Read from its
-// type-bearing keywords, as the Qwen frontend reads them (qwen3_5/frontend/tool_contract.cpp, type_domain): `type`, `const`, `enum`, a
-// local `$ref` and `allOf` narrow them, `anyOf` and `oneOf` are the union of their branches. `known` stays false where nothing did.
-struct Kinds {
-    static constexpr unsigned kString = 1, kNull = 2, kOther = 4, kAny = 7;
-    unsigned bits = kAny;
-    bool known    = false;
-    void narrow(Kinds other) {
-        bits &= other.bits;
-        known = known || other.known;
-    }
-};
-
-Kinds admitted(const Json& schema, const Json& document, int depth = 0) {
-    constexpr int kDeepest = 32; // a reference cycle reads as unknown
-    if (!schema.is_object() || depth == kDeepest) { return {}; }
-    const auto named = [](const Json& type) { return type == "string" ? Kinds::kString : type == "null" ? Kinds::kNull : Kinds::kOther; };
-    const auto of    = [](const Json& value) { return value.is_string() ? Kinds::kString : value.is_null() ? Kinds::kNull : Kinds::kOther; };
-    Kinds out;
-    if (const auto ref = schema.find("$ref"); ref != schema.end() && ref->is_string()) {
-        const auto& pointer = ref->get_ref<const std::string&>();
-        const Json* target  = nullptr;
-        if (pointer == "#" || pointer.starts_with("#/")) {
-            try {
-                target = &document.at(Json::json_pointer(pointer.substr(1)));
-            } catch (const Json::exception&) {} // a missing target narrows nothing
-        }
-        if (target != nullptr) { out.narrow(admitted(*target, document, depth + 1)); }
-    }
-    if (const auto type = schema.find("type"); type != schema.end() && (type->is_string() || type->is_array())) {
-        unsigned bits = type->is_string() ? named(*type) : 0;
-        if (type->is_array()) {
-            for (const Json& name : *type) { bits |= named(name); }
-        }
-        if (const auto nullable = schema.find("nullable"); nullable != schema.end() && *nullable == true) { bits |= Kinds::kNull; }
-        out.narrow({bits, true});
-    }
-    if (const auto value = schema.find("const"); value != schema.end()) { out.narrow({of(*value), true}); }
-    if (const auto values = schema.find("enum"); values != schema.end() && values->is_array()) {
-        unsigned bits = 0;
-        for (const Json& value : *values) { bits |= of(value); }
-        out.narrow({bits, true});
-    }
-    for (const char* key : {"anyOf", "oneOf"}) {
-        const auto branches = schema.find(key);
-        if (branches == schema.end() || !branches->is_array() || branches->empty()) { continue; }
-        Kinds either{0, true}; // known only when every branch is: an unknown one admits everything
-        for (const Json& branch : *branches) {
-            const Kinds one = admitted(branch, document, depth + 1);
-            either.bits |= one.bits;
-            either.known = either.known && one.known;
-        }
-        out.narrow(either);
-    }
-    if (const auto branches = schema.find("allOf"); branches != schema.end() && branches->is_array()) {
-        for (const Json& branch : *branches) { out.narrow(admitted(branch, document, depth + 1)); }
-    }
-    return out;
-}
-
 std::string json_string(std::string_view raw) { return Json(std::string(raw)).dump(); }
 
 // Whether `body` is one JSON value: judged as the only member of an object, whose check takes a number of any size.
@@ -169,30 +110,21 @@ private:
     std::string members_;
 };
 
-// A tool's parameter schema, an empty object where it declares none.
+// What a tool's schema says of its values.
 class Schema {
 public:
-    Schema(const ToolDeclarations& tools, std::string_view tool) : document_(Json::object()) {
-        const auto found = tools.schemas.find(std::string(tool));
-        if (found != tools.schemas.end() && !found->second.empty()) { document_ = Json::parse(found->second); }
-        if (const auto listed = document_.is_object() ? document_.find("properties") : document_.end();
-            listed != document_.end() && listed->is_object()) {
-            properties_ = &*listed;
-        }
-    }
-    Schema(const Schema&)            = delete;
-    Schema& operator=(const Schema&) = delete;
+    Schema(const ToolDeclarations& tools, const std::string& tool) : types_(tools.schemas.contains(tool) ? tools.schemas.at(tool) : std::string()) {}
 
-    [[nodiscard]] bool declares(const std::string& key) const { return properties_ != nullptr && properties_->contains(key); }
+    [[nodiscard]] bool declares(const std::string& key) const { return types_.declares(key); }
 
     // A value's JSON text. The template writes a string argument bare and any other as JSON, so `123` alone does not say which it is: the
     // property's schema does. Where it admits a string the body is one, but for `null` where that is admitted too. An undeclared or
     // untyped property takes JSON where the body is JSON.
     [[nodiscard]] std::string value(const std::string& key, std::string_view raw) const {
-        const Kinds kinds = declares(key) ? admitted((*properties_)[key], document_) : Kinds{};
-        const auto body   = trim(raw);
-        if (kinds.known && (kinds.bits & Kinds::kString) != 0) {
-            return (kinds.bits & Kinds::kNull) != 0 && body == "null" ? "null" : json_string(raw);
+        const ParameterTypes types = types_.of(key);
+        const auto body            = trim(raw);
+        if (types.known && (types.bits & ParameterTypes::kString) != 0) {
+            return (types.bits & ParameterTypes::kNull) != 0 && body == "null" ? "null" : json_string(raw);
         }
         if (text::json_text_nesting(body) > text::kMaxJsonNesting) { malformed("ATEM parameter too deeply nested"); }
         return !body.starts_with('"') && json_value(body) ? std::string(body) : json_string(raw);
@@ -200,20 +132,19 @@ public:
 
     // What the output's limit left of a value: the beginning of a text. Nothing yet, or a part of a number or another JSON value, is none.
     [[nodiscard]] std::optional<std::string> cut_value(const std::string& key, std::string_view raw) const {
-        const Kinds kinds = declares(key) ? admitted((*properties_)[key], document_) : Kinds{};
-        if (raw.empty() || (kinds.known && (kinds.bits & Kinds::kString) == 0)) { return std::nullopt; }
+        const ParameterTypes types = types_.of(key);
+        if (raw.empty() || (types.known && (types.bits & ParameterTypes::kString) == 0)) { return std::nullopt; }
         return json_string(raw);
     }
 
 private:
-    Json document_;
-    const Json* properties_ = nullptr;
+    ToolParameterTypes types_;
 };
 
 GeneratedToolCall parse_atem(std::string_view recipient, std::string_view input, const ToolDeclarations& tools) {
     if (!tools.schemas.contains(std::string(recipient)) && !tools.allow_undeclared) { malformed("undeclared tool"); }
     if (!whole_utf8(input)) { malformed("a call that is not UTF-8"); } // JSON cannot carry it: published as text, with U+FFFD
-    const Schema schema(tools, recipient);
+    const Schema schema(tools, std::string(recipient));
     auto body = trim(input);
     if (!consume(body, kCallsOpener)) { malformed("expected ATEM wrapper"); }
     body = trim(body);

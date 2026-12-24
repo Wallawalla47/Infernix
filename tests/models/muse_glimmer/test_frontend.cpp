@@ -869,6 +869,25 @@ void argument_types(const muse::Frontend& f) {
     }
 }
 
+// A tool whose root is a union of object variants (a zod or Pydantic discriminated union) declares its parameters there.
+void variant_types(const muse::Frontend& f) {
+    const auto prepared = f.prepare(asked("Go", {
+        R"({"type":"function","function":{"name":"set","parameters":{"type":"object","$defs":{"b":{"properties":{"kind":{"const":"b"},)"
+        R"("name":{"type":["string","null"]},"size":{"type":"integer"}}}},"properties":{"id":{"type":"string"}},)"
+        R"("anyOf":[{"properties":{"kind":{"const":"a"},"name":{"type":"string"},"free":{}}},{"$ref":"#/$defs/b"}]}}})",
+        R"({"type":"function","function":{"name":"odd","parameters":{"type":"object","oneOf":[{"properties":{"name":{"type":"string"}}},{"$ref":"https://x/y"}]}}})"}));
+    const auto text = [&](std::string_view tool, std::string_view name, std::string_view body) {
+        auto session   = f.make_output_session(prepared, {}, {}, {}, {}, kFree);
+        const auto got = walk(f, session, atem(tool, "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(body) + "</atem:parameter>\n") + "<|eot|>");
+        require(got.calls.size() == 1, "the call was not read");
+        return got.calls[0].arguments_json;
+    };
+    require(text("set", "name", "2026") == R"({"name":"2026"})" && text("set", "name", "true") == R"({"name":"true"})" && text("set", "kind", "1") == R"({"kind":"1"})" &&
+                text("set", "id", "7") == R"({"id":"7"})", "a string that only a union's variants declare changed its type");
+    require(text("set", "name", "null") == R"({"name":null})" && text("set", "size", "3") == R"({"size":3})", "a variant's null or number became text");
+    require(text("set", "free", "3") == R"({"free":3})" && text("odd", "name", "3") == R"({"name":3})", "a variant that leaves a type open takes JSON");
+}
+
 // --tolerant-tool-calls: what a badly framed call means, and what stays text all the same. Strict, each of them is text.
 void tolerant_calls(const muse::Frontend& f) {
     using Reason        = ToolCallParseFallbackReason;
@@ -1279,7 +1298,7 @@ int main() {
         replaced_template_and_archive(root);
         shared_beginnings(root);
         const std::pair<const char*, std::function<void()>> behaviours[] = {
-            {"argument types", [&] { argument_types(f); }}, {"broken UTF-8", [&] { broken_utf8(f); }},
+            {"argument types", [&] { argument_types(f); }}, {"variant types", [&] { variant_types(f); }}, {"broken UTF-8", [&] { broken_utf8(f); }},
             {"tolerant calls", [&] { tolerant_calls(f); }},
             {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},
