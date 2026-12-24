@@ -107,8 +107,15 @@ void test_validation() {
     off["enable_thinking"] = false;
     off["reasoning_effort"] = "none";
     check(api_code(off).empty(), "thinking explicitly off is accepted");
+    Json nested = choice_body(2);
+    nested["chat_template_kwargs"]["reasoning_effort"] = "high";
+    check(api_code(nested) == "thinking_unsupported", "a reasoning effort in kwargs is refused");
+    for (const char* none : {"none", "default", "auto"}) {
+        nested["chat_template_kwargs"]["reasoning_effort"] = none;
+        check(api_code(nested).empty(), std::string("kwargs reasoning_effort ") + none + " is accepted");
+    }
 
-    Json locate                      = choice_body(2);
+    Json locate                     = choice_body(2);
     locate["questions"]["q"]["type"] = "locate";
     check(api_code(locate) == "question_type_unsupported", "attention-read primitives are refused");
     Json within                        = choice_body(2);
@@ -124,6 +131,8 @@ void test_validation() {
     mixed["questions"]["bad"]["instructions"] = "Rate it";
     mixed["questions"]["bad"]["criteria"]     = Json::array({"only one level"});
     check(api_code(mixed) == "too_few_levels", "one malformed question refuses every question");
+    mixed["chat_template_kwargs"]["reasoning_effort"] = "low";
+    check(api_code(mixed) == "thinking_unsupported", "a batch that asks to think is refused before its questions");
 
     Json none;
     none["state"]     = "x";

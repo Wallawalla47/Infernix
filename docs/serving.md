@@ -2477,7 +2477,8 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   (`conflicting_fields`), `digits` on a readout or `criteria` on a generated type,
   digits out of range, or a type not listed here (`question_type_unsupported`; ignis's
   attention-read `locate` and head-based `point`/`box` are not served) refuses the whole request with
-  HTTP 400. Thinking is refused (`thinking_unsupported`): the answer
+  HTTP 400. Thinking is refused (`thinking_unsupported`), whether asked by `enable_thinking: true` or by a
+  `reasoning_effort` other than `none`, `default` or `auto`, at the top level or in `chat_template_kwargs`: the answer
   is read where the prompt ends, where a thinking prompt opens a reasoning block. Every question's prompt ends where
   the answer starts: a Qwen template's prompt with thinking off already does, and on Inkling 2, which writes its own
   reply header and thinks at every effort, the prompt ends with that header (`<|message_model|><|content_text|>`), so

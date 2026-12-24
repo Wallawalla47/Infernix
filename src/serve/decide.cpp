@@ -45,13 +45,16 @@ void refuse_thinking(const Json& body) {
     const auto enabled = [](const Json& object, const char* key) {
         return object.contains(key) && object.at(key).is_boolean() && object.at(key).get<bool>();
     };
-    bool thinking = enabled(body, "enable_thinking");
+    const auto effortful = [](const Json& object) {
+        if (!object.contains("reasoning_effort") || !object.at("reasoning_effort").is_string()) { return false; }
+        const std::string effort = object.at("reasoning_effort").get<std::string>();
+        return effort != "none" && effort != "default" && effort != "auto";
+    };
+    bool thinking = enabled(body, "enable_thinking") || effortful(body);
+    // The template arguments ask the same as the body's own members.
     if (body.contains("chat_template_kwargs") && body.at("chat_template_kwargs").is_object()) {
-        thinking = thinking || enabled(body.at("chat_template_kwargs"), "enable_thinking");
-    }
-    if (body.contains("reasoning_effort") && body.at("reasoning_effort").is_string()) {
-        const std::string effort = body.at("reasoning_effort").get<std::string>();
-        thinking = thinking || (effort != "none" && effort != "default" && effort != "auto");
+        const Json& kwargs = body.at("chat_template_kwargs");
+        thinking           = thinking || enabled(kwargs, "enable_thinking") || effortful(kwargs);
     }
     if (thinking) {
         bad_request("a decision is read at the position its prompt ends, where a thinking prompt "
