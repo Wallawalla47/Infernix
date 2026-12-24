@@ -888,6 +888,50 @@ void variant_types(const muse::Frontend& f) {
     require(text("set", "free", "3") == R"({"free":3})" && text("odd", "name", "3") == R"({"name":3})", "a variant that leaves a type open takes JSON");
 }
 
+// A constrained call names each parameter once: the reader takes one that repeats a name for text, so no mask may let the model write it.
+void repeated_names(const muse::Frontend& f) {
+    const auto prepared = f.prepare(asked("Go", {R"({"type":"function","function":{"name":"set","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}})"}));
+    const auto line = [](std::string_view name, std::string_view value) {
+        return "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(value) + "</atem:parameter>\n";
+    };
+    const auto taken = [&](const std::string& turn) {
+        auto session = f.make_output_session(prepared, {}, {});
+        return walk(f, session, turn + "<|eot|>");
+    };
+    for (const std::string& lines : {line("city", "a") + line("city", "b"), line("x", "1") + line("city", "a") + line("y", "") + line("x", "2"),
+                                    line("city", "<atem:parameter name=\"day\">") + line("day", "1") + line("city", "b")}) {
+        require(!taken(atem("set", lines)).legal, "a second value for a name was legal: " + lines);
+    }
+    // Other names stay legal, also one that a given name begins or that begins it; so do a name in another call, and a tag in a text.
+    const auto others = taken(atem("set", line("city", "a") + line("cit", "b") + line("city_id", "c") + line("City", "d")));
+    require(others.legal && others.calls.size() == 1 && others.calls[0].arguments_json == R"({"city":"a","cit":"b","city_id":"c","City":"d"})", "names like a given one");
+    const auto twice = taken(atem("set", line("city", "a")) + "<|eom|><|start|>assistant" + atem("set", line("city", "b")));
+    require(twice.legal && twice.calls.size() == 2, "a name in a second call");
+    const auto quoted = taken(" to=self<|message|>" + line("city", "a") + line("city", "b") + "<|eom|><|start|>assistant" +
+                              atem("set", line("text", "<atem:parameter name=\"city\">") + line("city", "a")));
+    require(quoted.legal && quoted.calls.size() == 1, "tags in a reasoning and in a value");
+
+    // A round's masks read ahead over its drafts and leave the call where it was.
+    auto session   = f.make_output_session(prepared, {}, {});
+    const auto ids = generated(f, atem("set", line("city", "a") + line("city", "b")));
+    const auto n   = std::min<std::size_t>(ids.size() - 1, 63), words = std::size_t{(202048 + 31) / 32};
+    std::vector<std::uint32_t> masks(words * (n + 1));
+    const auto refused = [&] { // the first token that its position's mask leaves out
+        (void)session.grammar_masks(std::span(ids).first(n), masks, {});
+        std::size_t at = 0;
+        while (at <= n && (masks[at * words + static_cast<std::size_t>(ids[at]) / 32] >> (ids[at] % 32) & 1U) != 0) { ++at; }
+        return at;
+    };
+    const std::size_t at = refused();
+    require(at <= n && refused() == at, "the masks of a round's drafts");
+    const auto names = [&](std::size_t tokens) { // how many whole names the first tokens hold
+        const std::string text = f.detokenize_bytes(std::span(ids).first(tokens));
+        const std::size_t one  = text.find("city\"");
+        return one == text.npos ? 0 : text.find("city\"", one + 1) == text.npos ? 1 : 2;
+    };
+    require(names(at) == 1 && names(at + 1) == 2, "the masks refuse another token than the one that repeats the name");
+}
+
 // What a strict tool returns is what its schema admits, also where a parameter mixes strings with another type.
 void strict_unions(const muse::Frontend& f) {
     const auto tool = [](const std::string& properties) {
@@ -1332,7 +1376,7 @@ int main() {
         shared_beginnings(root);
         const std::pair<const char*, std::function<void()>> behaviours[] = {
             {"argument types", [&] { argument_types(f); }}, {"variant types", [&] { variant_types(f); }}, {"broken UTF-8", [&] { broken_utf8(f); }},
-            {"strict unions", [&] { strict_unions(f); }},
+            {"strict unions", [&] { strict_unions(f); }},   {"repeated names", [&] { repeated_names(f); }},
             {"tolerant calls", [&] { tolerant_calls(f); }},
             {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},

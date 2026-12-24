@@ -1,5 +1,6 @@
 #include "models/muse_glimmer/frontend/constraints.h"
 
+#include "models/output_text.h"
 #include "models/tool_parameter_types.h"
 #include "text/json_schema.h"
 #include "text/open_tool_name.h"
@@ -13,8 +14,11 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace infernix::models::muse_glimmer {
@@ -23,6 +27,108 @@ namespace {
 using Json = nlohmann::ordered_json;
 
 std::vector<TokenId> markers() { return {kMessageStart, kMessageBody, kEndMessage}; }
+
+// A call names each parameter once: the reader takes one that repeats a name for text (tool_calls.h), and a grammar with free names cannot
+// refuse it. This companion does, reading a call as the reader does: a value ends at its first closing tag. Outside a message to a tool
+// it looks at the messages' markers alone.
+class UniqueParameters final : public text::GrammarStateConstraint {
+    using Words = std::vector<std::uint32_t>;
+    static constexpr std::string_view kName = "<atem:parameter name=\"", kValueEnd = "</atem:parameter>";
+    enum class At : std::uint8_t { Header, Tags, Value };
+    struct Cursor {
+        At at = At::Header;
+        std::string tail; // the header so far; else what may begin the next tag it looks for, or a name so far with its tag
+        std::shared_ptr<const std::vector<std::string>> given; // the call's names, as they are spelled; null: none yet
+    };
+
+    std::shared_ptr<const std::vector<std::string>> vocabulary_;
+    std::shared_ptr<const Words> quotes_;               // the tokens that hold a double quote
+    std::shared_ptr<const Cursor> current_, committed_; // null: a message that is no call
+
+    // Drops what lies before the first `tag`, or, where there is none, before what may begin one; whether there is one.
+    static bool seek(std::string& tail, std::string_view tag) {
+        const std::size_t at = tail.find(tag);
+        tail.erase(0, at != tail.npos ? at : tail.size() - longest_suffix_prefix(tail, tag));
+        return at != tail.npos;
+    }
+
+    // Reads a call's `bytes`; false where they end a name it has given.
+    static bool read(Cursor& c, std::string_view bytes) {
+        c.tail += bytes;
+        for (;;) {
+            if (c.at == At::Value) {
+                if (!seek(c.tail, kValueEnd)) { return true; }
+                c.tail.erase(0, kValueEnd.size());
+                c.at = At::Tags;
+            }
+            if (!seek(c.tail, kName)) { return true; }
+            const std::size_t end = c.tail.find('"', kName.size());
+            if (end == c.tail.npos) { return true; }
+            auto given = std::make_shared<std::vector<std::string>>();
+            if (c.given) { *given = *c.given; }
+            given->push_back(c.tail.substr(kName.size(), end - kName.size()));
+            if (std::find(given->begin(), given->end() - 1, given->back()) != given->end() - 1) { return false; }
+            c.given = std::move(given);
+            c.tail.erase(0, end + 1);
+            c.at = At::Value;
+        }
+    }
+
+public:
+    explicit UniqueParameters(const text::GrammarCompiler& compiler) : vocabulary_(compiler.vocabulary()) {
+        quotes_ = compiler.derived<Words>("muse-quotes", [&] {
+            auto words = std::make_shared<Words>((vocabulary_->size() + 31) / 32);
+            for (std::size_t i = 0; i < vocabulary_->size(); ++i) {
+                if ((*vocabulary_)[i].find('"') != std::string::npos) { (*words)[i / 32] |= 1U << (i % 32); }
+            }
+            return words;
+        });
+        current_ = committed_ = std::make_shared<Cursor>();
+    }
+
+    // Between two values only a token with a quote ends a name. No token holds a whole parameter tag, so none does inside a value.
+    void filter(std::span<std::uint32_t> mask) override {
+        if (!current_ || current_->at != At::Tags || !current_->given) { return; }
+        for (std::size_t w = 0; w < quotes_->size(); ++w) {
+            for (std::uint32_t bits = mask[w] & (*quotes_)[w]; bits != 0; bits &= bits - 1) {
+                const int bit = std::countr_zero(bits);
+                Cursor probe  = *current_;
+                if (!read(probe, (*vocabulary_)[32 * w + static_cast<std::size_t>(bit)])) { mask[w] &= ~(1U << bit); }
+            }
+        }
+    }
+
+    bool accept(TokenId token) override {
+        if (token == kMessageStart) {
+            current_ = std::make_shared<Cursor>();
+            return true;
+        }
+        if (!current_) { return true; }
+        if (token == kEndMessage) {
+            current_.reset();
+            return true;
+        }
+        if (token == kMessageBody) { // the header is "assistant to=NAME", its first word written by the prompt or the model
+            const std::size_t to       = current_->tail.rfind(" to=");
+            const std::string_view name = to == current_->tail.npos ? std::string_view() : std::string_view(current_->tail).substr(to + 4);
+            const bool call            = !name.empty() && name != "self" && name != "commentary" && name != "user";
+            current_                   = call ? std::make_shared<Cursor>(Cursor{.at = At::Tags}) : nullptr;
+            return true;
+        }
+        const std::string& bytes = (*vocabulary_)[static_cast<std::size_t>(token)];
+        if (current_->at == At::Value && current_->tail.empty() && bytes.find('<') == bytes.npos) { return true; } // it goes on
+        auto next = std::make_shared<Cursor>(*current_);
+        if (next->at == At::Header) {
+            next->tail += bytes;
+        } else if (!read(*next, bytes)) {
+            return false;
+        }
+        current_ = std::move(next);
+        return true;
+    }
+    void confirm() noexcept override { committed_ = current_; }
+    void discard() noexcept override { current_ = committed_; }
+};
 
 // A call's parameter lines: the strict tool's schema (its root an object), or any. A value is bare text, so the call's reader could not
 // tell a string that a pattern or a length limits from another value beside it, and would break the schema: such a tool is refused.
@@ -165,7 +271,8 @@ std::unique_ptr<text::GrammarSession> compile_turn_grammar(text::GrammarCompiler
             refuse_tools(std::string("Muse Glimmer tool grammar: ") + error.what());
         }
     };
-    return compiler.compile_model(identity.dump(), build, text::ReasoningFraming{}, {}, nullptr, mode);
+    return compiler.compile_model(identity.dump(), build, text::ReasoningFraming{}, {},
+                                  calls ? std::make_unique<UniqueParameters>(compiler) : nullptr, mode);
 }
 
 } // namespace infernix::models::muse_glimmer

@@ -11,7 +11,8 @@
 //   content constraint: it is published as content);
 // - ` to=user`: the answer, free text or the constraint's;
 // - ` to=TOOL`: one call, `<atem:function_calls>\n<atem:invoke name="TOOL">\nPARAMETERS</atem:invoke>\n</atem:function_calls>`,
-//   a strict tool's parameters by its schema, any other tool's any `<atem:parameter name="K">V</atem:parameter>` lines.
+//   a strict tool's parameters by its schema, any other tool's any `<atem:parameter name="K">V</atem:parameter>` lines, each K once
+//   (a companion beside the grammar).
 //
 // Tool policies (constrained-decoding.md §4.3): auto ends with the answer or with calls, required and named choices with
 // calls, none with the answer; parallel false allows one call.

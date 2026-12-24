@@ -932,6 +932,9 @@ calls that make up the end of a reasoning the model ends its turn in are called 
 a call that cannot be read is taken for part of its value and is not, nor is a call whose value holds another. A call the model writes into its answer, without addressing the
 tool, stays text.
 
+Under the [tool constraints](#tool-constraints), which are on by default, a message holds one invocation that names each parameter at most
+once.
+
 ### Tool constraints
 
 The three protocols share one constrained tool implementation:

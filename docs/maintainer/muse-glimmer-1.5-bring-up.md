@@ -174,7 +174,8 @@ from a host copy (84 MB) that the first repeat of 1,024 tokens or more saves (`S
 
 **Constrained turns.** A turn is a chain of messages to a recipient: the model itself (reasoning), commentary, the user, or a
 tool. Schemas, strict tools and forced tool choice compile to one grammar over that chain. Tool calls use the model's own XML
-form (`JSONFormat::kAtemXML` in the vendored xgrammar). Anything the model writes outside the form becomes text, but for what
+form (`JSONFormat::kAtemXML` in the vendored xgrammar). A companion beside the grammar refuses a parameter's second use in a call,
+which the reader would take for text. Anything the model writes outside the form becomes text, but for what
 `--tolerant-tool-calls` recovers (`frontend/tool_calls.h`, [serving](../serving.md#tool-calls-of-muse-glimmer-15)).
 Commentary is published as content, which the release's own response template drops.
 
