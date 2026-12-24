@@ -870,6 +870,7 @@ void tolerant_calls(const muse::Frontend& f) {
     const std::string open = "<atem:function_calls>\n<atem:invoke name=\"set\">\n", close = "</atem:invoke>\n</atem:function_calls>";
     const std::string city = "<atem:parameter name=\"city\">Paris</atem:parameter>\n", days = "<atem:parameter name=\"days\">3</atem:parameter>\n";
     const std::string both = R"(set{"city":"Paris","days":3};)";
+    const std::string noted = "<atem:invoke name=\"note\">\n<atem:parameter name=\"text\">x</atem:parameter>\n</atem:invoke>";
     struct Case {
         std::string_view name;
         std::string body, calls; // no calls: text
@@ -895,6 +896,10 @@ void tolerant_calls(const muse::Frontend& f) {
         // A whole call is read as it stands, also where a value quotes the format.
         {"a quoted parameter", open + "<atem:parameter name=\"city\">see\n<atem:parameter name=\"days\">3</atem:parameter>\n" + close,
          R"(set{"city":"see\n<atem:parameter name=\"days\">3"};)"},
+        // A value that quotes a whole call and goes on: neither the call nor half the value may run.
+        {"a quoted call", open + "<atem:parameter name=\"city\">see\n<atem:function_calls>\n" + noted + "\n</atem:function_calls>\nand more</atem:parameter>\n" + close,
+         "", Reason::TruncatedTail},
+        {"a quoted invocation", open + "<atem:parameter name=\"city\">see " + noted + " and more</atem:parameter>\n" + close, "", Reason::TruncatedTail},
         {"ended inside a value", open + "<atem:parameter name=\"city\">Par", "", Reason::TruncatedTail},
         {"ended after a value", open + city, "", Reason::TruncatedTail},
         {"a repeated parameter", open + city + city + close, "", Reason::MalformedStructure},

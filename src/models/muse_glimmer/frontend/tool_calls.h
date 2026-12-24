@@ -12,7 +12,8 @@
 //     body that is the arguments' JSON object;
 //   - a value without its closing tag, up to the next line that opens a parameter the tool declares and the call has not given, else
 //     to the invocation's end. Only where the body cannot be read with every value ending at its first closing tag;
-//   - text after a complete call, or a later call that cannot be read: the calls before it stand (TruncatedTail);
+//   - text after a complete call, or a later call that cannot be read: the calls before it stand (TruncatedTail). Not where a closing tag
+//     of a parameter or an invocation follows: a value that quotes the format may go on there, and the message stays text;
 //   - a last call the output's limit cut, with its whole values and what there is of a text it was writing (TruncatedTail). Where the
 //     model itself ended the message inside a call, input may be missing: that stays text.
 

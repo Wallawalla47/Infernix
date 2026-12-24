@@ -383,6 +383,10 @@ ToolCallRead recover_tool_calls(std::string_view recipient, std::string_view bod
             const bool open = body.find(kInvoke) != body.npos && body.find(kInvokeCloser) == body.npos;
             return {.reason = open ? Reason::TruncatedTail : Reason::MalformedStructure};
         }
+        // What is left still closes a value or a call: the one that was read may end inside a value that quotes the format.
+        if (read.rest.find(kParameterCloser) != read.rest.npos || read.rest.find(kInvokeCloser) != read.rest.npos) {
+            return {.reason = Reason::TruncatedTail};
+        }
         return {.calls     = std::move(read.calls),
                 .reason    = read.cut || !read.rest.empty() ? Reason::TruncatedTail : Reason::None,
                 .recovered = true};

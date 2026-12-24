@@ -919,7 +919,8 @@ names is text. With `--tolerant-tool-calls on` the server also reads:
 - a value without its closing tag, up to the next line that opens a parameter the tool declares and the call has not given, else to the
   invocation's end. A message that can be read with every value ending at its first closing tag is read that way.
 
-Such a call reports `tolerant_recovered`. Text after a complete call, or a later call that cannot be read, is dropped, and a last call the
+Such a call reports `tolerant_recovered`. Text after a complete call, or a later call that cannot be read, is dropped, unless it holds the
+closing tag of a parameter or an invocation: the call before it may then be one that a value quotes, so the message stays text. A last call the
 output limit or the context window cut keeps its whole values and what there is of a text it was writing (a cut number or other JSON value is
 left out); both report `truncated_tail`. A message the model itself ended inside
 a call may lack input, so it stays text with `truncated_tail`, as does a cut one that reads two ways. With `--end-in-thinking allow`,
