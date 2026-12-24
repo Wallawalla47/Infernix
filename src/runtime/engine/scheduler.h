@@ -403,6 +403,7 @@ public:
     // `request` could not obtain its unit after reclamation. Without a turn in progress it takes
     // the first; during one it only records contention (the turn then rotates instead of ending).
     void require_progress(std::uint64_t request) {
+        if (std::find(short_.begin(), short_.end(), request) == short_.end()) { short_.push_back(request); }
         if (pressure_) {
             contended_ = true;
             return;
@@ -417,6 +418,9 @@ public:
         // The owner's own shortage opened the turn: no other request has contended yet (DR RX-1303).
         contended_ = false;
     }
+
+    // The residents are about to be offered this cycle's units: whoever is short says so again (require_progress).
+    void offer_units() noexcept { short_.clear(); }
 
     // `request` paused itself (a model's own restart: --dynamic-ablation cut its prompt), and nothing is short. It takes
     // the turn to be restored, and that turn ends once it is resident again (restored), not after a quantum of service:
@@ -491,12 +495,38 @@ public:
         return true;
     }
 
-    // A terminal request leaves the service order; an owner's turn passes to the next request.
+    // At a cycle boundary with no context transaction and no recovery pending, before advance_service: the turn's owner has
+    // ended (finished), and what it held is free. The first request in service order that is paused, or was short of its unit in the
+    // last cycle, takes the turn; with none the pressure is over, and fresh requests are admitted again. Handed to the next request
+    // in order instead, a turn of a resident that was short of nothing kept a paused request and every fresh one waiting for a
+    // whole quantum of its service. Returns whether the turn changed.
+    template <class Paused>
+    bool settle_ended_turn(const Paused& paused) noexcept {
+        if (!owner_ended_) { return false; }
+        owner_ended_ = false;
+        if (!pressure_ || restart_turn_) { return false; }
+        const auto next = std::find_if(service_order_.begin(), service_order_.end(), [&](std::uint64_t id) {
+            return std::find(short_.begin(), short_.end(), id) != short_.end() ||
+                   std::any_of(paused.begin(), paused.end(), [&](const auto& request) { return request->id == id; });
+        });
+        if (next != service_order_.end()) {
+            std::rotate(service_order_.begin(), next, service_order_.end());
+            return true;
+        }
+        pressure_ = false;
+        begin_admission_scan();
+        return true;
+    }
+
+    // A terminal request leaves the service order; an owner's turn passes to the next request (settle_ended_turn).
     void finished(std::uint64_t request) noexcept {
         const bool owner = progress_owner() == request;
         std::erase(service_order_, request);
         std::erase(restarts_, request);
-        if (owner) { reset_service(); }
+        if (owner) {
+            reset_service();
+            owner_ended_ = true;
+        }
         if (service_order_.empty()) {
             pressure_ = false;
             end_restart_turn();
@@ -586,6 +616,8 @@ private:
     bool pressure_             = false;
     bool contended_            = false;
     bool served_               = false;
+    bool owner_ended_          = false; // the turn's owner finished: settle_ended_turn decides who takes it
+    std::vector<std::uint64_t> short_;  // requests short of their unit since offer_units
     std::uint64_t service_ns_  = 0;
     std::uint64_t recovery_ns_ = 0;
 

@@ -3596,7 +3596,7 @@ private:
                 // resident reserved and did not use belongs to the previous turn; a retained
                 // recovery reservation is released only by the Program after new progress.
                 if (!instance_.program->has_context_transaction() &&
-                    scheduler_.advance_service(!paused_.empty(), recovering)) {
+                    ((!recovering && scheduler_.settle_ended_turn(paused_)) || scheduler_.advance_service(!paused_.empty(), recovering))) {
                     for (const auto& request : slots_) {
                         if (request && request->sequence) {
                             instance_.program->release_units({&*request->sequence, 1});
@@ -3609,6 +3609,7 @@ private:
                     (void)try_admit_one(true);
                     executed |= progress_context_transaction(boundary);
                 }
+                scheduler_.offer_units();
                 reserve_resident_units();
                 bool admitted = false;
                 // Fresh requests wait while admitted ones contend (they keep their queue deadline);

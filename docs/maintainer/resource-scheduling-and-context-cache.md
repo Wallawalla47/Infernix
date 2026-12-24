@@ -237,6 +237,10 @@ takes a turn only to be restored: the turn ends once it is resident again, and f
 request comes short meanwhile, or a resident is paused for the restore, it is an ordinary turn. Computing the cut prompt
 is new work and no recovery: the resume permit ends with the first unit past the source it bound.
 
+When a turn's owner ends, its pages and lane are free: the first admitted request that is paused, or was short of its unit in the
+last cycle, takes the turn. With none, the pressure ends at once and fresh requests are admitted again
+(`Scheduler::settle_ended_turn`).
+
 A shortage that passes with work another resident is running opens no turn (`ResourceReservation::passing`): on
 Qwen3.8-Flash-Next the frames a layer walk borrowed come back at the end of its span, a few calls later, and the KV pool can
 then grow for a decoding request's next page. The unit waits for that; pausing the walked prompt would compute its span again.

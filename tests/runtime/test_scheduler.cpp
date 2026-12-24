@@ -321,6 +321,54 @@ void test_recovery_cost_does_not_lengthen_a_turn() {
     require(scheduler.advance_service(true, false), "recovery cost leaked into another turn");
 }
 
+// The owner of a turn ends: what it held is free. A paused request is restored next, before a resident that is short of nothing,
+// and with none paused the pressure is over at once, not after the next request's quantum of service.
+void test_ended_owner_ends_the_pressure() {
+    const std::vector<std::shared_ptr<Request>> none;
+    {
+        Scheduler scheduler;
+        auto a = request(1), b = request(2), c = request(3);
+        for (const auto& r : {a, b, c}) { admit(scheduler, r); }
+        scheduler.require_progress(a->id);
+        scheduler.finished(a->id);
+        require(scheduler.settle_ended_turn(none) && !scheduler.progress_owner(), "pressure outlived the request that was short");
+        require(!scheduler.settle_ended_turn(none), "an ended turn was settled twice");
+    }
+    {
+        Scheduler scheduler;
+        auto a = request(1), b = request(2), c = request(3);
+        for (const auto& r : {a, b, c}) { admit(scheduler, r); }
+        scheduler.require_progress(a->id);
+        const std::vector<std::shared_ptr<Request>> paused{c};
+        require(!scheduler.settle_ended_turn(paused), "a running owner lost its turn");
+        scheduler.finished(a->id);
+        require(scheduler.settle_ended_turn(paused) && scheduler.progress_owner() == c->id, "a paused request waited behind one short of nothing");
+        scheduler.served(c->id, Scheduler::service_quantum_ns - 1);
+        require(!scheduler.advance_service(false, false), "the paused request's turn lost its quantum");
+    }
+    {
+        Scheduler scheduler;
+        auto a = request(1), b = request(2), c = request(3);
+        for (const auto& r : {a, b, c}) { admit(scheduler, r); }
+        scheduler.require_progress(a->id);
+        scheduler.require_progress(b->id); // b came short during a's turn, and had its unit in the next cycle
+        scheduler.offer_units();
+        scheduler.finished(a->id);
+        require(scheduler.settle_ended_turn(none) && !scheduler.progress_owner(), "a shortage that had passed kept the pressure up");
+    }
+    {
+        Scheduler scheduler;
+        auto a = request(1), b = request(2), c = request(3), d = request(4);
+        for (const auto& r : {a, b, c, d}) { admit(scheduler, r); }
+        scheduler.require_progress(a->id);
+        scheduler.offer_units();
+        scheduler.require_progress(c->id); // c is short of its unit, d is paused, b has all it needs
+        scheduler.finished(a->id);
+        const std::vector<std::shared_ptr<Request>> paused{d};
+        require(scheduler.settle_ended_turn(paused) && scheduler.progress_owner() == c->id, "a request that is short lost the turn to a later one");
+    }
+}
+
 // A model's own restart (--dynamic-ablation cut the prompt) pauses its lane with nothing short. Its turn ends with its
 // restore: it held fresh admission until the restarted request had 30 seconds of service.
 void test_a_restart_holds_no_quantum_of_service() {
@@ -915,6 +963,7 @@ int main() {
         test_pressure_handoff_and_fair_service();
         test_a_restart_holds_no_quantum_of_service();
         test_recovery_cost_does_not_lengthen_a_turn();
+        test_ended_owner_ends_the_pressure();
         test_bounded_service_under_continuous_contention();
         test_prefill_order();
         test_blocked_owner_leaves_the_prefill_permit();
