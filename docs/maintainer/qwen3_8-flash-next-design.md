@@ -8333,7 +8333,8 @@ change at merge time.
 
 - **Snapshot** (`core/host_memory`): `host_memory_snapshot()` reads total and available physical
   memory, available commit (Windows `ullAvailPageFile`; Linux MemAvailable plus free swap) and the
-  process's private bytes; on Linux available memory is lowered to the cgroup v2 limit.
+  process's private bytes; on Linux available memory is lowered to what the cgroup v2 limits leave,
+  the file cache the kernel would drop counted as free, as in MemAvailable.
   `reserve_process_working_set` sets the hard minimum working set.
 - **Pin room** (2026-10-11). Windows WDDM counts every CUDA pin of a process, `cudaHostAlloc` and
   `cudaHostRegister` alike, in the adapter's NON_LOCAL segment, and pins fail just past its

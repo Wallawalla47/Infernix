@@ -1314,6 +1314,24 @@ void test_ram_monitor() {
         require(cgroup_memory_headroom(mount.string(), "/system.slice/infernix.service") == std::optional<std::uint64_t>(500),
                 "a tighter ancestor's headroom was not applied");
         require(!cgroup_memory_headroom(mount.string(), "/").has_value(), "an unlimited root gave a headroom");
+        // A model downloaded in the container: its pages are charged to the cgroup until the limit makes the kernel drop
+        // them, so they are room, but for those not yet written. tmpfs, shared and mlocked memory stays in use: it is in
+        // "file", "shmem" and "unevictable", not on the two file lists.
+        const auto headroom_with = [&](const char* text) {
+            std::ofstream(mount / "system.slice" / "infernix.service" / "memory.stat") << text;
+            return cgroup_memory_headroom(mount.string(), "/system.slice/infernix.service");
+        };
+        write("system.slice", "max", "110000");
+        write("system.slice/infernix.service", "110000", "76000");
+        const auto downloaded = headroom_with("anon 3000\nfile 72000\nshmem 2000\nfile_mapped 900\nfile_dirty 400\n"
+                                              "file_writeback 100\ninactive_anon 1500\nactive_anon 3500\ninactive_file 60000\n"
+                                              "active_file 9000\nunevictable 1000\nworkingset_refault_file 7\n");
+        require(downloaded == std::optional<std::uint64_t>(110000 - (76000 - (69000 - 500))),
+                "the file cache the kernel would drop was counted as memory in use");
+        require(headroom_with("inactive_file 300\nactive_file 100\nfile_dirty 500\n") == std::optional<std::uint64_t>(34000),
+                "files not yet written were counted as room");
+        require(headroom_with("inactive_file 90000\nactive_file 0\n") == std::optional<std::uint64_t>(110000),
+                "more cache than the cgroup is charged for gave more room than its limit");
         std::filesystem::remove_all(mount);
     }
 }

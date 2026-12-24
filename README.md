@@ -714,7 +714,9 @@ docker build --build-arg INFERNIX_BUILD_ID="$(git describe --always --tags --dir
 docker run --rm --gpus device=0 -v /models:/models -p 8080:8080 infernix infernix-serve /models/<artifact>.infernix --host 0.0.0.0 --port 8080
 ```
 
-Podman takes the same commands, with `--device nvidia.com/gpu=0` in place of `--gpus device=0`.
+Podman takes the same commands, with `--device nvidia.com/gpu=0` in place of `--gpus device=0`. A `--memory` limit
+bounds the RAM Infernix plans with; files the container has read or downloaded count as free, as the kernel drops
+them when the memory is needed.
 
 ## Documentation
 
