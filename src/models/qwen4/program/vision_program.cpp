@@ -124,7 +124,9 @@ std::optional<BindingReservation> ProgramImpl::vision_lend(Lane& lane, std::uint
             vision_window_held_ = true;
             return std::nullopt;
         }
-        BindingReservation wait; // no pages short: the Engine waits while the holder runs
+        // No pages short: a fresh request waits while the holder runs; for a resumed one, which holds the turn, no other
+        // lane runs, so the Engine pauses a resident (reclaim_cache: the cache has nothing to give).
+        BindingReservation wait{.reclaim_cache = false};
         if (need <= vision_lend_capacity() && vision_window_held_) { return wait; }
         wait.capacity_possible = false;
         wait.refusal           = std::make_exception_ptr(RequestError(
@@ -152,7 +154,9 @@ std::optional<BindingReservation> ProgramImpl::vision_lend(Lane& lane, std::uint
         v.lease = residency_->lend(need, device_.stream, writers);
         return std::nullopt;
     }
-    BindingReservation out; // no pages short: the Engine waits while other lanes run
+    // No pages short: a fresh request waits while other lanes run. A resumed one holds the turn, in which no other lane
+    // runs and gives its frames back, so the Engine pauses a resident for it (reclaim_cache: the cache has nothing to give).
+    BindingReservation out{.reclaim_cache = false};
     for (std::uint32_t i = 0; i < options_.max_concurrency; ++i) {
         if (i != index && lanes_[i].phase != Phase::Free) { return out; }
     }
