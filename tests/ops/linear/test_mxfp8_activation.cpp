@@ -6,6 +6,7 @@
 #include "infernix/ops/mxfp8_activation.h"
 #include "infernix/ops/mxfp8_product.h"
 #include "ops/linear/linear_test_common.h"
+#include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -191,10 +193,53 @@ void products(int k, bool expert, int spread = 0) {
     }
     std::printf("PASS MX product K=%d rows=%d expert=%d spread=%d\n", k, rows, expert, spread);
 }
+// The rounding in place gives the CPU's values bit for bit: groups at every scale, zeros and subnormals, both signs, ties, peaks around
+// 448 of a scale, and groups with an Inf or NaN, which stay. Rounded values round to themselves.
+void rounding(int k, int tokens) {
+    std::mt19937 random(77 + k);
+    std::vector<std::uint16_t> x(static_cast<std::size_t>(k) * tokens);
+    for (std::size_t g = 0; g < x.size(); g += 32) {
+        const unsigned top = random() % 255, spread = 1 + random() % 24;
+        for (int i = 0; i < 32; ++i) {
+            const unsigned exponent = top > random() % spread ? top - random() % std::min(top + 1, spread) : 0;
+            x[g + i] = static_cast<std::uint16_t>((random() & 1U) << 15 | exponent << 7 | random() % 128);
+        }
+        const auto pick = random() % 40;
+        if (pick == 0) { std::fill_n(x.begin() + static_cast<std::ptrdiff_t>(g), 32, static_cast<std::uint16_t>(random() % 2 ? 0x8000 : 0)); }
+        if (pick == 1) { x[g + random() % 32] = 0x7f80; }
+        if (pick == 2) { x[g + random() % 32] = 0xffc0; }
+        if (pick >= 3 && pick < 10) { x[g + random() % 32] = static_cast<std::uint16_t>(top << 7 | (95 + random() % 3)); }
+        if (pick == 10) { for (int i = 0; i < 32; ++i) { x[g + i] = static_cast<std::uint16_t>((random() & 1U) << 15 | random() % (9 * 128)); } }
+    }
+    std::vector<std::uint16_t> want(x.size());
+    for (int c = 0; c < tokens; ++c) {
+        ops::offloaded_moe::mxfp8_round(x.data() + static_cast<std::size_t>(c) * k, k, want.data() + static_cast<std::size_t>(c) * k);
+    }
+    auto device = t::to_device(x);
+    Tensor values(device.p, DType::BF16, {k, tokens});
+    for (int pass = 0; pass < 2; ++pass) {
+        ops::mxfp8_round(values, nullptr);
+        t::cuda_synchronize();
+        const auto got = t::from_device<std::uint16_t>(device.p, x.size());
+        const auto at  = static_cast<std::size_t>(std::mismatch(got.begin(), got.end(), want.begin()).first - got.begin());
+        if (at != got.size()) {
+            unsigned peak = 0;
+            for (std::size_t i = at / 32 * 32; i < at / 32 * 32 + 32; ++i) { peak = std::max(peak, x[i] & 0x7fffU); }
+            char line[160];
+            std::snprintf(line, sizeof(line), "%s: %04x in a group with peak %04x gives %04x, the CPU %04x",
+                          pass == 0 ? "MXFP8 rounding" : "rounded values again", x[at], peak, got[at], want[at]);
+            throw std::runtime_error(line);
+        }
+    }
+    if (want == x) { throw std::runtime_error("the rounding's inputs need none"); }
+    std::printf("PASS MXFP8 rounding K=%d T=%d\n", k, tokens);
+}
 } // namespace
 
 INFERNIX_OP_TEST(mxfp8_activation) {
     if (t::cuda_unavailable()) { return 77; }
+    rounding(768, 4096);
+    rounding(4096, 640);
     for (int k : {3072, 4096, 12288}) {
         for (int spread : {0, 13, 14}) { products(k, false, spread); }
     }

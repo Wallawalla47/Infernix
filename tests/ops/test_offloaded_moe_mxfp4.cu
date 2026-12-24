@@ -30,6 +30,7 @@
 
 #include "ops/op_family.h"
 #include "core/decode_graph.h"
+#include "infernix/ops/mxfp8_activation.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "ops/common/canonical_math.h"
 #include "ops/miss_service_count.h"
@@ -326,7 +327,7 @@ std::vector<double> linear(const Plain& m, const std::vector<double>& x) {
     return y;
 }
 
-enum class Input { Mxfp8, Mxfp4, Bf16 };
+enum class Input { Mxfp8, Mxfp4, Bf16, Mxfp8Exact }; // Mxfp8Exact: MXFP8 inputs and exact sums (MoeGgmlBank::mxfp8_inputs)
 
 std::vector<double> expert(const Plain& up, const Plain& down, const std::uint16_t* input, Input kind) {
     const bool a4 = kind == Input::Mxfp4;
@@ -345,7 +346,8 @@ std::vector<double> expert(const Plain& up, const Plain& down, const std::uint16
 // Returns the last call's output bits.
 std::vector<std::uint16_t> test_bank(const Bank& bank, const std::uint16_t* table, Input kind, bool raised = false) {
     const bool a4 = kind == Input::Mxfp4;
-    const std::string name = a4 ? "MXFP4 x MXFP4" : kind == Input::Bf16 ? "MXFP4 x BF16" : "MXFP4 x MXFP8";
+    const bool exact8 = kind == Input::Mxfp8Exact;
+    const std::string name = a4 ? "MXFP4 x MXFP4" : kind == Input::Bf16 ? "MXFP4 x BF16" : exact8 ? "MXFP4 x MXFP8, exact sums" : "MXFP4 x MXFP8";
     constexpr auto shape = moe::kMistral5Shape;
     constexpr int H = 768, K = 10, E = 12, period = 17;
     const auto bytes = moe::mxfp4_record_bytes(shape);
@@ -403,9 +405,9 @@ std::vector<std::uint16_t> test_bank(const Bank& bank, const std::uint16_t* tabl
                                 .staging_base = static_cast<std::uint8_t*>(staging.p), .staging_slots = 3};
     source.shape = shape;
     source.activation = a4 ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16;
-    source.wide_a16 = a4 ? moe::WideA16::kExact : kind == Input::Bf16 ? moe::WideA16::kBf16 : moe::WideA16::kA8;
+    source.wide_a16 = a4 || exact8 ? moe::WideA16::kExact : kind == Input::Bf16 ? moe::WideA16::kBf16 : moe::WideA16::kA8;
     source.ggml = {.gate_up_format = QType::MXFP4_E2M1_G32_E8M0, .down_format = QType::MXFP4_E2M1_G32_E8M0,
-                   .record_bytes = bytes, .relu2 = table, .tall_down = raised};
+                   .record_bytes = bytes, .relu2 = table, .mxfp8_inputs = exact8, .tall_down = raised};
     cudaStream_t stream;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "MX stream");
     std::vector<std::uint16_t> gold;
@@ -416,7 +418,8 @@ std::vector<std::uint16_t> test_bank(const Bank& bank, const std::uint16_t* tabl
                                            : test::ReductionCriterion{0.04, 1.0 / 256, 0.06};
     double worst = 0, peak = 0;
     bool mutated = false;
-    for (int count : {1, 2, 7, 8, 9, 16, 17, 65, 256, 257, 513}) {
+    for (int count : {1, 2, 7, 8, 9, 16, 17, 65, 127, 256, 257, 513}) {
+        if (exact8 && count > 127) { break; } // its widest call
         const int entries = count * K, jobs = std::min(entries, E);
         std::vector<int> ids(entries);
         std::vector<std::uint16_t> input(count * H);
@@ -437,6 +440,7 @@ std::vector<std::uint16_t> test_bank(const Bank& bank, const std::uint16_t* tabl
         test::GuardedDeviceBuffer out(2ULL * H * entries);
         Tensor in(x.p, DType::BF16, {H, count}), y(out.data(), DType::BF16, {H, entries});
         auto call = [&](const ops::MoeExpertSource& src) {
+            if (exact8) { ops::mxfp8_round(in, stream); } // the caller's part; rounded values round to themselves
             ops::moe_experts(in, dispatch, src, K, jobs, work.data(), y, stream);
         };
         ops::moe_dispatch(routes, E, dispatch, nullptr, stream);
@@ -449,7 +453,7 @@ std::vector<std::uint16_t> test_bank(const Bank& bank, const std::uint16_t* tabl
             moe::MissRequest dummy{};
             invalid.cpu.request = &dummy;
             // The MXFP8 route takes CPU misses, but not over a channel without its buffers; the others take none.
-            const bool served = kind == Input::Mxfp8;
+            const bool served = kind == Input::Mxfp8 || exact8;
             if (served) { invalid.cpu.max_jobs = invalid.cpu.max_columns = 1; }
             bool rejected = false;
             try { call(invalid); } catch (const std::invalid_argument&) { rejected = true; }
@@ -501,9 +505,9 @@ std::vector<std::uint16_t> test_bank(const Bank& bank, const std::uint16_t* tabl
         };
         within_limits(bits, label);
         // Misses the CPU takes (MissRequest::a8). Such a job has no record: its place in the workspace keeps the fill below, which is no
-        // address, so a pass that follows it faults. The CPU rounds x and h as the GPU does and sums exactly: the same limits, not the
-        // same bits.
-        if (kind == Input::Mxfp8 && count <= 16) {
+        // address, so a pass that follows it faults. The CPU rounds x and h as the GPU does and sums exactly: the same bits where the GPU
+        // does that too, the same limits where it does not.
+        if ((kind == Input::Mxfp8 || exact8) && count <= 16) {
             const auto route = label + ", CPU-served misses";
             PinnedHostBuffer host(records.size());
             std::memcpy(host.data(), records.data(), records.size());
@@ -520,7 +524,9 @@ std::vector<std::uint16_t> test_bank(const Bank& bank, const std::uint16_t* tabl
             call(shared);
             test::cuda_synchronize(stream);
             check(test::served_experts_past(service, served) > served, route + ": it served none");
-            within_limits(test::from_device<std::uint16_t>(out.data(), H * entries), route);
+            const auto shared_bits = test::from_device<std::uint16_t>(out.data(), H * entries);
+            within_limits(shared_bits, route);
+            check(!exact8 || shared_bits == bits, route + ": other bits than the GPU's");
             check(!work.verify_guards(route) && !out.verify_guards(route), route + " guards");
         }
     }
@@ -1146,7 +1152,9 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4) {
         }
         lossless_bank();
         const Bank bank = make_bank(80, rng);
-        for (const auto kind : {mx_test::Input::Mxfp8, mx_test::Input::Mxfp4}) { (void)mx_test::test_bank(bank, d_relu2, kind); }
+        for (const auto kind : {mx_test::Input::Mxfp8, mx_test::Input::Mxfp8Exact, mx_test::Input::Mxfp4}) {
+            (void)mx_test::test_bank(bank, d_relu2, kind);
+        }
         const auto stored = mx_test::test_bank(bank, d_relu2, mx_test::Input::Bf16);
         check(mx_test::test_bank(bank, d_relu2, mx_test::Input::Bf16, true) == stored,
               "the BF16 route's bits differ over tall down matrices");

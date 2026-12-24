@@ -26,6 +26,9 @@ struct TrunkWorkspace {
 // verification always take the exact A16 route.
 enum class PromptExperts : std::uint8_t { A16, Bf16, A4 };
 
+// The widest call whose missing experts the CPU may take, prompts of 16-bit experts aside.
+inline constexpr int kCpuSharedColumns = 64;
+
 struct TrunkCall {
     std::span<GdpState> recurrent;
     std::span<SparseMqaCache> attention;

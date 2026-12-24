@@ -2328,7 +2328,7 @@ bool latent_front_admits(const Weight& router, const Weight& down, const MoeExpe
     const bool q8     = down.qtype == QType::Q8_G32_FP16 && down.layout == QuantLayout::RowSplit && down.padded_shape[1] == kFrontInput;
     return columns > 0 && columns <= kFrontColumns && shapes && router.qtype == QType::BF16 && (down.qtype == QType::BF16 || q8) &&
            mxfp4_bank(source) && source.shape == moe::kMistral5Shape && source.activation == moe::ExpertActivation::kA16 &&
-           source.wide_a16 == moe::WideA16::kExact && source.route_columns == 0 && !fetch_served(source) &&
+           source.wide_a16 == moe::WideA16::kExact && !source.ggml.mxfp8_inputs && source.route_columns == 0 && !fetch_served(source) &&
            source.shared_record == nullptr && source.prefetched == nullptr;
 }
 
@@ -2518,6 +2518,10 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                 (mxfp4 && source.activation == moe::ExpertActivation::kA16 &&
                  (source.wide_a16 == moe::WideA16::kExact || source.wide_a16 == moe::WideA16::kBf16)),
             "experts: down matrices in the tall form take an MXFP4 bank's exact and BF16 routes");
+    require(!source.ggml.mxfp8_inputs ||
+                (mxfp4 && source.activation == moe::ExpertActivation::kA16 && source.wide_a16 == moe::WideA16::kExact &&
+                 !source.ggml.tall_down && x.ne[1] < 128),
+            "experts: inputs rounded to MXFP8 take an MXFP4 bank's exact route as stored, in calls of fewer than 128 columns");
     require(mxfp4 || moe::wide::shape_supported(source.shape, source.activation, source.wide_a16, ggml && !fp8, fp8),
             "experts: this expert geometry is registered for NVFP4 W4A16 banks on the exact, A4 residual, 8-bit and "
             "reference routes (and Qwen4-35B-A3B's for NVFP4 W4A4 banks off the lossless route and block-FP8 banks on the "

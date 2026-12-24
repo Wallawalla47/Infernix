@@ -792,16 +792,19 @@ void mxfp8_round(const std::uint16_t* v, int n, std::uint16_t* out) {
             std::copy_n(v + g, 32, out + g);
             continue;
         }
-        // 448 = 1.75 * 2^8: the scale's exponent word. Word zero flushes the group.
-        const int e = static_cast<int>(peak >> 7) - 8 + ((peak & 127U) > 96);
+        // 448 = 1.75 * 2^8: the scale's exponent word. Word zero flushes the group, and so do peaks that word one rounds to word zero's
+        // 448 (0x461 to 0x468): rounded values round to themselves.
+        const int e = peak <= 0x468U ? 0 : static_cast<int>(peak >> 7) - 8 + ((peak & 127U) > 96);
         for (int k = g; k < g + 32; ++k) {
             const unsigned sign = v[k] & 0x8000U, a = v[k] & 0x7FFFU;
             if (e <= 0) {
                 out[k] = static_cast<std::uint16_t>(sign);
                 continue;
             }
-            // E4M3 keeps 4 significant bits down to 2^-6 of the scale. Adding 1.5 * 2^52 quanta rounds to a quantum.
-            const int field = std::max({static_cast<int>(a >> 7), e - 6, 1});
+            // E4M3 keeps 4 significant bits down to 2^-6 of the scale. Adding 1.5 * 2^52 quanta rounds to a quantum. A subnormal's
+            // first bit lies below its exponent field, which matters under the least scales alone.
+            const int first = e < 7 && a < 128 ? std::bit_width(a) - 7 : static_cast<int>(a >> 7);
+            const int field = std::max(first, e - 6);
             const double step =
                 std::bit_cast<double>(static_cast<std::uint64_t>(field - 127 - 3 + 52 + 1023) << 52 | std::uint64_t{1} << 51);
             const double r = (static_cast<double>(std::bit_cast<float>(a << 16)) + step) - step;

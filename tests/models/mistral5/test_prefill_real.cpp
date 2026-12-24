@@ -259,9 +259,7 @@ void graph_test(const char* path, const char* corpus) {
         r.execution.requested_output_tokens = 31;
         r.execution.sampling.temperature = 0.0F;
         auto run = engine.generate(engine.prepare_tokens(std::vector<TokenId>(ids.begin(), ids.begin() + 2047)), r);
-        // Under --a8-activations a verified column need not compute as plain decoding's does, and drafts change the greedy text:
-        // there the graphs are compared with eager decoding of the same draft count alone.
-        if (expected.empty() || (opts.a8_activations && draft && !opts.use_cuda_graph)) { expected = run.generated_token_ids; }
+        if (expected.empty()) { expected = run.generated_token_ids; }
         if (expected.size() != 31 || run.generated_token_ids != expected) {
             throw std::runtime_error("graph or MTP changed the sparse continuation");
         }

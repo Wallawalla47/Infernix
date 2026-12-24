@@ -28,6 +28,7 @@ constexpr int kSpins = 1 << 19;
 // The widest prompt call the team shares. A prompt call of 30 to 1,500 columns misses hundreds of experts that few of its columns
 // read, 121 us each on the link, while the team, 43 us for one column and 127 for eight, sat idle.
 constexpr int kSharedPromptColumns = 1535;
+static_assert(kMaxVerifyColumns <= kCpuSharedColumns); // --a8-activations: the GPU sums as the CPU does up to there
 static_assert(kSharedPromptColumns <= moe::kMaxCpuCallColumns);
 
 // What a miss costs on either side. The team streams a one-column expert at the memory's speed when it runs alone; beside the

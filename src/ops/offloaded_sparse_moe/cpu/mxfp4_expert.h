@@ -36,9 +36,9 @@ void mxfp4_relu2_table(float clamp, std::uint16_t* table);
 
 // BF16 v[0..n) (n a multiple of 32) rounded to its MXFP8 codes' values (out may be v): per 32 elements one power-of-two
 // scale, the smallest under which no magnitude exceeds E4M3's 448, then the nearest E4M3 value, ties to
-// even (ops::mxfp8_activation with Mxfp8ZeroScale::FlushToZero). Every such value is a BF16 value, so a job on the
-// 8-bit activation route is the exact route over x and h rounded here. A group holding Inf or NaN is left as it is.
-// The GPU's tensor cores round their FP32 sums, these are exact: the two agree to that rounding, not bit for bit.
+// even (ops::mxfp8_round, bit for bit). Every such value is a BF16 value, so a job on the 8-bit activation route is the
+// exact route over x and h rounded here. A group holding Inf or NaN is left as it is. The GPU computes the same bits
+// with MoeGgmlBank::mxfp8_inputs; its tensor cores (WideA16::kA8) round their FP32 sums and agree to that rounding.
 void mxfp8_round(const std::uint16_t* v, int n, std::uint16_t* out);
 
 // Up rows [16 rg_begin, 16 rg_end) of a record (rg_end <= I / 16) through the clamped ReLU² (`relu2`, the bank's

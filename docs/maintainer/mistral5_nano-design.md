@@ -313,7 +313,9 @@ and the outputs their bits. The SSD tier, `--lossless`, `--reference` and the ap
 kernel before held 163 registers a thread and an SM ran one short block at a time.
 
 **Prompts.** By default the experts run on BF16 tensor cores over exactly widened weights (`mxfp4-bf16-prompt`). `--a8-activations` uses MXFP8
-inputs, and `--expert-a4-activations` 4-bit ones in prompts. Both are approximate options.
+inputs, and `--expert-a4-activations` 4-bit ones in prompts. Both are approximate options. In calls of up to 64 tokens, whose missing
+experts the CPU may take, `--a8-activations` rounds the inputs to MXFP8 and then sums exactly, on the GPU as on the CPU: a token's bits
+do not depend on where its experts are or on the draft beside it. Longer calls sum in FP32 on the tensor cores.
 
 ### 9.9 Dense projections, ReLU², head
 

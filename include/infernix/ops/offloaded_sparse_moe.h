@@ -290,7 +290,8 @@ struct MoeFetchChannel {
 /// For MXFP4, WideA16::kA8 selects MXFP8 activations at every width. Groups of 32 use
 /// mxfp8_activation with FlushToZero. Each matrix accumulates native scaled E4M3
 /// products in FP32 by ascending K32, rounding to BF16. Apply the routed clamped ReLU²
-/// table to the rounded up output before encoding h. No CPU channel on this route.
+/// table to the rounded up output before encoding h. The CPU rounds x and h alike and sums exactly,
+/// so its outputs agree within that rounding only: MoeGgmlBank::mxfp8_inputs gives both the same bits.
 /// ExpertActivation::kA4 (wide_a16 left at kExact) selects one MXFP4 activation
 /// per 32 values for x and h. Use the smallest power of two covering max(abs)/6,
 /// flush groups with exponent code zero, round E2M1 ties to even. Same BF16
@@ -310,6 +311,10 @@ struct MoeGgmlBank {
     // Optional on kLossless, which keeps full BF16 operands, rounds both linear outputs directly to BF16,
     // and uses correctly rounded FP32 tanh with a BF16 cast before the routed square.
     const std::uint16_t* relu2 = nullptr;
+    // An MXFP4 bank under --a8-activations in calls the CPU shares (fewer than 128 columns, WideA16::kExact, down matrices as
+    // stored): h is rounded to MXFP8's values (ops::mxfp8_round; the caller rounds x) and both matrices take the exact route, as the
+    // CPU's 8-bit jobs do. Placement and column count then change no bit.
+    bool mxfp8_inputs = false;
     // An MXFP4 bank whose records, frames and landings hold their down matrices in the load's tall form
     // (src/ops/offloaded_sparse_moe/mxfp4_tall.h): kExact and kBf16 calls of kA16 experts. The same outputs either way.
     bool tall_down = false;

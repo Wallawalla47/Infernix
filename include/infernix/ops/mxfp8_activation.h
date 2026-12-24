@@ -18,4 +18,9 @@ enum class Mxfp8ZeroScale { MinimumPower, FlushToZero };
 // K = 768, 3072, 4096 or 12288 and 1 <= T <= 2^20. No workspace.
 void mxfp8_activation(const Tensor& x, Tensor& codes, Tensor& exponents, Mxfp8ZeroScale zero, cudaStream_t stream);
 
+// In place, the values those codes stand for with FlushToZero, all of them BF16 values; groups whose peak lies within the first scale's
+// rounding of a flushed one (up to 2.8e-36) are flushed too, so that rounded values round to themselves. A group with an Inf or NaN
+// stays as it is. x: contiguous BF16 [K,T], K a multiple of 256, 8-byte aligned.
+void mxfp8_round(Tensor& x, cudaStream_t stream);
+
 } // namespace infernix::ops

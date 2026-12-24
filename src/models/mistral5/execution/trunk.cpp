@@ -4,6 +4,7 @@
 #include "infernix/ops/cast.h"
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/l2_prefetch.h"
+#include "infernix/ops/mxfp8_activation.h"
 #include "infernix/ops/projection_fp32.h"
 #include "models/mistral5/execution/block.h"
 #include "models/mistral5/execution/projection.h"
@@ -36,7 +37,11 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
     if constexpr (run) { p.lora = adapter; }
     p.policy = prompt_mma ? ops::LinearPolicy::A16Only : kPolicy;
     const int entries = n * kTop, jobs = std::min(kExperts, entries);
+    // Under --a8-activations the CPU sums exactly what it rounded to MXFP8. In the calls it may share the GPU does as well: a token's
+    // bits then depend neither on where its experts are nor on the columns beside it.
+    const bool eight = layer.mxfp8_experts && !p.lossless, shared8 = eight && n <= kCpuSharedColumns;
     const auto arithmetic = p.lossless ? moe::WideA16::kLossless :
+                            shared8 ? moe::WideA16::kExact :
                             layer.mxfp8_experts ? moe::WideA16::kA8 :
                             prompt == PromptExperts::Bf16 ? moe::WideA16::kBf16 : moe::WideA16::kExact;
     const auto activation = prompt == PromptExperts::A4 ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16;
@@ -59,16 +64,25 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
             source.wide_a16 = arithmetic;
             if (p.lossless && layer.mxfp8_experts) { source.lossless_design = moe::LosslessExpertDesign::kMxfp8; }
             source.ggml = {.gate_up_format = bank.gate_up_format, .down_format = bank.down_format,
-                           .record_bytes = bank.record_bytes, .relu2 = table, .tall_down = bank.tall_refs != nullptr};
+                           .record_bytes = bank.record_bytes, .relu2 = table, .mxfp8_inputs = shared8,
+                           .tall_down = bank.tall_refs != nullptr};
             front = exchange && !p.lora && !p.lossless && !ahead && ops::latent_front_admits(p.router, p.down, source, n);
             if (!front) { latent_route(p, shortcut, routing, input, work, stream); }
+            if (shared8) { ops::mxfp8_round(input, stream); }
         } else {
             auto route = work.scope();
             (void)work.alloc_bytes(latent_workspace_bytes(p, n));
         }
         const auto dispatch = work.alloc_bytes(ops::moe_dispatch_bytes(kExperts, entries));
-        const auto scratch = work.alloc_bytes(ops::moe_experts_workspace_bytes(
-            moe::kMistral5Shape, jobs, entries, n, activation, arithmetic));
+        auto scratch_bytes = ops::moe_experts_workspace_bytes(moe::kMistral5Shape, jobs, entries, n, activation, arithmetic);
+        if constexpr (!run) {
+            if (eight && !shared8) { // a shorter call in this workspace takes the other route, which keeps more a column
+                constexpr int kEntries = kCpuSharedColumns * kTop;
+                scratch_bytes = std::max(scratch_bytes, ops::moe_experts_workspace_bytes(moe::kMistral5Shape, std::min(kExperts, kEntries), kEntries,
+                                                                                         kCpuSharedColumns, activation, moe::WideA16::kExact));
+            }
+        }
+        const auto scratch = work.alloc_bytes(scratch_bytes);
         if constexpr (run) {
             auto batch = ops::carve_moe_dispatch(dispatch.data, kExperts, entries);
             if (front) {

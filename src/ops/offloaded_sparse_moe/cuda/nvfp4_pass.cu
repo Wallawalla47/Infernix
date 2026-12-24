@@ -9,6 +9,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/four_over_six.cuh"
+#include "ops/linear/mxfp8/mxfp8_group.cuh"
 
 #include <cuda_fp8.h>
 
