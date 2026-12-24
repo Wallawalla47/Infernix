@@ -861,7 +861,8 @@ entries but `wide` read the first 4,096); without either it skips. The plain ent
   tokens are compared with each other and wider ones with each other, as the experts' arithmetic goes by the width.
 - `graphs` (`_GRAPHS`, `_K3`): captured graphs against eager decoding, plain and with one and three drafts: the same
   logits, tokens and accepted drafts. `a8`, `a4` and `blocked` (`_GRAPHS` with `_A8`, `_A4` or `_BLOCKED`) do so with one
-  draft under `--a8-activations`, `--expert-a4-activations` and `--kv-dtype fp8-blocked`.
+  draft under `--a8-activations`, `--expert-a4-activations` and `--kv-dtype fp8-blocked`. Under `a8` drafts change the
+  greedy tokens, so there plain and drafted decoding are not compared with each other.
 - `lent` (`_LENT`): two lanes whose prompt calls borrow memory from the expert cache, alone, together, beside a cancelled
   one and with loans refused, give the tokens of calls of 128.
 - `wide` (`_WIDE=1`; `0` for no draft, `_WIDE_MIXED8` for that weight set): calls of 4,096, 8,192 and 16,384 tokens give
