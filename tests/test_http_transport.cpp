@@ -326,6 +326,11 @@ int test_schema_number_precision() {
          "messages/0/content/0/tool/definition/input_schema/properties/x/minimum"},
         {R"({"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"x","strict":true,"input_schema":{"type":"object","properties":{"x":{"minimum":0.1}}}}}}]}]})",
          ""},
+        // A content block or an inline tool whose `type` is no string is no strict schema: the protocol's parser refuses it
+        // (a 400), so the check of the body's inexact numbers lets it pass.
+        {R"({"temperature":0.10000000000000001,"messages":[{"role":"user","content":[{"type":7,"text":"q"}]}]})", ""},
+        {R"({"temperature":0.10000000000000001,"messages":[{"role":"user","content":[{"type":null,"text":"q"}]}]})", ""},
+        {R"({"temperature":0.10000000000000001,"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":[]}}]}]})", ""},
         // DR-204: Chat executes `parameters`; an `input_schema` member beside it is not the schema that counts.
         {R"({"tools":[{"type":"function","function":{"name":"x","strict":true,"input_schema":{"minimum":0.10000000000000001},"parameters":{"type":"object","properties":{"x":{"minimum":0.1}}}}}]})",
          ""},
@@ -362,6 +367,8 @@ int test_schema_number_precision() {
                 check(!expected.empty() && error.error().code == "unsupported_json_schema" &&
                           error.error().param == expected,
                       "schema precision error lost its protocol location");
+        } catch (const std::exception&) {
+            failures += check(false, "the check of a body's inexact numbers failed on the body's form (a 500)");
         }
     }
     // 100,000 inexact numbers and as many scalars after them (~4 MB, audit 2026-11-17 SV-03): each later scalar used to

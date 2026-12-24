@@ -69,7 +69,10 @@ void validate_schema_number_input(const text::ParsedJsonNumbers& parsed) {
         }
     }
     // An Anthropic tool_addition that defines a tool inline (messages[i].content[j].tool.definition) is a strict
-    // schema the same way a tools entry is.
+    // schema the same way a tools entry is. A `type` that is no string is the protocol's parser to refuse.
+    const auto is_type = [](const RequestJson& object, const char* type) {
+        return object.is_object() && object.contains("type") && object["type"] == type;
+    };
     if (body.contains("messages") && body["messages"].is_array()) {
         const auto& messages = body["messages"];
         for (std::size_t i = 0; i < messages.size(); ++i) {
@@ -77,8 +80,7 @@ void validate_schema_number_input(const text::ParsedJsonNumbers& parsed) {
             const auto& content = messages[i]["content"];
             for (std::size_t j = 0; j < content.size(); ++j) {
                 const auto& block = content[j];
-                if (!block.is_object() || block.value("type", std::string()) != "tool_addition" || !block.contains("tool") ||
-                    !block["tool"].is_object() || block["tool"].value("type", std::string()) != "tool_definition" ||
+                if (!is_type(block, "tool_addition") || !block.contains("tool") || !is_type(block["tool"], "tool_definition") ||
                     !block["tool"].contains("definition") || !block["tool"]["definition"].is_object())
                     continue;
                 const auto& definition = block["tool"]["definition"];
@@ -133,7 +135,8 @@ void parse_json_output_format(const RequestJson& format, GenerationRequest& requ
             }))
             bad_request("schema name must contain 1..64 letters, digits, underscores or hyphens",
                         schema_param + ".name");
-        if (spec->contains("description") && !(*spec)["description"].is_string())
+        if (spec->contains("description") && !(*spec)["description"].is_null() &&
+            !(*spec)["description"].is_string())
             bad_request("schema description must be a string", schema_param + ".description");
         if (spec->contains("strict") && !(*spec)["strict"].is_null() &&
             !(*spec)["strict"].is_boolean())

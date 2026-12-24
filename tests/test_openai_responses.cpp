@@ -2558,6 +2558,10 @@ int test_constrained_decoding() {
     failures += check(response.body["text"]["format"] == schema_request.text_format &&
                           schema_request.prompt.generation.constraint_param == "text.format.schema",
                       "Responses format echo or source path lost");
+    Json described                             = body;
+    described["text"]["format"]["description"] = nullptr; // an unset optional member, serialized
+    const ApiError refused = api_error([&] { (void)parse_openai_responses_create_request(described, limits()); });
+    failures += check(refused.message == "no exception", "a null format description was refused: " + refused.message);
     body["tools"]       = Json::array({Json{{"type", "function"}, {"name", "lookup"}}});
     const auto combined = parse_openai_responses_create_request(body, limits()).prompt.generation;
     failures += check(combined.constraint && combined.uses_tools() &&

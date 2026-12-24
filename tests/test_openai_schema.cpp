@@ -375,6 +375,18 @@ int test_constrained_decoding_extensions() {
                       "JSON schema source/order or diagnostic location lost");
     failures += check(prompt(typed).options.response_format == infernix::OutputConstraint::json_schema(schema.dump()),
                       "JSON schema source/order lost in the prompt's response format");
+    // The format's optional members sent as null, as a client that serializes its unset fields does, are absent.
+    {
+        Json nulls = body;
+        nulls["response_format"]["json_schema"]["description"] = nullptr;
+        nulls["response_format"]["json_schema"]["strict"]      = nullptr;
+        const ApiError refused = api_error([&] { (void)parse(nulls); });
+        failures += check(refused.status == 0 && parse(nulls).generation.constraint == typed.constraint,
+                          "a JSON schema format's null description was refused: " + refused.message);
+        nulls["response_format"]["json_schema"]["description"] = 7;
+        failures += check(api_error([&] { (void)parse(nulls); }).param == "response_format.json_schema.description",
+                          "a JSON schema format's numeric description was accepted");
+    }
     body["tools"] = Json::array(
         {Json{{"type", "function"},
               {"function", {{"name", "lookup"}, {"parameters", {{"type", "object"}}}}}}});
