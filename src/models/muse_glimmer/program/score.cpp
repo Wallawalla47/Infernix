@@ -2,9 +2,10 @@
 // The head runs over a call's columns score_rows at a time; each tile's statistics stay on the device until the call's end.
 //
 // Windows often share a long beginning: one context before many continuations. A window's keys and values stay in place after it, so the
-// next one computes only what follows the tokens both have. The global layers' lie there by position. A ring holds the last window's
-// final positions alone: it still serves a cut close behind them. For any other cut the first window that shares its beginning saves the
-// rings there, and those that follow restore them. A column's bits depend on its own tokens, so the scores are a fresh window's.
+// next one computes only what follows the tokens both have. The global layers' lie there by position. A ring holds the last positions
+// written to it alone: it serves a cut whose whole sliding window is still among them. For any other cut the first window that shares its
+// beginning saves the rings there, and those that follow restore them. A column's bits depend on its own tokens, so the scores are a fresh
+// window's.
 
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/logits_validity.h"
@@ -27,6 +28,15 @@ constexpr int kVocab = static_cast<int>(kTargetVocabSize);
 constexpr std::uint32_t kSharedWindow = 1024; // the fewest tokens a copy of the rings must save
 
 [[nodiscard]] bool valid_token(TokenId token) noexcept { return token >= 0 && token < kVocab; }
+
+// The first position whose rows rings that held those from `oldest` on still hold once they were written up to `end`.
+[[nodiscard]] std::uint32_t oldest_after(std::uint32_t oldest, std::uint32_t end) noexcept {
+    return std::max(oldest, end - std::min(end, kTargetRingSlots));
+}
+// Whether rings that hold the rows from `oldest` on have all that position `cut` and those after it read.
+[[nodiscard]] bool rings_serve(std::uint32_t oldest, std::uint32_t cut) noexcept {
+    return oldest == 0 || oldest + (kTargetRingSlots - kRingSpareRows) <= cut;
+}
 
 // A call's statistics: `rows` values a column, I32 ids and FP32 log-probabilities.
 struct Columns {
@@ -100,10 +110,12 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
         shared = static_cast<std::uint32_t>(std::mismatch(tokens.begin(), tokens.begin() + most, last.tokens.begin()).first - tokens.begin());
     }
     if (scored_.saved > shared) { scored_.saved = 0; }
-    const bool in_place         = shared != 0 && last.processed - shared <= kRingSpareRows; // the rings still hold its window
+    const bool in_place         = shared != 0 && rings_serve(scored_.oldest, shared);
     const std::uint32_t resumed = in_place ? shared : scored_.saved;
+    const std::uint32_t oldest  = in_place ? scored_.oldest : resumed != 0 ? scored_.saved_oldest : 0;
     // Where this window saves the rings for the next: not where it leaves them good itself.
-    const std::uint32_t split = inputs - shared > kRingSpareRows && shared - scored_.saved >= kSharedWindow ? shared : 0;
+    const std::uint32_t split =
+        !rings_serve(oldest_after(oldest, inputs), shared) && shared - scored_.saved >= kSharedWindow ? shared : 0;
     if (resumed == 0) { last = {}; }
     const std::size_t held = last.pages.size(), needed = pages_through(inputs);
     Lane& l = lanes_.front();
@@ -135,7 +147,8 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
                 if (!scored_.rings) { scored_.rings.emplace(kRingLaneBytes); }
                 CUDA_CHECK(cudaMemcpyAsync(scored_.rings->data(), rings, kRingLaneBytes, cudaMemcpyDeviceToHost, device_.stream));
                 sync();
-                scored_.saved = split;
+                scored_.saved        = split;
+                scored_.saved_oldest = oldest_after(oldest, split);
             }
             if (at < begin) { // context only: no head
                 const std::uint32_t stop = at < split ? split : at < hidden_at ? hidden_at : begin;
@@ -210,8 +223,9 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
         scored_ = {};
         throw;
     }
-    l.active     = false;
-    scored_.lane = std::exchange(l, {});
+    l.active       = false;
+    scored_.lane   = std::exchange(l, {});
+    scored_.oldest = oldest_after(oldest, inputs);
     return r;
 }
 

@@ -259,7 +259,8 @@ int main(int argc, char** argv) {
                 };
                 const auto score = [&](const std::vector<TokenId>& ids, std::uint32_t scored) {
                     ScoreOptions wanted;
-                    wanted.logits_positions     = {0, scored - 1};
+                    wanted.logits_positions     = {0};
+                    if (scored > 1) { wanted.logits_positions.push_back(scored - 1); }
                     wanted.prompt_hidden_states = true;
                     wanted.top_k                = 4;
                     const auto began            = std::chrono::steady_clock::now();
@@ -306,6 +307,24 @@ int main(int argc, char** argv) {
                 (void)score(window(1, 40, 3), 4);
                 const double whole = score(cases.back().ids, cases.back().scored).second;
                 if (!(shared < 0.6 * whole)) { throw std::runtime_error("scoring computed a shared beginning again"); }
+                // Beginnings of one text, each window's own end the next one's cut: shorter by less than the rings' spare rows every
+                // time, longer again, past a snapshot, and all within the rings.
+                const auto text_of = window(kContext, 0, 1);
+                for (const std::vector<std::uint32_t>& lengths : {std::vector<std::uint32_t>{4096, 4033, 3970, 3907, 4029, 4096, 4033},
+                                                                  std::vector<std::uint32_t>{4096, 4033, 4032, 3969, 2500, 2440, 2380, 4096},
+                                                                  std::vector<std::uint32_t>{2112, 1500, 2050, 700, 2113, 2049, 1985}}) {
+                    const auto beginning = [&](std::uint32_t length) { return std::vector<TokenId>(text_of.begin(), text_of.begin() + length); };
+                    std::vector<ScoreResult> fresh;
+                    for (const std::uint32_t length : lengths) {
+                        (void)score(window(1, 40, 3), 4);
+                        fresh.push_back(score(beginning(length), 1).first);
+                    }
+                    (void)score(window(1, 40, 3), 4);
+                    for (std::size_t i = 0; i < lengths.size(); ++i) {
+                        equal(fresh[i], score(beginning(lengths[i]), 1).first,
+                              "window " + std::to_string(i) + " of beginnings from " + std::to_string(lengths[0]) + ", " + std::to_string(lengths[i]) + " tokens,");
+                    }
+                }
             }
         }
         std::vector<Request> plain = requests, uncopied = copying;

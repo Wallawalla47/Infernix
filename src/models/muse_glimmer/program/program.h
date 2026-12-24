@@ -425,7 +425,11 @@ private:
     // The last window a score computed: its keys and values stay in lane 0's pages and rings, for a window with the same beginning.
     struct ScoredWindow {
         Lane lane;
-        std::uint32_t saved = 0; // `rings` holds lane 0's after so many of its tokens; 0: nothing
+        // The first position whose sliding-window rows lane 0's rings still hold. Windows that go on from a cut leave it: the rows a
+        // longer window before them overwrote are lost to all of them.
+        std::uint32_t oldest = 0;
+        std::uint32_t saved  = 0; // `rings` holds lane 0's after so many of its tokens; 0: nothing
+        std::uint32_t saved_oldest = 0; // and `oldest` then
         std::optional<PinnedHostBuffer> rings;
     } scored_;
     std::uint64_t epoch_ = 0, serial_ = 0, pending_ = 0;
