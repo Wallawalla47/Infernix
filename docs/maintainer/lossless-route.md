@@ -512,7 +512,14 @@ with or without a drafter. The reasoning-loop guard acts at its own check, no lo
 other request keeps its bits. **Dynamic LoRA fixes, 2026-12-22 (FD-07, FD-09, FD-32, reproducible route of the Qwen3.5
 family and Qwen4):** a selected request's forced tokens run with the adapter, a restarted prompt keeps its images, and an
 adapter whose projections run other kernels than the unadapted model's is refused. The prefix cache's
-file records the route, so a lossless Engine never resumes another route's state.
+file records the route, so a lossless Engine never resumes another route's state. **Frontend fixes, 2026-12-24 (same rule):**
+again no kernel changed, only what a reply with tools may write. On the Qwen models a `<tool_call>` quoted in the value of a
+call that prose with a stray backtick precedes is text, and no longer opens a call of its own. On Muse Glimmer 1.5 a call cannot name a parameter twice. On Inkling 2 a strict
+tool's arguments come in the order in which the next prompt shows them, and a strict tool that refers to its own parameters
+gets their grammar. On the Qwen4 family a thinking-budget message longer than the prefill chunk runs in several calls. Every
+other request keeps its bits. **Request invariance on the Qwen4 family's reproducible route, the same day:** a prompt no
+longer leaves the blocks of its shorter last call in the prefix cache, whose bits could reach another request's reply, and
+a round copies at most seven tokens, as a longer one's bits depend on its length, which follows from timing.
 
 Attention's key ranges: a call with few CTAs (decode) splits each query's keys into ranges over more
 CTAs, a pass of partial maxima, a pass of partial int128 sums from the overall maximum, and a combine
