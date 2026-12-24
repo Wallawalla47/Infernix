@@ -472,7 +472,9 @@ Downloads run one repository at a time, each file in 64 MiB pieces over several 
 (**Settings → Downloads**), into `<file>.part`. Pausing, a dropped connection or a launcher restart
 resumes where it stopped (a piece counts as done once it is on the disk). A finished file is checked
 against Hugging Face's hash (an LFS file's SHA-256, else its git blob id) and renamed into place;
-the destination becomes a model folder and is scanned. A Hugging Face token (settings, `HF_TOKEN`, or the `huggingface-cli login` token file) is sent for gated repositories.
+the destination becomes a model folder and is scanned. A job that resumes checks the files it had
+already finished again (with **verify** on): one that changed meanwhile is left as it is and the job
+fails (an update fetches it again). A Hugging Face token (settings, `HF_TOKEN`, or the `huggingface-cli login` token file) is sent for gated repositories.
 A file's `.part` and its record belong to one job: a download of a file that another unfinished job (queued,
 running, paused or failed) already holds is refused, and cancelling a job never removes another job's partial files.
 

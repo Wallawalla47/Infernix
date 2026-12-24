@@ -434,6 +434,139 @@ void test_download_resume_and_commit() {
         downloads.shutdown();
     }
 
+    // A file an earlier run finished is held to its checksum again when the job resumes: it may have changed, at the same
+    // size, while the job was stopped. b.json is empty, so what is left of the job needs no transfer.
+    {
+        const std::string text = "12345678", other = "1234567X";
+        int round = 0;
+        // The job after it ran: a.bin finished as `file_state` with `content` on disk, b.json still to do.
+        const auto resume_finished = [&](const char* digest_key, const std::string& digest, const char* file_state,
+                                         const std::string& content, bool verify, const char* job_state) {
+            const fs::path target = dir / ("recheck-" + std::to_string(round++));
+            write_text(target / "a.bin", content);
+            Downloads::Hooks hooks;
+            hooks.verify     = [verify] { return verify; };
+            hooks.load_state = [&] {
+                Json job = job_json("job", target,
+                                    Json::array({Json{{"path", "a.bin"}, {"bytes", 8}, {"done", 8}, {"state", file_state},
+                                                      {digest_key, digest}},
+                                                 Json{{"path", "b.json"}, {"bytes", 0}, {"state", "paused"},
+                                                      {"git_blob", kEmptyBlob}}}),
+                                    false);
+                job["state"] = job_state;
+                return Json::array({job});
+            };
+            Downloads downloads(hooks);
+            if (std::string(job_state) != "running") { downloads.resume("job"); }
+            const auto until = std::chrono::steady_clock::now() + 20s;
+            Json job;
+            do {
+                std::this_thread::sleep_for(10ms);
+                job = downloads.list().at(0);
+            } while (job.value("state", "") != "done" && job.value("state", "") != "failed" &&
+                     std::chrono::steady_clock::now() < until);
+            downloads.shutdown();
+            check(slurp(target / "a.bin") == content, "the check of a finished file leaves its bytes alone");
+            check(fs::exists(target / "b.json") == (job.value("state", "") == "done"),
+                  "the rest of the job is fetched only when the finished file passes");
+            return job;
+        };
+        for (const auto& [key, digest] : {std::pair<const char*, std::string>{"sha256", sha256_hex(text)},
+                                          std::pair<const char*, std::string>{"git_blob", git_blob_id(text)}}) {
+            for (const char* state : {"done", "skipped"}) {
+                const Json changed = resume_finished(key, digest, state, other, true, "failed");
+                check(changed.value("state", "") == "failed" && changed["files"][0].value("state", "") == "failed" &&
+                          changed.value("error", Json("")).dump().find("checksum mismatch") != std::string::npos,
+                      "a finished file that changed while the job was stopped fails it");
+                const Json same = resume_finished(key, digest, state, text, true, "paused");
+                check(same.value("state", "") == "done" && same["files"][0].value("state", "") == state,
+                      "an unchanged finished file passes and keeps what it was");
+            }
+        }
+        check(resume_finished("sha256", sha256_hex(text), "done", other, false, "paused").value("state", "") == "done",
+              "with verification off a finished file is not hashed");
+        check(resume_finished("sha256", sha256_hex(text), "done", other, true, "running").value("state", "") == "failed",
+              "a job the launcher stopped in the middle checks its finished files too");
+    }
+
+    // An update whose installed file changed since it was finished fetches it again (its chunks are all on disk here).
+    {
+        const fs::path target = dir / "recheck-update";
+        write_text(target / "a.bin", "1234567X");
+        write_text(target / "a.bin.part", "12345678");
+        write_text(target / "a.bin.part.json",
+                   Json{{"size", 8}, {"chunk", 64ull << 20}, {"revision", "main"}, {"done", Json::array({0})}}.dump());
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            return Json::array({job_json("job", target,
+                                         Json::array({Json{{"path", "a.bin"}, {"bytes", 8}, {"done", 8}, {"state", "done"},
+                                                           {"sha256", sha256_hex("12345678")}}}),
+                                         true)});
+        };
+        Downloads downloads(hooks);
+        downloads.resume("job");
+        check(wait_state(downloads, "job", "done") && slurp(target / "a.bin") == "12345678",
+              "an update installs a changed file anew");
+        downloads.shutdown();
+    }
+
+    // A pause during that check stops the job; resumed, it checks again and finishes.
+    {
+        const fs::path target = dir / "recheck-pause";
+        write_text(target / "a.bin", "12345678");
+        std::atomic<Downloads*> self{nullptr};
+        std::atomic<bool> paused{false};
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            return Json::array({job_json("job", target,
+                                         Json::array({Json{{"path", "a.bin"}, {"bytes", 8}, {"done", 8}, {"state", "done"},
+                                                           {"sha256", sha256_hex("12345678")}}}),
+                                         false)});
+        };
+        hooks.changed = [&](const Json& jobs) {
+            for (const Json& job : jobs) {
+                if (job.value("state", "") == "verifying" && self.load() != nullptr && !paused.exchange(true)) {
+                    self.load()->pause("job");
+                }
+            }
+        };
+        Downloads downloads(hooks);
+        self.store(&downloads);
+        downloads.resume("job");
+        const bool stopped = wait_state(downloads, "job", "paused");
+        check(stopped && downloads.list().at(0)["files"][0].value("state", "") == "done",
+              "a pause during the check pauses the job and leaves the file finished");
+        downloads.resume("job");
+        check(wait_state(downloads, "job", "done"), "...and a resume finishes it");
+        downloads.shutdown();
+    }
+
+    // The launcher stopping in the middle of a job does not leave it done: it continues at the next start.
+    {
+        const fs::path target = dir / "shutdown";
+        std::atomic<bool> transferring{false};
+        Json saved;
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            Json job     = job_json("job", target,
+                                    Json::array({Json{{"path", "b.json"}, {"bytes", 0}, {"git_blob", kEmptyBlob}}}), false);
+            job["state"] = "queued";
+            return Json::array({job});
+        };
+        hooks.save_state = [&](const Json& jobs) { saved = jobs; };
+        hooks.token      = [&] {
+            transferring = true;
+            std::this_thread::sleep_for(500ms); // shutdown() interrupts meanwhile
+            return std::string();
+        };
+        Downloads downloads(hooks);
+        const auto until = std::chrono::steady_clock::now() + 20s;
+        while (!transferring && std::chrono::steady_clock::now() < until) { std::this_thread::sleep_for(10ms); }
+        downloads.shutdown();
+        check(transferring && saved.is_array() && saved.size() == 1 && saved[0].value("state", "") == "running",
+              "a job interrupted by the launcher stopping stays unfinished");
+    }
+
     // DR-811: a malformed row of the saved queue does not end the launcher; the others keep.
     {
         Downloads::Hooks hooks;

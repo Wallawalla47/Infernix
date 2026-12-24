@@ -723,12 +723,19 @@ void Downloads::run_job(DownloadJob& job) {
         }
         if (failed && hooks_.failed) { hooks_.failed(job.repo, message); }
     };
-    // A file's bytes against the Hub's checksum (the job says `verifying` meanwhile).
+    // Whether a file has a checksum to be held to: the Hub gave one and verification is on.
+    const auto verifies = [&](const DownloadFile& file) {
+        return (file.sha256 || file.git_blob) && (!hooks_.verify || hooks_.verify());
+    };
+    // A file's bytes against the Hub's checksum (the job says `verifying` meanwhile). A finished file keeps its `done`
+    // or `skipped`: a launcher that dies during the check saves it as what it was, and the next run checks it again.
     enum class Check { Match, Mismatch, Unreadable, Interrupted };
     const auto check_digest = [&](DownloadFile& file, const std::filesystem::path& path) {
+        bool finished_file = false;
         {
             std::lock_guard lock(mutex_);
-            file.state = "verifying";
+            finished_file = file.state == "done" || file.state == "skipped";
+            if (!finished_file) { file.state = "verifying"; }
             // Only from running: a pause or cancel set since the last interrupt check stays (it stops this job).
             if (job.state == "running") { job.state = "verifying"; }
         }
@@ -738,7 +745,7 @@ void Downloads::run_job(DownloadJob& job) {
         const std::string& expected = file.sha256 ? *file.sha256 : *file.git_blob;
         if (interrupt_) {
             std::lock_guard lock(mutex_);
-            file.state = "paused";
+            if (!finished_file) { file.state = "paused"; }
             return Check::Interrupted;
         }
         {
@@ -754,9 +761,13 @@ void Downloads::run_job(DownloadJob& job) {
         fail(nullptr, "cannot create " + path_utf8(job.target_dir) + ": " + error_text(error));
         return;
     }
+    // Set when a pause, a cancel or the launcher stopping leaves files unvisited: the job is then not done, even where
+    // its state still says running (the launcher stopping does not change it).
+    bool stopped = false;
     for (const auto& file_ptr : job.files) {
         DownloadFile& file = *file_ptr;
         bool resumed_staged = false;
+        bool finished_before = false; // done or skipped in an earlier run of this job, and still there
         {
             std::lock_guard lock(mutex_); // resume() rewrites a paused or failed file's state
             if (file.state == "done" || file.state == "skipped") {
@@ -766,10 +777,11 @@ void Downloads::run_job(DownloadJob& job) {
                 const std::filesystem::path installed = job.target_dir / utf8_path(file.path);
                 if (std::filesystem::is_regular_file(installed, present_error) &&
                     std::filesystem::file_size(installed, present_error) == file.bytes && !present_error) {
-                    continue;
+                    finished_before = true;
+                } else {
+                    file.state = "queued";
+                    file.done  = 0;
                 }
-                file.state = "queued";
-                file.done  = 0;
             }
             if (file.state == "staged") {
                 // Staged by an earlier run of this update (it was paused or failed, or the launcher restarted): kept
@@ -786,8 +798,37 @@ void Downloads::run_job(DownloadJob& job) {
                 }
             }
         }
-        if (interrupt_) { break; }
+        if (interrupt_) {
+            stopped = true;
+            break;
+        }
         const std::filesystem::path final_path = job.target_dir / utf8_path(file.path);
+        if (finished_before) {
+            // It sat on disk while the job was stopped, where its bytes can change without its size: held to the
+            // checksum again, under the verification setting of now, before this job may end done.
+            if (!verifies(file)) { continue; }
+            const Check check = check_digest(file, final_path);
+            if (check == Check::Interrupted) {
+                stopped = true;
+                break;
+            }
+            if (check == Check::Match) { continue; }
+            // An update replaces what is installed, so it fetches the file again below. A plain download does not.
+            if (!job.replace) {
+                {
+                    std::lock_guard lock(mutex_);
+                    file.done = 0;
+                }
+                fail(&file, check == Check::Mismatch
+                                ? path_utf8(final_path) + " changed after this download finished it (checksum mismatch) "
+                                  "and is left as it is: move it away and resume to download it again"
+                                : "cannot read " + path_utf8(final_path) + " to check it again");
+                return;
+            }
+            std::lock_guard lock(mutex_);
+            file.state = "queued";
+            file.done  = 0;
+        }
         std::filesystem::create_directories(final_path.parent_path(), error);
         std::error_code size_error;
         if (!job.replace && std::filesystem::is_regular_file(final_path, size_error) &&
@@ -795,9 +836,12 @@ void Downloads::run_job(DownloadJob& job) {
             // The size alone does not make it the revision's file (another revision's weights can be as large): it is
             // checked like a download when the Hub gave a checksum, else taken as it is.
             bool same = true;
-            if ((file.sha256 || file.git_blob) && (!hooks_.verify || hooks_.verify())) {
+            if (verifies(file)) {
                 const Check check = check_digest(file, final_path);
-                if (check == Check::Interrupted) { break; }
+                if (check == Check::Interrupted) {
+                    stopped = true;
+                    break;
+                }
                 same = check == Check::Match;
             }
             if (same) {
@@ -827,6 +871,7 @@ void Downloads::run_job(DownloadJob& job) {
             if (interrupt_) {
                 std::lock_guard lock(mutex_);
                 file.state = "paused";
+                stopped    = true;
                 break;
             }
         }
@@ -836,9 +881,12 @@ void Downloads::run_job(DownloadJob& job) {
         }
         const PartPaths partial     = part_paths(final_path);
         const std::filesystem::path& part = partial.part;
-        if ((file.sha256 || file.git_blob) && (!hooks_.verify || hooks_.verify())) {
+        if (verifies(file)) {
             const Check check = check_digest(file, part);
-            if (check == Check::Interrupted) { break; }
+            if (check == Check::Interrupted) {
+                stopped = true;
+                break;
+            }
             if (check != Check::Match) {
                 remove_partial(final_path);
                 file.done = 0;
@@ -882,7 +930,8 @@ void Downloads::run_job(DownloadJob& job) {
         bool staged = false;
         {
             std::lock_guard lock(mutex_);
-            staged = job.state == "running" && std::all_of(job.files.begin(), job.files.end(), [](const auto& file) {
+            staged = !stopped && job.state == "running" &&
+                     std::all_of(job.files.begin(), job.files.end(), [](const auto& file) {
                          return file->state == "staged" || file->state == "done" || file->state == "skipped";
                      });
             // The decision and the mark are one step: a cancel or pause before it stops the job, one after it is too late.
@@ -918,7 +967,7 @@ void Downloads::run_job(DownloadJob& job) {
     {
         std::lock_guard lock(mutex_);
         job.committing = false;
-        if (job.state == "running") {
+        if (job.state == "running" && !stopped) {
             job.state       = "done";
             job.finished_at = now_ms();
             job.finish_seq  = ++finish_counter_;
