@@ -298,6 +298,8 @@ public:
                std::span<const std::uint8_t> live = {});
     void settle(cudaStream_t compute);
     void drop_deferred() noexcept { deferred_.pending = false; }
+    // After a failed round, with the device idle (ExpertResidency::abandon_round).
+    void abandon_round() noexcept { residency_->abandon_round(); }
     // A prefill or forced call's update (after its synchronization): `promotions` per layer, the call
     // advancing `tokens` positions; `live` (one flag per column, empty: every column) as defer's.
     void after_call(cudaStream_t compute, std::int32_t columns, std::uint32_t tokens, std::size_t promotions,

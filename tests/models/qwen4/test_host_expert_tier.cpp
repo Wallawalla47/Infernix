@@ -297,6 +297,53 @@ void test_loan_record_table(const ExpertStore& store) {
     cudaStreamDestroy(stream);
 }
 
+// A layer walk's span opens the tier's round, lends its stream RAM slots and pins the records it copies. When the prompt
+// is cancelled no round follows that would end it: the residency closes it, and the RAM tier can then be resized.
+void test_abandoned_walk(const ExpertStore& store) {
+    namespace offload = infernix::runtime::expert_offload;
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) { throw std::runtime_error("abandoned: stream"); }
+    {
+        auto o     = options();
+        o.stream   = 4;
+        o.allocate = [](std::size_t bytes) -> void* {
+            void* p = nullptr;
+            return cudaHostAlloc(&p, bytes, cudaHostAllocDefault) == cudaSuccess ? p : nullptr;
+        };
+        o.release = [](void* p) { cudaFreeHost(p); };
+        HostExpertTier tier(store, o);
+        std::vector<std::uint32_t> ranked(kKeys - 1);
+        for (std::uint32_t k = 0; k < ranked.size(); ++k) { ranked[k] = k; }
+        const std::uint32_t resident = tier.prefill(ranked);
+
+        const offload::ExpertLayout layout{.layers = kLayers, .experts = kExperts, .top_k = 8};
+        offload::ExpertResidency residency(layout, std::vector<const std::uint8_t*>(kLayers, nullptr), kRecord, 1, 0);
+        residency.attach_tier(&tier);
+        auto vram = infernix::open_vram_budget_source(0);
+        (void)residency.resize(20, stream, *vram);
+
+        residency.before_round(stream, false, false, 4);
+        const std::int32_t read = tier.stream_read(kKeys - 2);
+        check(tier.round_open() && tier.stream_slots() == 4 && read >= 0 && tier.stream_wait(read) != nullptr,
+              "abandoned: the span has a round open and four lent slots, and reads into one");
+        tier.stream_pin(0);
+        tier.stream_release(read); // the stream's end
+        cudaStreamSynchronize(stream);
+        residency.abandon_round();
+        check(!tier.round_open() && tier.stream_slots() == 0, "abandoned: the round is closed and the slots are back");
+        tier.controller().check();
+        check(tier.prefill(ranked) == 4 && resident == 50, "abandoned: the returned slots hold experts again");
+        residency.abandon_round(); // nothing open: nothing changes
+        check(!tier.round_open() && tier.stream_slots() == 0, "abandoned: a second call does nothing");
+
+        residency.before_round(stream);
+        check(tier.round_open(), "abandoned: the next round opens as usual");
+        tier.end_round();
+        cudaStreamSynchronize(stream);
+    }
+    cudaStreamDestroy(stream);
+}
+
 void test_fetch(const ExpertStore& store) {
     infernix::ops::offloaded_moe::FetchChannel channel;
     auto o  = options();
@@ -2493,6 +2540,7 @@ int main(int argc, char** argv) {
         test_round_ticket_recycled(store);
         if (argc > 1 && std::string_view(argv[1]) == "--fetch") {
             test_loan_record_table(store);
+            test_abandoned_walk(store);
             test_fetch(store);
             test_fetch_stall_report(store);
             test_fetch_cancel_report(store);

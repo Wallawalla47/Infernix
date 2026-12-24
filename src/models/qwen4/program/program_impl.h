@@ -1356,6 +1356,8 @@ public:
     HostExpertTier* quiet_expert_tier() {
         if (!tier_ || !residency_ || in_transaction()) { return nullptr; }
         settle_deferred();
+        // A walk whose prompt needed no round after it (a reply of one token) leaves the slots its stream borrowed.
+        if (tier_->stream_slots() != 0 && !walk_.active && !tier_->round_open()) { residency_->abandon_round(); }
         if (tier_->round_open() || tier_->stream_slots() != 0 || residency_->loads_pending()) { return nullptr; }
         residency_->publish_promotions();
         return tier_.get();

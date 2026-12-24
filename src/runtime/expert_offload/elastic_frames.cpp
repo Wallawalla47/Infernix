@@ -79,6 +79,7 @@ void ElasticFrames::apply(cudaStream_t compute, bool idle) {
     if (!d.grow && !d.shrink) { return; } // a grow may keep the count: an uneven pool evened at more bytes
     const std::uint32_t before = frames_now_;
     const auto resized         = residency_.resize(d.frames, compute, vram_, growth_limit());
+    if (resized.lent) { return; } // nothing moved: the first boundary after the loan's return resizes, and says so
     if (resized.spilled != 0) { control_->note_spill(reading, pool_now_); }
     frames_now_              = resized.frames;
     pool_now_                = residency_.pool_bytes();

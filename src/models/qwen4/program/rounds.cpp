@@ -894,6 +894,7 @@ bool ProgramImpl::recover_after_failure() noexcept {
         std::fill(grammar_held_.begin(), grammar_held_.end(), nullptr); // recorded before a mask's upload, which may have failed
         device_.synchronize();
         clear_front_exchange();
+        if (residency_) { residency_->abandon_round(); }
         if (cpu_service_ && !cpu_service_->reset()) { return false; }
         if (prefix_) {
             prefix_->drain();

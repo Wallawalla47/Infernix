@@ -167,6 +167,7 @@ public:
         std::uint64_t spilled = 0;     // bytes of a chunk the driver placed in system memory (given back)
         bool refused          = false; // the device had no memory for the next chunk
         bool short_of_room    = false; // a grow stopped: free memory no longer left the next chunk (growth_room)
+        bool lent             = false; // a lease holds frames: nothing changed
         std::string spill_readings;    // with `spilled`: the readings that found it (SpillGuard::readings)
     };
     // Backs `frames` frames over the pools (every layer frames / layers; clamped to frame_limit());
@@ -353,6 +354,10 @@ public:
     // experts: a step's layers once per chunk of the span. The tier answers the device's fetch
     // requests only while its round is open.
     void tier_step(cudaStream_t compute);
+    // For a round or layer walk that will reach no after_round (a cancelled prompt, a failed round), the device idle and
+    // the expert stream ended: closes the tier's round and takes back what the stream pinned and borrowed, so the RAM tier
+    // can be resized before the next request.
+    void abandon_round() noexcept;
     // The tier's changed record addresses, written to the device on `compute` for the kernels after it.
     void upload_records(cudaStream_t compute);
     // The landing table and landed log, device I32 [layers][landing_stride(layout)].

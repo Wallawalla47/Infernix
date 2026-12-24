@@ -266,6 +266,7 @@ ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream
     for (const auto& pool : pools_) {
         if (pool.controller->loaned_frames() != 0) {
             out.frames = this->frames(); // a lease holds frames: the next boundary after its return resizes
+            out.lent   = true;
             return out;
         }
     }
@@ -727,6 +728,15 @@ void ExpertResidency::tier_step(cudaStream_t compute) {
     tier_->end_round();
     tier_->begin_round(0);
     upload_records(compute);
+}
+
+void ExpertResidency::abandon_round() noexcept {
+    if (tier_ == nullptr || resident_) { return; }
+    tier_->end_round();
+    try {
+        tier_->release_stream_pins();
+        tier_->return_stream();
+    } catch (...) {} // a slot still in use: the next round's boundary takes it back
 }
 
 void ExpertResidency::freeze(cudaStream_t compute) {

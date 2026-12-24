@@ -988,6 +988,7 @@ void ProgramImpl::walk_abandon() noexcept {
     } catch (...) {}
     // The walk's copies of layers it never reached are still landing in the ring: the ring goes back after them.
     expert_stream_->end(device_.stream);
+    residency_->abandon_round();
     walk_abandon_taps(walk_);
     walk_          = LayerWalk{};
     walk_prefetch_ = WalkPrefetch{};

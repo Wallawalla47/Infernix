@@ -2881,6 +2881,8 @@ private:
                 // resident for it, or failing every resident with a capacity error one cycle before the
                 // pages come back.
                 if (scheduler_.release_pending(slots_, max_concurrency_)) { break; }
+                // Likewise a shortage that ends with a unit another resident runs in these cycles.
+                if (result.passing) { break; }
                 // The cache cannot cover the unit. During a turn only its owner may take
                 // capacity from a resident; another row records contention and waits.
                 if (const auto turn = scheduler_.progress_owner(); turn && *turn != request->id) {

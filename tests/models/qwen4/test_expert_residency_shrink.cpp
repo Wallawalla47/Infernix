@@ -152,6 +152,18 @@ int main() {
             const auto none = r.shrink_bytes(0, stream, *vram);
             require(none.freed == 0 && none.frames == r.frames(), "a zero-byte shrink moved frames");
         }
+        // While a lease holds frames a resize changes nothing and says so, so that no caller reports one.
+        {
+            Cache c = stopped_grow(stream, *vram, 6);
+            ExpertResidency& r = *c.residency;
+            const std::uint32_t frames = r.frames();
+            const cudaStream_t writers[] = {stream};
+            auto lease = r.lend(8 * kMiB, stream, writers);
+            const auto refused = r.resize(frames / 2, stream, *vram);
+            require(refused.lent && refused.frames == frames && r.frames() == frames, "a resize beside a loan did not say it was refused");
+            r.give_back(lease, stream);
+            require(!r.resize(frames / 2, stream, *vram).lent && r.frames() < frames, "the resize after the loan's return did not run");
+        }
         // A KV growth paid from the frames stops at their floor, whole chunks counted, and a refused one gives back what it took.
         {
             namespace eo = infernix::runtime::expert_offload;

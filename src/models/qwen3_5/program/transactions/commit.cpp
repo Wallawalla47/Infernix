@@ -621,6 +621,7 @@ bool ProgramImpl::recover_after_failure() noexcept {
     bool failed_round = false;
     if (offload) {
         offload->drop_round();
+        offload->engine().abandon_round();
         failed_round = offload->engine().take_failed_round();
         if (!offload->engine().reset_cpu_service()) { return false; }
     }

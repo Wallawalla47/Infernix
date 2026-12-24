@@ -384,6 +384,9 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
         auto reservation = pool_->reserve(missing);
         if (!reservation) {
             out.shortage.main_kv_pages += std::max(1U, missing - std::min(missing, pool_->available_pages()));
+            // Another lane's layer walk holds the frames the pool would grow from; its span ends within a few calls.
+            out.passing = walk_.active && walk_.lane != index && kv_elastic_ != nullptr &&
+                          pool_->capacity_pages() - pool_->backed_pages() >= missing - std::min(missing, pool_->available_pages());
             return out;
         }
         std::vector<DeviceKVPageLease> grown;

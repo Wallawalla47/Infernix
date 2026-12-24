@@ -23,6 +23,9 @@ enum class ReserveMode : std::uint8_t { Reclaim, FreeOnly };
 struct ResourceReservation {
     bool reserved = false;
     ContextResourceUsage shortage;
+    // The shortage passes with work another resident is running now (a layer walk's loans of expert frames, returned at its
+    // span's end): the unit waits for that instead of taking a resident's place.
+    bool passing = false;
 
     explicit operator bool() const noexcept { return reserved; }
 };
