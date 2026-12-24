@@ -161,6 +161,7 @@ RULES: dict[str, Rule] = {
     "--seed": Rule(DROP, "requests are greedy"),
     "--greedy": Rule(DROP, "requests are greedy"),
     "--no-thinking": Rule(DROP, "every request sets thinking itself"),
+    "--reasoning-effort": Rule(DROP, "every request sets thinking itself"),
     "--preserve-thinking": Rule(DROP, _TRAFFIC),
     "--tolerant-tool-calls": Rule(DROP, _TRAFFIC),
     "--tool-parameter-names": Rule(DROP, _TRAFFIC),
