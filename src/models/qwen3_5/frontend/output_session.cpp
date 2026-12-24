@@ -74,12 +74,14 @@ struct DecoderState {
     // turn nested, as the decoder reads it (quoted_call_at, quoted_call_end), so its closer does not end the open
     // call. Closing lines a value spells without a token stay the forward reading: they end the call there (the
     // decoder tells them apart by what follows, which a stream has not seen). A `</think>` token inside a call is that
-    // call's text too, and stray framing outside one. Read when the turn may hold calls or the policy has stop
-    // strings (`calls` empty otherwise). `call_close` is the open call's closer (empty: none open), `call_tail` its
-    // last bytes, enough to see a closer split by tokens; `quoted_calls` the quoted calls open inside it,
-    // `quote_skip` the bytes left of a `<tool_call>` token inside it, and `quote_probe` the bytes after that token
-    // (format white space aside) while they may still begin a function opener.
+    // call's text too, and stray framing outside one; since a value may have quoted the closer that ended the call here,
+    // the decoder decides about one after it (preview_model). Read when the turn may hold calls or the policy has stop
+    // strings (`calls` empty otherwise). `called`: a call has opened; `call_close` is the open call's closer (empty: none
+    // open), `call_tail` its last bytes, enough to see a closer split by tokens; `quoted_calls` the quoted calls open
+    // inside it, `quote_skip` the bytes left of a `<tool_call>` token inside it, and `quote_probe` the bytes after that
+    // token (format white space aside) while they may still begin a function opener.
     std::optional<fi::CallMarkers> calls;
+    bool called = false;
     std::string_view call_close;
     std::string call_tail;
     std::uint32_t quoted_calls = 0;
@@ -106,6 +108,7 @@ std::size_t next_call_span(DecoderState& state, std::string_view content, std::s
             // The opening byte (the token's first, a bare marker's last) is the call's.
             state.call_close      = opened == fi::CallMarkers::Open::Token ? kToolCallClose : state.calls->bare_close();
             state.opened_by_token = opened == fi::CallMarkers::Open::Token;
+            state.called          = true;
             state.calls->enter_call();
             return open;
         }
@@ -688,14 +691,24 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         // quotes (an edit of a chat template), which the constrained route's masks read as the value's text too; so do
         // the masks of a constrained answer (a JSON string, a regex or a choice that holds it). A call inside a code
         // span still open may turn out to be one, so it keeps the token too (SpanCalls).
-        const bool in_call     = !impl_->preview_state.call_close.empty() ||
-                                 (impl_->preview_state.calls && impl_->preview_state.calls->span_calls().inside());
-        const bool stray_close = reasoning_close && !impl_->preview_state.in_reasoning && !impl_->preserve_special &&
-                                 !in_call && !impl_->constrained_content;
+        // After a call's closer the value may still go on, for it may have quoted that closer. On the constrained route
+        // everything from the first call on is the calls' (the masks take the token only as a value's text). On the free
+        // one only the parse at the output's end can tell, so the decoder gets the token as a hidden close.
+        const bool in_call      = !impl_->preview_state.call_close.empty() ||
+                                  (impl_->preview_state.called && impl_->tool_call_output.constrained()) ||
+                                  (impl_->preview_state.calls && impl_->preview_state.calls->span_calls().inside());
+        const bool stray_close  = reasoning_close && !impl_->preview_state.in_reasoning && !impl_->preserve_special &&
+                                  !in_call && !impl_->constrained_content;
+        const bool hidden_close = stray_close && impl_->withhold_tool_call && impl_->preview_state.called;
         const std::string_view bytes =
             stray_close || (!impl_->preserve_special && decoded.special) ? std::string_view{} : decoded.bytes;
-        feed_token(impl_->preview_state, framing, token == impl_->markers.tool_call, bytes, impl_->policy,
-                   impl_->preview_output, count, &match);
+        if (hidden_close) {
+            feed_content(impl_->preview_state, std::string_view(&fi::kHiddenClose, 1), std::string_view::npos,
+                         impl_->policy, impl_->preview_output, count, &match);
+        } else {
+            feed_token(impl_->preview_state, framing, token == impl_->markers.tool_call, bytes, impl_->policy,
+                       impl_->preview_output, count, &match);
+        }
 
         if (match.found) {
             impl_->preview_state = terminal_state(std::move(impl_->preview_state));

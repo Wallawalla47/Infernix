@@ -866,7 +866,8 @@ without a following line break, and `<tool_call>` opens a call only as the model
 token, on both the constrained and the unconstrained route and in the recovery from unclosed
 thinking. A `</think>` token after the reasoning has closed (or in a turn without reasoning) is
 stray framing and publishes nothing, so it never enters the history a client sends back (inside a tool
-call it is text of the call, such as a parameter value that quotes a chat template, and in an answer under an
+call it is text of the call, such as a parameter value that quotes a chat template, also after a
+`</tool_call>` that the value quotes, and in an answer under an
 output constraint it is text the constraint admitted, such as part of a JSON string); the CLI's raw
 output (`--raw-output`, preserved special tokens; the server has none) keeps its bytes. The same spellings written with ordinary text
 tokens (for example while the model discusses a chat template) stay text in their channel. The model writes the marker tokens when it

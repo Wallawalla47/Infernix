@@ -1,5 +1,6 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/qwen3_5/frontend/call_framing.h"
+#include "models/qwen3_5/frontend/reasoning_framing.h"
 #include "models/output_text.h"
 #include "text/json_input.h"
 
@@ -69,8 +70,9 @@ struct NormalizedParameter {
     std::string json_value;
 };
 
+// White space between a call's tags, a hidden close (kHiddenClose) included.
 constexpr bool is_format_whitespace(char byte) {
-    return byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n';
+    return byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n' || byte == kHiddenClose;
 }
 
 constexpr bool is_ascii_digit(char byte) { return byte >= '0' && byte <= '9'; }
@@ -1315,6 +1317,20 @@ private:
     bool unwrapped_           = false;
 };
 
+// A value's text with each hidden close in it (kHiddenClose) spelled as the `</think>` the value quotes.
+std::string spell_hidden_closes(std::string_view value) {
+    std::string text;
+    text.reserve(value.size() + kReasoningCloseMarker.size());
+    for (const char byte : value) {
+        if (byte == kHiddenClose) {
+            text += kReasoningCloseMarker;
+        } else {
+            text.push_back(byte);
+        }
+    }
+    return text;
+}
+
 GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract& contract,
                                           ToolCallParseDiagnostics& diagnostics) {
     const Contract::Tool* tool = find_tool_contract(contract, raw.name);
@@ -1323,7 +1339,13 @@ GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract
     for (const RawParameter& raw_parameter : raw.parameters) {
         const Contract::Parameter* parameter =
             tool == nullptr ? nullptr : find_parameter_contract(*tool, raw_parameter.name);
-        json += arguments.add(raw_parameter.name, parameter, normalize_parameter(raw_parameter.value, parameter),
+        std::string spelled;
+        std::string_view value = raw_parameter.value;
+        if (value.find(kHiddenClose) != std::string_view::npos) {
+            spelled = spell_hidden_closes(value);
+            value   = spelled;
+        }
+        json += arguments.add(raw_parameter.name, parameter, normalize_parameter(value, parameter),
                               raw.parameters.size() == 1);
     }
     json.push_back('}');
@@ -2232,6 +2254,7 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
         // The parser reports the held bytes before the accepted structured region, which are the
         // bytes after an earlier quoted marker that this decoder has not published yet.
         std::string content = std::move(parsed.content);
+        std::erase(content, kHiddenClose);
         (void)markers_.take_held();
         tool_region_.clear();
         return Terminal{.content     = std::move(content),
@@ -2241,6 +2264,7 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
 
     std::string tail = markers_.take_held();
     tail += tool_region_;
+    std::erase(tail, kHiddenClose);
     tail.erase(0, std::min(continuation_withheld_bytes_, tail.size()));
     continuation_withheld_bytes_ = 0;
     tool_region_.clear();

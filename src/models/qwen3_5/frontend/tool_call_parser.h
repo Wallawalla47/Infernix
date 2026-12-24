@@ -18,6 +18,12 @@ namespace infernix::models::qwen3_5::frontend {
 // The call opener the model writes as its own added token.
 inline constexpr std::string_view kToolCallOpen = "<tool_call>";
 
+// Stands in the generated text for a `</think>` token that the answer does not show, where only the reader of the calls
+// can tell what it is: inside a call's value the value quotes it, anywhere else it is stray framing. No text holds this
+// byte (UTF-8, which the output session decodes to, never uses it). The reader takes it for white space between a call's
+// tags, spells it inside a value, and publishes nothing for it anywhere else.
+inline constexpr char kHiddenClose = '\xFE';
+
 // Generated text and the byte offsets, ascending, at which the model's `<tool_call>` token starts
 // in it. Only those openers start a call: the same spelling from ordinary text tokens is text.
 struct GeneratedText {

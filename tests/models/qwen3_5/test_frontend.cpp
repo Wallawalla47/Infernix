@@ -3577,6 +3577,68 @@ int test_reasoning_close_inside_a_call(const Frontend& frontend) {
     return failures;
 }
 
+// A value can quote the closer of a call before it quotes the close token (a chat template holds both), so a close token
+// after a `</tool_call>` is the value's text while the call goes on: right after that closer too, and where the closer ends
+// quoted closing lines. Where the call did end there, the token is stray framing: on the free route the call still runs
+// when nothing follows it, further calls included, and text after it comes back without the token.
+int test_reasoning_close_after_a_quoted_closer(const Frontend& frontend) {
+    infernix::PromptInput input;
+    input.options.enable_thinking = false;
+    input.messages.push_back({.role  = infernix::ChatRole::User,
+                              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}})");
+    const auto prompt           = frontend.prepare(std::move(input));
+    const infernix::TokenId eos = frontend.default_stop_policy().token_ids.front();
+    // The markers as the model's own tokens.
+    const auto tokens = [&](std::string_view text) {
+        std::vector<infernix::TokenId> ids = fixture_tokenizer().encode(text);
+        ids.push_back(eos);
+        return ids;
+    };
+    const auto call = [](std::string_view value) {
+        return "<tool_call>\n<function=write>\n<parameter=text>\n" + std::string(value) +
+               "\n</parameter>\n</function>\n</tool_call>";
+    };
+    const auto published = [](std::string_view value) {
+        return "write " + nlohmann::json{{"text", std::string(value)}}.dump();
+    };
+    const std::string closing_lines = "\n</parameter>\n</function>\n</tool_call>";
+    const std::vector<std::string> values{"a</tool_call>b</think>c", "a</tool_call></think>",
+                                          "a call ends with" + closing_lines + "\n\nand thinking with </think> here"};
+    int failures = 0;
+    for (const auto mode : {infernix::ToolConstraintMode::Basic, infernix::ToolConstraintMode::Automatic}) {
+        const auto make_session = [&] {
+            infernix::ToolChoice choice;
+            choice.constraints = mode;
+            return frontend.make_output_session(prompt, {}, {}, {}, {}, choice);
+        };
+        const bool constrained  = mode == infernix::ToolConstraintMode::Basic;
+        const std::string route = constrained ? " (constrained)" : " (free)";
+        for (const std::size_t round : {0U, 1U, 3U}) {
+            for (const std::string& value : values) {
+                const Published turn = publish_rounds(make_session, tokens("Go: " + call(value)), round);
+                failures += check(turn.content == "Go:" && turn.calls == std::vector<std::string>{published(value)},
+                                  ("a close token after a quoted </tool_call> was dropped" + route + ": " +
+                                   (turn.calls.empty() ? turn.content : turn.calls.front()))
+                                      .c_str());
+            }
+            // The constrained route's masks take no text after a call.
+            if (constrained) { continue; }
+            const Published ended = publish_rounds(make_session, tokens(call("a") + "</think>"), round);
+            failures += check(ended.content.empty() && ended.calls == std::vector<std::string>{published("a")},
+                              ("a stray close token after a call turned it into text: " + ended.content).c_str());
+            const Published two = publish_rounds(make_session, tokens(call("a") + "\n</think>\n\n" + call("b")), round);
+            failures += check(two.content.empty() && two.calls == std::vector<std::string>{published("a"), published("b")},
+                              ("a stray close token between two calls turned them into text: " + two.content).c_str());
+            const Published prose = publish_rounds(make_session, tokens(call("a") + " Done.</think> Next."), round);
+            failures += check(prose.content == call("a") + " Done. Next." && prose.calls.empty(),
+                              ("a stray close token in the text after a call was published: " + prose.content).c_str());
+        }
+    }
+    return failures;
+}
+
 // IC-D9: a constraint on the answer admits the close token as text, so it publishes as generated (it was dropped, and the
 // answer no longer met its constraint). With thinking, only the token that ends the reasoning is framing. A turn whose
 // grammar covers its tool calls only keeps the rule for free text.
@@ -6018,6 +6080,7 @@ int main() try {
     failures += test_stray_reasoning_close_is_dropped(frontend);
     failures += test_reasoning_close_in_a_constrained_answer(frontend);
     failures += test_reasoning_close_inside_a_call(frontend);
+    failures += test_reasoning_close_after_a_quoted_closer(frontend);
     failures += test_reasoning_close_resolves_at_terminal(frontend);
     failures += test_thinking_tokens_without_budget(frontend);
     failures += test_reasoning_ban(frontend);
