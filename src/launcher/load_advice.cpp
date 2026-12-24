@@ -177,14 +177,31 @@ std::optional<std::string> classify_load_failure(std::string_view error) {
     // infernix-serve binds its port exclusively and exits before loading when it cannot
     // ("cannot bind HOST:PORT: the port is in use ..." or a port Windows refuses).
     if (text.find("cannot bind ") != std::string::npos) { return std::string("port"); }
-    static const std::regex vram(
-        R"(automatic KV capacity requires|Engine runtime reservation requires|does not fit in device memory|cudaErrorMemoryAllocation|CUDA out of memory|\bVRAM\b|device memory)",
-        std::regex::icase);
+    // Each memory failure by its own words, not by the word VRAM or RAM: a refused option names it too ("Qwen3.5 applies
+    // --vram-headroom-mib only with --kv-capacity auto"). System memory first: a refused page lock ends in the driver's
+    // "out of memory" as well.
     static const std::regex ram(
-        R"(\bRAM\b|page-lock|pinned|host memory|bad_alloc|commit limit|paging file)", std::regex::icase);
-    if (std::regex_search(text, vram)) { return std::string("vram"); }
+        R"(asks for more Host RAM|needs RAM for at least|pinned expert slots|page-lock only|could (not )?be page-locked|)"
+        R"(page-locking [0-9.]+ GiB more|cudaHostRegister of|cudaMallocHost failed|VirtualAlloc of|mmap of|)"
+        R"(exceed available RAM|exceeds available host commit|the pinned weights and the Host tier need|)"
+        R"(of physical Host memory is available|bad_alloc|bad allocation|commit limit|paging file)",
+        std::regex::icase);
+    static const std::regex vram(
+        R"(KV (capacity|headroom) requires|runtime reservation requires|(does|do) not fit in (the free )?device memory|)"
+        R"(cudaErrorMemoryAllocation|out of (device )?memory|exceeds? available VRAM|exceeded startup VRAM|)"
+        R"(of VRAM is free|in the free VRAM|fits the free device memory|more than the planned memory|)"
+        R"(sysmem fallback|placed device memory in system RAM)",
+        std::regex::icase);
     if (std::regex_search(text, ram)) { return std::string("ram"); }
+    if (std::regex_search(text, vram)) { return std::string("vram"); }
     return std::nullopt;
+}
+
+std::string load_failure_text(std::string error, const std::vector<LogRecord>& records) {
+    for (const LogRecord& record : records) {
+        if (record.level != "warn") { error += "\n" + record.text; }
+    }
+    return error;
 }
 
 std::vector<LoadSuggestion> suggest_port_fixes(int port, bool fixed) {

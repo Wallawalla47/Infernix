@@ -1387,7 +1387,7 @@ void Launcher::on_instance_changed(const InstanceSnapshot& snapshot) {
         } else if (snapshot.incident) {
             handle_incident(snapshot);
         } else {
-            // The server's own words: its last warnings and errors while it loaded.
+            // The server's own words: its last errors while it loaded.
             const std::string detail = failure_detail(snapshot);
             if (const std::optional<std::string> kind = classify_load_failure(detail)) {
                 handle_load_failure(snapshot, *kind);
@@ -1402,9 +1402,7 @@ void Launcher::on_instance_changed(const InstanceSnapshot& snapshot) {
 }
 
 std::string Launcher::failure_detail(const InstanceSnapshot& snapshot) const {
-    std::string detail = snapshot.error.value_or("it stopped while loading");
-    for (const LogRecord& record : logs_.recent(snapshot.instance, 8, true)) { detail += "\n" + record.text; }
-    return detail;
+    return load_failure_text(snapshot.error.value_or("it stopped while loading"), logs_.recent(snapshot.instance, 8, true));
 }
 
 bool Launcher::port_retry_due(const InstanceSnapshot& snapshot) const {

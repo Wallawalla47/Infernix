@@ -1548,6 +1548,52 @@ void test_load_advice() {
     check(classify_load_failure("SSD tier: the OS let Infernix page-lock only 512 MiB") == "ram", "pinning is RAM");
     check(classify_load_failure("the SSD expert tier needs RAM for at least 4096 experts") == "ram", "the SSD tier is RAM");
     check(!classify_load_failure("startup failed | cannot open the artifact"), "other failures are not resource ones");
+    // The memory failures' own words, of each family's start.
+    for (const char* error : {"requested Engine runtime reservation requires 9000000000 bytes, but only 8000000000 bytes are available after weights",
+                              "Qwen3.8-Flash-Next does not fit in device memory: 9000 MiB free; weights 9500 MiB",
+                              "the model's dense weights (21000 MiB) do not fit in the free device memory (20000 MiB) beside the 1024 MiB VRAM headroom",
+                              "--max-context auto: no context fits beside the weights in the free VRAM",
+                              "Inkling 2: the KV pool (262144 tokens, 9000 MiB), the lanes' state and the workspaces need 12000 MiB with the display "
+                              "headroom beside the weights, and 9000 MiB of VRAM is free: lower --max-context or --kv-capacity",
+                              "Mistral 5 execution exceeds available VRAM", "Mistral 5 SSD expert tables exceed available VRAM",
+                              "Muse Glimmer 1.5: no context fits the free device memory", "CUDA Graph instantiation: out of device memory",
+                              "cudaMalloc of 1048576 bytes failed: cudaErrorMemoryAllocation: out of memory",
+                              "512 MiB of the model's dense weights were placed in shared system memory by the driver's sysmem fallback: free VRAM "
+                              "and start again"}) {
+        check(classify_load_failure(error) == "vram", (std::string("a VRAM failure: ") + error).c_str());
+    }
+    for (const char* error : {"--expert-ram-mib 70000 asks for more Host RAM than is free or pinnable now",
+                              "pinned weights need 45.10 GiB, later pins 0.00 GiB and a 4.00 GiB reserve (--ram-free-mib), but only 40.00 GiB of "
+                              "physical Host memory is available",
+                              "Mistral 5 weights and host context exceed available RAM", "Mistral 5 execution exceeds available host commit",
+                              "Mistral 5 SSD tier needs at least 96 pinned expert slots including staging",
+                              "the pinned weights could not be page-locked (cudaHostRegister of 9000000000 bytes failed: out of memory)",
+                              "page-locking a Host buffer: page-locking 40.00 GiB more would pass this process's limit",
+                              "std::bad_alloc", "bad allocation"}) {
+        check(classify_load_failure(error) == "ram", (std::string("a RAM failure: ") + error).c_str());
+    }
+    // A refusal that names a memory option is none.
+    for (const char* error : {"Qwen3.5 applies --vram-headroom-mib only with --kv-capacity auto",
+                              "the SSD tier needs a Host tier: --host-context-mib must be positive", "--ram-free-mib is out of range",
+                              "--ram-resize must be auto or off", "infernix-serve failed to start: unknown argument: --vram"}) {
+        check(!classify_load_failure(error), (std::string("not a memory failure: ") + error).c_str());
+    }
+    // Nor is a failure after a warning about memory: the errors say why a start ended.
+    const auto record = [](const char* level, const char* text) {
+        LogRecord out;
+        out.level = level;
+        out.text  = text;
+        return out;
+    };
+    const std::vector<LogRecord> records = {
+        record("warn", "running under WSL2: --ram-free-mib (4096 MiB) and --ram-resize are measured inside the Linux VM, not on the Windows "
+                       "host, which cannot reclaim the RAM the engine page-locks"),
+        record("warn", "CUDA Graph instantiation: out of device memory at startup; retrying with 1024 MiB more VRAM headroom"),
+        record("critical", "server failed during startup | cannot read the chat template missing.jinja")};
+    check(!classify_load_failure(load_failure_text("infernix-serve failed to start: " + records.back().text, records)),
+          "an earlier warning about memory does not make a memory failure");
+    check(classify_load_failure(load_failure_text("it stopped while loading", {record("error", "out of device memory")})) == "vram",
+          "an earlier error does");
     // infernix-serve's refusal of a port another program holds (it binds exclusively).
     check(classify_load_failure("infernix-serve failed to start: cannot bind 127.0.0.1:61000: the port is in use "
                                 "(another server, an earlier infernix-serve say, holds it): stop it or choose "
