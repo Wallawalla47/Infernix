@@ -99,14 +99,20 @@ int main() {
         const auto prepared = v::prepare_rgb_image(image);
         require(prepared.layout.patch_rows() == 4 && prepared.patches.size() == 4 * v::kFrameElements &&
                 prepared.expansion == "<|image_start|><|patch|><|image_end|>", "RGB-to-image-patch route mismatch");
-        rejects<std::length_error>([&] { (void)v::prepare_rgb_image(image, {.max_patch_bytes = 1}); },
+        rejects<std::length_error>([&] { (void)v::prepare_rgb_image(image, {.max_patch_bytes = prepared.patches.size() - 1}); },
                                    "missing image patch budget");
+        require(v::prepare_rgb_image(image, {.max_patch_bytes = prepared.patches.size()}).patches == prepared.patches,
+                "an image needs more than its own bytes");
         const auto samples = v::sample_video(1);
         const std::array video{&image, &image};
         const auto pp = v::prepare_sampled_video(video, samples);
         require(pp.layout.grid_t == 1 && pp.layout.patch_rows() == 16 && pp.patches.size() == 16 * v::kPatchElements &&
                 pp.expansion == "<|vid_start|>Time: 0.0s<|video|><|vid_end|>",
                 "1-frame video route did not duplicate correctly");
+        rejects<std::length_error>([&] { (void)v::prepare_sampled_video(video, samples, {.max_patch_bytes = pp.patches.size() - 1}); },
+                                   "missing video patch budget");
+        require(v::prepare_sampled_video(video, samples, {.max_patch_bytes = pp.patches.size()}).patches == pp.patches,
+                "a video needs more than its own bytes");
         auto with_pts = samples;
         with_pts.timestamps[1] = 0.5;
         rejects<std::invalid_argument>([&] { (void)v::prepare_sampled_video(video, with_pts); },

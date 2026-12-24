@@ -9,9 +9,7 @@ namespace infernix::models::muse_glimmer::vision {
 namespace {
 
 void check_patch_budget(const Layout& layout, std::size_t budget) {
-    if (layout.patch_rows() > budget / kPatchElements) { // both frames: what the device holds
-        throw std::length_error("Muse CPU patch tensor exceeds its intermediate budget");
-    }
+    if (layout.packed_bytes() > budget) { throw std::length_error("Muse CPU patch tensor exceeds its intermediate budget"); }
 }
 
 struct FrameRef {
