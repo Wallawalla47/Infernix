@@ -330,7 +330,7 @@ def load_resources(
     rewrites Qwen tokenizer resources to the forms the Qwen frontend requires; other families (Inkling2Loop) keep
     their resources byte for byte. ``required_stop_token``: a token the generation config must stop at (Inkling's
     end-of-sampling control). ``video_processor_class``: the processor_class the video preprocessor config must
-    name (Qwen4's, which selects its frame wrapper in the frontend)."""
+    name (the Qwen4 family's, which selects the frame wrapper in the frontend: ``qwen4.video_processor_class``)."""
     overrides = {} if overrides is None else dict(overrides)
     roles = {"text": TEXT_RESOURCES + tuple(r for r in OPTIONAL_TEXT_RESOURCES if r in overrides)}
     if vision_config is not None:

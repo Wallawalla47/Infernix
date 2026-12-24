@@ -476,7 +476,7 @@ def build_model(
         base.root,
         vocab_size=config["vocab_size"],
         vision_config=records["vision"]["config"] if "vision" in selected else None,
-        video_processor_class="Qwen4VLProcessor",
+        video_processor_class=qwen4.video_processor_class(config),
         overrides=resource_overrides,
     )
     check_vocabulary(store.metadata, resources, config["vocab_size"], store.path)

@@ -6,10 +6,12 @@ layout supplies the tokenizer resources from tokenizer-compat/."""
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tools.convert import qwen4, qwen4_gguf
 from tools.convert.methods import cast_direct, grouped_absmax, grouped_mse, nvfp4_mse
 from tools.convert.model import Parameter
 from tools.convert.official_recipes import (
@@ -165,6 +167,54 @@ def test_a_root_tokenizer_keeps_the_root_resources(tmp_path) -> None:
     _write_compat(tmp_path)
     (tmp_path / "tokenizer.json").write_text("{}", encoding="utf-8")
     assert qwen4_resource_overrides(tmp_path, None) == {}
+
+
+class _Asked(Exception):
+    """Ends a build at its resources."""
+
+
+def _asked_video_processor(monkeypatch, module, build) -> str:
+    """The processor_class a build with vision asks its checkpoint's video_preprocessor_config.json for."""
+    asked = []
+
+    def load_resources(root, *, video_processor_class, **_):
+        asked.append(video_processor_class)
+        raise _Asked
+
+    monkeypatch.setattr(module, "vision_config", lambda base, text: {})
+    monkeypatch.setattr(module, "load_resources", load_resources)
+    with pytest.raises(_Asked):
+        build()
+    return asked[0]
+
+
+@pytest.mark.parametrize(
+    ("architecture", "processor"),
+    # As the releases' own files name it: Qwen3.8-Flash-Next's processor is the Qwen3-VL one.
+    [("Qwen4ExpForCausalLM", "Qwen3VLProcessor"), ("Qwen4MoeForCausalLM", "Qwen4VLProcessor")],
+)
+def test_a_vision_conversion_asks_for_its_own_checkpoints_video_processor(monkeypatch, tmp_path, architecture, processor):
+    config = {"architectures": [architecture], "ple_layer_ids": [1], "vocab_size": 2}
+    monkeypatch.setattr(qwen4, "text_config", lambda base, mtp: dict(config))
+    monkeypatch.setattr(qwen4, "_check_ngram_buffers", lambda *_: 100)
+    monkeypatch.setattr(qwen4, "NgramTable", lambda *_: SimpleNamespace(
+        volume_format="fp8_e4m3fn", nvfp4=False, width=160, row_bytes=160))
+    base = SimpleNamespace(root=tmp_path, config={})
+    assert _asked_video_processor(
+        monkeypatch, qwen4, lambda: qwen4.build_model(base, components=("text", "vision"))) == processor
+
+
+def test_a_gguf_vision_import_asks_for_flash_nexts_video_processor(monkeypatch, tmp_path):
+    config = {"architectures": ["Qwen4ExpForCausalLM"], "vocab_size": 2, "ple_embed_dim": 160, "ngram_size": 2,
+              "heads_per_ngram": 1}
+    monkeypatch.setattr(qwen4, "text_config", lambda base, mtp: dict(config))
+    monkeypatch.setattr(qwen4_gguf, "_metadata_checks", lambda *_: None)
+    monkeypatch.setattr(qwen4_gguf, "_mmproj_checks", lambda *_: None)
+    table = SimpleNamespace(ggml_type=8, row_elems=160, rows=100, row_bytes=170)
+    store = SimpleNamespace(path=tmp_path / "x.gguf", metadata={}, tensor=lambda name: table)
+    base = SimpleNamespace(root=tmp_path, config={})
+    assert _asked_video_processor(monkeypatch, qwen4_gguf, lambda: qwen4_gguf.build_model(
+        base, store, components=("text", "vision"), mmproj=object())) == "Qwen3VLProcessor"
 
 
 def _qwen4_35b_config() -> dict:
