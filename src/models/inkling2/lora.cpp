@@ -31,12 +31,13 @@ constexpr const char* kAdapted =
     "Infernix adapts Inkling 2's attention projections (self_attn.q_proj.linear, k_proj.linear, v_proj.linear, "
     "relative_position_bias.linear, sink_proj, o_proj.gate_proj, o_proj.linear), the full-attention layers' dynamic "
     "convolution taps (k_proj.sconv.weight_proj, v_proj.sconv.weight_proj) and the loop's message gates "
-    "({q,k,v,mlp}_message_gate.down_proj, forget_gate_proj, message_gate_proj)";
+    "({q,k,v,mlp}_message_gate.down_proj, forget_gate_proj, message_gate_proj), the routed experts (mlp.experts) and the router (mlp.gate), "
+    "the output head and the token embedding";
 
 } // namespace
 
 LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text) {
-    auto adapter = std::make_shared<const artifact::PeftLoraAdapter>(path);
+    auto adapter = std::make_shared<const artifact::PeftLoraAdapter>(path, artifact::PeftParts{.experts = true, .embedding = true});
     LoraBinding binding;
     binding.layers.resize(text.num_hidden_layers);
     // PEFT's module paths: Inkling2LoopForConditionalGeneration's "model.language_model.layers.N", or
@@ -48,13 +49,18 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
     const std::uint64_t taps = static_cast<std::uint64_t>(text.kv_heads) * text.conv_kernel;
     std::uint32_t max_rank = 0;
     std::string max_rank_module;
+    std::optional<std::size_t> head;
     for (std::size_t index = 0; index < adapter->modules().size(); ++index) {
         const artifact::PeftLoraModule& m = adapter->modules()[index];
         std::smatch match;
+        if (TokenLora::names_head(m.module)) {
+            if (head) { refuse(*adapter, "it holds module '" + m.module + "' twice"); }
+            head = index;
+            continue;
+        }
         if (!std::regex_match(m.module, match, kModule)) {
-            // The routed experts and router are parameters (never a PEFT LoRA module); the rest are other components.
             refuse(*adapter, "it adapts module '" + m.module + "', which is not a text layer's projection. " + kAdapted +
-                                 "; not the embeddings, the output head, the vision tower or the DSpark drafter");
+                                 "; not the vision tower or the DSpark drafter");
         }
         // A layer number past 64 bits is past every model's layers: it keeps the maximum and is refused below (stoull
         // would throw out_of_range, past the refusal).
@@ -135,10 +141,9 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
                 expect(rank, H);
                 place(g.message);
             }
-        } else if (leaf.rfind("mlp", 0) == 0) {
-            refuse(*adapter, "it adapts module '" + m.module +
-                                 "': Inkling 2's routed experts and router are parameters of the mixture of experts, "
-                                 "which a plain LoRA adapter cannot target. " + kAdapted);
+        } else if (leaf == "mlp.gate") {
+            expect(H, text.experts);
+            place(target.router);
         } else {
             refuse(*adapter, "it adapts module '" + m.module + "'. " + kAdapted);
         }
@@ -153,12 +158,30 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
                              "'), and Infernix currently supports LoRA adapters up to rank " +
                              std::to_string(ops::kLoraMaxRank));
     }
+    if (head || adapter->embedding()) { binding.tokens = std::make_shared<const TokenLora>(*adapter, head, text.vocab_size, H); }
+    if (binding.padded_rank == 0) { binding.padded_rank = 16; } // the experts' or the head's alone: the least of U's workspace
+    if (!adapter->expert_pairs().empty()) {
+        static const std::regex kExperts(R"(^model\.(language_model\.)?layers\.(\d+)\.mlp\.experts$)");
+        auto experts = std::make_shared<const ExpertLoraBank>(
+            adapter, artifact::ExpertGeometry{.experts = text.experts, .hidden = H, .intermediate = text.intermediate, .gated = true}, text.num_hidden_layers,
+            [&](const std::string& module) {
+                std::smatch match;
+                if (!std::regex_match(module, match, kExperts)) { refuse(*adapter, "it adapts experts at '" + module + "'. " + kAdapted); }
+                const std::string digits = match[2].str();
+                std::size_t layer        = std::numeric_limits<std::size_t>::max();
+                (void)std::from_chars(digits.data(), digits.data() + digits.size(), layer);
+                return layer;
+            });
+        if (!experts->empty()) { binding.experts = std::move(experts); }
+    }
     binding.adapter = std::move(adapter);
     return binding;
 }
 
 std::string LoraBinding::describe() const {
-    std::size_t attention = 0, gates = 0, layers_adapted = 0;
+    const std::string beside = (experts ? experts->describe() : std::string()) + (experts && tokens ? "; " : "") + (tokens ? tokens->describe() : std::string());
+    if (!beside.empty() && std::ranges::none_of(layers, &LoraLayer::any)) { return beside + ", " + adapter->dtype() + " factors"; }
+    std::size_t attention = 0, gates = 0, routers = 0, layers_adapted = 0;
     for (const LoraLayer& layer : layers) {
         for (const auto* slot : {&layer.query, &layer.relative, &layer.gate, &layer.sink, &layer.key, &layer.value,
                                  &layer.key_taps, &layer.value_taps, &layer.output}) {
@@ -167,6 +190,7 @@ std::string LoraBinding::describe() const {
         for (const LoraGate& g : layer.gates) {
             gates += (g.down ? 1 : 0) + (g.forget ? 1 : 0) + (g.message ? 1 : 0);
         }
+        routers += layer.router ? 1 : 0;
         layers_adapted += layer.any() ? 1 : 0;
     }
     std::uint32_t min_rank = 0xFFFFFFFFU, max_rank = 0;
@@ -186,7 +210,10 @@ std::string LoraBinding::describe() const {
                   min_rank != max_rank ? (" (from " + std::to_string(min_rank) + ")").c_str() : "",
                   static_cast<double>(max_scale), min_scale != max_scale ? " (varies)" : "", adapter->dtype().c_str(),
                   adapter->base_model().empty() ? "unnamed" : adapter->base_model().c_str());
-    return line;
+    std::string out = line;
+    if (routers > 0) { out += "; " + std::to_string(routers) + " routers"; }
+    if (!beside.empty()) { out += "; " + beside; }
+    return out;
 }
 
 LoraFastLayout LoraBinding::fast_layout() const {
@@ -227,6 +254,7 @@ LoraFastLayout LoraBinding::fast_layout() const {
     for (const LoraLayer& l : layers) {
         place({&l.query, &l.relative, &l.gate, &l.sink, &l.key, &l.key_taps, &l.value, &l.value_taps}, true);
         place({&l.output}, false);
+        place({&l.router}, false);
         place({&l.gates[0].down, &l.gates[1].down, &l.gates[2].down}, false);
         place({&l.gates[0].forget, &l.gates[0].message, &l.gates[1].forget, &l.gates[1].message, &l.gates[2].forget,
                &l.gates[2].message},
@@ -238,7 +266,7 @@ LoraFastLayout LoraBinding::fast_layout() const {
 }
 
 std::uint64_t LoraBinding::device_bytes(bool lossless) const {
-    if (!lossless) { return fast_layout().bytes; }
+    if (!lossless) { return fast_layout().bytes + (experts ? experts->bytes() : 0) + (tokens ? tokens->bytes() : 0); }
     const std::uint64_t r = padded_rank;
     std::uint64_t bytes   = 0;
     for (const auto& m : adapter->modules()) {

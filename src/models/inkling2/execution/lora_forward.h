@@ -13,12 +13,14 @@
 
 #include "core/arena.h"
 #include "infernix/ops/inkling2_projections.h"
+#include "infernix/ops/w4a4_sparse_moe.h"
 #include "models/inkling2/execution/lora_parameters.h"
 
 #include <cuda_runtime.h>
 
 #include <array>
 #include <cstdint>
+#include <span>
 
 namespace infernix::models::inkling2 {
 
@@ -26,9 +28,10 @@ class LoraForward {
 public:
     // U's workspace: K2's stacked modules (at most 8), or a smaller group's slots, at the adapter's largest rank.
     static constexpr std::int32_t kSlots = 8;
+    static constexpr std::int32_t kHeadRows = 128; // of a head call (kMaxForwardColumns)
 
     LoraForward(const LoraParameters& parameters, const TextConfig& config, std::int32_t capacity);
-    [[nodiscard]] static std::size_t device_bytes(std::int32_t rank, std::int32_t capacity);
+    [[nodiscard]] static std::size_t device_bytes(std::int32_t rank, std::int32_t capacity, const TextConfig& config);
 
     // K2's outputs, written by the projections at their [T][rows] buffers (query, relative, gate, sink, key, value and
     // on full layers the two tap projections), from the three BF16 inputs. `key_taps`/`value_taps` may be null.
@@ -64,6 +67,29 @@ public:
     // raw, not as their activations).
     [[nodiscard]] bool gate_output_terms(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds) const;
 
+    // The router's FP32 logits [T][experts] from the mixture's input (BF16 [T][H]).
+    [[nodiscard]] bool adapts_router(std::uint32_t layer) const { return p_.layers[layer].router.present(); }
+    void router(std::uint32_t layer, std::int32_t columns, const std::uint16_t* x, float* logits, bool prompt, cudaStream_t stream,
+                const ops::LoraLaneMask& lanes) const;
+    // The routed experts' terms: nothing (not present()) for a layer the adapter leaves alone.
+    [[nodiscard]] ops::ExpertLoraFactors experts(std::uint32_t layer) const { return p_.experts.empty() ? ops::ExpertLoraFactors{} : p_.experts[layer]; }
+    // Once `ws` holds the call's routing: writes the gate and up terms and sets the call's hook in `ws`. `by_entry`: ops::w4a4_moe::moe_h_by_entry.
+    void begin_experts(std::uint32_t layer, std::int32_t columns, const std::uint16_t* x, bool by_entry, ops::w4a4_moe::Workspace& ws, cudaStream_t stream,
+                       const ops::LoraLaneMask& lanes) const;
+    // The output head's term into the FP32 logits [T][V] of the final hidden states x (BF16 [T][H]), before their softcap.
+    [[nodiscard]] bool adapts_head() const noexcept { return p_.head.present(); }
+    void head(std::int32_t columns, const std::uint16_t* x, float* logits, std::int64_t vocabulary, cudaStream_t stream, const ops::LoraLaneMask& lanes) const;
+    // The token embedding with its term, then its norm, as ops::inkling2::embed gives the embedding without one.
+    [[nodiscard]] bool adapts_embedding() const noexcept { return p_.embedding.present(); }
+    void embed(const std::int32_t* tokens, std::int32_t columns, const std::uint16_t* table, std::int64_t vocabulary, const std::uint16_t* norm, std::uint16_t* out, cudaStream_t stream,
+               const ops::LoraLaneMask& lanes) const;
+    // After the experts: the down rows' terms into their outputs [T * kTopK][H].
+    void finish_experts(std::uint32_t layer, std::int32_t columns, bool by_entry, const ops::w4a4_moe::Workspace& ws, std::uint16_t* outputs, cudaStream_t stream,
+                        const ops::LoraLaneMask& lanes) const;
+
+    // The lanes of the head rows gathered from `columns` of a call whose columns' lanes are `lane`.
+    [[nodiscard]] const std::int32_t* gather_lanes(std::span<const std::int32_t> columns, const std::int32_t* lane, cudaStream_t stream) const;
+
 private:
     // K2's A rows by input: x_q's, x_k's, x_v's, one contiguous stack (LoraBinding::fast_layout).
     struct AttentionStack {
@@ -84,8 +110,13 @@ private:
     }
 
     const LoraParameters& p_;
-    std::int32_t hidden_, query_, gate_rank_, capacity_, rank_;
-    DeviceBuffer u_; // [kSlots][capacity][rank] BF16
+    std::int32_t hidden_, query_, gate_rank_, capacity_, rank_, inter_;
+    DeviceBuffer u_; // [kSlots][capacity][rank] BF16, then the routed experts' planes
+    std::uint16_t* expert_terms_ = nullptr; // [capacity * kTopK][2 I]
+    std::uint16_t* expert_h_     = nullptr; // [capacity * kTopK][I]
+    // An adapted embedding's rows before their norm, [capacity][H], and 0 .. capacity - 1; a gathered head's lanes [kHeadRows].
+    std::uint16_t* token_rows_   = nullptr;
+    std::int32_t *each_ = nullptr, *head_lanes_ = nullptr;
 };
 
 } // namespace infernix::models::inkling2

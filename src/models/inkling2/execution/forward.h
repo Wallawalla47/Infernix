@@ -332,6 +332,11 @@ private:
     bool one_group_lanes_ = true; // every lane's columns are one attention group (at most 16)
     DeviceBuffer memory_;
     ForwardBuffers b_;
+    // --lora: whether the call takes the adapter's terms on the head and the embedding, the lanes of its columns from `first` (none named: all), and the head over
+    // `count` rows of `x` whose lanes are `lanes`.
+    [[nodiscard]] bool adapts_call() const noexcept;
+    [[nodiscard]] ops::LoraLaneMask column_lanes(std::int32_t first) const noexcept;
+    void whole_head(const std::uint16_t* x, std::int32_t count, const ops::LoraLaneMask& lanes, cudaStream_t stream);
     std::unique_ptr<LoraForward> lora_; // --lora on this route (the lossless route's terms are LosslessForward's)
     std::uint16_t* hidden_rows_ = nullptr;
     std::int32_t hidden_column_ = 0;

@@ -114,6 +114,7 @@ void for_each_slot(const LoraLayer& layer, Terms& terms, Place&& place) {
     place(layer.key_taps, terms.key_taps);
     place(layer.value_taps, terms.value_taps);
     place(layer.output, terms.output);
+    place(layer.router, terms.router);
     for (std::size_t k = 0; k < layer.gates.size(); ++k) {
         place(layer.gates[k].down, terms.gates[k].down);
         place(layer.gates[k].forget, terms.gates[k].forget);
@@ -138,7 +139,7 @@ std::optional<LoraParameters> prepare_lora(const LoraBinding* binding, const Tex
         regions = lossless_layout(*binding, total);
     } else {
         fast  = binding->fast_layout();
-        total = fast.bytes;
+        total = fast.bytes + (binding->experts ? binding->experts->bytes() : 0) + (binding->tokens ? binding->tokens->bytes() : 0);
     }
     if (total != binding->device_bytes(lossless)) {
         throw std::logic_error("--lora: the factors' layout disagrees with its planned size");
@@ -148,6 +149,20 @@ std::optional<LoraParameters> prepare_lora(const LoraBinding* binding, const Tex
         out.lossless_layers.resize(binding->layers.size());
     } else {
         out.layers.resize(binding->layers.size());
+    }
+    if (!lossless && binding->experts) {
+        binding->experts->upload([&](std::uint64_t at, const void* data, std::size_t bytes) { out.factors.copy_from_host(data, bytes, fast.bytes + at); });
+        out.experts.resize(binding->layers.size());
+        for (std::size_t l = 0; l < out.experts.size(); ++l) {
+            if (binding->experts->adapts(l)) { out.experts[l] = binding->experts->device(l, static_cast<const std::uint8_t*>(out.factors.p) + fast.bytes); }
+        }
+    }
+    if (!lossless && binding->tokens) {
+        const std::uint64_t at = fast.bytes + (binding->experts ? binding->experts->bytes() : 0);
+        binding->tokens->upload([&](std::uint64_t offset, const void* data, std::size_t bytes) { out.factors.copy_from_host(data, bytes, at + offset); });
+        const auto* base = static_cast<const std::uint8_t*>(out.factors.p) + at;
+        out.head      = binding->tokens->head(base);
+        out.embedding = binding->tokens->embedding(base);
     }
     for (std::size_t l = 0; l < binding->layers.size(); ++l) {
         if (lossless) {

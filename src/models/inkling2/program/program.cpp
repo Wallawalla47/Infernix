@@ -137,8 +137,8 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
             out.workspace += LosslessForward::lora_workspace_bytes(config.text, static_cast<std::int32_t>(options.lora_rank),
                                                                   detail::lossless_columns(options));
         }
-    } else if (options.lora_rank != 0) {
-        out.workspace += LoraForward::device_bytes(static_cast<std::int32_t>(options.lora_rank), detail::forward_capacity(options));
+    } else {
+        out.workspace += LoraForward::device_bytes(static_cast<std::int32_t>(options.lora_rank), detail::forward_capacity(options), config.text);
     }
     // ScoreOptions::prompt_hidden_states: every layer's output at one column.
     if (options.causal_scoring && !options.lossless) {

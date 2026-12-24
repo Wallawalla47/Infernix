@@ -34,6 +34,9 @@ struct LoopConfig {
 };
 
 struct TextConfig {
+    // Set by the load plan with --lora: some layer's routed experts take gate or up terms, and down terms (the Forward's workspace holds both planes).
+    bool expert_lora_gate_up = false, expert_lora_down = false;
+    bool lora_embedding = false; // --lora adapts the token embedding
     std::uint32_t hidden_size             = 0;
     std::uint32_t vocab_size              = 0; // the real vocabulary: embedding and head rows
     std::uint32_t num_hidden_layers       = 0;

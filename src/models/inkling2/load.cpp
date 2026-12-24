@@ -534,16 +534,24 @@ bool is_inkling2(const artifact::Reader& reader) {
 namespace {
 
 // --lora and --ablate: read from their files against the text configuration (host data).
-void bind_adapters(const TextConfig& text, const LoadOptions& options, std::optional<LoraBinding>& lora,
+void bind_adapters(TextConfig& text, const LoadOptions& options, std::optional<LoraBinding>& lora,
                    std::optional<AblateSidecarBinding>& ablate) {
     lora.reset();
     ablate.reset();
-    if (!options.lora.empty()) { lora = bind_lora(options.lora, text); }
+    text.expert_lora_gate_up = text.expert_lora_down = text.lora_embedding = false;
+    if (!options.lora.empty()) {
+        lora = bind_lora(options.lora, text);
+        if (options.lossless && (lora->experts || lora->tokens || std::any_of(lora->layers.begin(), lora->layers.end(), [](const LoraLayer& l) { return l.router.has_value(); }))) {
+            throw artifact::ArtifactError("LoRA adapter " + options.lora.string() + " is refused: --lossless does not adapt the routed experts, the router, the output head or the token embedding");
+        }
+        text.lora_embedding = lora->tokens && lora->tokens->adapts_embedding();
+        if (lora->experts) { text.expert_lora_gate_up = lora->experts->gate_up(), text.expert_lora_down = lora->experts->down(); }
+    }
     if (options.dynamic_lora) {
         if (!lora || options.lossless) { throw artifact::ArtifactError("Inkling conditional LoRA requires a non-lossless adapter"); }
         for (const auto& layer : lora->layers) {
             if (layer.attention_input() || layer.any_gate()) {
-                throw artifact::ArtifactError("Inkling --dynamic-lora supports only self_attn.o_proj.linear");
+                throw artifact::ArtifactError("Inkling --dynamic-lora supports only self_attn.o_proj.linear, the routed experts, the router, the output head and the token embedding");
             }
         }
         ablate = bind_gate(options.ablate, text.num_hidden_layers, text.hidden_size);

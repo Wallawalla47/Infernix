@@ -50,6 +50,7 @@ struct LoraLayerTerms {
     Term query, relative, gate, sink, key, value, key_taps, value_taps;
     Term output;
     std::array<LoraGateTerms<Term>, 4> gates;
+    Term router; // the fast routes only
 
     [[nodiscard]] bool attention_input() const noexcept {
         return query.present() || relative.present() || gate.present() || sink.present() || key.present() ||
@@ -57,7 +58,7 @@ struct LoraLayerTerms {
     }
     [[nodiscard]] bool any() const noexcept {
         return attention_input() || output.present() || gates[0].any() || gates[1].any() || gates[2].any() ||
-               gates[3].any();
+               gates[3].any() || router.present();
     }
 };
 
@@ -67,6 +68,9 @@ struct LoraParameters {
     bool lossless     = false;
     std::vector<LoraLayerTerms<LoraTerm>> layers;                  // the fast routes: [layers], else empty
     std::vector<LoraLayerTerms<LosslessLoraTerm>> lossless_layers; // the lossless route: [layers], else empty
+    std::vector<ops::ExpertLoraFactors> experts;                   // the fast routes: [layers] where the adapter has any, else empty
+    HeadLora head;                                                 // the fast routes
+    EmbeddingLora embedding;
 };
 
 // The device factors of `binding` (nullopt without one), in the route's form. Reads one module's factors at a time.

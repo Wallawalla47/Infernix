@@ -585,7 +585,11 @@ ik::ResidualCut Forward::ablate_cut(std::uint32_t visit, AblateParameters::Lane 
 }
 
 void Forward::embed(cudaStream_t stream) {
-    ik::embed(b_.tokens, columns_, p_.embedding, p_.embedding_norm, b_.e, stream);
+    if (lora_ && lora_->adapts_embedding() && adapts_call()) {
+        lora_->embed(b_.tokens, columns_, p_.embedding, c_.vocab_size, p_.embedding_norm, b_.e, stream, column_lanes(0));
+    } else {
+        ik::embed(b_.tokens, columns_, p_.embedding, p_.embedding_norm, b_.e, stream);
+    }
     mark("embed");
 }
 
@@ -1037,6 +1041,16 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         side_->forked_guess = true;
     }
 
+    // --lora on the router and the routed experts: the router's term before the selection, the experts' gate and up terms after it, their down terms at the end.
+    const ops::LoraLaneMask lora_lanes = conditional ? ops::LoraLaneMask{gate_mask_, b_.lane, 1} : ops::LoraLaneMask{};
+    const bool lora_router             = apply && lora_->adapts_router(layer);
+    const ops::ExpertLoraFactors terms = apply ? lora_->experts(layer) : ops::ExpertLoraFactors{};
+    const bool grouped                 = prompt_ && !(a16 && !nvfp4 && T < kA16GroupedColumns); // moe_experts_prompt
+    const bool h_by_entry              = moe::moe_h_by_entry(op.bank.format, experts_x.activation, grouped);
+    moe::Workspace expert_ws           = prompt_ ? b_.moe : b_.moe_decode;
+    const auto begin_terms             = [&] {
+        if (terms.present()) { lora_->begin_experts(layer, T, xm, h_by_entry, expert_ws, stream, lora_lanes); }
+    };
     // K6-K8: route and the experts (their outputs combine in the next visit's entry). A prompt call: the router's logits
     // on tensor cores (FP32), the selection by column, the experts' grouped block-scaled GEMMs.
     if (prompt_) {
@@ -1051,24 +1065,44 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         s.out    = b_.moe.logits;
         router.segments[router.count++] = s;
         ik::projections_mma(router, stream);
+        if (lora_router) { lora_->router(layer, T, xm, b_.moe.logits, true, stream, lora_lanes); }
         moe::moe_select(b_.moe.logits, T, op.router_bias, op.bank.experts, c_.route_scale, b_.moe, stream);
         mark("router");
+        begin_terms();
         // MXFP8 layers under A16 below kA16GroupedColumns columns: the narrow kernels, faster there (the same bits).
-        if (a16 && !nvfp4 && T < kA16GroupedColumns) {
-            moe::moe_experts(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);
+        if (!grouped) {
+            moe::moe_experts(experts_x, moe::routed_routing(expert_ws), op.bank, expert_ws, b_.experts, stream);
         } else {
-            moe::moe_experts_prompt(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);
+            moe::moe_experts_prompt(experts_x, moe::routed_routing(expert_ws), op.bank, expert_ws, b_.experts, stream);
         }
-    } else if (T == 1 && moe::moe_single_supported(op.bank.format, experts_x.activation)) {
+    } else if (T == 1 && !lora_router && !terms.gate_up() && moe::moe_single_supported(op.bank.format, experts_x.activation)) {
         // One column: the router and the experts in one launch (the same bits), on the decode calls' A16 workspace.
         moe::moe_single(xm, experts_x, op.router, op.router_bias, c_.route_scale, op.bank, b_.moe_decode, b_.experts,
                         stream);
     } else {
-        moe::moe_route(xm, T, op.router, op.router_bias, op.bank.experts, kH, c_.route_scale, b_.moe_decode, stream,
-                       reading ? b_.expert_record + static_cast<std::size_t>(v) * moe::kTopK : nullptr);
+        if (lora_router) { // the logits apart from the selection, for the term between them
+            ik::ProjectionArgs router{};
+            router.columns  = T;
+            router.k        = kH;
+            router.x[0]     = xm;
+            router.fp32_out = true;
+            ik::ProjectionSegment s;
+            s.weight = op.router;
+            s.rows   = op.bank.experts;
+            s.out    = expert_ws.logits;
+            router.segments[router.count++] = s;
+            ik::projections_dmma(router, stream);
+            lora_->router(layer, T, xm, expert_ws.logits, false, stream, lora_lanes);
+            moe::moe_select(expert_ws.logits, T, op.router_bias, op.bank.experts, c_.route_scale, expert_ws, stream);
+        } else {
+            moe::moe_route(xm, T, op.router, op.router_bias, op.bank.experts, kH, c_.route_scale, b_.moe_decode, stream,
+                           reading ? b_.expert_record + static_cast<std::size_t>(v) * moe::kTopK : nullptr);
+        }
         mark("router");
-        moe::moe_experts(experts_x, moe::routed_routing(b_.moe_decode), op.bank, b_.moe_decode, b_.experts, stream);
+        begin_terms();
+        moe::moe_experts(experts_x, moe::routed_routing(expert_ws), op.bank, expert_ws, b_.experts, stream);
     }
+    if (terms.down()) { lora_->finish_experts(layer, T, h_by_entry, expert_ws, b_.experts, stream, lora_lanes); }
     mark("experts");
 }
 
@@ -1120,7 +1154,19 @@ void Forward::head(std::int32_t first, std::int32_t count, cudaStream_t stream) 
     // The rows go to the buffer's start (row r holds column first + r): a logits row is 8 bytes off 16-byte alignment,
     // so an odd column's own row could not take the head's output.
     const std::uint16_t* x = b_.final_hidden + static_cast<std::size_t>(first) * kH;
-    if (screened_) {
+    whole_head(x, count, column_lanes(first), stream);
+}
+
+bool Forward::adapts_call() const noexcept { return !p_.model.options().dynamic_lora || cut_call_; }
+
+ops::LoraLaneMask Forward::column_lanes(std::int32_t first) const noexcept {
+    return p_.model.options().dynamic_lora ? ops::LoraLaneMask{gate_mask_, b_.lane + first, 1} : ops::LoraLaneMask{};
+}
+
+void Forward::whole_head(const std::uint16_t* x, std::int32_t count, const ops::LoraLaneMask& lanes, cudaStream_t stream) {
+    // An adapted head's rows all take their term, so the call computes every row: a screen would rank them without it.
+    const bool adapted = lora_ && lora_->adapts_head() && adapts_call();
+    if (screened_ && !adapted) {
         screened(x, count, b_.logits, stream);
         mark("head");
         return;
@@ -1141,6 +1187,7 @@ void Forward::head(std::int32_t first, std::int32_t count, cudaStream_t stream) 
     } else {
         project(x, p_.head, b_.logits, true, stream, 0, count);
     }
+    if (adapted) { lora_->head(count, x, b_.logits, c_.vocab_size, stream, lanes); }
     ik::softcap(b_.logits, static_cast<std::int64_t>(count) * c_.vocab_size, c_.final_logit_softcap, bf16_logits_,
                 stream);
     mark("head");
@@ -1165,6 +1212,7 @@ void Forward::screened_columns(std::int32_t first, std::int32_t count, cudaStrea
     if (first < 0 || count <= 0 || first + count > std::min(columns_, kMaxForwardColumns)) {
         throw std::invalid_argument("inkling2 forward: screened columns outside the call's logits");
     }
+    if (lora_ && lora_->adapts_head() && adapts_call()) { return; } // an adapted call draws from its whole head (whole_head)
     screened(b_.final_hidden + static_cast<std::size_t>(first) * kH, count, b_.logits + static_cast<std::size_t>(first) * c_.vocab_size, stream);
 }
 
@@ -1178,6 +1226,8 @@ void Forward::head_rows(std::span<const std::int32_t> columns, cudaStream_t stre
             throw std::invalid_argument("inkling2 forward: head rows are ascending columns of the last call");
         }
     }
+    const bool switched = lora_ && lora_->adapts_head() && p_.model.options().dynamic_lora && cut_call_;
+    const ops::LoraLaneMask lanes = switched ? ops::LoraLaneMask{gate_mask_, lora_->gather_lanes(columns, b_.lane, stream), 1} : ops::LoraLaneMask{};
     // Row r takes column columns[r]'s final hidden row (ascending, so a source is never a row already written), and
     // the head runs over rows 0 .. count - 1: the head is column-invariant, so each row's logits are its column's.
     for (std::int32_t r = 0; r < count; ++r) {
@@ -1186,7 +1236,7 @@ void Forward::head_rows(std::span<const std::int32_t> columns, cudaStream_t stre
                                    b_.final_hidden + static_cast<std::size_t>(columns[r]) * kH, kH * 2,
                                    cudaMemcpyDeviceToDevice, stream));
     }
-    head(0, count, stream);
+    whole_head(b_.final_hidden, count, lanes, stream);
 }
 
 void Forward::project_head(const std::uint16_t* x, std::int32_t count, float* out, cudaStream_t stream,

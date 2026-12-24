@@ -4,6 +4,8 @@
 // module of a Hugging Face PEFT adapter to its layer and projection and checks its shapes against the configuration.
 
 #include "artifact/peft_lora.h"
+#include "models/expert_lora_bank.h"
+#include "models/token_lora.h"
 #include "models/inkling2/config.h"
 
 #include <array>
@@ -31,6 +33,7 @@ struct LoraLayer {
     std::optional<std::size_t> query, relative, gate, sink, key, value, key_taps, value_taps;
     std::optional<std::size_t> output;  // o_proj.linear
     std::array<LoraGate, 4> gates;      // q, k, v, mlp (core layers)
+    std::optional<std::size_t> router;  // mlp.gate, one row an expert
 
     [[nodiscard]] bool attention_input() const noexcept {
         return query || relative || gate || sink || key || value || key_taps || value_taps;
@@ -38,7 +41,7 @@ struct LoraLayer {
     [[nodiscard]] bool any_gate() const noexcept {
         return gates[0].any() || gates[1].any() || gates[2].any() || gates[3].any();
     }
-    [[nodiscard]] bool any() const noexcept { return attention_input() || output || any_gate(); }
+    [[nodiscard]] bool any() const noexcept { return attention_input() || output || any_gate() || router; }
 };
 
 // One module's factors on the fast routes: byte offsets of A and B in the factor buffer and its group's padded rank.
@@ -58,6 +61,10 @@ struct LoraBinding {
     // every module runs at this rank, its padded rows of A and columns of B zero. On the fast routes each term group
     // runs at its own (fast_layout).
     std::uint32_t padded_rank = 0;
+    // The routed experts' factors, after the modules' in the device buffer (the fast routes). Null: none.
+    std::shared_ptr<const ExpertLoraBank> experts;
+    // The output head's and the token embedding's, after the experts' (the fast routes). Null: none.
+    std::shared_ptr<const TokenLora> tokens;
 
     [[nodiscard]] const artifact::PeftLoraModule& module(std::size_t index) const {
         return adapter->modules().at(index);
@@ -79,8 +86,7 @@ struct LoraBinding {
 [[nodiscard]] constexpr std::uint64_t lora_padded_rows(std::uint64_t rows) noexcept { return (rows + 15) / 16 * 16; }
 
 // Reads `path` against the text configuration. Refuses, naming the module and why: anything but the projections above
-// (the routed experts and the router are parameters, which a plain PEFT adapter cannot target; embeddings, the head,
-// vision and the drafter are not adapted), a shape that is not this model's, and a rank above ops::kLoraMaxRank.
+// or the routed experts, the router, the output head and the token embedding (vision and the drafter are not adapted), a shape that is not this model's, and a rank above ops::kLoraMaxRank.
 [[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text);
 
 } // namespace infernix::models::inkling2

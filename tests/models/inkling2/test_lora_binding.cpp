@@ -3,7 +3,7 @@
 // The module paths are transformers' Inkling2Loop ("model.language_model.layers.N" and the text-only "model.layers.N",
 // derived from modeling_inkling2_loop.py: no public adapter exists yet). Each leaf maps to its projection with its
 // shapes; the dynamic-convolution taps exist on full layers only and the message gates in the loop's core only; ranks
-// round up to 16. Everything else is refused by name: the routed experts and the router, the head and embeddings, the
+// round up to 16. Everything else is refused by name: another model's head, an embedding adapted as a projection, the
 // vision tower, the drafter, a layer past the model, a wrong shape, a rank above 128.
 
 #include "artifact/safetensors_writer.h"
@@ -50,6 +50,9 @@ TextConfig inkling_text() {
     text.head_dim          = 128;
     text.relative_dim      = 16;
     text.conv_kernel       = 4;
+    text.experts           = 128;
+    text.intermediate      = 1152;
+    text.vocab_size        = 200058;
     text.loop              = {6, 18, 3, 64};
     text.layer_types.assign(24, AttentionKind::Sliding);
     for (const std::size_t full : {5U, 11U, 17U, 23U}) { text.layer_types[full] = AttentionKind::Full; }
@@ -144,9 +147,22 @@ void refuses() {
         write_adapter(dir.path, {m});
         rejects([&] { (void)bind_lora(dir.path, text); }, needle, label);
     };
-    single({kSlide + "mlp.experts.gate_up_proj", 2304, 2304}, "parameters of the mixture of experts", "experts");
-    single({kSlide + "mlp.router", 2304, 128}, "parameters of the mixture of experts", "router");
-    single({"lm_head", 2304, 201024}, "not a text layer's projection", "the head");
+    single({kSlide + "mlp.router", 2304, 128}, "it adapts module", "an unknown MLP leaf");
+    single({kSlide + "mlp.experts.0.down_proj", 512, 2304}, "experts", "another model's experts");
+    {
+        sw::TempDir dir("inkling_lora_mixture");
+        write_adapter(dir.path, {{kSlide + "mlp.gate", 2304, 128}, {kSlide + "mlp.experts.5.down_proj", 1152, 2304}});
+        const LoraBinding b = bind_lora(dir.path, text);
+        require(b.experts && b.experts->down() && !b.experts->gate_up() && b.device_bytes(false) == b.fast_layout().bytes + b.experts->bytes(), "the router and the experts bind");
+    }
+    {
+        sw::TempDir dir("inkling_lora_head");
+        write_adapter(dir.path, {{"lm_head", 2304, 201024}}); // the checkpoint's padded rows
+        const LoraBinding b = bind_lora(dir.path, text);
+        require(b.tokens && b.tokens->adapts_head() && b.device_bytes(false) == b.tokens->bytes() && b.describe().find("output head, rank 8") == 0, "the output head binds: " + b.describe());
+    }
+    single({"lm_head", 3072, 201024}, "another base model", "another model's head");
+    single({"lm_head", 2304, 151936}, "another base model", "another vocabulary");
     single({"model.language_model.embed_tokens", 2304, 2304}, "not a text layer's projection", "embeddings");
     single({"model.vision_tower.layers.0.attn.qkv", 1024, 3072}, "not a text layer's projection", "vision");
     single({"mtp.layers.0.self_attn.q_proj", 2304, 3072}, "not a text layer's projection", "the drafter");

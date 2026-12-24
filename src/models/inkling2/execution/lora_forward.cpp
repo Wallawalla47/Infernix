@@ -1,9 +1,14 @@
 #include "models/inkling2/execution/lora_forward.h"
 
+#include "core/device.h"
+#include "infernix/ops/embedding.h"
+#include "infernix/ops/inkling2_visit.h"
 #include "infernix/ops/lora_term_add.h"
 
 #include <algorithm>
+#include <numeric>
 #include <stdexcept>
+#include <vector>
 
 namespace infernix::models::inkling2 {
 namespace {
@@ -55,14 +60,44 @@ std::int32_t group_rank(const Terms&... terms) {
 
 } // namespace
 
-std::size_t LoraForward::device_bytes(std::int32_t rank, std::int32_t capacity) {
-    return (static_cast<std::size_t>(kSlots) * capacity * rank * 2 + 255) / 256 * 256;
+namespace {
+std::size_t slot_bytes(std::int32_t rank, std::int32_t capacity) { return (static_cast<std::size_t>(LoraForward::kSlots) * capacity * rank * 2 + 255) / 256 * 256; }
+// A plane of `rows` BF16 values an entry.
+std::size_t entry_bytes(std::size_t rows, std::int32_t capacity) { return (rows * capacity * ops::w4a4_moe::kTopK * 2 + 255) / 256 * 256; }
+// An adapted embedding's rows of `width` values, and their indices.
+std::size_t token_rows_bytes(std::size_t width, std::int32_t capacity) { return (width * capacity * 2 + 255) / 256 * 256; }
+std::size_t index_bytes(std::int32_t count) { return (static_cast<std::size_t>(count) * 4 + 255) / 256 * 256; }
+} // namespace
+
+std::size_t LoraForward::device_bytes(std::int32_t rank, std::int32_t capacity, const TextConfig& config) {
+    return slot_bytes(rank, capacity) + (config.expert_lora_gate_up ? entry_bytes(2 * std::size_t{config.intermediate}, capacity) : 0) +
+           (config.expert_lora_down ? entry_bytes(config.intermediate, capacity) : 0) +
+           (config.lora_embedding ? token_rows_bytes(config.hidden_size, capacity) + index_bytes(capacity) : 0) + (rank != 0 ? index_bytes(kHeadRows) : 0);
 }
 
 LoraForward::LoraForward(const LoraParameters& parameters, const TextConfig& config, std::int32_t capacity)
     : p_(parameters), hidden_(static_cast<std::int32_t>(config.hidden_size)),
       query_(static_cast<std::int32_t>(config.query_width())), gate_rank_(static_cast<std::int32_t>(config.loop.message_rank)),
-      capacity_(capacity), rank_(parameters.rank), u_(device_bytes(parameters.rank, capacity)) {
+      capacity_(capacity), rank_(parameters.rank), inter_(static_cast<std::int32_t>(config.intermediate)), u_(device_bytes(parameters.rank, capacity, config)) {
+    auto* at = static_cast<std::uint8_t*>(u_.p) + slot_bytes(rank_, capacity_);
+    if (config.expert_lora_gate_up) {
+        expert_terms_ = reinterpret_cast<std::uint16_t*>(at);
+        at += entry_bytes(2 * std::size_t{config.intermediate}, capacity_);
+    }
+    if (config.expert_lora_down) {
+        expert_h_ = reinterpret_cast<std::uint16_t*>(at);
+        at += entry_bytes(config.intermediate, capacity_);
+    }
+    if (config.lora_embedding) {
+        token_rows_ = reinterpret_cast<std::uint16_t*>(at);
+        at += token_rows_bytes(config.hidden_size, capacity_);
+        each_ = reinterpret_cast<std::int32_t*>(at);
+        std::vector<std::int32_t> each(static_cast<std::size_t>(capacity_));
+        std::iota(each.begin(), each.end(), 0);
+        u_.copy_from_host(each.data(), each.size() * 4, static_cast<std::size_t>(at - static_cast<std::uint8_t*>(u_.p)));
+        at += index_bytes(capacity_);
+    }
+    head_lanes_ = reinterpret_cast<std::int32_t*>(at);
     if (parameters.lossless) { throw std::logic_error("inkling2 lora: the lossless route has its own terms"); }
 }
 
@@ -200,6 +235,49 @@ void LoraForward::attention_output(std::uint32_t layer, std::int32_t columns, co
     ops::lora_term_add(term, stream);
 }
 
+void LoraForward::router(std::uint32_t layer, std::int32_t columns, const std::uint16_t* x, float* logits, bool prompt, cudaStream_t stream,
+                         const ops::LoraLaneMask& lanes) const {
+    const LoraTerm& t = p_.layers[layer].router;
+    ik::ProjectionArgs a{};
+    a.columns = columns;
+    a.k       = hidden_;
+    a.x[0]    = x;
+    append_segment(a, t.a, t.rank, 0, slot(0));
+    shrink(a, prompt, stream);
+    ops::LoraTermArgs term{};
+    term.columns    = columns;
+    term.rank       = t.rank;
+    term.fp32_out   = true;
+    term.enabled    = lanes.enabled;
+    term.slots      = lanes.slots;
+    term.targets[0] = target_of(t, slot(0), t.rank, logits, t.rows);
+    term.count      = 1;
+    ops::lora_term_add(term, stream);
+}
+
+void LoraForward::begin_experts(std::uint32_t layer, std::int32_t columns, const std::uint16_t* x, bool by_entry, ops::w4a4_moe::Workspace& ws, cudaStream_t stream,
+                                const ops::LoraLaneMask& lanes) const {
+    const ops::ExpertLoraFactors f = experts(layer);
+    const std::int32_t entries     = columns * ops::w4a4_moe::kTopK;
+    ws.lora                        = {.terms   = f.gate_up() ? expert_terms_ : nullptr,
+                                      .h       = f.down() && !by_entry ? expert_h_ : nullptr,
+                                      .entries = entries,
+                                      .inter   = inter_,
+                                      .lanes   = lanes};
+    if (!f.gate_up()) { return; }
+    Tensor terms(expert_terms_, DType::BF16, {2 * inter_, entries});
+    ops::expert_lora_gate_up(Tensor(const_cast<std::uint16_t*>(x), DType::BF16, {hidden_, columns}),
+                             Tensor(ws.routed, DType::I32, {ops::w4a4_moe::kTopK, columns}), f, lanes, terms, stream);
+}
+
+void LoraForward::finish_experts(std::uint32_t layer, std::int32_t columns, bool by_entry, const ops::w4a4_moe::Workspace& ws, std::uint16_t* outputs,
+                                 cudaStream_t stream, const ops::LoraLaneMask& lanes) const {
+    const std::int32_t entries = columns * ops::w4a4_moe::kTopK;
+    Tensor out(outputs, DType::BF16, {hidden_, entries});
+    ops::expert_lora_down(Tensor(by_entry ? ws.h : expert_h_, DType::BF16, {inter_, entries}), Tensor(ws.routed, DType::I32, {ops::w4a4_moe::kTopK, columns}),
+                          experts(layer), lanes, out, stream);
+}
+
 void LoraForward::gate_down(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds, std::int32_t columns,
                             const std::uint16_t* gate_input, std::uint16_t* z, bool prompt, bool folded,
                             cudaStream_t stream) const {
@@ -254,6 +332,33 @@ void LoraForward::gate_outputs(std::uint32_t layer, std::int32_t first_kind, std
     }
     shrink(a, prompt, stream); // the base launch is FP32, U BF16: never folded
     ops::lora_term_add(term, stream);
+}
+
+void LoraForward::head(std::int32_t columns, const std::uint16_t* x, float* logits, std::int64_t vocabulary, cudaStream_t stream, const ops::LoraLaneMask& lanes) const {
+    static_assert(kSlots * 16 >= ops::kLoraMaxRank); // the slots at their least rank hold the U of any head
+    WorkspaceArena arena(DeviceSpan{u_.p, slot_bytes(rank_, capacity_)});
+    Tensor rows(logits, DType::FP32, {static_cast<std::int32_t>(vocabulary), columns});
+    add_head_lora(p_.head, Tensor(const_cast<std::uint16_t*>(x), DType::BF16, {hidden_, columns}), rows, arena, stream, lanes);
+}
+
+void LoraForward::embed(const std::int32_t* tokens, std::int32_t columns, const std::uint16_t* table, std::int64_t vocabulary, const std::uint16_t* norm, std::uint16_t* out,
+                        cudaStream_t stream, const ops::LoraLaneMask& lanes) const {
+    const Tensor ids(const_cast<std::int32_t*>(tokens), DType::I32, {columns});
+    Tensor rows(token_rows_, DType::BF16, {hidden_, columns});
+    ops::embedding(ids, bf16_table(table, static_cast<std::int32_t>(vocabulary), hidden_), rows, stream);
+    WorkspaceArena arena(DeviceSpan{u_.p, slot_bytes(rank_, capacity_)});
+    EmbeddingLora adapted = p_.embedding;
+    adapted.lanes         = lanes;
+    add_embedding_lora(adapted, ids, rows, arena, stream);
+    ik::embed(each_, columns, token_rows_, norm, out, stream); // the norm of row t of the adapted rows
+}
+
+const std::int32_t* LoraForward::gather_lanes(std::span<const std::int32_t> columns, const std::int32_t* lane, cudaStream_t stream) const {
+    if (columns.size() > static_cast<std::size_t>(kHeadRows)) { throw std::logic_error("inkling2 LoRA: a head call past its rows"); }
+    for (std::size_t r = 0; r < columns.size(); ++r) {
+        CUDA_CHECK(cudaMemcpyAsync(head_lanes_ + r, lane + columns[r], sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream));
+    }
+    return head_lanes_;
 }
 
 bool LoraForward::gate_output_terms(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds) const {
