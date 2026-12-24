@@ -528,7 +528,7 @@ void Launcher::register_config_routes(const std::string& api) {
                     const ScriptShell shell = q.get_param_value("shell") == "sh" ? ScriptShell::Sh : ScriptShell::Cmd;
                     with_config(q, [&](const ConfigRef& ref, const LibraryScan& scan) {
                         const std::string alias = effective_alias(ref.id, *ref.model, scan);
-                        Args args               = effective_args(ref.id, *ref.model, scan);
+                        const Args args         = completed_args(ref.id, effective_args(ref.id, *ref.model, scan));
                         const std::string text  = write_launch_script(shell, path_utf8(serve_executable()),
                                                                       path_utf8(ref.model->path), args,
                                                                       effective_env(ref.id), alias,

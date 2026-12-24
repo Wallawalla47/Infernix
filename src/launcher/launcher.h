@@ -258,6 +258,9 @@ private:
     // policy; `routed_by` says which.
     [[nodiscard]] std::optional<std::string> route_request(const std::string& name, std::string& routed_by) const;
     [[nodiscard]] std::optional<std::filesystem::path> prefix_cache_file(const std::string& config_id, const Args& args) const;
+    // A configuration's own parameters completed with what the launcher adds to them (prefix_cache_file, whose folder is
+    // created): what a load, its preview, its plan and an exported script all pass. The managed flags are not among them.
+    [[nodiscard]] Args completed_args(const std::string& config_id, Args args) const;
     std::function<void(const ProxyOutcome&)> exchange_finished(const httplib::Request& request, ApiCall& call,
                                                                std::function<void(const ProxyOutcome&)> finished);
     void proxy_after_load(const httplib::Request& request, httplib::Response& response, AcquireLease acquire,

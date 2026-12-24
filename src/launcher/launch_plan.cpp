@@ -93,7 +93,8 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
     const TakesValue takes = [&serve](std::string_view flag) { return serve.takes_value(flag); };
     Args own               = args;
     strip_managed_flags(own, takes);
-    strip_unsupported_options(serve.option_table, own, model, takes); // the plan of what a load would run
+    strip_unsupported_options(serve.option_table, own, model, takes);
+    own = completed_args(config_id, std::move(own)); // the plan of what a load would run
     // From the data directory, as the load runs, so relative options mean the same.
     const PlanCapture captured =
         capture_serve_plan(serve_executable(), model.path, own, options_.data_dir, timeout, env);
@@ -353,11 +354,8 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
                                               "--model-id", alias,
                                               "--any-model-name", "--log-stats-panel", "off", "--log-colours", "off"};
     std::vector<std::string> argv = {path_utf8(serve_executable()), path_utf8(model.path)};
-    argv.insert(argv.end(), args.begin(), args.end());
-    if (const std::optional<std::filesystem::path> cache = prefix_cache_file(config_id, args)) {
-        argv.push_back("--prefix-cache-file");
-        argv.push_back(path_utf8(*cache));
-    }
+    const Args own                = completed_args(config_id, std::move(args));
+    argv.insert(argv.end(), own.begin(), own.end());
     argv.insert(argv.end(), managed.begin(), managed.end());
     const std::string command_line = runnable_command_line(env, argv);
     return {{"executable", path_utf8(serve_executable())},

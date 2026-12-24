@@ -371,7 +371,8 @@ configuration saved by an earlier launcher alike. When the artifact is in a
 model folder (by path, else by file name), the import replaces one of that model's configurations
 or becomes a new named one; otherwise the launcher says which artifact it needs. **Download as .bat**
 and **Download as .sh** (in the **⋮** menu) write the configuration as a `.bat` (Windows; UTF-8, with
-every argument quoted for cmd) or `.sh` that runs `infernix-serve` directly, with its model id.
+every argument quoted for cmd) or `.sh` that runs `infernix-serve` directly, with its model id and, where **Keep each
+model's prefix cache** is on, the file the launcher keeps for it.
 
 **Will it fit?** asks the installed `infernix-serve` to size the configuration without loading it
 (`infernix-serve --plan`): the VRAM it would take (weights, DFlash2's draft screen, the adapters (a LoRA adapter's

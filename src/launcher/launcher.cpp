@@ -853,6 +853,16 @@ std::optional<std::filesystem::path> Launcher::prefix_cache_file(const std::stri
     return options_.data_dir / "launcher-prefix-cache" / (name + ".cache");
 }
 
+Args Launcher::completed_args(const std::string& config_id, Args args) const {
+    if (const std::optional<std::filesystem::path> cache = prefix_cache_file(config_id, args)) {
+        std::error_code error;
+        std::filesystem::create_directories(cache->parent_path(), error); // infernix-serve refuses a file in no folder
+        args.emplace_back("--prefix-cache-file");
+        args.push_back(path_utf8(*cache));
+    }
+    return args;
+}
+
 std::optional<std::string> Launcher::attached_conflict(const std::string& key) const {
     const InstanceSnapshot instance = supervisor_->snapshot();
     std::string attached;
@@ -1129,6 +1139,7 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     const TakesValue takes   = [&serve](std::string_view flag) { return serve.takes_value(flag); };
     Args args                = effective_args(key, *model, scan);
     strip_managed_flags(args, takes);
+    args                    = completed_args(key, std::move(args));
     const std::string alias = effective_alias(key, *model, scan);
 
     LaunchSpec spec;
@@ -1144,11 +1155,6 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     // Absolute, as the server starts in the data folder (a model folder may be named relatively).
     spec.args = {path_utf8(spec.artifact)};
     spec.args.insert(spec.args.end(), args.begin(), args.end());
-    if (const std::optional<std::filesystem::path> cache = prefix_cache_file(key, args)) {
-        std::filesystem::create_directories(cache->parent_path(), error);
-        spec.args.push_back("--prefix-cache-file");
-        spec.args.push_back(path_utf8(*cache));
-    }
     const std::size_t launch_args = spec.args.size(); // the managed flags, the port among them, follow
     // Managed flags; options an older infernix-serve lacks are left out.
     const auto supported = [&serve](std::string_view flag) { return serve.options.empty() || serve.known(flag); };

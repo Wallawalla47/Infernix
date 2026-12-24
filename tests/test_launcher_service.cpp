@@ -101,10 +101,36 @@ struct Answer {
     Json body  = nullptr;
 };
 
+// This executable, which plays infernix-serve for a plan (main).
+fs::path g_self;
+
+// As infernix-serve's parser: an interval for saving needs a file, and the file a folder. A plan that fits names the
+// arguments it was given.
+int plan_stand_in(const std::vector<std::string>& arguments) {
+    const auto value = [&arguments](const char* flag) {
+        const auto at = std::find(arguments.begin(), arguments.end(), flag);
+        return at == arguments.end() || at + 1 == arguments.end() ? std::string() : *(at + 1);
+    };
+    const std::string file = value("--prefix-cache-file");
+    if (file.empty() && !value("--prefix-cache-save-mins").empty()) {
+        std::cout << "infernix-serve: --prefix-cache-save-mins saves to --prefix-cache-file, which is not set\n";
+        return 1;
+    }
+    std::error_code error;
+    if (!file.empty() && !fs::is_directory(utf8_path(file).parent_path(), error)) {
+        std::cout << "infernix-serve: --prefix-cache-file " << file << ": the directory does not exist\n";
+        return 1;
+    }
+    std::ofstream(utf8_path(value("--plan")), std::ios::binary | std::ios::trunc)
+        << Json{{"fits", true}, {"arguments", arguments}}.dump();
+    return 0;
+}
+
 // A launcher serving on `data` (its memory file is written with `settings` when there is none yet) until destroyed.
+// `server`: the executable it plans with; empty: none, as nothing here starts a server.
 class Service {
 public:
-    Service(const fs::path& data, Json settings) {
+    Service(const fs::path& data, Json settings, const fs::path& server = {}) {
         write_artifact(data / "models" / "Service-Test.infernix");
         const fs::path memory = data / "infernix-launcher.json";
         if (!fs::exists(memory)) {
@@ -115,7 +141,7 @@ public:
         LauncherOptions options;
         options.data_dir         = data;
         options.host             = "127.0.0.1";
-        options.serve_executable = data / "no-infernix-serve"; // nothing here starts a server
+        options.serve_executable = server.empty() ? data / "no-infernix-serve" : server;
         options.open_browser     = false;
         options.version          = "test";
         std::string error;
@@ -304,6 +330,35 @@ void test_kept_prefix_cache_needs_a_host_tier() {
         const Answer with = service.post(model + "/preview", {{"args", Json::array({"--host-context-mib", "4096"})}});
         check(with.status == 200 && holds(with.body["argv"], "--prefix-cache-file"),
               "...and that of one with a Host tier does");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// The prefix cache file the launcher keeps for a model is in the preview, in "Will it fit?" and in an exported script as
+// it is in the load: without it infernix-serve refuses a configuration that also saves the cache while serving.
+void test_every_command_names_the_kept_prefix_cache() {
+    const fs::path data = fresh_dir("infernix-launcher-service-kept-everywhere");
+    {
+        Service service(data, {{"persist_prefix_cache", true}}, g_self);
+        const std::string model = service.model();
+        const std::string file  = path_utf8(data / "launcher-prefix-cache" / (std::string(kKey) + ".cache"));
+        const Json args         = Json::array({"--max-context", "8192", "--prefix-cache-save-mins", "30"});
+        const Answer plan       = service.post(model + "/plan", {{"args", args}});
+        check(plan.status == 200 && plan.body["error"].is_null() && plan.body["fits"] == true,
+              "the plan takes what the load takes, got " + plan.body.dump());
+        check(plan.status == 200 && plan.body["report"].is_object() && holds(plan.body["report"]["arguments"], file),
+              "...with the file the load would name");
+        const Answer preview = service.post(model + "/preview", {{"args", args}});
+        check(preview.status == 200 && holds(preview.body["argv"], file), "the preview names it");
+        check(service.put(model + "/config", {{"args", args}}).status == 200, "the configuration is saved");
+        for (const char* shell : {"cmd", "sh"}) {
+            const Answer script    = service.get(model + "/script?shell=" + shell);
+            const std::string text = script.status == 200 ? script.body.value("text", "") : std::string();
+            check(text.find("--prefix-cache-file") != std::string::npos && text.find(file) != std::string::npos,
+                  std::string("the script names it (") + shell + "), got " + text);
+        }
+        check(service.get(model + "/config").body["args"] == args, "the configuration itself does not take it in");
     }
     std::error_code ignored;
     fs::remove_all(data, ignored);
@@ -566,9 +621,16 @@ void test_remote_management_opens_with_a_restart() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // A launcher here asks its server for a plan, and before that for its --help and --option-table, which this one
+    // does not give: its options are then not restricted.
+    if (const std::vector<std::string> arguments(argv + 1, argv + argc); !arguments.empty()) {
+        return std::find(arguments.begin(), arguments.end(), "--plan") != arguments.end() ? plan_stand_in(arguments) : 1;
+    }
+    g_self = fs::absolute(argv[0]);
     const std::vector<std::pair<const char*, void (*)()>> tests = {
         {"kept prefix cache", test_kept_prefix_cache_needs_a_host_tier},
+        {"kept prefix cache everywhere", test_every_command_names_the_kept_prefix_cache},
         {"changes", test_changes_keep_the_other_parameters},
         {"new configuration", test_new_configuration_from_the_defaults},
         {"loading", test_a_load_is_not_a_pending_switch},
