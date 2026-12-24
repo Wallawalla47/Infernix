@@ -19,6 +19,35 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#    include <cerrno>
+#    include <cstdarg>
+#    include <fcntl.h>
+#    include <unistd.h>
+
+// A file system without direct I/O (the linker sends this program's calls of open() here, CoreTests.cmake): as the Linux
+// kernel does, it creates the file first and then refuses O_DIRECT, leaving the file behind.
+bool g_refuse_direct    = false;
+int g_direct_refusals   = 0;
+extern "C" int __real_open(const char* path, int flags, ...);
+extern "C" int __wrap_open(const char* path, int flags, ...) {
+    mode_t mode = 0;
+    if ((flags & O_CREAT) != 0) {
+        va_list arguments;
+        va_start(arguments, flags);
+        mode = va_arg(arguments, mode_t);
+        va_end(arguments);
+    }
+    if (!g_refuse_direct || (flags & O_DIRECT) == 0) { return __real_open(path, flags, mode); }
+    const int fd = __real_open(path, flags & ~O_DIRECT, mode);
+    if (fd < 0) { return fd; }
+    (void)::close(fd);
+    ++g_direct_refusals;
+    errno = EINVAL;
+    return -1;
+}
+#endif
+
 namespace {
 
 using infernix::DirectScratchFile;
@@ -235,6 +264,33 @@ int main() {
             check(false, "a missing read-only file is refused");
         } catch (const std::system_error&) {}
         check(!std::filesystem::exists(directory / "absent.bin"), "and is not created");
+#ifndef _WIN32
+        // On a file system without direct I/O a scratch file, a kept one and a read-only one work through the page cache;
+        // the kept file keeps its bytes, and no scratch file is left behind.
+        g_refuse_direct = true;
+        {
+            DirectScratchFile file(directory, kSlab);
+            fill(memory.p, 3, 6);
+            file.submit(DirectScratchFile::Batch{
+                .tag = 4, .op = DirectScratchFile::Op::Write, .ios = {{.offset = 0, .bytes = kSlab, .memory = memory.p}}});
+            const auto wrote = collect(file, 1);
+            std::fill(memory.p, memory.p + kSlab, std::byte{0});
+            file.submit(DirectScratchFile::Batch{
+                .tag = 5, .op = DirectScratchFile::Op::Read, .ios = {{.offset = 0, .bytes = kSlab, .memory = memory.p}}});
+            const auto came = collect(file, 1);
+            check(wrote.size() == 1 && wrote.front().ok && came.size() == 1 && came.front().ok && holds(memory.p, 3, 6),
+                  "a scratch file without direct I/O returns what was written");
+            check(!std::filesystem::exists(file.path()), "a scratch file without direct I/O is unlinked at once");
+            DirectScratchFile again(directory, 4 * kSlab, DirectScratchFile::Options{.kept_file = kept});
+            check(again.kept_content(), "a kept file without direct I/O lost its bytes");
+        }
+        {
+            DirectScratchFile reader(directory, 4 * kSlab, DirectScratchFile::Options{.kept_file = kept, .read_only = true});
+            check(reader.kept_content(), "a read-only file without direct I/O is not read");
+        }
+        g_refuse_direct = false;
+        check(g_direct_refusals == 3, "direct I/O was not refused where the test says it was");
+#endif
     } catch (const std::exception& error) {
         ++failures;
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';

@@ -217,7 +217,11 @@ struct DirectScratchFile::Impl {
 #    ifdef O_DIRECT
         // A filesystem without direct I/O (tmpfs, some FUSE mounts) refuses O_DIRECT: the file then
         // goes through the page cache with the same alignment rules.
-        if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) { fd = ::open(file_path.c_str(), buffered, 0600); }
+        if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
+            // The refused open has already created a scratch file, which O_EXCL would then meet.
+            if (!keep_file) { (void)::unlink(file_path.c_str()); }
+            fd = ::open(file_path.c_str(), buffered, 0600);
+        }
 #    endif
         if (fd < 0) { throw_errno(errno, "DirectScratchFile: open " + file_path.string()); }
         if (options.read_only) {
