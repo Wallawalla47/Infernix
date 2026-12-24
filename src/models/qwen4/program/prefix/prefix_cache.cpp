@@ -708,7 +708,6 @@ std::optional<pc::PublishResult> PrefixCache::capture_result(std::uint64_t id) c
 
 void PrefixCache::forget_capture(std::uint64_t id) noexcept {
     for (PendingCapture& c : captures_) {
-        if (c.capture.id == id) { c.forgotten = true; }
         // The turn's endpoint, still copying, names its opener's snapshot by this id.
         if (id != 0 && c.capture.replaces_opener == id) {
             c.forget_opener = true;
@@ -716,6 +715,9 @@ void PrefixCache::forget_capture(std::uint64_t id) noexcept {
         }
     }
     published_.erase(id);
+    for (PendingCapture& c : captures_) {
+        if (c.capture.id == id) { c.forgotten = true; }
+    }
 }
 
 // ---- restores --------------------------------------------------------------------------------------

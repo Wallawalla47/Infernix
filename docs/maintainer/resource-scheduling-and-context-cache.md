@@ -234,7 +234,12 @@ which a request paused behind long older generations waited for all of them.)
 A restart of the model's own (`--dynamic-ablation` cut a prompt) pauses its lane with nothing short. Its request
 takes a turn only to be restored: the turn ends once it is resident again, and fresh admission goes on
 (`Scheduler::require_restart`; until 2026-12-22 it held fresh requests for a whole turn of service). If another
-request comes short meanwhile, or a resident is paused for the restore, it is an ordinary turn.
+request comes short meanwhile, or a resident is paused for the restore, it is an ordinary turn. Computing the cut prompt
+is new work and no recovery: the resume permit ends with the first unit past the source it bound.
+
+A shortage that passes with work another resident is running opens no turn (`ResourceReservation::passing`): on
+Qwen3.8-Flash-Next the frames a layer walk borrowed come back at the end of its span, a few calls later, and the KV pool can
+then grow for a decoding request's next page. The unit waits for that; pausing the walked prompt would compute its span again.
 
 A pause happens at a stable Native commit boundary and does not interrupt a kernel. Other permitted
 requests keep executing; the whole batch does not need to fit before running.
