@@ -183,18 +183,6 @@ bool is_param_open_at(std::string_view text, std::size_t pos, std::size_t& tag_e
     return false;
 }
 
-bool is_param_close_at(std::string_view text, std::size_t pos, std::size_t& tag_len) {
-    if (starts_with_at(text, pos, "</parameter>")) {
-        tag_len = 12;
-        return true;
-    }
-    if (starts_with_at(text, pos, "</param>")) {
-        tag_len = 8;
-        return true;
-    }
-    return false;
-}
-
 // The length of the longest suffix of `value` that begins the parameter closer `close` with its line break
 // (`\n</parameter>`) without completing it: what is left of the closer where the output was cut inside it, or
 // of a closer that lost its `>`. 0 when there is none.
@@ -1130,7 +1118,7 @@ private:
             }
             if (text_[scan] == '<') {
                 std::size_t tag_end = 0;
-                if (framed && inline_opener_at(scan, tag_end)) {
+                if (framed && nested_opener_at(scan, required_close, tag_end) && inline_opener_at(scan, tag_end)) {
                     ++inline_open;
                     scan = tag_end + 1;
                     continue;
@@ -1190,6 +1178,14 @@ private:
         return std::string_view::npos;
     }
 
+    // Whether a parameter opener at `pos` in a value that `required_close` ends takes one of its closers: only one of that
+    // closer's spelling does. An opener of the other spelling is the value's text, such as the `<param name="x">` of a C#
+    // documentation comment in a `<parameter=...>` value.
+    bool nested_opener_at(std::size_t pos, std::string_view required_close, std::size_t& tag_end) const {
+        return is_param_open_at(text_, pos, tag_end) &&
+               starts_with_at(text_, pos, "<parameter") == (required_close == "</parameter>");
+    }
+
     // A parameter opener at `pos` whose `>` is on the same line.
     bool inline_opener_at(std::size_t pos, std::size_t& tag_end) const {
         return is_param_open_at(text_, pos, tag_end) && text_.find('\n', pos) > tag_end;
@@ -1229,7 +1225,7 @@ private:
                 continue;
             }
             std::size_t open_tag_end = 0;
-            if (is_param_open_at(text_, scan, open_tag_end)) {
+            if (nested_opener_at(scan, required_close, open_tag_end)) {
                 ++depth;
                 scan = open_tag_end + 1;
                 continue;

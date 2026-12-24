@@ -2876,7 +2876,8 @@ Turn turn_on(Route route, const std::shared_ptr<const fi::ToolCallOutputContract
         auto terminal = decoder.finish(reason);
         streamed.take(decoder);
         bool steps = true;
-        if (route == Route::Constrained) {
+        // Calls inside an open code span at the output's end come whole in the terminal, without steps.
+        if (route == Route::Constrained && !streamed.calls.empty()) {
             steps = streamed.ordered && streamed.calls.size() >= terminal.tool_calls.size();
             for (std::size_t i = 0; steps && i < terminal.tool_calls.size(); ++i) {
                 steps = streamed.complete[i] && streamed.calls[i].arguments_json == terminal.tool_calls[i].arguments_json;
@@ -3067,6 +3068,46 @@ int test_lone_arguments_parameter() {
     return failures;
 }
 
+// A `<param ...>` in a `<parameter=...>` value takes none of that value's closers, balanced or not: a C# file with
+// documentation comments, an HTML object, a log4j configuration. The call is whole on every route, and so is one inside
+// an open code span, which is read strictly on the constrained route too. The same holds the other way round.
+int test_openers_of_the_other_spelling_in_a_value() {
+    const auto declarations = output_contract_for(
+        "write_file", Json{{"path", Json{{"type", "string"}}}, {"content", Json{{"type", "string"}}}});
+    const std::vector<std::string> documents{
+        "/// <summary>Adds.</summary>\n/// <param name=\"a\">First.</param>\n/// <param name=\"b\">Second.</param>\nint Add(int a, int b);",
+        "<object data=\"a.swf\">\n  <param name=\"quality\" value=\"high\">\n</object>",
+        "<appender name=\"A\">\n  <param name=\"File\" value=\"a.log\"/>\n</appender>"};
+    int failures = 0;
+    for (const std::string& document : documents) {
+        const Json arguments{{"content", document}, {"path", "a.txt"}};
+        const std::string call = tool_call("write_file", {{"content", document}, {"path", "a.txt"}});
+        for (const Route route : {Route::Strict, Route::Tolerant, Route::Constrained}) {
+            for (const std::string& before : {std::string(), std::string("The stray ` first:")}) {
+                const Turn turn = turn_on(route, declarations, before + call);
+                failures += check(turn.consistent && turn.content == before && turn.arguments() == std::vector<Json>{arguments} &&
+                                      !turn.diagnostics.tolerant_recovered,
+                                  "a value with <param ...> in it was not read whole" + route_name(route) + ": " + before + document);
+            }
+        }
+    }
+    const std::string other = "use <parameter=NAME> here";
+    const Turn swapped      = turn_on(Route::Strict, declarations,
+                                      "<tool_call>\n<function=write_file>\n<param=content>\n" + other +
+                                          "\n</param>\n</function>\n</tool_call>");
+    failures += check(swapped.consistent && swapped.arguments() == std::vector<Json>{Json{{"content", other}}},
+                      "a <param=...> value with <parameter=...> in it was not read whole");
+    // Tolerant, where the value also quotes an unmatched opener: the `<param ...>` on the line of the value's own closer
+    // does not take that closer.
+    const std::string last = "echo '<parameter=x>'\n/// <param name=\"a\">First.</param>";
+    const Turn unmatched   = turn_on(Route::Tolerant, declarations,
+                                     "<tool_call>\n<function=write_file>\n<parameter=content>\n" + last +
+                                         "</parameter>\n</function>\n</tool_call>");
+    failures += check(unmatched.consistent && unmatched.arguments() == std::vector<Json>{Json{{"content", last}}},
+                      "a <param ...> took the closer of the value on its line (tolerant)");
+    return failures;
+}
+
 // A value of no declared type that is text keeps every byte between its framing line breaks, as a declared string does:
 // an edit's indentation, a file's last line break. So does one of a tool the client keeps undeclared, a parameter its
 // tool does not list and a property without a type, on every route. White space around a value that is JSON is not part
@@ -3229,6 +3270,7 @@ int run_tests() {
     failures += test_unclosed_values();
     failures += test_value_cut_inside_closer();
     failures += test_lone_arguments_parameter();
+    failures += test_openers_of_the_other_spelling_in_a_value();
     failures += test_untyped_text_keeps_its_white_space();
     failures += test_python_none();
     failures += test_inner_quote_repair();
