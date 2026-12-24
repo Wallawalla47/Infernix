@@ -1,6 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Brain, ChevronRight, CircleAlert, LoaderCircle, Pencil, RotateCcw, Trash2 } from "lucide-react";
+import { toast } from "sonner";
 
 import { CopyButton } from "@/components/CopyButton";
 import { Button } from "@/components/ui/button";
@@ -87,6 +88,20 @@ function EditBox({
   );
 }
 
+/** Deletes a message at once, and offers to put it back. */
+function deleteWithUndo(qc: QueryClient, chatId: string, messageId: string, said: string): void {
+  const undo = deleteMessage(qc, chatId, messageId);
+  if (undo === null) return;
+  toast(said, {
+    action: {
+      label: "Undo",
+      onClick: () => {
+        if (!undo()) toast.warning("It cannot be put back while a reply is running");
+      },
+    },
+  });
+}
+
 function UserMessage({ chatId, message, busy, last, onOpenImage }: MessageViewProps) {
   const qc = useQueryClient();
   const [editing, setEditing] = useState(false);
@@ -140,7 +155,7 @@ function UserMessage({ chatId, message, busy, last, onOpenImage }: MessageViewPr
               size="icon-xs"
               aria-label="Delete the message"
               disabled={busy}
-              onClick={() => deleteMessage(qc, chatId, message.id)}
+              onClick={() => deleteWithUndo(qc, chatId, message.id, "Message deleted")}
             >
               <Trash2 />
             </Button>
@@ -254,7 +269,7 @@ function AssistantMessage({ chatId, message, modelLabel, live, busy, last }: Mes
                 size="icon-xs"
                 aria-label="Delete the reply"
                 disabled={busy}
-                onClick={() => deleteMessage(qc, chatId, message.id)}
+                onClick={() => deleteWithUndo(qc, chatId, message.id, "Reply deleted")}
               >
                 <Trash2 />
               </Button>

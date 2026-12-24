@@ -37,7 +37,8 @@ import { ImportScriptDialog } from "@/components/models/ImportScriptDialog";
 import { NewConfigDialog } from "@/components/models/NewConfigDialog";
 import { BrowseButton } from "@/components/PathPicker";
 import { StateBadge, StateDot } from "@/components/StateBadge";
-import { useLoadModel } from "@/components/useModelActions";
+import { useLeaveGuard } from "@/components/useLeaveGuard";
+import { useLoadModel, useRestartModel } from "@/components/useModelActions";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -87,7 +88,6 @@ import {
   useSaveConfig,
 } from "@/lib/configs";
 import { getLive, useLive } from "@/lib/events";
-import { setLeaveGuard } from "@/lib/leave-guard";
 import { NGRAM_FORMAT_LABELS, formatBytes, formatContext, formatInt, quantizationLabel } from "@/lib/format";
 import { useDebounced, useLibrary, useOptionMap, useServeOptions, useSettings, useTakesValue } from "@/lib/hooks";
 import { findConfig, findModel } from "@/lib/library";
@@ -312,6 +312,7 @@ function ContextField({ model, form }: { model: ModelArtifact; form: FormContext
         {!model.option_support.context_auto ? null : (
           <button
             type="button"
+            aria-pressed={auto}
             onClick={() => set("auto")}
             className={cn(
               "rounded-md border px-2 py-1 text-xs font-medium transition-colors",
@@ -325,6 +326,7 @@ function ContextField({ model, form }: { model: ModelArtifact; form: FormContext
           <button
             key={preset}
             type="button"
+            aria-pressed={value === preset}
             onClick={() => set(preset)}
             className={cn(
               "rounded-md border px-2 py-1 text-xs font-medium tabular-nums transition-colors",
@@ -376,8 +378,8 @@ function ConcurrencyField({ form }: { form: FormContext }) {
       form={form}
       label="Concurrent requests"
       flag="--max-concurrency"
-      help="Resident execution lanes (1-8; the server's default is 1), fixed at startup. Each lane holds its own context and requests decode together in one batch. Requests beyond the lanes wait in the queue."
-      usage="Two suits a coding agent with subagents, and is the launcher's default. Raise it for several clients at once. Each lane takes GPU memory from the KV cache, so more lanes leave less room for context."
+      help="How many requests run at the same time (1-8; the server's default is 1), fixed at startup. Each has a lane of its own, which holds its context, and the lanes generate together in one batch. Further requests wait in the queue."
+      usage="Two suit a coding agent with subagents. Raise it for several clients at once. Each lane takes GPU memory from the KV cache, so more lanes leave less room for context."
     >
       <div className="flex items-center gap-4">
         <Slider
@@ -477,6 +479,9 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
   const value = current.length > 0 ? current : UNSET;
   const dspine = model.family === "qwen3.8-27b";
   const dspine2 = model.family === "qwen4-35b-a3b";
+  // Only the 35B's bare conversions and Flash-Next want Flash-Next's kind of companion; Inkling 2 and Muse have their own.
+  const inkling = model.family === "inkling2-mini";
+  const muse = model.family === "muse-glimmer-30b";
   const label = dspine ? "DSpine drafter" : dspine2 ? "DSpine2 drafter" : "DFlash2 drafter";
   const kindOf = (path: string) => compatible.find((drafter) => drafter.path === path)?.kind ?? "";
   // On the 27B naming a DSpine drafter selects --spec dspine, on the 35B naming a DSpine2 drafter does; a DFlash2
@@ -498,14 +503,22 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
           ? "Tencent's DSpine drafter artifact, verified as DFlash2's drafts. Measured at one request: 12-17 % faster on code, 0-4 % on sampled prose, 5-6 % slower on short chats. Naming it selects --spec dspine (Auto never picks it). None by default."
           : dspine2
             ? "Tencent's DSpine2 drafter artifact, verified as DFlash2's drafts: it reads the model's own attention and recurrent state, so it accepts more drafts on long contexts, but its proposal takes longer. Measured on NVFP4 Dense8 against the bundled DFlash2: 9 % faster one request at a time in an agentic replay (prompts of 25K-125K tokens), 12-23 % slower on short prompts at one to four requests, level at eight. On FP8: 7-14 % faster after long prompts, 6-14 % slower on short ones. Naming it selects --spec dspine. None by default."
-            : "Inco AI's DFlash2 drafter, a companion artifact to the model. It is 8-11 % faster than the model's own MTP drafter; with --spec auto, naming it selects it. None by default: Auto then uses a companion it finds alone beside the model, else the model's own drafter."
+            : inkling
+              ? "Inco AI's DFlash2 drafter for Inkling 2 Mini, a companion file (515 MB). With Speculative decoding on Auto, naming it selects it in place of the artifact's own DSpark drafter. None by default."
+              : muse
+                ? "Meta's DFlash2 drafter as a companion file, for an artifact converted without it. With Speculative decoding on Auto, naming it selects it. None by default: the model then generates without a drafter."
+                : "Inco AI's DFlash2 drafter, a companion file to the model. It is 8-11 % faster than the model's own MTP drafter; with Speculative decoding on Auto, naming it selects it. None by default: Auto then uses a companion it finds alone beside the model, else the model's own drafter."
       }
       usage={
         dspine
           ? "Choose it for long agent and coding sessions; leave None for short chats. It takes no tree verification or proposal head."
           : dspine2
             ? "Choose it for agent sessions with long contexts that mostly send one request at a time. Leave None for short prompts or several requests at once."
-            : "Choose it: it is the recommended drafter for this model. With None the model's own MTP drafter runs."
+            : inkling
+              ? "Leave None for long contexts and agent work, where the bundled DSpark was faster. Choose it for short prompts."
+              : muse
+                ? "Choose it when you have it: this artifact has no drafter of its own. The published artifacts hold it already."
+                : "Choose it: it is the recommended drafter for this model. With None the model's own MTP drafter runs."
       }
     >
       <Select value={value} onValueChange={choose}>
@@ -513,7 +526,17 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value={UNSET}>{dspine || dspine2 ? "None (the artifact's own drafters)" : "None (the model's MTP drafter)"}</SelectItem>
+          <SelectItem value={UNSET}>
+            {dspine || dspine2
+              ? "None (the artifact's own drafters)"
+              : inkling
+                ? model.has_dspark
+                  ? "None (the artifact's DSpark drafter)"
+                  : "None"
+                : muse
+                  ? "None"
+                  : "None (the model's MTP drafter)"}
+          </SelectItem>
           {compatible.map((drafter) => (
             <SelectItem key={drafter.path} value={drafter.path}>
               {drafter.name} · {formatBytes(drafter.bytes)} · {drafter.dir}
@@ -535,6 +558,19 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
             Download Qwen4-35B-A3B-DSpine2-NVFP4-Infernix
           </Link>{" "}
           (389 MB).
+        </div>
+      ) : compatible.length === 0 && inkling ? (
+        <div className="text-xs text-muted-foreground">
+          No DFlash2 drafter for this model in your folders: it is the optional{" "}
+          <code className="font-mono text-[11px]">drafter/Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix</code> of the{" "}
+          <Link to="/discover" className="font-medium text-foreground underline-offset-4 hover:underline">
+            Inkling-2-Mini-Infernix
+          </Link>{" "}
+          repository.
+        </div>
+      ) : compatible.length === 0 && muse ? (
+        <div className="text-xs text-muted-foreground">
+          No DFlash2 drafter for this model in your folders. The published Muse Glimmer 1.5 artifacts hold theirs.
         </div>
       ) : compatible.length === 0 ? (
         <div className="text-xs text-muted-foreground">
@@ -562,8 +598,8 @@ function NgramVolumeField({ model, form, library }: { model: ModelArtifact; form
       form={form}
       label="N-gram volume"
       flag="--ngram-volume"
-      help="The model's per-layer (PLE) n-gram embedding table, read from the drive on demand or held in RAM (see N-gram table residency). Any of the published tables runs any Flash-Next conversion. Default: the artifact's own table beside it (its path + .ngram)."
-      usage="The model cannot start without one. Use the FP8 table (recommended), or the artifact's own when it has one beside it."
+      help={`The model's per-layer (PLE) n-gram embedding table, read from the drive on demand or held in RAM (see N-gram table residency). Any table published for ${model.family_label} works with any ${model.family_label} artifact. Default: the artifact's own table beside it (its path + .ngram).`}
+      usage="The model cannot start without one. Use the artifact's own when it has one beside it, else the FP8 table (recommended)."
     >
       <Select
         value={value}
@@ -630,10 +666,10 @@ function AdapterField({ model, form, library, conditional = false }: { model: Mo
   return (
     <FieldShell
       form={form}
-      label={conditional ? "Conditional LoRA" : "LoRA adapter"}
+      label={conditional ? "Dynamic LoRA adapter" : "LoRA adapter"}
       flag={flag}
-      help={conditional ? "Select a PEFT adapter that targets supported projections for this exact model. A unique gate fitted to this artifact is selected automatically." : "A Hugging Face PEFT LoRA adapter (its folder, or its adapter_model.safetensors with adapter_config.json beside it), applied at load on top of the model's weights: plain LoRA on the attention and MLP projections, the routed experts, the router, the output head and the token embedding, up to rank 128. The artifact is unchanged; GGUF adapters are not read. The lossless route computes it as PEFT does, for the attention and dense MLP projections only. None by default."}
-      usage={conditional ? "Also choose a gate. An always-on LoRA may stay beside it: every request runs with that one, and selected conversations with both. A loop adapter may stay too. Clear the ablation sidecar and the dynamic ablation setting. Lossless mode is unavailable." : "Use it to add a fine-tune, such as a coding-agent adapter, without converting a new artifact. Pick one made for this base model; another base's gives output it was not trained for. Its factors take VRAM (304 MiB for a rank-32 adapter on every projection of a 27B, 87 MiB for a rank-16 one on every module of Qwen4-35B-A3B): Will it fit? checks as soon as you pick one."}
+      help={conditional ? "A Hugging Face PEFT LoRA adapter that only some conversations use: the gate below decides which. When exactly one gate in your folders was fitted on this artifact, choosing an adapter selects it too. None by default." : "A Hugging Face PEFT LoRA adapter (its folder, or its adapter_model.safetensors with adapter_config.json beside it), applied at load on top of the model's weights: plain LoRA on the attention and MLP projections, the routed experts, the router, the output head and the token embedding, up to rank 128. The artifact is unchanged; GGUF adapters are not read. The lossless route computes it as PEFT does, for the attention and dense MLP projections only. None by default."}
+      usage={conditional ? "Use it for an adapter most requests should not have. It needs a gate. A LoRA adapter (above) may stay: every request runs with that one, and selected conversations with both. A loop adapter may stay too. Not together with an ablation sidecar, dynamic ablation or the lossless route." : "Use it to add a fine-tune, such as a coding-agent adapter, without converting a new artifact. Pick one made for this base model; another base's gives output it was not trained for. Its factors take VRAM (304 MiB for a rank-32 adapter on every projection of a 27B, 87 MiB for a rank-16 one on every module of Qwen4-35B-A3B): Will it fit? checks as soon as you pick one."}
     >
       <div className="flex gap-2">
         <Select
@@ -643,7 +679,7 @@ function AdapterField({ model, form, library, conditional = false }: { model: Mo
             if (next !== OTHER_ADAPTER) set(next === UNSET ? null : next);
           }}
         >
-          <SelectTrigger aria-label={conditional ? "Conditional LoRA" : "LoRA adapter"}>
+          <SelectTrigger aria-label={conditional ? "Dynamic LoRA adapter" : "LoRA adapter"}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -679,7 +715,7 @@ function AdapterField({ model, form, library, conditional = false }: { model: Mo
           placeholder="The adapter's folder, or its adapter_model.safetensors"
           mono
           path
-          ariaLabel={conditional ? "Conditional LoRA path" : "LoRA adapter path"}
+          ariaLabel={conditional ? "Dynamic LoRA adapter path" : "LoRA adapter path"}
         />
       ) : null}
       {current.length > 0 && known && !fits.some((adapter) => samePath(adapter.path, current)) ? (
@@ -704,7 +740,7 @@ function AdapterField({ model, form, library, conditional = false }: { model: Mo
 /** The Select item that shows the path box for a sidecar outside the library. */
 const OTHER_SIDECAR = "__other_sidecar__";
 
-function SidecarField({ model, form, library, conditional = false }: { model: ModelArtifact; form: FormContext; library: Library; conditional?: boolean }) {
+function SidecarField({ model, configId, form, library, conditional = false }: { model: ModelArtifact; configId: string; form: FormContext; library: Library; conditional?: boolean }) {
   const flag = conditional ? "--ablation-gate" : "--ablate";
   const current = getFlagString(form.args, flag, form.takesValue);
   // Fitted on this artifact first, then those that fit its geometry; the others cannot load on it.
@@ -720,16 +756,16 @@ function SidecarField({ model, form, library, conditional = false }: { model: Mo
     [
       sidecar.name,
       sidecar.fitted_models.includes(model.key) ? "fitted on this artifact" : `fitted on ${sidecar.fitted_artifact ?? "another artifact"}`,
-      conditional ? (sidecar.gate_only ? "standalone gate" : "sidecar gate") : `cuts ${sidecar.attn_layers} attention + ${sidecar.mlp_layers} MLP layers`,
+      conditional ? (sidecar.gate_only ? "gate" : "an ablation sidecar's gate") : `cuts ${sidecar.attn_layers} attention + ${sidecar.mlp_layers} MLP layers`,
       ...(!conditional && sidecar.gated ? ["gated"] : []),
     ].join(" · ");
   return (
     <FieldShell
       form={form}
-      label={conditional ? "Request gate" : "Ablation sidecar"}
+      label={conditional ? "Gate" : "Ablation sidecar"}
       flag={flag}
-      help={conditional ? "Choose a standalone detector or a gated sidecar. Only the detector is used." : "An ablation sidecar's .safetensors file: a direction (such as refusal) removed from the attention and MLP outputs of the layers it lists, at the strength it gives each. The artifact is unchanged. None by default. docs/ablate.md"}
-      usage={conditional ? "Prefer a gate fitted on this artifact. Selected conversations restart prefill with the conditional adapter before any reply is sent." : "A sidecar is fitted to one artifact's activations: one fitted on another conversion of the same model may load (the geometry matches) but was not measured there, so prefer one fitted on this artifact. The start refuses a malformed sidecar, and the lossless route."}
+      help={conditional ? "The small file that decides which conversations use the adapter above: it reads each user message and gives a score. A gate file, or an ablation sidecar that holds a gate (its cut is not used). None by default." : "An ablation sidecar's .safetensors file: a direction (such as refusal) removed from the attention and MLP outputs of the layers it lists, at the strength it gives each. The artifact is unchanged. None by default. docs/ablate.md"}
+      usage={conditional ? "Prefer a gate fitted on this artifact. When it selects a conversation, the prompt is processed again with the adapter before any reply is sent, so that first answer takes longer to start." : "A sidecar is fitted to one artifact's activations: one fitted on another conversion of the same model may load (the geometry matches) but was not measured there, so prefer one fitted on this artifact. The start refuses a malformed sidecar, and the lossless route."}
     >
       <div className="flex gap-2">
         <Select
@@ -739,7 +775,7 @@ function SidecarField({ model, form, library, conditional = false }: { model: Mo
             if (next !== OTHER_SIDECAR) set(next === UNSET ? null : next);
           }}
         >
-          <SelectTrigger aria-label={conditional ? "Request gate" : "Ablation sidecar"}>
+          <SelectTrigger aria-label={conditional ? "Gate" : "Ablation sidecar"}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -754,8 +790,8 @@ function SidecarField({ model, form, library, conditional = false }: { model: Mo
         </Select>
         <BrowseButton
           value={current}
-          title={conditional ? "Request gate" : "Ablation sidecar"}
-          description="The sidecar's .safetensors file, on the computer running the launcher."
+          title={conditional ? "Gate" : "Ablation sidecar"}
+          description={`The ${conditional ? "gate" : "sidecar"}'s .safetensors file, on the computer running the launcher.`}
           files={{ extensions: [".safetensors"] }}
           onSelect={(path) => {
             setTyping(false);
@@ -767,26 +803,28 @@ function SidecarField({ model, form, library, conditional = false }: { model: Mo
         <CommitInput
           value={listed ? "" : current}
           onCommit={(text) => set(text.length > 0 ? text : null)}
-          placeholder="The sidecar's .safetensors file"
+          placeholder={`The ${conditional ? "gate" : "sidecar"}'s .safetensors file`}
           mono
           path
-          ariaLabel={conditional ? "Request gate path" : "Ablation sidecar path"}
+          ariaLabel={conditional ? "Gate path" : "Ablation sidecar path"}
         />
       ) : null}
       {listed && !listed.fitted_models.includes(model.key) ? (
         <div className="flex items-center gap-1.5 text-xs text-warning">
           <TriangleAlert className="size-3.5 shrink-0" />
           <span>
-            This sidecar was fitted on {listed.fitted_artifact ?? "another artifact"}: its {conditional ? "gate" : "cut"} has not been measured on this artifact.
+            This {conditional ? "gate" : "sidecar"} was fitted on {listed.fitted_artifact ?? "another artifact"}: its {conditional ? "gate" : "cut"} has not been measured on this artifact.
           </span>
         </div>
       ) : null}
       {fits.length === 0 ? (
         <div className="text-xs text-muted-foreground">
-          {conditional ? "No fitted gate for this model in your folders." : "No sidecar for this model in your folders."}{" "}
-          <Link to={`/ablation?model=${encodeURIComponent(model.key)}`} className="font-medium text-foreground underline-offset-4 hover:underline">
-            Set up dynamic LoRA
-          </Link>
+          {conditional ? "No gate for this model in your folders." : "No sidecar for this model in your folders."}{" "}
+          {conditional ? (
+            <Link to={`/ablation?model=${encodeURIComponent(configId)}`} className="font-medium text-foreground underline-offset-4 hover:underline">
+              Set up dynamic LoRA step by step
+            </Link>
+          ) : null}
         </div>
       ) : null}
     </FieldShell>
@@ -955,7 +993,6 @@ export function ModelConfigurePage() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [creating, setCreating] = useState<"duplicate" | "new" | null>(null);
   const [importing, setImporting] = useState(false);
-  const [leaveTo, setLeaveTo] = useState<string | null>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -965,13 +1002,18 @@ export function ModelConfigurePage() {
     setTextError(null);
   }, [id]);
 
+  // A copy saved elsewhere (another tab, a phone) replaces a draft that holds no edits of this page.
   useEffect(() => {
     if (!config) return;
     if (draftRef.current === null || !dirtyRef.current) baselineRef.current = config;
     setDraft((old) => (old === null || !dirtyRef.current ? fromConfig(config) : old));
   }, [config]);
 
-  const dirty = draft !== null && config !== null && draftDiffers(draft, config);
+  // Edits are what differs from the copy the draft was taken from, not from one that has just arrived. Text still being
+  // typed in the parameters box is an edit before the box is left.
+  const typed = textEditing ? tokenize(text) : null;
+  const textDirty = typed !== null && (typed.error !== null || !sameArgs(typed.args, draft?.args ?? []));
+  const dirty = draft !== null && config !== null && (textDirty || draftDiffers(draft, baselineRef.current ?? config));
   dirtyRef.current = dirty;
   // The latest draft, for a save that finishes after more edits.
   const draftRef = useRef<Draft | null>(null);
@@ -984,22 +1026,10 @@ export function ModelConfigurePage() {
   const form: FormContext = { args, setArgs, takesValue, defaultArgs: config?.default_args ?? [] };
   const available = (flag: string) => optionMap === null || optionMap.has(flag);
 
-  // Unsaved edits: the app's own links ask before leaving, and so does closing or reloading the page.
-  useEffect(() => {
-    const remove = setLeaveGuard((path) => {
-      if (!dirtyRef.current) return false;
-      setLeaveTo(path);
-      return true;
-    });
-    const beforeUnload = (event: BeforeUnloadEvent) => {
-      if (dirtyRef.current) event.preventDefault();
-    };
-    window.addEventListener("beforeunload", beforeUnload);
-    return () => {
-      remove();
-      window.removeEventListener("beforeunload", beforeUnload);
-    };
-  }, []);
+  const { goTo, dialog: leaveDialog } = useLeaveGuard(
+    dirtyRef,
+    `Your edits to ${config?.name ?? "this configuration"} are not saved. Save them first to keep them.`,
+  );
 
   const debouncedArgs = useDebounced(args, 300);
   // The environment goes into the preview too (the launcher renders it), keyed by its text: an array would be a new
@@ -1026,7 +1056,7 @@ export function ModelConfigurePage() {
   const setDefault = useMutation({
     mutationFn: (value: string | null) => api.saveSettings({ default_model: value }),
   });
-  const restart = useMutation({ mutationFn: (model: string) => api.restart(model) });
+  const restart = useRestartModel();
 
   /** Takes a configuration the launcher answered as the new starting point of the draft. */
   const adopt = (saved: ModelConfig) => {
@@ -1034,12 +1064,6 @@ export function ModelConfigurePage() {
     baselineRef.current = saved;
     setDraft(fromConfig(saved));
     setTextEditing(false);
-  };
-
-  /** Opens another page, asking first when there are unsaved changes. */
-  const goTo = (path: string) => {
-    if (dirtyRef.current) setLeaveTo(path);
-    else navigate(path);
   };
 
   if (!library && libraryLoading) {
@@ -1107,7 +1131,7 @@ export function ModelConfigurePage() {
   const envCount = (draft?.env ?? []).filter((row) => row.name.trim().length > 0).length;
   const textValue = textEditing ? text : argsToText(args, takesValue);
   // The box holds text that cannot be read: the draft behind it still has the earlier parameters, so checks wait.
-  const textProblem = textEditing ? tokenize(text).error : null;
+  const textProblem = typed?.error ?? null;
 
   const onSave = (then?: "load" | "restart") => {
     if (!draft) return;
@@ -1158,7 +1182,7 @@ export function ModelConfigurePage() {
           else if (then === "restart") {
             // The model loaded may have changed (another browser) since this page asked: restart only this one.
             const now = liveInstance(getLive().instance);
-            if (now !== null && now.model_key === saved.id) restart.mutate(saved.id);
+            if (now !== null && now.model_key === saved.id) restart.restart(saved.id);
             else toast.warning("Saved. Another model is loaded now, so nothing was restarted.");
           } else toast.success("Saved");
         },
@@ -1392,8 +1416,8 @@ export function ModelConfigurePage() {
                 {fields.includes("--ngram-volume") && library ? <NgramVolumeField model={model} form={form} library={library} /> : null}
                 {fields.includes("--lora") && library ? <AdapterField model={model} form={form} library={library} /> : null}
                 {fields.includes("--dynamic-lora") && library ? <AdapterField conditional model={model} form={form} library={library} /> : null}
-                {fields.includes("--ablation-gate") && library ? <SidecarField conditional model={model} form={form} library={library} /> : null}
-                {fields.includes("--ablate") && library ? <SidecarField model={model} form={form} library={library} /> : null}
+                {fields.includes("--ablation-gate") && library ? <SidecarField conditional model={model} configId={config.id} form={form} library={library} /> : null}
+                {fields.includes("--ablate") && library ? <SidecarField model={model} configId={config.id} form={form} library={library} /> : null}
                 <Controls controls={controls} form={form} />
               </Section>
             ))}
@@ -1531,8 +1555,10 @@ export function ModelConfigurePage() {
             {dirty ? "Unsaved changes" : "All changes saved"}
           </span>
           <Separator orientation="vertical" className="mx-1 hidden h-5 sm:block" />
-          <span className="hidden min-w-0 truncate text-xs text-muted-foreground sm:inline">
-            {loadedHere
+          <span className={cn("hidden min-w-0 truncate text-xs text-muted-foreground sm:inline", model.missing_files.length > 0 && "text-critical")}>
+            {model.missing_files.length > 0
+              ? `It cannot load: ${model.missing_files.length} file${model.missing_files.length === 1 ? " is" : "s are"} missing or incomplete (${model.missing_files.slice(0, 2).join(", ")}${model.missing_files.length > 2 ? ", …" : ""})`
+              : loadedHere
               ? "This configuration is loaded: restart it to apply changes."
               : sibling
                 ? `${sibling.name} of this model is loaded: Save and load switches to ${config.name}.`
@@ -1557,7 +1583,7 @@ export function ModelConfigurePage() {
               Save
             </Button>
             {loadedHere ? (
-              <Button size="sm" disabled={save.isPending || restart.isPending} onClick={() => onSave("restart")}>
+              <Button size="sm" disabled={save.isPending || restart.pending} onClick={() => onSave("restart")}>
                 <RotateCw />
                 Save and restart
               </Button>
@@ -1633,21 +1659,8 @@ export function ModelConfigurePage() {
           });
         }}
       />
-      <ConfirmDialog
-        open={leaveTo !== null}
-        onOpenChange={(open) => {
-          if (!open) setLeaveTo(null);
-        }}
-        title="Discard the unsaved changes?"
-        description={`Your edits to ${config.name} are not saved. Save them first to keep them.`}
-        confirmLabel="Discard and leave"
-        destructive
-        onConfirm={() => {
-          const path = leaveTo;
-          dirtyRef.current = false;
-          if (path) navigate(path);
-        }}
-      />
+      {leaveDialog}
+      {restart.dialog}
       <NewConfigDialog
         open={creating !== null}
         onOpenChange={(open) => {
@@ -1671,7 +1684,16 @@ export function ModelConfigurePage() {
         onOpenChange={setImporting}
         preferConfigId={config.id}
         onApplied={(saved, created) => {
-          if (!created && saved.id === config.id) adopt(saved);
+          if (created || saved.id !== config.id) return;
+          if (!dirtyRef.current) {
+            adopt(saved);
+            return;
+          }
+          // The script's parameters and environment replace the page's; its other unsaved edits stay.
+          const fresh = fromConfig(saved);
+          baselineRef.current = saved;
+          setTextEditing(false);
+          setDraft((old) => (old ? { ...old, args: fresh.args, env: fresh.env } : fresh));
         }}
       />
       {dialog}

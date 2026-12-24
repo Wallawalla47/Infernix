@@ -3,13 +3,12 @@
 // options themselves, grouped into the form's sections, are in options.ts.
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { CircleHelp } from "lucide-react";
 
+import { HelpTip } from "@/components/HelpTip";
 import { BrowseButton } from "@/components/PathPicker";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Hint } from "@/components/ui/tooltip";
 import { getFlag, getFlagValues, rangeProblem, setExcluding, setFlagValues, type TakesValue } from "@/lib/args";
 import { typedValue, type AutoRule } from "@/lib/speculation";
 import { baseName, cleanPath, cn } from "@/lib/utils";
@@ -95,33 +94,21 @@ function Row({
   wide?: boolean;
 }) {
   const configured = configDefault(form, flag);
-  const spoken = [help, configured !== null ? `This model's default configuration: ${configured}.` : "", usage ? `When to use: ${usage}` : ""]
-    .filter((part) => part.length > 0)
-    .join(" ");
   return (
     <div className={cn("flex gap-3 py-2.5", wide ? "flex-col" : "flex-col sm:flex-row sm:items-center sm:justify-between")}>
       <div className="min-w-0 sm:max-w-[58%]">
         <div className="flex items-center gap-1.5 text-sm font-medium">
           {label}
-          <Hint
-            label={
-              <span className="block max-w-sm leading-relaxed">
-                {help}
-                <ConfigDefaultNote value={configured} />
-                {usage ? (
-                  <span className="mt-1.5 block text-muted-foreground">
-                    <span className="font-medium text-foreground">When to use: </span>
-                    {usage}
-                  </span>
-                ) : null}
+          <HelpTip title={label}>
+            {help}
+            <ConfigDefaultNote value={configured} />
+            {usage ? (
+              <span className="mt-1.5 block text-muted-foreground">
+                <span className="font-medium text-foreground">When to use: </span>
+                {usage}
               </span>
-            }
-          >
-            <CircleHelp
-              className="size-3.5 cursor-help text-muted-foreground/70"
-              aria-label={spoken}
-            />
-          </Hint>
+            ) : null}
+          </HelpTip>
         </div>
         <code className="mt-0.5 block font-mono text-[11px] text-muted-foreground">{flag}</code>
       </div>
@@ -335,6 +322,11 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
     case "auto": {
       const text = typeof current === "string" ? current : "";
       const isAuto = text === "auto";
+      // Nothing is written and the server's own default is auto: auto is in force, and only a number replaces it.
+      const autoByDefault =
+        text.length === 0 &&
+        (control.placeholder ?? "").startsWith("auto") &&
+        !(control.flag === "--kv-capacity" && getFlag(args, "--no-prefix-reuse", takesValue) !== undefined);
       const rule = control.rule?.(args, takesValue);
       const cleared = rule?.cleared ?? null;
       return (
@@ -354,9 +346,9 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
             />
             <label className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
               <Switch
-                checked={isAuto}
+                checked={isAuto || autoByDefault}
                 // Off would leave nothing the server takes: a number in the box replaces auto.
-                disabled={rule !== undefined && (isAuto ? cleared === "auto" : !rule.auto)}
+                disabled={autoByDefault || (rule !== undefined && (isAuto ? cleared === "auto" : !rule.auto))}
                 onCheckedChange={(checked) => set(checked ? "auto" : cleared)}
                 aria-label={`${control.label}: auto`}
               />

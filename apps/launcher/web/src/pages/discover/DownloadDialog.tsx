@@ -80,16 +80,6 @@ export function repoName(repo: string): string {
   return parts[parts.length - 1] || repo;
 }
 
-/** Whether the library already holds this catalog entry's artifact (matched by name). */
-export function inLibrary(entry: CatalogEntry, library: Library | undefined): boolean {
-  if (!library) return false;
-  const name = repoName(entry.repo).toLowerCase();
-  const match = (fileName: string, artifactName: string) =>
-    fileName.toLowerCase().startsWith(name) || artifactName.toLowerCase() === name;
-  if (entry.kind === "drafter") return library.drafters.some((drafter) => match(drafter.file_name, drafter.name));
-  return library.models.some((model) => match(model.file_name, model.name));
-}
-
 const NONE = "none";
 
 function optionKey(repo: string, file: string): string {
@@ -493,6 +483,7 @@ export function DownloadDialog({
             <Input
               value={destText}
               onChange={(event) => setDest(event.target.value)}
+              aria-label="Save to"
               placeholder="Choose a folder"
               className="font-mono text-xs"
               spellCheck={false}

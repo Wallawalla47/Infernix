@@ -3,7 +3,8 @@ import { ArrowDown, MessagesSquare } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { modelName, type ChatEntry } from "@/lib/chat";
+import { modelName, pinnedConfig, type ChatEntry } from "@/lib/chat";
+import { useLive } from "@/lib/events";
 import { useLibrary } from "@/lib/hooks";
 import { cn } from "@/lib/utils";
 import { MessageView } from "./MessageView";
@@ -34,6 +35,7 @@ export function Conversation({ entry, className }: { entry: ChatEntry; className
 
   const { chat, reply } = entry;
   const messages = chat.messages;
+  const answering = useLive((live) => pinnedConfig(chat.model, live.instance));
   const busy = reply !== null;
 
   const toEnd = useCallback((smooth = false) => {
@@ -98,8 +100,9 @@ export function Conversation({ entry, className }: { entry: ChatEntry; className
               <div className="max-w-md">
                 <div className="font-medium">Start a conversation</div>
                 <div className="mt-1 text-sm text-muted-foreground">
-                  Messages go to {chat.model === null ? "the loaded model" : modelName(library, chat.model)} through the
-                  launcher's OpenAI endpoint, like any client's. A model that is not loaded loads with the first message.
+                  Messages go to {answering === null ? "the loaded model" : modelName(library, answering)}
+                  {answering !== chat.model ? ", which is pinned," : ""} through the launcher's OpenAI endpoint, like any
+                  client's. A model that is not loaded loads with the first message.
                 </div>
               </div>
             </div>

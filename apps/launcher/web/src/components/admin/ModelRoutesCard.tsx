@@ -2,10 +2,11 @@
 // list sends requests whose `model` matches a wildcard pattern to a configuration (or the loaded
 // model), first match wins. The list is edited as a draft and saved as a whole.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, FlaskConical, Pin, Plus, RotateCcw, Route as RouteIcon, Save, X } from "lucide-react";
 
 import { FieldRow, SectionCardTitle } from "@/components/common";
+import { useLeaveGuard } from "@/components/useLeaveGuard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -59,6 +60,9 @@ export function ModelRoutesCard({
   // What the launcher stores: patterns trimmed.
   const mine = canonRoutes(draft);
   const dirty = !sameRoutes(mine, saved);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  const { dialog: leaveDialog } = useLeaveGuard(dirtyRef, "Your changes to the model routes are not saved. Save them first to keep them.");
   // Another change to the saved routes arrived while this draft held edits: saving would replace it.
   const conflict = dirty && !sameRoutes(saved, base);
   const invalid = draft.some((route) => route.pattern.trim().length === 0);
@@ -84,6 +88,7 @@ export function ModelRoutesCard({
 
   return (
     <Card className={cn("gap-2", className)}>
+      {leaveDialog}
       <CardHeader>
         <CardTitle>
           <SectionCardTitle icon={RouteIcon}>Model routing</SectionCardTitle>

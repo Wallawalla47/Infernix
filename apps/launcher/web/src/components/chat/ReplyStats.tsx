@@ -44,8 +44,8 @@ function FinishedRow({ stats }: { stats: ChatStats }) {
       <Stat label="Prefill" value={formatTokS(stats.prefill_tok_s)} hint="Prompt tokens per second, over the tokens not in the prefix cache" />
       <Stat label="Decode" value={formatTokS(stats.decode_tok_s)} hint="Output tokens per second" />
       <Stat label="Cache hit" value={formatRatio(cacheHitRatio(stats), 0)} hint={cacheHint(stats)} />
-      <Stat label="Prompt" value={formatInt(stats.prompt_tokens)} />
-      <Stat label="Output" value={formatInt(stats.output_tokens)} />
+      <Stat label="Prompt" value={formatInt(stats.prompt_tokens)} hint="Prompt tokens" />
+      <Stat label="Output" value={formatInt(stats.output_tokens)} hint="Output tokens" />
       {drafts ? <Stat label="Drafts accepted" value={drafts} hint="Accepted of the draft tokens offered" /> : null}
       <Stat label="Total" value={formatMs(stats.total_ms)} />
     </Row>
@@ -84,10 +84,10 @@ function LiveRow({ live }: { live: LiveStats }) {
           <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary" />
           Reading the prompt
         </span>
-        <Stat label="Prompt" value={formatPercent(percent)} hint={progress ? `${formatInt(progress.processed)} of ${formatInt(progress.total)} tokens` : undefined} />
+        <Stat label="Read" value={formatPercent(percent)} hint={progress ? `${formatInt(progress.processed)} of ${formatInt(progress.total)} tokens` : undefined} />
         <Stat label="Prefill" value={formatTokS(live.prefill_tok_s)} />
         <Stat label="Cache hit" value={formatRatio(cacheHitRatio(live), 0)} hint={cacheHint(live)} />
-        <Stat label="Tokens" value={formatInt(live.prompt_tokens)} />
+        <Stat label="Prompt" value={formatInt(live.prompt_tokens)} hint="Prompt tokens" />
         <Stat label="Elapsed" value={formatMs(elapsed)} />
       </Row>
     );
@@ -146,7 +146,7 @@ export function MessageStats({ stats, model }: { stats: ChatStats; model: string
   );
   return (
     <Hint label={detail}>
-      <span className="min-w-0 cursor-default truncate text-[11px] text-muted-foreground tabular-nums">
+      <span tabIndex={0} className="min-w-0 cursor-default truncate text-[11px] text-muted-foreground tabular-nums">
         {model} · {formatTokS(stats.decode_tok_s)} · TTFT {formatMs(stats.ttft_ms)} · {formatInt(stats.output_tokens)} tokens
       </span>
     </Hint>

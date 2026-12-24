@@ -36,7 +36,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { guardLink } from "@/lib/leave-guard";
+import { guardLink, guardPath } from "@/lib/leave-guard";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { Hint } from "@/components/ui/tooltip";
 import { useLive } from "@/lib/events";
@@ -137,7 +137,12 @@ function LiveStatus() {
   const launcher = useLive((live) => live.launcher);
   const state = instance?.state ?? "idle";
   const rate = metrics?.live.tok_s ?? null;
-  const generating = metrics?.live.state === "generating" || metrics?.live.state === "reading";
+  const activity =
+    metrics?.live.state === "reading"
+      ? "Reading a prompt"
+      : metrics?.live.state === "generating" && rate !== null
+        ? formatTokS(rate)
+        : "Ready for requests";
   return (
     <div className="mx-3 rounded-xl border bg-card p-3 shadow-xs">
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -150,7 +155,7 @@ function LiveStatus() {
       </div>
       {state === "ready" || instance?.phase ? (
         <div className="mt-1 text-xs text-muted-foreground tabular-nums [overflow-wrap:anywhere]">
-          {state === "ready" ? (generating && rate !== null ? formatTokS(rate) : "Idle, ready for requests") : instance?.phase}
+          {state === "ready" ? activity : instance?.phase}
         </div>
       ) : null}
       <IncidentLine />
@@ -246,7 +251,11 @@ function EndpointMenu() {
           </DropdownMenuItem>
         ))}
         <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={() => navigate("/connect")}>
+        <DropdownMenuItem
+          onSelect={() => {
+            if (!guardPath("/connect")) navigate("/connect");
+          }}
+        >
           <Plug />
           Set up a coding tool…
         </DropdownMenuItem>
@@ -287,7 +296,7 @@ function OfflineBanner() {
   const show = !connected && (everConnected ? since !== null && now - since > 1500 : now - bootTime > 2500);
   if (!show) return null;
   return (
-    <div className="flex items-center gap-2 border-b border-critical/40 bg-critical/10 px-4 py-2 text-sm md:px-6">
+    <div role="status" className="flex items-center gap-2 border-b border-critical/40 bg-critical/10 px-4 py-2 text-sm md:px-6">
       <WifiOff className="size-4 shrink-0 text-critical" />
       <span className="font-medium">Launcher offline</span>
       <span className="text-muted-foreground">Reconnecting… the page updates again once infernix-launcher is reachable.</span>

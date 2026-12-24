@@ -32,7 +32,7 @@ The console prints the addresses and the browser opens the web UI:
 |---|---|
 | `--host H`, `--port N` | listen address for this run (default: the saved settings, `127.0.0.1:1234`) |
 | `--take-over N` | [Take control of a running server](#attach-to-a-running-server) on local port N instead of autoloading a model. Quitting the launcher stops it. |
-| `--data-dir DIR` | the folder of the launcher's memory file and logs (default below) |
+| `--data-dir DIR` | the folder of the launcher's settings file and logs (default below) |
 | `--serve FILE` | the `infernix-serve` to run (default: the one beside the launcher) |
 | `--no-browser` | do not open the web UI |
 | `--ui-dir DIR` | serve the web UI from a folder (web UI development) |
@@ -51,7 +51,7 @@ program or a shortcut that gives it none), the launcher makes a hidden console o
 ## What it remembers
 
 Everything persists between runs in one file beside the launcher, `infernix-launcher.json`, so the
-launcher is portable and its memory travels with its folder:
+launcher is portable and its settings travel with its folder:
 
 | In `infernix-launcher.json` | |
 |---|---|
@@ -65,10 +65,10 @@ folder), `infernix-launcher-usage.json` ([Usage](#usage)), `chats/` (one file pe
 images), `launcher-prefix-cache/`, each model's saved prefix cache when **Keep each model's prefix
 cache** is on (several GB per model), and the scratch folders `plans/` and `updates/`.
 
-The memory belongs to that copy of the launcher, wherever it is started from: unzipping a new
+The settings belong to that copy of the launcher, wherever it is started from: unzipping a new
 release into another folder starts afresh, so copy `infernix-launcher.json` across (or start the new
 launcher with `--data-dir` pointing at the old folder). A launcher in a folder it cannot write to
-(such as `C:\Program Files`) keeps its memory in `%LOCALAPPDATA%\Infernix\launcher` instead (Linux
+(such as `C:\Program Files`) keeps its settings in `%LOCALAPPDATA%\Infernix\launcher` instead (Linux
 `$XDG_CONFIG_HOME/infernix/launcher` or `~/.config/infernix/launcher`) and says so at startup. The
 file holds the Hugging Face token in plain text, like the folder's other files; API keys are shown
 once when created and only their hash is kept.
@@ -85,8 +85,9 @@ One page, top to bottom:
   stopping, failed with the reason), uptime, and a pending switch with the requests it waits for.
   **Configure** opens the configuration currently running, including a named one.
   When the Engine holds requests and has completed nothing for 30 seconds, a warning says for how
-  long (`live.no_progress_s`; it heals itself after two minutes by failing the running requests,
-  [serving](serving.md)), and **Stalls healed** counts the times it did.
+  long (`live.no_progress_s`; it recovers by itself after two minutes by failing the running requests,
+  [serving](serving.md)), and **Stalls recovered** counts the times it did. **Restart** and **Switch now** cancel the
+  running requests, so they ask first while there are some.
 - **Inference gauges**: speedometer dials for decode tok/s (live while generating), prefill tok/s,
   time to first token, prompt-cache hit rate, and, when the model reports them, the VRAM expert-cache
   hit rate and drafter acceptance. A dial reads the last ten requests; under it are the session's
@@ -137,23 +138,22 @@ One page, top to bottom:
   requests and the whole session of the loaded model: requests, time to first token, prompt-cache hit
   rate, prefill and decode tok/s, mean decode batch, drafter acceptance, drafted and accepted tokens per
   drafted round (the model's own token each round adds is not counted, and requests that decode together
-  draft fewer tokens a round each), n-gram acceptance, and the VRAM expert-cache hit rate (Qwen3.8-Flash-Next and the
-  Qwen3.5-122B-A10B). They come from `session_stats` in the server's `/metrics?format=json`
+  draft fewer tokens a round each), n-gram acceptance, and the VRAM expert-cache hit rate (models with offloaded
+  experts). They come from `session_stats` in the server's `/metrics?format=json`
   ([serving](serving.md#json-representation)); with an older `infernix-serve` the UI derives them
   from its last 128 requests. The drafter's cells read **no drafts** when none of the requests'
   rounds drafted. Once they are not zero, the session's preemptions, replayed tokens and
-  healed stalls are listed too, and **Now** names paused and replaying requests. The columns keep
+  recovered stalls are listed too, and **Now** names paused and replaying requests. The columns keep
   their widths while the figures and **Now** change.
 - **Requests**: per-request TTFT and decode speed, and the coding tools' requests as the launcher
   routed them (by pin, route, name or as the loaded model), with the client and API key and, while
   a long prompt is processed, its progress (tokens processed of the prompt, from the cache and
   computed). **Recent requests** lists the server's settled requests (all it keeps, its last 128, the
   newest first, in a box that scrolls) with their prompt, the share
-  the prefix cache supplied (**Cached**) and the tokens the model computed (**Filled**); for a request
-  selected by a gate, **Filled** counts the initial stock pass and replay together.
-  The **Ablation** column marks each request **active** or **stock**. Hover to see
-  the score, threshold and triggering turn. Active means that the adapter or direction
-  cut was applied. The figures come from `requests` and `engine.ablation` in the server's
+  the prefix cache supplied (**From cache**) and the tokens the model computed (**Computed**); for a request
+  selected by a gate, **Computed** counts the first pass on the unchanged model and the second one together.
+  With a gate, the **Gate** column says whether the dynamic LoRA or the ablation cut was **applied** to the request or
+  **not applied**. Hover to see the score, threshold and triggering turn. The figures come from `requests` and `engine.ablation` in the server's
   `/metrics?format=json` ([serving](serving.md#json-representation)); an `infernix-serve` built
   before 2026-12-02 reports neither, and the cells read —.
 - **Console**, at the bottom: the server's log, live, in a resizable box with level filters, search,
@@ -172,7 +172,7 @@ still use the server directly.
 **Read-only** is the default. **Detach** and quitting the launcher leave the server running.
 The launcher has no process CPU or RAM readings and never stops or restarts the server. It refuses
 other loads, including `/models/load`, and answers requests for another model with
-`409 model_attached`. If the server stops answering for the watchdog's hang timeout, the launcher
+`409 model_attached`. If the server stops answering for the watchdog's lock-up timeout, the launcher
 detaches and reports the incident.
 
 **Take control** makes the launcher responsible for the running process. Turn it on in **Attach…**
@@ -206,26 +206,28 @@ Under **Model folders**, **Scan depth** sets how many levels of subfolders to se
 folder (0 to 6, default 2). Choose **Rescan** to check again. The launcher reads file headers only:
 
 - **Models**: `.infernix` and `.ninfer` v3 artifacts with a text component, recognised by family
-  (Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.6-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B). The first part of
+  (Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.6-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B, Inkling 2 Mini,
+  Mistral 5 Nano and Muse Glimmer 1.5 30B). The first part of
   a numbered set (`-00001-of-00003`) stands for the set; missing or incomplete parts are reported and
   such a model cannot load. Copies of one artifact (same id) appear once, with every location.
 - **Drafters**: artifacts without a text component, matched to the models whose architecture and shape they were
-  trained for: DFlash2 companions such as `Qwen3.8-Flash-Next-DFlash2-Infernix.infernix`, and DSpine drafters
+  trained for: DFlash2 companions such as `Qwen3.8-Flash-Next-DFlash2-Infernix.infernix` and Inkling 2 Mini's
+  (in its repository's `drafter` folder), and DSpine drafters
   (`Qwen3.8-27B-DSpine-b16-Infernix.infernix`, in the QAD-Exact 27B repository's `drafter` folder) for the
   Qwen3.8-27B, and DSpine2 drafters
   ([`Qwen4-35B-A3B-DSpine2-NVFP4-Infernix.infernix`](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix))
-  for Qwen4-35B-A3B.
-- **N-gram volumes**: `.ngram` files of Qwen3.8-Flash-Next, matched to the models that can read them:
+  for Qwen4-35B-A3B. A drafter file that is still being copied is reported as incomplete and not offered.
+- **N-gram volumes**: `.ngram` files of Qwen3.8-Flash-Next and Qwen4-35B-A3B, matched to the models that can read them:
   a model's own table first, then FP8, NVFP4, IQ4_NL and BF16 (an FP8 table without a recorded scale
   serves only its own artifact). A model is started without `--ngram-volume` only when the file beside
   it (`<artifact>.ngram`) holds its own table, its format and volume ID, as `infernix-serve` requires of
   that file; another table there is named with `--ngram-volume` like any other volume.
-- **Dynamic LoRA** pairs a conditional adapter with a fitted detector.
-  Choose an adapter and a gated sidecar or [standalone gate](ablate-fitting.md#export-a-gate).
+- **Dynamic LoRA**: an adapter that only some conversations use, and the gate that decides which.
+  Choose an adapter, and a [gate file](ablate-fitting.md#export-a-gate) or an ablation sidecar that holds a gate.
   The launcher lists standalone gates from model folders when the hidden width and depth match.
   When you select an adapter, the launcher fills an empty gate field if exactly one gated file names
   this artifact ID and there is no custom chat template. Check that the template and settings match
-  the fit. If more than one matches, choose one manually. Gates fitted on this artifact appear first. Standalone gates appear only in the request gate picker.
+  the fit. If more than one matches, choose one manually. Gates fitted on this artifact appear first. Gate files appear only in the **Gate** picker.
   The automatic fit check waits for both selections. An ordinary LoRA may stay beside the pair: every request runs with it, and
   selected conversations with both. A loop adapter may stay too. Leave the ablation fields empty.
   See [supported projections](lora.md#dynamic-lora).
@@ -233,8 +235,8 @@ folder (0 to 6, default 2). Choose **Rescan** to check again. The launcher reads
   `adapter_config.json` and `adapter_model.safetensors`, named by the folder, with the base model,
   rank and modules its config names. It is matched to the models of that base (an adapter of
   `Qwen/Qwen3.8-27B`, or of a repackaging such as `unsloth/Qwen3.8-27B-bnb-4bit`, to the Qwen3.8-27B
-  artifacts; one of `Qwen/Qwen4-35B-A3B` to the Qwen4-35B-A3B artifacts, their experts resident or offloaded; one
-  of `thinkingmachines/Inkling-2-Mini` to the Inkling 2 Mini artifacts).
+  artifacts; one of `Qwen/Qwen4-35B-A3B` to the Qwen4-35B-A3B artifacts, their experts resident or offloaded; and so
+  for Qwen3.8-Flash-Next, Qwen3.6-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B, Inkling 2 Mini and Muse Glimmer 1.5 30B).
   For Mistral 5 Nano, the picker recognizes `mistralai/NemoChonk-Nano-95B-A7B-Preview`
   and repackagings with a hyphenated suffix, plus the two suggested NemoChonk GSQ-RCO EXL3 bases. The server validates the actual modules at load.
 - **Ablation sidecars** ([`--ablate`](ablate.md)): a `.safetensors` file in the `ablate-direction-v3`
@@ -278,8 +280,8 @@ and INT8 KV. With bundled MTP it requests automatic drafting. The model
 can also use **FP8 blocked** for its unrotated reference KV format.
 **Mistral 5 weights** chooses how many of the dense matrices run in 8
 bits: all large ones (Dense 8-bit, the default), attention and
-feed-forward (Mixed), or none (Exact, which lossless needs). For multiple lanes, select MTP
-explicitly to use it. Artifacts with Pixtral expose experimental image
+feed-forward (Mixed), or none (Exact, which lossless needs). Automatic drafting
+runs on one to four lanes. Artifacts with Pixtral expose experimental image
 input under **Vision**. Automatic vision offload keeps the tower in RAM.
 
 Each model's page edits its launch parameters, the `infernix-serve` options after the artifact
@@ -331,7 +333,11 @@ The limits, the values of the lists and the defaults given as numbers are repeat
 [`tests/fixtures/launcher_option_limits.json`](../tests/fixtures/launcher_option_limits.json): that test compares the
 form with it, and `tests/test_option_matrix.cpp` what the server accepts, refuses and defaults to.
 
-**Help text.** Each control's **?** tooltip says what the option does and what it changes, with the
+**Unsaved edits.** The page asks before a link, the browser's Back button or closing the tab would lose them. A change
+saved elsewhere (another tab, a phone) shows at once when the page holds no edits of its own; with some, it keeps them,
+and a save sends only what was changed here.
+
+**Help text.** Each control's **?** (hover, keyboard focus or a tap) says what the option does and what it changes, with the
 server's default (what `infernix-serve` does without the option); where the model's default
 configuration sets the option, **This model's default configuration:** gives that value (`int8`, `auto`,
 `on` for a switch). Then, under **When to use:**, it says how and when to use it: when to turn it on or
@@ -367,9 +373,13 @@ its name and model id.
 `INFERNIX_*` switches), on top of the launcher's own environment.
 
 **Import and export.** **Import script** reads a `.bat`, `.cmd` or `.sh` that starts `infernix-serve`
-(pasted or dropped): its `set`/`export` variables become the environment and the options after the
+(pasted, dropped or chosen): its `set`/`export` variables become the environment and the options after the
 artifact become the launch parameters (the ones the launcher sets itself are dropped, and options
-this `infernix-serve` lacks are named), and its `--model-id` the model id. A bare `--tolerant-tool-calls` (NInfer's
+this `infernix-serve` lacks are named), and its `--model-id` the model id. A variable the script takes from the
+computer (`set PATH=%PATH%;C:\tools`, `$LD_LIBRARY_PATH`) is kept with the value it has now. Relative paths start at the
+folder the script changes to (`cd`, `pushd`); where that is the script's own folder, which the launcher does not know,
+the paths to complete are named. The script's own arguments (`%*`, `"$@"`) are dropped, as are the options of a
+`--config` file, each with a warning. A bare `--tolerant-tool-calls` (NInfer's
 form, and Infernix's before it took `on|off`) becomes `--tolerant-tool-calls on`, in an imported script and in a
 configuration saved by an earlier launcher alike. When the artifact is in a
 model folder (by path, else by file name), the import replaces one of that model's configurations
@@ -420,8 +430,12 @@ Defaults per family ([recommended settings per model](cli.md#recommended-setting
 | Qwen3.6-27B, Qwen3.6-35B-A3B | the 27B's context as for Qwen3.8-27B |
 | Qwen4-35B-A3B | the n-gram volume found (`--ngram-volume`, unless `<artifact>.ngram` exists); on the NVFP4 artifacts, whose routed experts stay in VRAM, `--max-context auto` as for Qwen3.8-27B; on the FP8 artifact, whose experts are offloaded, `--max-context 262144` (a default: **Context length** takes any number up to the model's 1,048,576) |
 | Qwen3.5-122B-A10B | `--max-context 262144` |
+| Mistral 5 Nano | instead of the first row: `--max-context 262144 --max-concurrency 1 --kv-capacity auto --kv-dtype int8 --pending-timeout-ms 900000`, and `--spec auto --draft-tokens auto` (without the bundled MTP drafter `--spec off`) |
+| Muse Glimmer 1.5 30B | `--max-context auto` |
 | Inkling 2 Mini | `--max-context auto`; for an artifact without the DSpark drafter, the DFlash2 companion found (`--draft-model`: `--spec auto` then drafts with it; beside DSpark it is left for you to choose, DSpark being faster in the agentic replay) |
 
+The launcher does not set `--vram-past-budget`, which the [recommended settings](cli.md#recommended-settings-per-model)
+use for Qwen3.8-Flash-Next on Windows: turn on **Use VRAM past the Windows budget** when nothing else needs the GPU.
 No family sets `--host-context-mib`: `infernix-serve`'s default (`auto`) gives the Host prefix cache all the RAM
 the model and its experts leave beyond `--ram-free-mib` ([serving guide](serving.md)). Only the Qwen3.5 and Qwen3.6
 models take `0` there; on the others the server refuses it, and the command preview says so.
@@ -455,10 +469,11 @@ drafter and an n-gram volume (the recommended table preselected). Qwen4-35B-A3B'
 once you choose it on the model's **Configure** page. A model repository's `drafter` folder (the
 QAD-Exact 27B's DSpine drafter) is listed as a drafter and left unselected. Choose the destination folder with
 the folder browser; by default each repository gets its own subfolder. Any other repository can be
-entered by its `owner/name`.
+entered by its `owner/name`. **In library** marks what a model folder already holds, recognised by the artifact's id
+whatever the file is called.
 
 **Discover → LoRA adapters** asks Hugging Face for the PEFT LoRA adapters of a base model
-(Qwen3.8-27B, Qwen3.6-27B, Qwen4-35B-A3B or Inkling 2 Mini) whose repository holds `adapter_config.json` and
+(one for each family above) whose repository holds `adapter_config.json` and
 `adapter_model.safetensors` at its root, the files [`--lora`](lora.md) reads (GGUF exports and merged
 models are left out): [Harness Hub](https://huggingface.co/harness-hub)'s adapters for agent
 harnesses first (the rank-32 specialists for Pi, OpenCode and Hermes, and the rank-96 super-adapter
@@ -478,18 +493,23 @@ already finished again (with **verify** on): one that changed meanwhile is left 
 fails (an update fetches it again). A Hugging Face token (settings, `HF_TOKEN`, or the `huggingface-cli login` token file) is sent for gated repositories.
 A file's `.part` and its record belong to one job: a download of a file that another unfinished job (queued,
 running, paused or failed) already holds is refused, and cancelling a job never removes another job's partial files.
+**Cancel** deletes what a job has partly downloaded and keeps its finished files; a failed job offers it beside
+**Resume**.
 
 ## Dynamic LoRA
 
-1. Choose an installed model and configuration. Only complete artifacts supporting conditional adapters appear.
+The page of this name sets up an adapter that only some conversations use.
+
+1. Choose an installed model and configuration. Only complete artifacts that take `--dynamic-lora` appear.
 2. Download a suggested adapter, paste a Hugging Face model URL or choose a local PEFT directory.
    Check the base model and [supported targets](lora.md#dynamic-lora) before loading.
 3. Optionally choose an installed adapter that every request keeps, such as a coding-agent adapter ([both together](lora.md#an-always-on-adapter-beside-it)).
-4. Save the [matching detector](../README.md#dynamic-ablation) to a model folder and **Rescan**, or paste
-   the local path. An unambiguous exact match is filled in for the default template. A gated cut file
-   supplies only its detector.
-5. Review any settings that would be replaced, save and load the configuration from **Models**.
-   **Remove pair** clears the adapter and its gate, and keeps the always-on adapter and the downloaded files.
+4. Save the [matching gate](../README.md#dynamic-ablation) to a model folder and **Rescan**, or paste
+   the local path. When exactly one gate was fitted on the artifact it is filled in for the default template. An
+   ablation sidecar that holds a gate works too: only its gate is used.
+5. Save. The page names the settings that cannot run beside it (an ablation sidecar, dynamic ablation, the lossless
+   route) and turns them off. Load the configuration from **Models**, or restart it when it is the one running.
+   **Remove dynamic LoRA** clears the adapter and its gate, and keeps the always-on adapter and the downloaded files.
 
 This page does not start an engine or fit sidecars. [Gate fitting and export](ablate-fitting.md#export-a-gate)
 are standalone command-line tasks.
@@ -498,7 +518,9 @@ are standalone command-line tasks.
 
 Point a tool at the launcher instead of at `infernix-serve`. **Connect** shows the exact addresses and
 the model list as tools see it, with snippets for Claude Code, Codex, Zed, Qwen Code, Hermes and the
-OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies either base URL.
+OpenAI and Anthropic SDKs, for bash and PowerShell. The Claude Code and Codex snippets state the model's context; for a
+model that sizes its context as it loads (`--max-context auto`) they do so once it is loaded. **Endpoints**, at the top
+of every page, copies either base URL.
 
 - `GET /v1/models` (also `/models`) lists the configurations not hidden, by model id, in the fields
   other servers use so each tool finds the ones it reads:
@@ -510,7 +532,7 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   - its context (`--max-context`; with `auto`, the loaded server's, else the model's own) as
     `context_length`, `context_window`, `max_model_len`,
     `max_context_length`, `max_input_tokens` and `meta.n_ctx`, and the default output limit as
-    `max_tokens`;
+    `max_tokens`; for the loaded model these, and its `image` input, are what it runs with, not settings saved since;
   - whether it is loaded, as `state` (`loaded`, `loading`, `not-loaded`; LM Studio's) and
     `status.value` (`loaded`, `loading`, `unloaded`; llama.cpp's and llama-swap's);
   - `architecture` with its `input_modalities` (`image` when started with `--vision`) and
@@ -529,10 +551,11 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   snippet sets both, and Codex's sets `model_context_window` (Codex otherwise assumes 272K).
 - Generation routes are forwarded unchanged, streaming included: `POST /v1/chat/completions`,
   `/v1/responses`, `/v1/responses/input_tokens`, `/v1/responses/compact`, `/v1/messages`,
-  `/v1/messages/count_tokens`, `/v1/decide` and `/v1/score`; `GET`/`DELETE /v1/responses/{id}`,
+  `/v1/messages/count_tokens`, `/v1/decide`, `/v1/systemone` and `/v1/score`; `GET`/`DELETE /v1/responses/{id}`,
   `GET /v1/responses/{id}/input_items` and `POST /v1/responses/{id}/cancel` go to the loaded model.
   `infernix-serve` refuses compaction (`compaction_not_supported`) and cancellation (it has no
-  background Responses), and clients get those answers. The doubled `/v1/v1/...` prefix is accepted
+  background Responses), and clients get those answers. Legacy completions (`/v1/completions`), which
+  `infernix-serve` does not have, are not found, and load no model. The doubled `/v1/v1/...` prefix is accepted
   as by `infernix-serve`.
 - **Which model serves a request** (**Settings → Model switching**), in this order:
   1. **Pin the loaded model** (off): every request goes to the loaded (or loading) model, whatever
@@ -546,7 +569,8 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   3. The name itself: a configuration's model id or id (case-insensitive), else an artifact's name,
      file name or default model id (its default configuration).
   4. An unknown name goes to the loaded model, else the default model (like `infernix-serve
-     --any-model-name`), or is refused with `model_not_found` when the setting is **Reject**.
+     --any-model-name`), or is refused with `model_not_found` when the setting is **Reject**. A request that names no
+     model goes to the loaded (or default) one either way.
 
   The dashboard and the event log show which rule chose the model. A request that names no model
   (the Chat page's **Loaded model** sends none) follows the same rules and reaches the server with
@@ -555,7 +579,8 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   model takes no new requests; once its running requests finish (or after the drain timeout, which
   cancels them) it stops and the next model starts. They fail with HTTP 503 (Anthropic: 529
   `overloaded_error`) if the model does not load within the load timeout (`Retry-After: 10`: the load
-  goes on). **Load** in the UI queues the same way, or switches at once when asked to. A switch that only
+  goes on). A load that cannot start (no `infernix-serve`, missing parts) or runs past the load timeout is an error in
+  the event log and a notification. **Load** in the UI queues the same way, or switches at once when asked to. A switch that only
   requests asked for is dropped when the last of them has gone (each disconnected or timed out) before the
   switch began: the loaded model is neither drained nor stopped for a client that left. A **Load** from the UI
   stays queued without any request waiting. A load that is refused before the loaded model was stopped (the
@@ -576,7 +601,8 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   and proxies with idle timeouts do not give up; once the model is ready the server's stream follows
   in the same response. A load that fails, or an error answer from the server, then arrives as one
   error event in the client's protocol (OpenAI `{"error": ...}`, Anthropic `event: error`) instead of
-  an HTTP error status, as does a whole-body success answer the stream cannot carry
+  an HTTP error status, with the server's own error type and code (a prompt that is too long stays an
+  `invalid_request_error`, which Claude Code does not retry), as does a whole-body success answer the stream cannot carry
   (`upstream_not_a_stream`). A non-streaming request receives no bytes until its model is ready, and
   so does a request to a route that never streams (`count_tokens`, `input_tokens`, `compact`, `decide`,
   `systemone`, `score`), whatever its `stream` says: it gets the server's own JSON answer and status.
@@ -683,7 +709,7 @@ stored chat as it was.
 
 - Replies stream as Markdown (tables, task lists, maths, highlighted code with a copy button); a
   model's thinking (`reasoning_content`) shows as a collapsible block. **Stop** ends the request;
-  a reply can be regenerated and a message edited and sent again. A reply ends with the server's `[DONE]`: a
+  a reply can be regenerated, a message edited and sent again, and either deleted (**Undo** puts it back). A reply ends with the server's `[DONE]`: a
   connection that closes before it keeps what arrived, marked as cut short; a reply that failed (or was cut short)
   stays visible but is not sent back to the model as history, while one you stopped is.
 - Images (PNG, JPEG, WebP, GIF, up to 20 MB each) are attached, pasted or dropped onto the chat and
@@ -738,7 +764,8 @@ download is not checked.
 (`Wallawalla47/Infernix`) and shows the release notes. **Download** fetches the release zip and
 checks its SHA-256; **Install and restart** stops the loaded model in order, exits, copies the
 release over the launcher's folder (adding and replacing files; `infernix-launcher.json`, logs,
-chats and anything else of yours stay) and starts the new launcher with the same options (a relative `--data-dir`,
+chats and anything else of yours stay; when a file there cannot be replaced, the previous version is put back, and the
+launcher that starts again says so) and starts the new launcher with the same options (a relative `--data-dir`,
 `--serve` or `--ui-dir` still names the place it named from the folder you started the launcher in). A
 launcher in a folder it cannot write to cannot update itself. On Linux, update from the source.
 
@@ -750,7 +777,7 @@ While a model serves, the launcher watches its `infernix-serve` (**Settings → 
 |---|---|---|
 | a crash | the server exits without being asked (the exit status is named: access violation, out of memory, killed by the system...; on Linux a SIGKILL names both memory-pressure killers, the kernel's (`journalctl -k`) and systemd-oomd (`journalctl -u systemd-oomd`), which leaves no kernel log line) | restarts the model |
 | a missing DLL | Windows cannot start `infernix-serve`: a DLL it needs is missing, from another version, damaged or failed to initialize (status 0xC0000135, 0xC0000139, 0xC000007B or 0xC0000142) | reports it with the release to take the DLLs from (`https://github.com/Wallawalla47/Infernix/releases/latest`; every DLL in its zip belongs beside `infernix-serve.exe`, and the Visual C++ Redistributable supplies the rest) |
-| a lock-up | requests are in the server or waiting on it, and it answers nothing for the hang timeout (60 s; at least three checks a second apart) | asks it to stop, ends it after 15 s, restarts the model |
+| a lock-up | requests are in the server or waiting on it, and it answers nothing for the lock-up timeout (60 s; at least three checks a second apart) | asks it to stop, ends it after 15 s, restarts the model |
 | a stall | requests are in the server, yet no prompt or output token is processed for the stall timeout (300 s; the progress counters move with every prompt chunk and token, so long prompts do not count) | the same |
 | a load that does not fit | the server's own sizing error (the KV cache beside the weights, a GPU allocation, pinning RAM), or the computer's free RAM below the RAM floor (2 GiB) for three seconds while it loads (the computer would otherwise page heavily) | ends or reports the load, names the shortfall, and suggests changes |
 | a port in use | `infernix-serve` binds its port exclusively and exits before loading with `cannot bind HOST:PORT` when another program holds it (or Windows reserves it) | with the automatic **Server port**, starts it again on another free port (up to 3 tries, noted in the event log only: another program can take a port in the moment between the launcher picking it and the server binding it); with a fixed port, or after 3 tries, reports it with advice: the automatic port, the program holding the port, Windows' reserved ranges |
@@ -760,7 +787,7 @@ while idle (just after the computer wakes from sleep, say) is noted once in the 
 running; if a request then waits on it and it still does not answer, it is treated as a lock-up at
 once. Unloading an idle model after a while is a separate choice, **Idle unload** (off).
 
-A restart loads the same model with the same parameters, at most 3 times in 15 minutes; after that,
+A restart loads the same model with the same parameters, at most 3 times in 15 minutes for each configuration; after that,
 and when automatic restarts are off, the next request loads it again. A model unloaded around the
 failure (from the launcher, idle, or for another model) is not restarted. Requests running when the
 server failed end with an error (their streams stop); requests waiting for the model are served by
@@ -838,7 +865,7 @@ can be written.
 | Log folder | the launcher's folder | the event log, the request-content log and `serve-logs/` (the logs apply at once; `serve-logs/` from the next load) |
 | Record request and response contents | off | `infernix-launcher-requests.jsonl` ([Event log](#event-log)) |
 | Watchdog, restart automatically | on, on | [Watchdog](#watchdog) |
-| Hang timeout, stall timeout | 60 s, 300 s | no answer; no progress with requests running (0: no stall check) |
+| Lock-up timeout, stall timeout | 60 s, 300 s | no answer; no progress with requests running (0: no stall check) |
 | RAM floor while loading | 2048 MiB | end a load when free RAM stays below it (0: off) |
 
 ## Web UI development

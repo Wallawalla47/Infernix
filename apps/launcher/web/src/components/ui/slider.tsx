@@ -3,7 +3,8 @@ import { Slider as SliderPrimitive } from "radix-ui";
 
 import { cn } from "@/lib/utils";
 
-export function Slider({ className, ...props }: React.ComponentProps<typeof SliderPrimitive.Root>) {
+/** `aria-label` names the thumb, which is what takes the focus and has the slider's role. */
+export function Slider({ className, "aria-label": label, ...props }: React.ComponentProps<typeof SliderPrimitive.Root>) {
   const values = props.value ?? props.defaultValue ?? [props.min ?? 0];
   return (
     <SliderPrimitive.Root
@@ -20,6 +21,7 @@ export function Slider({ className, ...props }: React.ComponentProps<typeof Slid
       {values.map((_, index) => (
         <SliderPrimitive.Thumb
           key={index}
+          aria-label={label}
           data-slot="slider-thumb"
           className="block size-4 shrink-0 rounded-full border border-primary bg-background shadow-sm transition-[color,box-shadow] hover:ring-4 hover:ring-ring/40 focus-visible:ring-4 focus-visible:ring-ring/50 focus-visible:outline-hidden disabled:pointer-events-none"
         />

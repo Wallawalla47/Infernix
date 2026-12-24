@@ -38,7 +38,7 @@ let unseenSecret: CreatedApiKey | null = null;
 function ScopeBadge({ scope }: { scope: ApiKeyScope }) {
   return (
     <Hint label={SCOPES[scope]?.help ?? scope}>
-      <Badge variant={scope === "admin" ? "accent" : "outline"} className="cursor-default">
+      <Badge tabIndex={0} variant={scope === "admin" ? "accent" : "outline"} className="cursor-default">
         {scope === "admin" ? <ShieldCheck /> : null}
         {SCOPES[scope]?.label ?? scope}
       </Badge>
@@ -124,6 +124,11 @@ function CreateKeyDialog({
             </ToggleGroup>
             <span className="text-xs text-muted-foreground">{SCOPES[scope].help}</span>
           </div>
+          {existing.length === 0 ? (
+            <div className="rounded-lg border border-warning/40 bg-warning/8 px-3 py-2 text-xs">
+              This is the first key: once it exists, every coding tool must send a key, or its requests are refused.
+            </div>
+          ) : null}
           <DialogFooter>
             <Button variant="ghost" onClick={() => onOpenChange(false)}>
               Cancel

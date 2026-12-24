@@ -578,7 +578,7 @@ const SPECULATION: FormSection = {
       kind: "text",
       flag: "--draft-tree-nodes",
       label: "Tree verification",
-      help: "DFlash2: each round verifies a small tree of alternative drafts instead of one chain, so more drafted tokens are accepted; same output distribution. Off by default. auto measures speed while serving and uses a tree only where it is faster; a list fixes tree sizes by number of active requests, e.g. 16,12,12,0. Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 and Muse Glimmer 1.5 take one size (e.g. 16) for one-request rounds, used only where measured faster; auto there gives each tree as many tokens as its branches hold (Inkling 2: 16). With offloaded experts (Flash-Next) a tree verifies at most 8 tokens, so it forms only beside a draft of 3 tokens or fewer: a fixed draft length above 3 refuses a size, and auto verifies single drafts there.",
+      help: "DFlash2: each round verifies a small tree of alternative drafts instead of one chain, so more drafted tokens are accepted; same output distribution. Off by default. auto measures speed while serving and uses a tree only where it is faster; a list fixes tree sizes by number of active requests, e.g. 16,12,12,0. Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2 take one size (e.g. 16) for one-request rounds, used only where measured faster; auto there gives each tree as many tokens as its branches hold (Inkling 2: 16). With offloaded experts (Flash-Next) a tree verifies at most 8 tokens, so it forms only beside a draft of 3 tokens or fewer: a fixed draft length above 3 refuses a size, and auto verifies single drafts there. Muse Glimmer 1.5 always verifies trees while Draft tokens is auto: a number there, a multiple of 4 from 8 to 64 (default 64), only bounds one request's share of a round.",
       usage: "auto is recommended on the Qwen3.5-family models, typically gaining with one to three active requests below ~64K context. Its choices follow timing, so seeded output can vary between runs: use a list for repeatable seeds. Artifacts without tree support keep single drafts (startup warning). On Qwen4-35B-A3B and Inkling 2 trees measured no faster than single drafts: leave it off there. Inkling 2 verifies each branch on a lane of its own past Max concurrency, so it needs 7 or fewer; its output is plain decoding's. Mistral 5 Nano takes one size (4-32) for one-request rounds of its MTP drafter, and no auto.",
       placeholder: "off",
       mono: true,
@@ -654,7 +654,7 @@ const SPECULATION: FormSection = {
 const NGRAM: FormSection = {
   id: "ngram",
   title: "N-gram table",
-  description: "Qwen3.8-Flash-Next's per-layer n-gram embeddings",
+  description: "The per-layer n-gram embeddings of Qwen3.8-Flash-Next and Qwen4-35B-A3B",
   icon: Layers,
   startsOpen: true,
   fields: ["--ngram-volume"],
@@ -664,7 +664,7 @@ const NGRAM: FormSection = {
       flag: "--ngram-residency",
       label: "N-gram table residency",
       help: "Where the n-gram table lives. ram reads it all into RAM (locked for the CPU) at startup; volume reads rows from the drive on demand; auto (the default) takes RAM only while every expert still fits in RAM beside it.",
-      usage: "Leave on auto. Use volume to save RAM (the FP8 table takes 48.8 GiB, a GGUF import's IQ4_NL table 27.1 GiB); use ram when you want the table never read from the drive again.",
+      usage: "Leave on auto. Use volume to save RAM (in RAM the table takes about its file's size, shown in the N-gram volume list above); use ram when you want the table never read from the drive again.",
       options: [
         { value: "auto", label: "auto" },
         { value: "ram", label: "ram" },
@@ -1297,7 +1297,7 @@ const LORA: FormSection = {
 const DYNAMIC_LORA: FormSection = {
   id: "dynamic-lora",
   title: "Dynamic LoRA",
-  description: "Use an adapter only for conversations selected by a fitted gate",
+  description: "A LoRA adapter only some conversations use: a gate reads each user message and decides",
   icon: Puzzle,
   fields: ["--dynamic-lora", "--ablation-gate"],
   controls: [],
@@ -1368,7 +1368,7 @@ const LOOP: FormSection = {
 const ABLATE: FormSection = {
   id: "ablate",
   title: "Ablation sidecar",
-  description: "A direction cut out of the model's residual writes at load (refusal removal)",
+  description: "Removes one behaviour, usually refusal, from the model as it loads, for every request or for those a gate selects",
   icon: Scissors,
   // The page's own field: the library's sidecars that fit the model, or a path.
   fields: ["--ablate"],

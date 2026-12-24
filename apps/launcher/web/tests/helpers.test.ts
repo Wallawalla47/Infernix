@@ -1,13 +1,14 @@
 // The UI's pure helpers whose rules the launcher's server shares or whose output users read: elapsed-time
 // formatting (U-3), the wildcard rule of the model routes (U-6, the server's routing.cpp wildcard_match), what
 // counts as a model repository (U-7) and a path box's text (U-8). Run by `npm test` (scripts/test.mjs).
+import { readFileSync } from "node:fs";
 import { choicesFor, detectorFor, presets } from "@/lib/dynamic-lora";
 import { canonRoutes, findRoute, matchesPattern, sameRoutes } from "@/lib/admin";
 import type { CatalogEntry, Library } from "@/lib/api-types";
 import { envNamesCaseless, envRowProblem, idleMinutes, rebaseDraft, sameEnv } from "@/lib/configs";
-import { formatSeconds } from "@/lib/format";
+import { FAMILY_ORDER, formatSeconds } from "@/lib/format";
 import { routeOfHref } from "@/lib/leave-guard";
-import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor, preselectsDrafter } from "@/lib/library";
+import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor, inLibrary, preselectsDrafter } from "@/lib/library";
 import { cleanPath, parseRepo, pathCrumbs } from "@/lib/utils";
 import { controlFor, FORM_SECTIONS } from "@/pages/configure/options";
 
@@ -192,6 +193,27 @@ export function run(): string[] {
     check(preselectsDrafter(entry, absent) && !preselectsDrafter(entry, lib(["m1"], [])), "a missing drafter is preselected, one in the library is not");
     check(!preselectsDrafter(optional, absent), "an optional drafter is offered, not preselected");
     check(!preselectsDrafter({ ...entry, drafter: null } as CatalogEntry, absent), "an entry without a drafter preselects none");
+  }
+
+  // The download catalog: every entry names its published artifact's id, by which an installed copy is recognised
+  // whatever its file is called (NInfer-form repositories name their files differently), and the gates the Dynamic LoRA
+  // page links go by the same ids.
+  {
+    const { entries } = JSON.parse(readFileSync(new URL("../../catalog.json", import.meta.url), "utf8")) as { entries: CatalogEntry[] };
+    const ids = entries.map((entry) => entry.artifact_id);
+    check(ids.every((id) => /^[0-9a-f]{32}$/.test(id)) && new Set(ids).size === ids.length, "every catalog entry has an artifact id of its own");
+    check(entries.every((entry) => entry.family !== "unknown" && FAMILY_ORDER.includes(entry.family)), "every catalog entry is of a known family");
+    const missing = FAMILY_ORDER.filter((family) => family !== "unknown" && family !== "qwen3.5" && !entries.some((entry) => entry.family === family));
+    check(missing.length === 0, `every family has an entry to download, missing ${missing.join(", ")}`);
+    for (const entry of entries) {
+      const url = detectorFor(entry.artifact_id)?.url;
+      check(url === undefined || url.includes(`/${entry.repo.split("/")[1]}/`), `the gate suggested for ${entry.repo} is in its repository, got ${url}`);
+    }
+    const official = entries.find((entry) => entry.repo === "neroued/Qwen3.8-27B-nvfp4-NInfer") as CatalogEntry;
+    const holding = (item: object) => ({ models: [item], drafters: [], ngram_volumes: [] }) as unknown as Library;
+    check(inLibrary(official, holding({ key: official.artifact_id, name: "qwen3_8_27b", file_name: "qwen3_8_27b_nvfp4.ninfer" })), "an installed copy is recognised by its artifact id");
+    check(!inLibrary(official, holding({ key: "0".repeat(32), name: "qwen3_8_27b", file_name: "qwen3_8_27b_nvfp4.ninfer" })), "...and another artifact is not");
+    check(inLibrary(official, holding({ key: "0".repeat(32), name: "x", file_name: "Qwen3.8-27B-nvfp4-NInfer.ninfer" })), "a version with an id of its own is recognised by its name");
   }
 
   // RX-913: after a save, a field not touched since it was sent takes the saved copy (another tab's change to it

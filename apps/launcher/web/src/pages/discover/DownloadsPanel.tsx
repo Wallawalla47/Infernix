@@ -120,14 +120,14 @@ function JobCard({ job }: { job: DownloadJob }) {
               </Button>
             </Hint>
           ) : null}
-          {active || job.state === "paused" ? (
-            <Hint label="Cancel (keeps finished files)">
-              <Button size="icon-xs" variant="ghost" aria-label="Cancel" disabled={cancel.isPending} onClick={() => cancel.mutate()}>
+          {active || job.state === "paused" || job.state === "failed" ? (
+            <Hint label={`Cancel: deletes what is partly downloaded (finished files stay). To continue ${job.state === "failed" ? "it, resume instead" : "later, pause instead"}.`}>
+              <Button size="icon-xs" variant="ghost" aria-label="Cancel and delete partial files" disabled={cancel.isPending} onClick={() => cancel.mutate()}>
                 <X />
               </Button>
             </Hint>
           ) : null}
-          {job.state === "done" || job.state === "failed" || job.state === "cancelled" ? (
+          {job.state === "done" || job.state === "cancelled" ? (
             <Hint label="Remove from the list">
               <Button size="icon-xs" variant="ghost" aria-label="Remove" disabled={remove.isPending} onClick={() => remove.mutate()}>
                 <Trash2 />

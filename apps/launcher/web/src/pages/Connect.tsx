@@ -15,7 +15,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { errorMessage, publicModels, type PublicModel } from "@/lib/api";
 import { useLive } from "@/lib/events";
 import { formatContext } from "@/lib/format";
-import { useEndpoints, useSettings } from "@/lib/hooks";
+import { useEndpoints, useLibrary, useSettings } from "@/lib/hooks";
+import { allConfigs } from "@/lib/library";
 import { readStorage, writeStorage } from "@/lib/utils";
 
 const KEY_STORAGE = "infernix.connect.apiKey";
@@ -37,11 +38,18 @@ interface Snippet {
   label: string;
   intro: string;
   blocks: { label?: string; code: string }[];
+  /** The snippet states the model's context, which is not known yet while an automatic one is not loaded. */
+  statesContext?: boolean;
 }
 
 /** A value as one bash word (single quotes, an apostrophe written as '\''). */
 function shq(value: string): string {
   return /^[A-Za-z0-9_.:@/=+-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** A value as one PowerShell string (single quotes, an apostrophe doubled). */
+function psq(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
 }
 
 function snippets(
@@ -65,6 +73,7 @@ function snippets(
     {
       id: "claude-code",
       label: "Claude Code",
+      statesContext: true,
       intro:
         "Claude Code speaks the Anthropic Messages API. Point it at the launcher and name the model; setting the Haiku model to the same id keeps background tasks from switching models, and the context setting tells Claude Code the model's real window. With model discovery on, /model lists every launcher model (as <model id>:claude-code, the spelling Claude Code accepts). Claude Code (2.1.309 to 2.1.322 at least) counts the newly cached part of a prompt twice in its own usage figures; Claude Code usage counting, under Requests and clients in the model's configuration, corrects that.",
       blocks: [
@@ -101,9 +110,17 @@ claude`,
     {
       id: "codex",
       label: "Codex CLI",
-      intro:
-        "Add a model provider to ~/.codex/config.toml (Codex uses the Responses API). Codex does not list a custom provider's models, so name the one to use; model_context_window gives it the model's real window.",
+      statesContext: true,
+      intro: `Add a model provider to ~/.codex/config.toml (Codex uses the Responses API). Codex does not list a custom provider's models, so name the one to use; model_context_window gives it the model's real window.${
+        key ? " Codex reads the API key from the environment variable env_key names: set it before you start Codex." : ""
+      }`,
       blocks: [
+        ...(key
+          ? [
+              { label: "API key, bash / zsh", code: `export INFERNIX_API_KEY=${shq(key)}` },
+              { label: "API key, PowerShell", code: `$env:INFERNIX_API_KEY = ${psq(key)}` },
+            ]
+          : []),
         {
           label: "config.toml",
           code: `model = ${jsonModel}
@@ -147,6 +164,13 @@ wire_api = "responses"${key ? '\nenv_key = "INFERNIX_API_KEY"' : ""}`,
           code: `export OPENAI_BASE_URL=${openai}
 export OPENAI_API_KEY=${token}
 export OPENAI_MODEL=${shModel}
+qwen`,
+        },
+        {
+          label: "PowerShell",
+          code: `$env:OPENAI_BASE_URL = "${openai}"
+$env:OPENAI_API_KEY = ${psq(token)}
+$env:OPENAI_MODEL = "${psModel}"
 qwen`,
         },
       ],
@@ -195,12 +219,18 @@ print(message.content[0].text)`,
       label: "curl",
       intro: "List the models, then send a request (the first one loads the model).",
       blocks: [
-        { label: "Models", code: `curl ${openai}/models${key ? ` \\\n  -H "Authorization: Bearer ${key}"` : ""}` },
+        { label: "Models, bash / zsh", code: `curl ${openai}/models${key ? ` \\\n  -H "Authorization: Bearer ${key}"` : ""}` },
         {
-          label: "Chat",
+          label: "Chat, bash / zsh",
           code: `curl ${openai}/chat/completions \\
   -H "Content-Type: application/json" \\${key ? `\n  -H "Authorization: Bearer ${key}" \\` : ""}
   -d ${shq(JSON.stringify({ model, messages: [{ role: "user", content: "Hello!" }] }))}`,
+        },
+        {
+          label: "Both, PowerShell",
+          code: `${key ? `$headers = @{ Authorization = ${psq(`Bearer ${key}`)} }\n` : ""}(Invoke-RestMethod ${openai}/models${key ? " -Headers $headers" : ""}).data.id
+$body = ${psq(JSON.stringify({ model, messages: [{ role: "user", content: "Hello!" }] }))}
+(Invoke-RestMethod ${openai}/chat/completions -Method Post -ContentType application/json${key ? " -Headers $headers" : ""} -Body $body).choices[0].message.content`,
         },
       ],
     },
@@ -210,6 +240,7 @@ print(message.content[0].text)`,
 export function ConnectPage() {
   const endpoints = useEndpoints();
   const { data: settings } = useSettings();
+  const { data: library } = useLibrary();
   const instance = useLive((live) => live.instance);
   const listen = useLive((live) => live.launcher?.listen ?? null);
   const [apiKey, setApiKey] = useState(() => readStorage(KEY_STORAGE) ?? "");
@@ -237,7 +268,11 @@ export function ConnectPage() {
   const keyRequired = (settings?.api_keys.length ?? 0) > 0;
   const shownKey = keyRequired ? (apiKey.length > 0 ? apiKey : "YOUR_API_KEY") : null;
   const chosenEntry = models.data?.find((entry) => entry.id === model);
-  const context = chosenEntry?.context_length ?? chosenEntry?.max_model_len ?? null;
+  // An automatic context (--max-context auto) is sized when the model loads: until then the launcher lists the model's
+  // native length, which can be several times what fits, and a tool told that would compact its conversation too late.
+  const contextPending =
+    chosenEntry?.state !== "loaded" && allConfigs(library).some(({ config }) => config.alias === model && config.context_auto);
+  const context = contextPending ? null : (chosenEntry?.context_length ?? chosenEntry?.max_model_len ?? null);
   const list = snippets(endpoints.openai, endpoints.anthropic, model, context, shownKey, settings?.llamacpp_api ?? false);
 
   return (
@@ -297,6 +332,12 @@ export function ConnectPage() {
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-2.5 text-sm text-muted-foreground">
+            {settings?.pin_loaded ? (
+              <p className="text-foreground">
+                Pinning is on (Settings, Model routing): while a model is loaded it answers every request, whatever model
+                the request names. The rest applies only while nothing is loaded.
+              </p>
+            ) : null}
             <p>
               Each request names a model. If it is the loaded one, the launcher forwards the request at once. If another
               model is loaded, the launcher lets that model's running requests finish (up to {settings?.drain_timeout_s ?? 120}{" "}
@@ -304,9 +345,12 @@ export function ConnectPage() {
               waited for it.
             </p>
             <p>
+              {(settings?.model_routes.length ?? 0) > 0 ? "Your model routes (Settings) are looked at first. " : ""}
               {settings?.unknown_model === "reject"
                 ? "A model id the launcher does not know is rejected with model_not_found."
-                : "A model id the launcher does not know goes to the loaded model, or to the default model when none is loaded (tools with fixed model names keep working)."}
+                : `A model id the launcher does not know goes to the loaded model, or to the default model when none is loaded (tools with fixed model names keep working).${
+                    settings && settings.default_model === null ? " No default model is set, so such a request is rejected while nothing is loaded." : ""
+                  }`}
             </p>
             <p>
               Loading a large model takes from seconds to a couple of minutes. A streaming request gets a keep-alive every 5
@@ -329,21 +373,6 @@ export function ConnectPage() {
           </CardAction>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
-          {keyRequired ? (
-            <div className="flex max-w-md items-center gap-2">
-              <KeyRound className="size-4 shrink-0 text-muted-foreground" />
-              <Input
-                type="password"
-                value={apiKey}
-                placeholder="API key (kept in this browser only)"
-                onChange={(event) => {
-                  setApiKey(event.target.value);
-                  writeStorage(KEY_STORAGE, event.target.value.length > 0 ? event.target.value : null);
-                }}
-                aria-label="API key"
-              />
-            </div>
-          ) : null}
           {models.isError ? (
             <Alert variant="warning">
               <AlertTitle>The model list could not be read</AlertTitle>
@@ -408,7 +437,22 @@ export function ConnectPage() {
             </Select>
           </CardAction>
         </CardHeader>
-        <CardContent>
+        <CardContent className="flex flex-col gap-3">
+          {keyRequired ? (
+            <div className="flex max-w-lg items-center gap-2">
+              <KeyRound className="size-4 shrink-0 text-muted-foreground" />
+              <Input
+                type="password"
+                value={apiKey}
+                placeholder="Paste an API key to fill it into the snippets (kept in this browser)"
+                onChange={(event) => {
+                  setApiKey(event.target.value);
+                  writeStorage(KEY_STORAGE, event.target.value.length > 0 ? event.target.value : null);
+                }}
+                aria-label="API key for the snippets"
+              />
+            </div>
+          ) : null}
           <Tabs defaultValue="claude-code">
             <TabsList className="h-auto flex-wrap justify-start">
               {list.map((snippet) => (
@@ -420,6 +464,14 @@ export function ConnectPage() {
             {list.map((snippet) => (
               <TabsContent key={snippet.id} value={snippet.id} className="flex flex-col gap-3">
                 <p className="text-sm text-muted-foreground">{snippet.intro}</p>
+                {snippet.statesContext && contextPending ? (
+                  <Alert variant="info">
+                    <AlertDescription>
+                      {model} sizes its context when it loads, so the snippet leaves the context setting out for now. Load
+                      the model once, then copy the snippet here.
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
                 {snippet.blocks.map((block, index) => (
                   <CodeBlock key={index} code={block.code} label={block.label} />
                 ))}

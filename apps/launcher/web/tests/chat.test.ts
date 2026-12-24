@@ -5,16 +5,18 @@
 // (scripts/test.mjs).
 import { QueryClient } from "@tanstack/react-query";
 
-import type { Library } from "@/lib/api-types";
+import type { InstanceInfo, Library } from "@/lib/api-types";
 import {
   answeringConfig,
   chatBytes,
   chatEntry,
   createDraft,
+  deleteMessage,
   editAndResend,
   imageSupport,
   jsonTextBytes,
   openChat,
+  pinnedConfig,
   regenerate,
   reloadChat,
   removeChat,
@@ -510,6 +512,21 @@ export async function run(): Promise<string[]> {
     check((db.get(id) as Stored & { system_prompt?: string }).system_prompt === "be brief", "a failed save is retried and stores the edit");
   }
 
+  // A deleted message can be put back where it was, once.
+  {
+    const id = createDraft();
+    sendMessage(qc, id, "first", []);
+    await until(() => chatEntry(id)?.reply === null || chatEntry(id)?.reply === undefined);
+    const texts = () => (chatEntry(id)?.chat.messages ?? []).map((message) => message.id).join();
+    const before = texts();
+    const first = chatEntry(id)?.chat.messages[0]?.id ?? "";
+    const undo = deleteMessage(qc, id, first);
+    check(undo !== null && !texts().includes(first), "a message is deleted");
+    check(undo?.() === true && texts() === before, "its undo puts it back in its place");
+    check(undo?.() === true && texts() === before, "...and not twice");
+    check(deleteMessage(qc, id, "no-such-message") === null, "nothing to delete is nothing to undo");
+  }
+
   // DR-127: a turn that would make the chat larger than the launcher stores is not sent (the draft stays).
   {
     const id = createDraft();
@@ -528,6 +545,12 @@ export async function run(): Promise<string[]> {
     check(answeringConfig(library, null, "alpha") === "k", "no chosen model: the wire model");
     check(imageSupport(library, null, null, "k").allowed === true, "images are allowed when the default model takes them");
     check(imageSupport(library, null, null, null).allowed === false, "...and not when no model is loaded and none is the default");
+    // A pinned model answers every chat, whatever model the chat names.
+    const pinned = { state: "ready", pinned: true, model_key: "k", attached: false } as unknown as InstanceInfo;
+    check(pinnedConfig("other", pinned) === "k" && pinnedConfig(null, pinned) === "k", "a pinned model answers a chat of another model");
+    check(pinnedConfig("other", { ...pinned, pinned: false }) === "other" && pinnedConfig("other", { ...pinned, state: "idle" }) === "other" && pinnedConfig("other", null) === "other",
+      "...only while it is pinned and loaded");
+    check(imageSupport(library, "gone", pinned, null).allowed === true, "...and its --vision decides about images");
   }
 
   return failures;

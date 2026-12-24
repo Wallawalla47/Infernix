@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/select";
 import { Hint } from "@/components/ui/tooltip";
 import type { InstanceInfo, InstanceState } from "@/lib/api-types";
+import { pinnedConfig } from "@/lib/chat";
 import { useLive } from "@/lib/events";
 import { STATE_LABELS } from "@/lib/format";
 import { useLibrary } from "@/lib/hooks";
@@ -52,6 +53,13 @@ export function ModelPicker({ value, onChange }: { value: string | null; onChang
 
 function stateOf(configId: string | null, instance: InstanceInfo | null): { state: InstanceState; label: string; hint: string } {
   const loaded = instance && instance.state !== "idle" ? instance : null;
+  if (configId !== null && loaded && loaded.model_key !== configId && pinnedConfig(configId, instance) !== configId) {
+    return {
+      state: loaded.state,
+      label: `Pinned: ${loaded.alias ?? "the loaded model"} answers`,
+      hint: "Every request goes to the loaded model while it is pinned (Settings, Model routing), this chat's too",
+    };
+  }
   if (configId === null) {
     if (!loaded) {
       return { state: "idle", label: "Nothing loaded", hint: "The launcher loads its default model with the first message, if one is set" };

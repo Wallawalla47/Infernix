@@ -38,7 +38,8 @@ export function InferenceGauges() {
   );
 
   const live = metrics?.live ?? null;
-  const generating = live !== null && (live.state === "generating" || live.state === "reading");
+  // While a prompt is read nothing decodes: the live rate would be 0, not a reading of this dial.
+  const generating = live !== null && live.state === "generating";
   const recent = stats?.recent ?? null;
   const session = stats?.session ?? null;
 

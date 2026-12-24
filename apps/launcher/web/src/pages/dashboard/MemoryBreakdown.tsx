@@ -51,10 +51,10 @@ const KEYS: Record<MemoryPartKey, KeySpec> = {
       host: "Weights kept in RAM: pinned mirrors, the token embedding, an offloaded vision tower.",
     },
   },
-  drafter: { label: "Drafter", slot: 3, what: { device: "The speculative drafter's weights and buffers (MTP, DFlash or DFlash2)." } },
-  // The adapters take the experts' place and hue, striped: the Qwen3.5 MoE models and Flash-Next refuse --lora, but a
-  // Qwen4-35B-A3B adapter's factors (87 MiB at rank 16 on every module) and an ablation sidecar's direction (a few KiB,
-  // --ablate) can share a bar with a MoE model's experts, the stripes telling them apart.
+  drafter: { label: "Drafter", slot: 3, what: { device: "The weights and buffers of the drafter, which proposes tokens for the model to check." } },
+  // The adapters take the experts' place and hue, striped: a LoRA adapter's factors (87 MiB at rank 16 on every module of
+  // Qwen4-35B-A3B) and an ablation sidecar's direction (a few KiB, --ablate) can share a bar with a MoE model's experts,
+  // the stripes telling them apart.
   adapter: {
     label: "Adapters",
     slot: 5,
@@ -481,7 +481,7 @@ export function MemoryBreakdown() {
       {
         infernix:
           "The server's other memory: mostly the CUDA driver's copy of its GPU code (about 4 GiB), then heaps and small buffers.",
-        others: "RAM in use by Windows and other programs.",
+        others: "RAM in use by the operating system and other programs.",
         free: "Available to programs now (free plus standby memory the system can reclaim).",
       },
     );

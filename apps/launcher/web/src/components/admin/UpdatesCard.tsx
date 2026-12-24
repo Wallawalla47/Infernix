@@ -174,6 +174,12 @@ function InfernixSection({ release }: { release: InfernixRelease }) {
         </div>
       ) : null}
 
+      {release.install_failure ? (
+        <div role="alert" className="flex items-start gap-1.5 rounded-lg border border-critical/40 bg-critical/8 px-3 py-2 text-xs">
+          <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-critical" />
+          <span className="min-w-0 break-words">{release.install_failure}</span>
+        </div>
+      ) : null}
       {release.error ? (
         <div className="flex items-start gap-1.5 text-xs text-critical">
           <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
@@ -186,7 +192,7 @@ function InfernixSection({ release }: { release: InfernixRelease }) {
           <div className="flex items-start gap-1.5 rounded-lg border px-3 py-2 text-xs text-muted-foreground">
             <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-warning" />
             <span>
-              It cannot be installed from here: {release.blocked}. Download it from the release page instead.
+              It cannot be installed from here. {release.blocked} Download it from the release page instead.
             </span>
           </div>
         ) : release.state === "ready" ? (

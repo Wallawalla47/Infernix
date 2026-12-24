@@ -503,8 +503,15 @@ export interface ImageSupport {
   note: string | null;
 }
 
+/** The configuration the launcher sends this chat to: the pinned model whatever the chat names, else the chat's own. */
+export function pinnedConfig(configId: string | null, instance: InstanceInfo | null): string | null {
+  const answers = instance !== null && instance.pinned && (instance.state === "ready" || instance.state === "starting");
+  return answers && instance.model_key !== null ? instance.model_key : configId;
+}
+
 /** Whether the chat's model takes images: its configuration was started with --vision. A chat that names no model
- * goes to the loaded one, else (the launcher loads it for the request) to the default model. */
+ * goes to the loaded one, else (the launcher loads it for the request) to the default model; every chat goes to a pinned
+ * model. */
 export function imageSupport(
   library: Library | null | undefined,
   configId: string | null,
@@ -513,7 +520,8 @@ export function imageSupport(
 ): ImageSupport {
   if (!library) return { allowed: false, note: null };
   let found: ReturnType<typeof findConfig>;
-  if (configId !== null) {
+  const pinned = instance?.pinned === true && pinnedConfig(configId, instance) === instance.model_key;
+  if (configId !== null && !pinned) {
     found = findConfig(library, configId);
     if (!found) return { allowed: false, note: "This chat's model is no longer in the library" };
   } else {
@@ -522,11 +530,11 @@ export function imageSupport(
     // images is unknown, so they are allowed and the server refuses them if it cannot.
     if (instance?.attached && loaded !== null && !findConfig(library, loaded)) return { allowed: true, note: null };
     found = findConfig(library, loaded ?? defaultModel);
-    if (!found) return { allowed: false, note: "No model is loaded: images need one started with --vision" };
+    if (!found) return { allowed: false, note: "To send images, load a model with Vision turned on (Models, Configure)" };
   }
   return found.config.vision
     ? { allowed: true, note: null }
-    : { allowed: false, note: `${found.config.alias} was not started with --vision: images are refused` };
+    : { allowed: false, note: `${found.config.alias} has Vision turned off, so it takes no images: turn it on under Configure` };
 }
 
 function normalizeOptions(raw: unknown): ChatOptions {
@@ -990,9 +998,28 @@ export async function removeChat(qc: QueryClient, id: string): Promise<void> {
   }
 }
 
-export function deleteMessage(qc: QueryClient, id: string, messageId: string): void {
-  if (store.entries[id]?.reply) return;
+/** Deletes a message and returns what puts it back where it was; null when nothing was deleted (a reply is running). The
+ * undo, too, does nothing while a reply runs, and returns whether the message is back. */
+export function deleteMessage(qc: QueryClient, id: string, messageId: string): (() => boolean) | null {
+  const entry = store.entries[id];
+  const at = entry?.chat.messages.findIndex((message) => message.id === messageId) ?? -1;
+  if (!entry || entry.reply || at < 0) return null;
+  const removed = entry.chat.messages[at];
   updateChat(qc, id, (chat) => ({ ...chat, messages: chat.messages.filter((message) => message.id !== messageId) }), "now");
+  return () => {
+    const now = store.entries[id];
+    if (!now || now.reply) return false;
+    updateChat(
+      qc,
+      id,
+      (chat) =>
+        chat.messages.some((message) => message.id === messageId)
+          ? chat
+          : { ...chat, messages: [...chat.messages.slice(0, at), removed, ...chat.messages.slice(at)] },
+      "now",
+    );
+    return true;
+  };
 }
 
 // ---------------------------------------------------------------------------------------------

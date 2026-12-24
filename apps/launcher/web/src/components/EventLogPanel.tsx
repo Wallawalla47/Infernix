@@ -291,11 +291,13 @@ export function EventLogPanel({ className, heightClass = "h-[26rem]" }: { classN
     getItemKey: (index) => `${run ?? ""}:${filtered[index].seq}`,
   });
 
+  // By the newest record too: at the page's cap a new record replaces an old one and the count stays.
+  const newestSeq = filtered.length > 0 ? filtered[filtered.length - 1].seq : null;
   useEffect(() => {
     if (follow && filtered.length > 0) {
       virtualizer.scrollToIndex(filtered.length - 1, { align: "end" });
     }
-  }, [follow, filtered.length, virtualizer]);
+  }, [follow, filtered.length, newestSeq, virtualizer]);
 
   const onScroll = () => {
     const el = scrollRef.current;

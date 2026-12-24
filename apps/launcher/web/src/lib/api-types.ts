@@ -329,7 +329,7 @@ export interface AblationSidecar {
   /** Layers whose attention and MLP lanes it cuts. */
   attn_layers: number;
   mlp_layers: number;
-  /** Standalone detector, usable only for conditional LoRA. */
+  /** A gate alone, usable only for --ablation-gate. */
   gate_only: boolean;
   /** It has a gate, which --dynamic-ablation on needs. */
   gated: boolean;
@@ -983,6 +983,8 @@ export interface Activity {
 
 export interface CatalogEntry {
   repo: string;
+  /** The published artifact's id (its header's, a library artifact's `key`), 32 lowercase hex digits. */
+  artifact_id: string;
   title: string;
   family: ModelFamily;
   kind: "model" | "drafter" | "ngram";
@@ -1392,6 +1394,8 @@ export interface InfernixRelease {
   state: "idle" | "checking" | "downloading" | "ready" | "installing" | "failed";
   progress: { done: number; total: number } | null;
   checked_at: UnixMs | null;
+  /** Why the last Install and restart put the previous version back; null once another download is asked for. */
+  install_failure: string | null;
   error: string | null;
 }
 

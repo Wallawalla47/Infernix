@@ -139,8 +139,8 @@ export function InferenceStats({ className }: { className?: string }) {
       value: metrics.totals.replayed_tokens,
     },
     {
-      label: "Stalls healed",
-      hint: "Times the Engine made no progress for two minutes while holding requests and healed itself by failing them",
+      label: "Stalls recovered",
+      hint: "Times the server made no progress for two minutes while holding requests and recovered by ending them with an error",
       value: metrics.live.no_progress_recoveries ?? 0,
     },
   ].filter((row) => row.value > 0);
@@ -186,7 +186,7 @@ export function InferenceStats({ className }: { className?: string }) {
               <TableRow key={row.label}>
                 <TableCell className="truncate pl-4">
                   <Hint label={row.hint} side="right">
-                    <span className="cursor-default text-muted-foreground decoration-dotted underline-offset-4 hover:underline">
+                    <span tabIndex={0} className="cursor-default text-muted-foreground decoration-dotted underline-offset-4 hover:underline">
                       {row.label}
                     </span>
                   </Hint>
@@ -199,7 +199,7 @@ export function InferenceStats({ className }: { className?: string }) {
               <TableRow key={row.label}>
                 <TableCell className="truncate pl-4">
                   <Hint label={row.hint} side="right">
-                    <span className="cursor-default text-muted-foreground decoration-dotted underline-offset-4 hover:underline">
+                    <span tabIndex={0} className="cursor-default text-muted-foreground decoration-dotted underline-offset-4 hover:underline">
                       {row.label}
                     </span>
                   </Hint>

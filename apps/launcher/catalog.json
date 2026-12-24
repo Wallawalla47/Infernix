@@ -2,6 +2,7 @@
   "entries": [
     {
       "repo": "wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix",
+      "artifact_id": "3bc171a3d3104f9e952bb2280b78af57",
       "title": "Qwen4-35B-A3B NVIDIA NVFP4 Dense8",
       "family": "qwen4-35b-a3b",
       "kind": "model",
@@ -50,6 +51,7 @@
     },
     {
       "repo": "wallawalla47/Qwen4-35B-A3B-FP8-Infernix",
+      "artifact_id": "5acdac87027a475f833e65df64723959",
       "title": "Qwen4-35B-A3B FP8 (official, experts in RAM)",
       "family": "qwen4-35b-a3b",
       "kind": "model",
@@ -90,6 +92,7 @@
     },
     {
       "repo": "wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix",
+      "artifact_id": "d5b4e33ba7a44228bd28f7b3b491e11d",
       "title": "Qwen4-35B-A3B NVIDIA NVFP4 (bit-exact)",
       "family": "qwen4-35b-a3b",
       "kind": "model",
@@ -138,6 +141,7 @@
     },
     {
       "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix",
+      "artifact_id": "72a2ef967fdd4b38949b9355a78418b9",
       "title": "Qwen4-35B-A3B NVFP4 Dense8",
       "family": "qwen4-35b-a3b",
       "kind": "model",
@@ -178,6 +182,7 @@
     },
     {
       "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix",
+      "artifact_id": "a02b496189da4e44b921954583789f6b",
       "title": "Qwen4-35B-A3B NVFP4 (bit-exact)",
       "family": "qwen4-35b-a3b",
       "kind": "model",
@@ -218,6 +223,7 @@
     },
     {
       "repo": "wallawalla47/Swift-Qwen4-35B-A3B-FP8-Infernix",
+      "artifact_id": "ead6145e508d4a69aff3aa968e4f964c",
       "title": "Swift Qwen4-35B-A3B FP8 (experts in RAM)",
       "family": "qwen4-35b-a3b",
       "kind": "model",
@@ -259,6 +265,7 @@
     },
     {
       "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
+      "artifact_id": "ec2e5741519b457b860db63022362a0d",
       "title": "Qwen4-35B-A3B DSpine2 drafter",
       "family": "qwen4-35b-a3b",
       "kind": "drafter",
@@ -278,6 +285,7 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix",
+      "artifact_id": "c70f7dee5052435eb0425e06e1bdcc6c",
       "title": "Qwen3.8-Flash-Next NVIDIA NVFP4 Dense8",
       "family": "qwen3.8-flash-next",
       "kind": "model",
@@ -325,6 +333,7 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix",
+      "artifact_id": "86e6d1fd9f9048df810e766809552032",
       "title": "Qwen3.8-Flash-Next NVIDIA NVFP4 (bit-exact)",
       "family": "qwen3.8-flash-next",
       "kind": "model",
@@ -372,6 +381,7 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-Infernix",
+      "artifact_id": "8fcdca815634481d9e1af0bf392713db",
       "title": "Qwen3.8-Flash-Next GSQ-RCO IQ3_S",
       "family": "qwen3.8-flash-next",
       "kind": "model",
@@ -419,6 +429,7 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-Flash-Next-FP8-Infernix",
+      "artifact_id": "fd83b9068589467cb776f0354139f63e",
       "title": "Qwen3.8-Flash-Next FP8 (official)",
       "family": "qwen3.8-flash-next",
       "kind": "model",
@@ -458,6 +469,7 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix",
+      "artifact_id": "fe318db879d448d796b66b33047e63e6",
       "title": "Qwen3.8-Flash-Next NVIDIA FP4-Local",
       "family": "qwen3.8-flash-next",
       "kind": "model",
@@ -497,10 +509,11 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8-Infernix",
+      "artifact_id": "044ad3ee0d384c0bb24db0b490d852cb",
       "title": "Qwen3.8-Flash-Next NVIDIA NVFP4-QAD Dense8",
       "family": "qwen3.8-flash-next",
       "kind": "model",
-      "description": "NVIDIA's quantization-aware distillation (NVFP4 routed and shared experts, MXFP8 GDN and attention) bit-exact, its BF16 mixers, PLE projections and lm_head in 8 bits. Perplexity 3.4385 against 3.5095 for NVIDIA NVFP4 Dense8 on the same build. Needs Infernix main at eac2b3d8 or later (a release after windows-2026.11.07).",
+      "description": "NVIDIA's quantization-aware distillation (NVFP4 routed and shared experts, MXFP8 GDN and attention) bit-exact, its BF16 mixers, PLE projections and lm_head in 8 bits. Perplexity 3.4385 against 3.5095 for NVIDIA NVFP4 Dense8 on the same build.",
       "recommended": true,
       "source_repo": "nvidia/Qwen3.8-Flash-Next-NVFP4-QAD",
       "tags": [
@@ -550,10 +563,11 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix",
+      "artifact_id": "ccb368e6ffa24cf39c83f55af0aec88a",
       "title": "Qwen3.8-Flash-Next NVIDIA NVFP4-QAD (bit-exact)",
       "family": "qwen3.8-flash-next",
       "kind": "model",
-      "description": "NVIDIA's quantization-aware distillation with every weight exactly as NVIDIA stores it. Perplexity 3.4422 (3.4138 with --a16-activations). Needs Infernix main at eac2b3d8 or later (a release after windows-2026.11.07).",
+      "description": "NVIDIA's quantization-aware distillation with every weight exactly as NVIDIA stores it. Perplexity 3.4422 (3.4138 with --a16-activations).",
       "recommended": false,
       "source_repo": "nvidia/Qwen3.8-Flash-Next-NVFP4-QAD",
       "tags": [
@@ -603,6 +617,7 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix",
+      "artifact_id": "df806b6e2c7547d8bfda7859e824d39c",
       "title": "Qwen3.8-Flash-Next Uncensored NVFP4",
       "family": "qwen3.8-flash-next",
       "kind": "model",
@@ -648,6 +663,7 @@
     },
     {
       "repo": "wallawalla47/Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix",
+      "artifact_id": "dc20f5a9951e46408ca240ff5d431fff",
       "title": "Huihui Qwen3.8-Flash-Next abliterated FP4-Local",
       "family": "qwen3.8-flash-next",
       "kind": "model",
@@ -701,6 +717,7 @@
     },
     {
       "repo": "wallawalla47/Swift-1.5-Qwen3.8-Flash-Next-NVFP4-Dense8-Infernix",
+      "artifact_id": "826514ee14d94830b0726b0ef93d04a0",
       "title": "Swift 1.5 Qwen3.8-Flash-Next NVFP4 Dense8",
       "family": "qwen3.8-flash-next",
       "kind": "model",
@@ -732,6 +749,7 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+      "artifact_id": "d0e423e4ee784896af20ab503d58421f",
       "title": "Qwen3.8-Flash-Next DFlash2 drafter",
       "family": "qwen3.8-flash-next",
       "kind": "drafter",
@@ -750,6 +768,7 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact",
+      "artifact_id": "f3f94d1e57234ef2a27edc47dca7c59c",
       "title": "Qwen3.8-27B NVIDIA NVFP4-QAD (bit-exact)",
       "family": "qwen3.8-27b",
       "kind": "model",
@@ -771,6 +790,7 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-NInferV3",
+      "artifact_id": "b26eb376b19248f681f7e7c8fef7d26a",
       "title": "Qwen3.8-27B NVIDIA NVFP4-QAD (NInfer form)",
       "family": "qwen3.8-27b",
       "kind": "model",
@@ -792,6 +812,7 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-NInferV3",
+      "artifact_id": "70504d8a9d224fba959c979999d2ba81",
       "title": "Qwen3.8-27B NVIDIA NVFP4",
       "family": "qwen3.8-27b",
       "kind": "model",
@@ -811,6 +832,7 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-27B-Quasar-NVFP4-NInferV3",
+      "artifact_id": "1dfd3ed8933f43218b03d8505751b450",
       "title": "Qwen3.8-27B Quasar NVFP4",
       "family": "qwen3.8-27b",
       "kind": "model",
@@ -830,6 +852,7 @@
     },
     {
       "repo": "wallawalla47/Qwen3.8-27B-Uncensored-NVFP4-NInferV3",
+      "artifact_id": "1f92771e2edb417e875750ecf0dfad1f",
       "title": "Qwen3.8-27B Uncensored NVFP4",
       "family": "qwen3.8-27b",
       "kind": "model",
@@ -849,6 +872,7 @@
     },
     {
       "repo": "wallawalla47/Swift-Qwen3.8-27B-NVFP4-NInferV3",
+      "artifact_id": "80b81a25c9cd46b18373c0725ba21bc1",
       "title": "Swift Qwen3.8-27B NVFP4",
       "family": "qwen3.8-27b",
       "kind": "model",
@@ -868,6 +892,7 @@
     },
     {
       "repo": "neroued/Qwen3.8-27B-nvfp4-NInfer",
+      "artifact_id": "19c9ec11085642f1bbe340cd7cf6c207",
       "title": "Qwen3.8-27B nvfp4 (NInfer official)",
       "family": "qwen3.8-27b",
       "kind": "model",
@@ -887,6 +912,7 @@
     },
     {
       "repo": "neroued/Qwen3.8-27B-NInfer",
+      "artifact_id": "ba82761a4e9040968fe462707a8fdd19",
       "title": "Qwen3.8-27B groupwise (NInfer official)",
       "family": "qwen3.8-27b",
       "kind": "model",
@@ -906,6 +932,7 @@
     },
     {
       "repo": "neroued/Qwen3.6-27B-NInfer",
+      "artifact_id": "356f5bfac4b84d6bb279d71d13a09269",
       "title": "Qwen3.6-27B groupwise (NInfer official)",
       "family": "qwen3.6-27b",
       "kind": "model",
@@ -925,6 +952,7 @@
     },
     {
       "repo": "neroued/Qwen3.6-27B-nvfp4-NInfer",
+      "artifact_id": "c364699342274b3f8ad206f861f20fcb",
       "title": "Qwen3.6-27B nvfp4 (NInfer official)",
       "family": "qwen3.6-27b",
       "kind": "model",
@@ -944,6 +972,7 @@
     },
     {
       "repo": "neroued/Qwen3.6-35B-A3B-NInfer",
+      "artifact_id": "08430f60382f4b3f8da9356bbef08a55",
       "title": "Qwen3.6-35B-A3B (NInfer official)",
       "family": "qwen3.6-35b-a3b",
       "kind": "model",
@@ -962,7 +991,29 @@
       "notes": null
     },
     {
+      "repo": "wallawalla47/Inkling-2-Mini-Infernix",
+      "artifact_id": "9031a532d9ff45bcab717dce99abcea8",
+      "title": "Inkling 2 Mini",
+      "family": "inkling2-mini",
+      "kind": "model",
+      "description": "Thinking Machines' mixture of experts whose middle twelve layers run three times, resident in VRAM: the checkpoint bit-exact (NVFP4 and MXFP8 experts), with its DSpark drafter, its vision tower and a token ranking for --lm-head-draft in one file. Up to 1,048,576 tokens of context.",
+      "recommended": true,
+      "source_repo": "thinkingmachines/Inkling-2-Mini",
+      "tags": [
+        "NVFP4",
+        "bit-exact",
+        "MoE",
+        "DSpark",
+        "vision"
+      ],
+      "approx_bytes": 20287047912,
+      "drafter": null,
+      "ngram_options": [],
+      "notes": "Needs a 32 GB GPU. The repository's drafter folder holds an optional DFlash2 drafter (515 MB): faster than the bundled DSpark on short prompts, slower on long contexts and in agentic use. Tick it below the model's files, then choose it on the model's Configure page."
+    },
+    {
       "repo": "wallawalla47/Mistral-5-Nano-95B-A7B-Infernix",
+      "artifact_id": "b2fd56c1660d4e8d80f8a7f241e2023f",
       "title": "Mistral 5 Nano 95B-A7B",
       "family": "mistral5-nano",
       "kind": "model",
@@ -978,10 +1029,11 @@
       "approx_bytes": 62908175616,
       "drafter": null,
       "ngram_options": [],
-      "notes": "Needs a 32 GB GPU, about 46 GiB of free RAM for the experts (64 GB installed) and an Infernix build newer than windows-2026.12.15."
+      "notes": "Needs a 32 GB GPU and about 46 GiB of free RAM for the experts (64 GB installed)."
     },
     {
       "repo": "wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix",
+      "artifact_id": "d199c9cb76684d3ca20ac1f58cd0ccee",
       "title": "Muse Glimmer 1.5 30B NVFP4",
       "family": "muse-glimmer-30b",
       "kind": "model",
@@ -998,10 +1050,11 @@
       "approx_bytes": 19300036868,
       "drafter": null,
       "ngram_options": [],
-      "notes": "Needs a 32 GB GPU and an Infernix build newer than windows-2026.12.15."
+      "notes": "Needs a 32 GB GPU."
     },
     {
       "repo": "wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix",
+      "artifact_id": "2c2daa78321f4e289a772f83ad36c6c9",
       "title": "Muse Glimmer 1.5 30B INT8",
       "family": "muse-glimmer-30b",
       "kind": "model",
@@ -1017,10 +1070,11 @@
       "approx_bytes": 33244800768,
       "drafter": null,
       "ngram_options": [],
-      "notes": "Needs a 32 GB GPU with little else using it, and an Infernix build newer than windows-2026.12.15."
+      "notes": "Needs a 32 GB GPU with little else using it."
     },
     {
       "repo": "wallawalla47/Ornith-1.5-122B-NVFP4-Infernix",
+      "artifact_id": "a9c5d2d2a2db4d479de45bdcf3cdc986",
       "title": "Ornith-1.5-122B NVFP4",
       "family": "qwen3.5-122b-a10b",
       "kind": "model",
@@ -1040,6 +1094,7 @@
     },
     {
       "repo": "wallawalla47/Ornith-1.5-122B-UNCENSORED-NVFP4-Infernix",
+      "artifact_id": "b9ab6c9b8f31428192f3a79a809006b8",
       "title": "Ornith-1.5-122B UNCENSORED NVFP4",
       "family": "qwen3.5-122b-a10b",
       "kind": "model",

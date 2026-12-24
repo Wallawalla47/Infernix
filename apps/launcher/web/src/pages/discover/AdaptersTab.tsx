@@ -1,5 +1,4 @@
-// The Discover page's LoRA adapters: the Hugging Face PEFT adapters of a base model (a dense 27B, Qwen4-35B-A3B,
-// Inkling 2 Mini) that
+// The Discover page's LoRA adapters: the Hugging Face PEFT adapters of a supported model's base that
 // `--lora` reads (adapter_config.json and adapter_model.safetensors at the repository's root),
 // Harness Hub's first. The launcher asks the Hub (GET /launcher/api/hf/adapters), so a Hugging Face
 // token in Settings reaches gated adapters.
@@ -14,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { SearchField } from "@/components/SearchField";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Hint } from "@/components/ui/tooltip";
 import { api, errorMessage } from "@/lib/api";
 import type { HubAdapter, HubAdapterSearch, Library } from "@/lib/api-types";
@@ -23,12 +22,18 @@ import { useLibrary } from "@/lib/hooks";
 import { adapterFolderName } from "@/lib/library";
 import { repoName } from "@/pages/discover/DownloadDialog";
 
-/** The base models whose adapters --lora applies: the dense 27Bs the catalog offers, Qwen4-35B-A3B and Inkling 2 Mini. */
+/** The base models whose adapters --lora applies, one for each family the launcher matches adapters to
+ * (adapter_matches in src/launcher/artifact_scan.cpp). */
 const BASES = [
   { repo: "Qwen/Qwen3.8-27B", label: "Qwen3.8-27B" },
-  { repo: "Qwen/Qwen3.6-27B", label: "Qwen3.6-27B" },
   { repo: "Qwen/Qwen4-35B-A3B", label: "Qwen4-35B-A3B" },
+  { repo: "Qwen/Qwen3.8-Flash-Next", label: "Qwen3.8-Flash-Next" },
   { repo: "thinkingmachines/Inkling-2-Mini", label: "Inkling 2 Mini" },
+  { repo: "meta-models/Muse-Glimmer-1.5-30B", label: "Muse Glimmer 1.5 30B" },
+  { repo: "mistralai/NemoChonk-Nano-95B-A7B-Preview", label: "Mistral 5 Nano" },
+  { repo: "Qwen/Qwen3.6-35B-A3B", label: "Qwen3.6-35B-A3B" },
+  { repo: "Qwen/Qwen3.6-27B", label: "Qwen3.6-27B" },
+  { repo: "Qwen/Qwen3.5-122B-A10B", label: "Qwen3.5-122B-A10B" },
 ] as const;
 
 interface HarnessAdapter {
@@ -227,21 +232,21 @@ export function AdaptersTab({ onDownload }: { onDownload: (repo: string) => void
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <SearchField value={text} onChange={setText} label="Search adapters on Hugging Face" maxLength={100} />
         {found.isFetching ? <LoaderCircle className="size-4 animate-spin text-muted-foreground" aria-label="Searching" /> : null}
-        <ToggleGroup
-          type="single"
-          value={base}
-          onValueChange={(value) => {
-            if (value) setBase(value);
-          }}
-          aria-label="Base model"
-          className="max-sm:grid max-sm:w-full max-sm:grid-cols-2 sm:ml-auto sm:shrink-0"
-        >
-          {BASES.map((item) => (
-            <ToggleGroupItem key={item.repo} value={item.repo}>
-              {item.label}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
+        <div className="flex items-center gap-2 sm:ml-auto sm:shrink-0">
+          <span className="shrink-0 text-sm text-muted-foreground">Adapters for</span>
+          <Select value={base} onValueChange={setBase}>
+            <SelectTrigger aria-label="Base model" className="sm:w-60">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {BASES.map((item) => (
+                <SelectItem key={item.repo} value={item.repo}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
       </div>
 
       {found.isLoading ? (

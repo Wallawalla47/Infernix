@@ -17,13 +17,25 @@ function repoBaseName(repo: string): string {
   return (parts[parts.length - 1] || repo).toLowerCase();
 }
 
-/** The library's artifacts of a catalog model entry (matched by the repository's name, as a download names them). */
-export function installedModelsOf(entry: CatalogEntry, library: Library | undefined): ModelArtifact[] {
-  if (!library) return [];
+/** Whether an artifact in the library is this catalog entry's: by the id in its header, whatever its file is called
+ * (NInfer-form repositories name their files differently from the repository), else by the repository's name (a
+ * version published later, or an older one, has an id of its own). */
+function isEntryArtifact(entry: CatalogEntry, item: { key: string; file_name: string; name: string }): boolean {
+  if (item.key.toLowerCase() === entry.artifact_id) return true;
   const name = repoBaseName(entry.repo);
-  return library.models.filter(
-    (model) => model.file_name.toLowerCase().startsWith(name) || model.name.toLowerCase() === name,
-  );
+  return item.file_name.toLowerCase().startsWith(name) || item.name.toLowerCase() === name;
+}
+
+/** The library's artifacts of a catalog model entry. */
+export function installedModelsOf(entry: CatalogEntry, library: Library | undefined): ModelArtifact[] {
+  return library ? library.models.filter((model) => isEntryArtifact(entry, model)) : [];
+}
+
+/** Whether the library already holds this catalog entry's artifact. */
+export function inLibrary(entry: CatalogEntry, library: Library | undefined): boolean {
+  if (!library) return false;
+  if (entry.kind === "drafter") return library.drafters.some((drafter) => isEntryArtifact(entry, drafter));
+  return installedModelsOf(entry, library).length > 0;
 }
 
 /** Whether the library holds a drafter that serves this entry: the launcher's own compatibility (the drafter's

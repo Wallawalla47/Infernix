@@ -173,6 +173,7 @@ export function PathPicker({
           <Input
             value={typed}
             onChange={(event) => setTyped(event.target.value)}
+            aria-label="Path"
             placeholder={fileMode ? "Type or paste a path, or pick a drive below" : "Type a path, or pick a drive below"}
             className="font-mono text-xs"
             spellCheck={false}
@@ -236,6 +237,7 @@ export function PathPicker({
               autoFocus
               value={newFolder}
               onChange={(event) => setNewFolder(event.target.value)}
+              aria-label="New folder name"
               placeholder="New folder name"
             />
             <Button type="submit" disabled={newFolder.trim().length === 0}>

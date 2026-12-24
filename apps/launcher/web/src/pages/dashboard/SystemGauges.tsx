@@ -55,7 +55,7 @@ const CPU_NOTE_TEXT: Record<CpuTempNote, string> = {
 };
 
 const NO_CPU_SENSOR =
-  "This PC exposes no temperature sensor to Windows; HWiNFO (Shared Memory Support on) or Core Temp, if running, provide one";
+  "This PC exposes no CPU temperature sensor to the operating system; on Windows, HWiNFO (Shared Memory Support on) or Core Temp gives one while it runs";
 
 /** A number NVML or a sensor may not have read (null or missing). */
 function num(value: number | null | undefined): number | null {
@@ -211,7 +211,7 @@ export function SystemGauges() {
           footer={<Spark series={series.cpu} label="CPU" format={(v) => `${whole(v)}%`} domain={[0, 100]} />}
         />
         <GaugeCard
-          title="Memory"
+          title="RAM"
           icon={MemoryStick}
           value={percentOf(ramUsed, ramTotal)}
           max={100}
@@ -224,7 +224,7 @@ export function SystemGauges() {
               {server ? <span>server {formatGiB(server.working_set)}</span> : null}
             </>
           }
-          footer={<Spark series={series.ram} label="Memory in use" format={(v) => `${whole(v)}%`} domain={[0, 100]} />}
+          footer={<Spark series={series.ram} label="RAM in use" format={(v) => `${whole(v)}%`} domain={[0, 100]} />}
         />
         {showGpu ? (
           <>

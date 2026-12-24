@@ -35,8 +35,8 @@ const PROTOCOL: Record<string, string> = {
 function FinishBadge({ finish }: { finish: string }) {
   if (finish === "failed") return <Badge variant="destructive">failed</Badge>;
   if (finish === "cancelled") return <Badge variant="muted">cancelled</Badge>;
-  if (finish === "output_limit") return <Badge variant="accent">length</Badge>;
-  if (finish === "context_capacity") return <Badge variant="accent">context</Badge>;
+  if (finish === "output_limit") return <Badge variant="accent">output limit</Badge>;
+  if (finish === "context_capacity") return <Badge variant="accent">context full</Badge>;
   if (finish === "stop_token" || finish === "stop_string") return <Badge variant="outline">stop</Badge>;
   return <Badge variant="outline">{finish}</Badge>;
 }
@@ -60,21 +60,21 @@ function CutCell({ row }: { row: MetricsRequestRow }) {
       ? `Selected by the gate · ${gateScore(gate.score, gate.threshold)}, ${
           gate.turn !== null ? `user turn ${gate.turn + 1}` : "turn unavailable"
         }.`
-      : "Ablation was active.";
+      : "Selected by the gate.";
     return (
       <Hint label={hint}>
         <Badge variant="accent" className="cursor-default">
-          active
+          applied
         </Badge>
       </Hint>
     );
   }
   const hint = gate
-    ? `Stock: ${gateScore(gate.score, gate.threshold)}.`
-    : "Stock: the gate did not read this prompt (raw tokens, no user message, or it ended first).";
+    ? `Not selected: the model ran unchanged · ${gateScore(gate.score, gate.threshold)}.`
+    : "The model ran unchanged: the gate did not read this prompt (raw tokens, no user message, or it ended first).";
   return (
     <Hint label={hint}>
-      <span className="cursor-default text-muted-foreground">stock</span>
+      <span className="cursor-default text-muted-foreground">not applied</span>
     </Hint>
   );
 }
@@ -87,9 +87,9 @@ function FilledCell({ row }: { row: MetricsRequestRow }) {
   if (gate?.cut && gate.stock_prefill_tokens > 0) {
     return (
       <Hint
-        label={`${formatCount(gate.stock_prefill_tokens)} on the stock model up to the gate, then ${formatCount(
+        label={`${formatCount(gate.stock_prefill_tokens)} on the unchanged model up to the gate, then ${formatCount(
           gate.cut_prefill_tokens,
-        )} again with ablation active`}
+        )} again with the LoRA or cut applied`}
       >
         <span className="cursor-default underline decoration-dotted underline-offset-2">{formatCount(filled)}</span>
       </Hint>
@@ -103,7 +103,7 @@ function ModeBadge({ mode, rows }: { mode: AblationMode; rows: MetricsRequestRow
     return (
       <Hint label="--ablate: the sidecar's cut applies to every request.">
         <Badge variant="accent" className="cursor-default">
-          Ablation: every request
+          Ablation cut: every request
         </Badge>
       </Hint>
     );
@@ -111,9 +111,9 @@ function ModeBadge({ mode, rows }: { mode: AblationMode; rows: MetricsRequestRow
   const settled = rows.filter((row) => row.finish !== "failed" && row.finish !== "cancelled");
   const cut = settled.filter((row) => row.ablated).length;
   return (
-    <Hint label="The gate selects requests for the configured LoRA or direction cut. Counts cover recent requests.">
+    <Hint label="A gate decides which requests run with the dynamic LoRA or the ablation cut. The count covers the requests listed here.">
       <Badge variant="accent" className="cursor-default tabular-nums">
-        Ablation: gated · {cut} of {settled.length} active
+        Gate: applied to {cut} of {settled.length}
       </Badge>
     </Hint>
   );
@@ -158,23 +158,31 @@ export function RecentRequests({ className }: { className?: string }) {
                 <Head>Finish</Head>
                 {gated ? (
                   <Head>
-                    <Hint label="Whether the gate activated the configured LoRA or direction cut">
-                      <span className="cursor-default">Ablation</span>
+                    <Hint label="Whether the gate selected the request, which then ran with the dynamic LoRA or the ablation cut">
+                      <span tabIndex={0} className="cursor-default">Gate</span>
                     </Hint>
                   </Head>
                 ) : null}
                 <Head className="text-right">Prompt</Head>
-                <Head className="text-right">Cached</Head>
+                <Head className="text-right">
+                  <Hint label="Share of the prompt that came from the prefix cache">
+                    <span tabIndex={0} className="cursor-default">From cache</span>
+                  </Hint>
+                </Head>
                 <Head className="text-right">
                   <Hint label="Prompt tokens the model computed, not from the prefix cache (both passes for a gated request)">
-                    <span className="cursor-default">Filled</span>
+                    <span tabIndex={0} className="cursor-default">Computed</span>
                   </Hint>
                 </Head>
                 <Head className="text-right">Output</Head>
                 <Head className="text-right">TTFT</Head>
                 <Head className="text-right">Prefill</Head>
                 <Head className="text-right">Decode</Head>
-                <Head className="text-right">Drafts</Head>
+                <Head className="text-right">
+                  <Hint label="Share of the drafter's proposed tokens that the model accepted">
+                    <span tabIndex={0} className="cursor-default">Drafts kept</span>
+                  </Hint>
+                </Head>
                 {experts ? <Head className="pr-4 text-right">Experts</Head> : null}
               </TableRow>
             </TableHeader>

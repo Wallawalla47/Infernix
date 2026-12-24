@@ -333,10 +333,9 @@ export function FitCard({
           Will it fit?
         </CardTitle>
         <CardDescription>
-          The Engine's own sizing of the edited parameters on this machine, without loading the weights: the VRAM and
-          RAM they take and the largest context that fits. Check after changing context, concurrency, KV format, vision
-          or an adapter, before you save and load. It reads the GPU as it is now, so unload a loaded model first to
-          plan for an empty GPU.
+          Works out the VRAM and RAM these settings need and the longest context that fits, without loading the model
+          (the server's own sizing). Check after changing context, concurrency, KV format, vision or an adapter, before
+          you save and load. It reads the GPU as it is now, so unload a loaded model first to plan for an empty GPU.
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">

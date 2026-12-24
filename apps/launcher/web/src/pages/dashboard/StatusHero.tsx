@@ -20,7 +20,7 @@ import { CopyButton } from "@/components/CopyButton";
 import { IncidentBanner, useActiveIncident } from "@/components/IncidentBanner";
 import { StateBadge } from "@/components/StateBadge";
 import { AttachDialog } from "@/pages/dashboard/AttachDialog";
-import { useLoadModel } from "@/components/useModelActions";
+import { useLoadModel, useRestartModel } from "@/components/useModelActions";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -64,12 +64,12 @@ export function StatusHero() {
   const endpoints = useEndpoints();
   const now = useNow(1000);
   const navigate = useNavigate();
-  const { load, dialog, pending: loading } = useLoadModel();
+  const { load, switchNow, dialog, pending: loading } = useLoadModel();
+  const restart = useRestartModel();
   const [confirmUnload, setConfirmUnload] = useState(false);
   const [attaching, setAttaching] = useState(false);
 
   const unload = useMutation({ mutationFn: (force: boolean) => api.unload(force) });
-  const restart = useMutation({ mutationFn: () => api.restart() });
 
   const state = instance?.state ?? "idle";
   // model_key, pending_model and default_model are configuration ids (an artifact key names the
@@ -185,7 +185,7 @@ export function StatusHero() {
                   Configure
                 </Button>
               ) : null}
-              <Button variant="outline" size="sm" disabled={restart.isPending} onClick={() => restart.mutate()}>
+              <Button variant="outline" size="sm" disabled={restart.pending} onClick={() => restart.restart()}>
                 <RotateCw />
                 Restart
               </Button>
@@ -196,7 +196,7 @@ export function StatusHero() {
             </>
           ) : null}
           {state === "failed" && controlled ? (
-            <Button size="sm" disabled={restart.isPending} onClick={() => restart.mutate()}>
+            <Button size="sm" disabled={restart.pending} onClick={() => restart.restart()}>
               <RotateCw />
               Retry
             </Button>
@@ -282,8 +282,8 @@ export function StatusHero() {
             <AlertTitle>No progress for {Math.round(noProgress)} s</AlertTitle>
             <AlertDescription>
               <p>
-                The Engine holds requests and has completed nothing in that time. After two minutes it heals itself: the
-                running requests end with an error and waiting ones carry on. The console below has its report.
+                The server holds requests and has completed nothing in that time. After two minutes it recovers by itself:
+                the running requests end with an error and waiting ones carry on. The console below has its report.
               </p>
             </AlertDescription>
           </Alert>
@@ -302,7 +302,7 @@ export function StatusHero() {
                 {instance.waiting === 1 ? " waits" : "s wait"} for the new model.
               </p>
               {pending ? (
-                <Button size="xs" variant="outline" className="mt-1" onClick={() => load(pending.config.id, pending.config.alias)}>
+                <Button size="xs" variant="outline" className="mt-1" onClick={() => switchNow(pending.config.id, pending.config.alias)}>
                   Switch now
                 </Button>
               ) : null}
@@ -313,18 +313,18 @@ export function StatusHero() {
 
       <div className="flex flex-col gap-2 border-t px-4 pt-3 text-xs lg:flex-row lg:items-center lg:justify-between">
         <div className="flex flex-wrap items-center gap-1.5 empty:hidden">
-          {state === "ready" && instance?.ready_at ? <Chip label="Up" value={formatUptime(now - instance.ready_at)} /> : null}
+          {state === "ready" && instance?.ready_at ? <Chip label="Running for" value={formatUptime(now - instance.ready_at)} /> : null}
           {idleFor !== null ? <Chip label="Unloads" value={`${untilUnload(idleFor)} if idle`} /> : null}
           {engine ? <Chip label="Context" value={formatContext(engine.max_context)} /> : null}
-          {engine ? <Chip label="Lanes" value={String(engine.max_concurrency)} /> : null}
-          {engine ? <Chip label="KV" value={engine.kv} /> : null}
+          {engine ? <Chip label="Concurrent requests" value={String(engine.max_concurrency)} /> : null}
+          {engine ? <Chip label="KV cache" value={engine.kv} /> : null}
           {engine && engine.speculative_backend && engine.speculative_backend !== "none" ? (
             <Chip label="Drafter" value={engine.speculative_backend} />
           ) : null}
           {state === "ready" && recoveries > 0 ? (
-            <Hint label="Times the Engine made no progress for two minutes while holding requests and healed itself by failing them (this run of the server)">
+            <Hint label="Times the server made no progress for two minutes while holding requests and recovered by ending them with an error (since it started)">
               <span>
-                <Chip label="Stalls healed" value={String(recoveries)} />
+                <Chip label="Stalls recovered" value={String(recoveries)} />
               </span>
             </Hint>
           ) : null}
@@ -348,6 +348,7 @@ export function StatusHero() {
       </div>
 
       {dialog}
+      {restart.dialog}
       {attaching ? <AttachDialog open onOpenChange={setAttaching} /> : null}
       <ConfirmDialog
         open={confirmUnload}

@@ -66,12 +66,26 @@ const CPU_TEMP_SOURCES: Record<CpuTempSource, string> = {
   hwmon: "Linux hwmon",
 };
 
+/** The number settings by the names this page gives them. */
+const NUMBER_LABELS: Partial<Record<keyof Settings, string>> = {
+  port: "Port",
+  child_port: "Server port",
+  drain_timeout_s: "Drain timeout",
+  load_timeout_s: "Load timeout",
+  stop_timeout_s: "Stop timeout",
+  idle_unload_min: "Unload when idle",
+  download_connections: "Connections per file",
+  hang_timeout_s: "Lock-up timeout",
+  stall_timeout_s: "Stall timeout",
+  load_ram_floor_mib: "Stop a load when free RAM falls below",
+};
+
 /** The numbers of a settings patch the launcher did not take (its reply holds another value). */
 function refusedNumbers(patch: SettingsPatch, saved: Settings): string[] {
   const answer = saved as unknown as Record<string, unknown>;
   return Object.entries(patch)
     .filter(([key, sent]) => typeof sent === "number" && answer[key] !== sent)
-    .map(([key]) => `${key} = ${String(answer[key])}`);
+    .map(([key]) => `${NUMBER_LABELS[key as keyof Settings] ?? key} stays ${String(answer[key])}`);
 }
 
 /** Says which token downloads use: "set" on the field means only the saved one. */
@@ -351,7 +365,7 @@ export function SettingsPage() {
               max={65535}
               onSave={(value) => commitPatch({ port: value })}
             />
-            <FieldRow label="Browser access from other origins (CORS)" help="Lets web apps on other origins call the API.">
+            <FieldRow label="Browser access from other origins (CORS)" help="Lets web pages other than this one call the API. Restart to apply.">
               <div className="flex sm:justify-end">
                 <Switch checked={settings.cors} onCheckedChange={(checked) => patch({ cors: checked })} aria-label="CORS" />
               </div>
@@ -424,7 +438,7 @@ export function SettingsPage() {
                 </SelectContent>
               </Select>
             </FieldRow>
-            <FieldRow label="Default model" help="Loaded for unknown ids while nothing is loaded, and at startup with autoload.">
+            <FieldRow label="Default model" help="Loaded for unknown ids while nothing is loaded, and at startup when Load at startup is on.">
               <Select
                 value={settings.default_model ?? NO_DEFAULT}
                 onValueChange={(value) => patch({ default_model: value === NO_DEFAULT ? null : value })}
@@ -467,6 +481,7 @@ export function SettingsPage() {
               help="How long running requests may finish before a switch cancels them."
               value={settings.drain_timeout_s}
               min={0}
+              max={86400}
               suffix="s"
               onSave={(value) => commitPatch({ drain_timeout_s: value })}
             />
@@ -475,6 +490,7 @@ export function SettingsPage() {
               help="How long a model may take to become ready before the load fails."
               value={settings.load_timeout_s}
               min={10}
+              max={86400}
               suffix="s"
               onSave={(value) => commitPatch({ load_timeout_s: value })}
             />
@@ -483,6 +499,7 @@ export function SettingsPage() {
               help="How long an orderly stop (which saves caches) may take before the server is ended."
               value={settings.stop_timeout_s}
               min={5}
+              max={3600}
               suffix="s"
               onSave={(value) => commitPatch({ stop_timeout_s: value })}
             />
@@ -491,6 +508,7 @@ export function SettingsPage() {
               help="Unload the model after this many minutes without requests, freeing the GPU; 0 = never. Each configuration can override it (Configure model)."
               value={settings.idle_unload_min}
               min={0}
+              max={100000}
               suffix="min"
               onSave={(value) => commitPatch({ idle_unload_min: value })}
             />
@@ -798,7 +816,7 @@ export function SettingsPage() {
         <Card className="gap-1 xl:col-span-2">
           <CardHeader>
             <CardTitle>
-              <SectionCardTitle icon={Save}>Memory</SectionCardTitle>
+              <SectionCardTitle icon={Save}>Saved settings</SectionCardTitle>
             </CardTitle>
             <CardDescription>
               Everything the launcher remembers is in this file; copy it to keep your settings when you move to a new release
@@ -807,7 +825,7 @@ export function SettingsPage() {
           </CardHeader>
           <CardContent className="divide-y">
             <FieldRow
-              label="Memory file"
+              label="Settings file"
               help="Settings, model configurations, the last model and the download queue (the API keys' hashes and the Hugging Face token too, never shown again)."
               stacked
             >
@@ -815,7 +833,7 @@ export function SettingsPage() {
             </FieldRow>
             <FieldRow
               label="Launcher folder"
-              help="Holds the memory file; the logs go here too unless Logging names another folder (server logs in its serve-logs subfolder)."
+              help="Holds the settings file; the logs go here too unless Logging names another folder (server logs in its serve-logs subfolder)."
               stacked
             >
               <PathBox path={state?.data_dir ?? null} />

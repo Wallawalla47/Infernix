@@ -63,8 +63,8 @@ export function modelDeleteTarget(model: ModelArtifact, instance: InstanceInfo |
         .
         {model.locations.length > 1 ? (
           <span className="mt-1 block">
-            The library lists {model.locations.length} copies of this artifact:{" "}
-            <span className="font-mono text-xs break-all">{model.locations.join(", ")}</span>
+            Only the copy at the path below is deleted. The other{model.locations.length > 2 ? "s stay" : " stays"} on disk:{" "}
+            <span className="font-mono text-xs break-all">{model.locations.filter((path) => path !== model.path).join(", ")}</span>
           </span>
         ) : null}
       </>
@@ -112,7 +112,7 @@ export function adapterDeleteTarget(adapter: LoraAdapter, instance: InstanceInfo
     path: adapter.path,
     bytes: adapter.bytes,
     details:
-      "The LoRA adapter's adapter_model.safetensors and adapter_config.json (and its folder, when nothing else is in it). Configurations that name it with --lora fail to start until you pick another.",
+      "The LoRA adapter's adapter_model.safetensors and adapter_config.json (and its folder, when nothing else is in it). Configurations that name it (--lora, --dynamic-lora) fail to start until you pick another.",
     blocked:
       pathInUse(instance, adapter.path) || pathInUse(instance, weights)
         ? "The loaded model runs with this adapter. Unload it first."
@@ -129,7 +129,7 @@ export function sidecarDeleteTarget(sidecar: AblationSidecar, instance: Instance
     path: sidecar.path,
     bytes: sidecar.bytes,
     details:
-      "The ablation sidecar's .safetensors file. Configurations that name it with --ablate fail to start until you pick another.",
+      `The ${sidecar.gate_only ? "gate" : "ablation sidecar"}'s .safetensors file. Configurations that name it (--ablate, --ablation-gate) fail to start until you pick another.`,
     blocked: pathInUse(instance, sidecar.path) ? "The loaded model runs with this sidecar. Unload it first." : null,
   };
 }
@@ -175,8 +175,8 @@ export function DeleteFilesDialog({
               <DialogDescription asChild>
                 <div className="flex flex-col gap-2">
                   <span>
-                    {target.details} {formatBytes(target.bytes)} are freed. This cannot be undone: download it again to
-                    get it back.
+                    {target.details} {formatBytes(target.bytes)} are freed. This cannot be undone: a file that is not
+                    published for download (your own conversion, adapter or sidecar) is gone unless you have another copy.
                   </span>
                   <span className="font-mono text-xs break-all text-foreground">{target.path}</span>
                 </div>

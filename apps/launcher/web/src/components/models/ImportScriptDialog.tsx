@@ -32,6 +32,7 @@ import {
   useSaveConfig,
 } from "@/lib/configs";
 import { useLibrary, useTakesValue } from "@/lib/hooks";
+import { guardPath } from "@/lib/leave-guard";
 
 /** "start-27b" from "C:\scripts\start-27b.bat". */
 function scriptStem(fileName: string | null): string | null {
@@ -83,7 +84,7 @@ function CommandCard({
   const argsText = argsToText(command.args, takesValue);
   const navigate = useNavigate();
   const configureAction = (config: ModelConfig) => ({
-    action: { label: "Configure", onClick: () => navigate(configPath(config.id)) },
+    action: { label: "Configure", onClick: () => guardPath(configPath(config.id)) || navigate(configPath(config.id)) },
   });
 
   const apply = () => {
@@ -154,7 +155,7 @@ function CommandCard({
         )}
         <div className="text-muted-foreground">Environment</div>
         {command.env.length > 0 ? (
-          <ul className="flex flex-col gap-0.5 font-mono text-[11px] break-all">
+          <ul className="flex max-h-32 flex-col gap-0.5 overflow-y-auto font-mono text-[11px] break-all">
             {command.env.map((variable, position) => (
               <li key={`${position}-${variable.name}`}>
                 {variable.name}={variable.value}
@@ -328,7 +329,7 @@ export function ImportScriptDialog({
         <DialogHeader>
           <DialogTitle>Import a launch script</DialogTitle>
           <DialogDescription>
-            Paste a .bat, .cmd or .sh script that starts infernix-serve (or ninfer-serve), or pick the file. The
+            Paste a .bat, .cmd or .sh script that starts infernix-serve (or ninfer-serve), or drop or choose the file. The
             launcher reads its commands and environment variables and matches each command to a model in your library.
           </DialogDescription>
         </DialogHeader>
@@ -341,6 +342,15 @@ export function ImportScriptDialog({
             placeholder={"set CUDA_VISIBLE_DEVICES=0\ninfernix-serve.exe D:\\models\\Qwen3.8-27B.infernix --max-context 131072 ^\n  --kv-dtype int8 --spec auto"}
             className="font-mono text-xs leading-5"
             aria-label="Launch script"
+            onDragOver={(event) => {
+              if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+            }}
+            onDrop={(event) => {
+              const file = event.dataTransfer.files[0];
+              if (!file) return; // dragged text goes into the box as usual
+              event.preventDefault();
+              readFile(file);
+            }}
             onChange={(event) => {
               setText(event.target.value);
               if (event.target.value.length === 0) setFileName(null);

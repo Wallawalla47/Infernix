@@ -132,7 +132,7 @@ export function getFlag(args: readonly string[], flag: string, takesValue: Takes
 export function dynamicLoraPair(args: readonly string[], takesValue: TakesValue) {
   const adapter = getFlagString(args, "--dynamic-lora", takesValue);
   const gate = getFlagString(args, "--ablation-gate", takesValue);
-  const missing = adapter && !gate ? "Choose a request gate." : gate && !adapter ? "Choose a conditional LoRA." : null;
+  const missing = adapter && !gate ? "Choose a gate for the dynamic LoRA adapter." : gate && !adapter ? "Choose a dynamic LoRA adapter for the gate." : null;
   return { adapter, gate, missing };
 }
 

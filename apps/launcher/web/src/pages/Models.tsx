@@ -138,6 +138,12 @@ function ComponentBadges({ model, className }: { model: ModelArtifact; className
 }
 
 /** The instance state of this configuration, when it is the one a server holds. */
+/** The context a configuration serves. An automatic one is sized as the model loads: until then its number would be the
+ * model's native length, which may be several times what fits. */
+function contextText(config: ModelConfig, state: ReturnType<typeof configState>): string {
+  return config.context_auto && state !== "ready" ? "automatic" : formatContext(config.context_length);
+}
+
 function configState(config: ModelConfig, instance: InstanceInfo | null) {
   if (!instance || instance.model_key !== config.id) return null;
   return instance.state === "idle" ? null : instance.state;
@@ -288,11 +294,18 @@ function LoadButton({
   }
   const other = liveInstance(instance) !== null && instance?.model_key !== config.id;
   const incomplete = model.missing_files.length > 0;
-  return (
+  const button = (
     <Button size="sm" disabled={actions.loading || incomplete} onClick={() => actions.load(config)}>
       <Play />
       {other ? "Switch" : "Load"}
     </Button>
+  );
+  if (!incomplete) return button;
+  return (
+    <Hint label={`Missing or incomplete: ${model.missing_files.join(", ")}`}>
+      {/* A disabled button takes no pointer or focus. */}
+      <span tabIndex={0}>{button}</span>
+    </Hint>
   );
 }
 
@@ -327,7 +340,7 @@ function ConfigRow({
         <div className="flex min-w-0 grow flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground">
           <span className="truncate font-medium text-foreground/80">{config.name}</span>
           <span aria-hidden="true">·</span>
-          <span className="tabular-nums">{formatContext(config.context_length)} context</span>
+          <span className="tabular-nums">{contextText(config, state)} context</span>
           {config.is_default && config.customized ? <Badge variant="muted">custom</Badge> : null}
           {!config.listed ? <Badge variant="muted">hidden from API</Badge> : null}
           {config.vision ? <Badge variant="muted">vision on</Badge> : null}
@@ -485,7 +498,7 @@ function ConfigTable({
                   <TableCell>{model.family_label}</TableCell>
                   <TableCell>{quantizationLabel(model.quantization)}</TableCell>
                   <TableCell className="text-right tabular-nums">{formatBytes(model.bytes)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{formatContext(config.context_length)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{contextText(config, state)}</TableCell>
                   <TableCell>{state ? <StateBadge state={state} /> : <span className="text-muted-foreground">—</span>}</TableCell>
                   <TableCell className="pr-4">
                     <div className="flex items-center justify-end gap-1.5">
@@ -816,7 +829,7 @@ function Companions({ library, actions }: { library: Library; actions: Actions }
               <Database className="size-4 text-muted-foreground" />
               N-gram volumes
             </CardTitle>
-            <CardDescription>PLE n-gram tables for Qwen3.8-Flash-Next (--ngram-volume)</CardDescription>
+            <CardDescription>N-gram embedding tables, which Qwen3.8-Flash-Next and Qwen4-35B-A3B need to start (--ngram-volume)</CardDescription>
           </CardHeader>
           <CardContent className="px-0">
             {volumes.length === 0 ? (
@@ -861,7 +874,7 @@ function Companions({ library, actions }: { library: Library; actions: Actions }
               LoRA adapters
             </CardTitle>
             <CardDescription>
-              Hugging Face PEFT adapters for the dense 27B models and Inkling 2 (--lora);{" "}
+              Hugging Face PEFT adapters, for every request (--lora) or chosen ones (--dynamic-lora);{" "}
               <Link to="/discover?tab=adapters" className="font-medium text-foreground underline-offset-4 hover:underline">
                 find more
               </Link>
@@ -910,10 +923,11 @@ function Companions({ library, actions }: { library: Library; actions: Actions }
           <CardHeader>
             <CardTitle>
               <Scissors className="size-4 text-muted-foreground" />
-              Ablation sidecars
+              Ablation sidecars and gates
             </CardTitle>
             <CardDescription>
-              Gates and direction cuts.{" "}
+              A sidecar removes one behaviour, usually refusal, from every request (--ablate); a gate decides which
+              conversations a dynamic LoRA applies to.{" "}
               <Link to="/ablation" className="font-medium text-foreground underline-offset-4 hover:underline">
                 Set up dynamic LoRA
               </Link>
@@ -936,7 +950,7 @@ function Companions({ library, actions }: { library: Library; actions: Actions }
                         </div>
                       </Hint>
                     </div>
-                    <Badge variant="muted">{sidecar.gate_only ? "gate only" : sidecar.rows === 1 ? "shared" : "per layer"}</Badge>
+                    <Badge variant="muted">{sidecar.gate_only ? "gate" : sidecar.gated ? "sidecar with gate" : "sidecar"}</Badge>
                     <Hint
                       label={
                         sidecar.compatible_models.length === 0

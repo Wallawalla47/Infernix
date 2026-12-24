@@ -27,9 +27,10 @@ import { api } from "@/lib/api";
 import type { Catalog, CatalogEntry, ModelFamily } from "@/lib/api-types";
 import { FAMILY_LABELS, FAMILY_ORDER, NGRAM_FORMAT_LABELS, formatBytes } from "@/lib/format";
 import { useLibrary } from "@/lib/hooks";
+import { inLibrary } from "@/lib/library";
 import { cn, parseRepo } from "@/lib/utils";
 import { AdaptersTab } from "@/pages/discover/AdaptersTab";
-import { DownloadDialog, inLibrary, repoName, sameRepo } from "@/pages/discover/DownloadDialog";
+import { DownloadDialog, repoName, sameRepo } from "@/pages/discover/DownloadDialog";
 import { DownloadsPanel } from "@/pages/discover/DownloadsPanel";
 
 type Source = "all" | "infernix" | "ninfer";

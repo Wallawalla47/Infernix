@@ -34,7 +34,7 @@ function shortPath(path: string): string {
 const ROUTED: Record<string, { label: string; hint: string }> = {
   route: { label: "routed", hint: "A model route sent it here (Settings, Model routing)" },
   pinned: { label: "pinned", hint: "The loaded model is pinned: it answers every request" },
-  loaded: { label: "loaded model", hint: "The name is unknown, so the loaded (or default) model answered" },
+  loaded: { label: "loaded model", hint: "It named no model the launcher knows, so the loaded (or default) model answered" },
 };
 
 /** The model id a request was served by, when it differs from the one it named. */
