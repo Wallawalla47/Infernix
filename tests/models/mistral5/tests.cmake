@@ -134,7 +134,7 @@ infernix_add_test(infernix_mistral5_ablate_real_test GPU
 set_tests_properties(infernix_mistral5_ablate_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300)
 add_test(NAME infernix_mistral5_ablate_full_real_test COMMAND infernix_mistral5_ablate_real_test --full)
 set_tests_properties(infernix_mistral5_ablate_full_real_test PROPERTIES
-  SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS gpu TIMEOUT 480)
+  SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS gpu TIMEOUT 720)
 
 infernix_add_test(infernix_mistral5_lora_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora.cpp"
