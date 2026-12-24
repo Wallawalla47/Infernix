@@ -87,11 +87,20 @@ __device__ __forceinline__ void produce(Ring<T, Limbs>& ring, const Descriptors&
         }
         asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" : : "r"(smem_addr(ring.full(stage))) : "memory");
     };
+    // A matrix has two groups at least, and may have fewer than there are stages.
 #pragma unroll 1
-    for (int group = 0; group < S; ++group) { copy_weights(group); } // which no kernel writes: before the wait for the input
+    for (int group = 0; group < 2; ++group) { copy_weights(group); } // which no kernel writes: before the wait for the input
+#pragma unroll
+    for (int group = 2; group < S; ++group) {
+        if (group < groups) { copy_weights(group); }
+    }
     pdl::enter_streaming();
 #pragma unroll 1
-    for (int group = 0; group < S; ++group) { copy_input(group); }
+    for (int group = 0; group < 2; ++group) { copy_input(group); }
+#pragma unroll
+    for (int group = 2; group < S; ++group) {
+        if (group < groups) { copy_input(group); }
+    }
 #pragma unroll 1
     for (int group = S; group < groups; ++group) {
         copy_weights(group);

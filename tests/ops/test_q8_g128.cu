@@ -10,13 +10,15 @@
 //
 // The gated product: its planes equal those q8_g128_encode writes for the separate steps' BF16 values. The head: sampled logits against
 // cap tanh(m y / cap) in FP64 over the oracle's y; each column's winner the best of its own logits with the excluded tokens passed
-// over, stored or not; a column that stores none leaves them as they were.
+// over, stored or not; a column that stores none leaves them as they were. Matrices of two to eight groups, fewer than some kernels'
+// stages, with every operand right before unmapped memory.
 //
 // --bench: times at the widths the engine runs, L2 flushed before every call.
 
 #include "infernix/ops/q8_g128.h"
 
 #include "core/device.h"
+#include "core/vmm_arena.h"
 #include "ops/common/canonical_math.h"
 #include "ops/common/math.cuh"
 #include "ops/op_family.h"
@@ -34,6 +36,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -467,6 +470,91 @@ void test_head(const Matrix& w, const std::vector<int>& widths) {
     std::printf("%s: checked\n", w.name.c_str());
 }
 
+// `bytes` (a multiple of 16) right before device addresses that nothing is mapped at: a kernel that reads past them faults.
+struct Guarded {
+    static constexpr std::size_t kChunk = std::size_t{2} << 20;
+    infernix::VmmRange range{0, 2 * kChunk, kChunk};
+    void* data = nullptr;
+    explicit Guarded(std::size_t bytes) {
+        if (bytes % 16 != 0 || bytes > kChunk || !range.map(0)) { throw std::runtime_error("a guarded operand"); }
+        data = static_cast<std::byte*>(range.base()) + kChunk - bytes;
+    }
+};
+
+// Matrices with fewer groups than the kernels have stages: every kernel reads its operands and nothing after them.
+void test_short() {
+    constexpr int kRows = 256, kMost = 129;
+    Buffer x(static_cast<std::size_t>(1024) * kMost * 2), out(static_cast<std::size_t>(kRows) * kMost * 4);
+    for (const int k : {256, 512, 768, 1024}) {
+        const Matrix w("K " + std::to_string(k), kRows, k);
+        const Guarded codes(w.codes.size()), scales(2 * w.scales.size());
+        cuda_check(cudaMemcpy(codes.data, w.codes.data(), w.codes.size(), cudaMemcpyHostToDevice), "cudaMemcpy");
+        cuda_check(cudaMemcpy(scales.data, w.scales.data(), 2 * w.scales.size(), cudaMemcpyHostToDevice), "cudaMemcpy");
+        const auto values = columns_of(k, kMost, static_cast<std::uint64_t>(k));
+        cuda_check(cudaMemcpy(x.data, values.data(), values.size() * 2, cudaMemcpyHostToDevice), "cudaMemcpy");
+        for (const auto input : {Q8G128Input::Bits16, Q8G128Input::Bits8}) {
+            const bool wide = input == Q8G128Input::Bits16;
+            std::vector<float> sums(static_cast<std::size_t>(kRows) * kMost);
+            parallel(kMost, [&](int t) {
+                const auto* column = &values[static_cast<std::size_t>(t) * k];
+                const auto encoded = encode(column, k, input);
+                for (int row = 0; row < kRows; ++row) { sums[static_cast<std::size_t>(t) * kRows + row] = product(w, row, column, encoded).value; }
+            });
+            for (const int width : {1, 8, 9, 16, 17, 32, 33, 64, 65, 128, 129}) {
+                const std::string where = w.name + " " + label(input) + ", " + std::to_string(width) + " columns";
+                Q8G128Planes planes;
+                planes.stride = (width + 15) / 16 * 16;
+                const Guarded high(static_cast<std::size_t>(k) * width), low(static_cast<std::size_t>(k) * width),
+                    steps(sizeof(float) * (k / kGroup) * planes.stride);
+                planes.high   = static_cast<std::int8_t*>(high.data);
+                planes.low    = wide ? static_cast<std::uint8_t*>(low.data) : nullptr;
+                planes.scales = static_cast<float*>(steps.data);
+                infernix::ops::q8_g128_encode(Tensor(x.data, DType::BF16, {k, width}), planes, input, nullptr);
+                const auto compare = [&](const std::string& what, const auto& right) { // right(place, the contract's sum)
+                    int off = 0;
+                    for (std::size_t at = 0; at < static_cast<std::size_t>(width) * kRows; ++at) { off += !right(at, sums[at]); }
+                    check(off == 0, where + ", " + what + ": " + std::to_string(off) + " outputs differ from the oracle");
+                };
+                for (const int rows : {64, 128, kRows}) { // a small matrix's tiles, and with 128 rows and more those of a prompt call
+                    Weight weight  = w.weight();
+                    const auto end = static_cast<std::size_t>(kRows - rows); // the last rows, whose end is the operands' own
+                    weight.n       = rows;
+                    weight.qdata = weight.payload = static_cast<const std::byte*>(codes.data) + end * k;
+                    weight.scales = static_cast<const std::byte*>(scales.data) + end * (k / kGroup) * 2;
+                    Tensor y(out.data, DType::BF16, {rows, width});
+                    infernix::ops::q8_g128_linear(planes, input, weight, y, nullptr);
+                    const auto got = host<std::uint16_t>(out.data, static_cast<std::size_t>(rows) * width);
+                    compare(std::to_string(rows) + " rows", [&](std::size_t at, float want) {
+                        const std::size_t row = at % kRows;
+                        return row < end || got[at / kRows * rows + row - end] == canon::f32_to_bf16_rn(want);
+                    });
+                }
+                Weight weight = w.weight();
+                weight.qdata = weight.payload = codes.data;
+                weight.scales = scales.data;
+                if (wide) { // the head's tiles have three stages from 17 to 64 columns; a cap this far away leaves the sum
+                    Call call(infernix::ops::q8_g128_head_workspace_bytes(width) + 512);
+                    Tensor logits(out.data, DType::FP32, {kRows, width});
+                    const HeadCap cap{0.0123F, 21.F, false};
+                    infernix::ops::q8_g128_head(planes, weight, cap, nullptr, logits, nullptr, call.arena, nullptr);
+                    const auto got = host<float>(out.data, static_cast<std::size_t>(kRows) * width);
+                    compare("head", [&](std::size_t at, float sum) {
+                        const double want = static_cast<double>(cap.cap) * std::tanh(static_cast<double>(sum) * cap.multiplier / cap.cap);
+                        return std::abs(got[at] - want) <= 4 * std::ldexp(1.0, std::ilogb(std::max(std::abs(want), 1e-30)) - 23);
+                    });
+                }
+                const Guarded product_high(static_cast<std::size_t>(kRows / 2) * width), product_low(static_cast<std::size_t>(kRows / 2) * width),
+                    product_steps(sizeof(float) * planes.stride);
+                Q8G128Planes gated{static_cast<std::int8_t*>(product_high.data), wide ? static_cast<std::uint8_t*>(product_low.data) : nullptr,
+                                   static_cast<float*>(product_steps.data), planes.stride};
+                infernix::ops::q8_g128_swiglu(planes, width, input, weight, gated, nullptr); // its values: test_swiglu
+                cuda_check(cudaDeviceSynchronize(), (where + ", gated").c_str());
+            }
+        }
+        std::printf("%s: checked\n", w.name.c_str());
+    }
+}
+
 // Milliseconds of `work` over calls that each find L2 without the operands: the median of `rounds`.
 double timed(const std::function<void()>& work, const Buffer& flush, std::size_t flush_bytes, int rounds) {
     std::vector<float> times;
@@ -531,6 +619,7 @@ INFERNIX_OP_TEST(q8_g128) {
     if (!timing) {
         test_encode(6656);
         test_encode(4096);
+        test_short();
     }
     {
         const Matrix gate_up("gate/up", 39936, 6656);

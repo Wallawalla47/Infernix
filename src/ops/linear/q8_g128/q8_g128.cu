@@ -86,10 +86,11 @@ __global__ __launch_bounds__(T::kThreads, PerSm) void streamed_kernel(Matrix w, 
         static_assert(Limbs == 2 && T::kTokens <= T::kThreads); // a word and a thread a column
         if (static_cast<int>(threadIdx.x) < T::kTokens) { shared.words[threadIdx.x] = 0; }
     }
+    // A matrix has two groups at least, and may have fewer than there are stages: those stay empty, their commits counted by the waits.
     const auto first_weights = [&](int first) {
 #pragma unroll
         for (int group = 0; group < S; ++group) {
-            copy_weights<T, Limbs, Rows>(w, shared, group, first, policy);
+            if (group < 2 || group < groups) { copy_weights<T, Limbs, Rows>(w, shared, group, first, policy); }
             cp_commit();
         }
     };
@@ -105,7 +106,7 @@ __global__ __launch_bounds__(T::kThreads, PerSm) void streamed_kernel(Matrix w, 
         }
 #pragma unroll
         for (int group = 0; group < S; ++group) {
-            copy_input<T, Limbs>(x, w.k, shared, group, column0, live);
+            if (group < 2 || group < groups) { copy_input<T, Limbs>(x, w.k, shared, group, column0, live); }
             cp_commit();
         }
         Sums<T> sums = {};
