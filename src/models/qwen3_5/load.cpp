@@ -145,7 +145,7 @@ void adopt_options(Model& model, const LoadOptions& options) {
     }
     model.lora_.reset();
     model.ablate_.reset();
-    if (!options.lora.empty()) { model.lora_ = bind_lora(options.lora, model.config_.text); }
+    if (!options.lora.empty()) { model.lora_ = bind_lora(options.lora, model.config_.text, !model.shared_expert_banks().empty()); }
     if (!options.ablate.empty()) {
         model.ablate_ = bind_intervention(options, model.config_.text, model.lora_);
     }
@@ -359,7 +359,15 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     } else if (!options.lora.empty()) {
         // The adapter adapts a dense model's text projections on every route (the lossless route in PEFT's FP32
         // arithmetic, lossless-route.md §2).
-        out->lora = bind_lora(options.lora, out->config.text);
+        const auto banked = [](const auto& layer) {
+            const auto* mixture = std::get_if<OffloadedMoeWeights>(&layer.ffn);
+            return mixture != nullptr && mixture->shared_expert.has_value();
+        };
+        out->lora = bind_lora(options.lora, out->config.text, std::ranges::any_of(out->weights.text.layers, banked));
+        if ((options.lossless || options.reference) && (out->lora->moe || out->lora->experts || out->lora->tokens)) {
+            throw artifact::ArtifactError("LoRA adapter " + out->lora->source.string() + " is refused: --lossless does not adapt the output head, the token embedding or a mixture's router, "
+                                          "shared expert or routed experts");
+        }
     }
     if (!options.ablate.empty() && options.loop_adapter.empty()) {
         out->ablate = bind_intervention(options, out->config.text, out->lora);
@@ -566,6 +574,9 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     runtime::expert_offload::CsfTables csf_tables = data->options.expert_csf
                                                         ? runtime::expert_offload::compress_banks(parts.banks)
                                                         : runtime::expert_offload::CsfTables{};
+    if (data->lora && data->lora->experts) { // the CPU expert engine's factors, which the Model's binding owns
+        for (std::size_t layer = 0; layer < parts.banks.size(); ++layer) { parts.banks[layer].lora = data->lora->experts->host(layer); }
+    }
     auto model = std::unique_ptr<Model>(new Model(
         std::move(data->config), data->options, std::move(data->weights), std::move(parts.bound),
         std::move(data->resources), std::move(data->info), std::move(overlay),

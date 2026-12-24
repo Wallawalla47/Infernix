@@ -923,6 +923,10 @@ public:
     void write_ablation_lane(const SequenceState& state, bool cut);
     // The cut call of an eager prompt pass of `lane` (AblateCutCall::None or All by its request's gate).
     [[nodiscard]] execution::AblateCutCall prompt_cut_call(std::uint32_t lane) const noexcept;
+    // Whether the lane's prompt calls take a --lora adapter's terms (TextContext::lora_columns).
+    [[nodiscard]] bool adapts_prompt(std::uint32_t lane) const noexcept {
+        return !parameters.model.options().dynamic_lora || prompt_cut_call(lane) == execution::AblateCutCall::All;
+    }
     [[nodiscard]] std::optional<AblationGateDecision> ablation_decision(const RequestControl& request) const;
     [[nodiscard]] std::vector<std::byte> ablation_scores() const;
     void take_ablation_scores(std::span<const std::byte> bytes) noexcept;
@@ -1008,8 +1012,9 @@ public:
                     runtime::ExecutionTiming* failed_timing);
     // Log-probabilities of `tokens` and the unrestricted top token at the position after the
     // final-normalized `hidden`, from the same output-head projection the first token samples.
+    // `adapted`: with a --lora adapter's term on the head (adapts_prompt).
     [[nodiscard]] PromptReadout read_prompt_frontier(const Tensor& hidden,
-                                                     std::span<const TokenId> tokens);
+                                                     std::span<const TokenId> tokens, bool adapted);
 
     // ---- constrained generation (constraint.cpp) ----
     // One row of a round: the lane, its request's compiled constraint (null when

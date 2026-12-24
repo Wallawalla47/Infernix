@@ -31,25 +31,34 @@ std::string base_named(const artifact::PeftLoraAdapter& adapter) {
 
 } // namespace
 
-LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text) {
-    auto adapter = std::make_shared<const artifact::PeftLoraAdapter>(path);
+LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text, bool shared_bank) {
+    auto adapter = std::make_shared<const artifact::PeftLoraAdapter>(path, artifact::PeftParts{.experts = std::holds_alternative<MoeConfig>(text.ffn), .embedding = true});
     LoraBinding binding;
     binding.layers.resize(text.num_hidden_layers);
     const auto* dense = std::get_if<DenseConfig>(&text.ffn);
+    const auto* mixture = std::get_if<MoeConfig>(&text.ffn);
+    std::vector<MoeLoraModules> mixtures(mixture != nullptr ? text.num_hidden_layers : 0);
+    std::vector<SharedExpertModules> banked(shared_bank ? text.num_hidden_layers : 0);
     // PEFT's module paths for a Qwen3.5 checkpoint: the multimodal model's "model.language_model.layers.N", or a
     // text-only export's "model.layers.N".
     static const std::regex kModule(R"(^model\.(language_model\.)?layers\.(\d+)\.(self_attn|mlp|linear_attn)\.(.+)$)");
     std::uint32_t max_rank = 0;
     std::string max_rank_module;
+    std::optional<std::size_t> head;
     for (std::size_t index = 0; index < adapter->modules().size(); ++index) {
         const artifact::PeftLoraModule& m = adapter->modules()[index];
         std::smatch match;
+        if (TokenLora::names_head(m.module)) {
+            if (head) { refuse(*adapter, "it holds module '" + m.module + "' twice"); }
+            head = index;
+            continue;
+        }
         if (!std::regex_match(m.module, match, kModule)) {
             refuse(*adapter, "it adapts module '" + m.module +
                                  "', which is not a text layer's attention, linear-attention or MLP projection. Infernix "
                                  "adapts the text layers' q_proj, k_proj, v_proj, o_proj, linear_attn's in_proj_qkv, "
-                                 "in_proj_z, in_proj_a, in_proj_b and out_proj, and gate_proj, up_proj and down_proj, not "
-                                 "the vision tower, MTP, the embeddings or the head");
+                                 "in_proj_z, in_proj_a, in_proj_b and out_proj, and gate_proj, up_proj and down_proj, the "
+                                 "output head and the token embedding, not the vision tower or MTP");
         }
         // A layer number past 64 bits is past every model's layers: it keeps the maximum and is refused below (stoull
         // would throw out_of_range, past the refusal).
@@ -125,11 +134,30 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
                                      "'; Infernix adapts q_proj, k_proj, v_proj and o_proj");
             }
         } else {
-            if (dense == nullptr) {
-                refuse(*adapter, "it adapts MLP module '" + m.module +
-                                     "', but this model's MLPs are mixtures of experts. This family supports only attention and linear-attention adapters on MoE models");
-            }
-            if (leaf == "gate_proj") {
+            if (mixture != nullptr) {
+                MoeLoraModules& own       = mixtures[layer];
+                const std::uint64_t inner = mixture->shared_expert_intermediate_size;
+                if (leaf == "gate") {
+                    expect(text.hidden_size, mixture->num_experts);
+                    place(own.router);
+                } else if (leaf == "shared_expert_gate") {
+                    expect(text.hidden_size, 1);
+                    place(own.score);
+                } else if (leaf == "shared_expert.gate_proj") {
+                    expect(text.hidden_size, inner);
+                    place(shared_bank ? banked[layer].gate : own.gate);
+                } else if (leaf == "shared_expert.up_proj") {
+                    expect(text.hidden_size, inner);
+                    place(shared_bank ? banked[layer].up : own.up);
+                } else if (leaf == "shared_expert.down_proj") {
+                    expect(inner, text.hidden_size);
+                    place(shared_bank ? banked[layer].down : own.down);
+                } else {
+                    refuse(*adapter, "it adapts MLP module '" + m.module +
+                                         "'; Infernix adapts a mixture's experts, its router (gate), and its shared_expert gate_proj, up_proj and down_proj "
+                                         "and shared_expert_gate");
+                }
+            } else if (leaf == "gate_proj") {
                 expect(text.hidden_size, dense->intermediate_size);
                 place(target.gate);
             } else if (leaf == "up_proj") {
@@ -163,6 +191,25 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
         }
     };
     shrinkable(text.hidden_size, "the hidden");
+    if (head || adapter->embedding()) { binding.tokens = std::make_shared<const TokenLora>(*adapter, head, text.vocab_size, text.hidden_size); }
+    if (std::any_of(mixtures.begin(), mixtures.end(), [](const MoeLoraModules& m) { return m.any(); })) {
+        binding.moe = std::make_shared<const MoeLora>(*adapter, mixtures, mixture->num_experts, mixture->shared_expert_intermediate_size);
+    }
+    if (!adapter->expert_pairs().empty() || std::ranges::any_of(banked, &SharedExpertModules::any)) {
+        static const std::regex kExperts(R"(^model\.(language_model\.)?layers\.(\d+)\.mlp\.experts$)");
+        auto experts = std::make_shared<const ExpertLoraBank>(
+            adapter, artifact::ExpertGeometry{.experts = mixture->num_experts, .hidden = text.hidden_size, .intermediate = mixture->moe_intermediate_size, .gated = true},
+            text.num_hidden_layers, [&](const std::string& module) {
+                std::smatch match;
+                if (!std::regex_match(module, match, kExperts)) { refuse(*adapter, "it adapts experts at '" + module + "', which this model does not have"); }
+                const std::string digits = match[2].str();
+                std::size_t layer        = std::numeric_limits<std::size_t>::max();
+                (void)std::from_chars(digits.data(), digits.data() + digits.size(), layer);
+                return layer;
+            },
+            banked);
+        if (!experts->empty()) { binding.experts = std::move(experts); }
+    }
     if (text.attention) { shrinkable(text.attention->query_width(), "the attention output"); }
     if (text.gdn) { shrinkable(text.gdn->value_width(), "the linear-attention output"); }
     if (dense != nullptr) { shrinkable(dense->intermediate_size, "the MLP intermediate"); }
@@ -234,6 +281,7 @@ LoraBinding merge_lora(const LoraBinding& loop, const LoraBinding& user, std::sp
     out.source     = loop.source;
     out.dtype      = loop.dtype;
     out.base_model = loop.base_model;
+    out.tokens     = user.tokens; // the head and the embedding run once, outside the loop
     out.layers.resize(loop.layers.size());
     std::uint32_t max_rank = 0;
     std::string max_rank_module;
@@ -298,6 +346,9 @@ LoraBinding merge_lora(const LoraBinding& loop, const LoraBinding& user, std::sp
 }
 
 std::string LoraBinding::describe() const {
+    if (modules.empty() && (experts || tokens)) {
+        return (experts ? experts->describe() : std::string()) + (experts && tokens ? "; " : "") + (tokens ? tokens->describe() : std::string()) + ", " + dtype + " factors";
+    }
     if (modules.empty()) { return "no projections (a single pass runs the base model)"; }
     std::size_t attention = 0, linear = 0, mlp = 0, layers_adapted = 0;
     for (const LoraLayer& layer : layers) {
@@ -327,7 +378,11 @@ std::string LoraBinding::describe() const {
                   min_rank != max_rank ? (" (from " + std::to_string(min_rank) + ")").c_str() : "",
                   static_cast<double>(max_scale), min_scale != max_scale ? " (varies)" : "",
                   dtype.c_str(), base_model.empty() ? "unnamed" : base_model.c_str());
-    return text;
+    std::string out = text;
+    if (moe) { out += "; " + moe->describe(); }
+    if (experts) { out += "; " + experts->describe(); }
+    if (tokens) { out += "; " + tokens->describe(); }
+    return out;
 }
 
 void require_invariant_lora(const LoraBinding& binding) {

@@ -885,6 +885,44 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
 
 } // namespace
 
+std::uint64_t prepare_moe_lora(const Model& model, TextParameters& text, DeviceBuffer& factors) {
+    const LoraBinding* binding = model.lora();
+    if (binding == nullptr || (!binding->moe && !binding->experts)) { return 0; }
+    const std::uint64_t own = binding->moe ? binding->moe->bytes() : 0, bytes = own + (binding->experts ? binding->experts->bytes() : 0);
+    // A plan-only model's operands keep their shapes at addresses no call reads.
+    const std::uint8_t* base = reinterpret_cast<const std::uint8_t*>(std::uintptr_t{256});
+    if (model.weights_resident()) {
+        factors = DeviceBuffer(bytes);
+        base    = static_cast<const std::uint8_t*>(factors.p);
+        if (binding->moe) {
+            binding->moe->upload([&](std::uint64_t at, const void* data, std::size_t n) { factors.copy_from_host(data, n, at); });
+        }
+        if (binding->experts) {
+            binding->experts->upload([&](std::uint64_t at, const void* data, std::size_t n) { factors.copy_from_host(data, n, own + at); });
+        }
+    }
+    for (std::size_t i = 0; i < text.layers.size(); ++i) {
+        ops::MoeLoraTerms layer = binding->moe && binding->moe->adapts(i) ? binding->moe->device(i, base) : ops::MoeLoraTerms{};
+        if (binding->experts && binding->experts->adapts(i)) {
+            layer.experts    = binding->experts->device(i, base + own);
+            layer.shared_job = binding->experts->device_shared(i, base + own);
+        }
+        if (!layer.any()) { continue; }
+        if (auto* resident = std::get_if<ops::SparseMoeWeights>(&text.layers[i].ffn)) {
+            if (!ops::sparse_moe_geometry(*resident)) { throw std::invalid_argument("--lora: a resident mixture of another shape than Qwen3.6-35B-A3B's takes no adapter on its experts"); }
+            resident->lora = layer;
+            continue;
+        }
+        auto* offloaded = std::get_if<OffloadedMoeParameters>(&text.layers[i].ffn);
+        if (offloaded == nullptr) { throw std::logic_error("--lora: a mixture's terms on a dense layer"); }
+        if (offloaded->shared ? layer.shared_job.present() : layer.gate_up.present() || layer.down.present()) {
+            throw std::logic_error("--lora: the shared expert's terms were bound for the other kind of storage");
+        }
+        offloaded->lora = layer;
+    }
+    return model.weights_resident() ? 0 : bytes;
+}
+
 std::uint64_t prepare_lora(const Model& model, TextParameters& text, DeviceBuffer& factors) {
     const LoraBinding* binding = model.lora();
     if (binding != nullptr && model.options().lossless) { return prepare_lossless_lora(model, text, factors); }

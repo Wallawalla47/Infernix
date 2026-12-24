@@ -112,8 +112,7 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
             resident_moe(layout, x, *moe, nullptr, DeviceExecutionView{});
             return layout.peak_bytes(1);
         }
-        return ops::sparse_moe_workspace_capacity_bytes(
-            moe->routed_gate_up.qtype, moe->routed_down.qtype, moe->policy, first, last);
+        return ops::sparse_moe_workspace_capacity_bytes(*moe, first, last);
     }
     const auto& p    = std::get<DenseParameters>(parameters);
     const auto& gu   = p.gate_up.weight;

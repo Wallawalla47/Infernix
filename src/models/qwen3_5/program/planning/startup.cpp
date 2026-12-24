@@ -806,6 +806,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                                             ffn_routes, expert_wide)));
         }
         if (!plan.causal_scoring) { linear_scratch(layout, text.output_head, first, last); }
+        scratch(layout, token_lora_workspace_bytes(std::max(parameters.head_lora.rank, parameters.embedding_lora.rank), last));
     };
     // Decode and verification calls run Parameters::decode_text: the column-invariant copy unless
     // batched_columns, which single-column-decode grants to one-column calls only, so a family that
@@ -979,6 +980,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             (void)text_prefill.alloc(DType::I32, {rows});
             (void)text_prefill.alloc(DType::I32, {rows});
             linear_scratch(text_prefill, parameters.text.output_head, rows, rows);
+            scratch(text_prefill, token_lora_workspace_bytes(parameters.head_lora.rank, rows));
             scratch(text_prefill, ops::sampling_workspace_capacity_bytes(
                                       dimension(parameters.model.resources().public_token_count), 1, rows));
         }
@@ -1011,6 +1013,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                       parameters.text.output_head.weight, static_cast<std::int32_t>(kCausalScoreTile)));
         } else {
             linear_scratch(causal_score, parameters.text.output_head, 1, kCausalScoreTile);
+            scratch(causal_score, token_lora_workspace_bytes(parameters.head_lora.rank, static_cast<std::int32_t>(kCausalScoreTile)));
         }
         out.causal_score = finish(causal_score);
     }

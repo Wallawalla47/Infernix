@@ -526,7 +526,20 @@ Parameters::Parameters(const Model& source) : model(source), expert_scales(offlo
     planned_loop_bytes = prepare_loop(model, text, loop_storage);
     // --lora: the adapter's factors beside the text layers' projections (and the loop's depth variants', requests
     // shallower than the visits), before the copies below take them.
-    planned_lora_bytes = prepare_lora(model, text, lora_factors);
+    planned_lora_bytes = prepare_lora(model, text, lora_factors) + prepare_moe_lora(model, text, moe_lora_factors);
+    if (const auto* binding = model.lora(); binding != nullptr && binding->tokens) {
+        if (model.weights_resident()) {
+            token_lora_factors = DeviceBuffer(binding->tokens->bytes());
+            binding->tokens->upload([&](std::uint64_t at, const void* data, std::size_t n) { token_lora_factors.copy_from_host(data, n, at); });
+            head_lora      = binding->tokens->head(token_lora_factors.p);
+            embedding_lora = binding->tokens->embedding(token_lora_factors.p);
+        } else {
+            planned_lora_bytes += binding->tokens->bytes();
+            const auto* shapes = reinterpret_cast<const std::byte*>(std::uintptr_t{256}); // the workspace's plan reads the ranks, no call the address
+            head_lora          = binding->tokens->head(shapes);
+            embedding_lora     = binding->tokens->embedding(shapes);
+        }
+    }
     // --ablate: the sidecar's direction and each layer's cuts (a plan-only model allocates nothing and counts them).
     if (const auto* binding = model.ablate(); binding && !model.options().dynamic_lora) {
         const auto& config = model.config().text;

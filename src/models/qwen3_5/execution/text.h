@@ -447,6 +447,12 @@ private:
                                              std::int32_t columns) const;
     // --dynamic-lora: a layer's operands as this call runs them (ablate_cut_call_), without the adapter's terms or with
     // them switched per column by the lanes' bytes. Nothing: `base` as it is.
+    // The text model's embedding of `ids` (I32 [T]) into x (BF16 [H, T]), and its logits of the normed hidden states: the stored weights with a --lora adapter's
+    // terms, which a call under --dynamic-lora takes as call_operands' projections do.
+    void embed_text(const Tensor& ids, Tensor& x, cudaStream_t stream);
+    void text_logits(const Tensor& hidden, const LinearParameters& head, Tensor& logits, cudaStream_t stream);
+    // The columns of a call that take the adapter: nullopt for none, no lanes named for all.
+    [[nodiscard]] std::optional<ops::LoraLaneMask> lora_columns(std::int32_t columns) const;
     [[nodiscard]] std::optional<BlockParameters> call_operands(const BlockParameters& base, bool prefill,
                                                                std::int32_t columns) const;
     [[nodiscard]] ops::SparseMoeHints next_projection_hints(int layer) const;

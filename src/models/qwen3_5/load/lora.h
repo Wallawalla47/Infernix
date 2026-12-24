@@ -1,6 +1,9 @@
 #pragma once
 
 #include "artifact/peft_lora.h"
+#include "models/expert_lora_bank.h"
+#include "models/moe_lora.h"
+#include "models/token_lora.h"
 #include "models/qwen3_5/config.h"
 
 #include <cstddef>
@@ -51,8 +54,7 @@ struct LoraPart {
 };
 
 // A LoRA adapter (`--lora`) bound to a Qwen3.5 text configuration: every module mapped to its layer and projection
-// and checked against the configuration's shapes. Refuses modules this route does not adapt (MoE experts, vision, MTP,
-// embeddings and heads), naming them.
+// and checked against the configuration's shapes. Refuses modules this route does not adapt (vision, MTP), naming them.
 struct LoraBinding {
     // The safetensors file the factors are read from: the PEFT adapter's (--lora), or a loop adapter's
     // (--loop-adapter, load/loop.h), whose updates are bound as one module per visit and projection.
@@ -65,6 +67,11 @@ struct LoraBinding {
     // rank covers them all (merge_lora). Empty for a module read from `file` alone.
     std::vector<std::vector<LoraPart>> parts;
     std::vector<LoraLayer> layers; // one per text layer
+    // A mixture's modules, not in `layers`: the router, the shared expert and its score; and its routed experts. Null: none.
+    std::shared_ptr<const MoeLora> moe;
+    std::shared_ptr<const ExpertLoraBank> experts;
+    // The output head's and the token embedding's. Null: none.
+    std::shared_ptr<const TokenLora> tokens;
     // Every module's rank rounded up to a multiple of 16 (ops::LoraAddend::rank): the largest.
     std::uint32_t padded_rank = 0;
     // The adapter's directory (log and summary), its factors' stored type and the base model it names.
@@ -78,7 +85,8 @@ struct LoraBinding {
     [[nodiscard]] std::string describe() const;
 };
 
-[[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text);
+// `shared_bank`: the artifact stores the mixture's shared expert in the routed experts' bank (OffloadedMoeWeights::shared_expert).
+[[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text, bool shared_bank = false);
 
 // --dynamic-lora on the reproducible route: refuses (artifact::ArtifactError) an adapter on in_proj_a or in_proj_b. They
 // run other kernels than the unadapted model (execution/gdn.cpp), so a request the gate leaves alone would change beside a

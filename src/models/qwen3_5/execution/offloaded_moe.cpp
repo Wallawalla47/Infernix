@@ -2,6 +2,8 @@
 
 #include "core/layout.h"
 #include "infernix/ops/linear.h"
+#include "infernix/ops/lora.h"
+#include "infernix/ops/silu_mul.h"
 #include "infernix/ops/linear_swiglu.h"
 #include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/residual_add.h"
@@ -26,6 +28,9 @@ struct Buffers {
     // (the widest gated call) so the layout grows with T; empty below a streamed call's width.
     Tensor guess_ids, guess_weights, guess_gate;
     DeviceSpan guess_dispatch;
+    // A --lora adapter's (OffloadedMoeParameters::lora): U over the mixture's input and over the shared expert's product, the shared expert's gate and up rows where
+    // their term follows the projection, the routed experts' terms and h, and a wide combine's ranks (ops::CombineLora::u).
+    Tensor lora_u, lora_down_u, gate_up, expert_terms, expert_h, expert_u;
 };
 
 template <class A>
@@ -42,6 +47,12 @@ Buffers allocate(A& a, const OffloadedMoeParameters& p, const moe::ExpertShape& 
     b.gate     = a.alloc(DType::FP32, {T});
     b.dispatch = a.alloc_bytes(ops::moe_dispatch_bytes(E + shared_job, entries));
     b.outputs  = a.alloc(DType::BF16, {shape.hidden, entries});
+    if (p.lora.reads_input()) { b.lora_u = a.alloc(DType::BF16, {p.lora.input.rows, T}); }
+    if (p.lora.product.a != nullptr) { b.lora_down_u = a.alloc(DType::BF16, {p.lora.product.rows, T}); }
+    const ops::MoeExpertLora expert_lora{.factors = p.lora.experts, .shared = p.lora.shared_job};
+    if (expert_lora.gate_up()) { b.expert_terms = a.alloc(DType::BF16, {2 * shape.intermediate, expert_lora.entries(K, T)}); }
+    if (expert_lora.down()) { b.expert_h = a.alloc(DType::BF16, {shape.intermediate, expert_lora.entries(K, T)}); }
+    if (ops::combine_lora_takes(expert_lora) && T >= ops::kCombineLoraMinColumns) { b.expert_u = a.alloc(DType::FP32, {ops::kCombineLoraMaxRank, expert_lora.entries(K, T)}); }
     if (p.shared) {
         // Its own buffers, before the experts' workspace: the shared stream reads and writes nothing the
         // routed experts use before the join.
@@ -49,10 +60,13 @@ Buffers allocate(A& a, const OffloadedMoeParameters& p, const moe::ExpertShape& 
         const auto& dn = p.shared->down;
         b.product        = a.alloc(DType::BF16, {gu.weight.n / 2, T});
         b.shared         = a.alloc(DType::BF16, {shape.hidden, T});
+        const bool composed = p.lora.gate_up.present() && !ops::linear_swiglu_lora_supported(gu.weight.qtype, gu.weight.n, gu.weight.k, gu.policy);
+        if (composed) { b.gate_up = a.alloc(DType::BF16, {gu.weight.n, T}); }
         // (An arena is never empty: the FP8-row routes take no scratch.)
         b.shared_scratch = a.alloc_bytes(std::max<std::size_t>(
             {256, ops::linear_swiglu_workspace_capacity_bytes(gu.weight.qtype, gu.weight.n, gu.weight.k, gu.policy, T, T),
-             ops::linear_workspace_capacity_bytes(dn.weight.qtype, dn.weight.n, dn.weight.k, dn.policy, T, T)}));
+             ops::linear_workspace_capacity_bytes(dn.weight.qtype, dn.weight.n, dn.weight.k, dn.policy, T, T),
+             composed ? ops::linear_workspace_capacity_bytes(gu.weight.qtype, gu.weight.n, gu.weight.k, gu.policy, T, T) : std::size_t{0}}));
     }
     b.experts  = a.alloc_bytes(
         ops::moe_experts_workspace_bytes(shape, max_jobs, entries, T, moe::ExpertActivation::kA16, wide_a16));
@@ -68,10 +82,28 @@ Buffers allocate(A& a, const OffloadedMoeParameters& p, const moe::ExpertShape& 
 }
 
 // The dense shared expert: silu(gate) * up in one call, then its down projection.
-void dense_shared_expert(const Tensor& hidden, const DenseParameters& shared, Buffers& b, cudaStream_t s) {
+// A --lora adapter's terms join the gate and up rows
+// before their product, in the projection where its format has the instance, and the down rows after their rounding.
+void dense_shared_expert(const Tensor& hidden, const DenseParameters& shared, const ops::MoeLoraTerms& lora, Buffers& b, cudaStream_t s) {
     WorkspaceArena scratch(b.shared_scratch);
-    ops::linear_swiglu(hidden, shared.gate_up.weight, b.product, shared.gate_up.policy, scratch, s);
+    ops::LoraAddend gate_up = lora.gate_up;
+    gate_up.u               = b.lora_u.data;
+    if (b.gate_up.data != nullptr) {
+        const std::int32_t rows = b.gate_up.ne[0] / 2;
+        ops::linear(hidden, shared.gate_up.weight, b.gate_up, shared.gate_up.policy, scratch, s);
+        ops::add_lora_term(gate_up, b.gate_up, s);
+        ops::silu_mul(b.gate_up.slice(0, 0, rows), b.gate_up.slice(0, rows, rows), b.product, s);
+    } else {
+        ops::linear_swiglu(hidden, shared.gate_up.weight, b.product, shared.gate_up.policy, scratch, s, ops::LinearRoutes::Exact,
+                           gate_up.present() ? &gate_up : nullptr);
+    }
     ops::linear(b.product, shared.down.weight, b.shared, shared.down.policy, scratch, s);
+    if (lora.product.a != nullptr) {
+        ops::lora_shrink(b.product, lora.product, b.lora_down_u, s);
+        ops::LoraAddend down = lora.down;
+        down.u               = b.lora_down_u.data;
+        ops::add_lora_term(down, b.shared, s);
+    }
 }
 
 // While the host computes the call's misses, the CPU wait warms the next layer's weights into L2 in the
@@ -151,10 +183,18 @@ void offloaded_moe(const Tensor& hidden, const OffloadedMoeParameters& p, Tensor
 
     // Router and shared-gate logits: one FP32 dot product each, read at BF16 by the route.
     const Tensor* rows[] = {&p.router, &p.shared_score};
-    if (experts.router_mma && T >= kRouterMmaMinColumns) {
-        ops::projection_fp32_router_mma(hidden, rows, b.logits, s);
+    if (p.lora.reads_input()) { ops::lora_shrink(hidden, p.lora.input, b.lora_u, s); }
+    ops::LoraAddend routing_lora = p.lora.routing;
+    routing_lora.u               = b.lora_u.data;
+    if (routing_lora.present() && T <= ops::kProjectionFp32LoraMaxColumns) {
+        ops::projection_fp32(hidden, rows, b.logits, routing_lora, s);
     } else {
-        ops::projection_fp32(hidden, rows, b.logits, s);
+        if (experts.router_mma && T >= kRouterMmaMinColumns) {
+            ops::projection_fp32_router_mma(hidden, rows, b.logits, s);
+        } else {
+            ops::projection_fp32(hidden, rows, b.logits, s);
+        }
+        if (routing_lora.present()) { ops::add_lora_term(routing_lora, b.logits, s); }
     }
     ops::MoeRouting routing{b.ids, b.weights, b.gate, call.mask};
     // A shared expert bank is the call's last job; dense shared projections run beside the call.
@@ -173,6 +213,30 @@ void offloaded_moe(const Tensor& hidden, const OffloadedMoeParameters& p, Tensor
             route_log += static_cast<std::size_t>(K) * call.route_skipped;
         }
     }
+
+    // A --lora adapter's terms on the routed experts and the shared job.
+    ops::MoeExpertLora expert_lora{.factors = p.lora.experts, .shared = p.lora.shared_job, .ids = static_cast<const std::int32_t*>(b.ids.data)};
+    if (expert_lora.present()) {
+        expert_lora.down_in_combine = ops::combine_lora_takes(expert_lora) && T >= ops::kCombineLoraMinColumns;
+        source.lora      = {.terms   = static_cast<const std::uint16_t*>(b.expert_terms.data),
+                            .h       = static_cast<std::uint16_t*>(b.expert_h.data),
+                            .entries = expert_lora.entries(K, T),
+                            .inter   = source.shape.intermediate,
+                            .lanes   = p.lora.lanes,
+                            .experts = p.lora.experts.present()};
+        source.lora_call = &expert_lora;
+    }
+
+    // y = bf16(sum_i w_i y_i + s y_shared), with the adapter's down terms first where the combine takes them.
+    const auto combine = [&](const Tensor& routed, const Tensor& shared) {
+        ops::CombineLora down{};
+        if (expert_lora.down_in_combine) {
+            down = ops::combine_lora(expert_lora, source.lora, K, T);
+            ops::expert_lora_combine_ranks(down, K, T, b.expert_u, s);
+            down.u = static_cast<const float*>(b.expert_u.data);
+        }
+        ops::moe_combine(routed, routing, shared, b.y, s, down.present() ? &down : nullptr);
+    };
 
     // --expert-tail-skip acts in generation rounds only; prefill and forced tokens stay exact.
     if (call.graphed) { source.tail_skip_rank = experts.tail_skip_rank; }
@@ -305,10 +369,10 @@ void offloaded_moe(const Tensor& hidden, const OffloadedMoeParameters& p, Tensor
         ops::moe_experts(hidden, dispatch, source, K, max_jobs, b.experts.data, b.outputs, s, /*wait_for_cpu=*/true,
                          planned);
         if (streaming != nullptr && call.release_stream) { streaming->after_experts(p.layer, s); }
-        // y = bf16(sum_i w_i y_i + s y_shared): the routed entries, then the shared job's T columns.
+        // The routed entries, then the shared job's T columns.
         const Tensor routed = b.outputs.slice(1, 0, K * T);
         const Tensor shared = b.outputs.slice(1, K * T, T);
-        ops::moe_combine(routed, routing, shared, b.y, s);
+        combine(routed, shared);
         ops::residual_add(b.y, residual, s);
         return;
     }
@@ -325,13 +389,13 @@ void offloaded_moe(const Tensor& hidden, const OffloadedMoeParameters& p, Tensor
                      planned);
     if (streaming != nullptr && call.release_stream) { streaming->after_experts(p.layer, s); }
     copy_ahead();
-    dense_shared_expert(hidden, *p.shared, b, shared_s);
+    dense_shared_expert(hidden, *p.shared, p.lora, b, shared_s);
     ops::moe_experts_cpu_wait(hidden, dispatch, source, max_jobs, b.experts.data, b.outputs, s);
     if (shared_s != s) {
         CUDA_CHECK(cudaEventRecord(experts.shared_events[1], shared_s));
         CUDA_CHECK(cudaStreamWaitEvent(s, experts.shared_events[1], 0));
     }
-    ops::moe_combine(b.outputs, routing, b.shared, b.y, s);
+    combine(b.outputs, b.shared);
     ops::residual_add(b.y, residual, s);
 }
 

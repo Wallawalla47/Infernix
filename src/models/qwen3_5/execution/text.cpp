@@ -899,11 +899,11 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
         ScopedValue<std::int32_t> width_binding(active_sequence_width_, 1);
 
         Tensor x = work_.alloc(DType::BF16, {dimension(config_.hidden_size), batch});
-        ops::embedding(ids, *embed_, x, stream);
+        embed_text(ids, x, stream);
         NullTap tap;
         run_layers(x, Phase::Verify, tap);
         ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, hidden, stream);
-        project(hidden, phase_text(Phase::Verify, batch).output_head, logits, work_, stream);
+        text_logits(hidden, phase_text(Phase::Verify, batch).output_head, logits, stream);
     }
     work_.reset();
 }
@@ -958,7 +958,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
 
         Tensor x        = work_.alloc(DType::BF16, {dimension(config_.hidden_size), columns});
         Tensor flat_ids = ids.view({columns});
-        ops::embedding(flat_ids, *embed_, x, stream);
+        embed_text(flat_ids, x, stream);
         if constexpr (Tap::enabled) { tap.begin(x); }
         run_layers(x, Phase::Verify, tap);
         if constexpr (requires { tap.capture_positions(cache_positions, stream); }) {
@@ -968,7 +968,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         Tensor flat_logits = logits.view({dimension(config_.vocab_size), columns});
         Tensor flat_tokens = target_tokens.view({columns});
         ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, flat_hidden, stream);
-        project(flat_hidden, phase_text(Phase::Verify, columns).output_head, flat_logits, work_, stream);
+        text_logits(flat_hidden, phase_text(Phase::Verify, columns).output_head, flat_logits, stream);
         ops::argmax(flat_logits, flat_tokens,
                     dimension(parameters_.model.resources().public_token_count), stream);
     }
@@ -1557,6 +1557,29 @@ void TextContext::mlp_write(const BlockParameters& weights, Tensor& x, Phase ph,
         offloaded.experts != nullptr ? &offloaded : nullptr);
 }
 
+std::optional<ops::LoraLaneMask> TextContext::lora_columns(std::int32_t columns) const {
+    if (!parameters_.model.options().dynamic_lora || ablate_cut_call_ == AblateCutCall::All) { return ops::LoraLaneMask{}; }
+    if (ablate_cut_call_ == AblateCutCall::None) { return std::nullopt; }
+    const Tensor& slots = active_kv_table_rows_ ? *active_kv_table_rows_ : io_.text_kv_table_row;
+    return ops::LoraLaneMask{static_cast<const std::uint8_t*>(io_.ablate_lane_on.data), static_cast<const std::int32_t*>(slots.data), row_width(columns)};
+}
+
+void TextContext::embed_text(const Tensor& ids, Tensor& x, cudaStream_t stream) {
+    ops::embedding(ids, *embed_, x, stream);
+    if (!parameters_.embedding_lora.present()) { return; }
+    if (const auto lanes = lora_columns(x.ne[1])) {
+        EmbeddingLora adapted = parameters_.embedding_lora;
+        adapted.lanes         = *lanes;
+        add_embedding_lora(adapted, ids, x, work_, stream);
+    }
+}
+
+void TextContext::text_logits(const Tensor& hidden, const LinearParameters& head, Tensor& logits, cudaStream_t stream) {
+    project(hidden, head, logits, work_, stream);
+    if (!parameters_.head_lora.present()) { return; }
+    if (const auto lanes = lora_columns(hidden.ne[1])) { add_head_lora(parameters_.head_lora, hidden, logits, work_, stream, *lanes); }
+}
+
 std::optional<BlockParameters> TextContext::call_operands(const BlockParameters& base, bool prefill,
                                                           std::int32_t columns) const {
     if (!parameters_.model.options().dynamic_lora || ablate_cut_call_ == AblateCutCall::All) { return std::nullopt; }
@@ -1585,6 +1608,17 @@ std::optional<BlockParameters> TextContext::call_operands(const BlockParameters&
     if (auto* dense = std::get_if<DenseParameters>(&selected.ffn)) {
         select(dense->lora_gate_up);
         select(dense->lora_down);
+    }
+    auto* offloaded = std::get_if<OffloadedMoeParameters>(&selected.ffn);
+    auto* resident  = std::get_if<ops::SparseMoeWeights>(&selected.ffn);
+    if (ops::MoeLoraTerms* const mixture = offloaded ? &offloaded->lora : resident ? &resident->lora : nullptr; mixture && mixture->any()) {
+        if (ablate_cut_call_ == AblateCutCall::None) {
+            *mixture = {};
+        } else {
+            const Tensor& slots = active_kv_table_rows_ ? *active_kv_table_rows_ : io_.text_kv_table_row;
+            mixture->lanes = {static_cast<const std::uint8_t*>(io_.ablate_lane_on.data), static_cast<const std::int32_t*>(slots.data), row_width(columns)};
+            mixture->input.lanes = mixture->product.lanes = mixture->lanes;
+        }
     }
     return selected;
 }
@@ -2065,7 +2099,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             ScopedEnvelope scoped_envelope(active_causal_attention_envelope_, chunk_envelope);
 
             Tensor x = roots.residual;
-            ops::embedding(ids_device, *embed_, x, s);
+            embed_text(ids_device, x, s);
             if (!local_scatter_indices.empty()) {
                 Tensor indices_device = roots.scatter_indices;
                 copy_i32(local_scatter_indices.data(), indices_device, s);
@@ -2203,7 +2237,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 if (execution_schedule_.lossless) {
                     lossless_head(last_xf, lm_head_->weight, logits, work_, s); // correctly rounded logits
                 } else {
-                    project(last_xf, *lm_head_, logits, work_, s);
+                    text_logits(last_xf, *lm_head_, logits, s);
                 }
                 // A prompt readout reduces these logits before the mask below writes them.
                 if (prompt_readout_ != nullptr) {
@@ -2500,7 +2534,7 @@ runtime::ExecutionTiming TextContext::prefill_group(std::span<const PrefillGroup
             w.sink.begin(xs[i]);
         }
     }
-    ops::embedding(ids, *embed_, x, s);
+    embed_text(ids, x, s);
 
     const TextParameters& text = parameters_.text;
     for (std::size_t layer = 0; layer < text.layers.size(); ++layer) {
@@ -2577,7 +2611,7 @@ runtime::ExecutionTiming TextContext::prefill_group(std::span<const PrefillGroup
             ++row;
         }
         Tensor logits = work_.alloc(io_.logits.dtype, {io_.logits.ne[0], rows});
-        project(hidden, *lm_head_, logits, work_, s);
+        text_logits(hidden, *lm_head_, logits, s);
         // The sampling rows and constraint columns, written while the forward and head run.
         if (before_sample != nullptr && *before_sample) { (*before_sample)(); }
         const auto vocab = dimension(parameters_.model.resources().public_token_count);

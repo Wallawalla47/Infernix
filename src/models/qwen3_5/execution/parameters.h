@@ -5,6 +5,8 @@
 #include "models/dflash2/backbone.h"
 #include "models/qwen3_5/model.h"
 #include "infernix/ops/lora.h"
+#include "models/moe_lora.h"
+#include "models/token_lora.h"
 #include "infernix/ops/loop.h"
 #include "infernix/ops/rope.h"
 #include "infernix/ops/weight_input.h"
@@ -94,6 +96,8 @@ struct OffloadedMoeParameters {
     std::uint32_t layer   = 0;
     std::uint32_t experts = 0;
     std::uint32_t top_k   = 0;
+    // --lora on the router, the shared expert and the routed experts (prepare_moe_lora); nothing without.
+    ops::MoeLoraTerms lora{};
 };
 
 using FfnParameters = std::variant<DenseParameters, ops::SparseMoeWeights, OffloadedMoeParameters>;
@@ -407,6 +411,10 @@ public:
     // BF16 planes and FP32 B); the text layers' and the loop's depth variants' sites point into it. A plan-only model
     // allocates nothing and counts the bytes in planned_lora_bytes.
     DeviceBuffer lora_factors;
+    DeviceBuffer moe_lora_factors; // a mixture's: its router's, shared experts' and routed experts' (prepare_moe_lora)
+    DeviceBuffer token_lora_factors; // --lora on the output head and the token embedding, whose operands follow; nothing without
+    HeadLora head_lora;
+    EmbeddingLora embedding_lora;
     // --loop-adapter: the entry and mixers' FP32 parameters (TextParameters::loop points into it). A plan-only model
     // allocates nothing and counts the bytes in planned_loop_bytes.
     DeviceBuffer loop_storage;
@@ -426,7 +434,7 @@ public:
         return draft_screen.bytes + planned_draft_screen_bytes;
     }
     [[nodiscard]] std::uint64_t lora_bytes() const noexcept {
-        return lora_factors.bytes + planned_lora_bytes;
+        return lora_factors.bytes + moe_lora_factors.bytes + token_lora_factors.bytes + planned_lora_bytes;
     }
     // --spec dspine: the head-write table, allocated or (a plan-only model) planned.
     std::uint64_t planned_dspine_head_write_bytes = 0;
@@ -446,7 +454,7 @@ public:
         return lora_bytes() + ablate_bytes() + loop_storage.bytes + planned_loop_bytes;
     }
     [[nodiscard]] std::uint64_t allocated_adapter_bytes() const noexcept {
-        return lora_factors.bytes + (ablate ? ablate->direction.bytes : 0) +
+        return lora_factors.bytes + moe_lora_factors.bytes + token_lora_factors.bytes + (ablate ? ablate->direction.bytes : 0) +
                loop_storage.bytes;
     }
     // A layer's lane cut: inactive without --ablate or where the sidecar leaves the lane uncut.

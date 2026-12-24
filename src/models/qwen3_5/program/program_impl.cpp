@@ -679,6 +679,8 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
                 execution::lossless_head(hidden, parameters.text.output_head.weight, logits, work, device.stream);
             } else {
                 execution::project(hidden, parameters.text.output_head, logits, work, device.stream);
+                // --lora; a scored text under --dynamic-lora is the model's own (AblateCutCall::None).
+                if (!parameters.model.options().dynamic_lora) { add_head_lora(parameters.head_lora, hidden, logits, work, device.stream); }
             }
             CUDA_CHECK(cudaMemcpyAsync(target_ids.data, staged_targets.data(), target_ids.bytes(),
                                        cudaMemcpyHostToDevice, device.stream));

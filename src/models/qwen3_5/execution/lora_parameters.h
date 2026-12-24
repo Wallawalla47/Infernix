@@ -20,6 +20,9 @@ namespace infernix::models::qwen3_5::execution {
 // then the bytes a start would allocate (0 otherwise).
 [[nodiscard]] std::uint64_t prepare_lora(const Model& model, TextParameters& text, DeviceBuffer& factors);
 
+// --lora on a mixture's own parts (LoraBinding::moe and ::experts): one allocation of both, and each layer's operands. The return value is prepare_lora's.
+[[nodiscard]] std::uint64_t prepare_moe_lora(const Model& model, TextParameters& text, DeviceBuffer& factors);
+
 // --loop-adapter: turns `text.layers` (the stored layers) into one copy per visit and uploads the workspace entry and
 // mixers' FP32 parameters into `storage`, setting text.loop. Without a looping adapter it does nothing. A plan-only
 // model reads and allocates nothing: the return value is then the bytes a start would allocate (0 otherwise).

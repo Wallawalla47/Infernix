@@ -286,6 +286,10 @@ void sample_from_hidden(PrefillContext& state, const Tensor& hidden, std::int32_
     } else {
         project(hidden, state.execution.parameters.text.output_head, logits, state.execution.work,
                 state.execution.device.stream);
+        // --lora, under --dynamic-lora of a request the gate cut (the prompt's call decides it eagerly: TextContext::lora_columns).
+        if (!state.execution.parameters.model.options().dynamic_lora || state.ablate_cut_call == AblateCutCall::All) {
+            add_head_lora(state.execution.parameters.head_lora, hidden, logits, state.execution.work, state.execution.device.stream);
+        }
     }
     // A prompt readout reduces these logits before the constraint mask writes them.
     if (state.readout != nullptr) {
@@ -834,7 +838,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
 }
 
 PromptReadout ProgramImpl::read_prompt_frontier(const Tensor& hidden,
-                                                std::span<const TokenId> tokens) {
+                                                std::span<const TokenId> tokens, bool adapted) {
     if (tokens.empty() || tokens.size() > kMaximumReadoutTokens) {
         throw std::invalid_argument("prompt readout names an invalid token count");
     }
@@ -847,6 +851,7 @@ PromptReadout ProgramImpl::read_prompt_frontier(const Tensor& hidden,
         execution::lossless_head(hidden, parameters.text.output_head.weight, logits, work, device.stream);
     } else {
         execution::project(hidden, parameters.text.output_head, logits, work, device.stream);
+        if (adapted) { add_head_lora(parameters.head_lora, hidden, logits, work, device.stream); }
     }
     Tensor ids         = work.alloc(DType::I32, {count, 1});
     Tensor logprobs    = work.alloc(DType::FP32, {count, 1});
@@ -1271,7 +1276,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 qwen3_5::testing::prompt_readouts_from_head_counter().fetch_add(1, std::memory_order_relaxed);
             } else {
                 // After the first token is staged on the host: the projection reuses the logits row.
-                readout = read_prompt_frontier(sequence.tail_hidden, request.base->readout_tokens);
+                readout = read_prompt_frontier(sequence.tail_hidden, request.base->readout_tokens, adapts_prompt(sequence.lane));
             }
         }
         staged.elapsed_seconds += std::chrono::duration<double>(Clock::now() - started).count();
@@ -1654,7 +1659,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             std::size_t index = 0;
             while (lanes[index] != lane) { ++index; }
             if (request.base && !request.base->readout_tokens.empty()) {
-                readouts[index] = read_prompt_frontier(sequence.tail_hidden, request.base->readout_tokens);
+                readouts[index] = read_prompt_frontier(sequence.tail_hidden, request.base->readout_tokens, adapts_prompt(lane));
             }
             staged.elapsed_seconds += seconds;
             const std::uint32_t prompt_tokens = staged.prompt_tokens;

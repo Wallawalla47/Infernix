@@ -218,10 +218,23 @@ void refuses() {
     refused("another model's GDN", {{kL0 + "linear_attn.in_proj_z", 1024, 2048}}, "another base model");
     refused("attention on a GDN layer", {{kL0 + "self_attn.q_proj", 1024, 2048}},
             "that layer is a linear-attention (Gated DeltaNet) layer in this model");
-    refused("MoE MLP", {{kL3 + "mlp.gate_proj", 1024, 2048}}, "mixtures of experts", true);
-    refused("expert leaf", {{kL3 + "mlp.experts.0.gate_proj", 1024, 2048}}, "Infernix adapts gate_proj");
+    refused("MoE MLP", {{kL3 + "mlp.gate_proj", 1024, 2048}}, "Infernix adapts a mixture's experts", true);
+    refused("another mixture's shared expert", {{kL3 + "mlp.shared_expert.up_proj", 1024, 512}}, "another base model", true);
+    refused("another mixture's experts", {{kL3 + "mlp.experts.0.up_proj", 1024, 512}}, "experts", true);
+    {
+        sw::TempDir dir("lora_binding_mixture");
+        write_adapter(dir.path, {{kL3 + "mlp.gate", 1024, 8}, {kL3 + "mlp.shared_expert_gate", 1024, 1}, {kL0 + "mlp.shared_expert.gate_proj", 1024, 256},
+                                 {kL0 + "mlp.shared_expert.up_proj", 1024, 256}, {kL0 + "mlp.shared_expert.down_proj", 256, 1024}, {kL3 + "mlp.experts.7.up_proj", 1024, 256}});
+        const LoraBinding b = bind_lora(dir.path, small_text(true));
+        require(b.moe && b.moe->adapts(0) && b.moe->adapts(3) && !b.moe->adapts(1) && b.experts && b.experts->adapts(3) && !b.experts->adapts(0), "a mixture's parts bind");
+        const LoraBinding banked = bind_lora(dir.path, small_text(true), true);
+        require(banked.moe && !banked.moe->adapts(0) && banked.experts->shared() && banked.experts->adapts(0) && banked.experts->host(0) == nullptr && banked.experts->host(3) != nullptr,
+                "a shared expert in the experts' bank takes its terms with theirs");
+        require(b.describe().find("router x1") != std::string::npos && b.describe().find("routed experts of 1 layers") != std::string::npos, "the log names them: " + b.describe());
+    }
+    refused("expert leaf", {{kL3 + "mlp.experts.0.gate_proj", 1024, 2048}}, "experts");
     refused("attention leaf", {{kL3 + "self_attn.q_norm", 256, 256}}, "Infernix adapts q_proj");
-    refused("head", {{"lm_head", 1024, 4096}}, "not a text layer");
+    refused("another model's head", {{"lm_head", 2048, 4096}}, "another base model");
     refused("vision", {{"model.visual.blocks.0.attn.qkv", 1024, 3072}}, "not a text layer");
     refused("MTP", {{"mtp.layers.0.mlp.gate_proj", 1024, 2048}}, "not a text layer");
     refused("layer past the model", {{"model.language_model.layers.4.mlp.gate_proj", 1024, 2048}},
@@ -237,7 +250,7 @@ void refuses() {
     refused("rank 129 (padded 144)", {{kL0 + "mlp.gate_proj", 1024, 2048}, {kL3 + "mlp.down_proj", 2048, 1024, 129}},
             "up to rank 128");
     // Every refusal names the adapter and says it is refused.
-    refused("refusal wording", {{kL3 + "mlp.experts.0.up_proj", 1024, 2048}}, " is refused: it adapts MLP module");
+    refused("refusal wording", {{kL3 + "mlp.norm", 1024, 2048}}, " is refused: it adapts MLP module");
     refused("twice", {{kL3 + "mlp.down_proj", 2048, 1024}, {"model.layers.3.mlp.down_proj", 2048, 1024}}, "twice");
     // A hidden width the shrink cannot read (not a multiple of 1024).
     {
