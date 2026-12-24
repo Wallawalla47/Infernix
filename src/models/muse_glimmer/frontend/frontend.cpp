@@ -23,7 +23,6 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -166,8 +165,8 @@ void register_tool(ToolDeclarations& out, const Json& entry, std::size_t index, 
     out.tools.push_back({name, schema, strict, index});
 }
 
-Json rendered_message(const ChatMessage& message, const PromptOptions& opts,
-                      const std::unordered_map<std::string, std::string>& history,
+// `answered`: the call a tool result answers, null for one whose call the conversation no longer holds.
+Json rendered_message(const ChatMessage& message, const PromptOptions& opts, const ToolCall* answered,
                       std::vector<const OwnedMedia*>* media, MessageSource& source) {
     const bool typed = media && std::any_of(message.parts.begin(), message.parts.end(),
         [](const MessagePart& part) { return part.kind == MessagePartKind::Media; });
@@ -217,15 +216,19 @@ Json rendered_message(const ChatMessage& message, const PromptOptions& opts,
         if (message.role != ChatRole::Assistant) { throw std::invalid_argument("Muse tool calls require assistant role"); }
         out["tool_calls"] = Json::array();
         for (const auto& call : message.tool_calls) {
+            // Empty arguments are a call without parameters.
             out["tool_calls"].push_back({{"id", call.id},
-                {"function", {{"name", call.name}, {"arguments", object(call.arguments_json, "Muse ATEM arguments")}}}});
+                {"function", {{"name", call.name},
+                              {"arguments", call.arguments_json.empty() ? Json::object() : object(call.arguments_json, "Muse ATEM arguments")}}}});
         }
     }
     if (message.role == ChatRole::Tool) {
-        const auto it = history.find(message.tool_call_id);
-        if (it == history.end()) { throw std::invalid_argument("Muse tool result has no matching call id"); }
         out["tool_call_id"] = message.tool_call_id;
-        out["name"] = it->second;
+        if (answered != nullptr) {
+            out["name"] = answered->name;
+        } else if (message.tool_call_id.empty()) { // else the template names the result by its id
+            out["name"] = "tool";
+        }
     }
     return out;
 }
@@ -296,35 +299,33 @@ Document context(const PromptInput& input, bool add_generation, std::vector<cons
 
     variables["messages"] = Json::array();
     doc.sources.resize(input.messages.size());
-    const auto add = [&](const ChatMessage& message, const std::unordered_map<std::string, std::string>& history) {
+    const auto add = [&](const ChatMessage& message, const ToolCall* answered = nullptr) {
         MessageSource& source = doc.sources[static_cast<std::size_t>(&message - input.messages.data())];
         source.rendered       = variables["messages"].size();
-        variables["messages"].push_back(rendered_message(message, opts, history, media, source));
+        variables["messages"].push_back(rendered_message(message, opts, answered, media, source));
     };
-    std::unordered_map<std::string, std::string> tool_history;
+    bool begun = false; // a user message or a reply came
     for (std::size_t i = 0; i < input.messages.size();) {
         const auto& msg = input.messages[i++];
-        if (msg.role == ChatRole::Tool) { throw std::invalid_argument("Muse tool result without a preceding call"); }
-        add(msg, tool_history);
+        // A trimmed conversation may begin with results whose calls are gone.
+        if (msg.role == ChatRole::Tool && begun) { throw std::invalid_argument("Muse tool result without a preceding call"); }
+        begun = begun || msg.role == ChatRole::User || msg.role == ChatRole::Assistant;
+        add(msg);
         if (msg.tool_calls.empty()) { continue; }
-        for (const auto& call : msg.tool_calls) {
-            if (call.id.empty() || call.name.empty() || !tool_history.emplace(call.id, call.name).second) {
-                throw std::invalid_argument("Muse assistant calls need distinct nonempty ids and names");
-            }
+        if (std::ranges::any_of(msg.tool_calls, [](const ToolCall& call) { return call.name.empty(); })) {
+            throw std::invalid_argument("Muse assistant calls need names");
         }
-        std::unordered_map<std::string_view, const ChatMessage*> replies;
+        // Each result answers the first call of its id that has none yet: calls without an id (the legacy function calls) in their order.
+        std::vector<const ChatMessage*> replies(msg.tool_calls.size());
         while (i < input.messages.size() && input.messages[i].role == ChatRole::Tool) {
             const auto& tool = input.messages[i++];
-            if (!std::any_of(msg.tool_calls.begin(), msg.tool_calls.end(),
-                    [&](const ToolCall& c) { return c.id == tool.tool_call_id; }) ||
-                    !replies.emplace(tool.tool_call_id, &tool).second) {
-                throw std::invalid_argument("Muse tool result does not identify exactly one call in this turn");
-            }
+            std::size_t call = 0;
+            while (call < replies.size() && (replies[call] != nullptr || msg.tool_calls[call].id != tool.tool_call_id)) { ++call; }
+            if (call == replies.size()) { throw std::invalid_argument("Muse tool result does not identify exactly one call in this turn"); }
+            replies[call] = &tool;
         }
-        for (const auto& call : msg.tool_calls) {
-            if (const auto it = replies.find(call.id); it != replies.end()) {
-                add(*it->second, tool_history);
-            }
+        for (std::size_t call = 0; call < replies.size(); ++call) {
+            if (replies[call] != nullptr) { add(*replies[call], &msg.tool_calls[call]); }
         }
     }
     doc.context = std::move(variables);

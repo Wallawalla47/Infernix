@@ -1073,6 +1073,11 @@ a reasoning opener cannot be continued, a prefill that carries media or whose th
 explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
 `reasoning_effort: "none"`) is refused with `invalid_prompt`.
 
+Mistral 5 Nano's own encoding (without `--chat-template`) has no form for some of the histories the endpoints accept. It writes
+a late system or developer message, and the tool results a trimmed conversation begins with, under the user role. A call
+without a result gets an empty one, and an empty user message precedes a new reply that directly follows another. Muse
+Glimmer 1.5 needs none of this: its template names a result without its call by the call's id.
+
 Prompt-bearing JSON objects retain their received member order through request parsing and prompt
 rendering, including tool schemas and historical tool inputs. A Chat Completions function tool reaches the
 model's chat template exactly as the client sent it (every member, unknown ones included, in its order), as the

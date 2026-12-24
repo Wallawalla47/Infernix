@@ -1121,6 +1121,68 @@ void next_turns(const muse::Frontend& f) {
     }
 }
 
+// Histories the APIs accept whose calls and results do not pair one to one: each prompt is the one of its paired form.
+void unpaired_histories(const muse::Frontend& f) {
+    const auto say = [](ChatRole role, std::string text) { return ChatMessage{.role = role, .parts = {{.text = std::move(text)}}}; };
+    const auto calls = [](std::vector<ToolCall> list) { return ChatMessage{.role = ChatRole::Assistant, .tool_calls = std::move(list)}; };
+    const auto result = [&](std::string id, std::string text) {
+        ChatMessage out  = say(ChatRole::Tool, std::move(text));
+        out.tool_call_id = std::move(id);
+        return out;
+    };
+    std::string wrong;
+    const auto expect = [&](bool good, std::string_view what) { wrong += good ? "" : (wrong.empty() ? "" : ", ") + std::string(what); };
+    const auto shown  = [&](std::vector<ChatMessage> messages) {
+        PromptInput input;
+        input.messages = std::move(messages);
+        try {
+            const std::string text = f.render(input).text;
+            require(!f.prepare(input).token_ids().empty(), "a rendered history was not prepared");
+            return text.substr(text.find("<|eot|>") + std::string_view("<|eot|>").size()); // without the template's system turn
+        } catch (const std::invalid_argument& error) {
+            std::cerr << error.what() << '\n';
+            return std::string("refused");
+        }
+    };
+    const auto same = [&](std::vector<ChatMessage> given, std::vector<ChatMessage> paired, std::string_view what) {
+        const std::string text = shown(std::move(given));
+        expect(text != "refused" && text == shown(std::move(paired)), what);
+    };
+    const ChatMessage ask = say(ChatRole::User, "q"), next = say(ChatRole::User, "again"), answer = say(ChatRole::Assistant, "A.");
+    const std::string turn = "<|start|>user<|message|>again<|eot|><|start|>assistant";
+    const auto frame = [](std::string name, std::string text) {
+        return "<|start|>tool " + name + "<|message|><tool_output name=\"" + name + "\">\n" + text + "\n</tool_output><|eot|>";
+    };
+
+    // A trimmed conversation: the template names a result whose call is gone by its id.
+    expect(shown({result("c7", "sunny"), next}) == frame("c7", "sunny") + turn, "begins with a result");
+    expect(shown({say(ChatRole::System, "Be brief."), result("c7", "sunny"), result("", "rain"), next}) ==
+               frame("c7", "sunny") + frame("tool", "rain") + turn, "begins with a system message and results");
+
+    // The legacy function calls have no id.
+    same({ask, calls({{"", "look", R"({"q":"x"})"}}), result("", "one"), calls({{"", "find", R"({"q":"y"})"}}), result("", "two"), answer, next},
+         {ask, calls({{"a", "look", R"({"q":"x"})"}}), result("a", "one"), calls({{"b", "find", R"({"q":"y"})"}}), result("b", "two"), answer, next},
+         "legacy function calls");
+    same({ask, calls({{"", "look", "{}"}, {"b", "find", "{}"}}), result("b", "two"), result("", "one"), next},
+         {ask, calls({{"a", "look", "{}"}, {"b", "find", "{}"}}), result("a", "one"), result("b", "two"), next}, "a call without an id beside one with");
+
+    same({ask, calls({{"a", "look", ""}}), result("a", "one")}, {ask, calls({{"a", "look", "{}"}}), result("a", "one")}, "empty arguments");
+    same({ask, calls({{"a", "look", "{}"}}), result("a", "one"), calls({{"a", "find", "{}"}}), result("a", "two"), next},
+         {ask, calls({{"a", "look", "{}"}}), result("a", "one"), calls({{"b", "find", "{}"}}), result("b", "two"), next}, "an id used again in a later turn");
+
+    // The template needs no result for a call, and a new reply may follow a finished one.
+    const ChatMessage both = calls({{"a", "look", "{}"}, {"b", "find", "{}"}});
+    const std::string head = shown({ask, both}).substr(0, shown({ask, both}).rfind("<|start|>assistant"));
+    expect(shown({ask, both, result("a", "one"), next}) == head + frame("look", "one") + turn, "two calls and one result");
+    expect(shown({ask, both, next}) == head + turn, "calls without a result");
+    expect(shown({ask, answer}).ends_with("<|start|>assistant to=user<|message|>A.<|eot|><|start|>assistant"), "ends with a reply");
+
+    // What names no call of its turn is refused.
+    expect(shown({ask, result("a", "one")}) == "refused" && shown({ask, both, result("c", "one")}) == "refused" &&
+               shown({ask, both, result("a", "one"), result("a", "two")}) == "refused", "a result of no call was accepted");
+    require(wrong.empty(), "a history: " + wrong);
+}
+
 // The efforts the model lacks run as the nearest it has, and null members of a tool are absent ones.
 void lenient_options(const muse::Frontend& f) {
     const auto tokens = [&](std::optional<ReasoningEffort> effort) {
@@ -1206,7 +1268,8 @@ int main() {
             {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},
             {"open names", [&] { open_names(f); }},         {"preparation control", [&] { preparation_control(f); }},
-            {"withdrawn tools", [&] { withdrawn_tools(f); }}, {"next turns", [&] { next_turns(f); }}};
+            {"withdrawn tools", [&] { withdrawn_tools(f); }}, {"next turns", [&] { next_turns(f); }},
+            {"unpaired histories", [&] { unpaired_histories(f); }}};
         std::string failed; // each on its own, so one failure does not hide the rest
         for (const auto& [name, run] : behaviours) {
             try {

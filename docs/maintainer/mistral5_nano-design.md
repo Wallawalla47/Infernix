@@ -481,7 +481,8 @@ text.
 **Chat format.** A native encoder writes the version 15 format: system prompt, tools, model settings, turns, tool results, reasoning and
 images. Its goldens cover text, tool, response-format and image conversations. It refuses the messages the publisher's encoder refuses,
 with two differences: invalid tool parameter and response schemas are rendered rather than refused, and a tool without parameters gets
-`{}`. `--chat-template` renders a Jinja template instead.
+`{}`. The frontend first gives a history that the APIs accept and the encoder refuses (an empty reply, a call without a result or an id,
+results without their call, a late system message) the nearest form the format has. `--chat-template` renders a Jinja template instead.
 
 **Reasoning.** `minimal` and `low` mean low, `medium` and `high` mean high, `xhigh` and `max` mean max. There is no mode without reasoning,
 so `none` is refused. `/v1/decide` opens the answer with an empty `[THINK][/THINK]`, which the model was not trained for.
