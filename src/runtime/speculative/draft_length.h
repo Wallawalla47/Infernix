@@ -112,6 +112,38 @@ struct DraftCalibration {
     return best;
 }
 
+// expected_draft_tokens with only the first `known` probabilities read: every later draft counts at the acceptance `onward`.
+[[nodiscard]] inline double expected_draft_tokens(const DraftCalibration& calibration, std::span<const float> probabilities,
+                                                  std::int32_t k, std::int32_t known, double onward) noexcept {
+    double reach = 1.0, tokens = 1.0;
+    const auto limit = std::min<std::int32_t>(k, static_cast<std::int32_t>(probabilities.size()));
+    for (std::int32_t j = 0; j < limit; ++j) {
+        const auto at = static_cast<std::size_t>(j);
+        reach *= j < known ? calibration.rate(probabilities[at], at) : onward;
+        tokens += reach;
+    }
+    return tokens;
+}
+
+// The number of drafts, in [least, most], a round verifies when each draft's probability was computed from the drafts before it
+// as they were drawn (DSpine2) and a sampled row verifies them by the rejection rule. The choice walks the drafts in order and
+// decides about draft j + 1 from the first j + 1 probabilities alone, none of which reads that draft: chosen from all of them at
+// once, a draft would be verified or not because of what followed from its own value, which skews the output's law
+// (docs/maintainer/dflash.md). `score(k, known)`: the expected tokens per time of k drafts, reading `known` probabilities.
+template <class Score>
+[[nodiscard]] std::int32_t sequential_draft_length(std::int32_t least, std::int32_t most, const Score& score) {
+    std::int32_t verified = least;
+    while (verified < most) {
+        const std::int32_t next = verified + 1;
+        double behind = score(least, next), ahead = score(next, next);
+        for (std::int32_t k = least + 1; k <= verified; ++k) { behind = std::max(behind, score(k, next)); }
+        for (std::int32_t k = next + 1; k <= most; ++k) { ahead = std::max(ahead, score(k, next)); }
+        if (ahead <= behind) { break; }
+        verified = next;
+    }
+    return verified;
+}
+
 // The drafts per row, in [least, most], a two-row round verifies (Qwen3.8-Flash-Next dflash2-pairs):
 // maximizing (tokens_a[k] + tokens_b[k]) / (1 + proposal + per_draft * k), costs in plain two-row
 // rounds. The round verifies both rows over 1 + k columns whatever their own draft counts (a row with

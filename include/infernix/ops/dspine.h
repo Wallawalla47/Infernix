@@ -151,8 +151,10 @@ inline constexpr std::int32_t kDSpineCandidates = 16;
  * smaller step, so it never reuses this uniform), the last kept slot at most; a gumbel_max row instead takes the
  * kept candidate of the greatest sampling_gumbel_score(q, seed, base_positions[b] + i + 1, id), the lower slot on
  * a tie (the draw its verification's own noise favours). The drawn id is drafts[i,b] and the
- * next row's sender. With confidence (FP32 [K,B]), the Op also stores the drawn candidate's
- * probability under softmax(edge / d[n,b]).
+ * next row's sender. With confidence (FP32 [K,B]), the Op also stores, for a greedy or gumbel_max
+ * row, the drawn candidate's probability under q_1 = softmax(edge / d[n,b]), and for every other
+ * sampled row sum_r q(r) q_1(r) at the row the pilot reached, which takes the greatest edge (the
+ * lower slot on a tie) at every row from the anchor on: a function of the context, not of the draws.
  *
  * drafts I32 [K,B], proposal_q FP32 [16,K,B]: completely overwritten. Inputs, outputs and the
  * config array are pairwise non-overlapping; the workspace is transient. R is a positive multiple

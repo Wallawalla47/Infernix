@@ -909,7 +909,10 @@ __global__ void pick_kernel(const float* scores, const std::int32_t* candidates,
             const float w = slot && edge > -CUDART_INF_F && maximum > -CUDART_INF_F ? expf(edge - maximum)
                             : (slot && maximum == -CUDART_INF_F ? 1.0F : 0.0F);
             const float total  = warp_sum(w);
-            const float picked = __shfl_sync(kFullWarpMask, w, selected);
+            // A sampled row whose draft is verified by the rejection rule reports the draw's expected probability: the drawn
+            // token's own would make its verification depend on its value, which skews the output's law.
+            const bool expected = config.temperature > 0.0F && !config.gumbel_max;
+            const float picked  = expected ? warp_sum(w * q) : __shfl_sync(kFullWarpMask, w, selected);
             if (lane == 0) confidence[row] = picked / total;
         }
     }

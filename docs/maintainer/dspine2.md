@@ -125,6 +125,15 @@ made and assumes 0.7 for each later one. If none is, the remaining steps do not 
 confidence, and the host takes the drafts before it and prices the skipped steps out of the round. A gate costs about
 14 µs of device time. A fixed `--draft-tokens`, and rounds of two and three rows, draft the whole block.
 
+**Choosing the length of a sampled row.** The tail computes each draft from the ones before it as they were drawn, so there is no
+pilot chain to read, as DFlash2 and DSpine have. A sampled row's confidence at a step is the draw's expected probability,
+`sum_r q(r) q_1(r)` over the step's 16 candidates: it depends on the earlier drafts, not on this one. The verified length is then
+chosen draft by draft (`sequential_draft_length`): whether draft j + 1 is verified follows from the first j + 1 confidences alone,
+with 0.7 for every later one, and the walk stops at the first draft that does not pay. A length chosen from all confidences at once
+would verify a draft or not because of what followed from its own value, which skews the output's law
+([dflash.md](dflash.md#confidence-of-a-sampled-row)). Greedy rows, and rounds without a sampled one, keep the best length over the
+whole block.
+
 **Candidates.** Pass 1 keeps 128 candidates a position for the tail to rescore (`DSpine2Config::candidates`; the
 checkpoint's own is 1,024). It kept 64 until 2026-12-20; 128 takes the same time.
 

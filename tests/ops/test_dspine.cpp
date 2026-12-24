@@ -310,6 +310,35 @@ struct PathOracle {
     double margin = std::numeric_limits<double>::infinity(); // the closest decision
 };
 
+// The law a sampled row draws from: softmax(edge / scale / T) with the row's cuts, renormalized. `margin`: the closest cut.
+void kept_law(const double (&edge)[16], double scale, const ops::SamplingConfig& config, double (&q)[16], double& margin) {
+    const double maximum = *std::max_element(edge, edge + 16);
+    double prob[16], total = 0, p_max = 0;
+    for (int c = 0; c < 16; ++c) total += prob[c] = std::exp((edge[c] - maximum) / scale / config.temperature);
+    for (int c = 0; c < 16; ++c) p_max = std::max(p_max, prob[c] /= total);
+    const int top_k   = config.top_k > 0 && config.top_k < 16 ? config.top_k : 16;
+    double kept_total = 0;
+    for (int c = 0; c < 16; ++c) {
+        int rank      = 0;
+        double before = 0;
+        for (int e = 0; e < 16; ++e) {
+            if (prob[e] > prob[c] || (prob[e] == prob[c] && e < c)) {
+                ++rank;
+                before += prob[e];
+            }
+        }
+        bool keep = rank < top_k && (config.top_p >= 1.0F || before <= config.top_p);
+        if (config.min_p > 0.0F) {
+            keep   = keep && prob[c] >= config.min_p * p_max;
+            margin = std::min(margin, std::abs(prob[c] - config.min_p * p_max));
+        }
+        if (config.top_p < 1.0F) margin = std::min(margin, std::abs(before - config.top_p));
+        q[c] = prob[c] > 0 && (keep || rank == 0) ? prob[c] : 0.0;
+        kept_total += q[c];
+    }
+    for (double& value : q) value /= kept_total;
+}
+
 PathOracle path_oracle(const PathCase& p, const PathData& d) {
     PathOracle o;
     o.drafts.resize(std::size_t(p.steps) * p.batch);
@@ -317,31 +346,34 @@ PathOracle path_oracle(const PathCase& p, const PathData& d) {
     o.confidence.resize(o.drafts.size());
     for (int b = 0; b < p.batch; ++b) {
         const auto& config = d.configs[b];
-        std::int64_t sender = d.anchors[b];
+        std::int64_t sender = d.anchors[b], pilot = d.anchors[b];
         for (int i = 0; i < p.steps; ++i) {
             const std::size_t row = std::size_t(b) * p.steps + i;
             const int column      = i + 1;
             const std::size_t at  = std::size_t(b) * p.width + column;
-            std::vector<double> message(p.rank);
-            for (int r = 0; r < p.rank; ++r) {
-                const double q = d.packed[at * 3 * p.rank + r];
-                message[r] = sigmoid(q + d.sender[std::size_t(sender) * 2 * p.rank + r] + d.bias[r]) *
-                             d.sender[std::size_t(sender) * 2 * p.rank + p.rank + r];
-            }
-            double edge[16];
-            for (int c = 0; c < 16; ++c) {
-                const std::int64_t id = d.ids[row * 16 + c];
-                if (d.scores[row * 16 + c] == -std::numeric_limits<float>::infinity()) {
-                    edge[c] = -std::numeric_limits<double>::infinity();
-                    continue;
+            const auto edges_of   = [&](std::int64_t from, double (&edge)[16]) {
+                std::vector<double> message(p.rank);
+                for (int r = 0; r < p.rank; ++r) {
+                    const double q = d.packed[at * 3 * p.rank + r];
+                    message[r] = sigmoid(q + d.sender[std::size_t(from) * 2 * p.rank + r] + d.bias[r]) *
+                                 d.sender[std::size_t(from) * 2 * p.rank + p.rank + r];
                 }
-                double dot = 0;
-                for (int r = 0; r < p.rank; ++r)
-                    dot += (message[r] - double(d.message[at * p.rank + r])) *
-                           d.head_write[std::size_t(id) * p.rank + r];
-                edge[c] = double(d.denominator[at]) * d.scores[row * 16 + c] +
-                          double(d.rms[at]) * dot;
-            }
+                for (int c = 0; c < 16; ++c) {
+                    const std::int64_t id = d.ids[row * 16 + c];
+                    if (d.scores[row * 16 + c] == -std::numeric_limits<float>::infinity()) {
+                        edge[c] = -std::numeric_limits<double>::infinity();
+                        continue;
+                    }
+                    double dot = 0;
+                    for (int r = 0; r < p.rank; ++r)
+                        dot += (message[r] - double(d.message[at * p.rank + r])) *
+                               d.head_write[std::size_t(id) * p.rank + r];
+                    edge[c] = double(d.denominator[at]) * d.scores[row * 16 + c] +
+                              double(d.rms[at]) * dot;
+                }
+            };
+            double edge[16];
+            edges_of(sender, edge);
             const double scale = d.denominator[at];
             int selected        = 0;
             const double maximum = *std::max_element(edge, edge + 16);
@@ -416,6 +448,22 @@ PathOracle path_oracle(const PathCase& p, const PathData& d) {
             double total = 0;
             for (int c = 0; c < 16; ++c) total += std::exp((edge[c] - maximum) / scale);
             o.confidence[row]   = std::exp((edge[selected] - maximum) / scale) / total;
+            if (config.temperature > 0.0F && !config.gumbel_max) {
+                // A sampled row verified by the rejection rule: the expected probability at the pilot's row, whatever was drawn.
+                double pilot_edge[16], law[16];
+                edges_of(pilot, pilot_edge);
+                kept_law(pilot_edge, scale, config, law, o.margin);
+                const auto best = static_cast<int>(std::max_element(pilot_edge, pilot_edge + 16) - pilot_edge);
+                double sum = 0, cross = 0;
+                for (int c = 0; c < 16; ++c) {
+                    const double one = std::exp((pilot_edge[c] - pilot_edge[best]) / scale);
+                    sum += one;
+                    cross += one * law[c];
+                    if (c != best) o.margin = std::min(o.margin, (pilot_edge[best] - pilot_edge[c]) / scale);
+                }
+                o.confidence[row] = cross / sum;
+                pilot             = d.ids[row * 16 + best];
+            }
             o.drafts[row]       = d.ids[row * 16 + selected];
             sender              = d.ids[row * 16 + selected];
         }

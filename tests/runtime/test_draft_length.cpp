@@ -17,6 +17,7 @@ using infernix::runtime::speculative::calibrated_draft_length;
 using infernix::runtime::speculative::DraftCalibration;
 using infernix::runtime::speculative::expected_draft_tokens;
 using infernix::runtime::speculative::pair_draft_width;
+using infernix::runtime::speculative::sequential_draft_length;
 
 namespace {
 
@@ -102,6 +103,8 @@ enum class Confidence {
     Pilot,      // the selector's pilot: each step's sum q(x)^2 along the chain of best tokens (no draw read)
     Drawn,      // the drawn token's probability (the defect)
     StepMaxima, // each step's maximum along the drawn chain (depends on earlier draws)
+    Chained,    // each step's sum q(x)^2 along the drawn chain, the length chosen draft by draft (DSpine2)
+    ChainedAll, // the same values, the length chosen from all of them at once
 };
 
 using Law = std::array<double, 3>;
@@ -173,8 +176,20 @@ std::array<std::array<double, 3>, 3> sampled_law(const Laws& L, Confidence mode,
             case Confidence::StepMaxima:
                 probabilities = {static_cast<float>(L.q1[best_of(L.q1)]), static_cast<float>(L.q2[d1][best_of(L.q2[d1])])};
                 break;
+            case Confidence::Chained:
+            case Confidence::ChainedAll: {
+                const auto expected = [](const Law& law) { return law[0] * law[0] + law[1] * law[1] + law[2] * law[2]; };
+                probabilities = {static_cast<float>(expected(L.q1)), static_cast<float>(expected(L.q2[d1]))};
+                break;
             }
-            const int k = calibrated_draft_length(c, probabilities, 2, per_draft, proposal, verify);
+            }
+            const int k = mode == Confidence::Chained
+                              ? sequential_draft_length(0, 2,
+                                                        [&](std::int32_t n, std::int32_t known) {
+                                                            return expected_draft_tokens(c, probabilities, n, known, 0.7) /
+                                                                   (1.0 + proposal + (n > 0 ? verify : 0.0) + per_draft * n);
+                                                        })
+                              : calibrated_draft_length(c, probabilities, 2, per_draft, proposal, verify);
             if (k == 0) { // the target's own token, then round 2
                 for (std::size_t x1 = 0; x1 < 3; ++x1) {
                     const Law second = round2(x1);
@@ -368,6 +383,16 @@ int main() {
                 require(pilot < 1e-12, "the pilot's confidences keep the sampled law (error " + std::to_string(pilot) +
                                            ", costs " + std::to_string(cost[0]) + " " + std::to_string(cost[2]) + ")");
             }
+            for (const auto& cost : {std::array{0.3, 0.1, 0.5}, std::array{0.05, 0.1, 0.0}, std::array{0.45, 0.2, 0.1}}) {
+                const double chained = law_error(L, sampled_law(L, Confidence::Chained, cost[0], cost[1], cost[2]));
+                require(chained < 1e-12, "a length chosen draft by draft from the drawn chain's confidences keeps the sampled law (error " +
+                                             std::to_string(chained) + ")");
+            }
+            double skewed = 0.0;
+            for (const auto& cost : {std::array{0.3, 0.1, 0.5}, std::array{0.05, 0.1, 0.0}, std::array{0.45, 0.2, 0.1}}) {
+                skewed = std::max(skewed, law_error(L, sampled_law(L, Confidence::ChainedAll, cost[0], cost[1], cost[2])));
+            }
+            require(skewed > 1e-3, "the same confidences with a choice from the whole chain skew it (the control sees it)");
             const double drawn = law_error(L, sampled_law(L, Confidence::Drawn, 0.3, 0.1, 0.5));
             const double maxima = law_error(L, sampled_law(L, Confidence::StepMaxima, 0.3, 0.1, 0.5));
             std::printf("RX-01 law error: pilot 0, drawn token %.4f, drawn chain's step maxima %.4f\n", drawn, maxima);

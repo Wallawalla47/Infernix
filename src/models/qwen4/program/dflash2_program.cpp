@@ -400,6 +400,14 @@ void ProgramImpl::dflash2_walk_context(Lane& lane, std::uint32_t index) {
     context_advanced(lane, static_cast<std::uint32_t>(n));
 }
 
+double ProgramImpl::known_tokens(std::size_t row, const Lane& lane, std::span<const double> tokens, std::int32_t extent, std::int32_t k,
+                                 std::int32_t known) const noexcept {
+    if (from_ngram_[row] || !chained_confidence(lane)) { return tokens[static_cast<std::size_t>(k)]; }
+    return runtime::speculative::expected_draft_tokens(
+        lane.dflash_calibration, std::span<const float>(dflash_confidence_[row].data(), static_cast<std::size_t>(extent)), k, known,
+        kTailOnwardAcceptance);
+}
+
 std::int32_t ProgramImpl::dflash2_pair_width(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> extents) {
     std::array<std::array<double, kPairMaxDrafts + 1>, 2> tokens{};
     std::int32_t least = 0, most = 0;
@@ -427,8 +435,16 @@ std::int32_t ProgramImpl::dflash2_pair_width(std::span<const std::uint32_t> lane
             }
         }
     }
-    std::int32_t best = runtime::speculative::pair_draft_width(tokens[0], tokens[1], least, most,
-                                                               kDFlashPairDraftCost, kDFlashPairProposalCost);
+    std::int32_t best = 0;
+    if (chained_confidence(lanes_[lanes[0]]) || chained_confidence(lanes_[lanes[1]])) {
+        best = runtime::speculative::sequential_draft_length(least, most, [&](std::int32_t k, std::int32_t known) {
+            return (known_tokens(0, lanes_[lanes[0]], tokens[0], extents[0], k, known) +
+                    known_tokens(1, lanes_[lanes[1]], tokens[1], extents[1], k, known)) /
+                   (1.0 + kDFlashPairProposalCost + kDFlashPairDraftCost * k);
+        });
+    } else {
+        best = runtime::speculative::pair_draft_width(tokens[0], tokens[1], least, most, kDFlashPairDraftCost, kDFlashPairProposalCost);
+    }
     if (++pair_policy_rounds_ % kProbeInterval == 0) { best = std::min(best + 1, most); }
     return best;
 }
@@ -523,6 +539,15 @@ std::int32_t ProgramImpl::rows_width(std::span<const std::uint32_t> lanes, std::
             best_score = score;
             best       = k;
         }
+    }
+    if (std::any_of(lanes.begin(), lanes.end(), [&](std::uint32_t lane) { return chained_confidence(lanes_[lane]); })) {
+        best = runtime::speculative::sequential_draft_length(least, most, [&](std::int32_t k, std::int32_t known) {
+            double sum = 0.0;
+            for (std::size_t b = 0; b < lanes.size(); ++b) {
+                sum += known_tokens(b, lanes_[lanes[b]], tokens[b], std::min(extents[b], cap), k, known);
+            }
+            return sum / (k == 0 ? 1.0 + dflash_proposal_cost() : rows_cost(rows, 1 + k));
+        });
     }
     RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
     if (most >= 1) {

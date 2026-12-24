@@ -138,8 +138,11 @@ round's draft at the same position has a smaller step, so no round reuses anothe
 law as the proposal's q. A `gumbel_max` row (the gumbel-sampling fast path) instead takes the kept candidate whose
 token scores highest under the Gumbel noise its verification gives that token at the produced position (DFlash2's
 coupled draw): a draw from the same law, which is the target's own draw whenever the drafter keeps that token. A draft's
-confidence (the `--draft-tokens auto` width policy's input) is its probability under
-`softmax(edge / d_n)`.
+confidence (the `--draft-tokens auto` width policy's input) is its probability `q_1` under
+`softmax(edge / d_n)` for a greedy or `gumbel_max` row. A sampled row verified by the rejection rule reports the pilot's
+instead, as DFlash2's selector does ([Confidence of a sampled row](dflash.md#confidence-of-a-sampled-row)): the pilot takes the
+greatest edge at every position from the anchor on, and its confidence there is `sum_r q(r) q_1(r)`. That is a function of the
+context alone, so a draft is never verified or not because of which token it is.
 
 ## Verification and rounds
 

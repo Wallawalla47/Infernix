@@ -303,7 +303,51 @@ __global__ void __launch_bounds__(kLatticeThreads) path_lattice_kernel(DSpinePat
         a.edges[(row_slot * kCandidates + j) * kCandidates + lane] = mine;
 }
 
-// One warp per block walks its K rows: the sender of row i is the slot row i - 1 selected.
+// The law a sampled row draws its candidate from (a warp-wide call, slot = lane < 16): p = softmax(edge / scale / T) with the
+// row's top_k, top_p and min_p cuts, renormalized. `keep` tells the candidates the cuts left.
+__device__ __forceinline__ float kept_law(float edge, float maximum, bool slot, float scale, const SamplingConfig& config, int top_k,
+                                          bool& keep) {
+    const int lane          = static_cast<int>(threadIdx.x) & 31;
+    const float temperature = config.temperature;
+    const float logit_max   = maximum / scale / temperature;
+    // A scaled maximum that is not finite (a temperature so low that the quotient overflows) takes the weights
+    // from the differences, an exact tie weighing 1 (RX-09, 2026-12-13). A finite one keeps this arithmetic and
+    // its bits: the maximum's own quotient is the one subtracted, so the leading weight is exactly 1 and a tie's
+    // too, and the other quotients' rounding is of the size of the edges' own FP32 rounding over T. (The capped
+    // sampler centres from |v / T| >= 2^16 instead, RX-113: its fused product kept each logit's quotient exact
+    // beside a rounded maximum, which at such magnitudes could leave every weight 0.)
+    const bool centred = !isfinite(logit_max);
+    const float weight = !(slot && edge > -CUDART_INF_F) ? 0.0F
+                         : centred ? expf((edge - maximum) / scale / temperature)
+                                   : expf(edge / scale / temperature - logit_max);
+    const float p = weight / warp_sum(weight);
+    // Rank by p, the lower slot first on a tie; the mass ranked before.
+    int rank     = 0;
+    float before = 0.0F;
+    float p_max  = 0.0F;
+    for (int d = 0; d < kCandidates; ++d) {
+        const float other = __shfl_sync(kFullWarpMask, p, d);
+        p_max             = fmaxf(p_max, other);
+        if (other > p || (other == p && d < lane)) {
+            ++rank;
+            before += other;
+        }
+    }
+    // The most probable candidate stays whatever the filters say.
+    keep = rank < top_k && (config.top_p >= 1.0F || before <= config.top_p);
+    if (config.min_p > 0.0F) keep = keep && p >= config.min_p * p_max;
+    keep = slot && p > 0.0F && (keep || rank == 0);
+    const float kept = keep ? p : 0.0F;
+    return kept / warp_sum(kept);
+}
+
+// One warp per block walks its K rows: the sender of row i is the slot row i - 1 selected. A sampled row whose drafts are
+// verified by the rejection rule reports the pilot's confidences, as DFlash2's selector does
+// (candidate_selector_path.cu): the pilot takes the best edge at every row from the anchor on, and its confidence at a row
+// is sum_r q_T(r) q_1(r), a function of the context alone. The width policy chooses how many drafts to verify from these
+// values; the drawn candidate's own probability made a draft's verification depend on its value, which skews the output's
+// law (docs/maintainer/dflash.md, "Confidence of a sampled row"). Greedy rows draw the pilot itself, and a Gumbel-max row is
+// verified by equality with the target's own draw: both report the drawn candidate's.
 __global__ void path_walk_kernel(DSpinePathArgs a) {
     const int b    = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
@@ -311,6 +355,8 @@ __global__ void path_walk_kernel(DSpinePathArgs a) {
     const SamplingConfig config = a.configs[b];
     const int top_k = config.top_k > 0 && config.top_k < kCandidates ? config.top_k : kCandidates;
     int sender      = 0; // row 0: every sender slot is the anchor
+    const bool follow_pilot = a.confidence != nullptr && config.temperature > 0.0F && !config.gumbel_max;
+    int pilot               = 0; // the pilot's sender
     for (int i = 0; i < a.steps; ++i) {
         const std::int64_t row_slot = static_cast<std::int64_t>(b) * a.steps + i;
         float edge = slot ? a.edges[(row_slot * kCandidates + sender) * kCandidates + lane]
@@ -331,37 +377,8 @@ __global__ void path_walk_kernel(DSpinePathArgs a) {
             selected              = winner == 0 ? 0 : __ffs(winner) - 1;
             q                     = lane == selected ? 1.0F : 0.0F;
         } else {
-            const float temperature = config.temperature;
-            const float logit_max   = maximum / scale / temperature;
-            // A scaled maximum that is not finite (a temperature so low that the quotient overflows) takes the weights
-            // from the differences, an exact tie weighing 1 (RX-09, 2026-12-13). A finite one keeps this arithmetic and
-            // its bits: the maximum's own quotient is the one subtracted, so the leading weight is exactly 1 and a tie's
-            // too, and the other quotients' rounding is of the size of the edges' own FP32 rounding over T. (The capped
-            // sampler centres from |v / T| >= 2^16 instead, RX-113: its fused product kept each logit's quotient exact
-            // beside a rounded maximum, which at such magnitudes could leave every weight 0.)
-            const bool centred = !isfinite(logit_max);
-            const float weight = !(slot && edge > -CUDART_INF_F) ? 0.0F
-                                 : centred ? expf((edge - maximum) / scale / temperature)
-                                           : expf(edge / scale / temperature - logit_max);
-            const float p = weight / warp_sum(weight);
-            // Rank by p, the lower slot first on a tie; the mass ranked before.
-            int rank       = 0;
-            float before   = 0.0F;
-            float p_max    = 0.0F;
-            for (int d = 0; d < kCandidates; ++d) {
-                const float other = __shfl_sync(kFullWarpMask, p, d);
-                p_max             = fmaxf(p_max, other);
-                if (other > p || (other == p && d < lane)) {
-                    ++rank;
-                    before += other;
-                }
-            }
-            // The most probable candidate stays whatever the filters say.
-            bool keep = rank < top_k && (config.top_p >= 1.0F || before <= config.top_p);
-            if (config.min_p > 0.0F) keep = keep && p >= config.min_p * p_max;
-            keep = slot && p > 0.0F && (keep || rank == 0);
-            const float kept = keep ? p : 0.0F;
-            q                = kept / warp_sum(kept);
+            bool keep;
+            q                = kept_law(edge, maximum, slot, scale, config, top_k, keep);
             float cumulative = slot ? q : 0.0F;
 #pragma unroll
             for (int offset = 1; offset < kWarpSize; offset *= 2) {
@@ -397,7 +414,21 @@ __global__ void path_walk_kernel(DSpinePathArgs a) {
         if (slot) a.proposal_q[row_slot * kCandidates + lane] = q;
         const int drawn = __shfl_sync(kFullWarpMask, id, selected);
         if (lane == 0) a.drafts[row_slot] = drawn;
-        if (a.confidence != nullptr) {
+        if (follow_pilot) {
+            float pilot_edge = slot ? a.edges[(row_slot * kCandidates + pilot) * kCandidates + lane] : -CUDART_INF_F;
+            if (!(pilot_edge == pilot_edge)) pilot_edge = -CUDART_INF_F;
+            const float pilot_max = warp_max(pilot_edge);
+            const bool scored     = pilot_max > -CUDART_INF_F;
+            const float one       = slot && pilot_edge > -CUDART_INF_F && scored ? expf((pilot_edge - pilot_max) / scale)
+                                                                                : (slot && !scored ? 1.0F : 0.0F);
+            bool keep;
+            const float law = scored ? kept_law(pilot_edge, pilot_max, slot, scale, config, top_k, keep) : (lane == 0 ? 1.0F : 0.0F);
+            const float cross = warp_sum(one * law);
+            const float total = warp_sum(one);
+            if (lane == 0) a.confidence[row_slot] = cross / total;
+            const unsigned best = __ballot_sync(kFullWarpMask, slot && pilot_edge == pilot_max);
+            pilot               = best == 0 ? 0 : __ffs(best) - 1;
+        } else if (a.confidence != nullptr) {
             const float weight =
                 slot && edge > -CUDART_INF_F && maximum > -CUDART_INF_F
                     ? expf((edge - maximum) / scale)

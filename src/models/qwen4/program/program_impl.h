@@ -4170,14 +4170,28 @@ private:
     std::array<std::int32_t, kMaximumConcurrency> dflash_confident_{}; // per row: drafts above draft_min_p
     std::int32_t dflash_made_ = 0; // the drafts row 0's proposal made before its tail stopped (tail_gates)
     std::array<std::array<float, 8>, kMaximumConcurrency> dflash_confidence_{}; // per row: each draft's
+    // Whether the row's confidences follow from its own draws and its drafts are verified by the rejection rule (a sampled
+    // DSpine2 row): its round's length is then chosen draft by draft (sequential_draft_length).
+    [[nodiscard]] bool chained_confidence(const Lane& lane) const noexcept {
+        return plan_.dspine2 && lane.sampling.temperature > 0.0F && !lane.sampling.gumbel_max;
+    }
     // --draft-tokens auto: the calibrated length of row 0's proposal (draft_length.h), one draft more
     // every kProbeInterval rounds, so the deciles of longer drafts keep being measured.
     std::int32_t dflash2_auto_length(Lane& lane, std::int32_t most) {
-        // A tail that stopped early left its steps' cost out of the proposal's.
-        const double skipped = plan_.dspine2 ? kDSpine2TailStepCost * (dflash_k_ - dflash_made_) : 0.0;
-        std::int32_t best = runtime::speculative::calibrated_draft_length(
-            lane.dflash_calibration, std::span<const float>(dflash_confidence_[0].data(), static_cast<std::size_t>(most)),
-            most, dflash_draft_cost(), dflash_proposal_cost() - skipped);
+        const std::span<const float> confidences(dflash_confidence_[0].data(), static_cast<std::size_t>(most));
+        std::int32_t best = 0;
+        if (chained_confidence(lane)) {
+            // The whole tail's cost: where it stopped follows from the drafts this choice may not read.
+            best = runtime::speculative::sequential_draft_length(0, most, [&](std::int32_t k, std::int32_t known) {
+                return runtime::speculative::expected_draft_tokens(lane.dflash_calibration, confidences, k, known, kTailOnwardAcceptance) /
+                       (1.0 + dflash_proposal_cost() + dflash_draft_cost() * k);
+            });
+        } else {
+            // A tail that stopped early left its steps' cost out of the proposal's.
+            const double skipped = plan_.dspine2 ? kDSpine2TailStepCost * (dflash_k_ - dflash_made_) : 0.0;
+            best = runtime::speculative::calibrated_draft_length(lane.dflash_calibration, confidences, most, dflash_draft_cost(),
+                                                                 dflash_proposal_cost() - skipped);
+        }
         if (++lane.mtp_policy_rounds % kProbeInterval == 0) { best = std::min(best + 1, most); }
         return best;
     }
@@ -4187,6 +4201,10 @@ private:
     // copy is verified, so it bounds the width from below). `extents`: each row's drafts so far (at
     // most kPairMaxDrafts). One draft more every kProbeInterval pair rounds, as for one row.
     std::int32_t dflash2_pair_width(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> extents);
+    // Row `row`'s expected tokens with k drafts verified: `tokens[k]`, or for a sampled DSpine2 row (chained_confidence) what
+    // its first `known` confidences alone say. `extent`: its drafts.
+    [[nodiscard]] double known_tokens(std::size_t row, const Lane& lane, std::span<const double> tokens, std::int32_t extent,
+                                      std::int32_t k, std::int32_t known) const noexcept;
     // dflash2-rows (row_speculation_; DFlash2): rounds of two to rows_max_rows() rows, one proposal for every row and
     // one verify call of at most rows_columns() columns. Qwen4-35B-A3B's rounds of n rows at W columns a row cost (resident
     // Dense8, INT8 KV, sampled, ms a round from the rounds per wall second, 2026-12-04): 2 x 1 4.7, 2 x 2 6.4, 2 x 3 7.3,

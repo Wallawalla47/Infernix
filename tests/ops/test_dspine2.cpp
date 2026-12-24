@@ -1445,7 +1445,10 @@ int test_pick(int B, bool sampled, int K = 64) {
             ++failures;
         }
         if (drawn_rank >= 0) {
-            fref.push_back(std::exp(sc[order[static_cast<std::size_t>(drawn_rank)]] - mx) / wsum);
+            // A sampled row reports the draw's expected probability, whichever token it drew.
+            double expected = 0;
+            for (int r = 0; r < C; ++r) expected += law[r] * std::exp(sc[order[static_cast<std::size_t>(r)]] - mx) / wsum;
+            fref.push_back(sampled ? expected : std::exp(sc[order[static_cast<std::size_t>(drawn_rank)]] - mx) / wsum);
             fgot.push_back(got_f[row]);
         }
     }

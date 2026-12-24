@@ -292,8 +292,9 @@ void dspine2_tail_attention(const Tensor& qkv, std::int32_t step, Tensor& cache,
 /// candidates; a greedy row (temperature <= 0) drafts the best, a sampled row draws from q = its filtered
 /// softmax(score / T) over the 16 (top_k, top_p, min_p; Gumbel-max rows coupled to the target's noise at the drafted
 /// position) with seed and sub-key (frontier + s, kSamplePurposeDSpine2Proposal, s). Writes drafts I32 [K_out, B] at
-/// row s, out_candidates I32 [16, K_out, B], q FP32 [16, K_out, B], confidence FP32 [K_out, B] (the drafted token's
-/// softmax(score) at T 1 over the 16) and current I32 [B] (the drafted token, the next step's input). With
+/// row s, out_candidates I32 [16, K_out, B], q FP32 [16, K_out, B], confidence FP32 [K_out, B] (q_1 = softmax(score) at
+/// T 1 over the 16: of the drafted token for a greedy or Gumbel-max row, sum_r q(r) q_1(r) for every other sampled row, which
+/// reads the earlier steps' draws and not this one's) and current I32 [B] (the drafted token, the next step's input). With
 /// `lattice` (FP32 [16, K_out, B]) it also keeps the 16 recorded candidates' scores, descending (the ranking a tree's
 /// side leaves take: candidate_chain_tree's scores).
 void dspine2_pick(const Tensor& scores, const Tensor& candidates, std::int32_t step, std::int32_t drafts_out,
