@@ -204,6 +204,21 @@ infernix_add_test(infernix_mistral5_prefill_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix_core infernix::json)
 set_tests_properties(infernix_mistral5_prefill_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
+# Its other checks, each an entry (tests/README.md says what they compare): the default route's prompt paths, captured
+# graphs and one or three drafts against plain eager decoding (also with 8-bit and 4-bit activations and the blocked FP8
+# KV), prompts in memory lent by the expert cache, and calls of up to 16,384 tokens.
+set(mistral5_prefill_fast "INFERNIX_TEST_MISTRAL5_FAST=1")
+set(mistral5_prefill_graphs "INFERNIX_TEST_MISTRAL5_GRAPHS=1;INFERNIX_TEST_MISTRAL5_K3=1")
+set(mistral5_prefill_a8 "INFERNIX_TEST_MISTRAL5_GRAPHS=1;INFERNIX_TEST_MISTRAL5_A8=1")
+set(mistral5_prefill_a4 "INFERNIX_TEST_MISTRAL5_GRAPHS=1;INFERNIX_TEST_MISTRAL5_A4=1")
+set(mistral5_prefill_blocked "INFERNIX_TEST_MISTRAL5_GRAPHS=1;INFERNIX_TEST_MISTRAL5_BLOCKED=1")
+set(mistral5_prefill_lent "INFERNIX_TEST_MISTRAL5_LENT=1")
+set(mistral5_prefill_wide "INFERNIX_TEST_MISTRAL5_WIDE=1")
+foreach(mode fast graphs a8 a4 blocked lent wide)
+  add_test(NAME infernix_mistral5_prefill_${mode}_real_test COMMAND infernix_mistral5_prefill_real_test)
+  set_tests_properties(infernix_mistral5_prefill_${mode}_real_test PROPERTIES ENVIRONMENT "${mistral5_prefill_${mode}}"
+    LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
+endforeach()
 
 if(TARGET infernix-serve)
   add_test(NAME infernix_mistral5_serve_real_test

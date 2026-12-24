@@ -9,7 +9,8 @@
 //  4. a cut of layer 20's MLP at alpha 1 leaves the layers before it their bits and moves layer 20's output along the
 //     direction alone: the difference's part across it is within BF16 rounding, its part along it is not; a cut of 1e-30 on
 //     every lane leaves every bit;
-//  5. the hidden states do not depend on the prefill chunk, and a cut reply is the same with the drafter as without.
+//  5. with every layer cut the hidden states and logits do not depend on the prefill chunk (24 and 640), and a cut reply
+//     is the same with the drafter, some of whose drafts it accepts, as without.
 //
 //   INFERNIX_TEST_MUSE_TARGET_ARTIFACT, INFERNIX_TEST_MUSE_DFLASH2_ARTIFACT (skips without both)
 
@@ -164,6 +165,7 @@ std::vector<Tokens> replies(const char* target, const char* draft, const Start& 
     options.context_cache.host_capacity_bytes = std::size_t{1} << 30U;
     Engine engine                             = infernix::test::start_engine(options);
     std::vector<Tokens> out;
+    std::uint64_t drafted = 0, accepted = 0;
     for (int kind = 0; kind < 2; ++kind) {
         PromptInput input;
         ChatMessage user;
@@ -178,8 +180,18 @@ std::vector<Tokens> replies(const char* target, const char* draft, const Start& 
         request.execution.sampling.seed           = 1000;
         request.stop.include_model_defaults       = false;
         request.output.raw                        = true;
-        out.push_back(engine.generate(engine.prepare(std::move(input)), request).generated_token_ids);
+        auto result = engine.generate(engine.prepare(std::move(input)), request);
+        if (draft != nullptr) { // equal replies say something about drafting only where it took part
+            const SpeculativeStats& s = result.speculative;
+            std::cout << "drafted reply " << kind << ": " << s.accepted_tokens << " of " << s.drafted_tokens << " drafts accepted in "
+                      << s.rounds << " rounds\n";
+            drafted += s.drafted_tokens;
+            accepted += s.accepted_tokens;
+        }
+        out.push_back(std::move(result.generated_token_ids));
     }
+    require(draft == nullptr || (drafted != 0 && accepted != 0),
+            "the drafter took no part in the replies: " + std::to_string(accepted) + " of " + std::to_string(drafted) + " drafts accepted");
     return out;
 }
 
@@ -229,6 +241,9 @@ int main() {
                    none = write_sidecar(tiny.path, 1e-30, -1, direction);
         cut_moves_along(plain, score(target, {.sidecar = single}, 640), 20, direction);
         require(same_bits(plain, score(target, {.sidecar = none}, 640)), "a cut of 1e-30 changed a value");
+        const auto cut = score(target, {.sidecar = every}, 640);
+        require(!same_bits(plain.hidden, cut.hidden), "a cut of every layer changed no hidden state");
+        require(same_bits(cut, score(target, {.sidecar = every}, 24)), "the cut values depend on the prefill chunk");
 
         // Both at once: an adapted and cut model, plain and drafted.
         const Start both{adapter.path, every};

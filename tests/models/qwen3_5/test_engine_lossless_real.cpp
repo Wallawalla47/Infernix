@@ -2,7 +2,8 @@
 // of the window's tokens alone. A repeated score is bit-identical, and a shorter window scores its
 // positions bit-identically to a longer one (so no output depends on the call's width: the
 // projections' 512-column chunks and the MLP/MoE 4,096-column passes are crossed); log-probabilities
-// are valid and a repeated text is predicted well.
+// are valid and a repeated text is predicted well. A noise twin (lossless_noise_seed) moves nearly every
+// log-probability, and the route's bits return after it.
 //
 // `offloaded` (INFERNIX_TEST_OFFLOADED_ARTIFACT, the 122B-A10B): a call wider than the MoE's 4,096-column passes logs
 // every column's experts, not its last pass's: the route trace of a 5,000-token prompt in one call holds the experts of
@@ -276,6 +277,12 @@ INFERNIX_REAL_TEST_REPEATABLE(lossless) {
     }
     std::cout << "lossless: the twin (seed 7) ran after the reference ended, " << moved << " of "
               << full.logprobs.size() << " log-probabilities moved; the route's bits returned after it\n";
+    // The twin rounds every result of the route at random, so a log-probability it leaves is a coincidence (4,399 of 4,399
+    // moved on the 27B). One that moves few or none did not get its seed, and the noise floors measured with it would be 0.
+    if (twin_logprobs.size() != full.logprobs.size() || moved < full.logprobs.size() / 10 * 9) {
+        std::cerr << "FAIL the noise twin moved " << moved << " of " << full.logprobs.size() << " log-probabilities\n";
+        return 1;
+    }
     std::cout << "lossless: deterministic and width-invariant over " << tokens.size() << " tokens\n";
     return 0;
 }

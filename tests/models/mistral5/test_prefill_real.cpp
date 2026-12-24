@@ -1,5 +1,7 @@
 // Whole vs split public execution on the same histories. Include the
 // first sparse decision in decode and in prefill, and a full 4K call.
+// Other checks by variable (tests/README.md): INFERNIX_TEST_MISTRAL5_FAST,
+// _GRAPHS (with _K3, _BLOCKED, _A8 or _A4), _LENT and _WIDE.
 #include "infernix/engine.h"
 #include "models/mistral5/program/program.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
@@ -54,14 +56,20 @@ std::vector<std::uint32_t> capture(Engine& engine, const std::vector<TokenId>& i
     return words;
 }
 
-// INFERNIX_TEST_MISTRAL5_FAST runs both prompt fast paths. Their
-// results must not depend on chunk boundaries either.
+// INFERNIX_TEST_MISTRAL5_FAST runs the prompt fast paths. Their
+// results depend on chunk boundaries only through the experts'
+// arithmetic, which goes by the call's width (kWidestSharedCall).
 void select_prompt_paths(EngineOptions& options) {
     if (!std::getenv("INFERNIX_TEST_MISTRAL5_FAST")) { return; }
     options.fast_paths = true;
     options.mistral5_weights = Mistral5Weights::Dense8;
     options.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt, FastPath::Q8DualInt8};
 }
+
+// The widest of the chunks below whose calls share their missing
+// experts with the CPU team. Those compute experts exactly, wider ones
+// on BF16 tensor cores (Program::prompt_experts).
+constexpr std::uint32_t kWidestSharedCall = 1024;
 
 void wide_test(const char* path, const char* corpus, bool draft, Mistral5Weights weights) {
     std::ifstream input(corpus);
@@ -91,8 +99,7 @@ void wide_test(const char* path, const char* corpus, bool draft, Mistral5Weights
     invalid.prefill_chunk = 16385;
     reject(invalid);
     invalid.prefill_chunk = 8192;
-    invalid.max_concurrency = 2;
-    invalid.speculative = {};
+    invalid.kv_cache = KvCacheStorage::BFloat16;
     reject(invalid);
     const auto widest = Engine::plan(opts);
     if (!widest.fits || !widest.vram.expert_frames.value_or(0)) { throw std::runtime_error("wide plan"); }
@@ -280,7 +287,8 @@ void graph_test(const char* path, const char* corpus) {
 }
 
 // Two K3 lanes whose prompt calls borrow the expert cache. Every
-// output must equal the same request's in calls of at most 128.
+// output must equal the same request's in calls of at most 128, on the
+// exact route: a fast path's wide calls compute otherwise.
 void lent_test(const char* path, const char* corpus) {
     std::ifstream input(corpus);
     std::vector<TokenId> ids(4096);
@@ -298,7 +306,6 @@ void lent_test(const char* path, const char* corpus) {
     opts.expert_state_off = true;
     opts.speculative.backend = SpeculativeBackend::Mtp;
     opts.speculative.draft_tokens = 3;
-    select_prompt_paths(opts);
     const std::vector<std::vector<TokenId>> prompts{
         {ids.begin(), ids.end()}, {ids.begin() + 700, ids.begin() + 2801}, {ids.begin() + 30, ids.begin() + 330}};
     RequestOptions request;
@@ -435,7 +442,8 @@ void test(const char* path, const char* corpus) {
         std::printf("under pressure: automatic chunk %u\n", chunk);
         if (chunk >= 4096) { throw std::runtime_error("automatic prefill ignored the memory pressure"); }
     }
-    std::vector<std::uint32_t> reference;
+    const bool by_width = !opts.fast_path_candidates.empty();
+    std::vector<std::uint32_t> references[2];
     bool different = false;
     for (auto chunk : {128U, 512U, 1024U, 2048U, 4096U}) {
         opts.prefill_chunk = chunk == 4096 ? 0 : chunk;
@@ -451,6 +459,7 @@ void test(const char* path, const char* corpus) {
             const auto words = capture(engine, ids, length);
             got.insert(got.end(), words.begin(), words.end());
         }
+        auto& reference = references[by_width && chunk > kWidestSharedCall];
         if (reference.empty()) { reference = got; }
         std::size_t count = 0;
         for (std::size_t i = 0; i < got.size(); ++i) { count += got[i] != reference[i]; }

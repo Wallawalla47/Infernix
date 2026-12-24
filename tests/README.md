@@ -850,6 +850,23 @@ requests from the prefix cache and requires a cold run's bits; case 14, the idle
 DSpark and reproducible routes, requires the next turn to resume at the history's end with an uncached run's tokens and
 a request arriving mid-pass to be admitted within about one call (`INFERNIX_INKLING2_PREFIX_NEXT_TURN_ONLY` runs it
 alone, as `INFERNIX_INKLING2_PREFIX_SSD_ONLY` and `INFERNIX_INKLING2_PREFIX_RAM_ONLY` run theirs).
+`infernix_mistral5_prefill_real_test` (GPU) compares Nano's prompt calls bit for bit. It needs
+`INFERNIX_TEST_MISTRAL5_FULL`, a full artifact with its MTP drafter and proposal head, and
+`INFERNIX_TEST_MISTRAL5_CORPUS`, a text file of at least 16,384 of its tokenizer's ids separated by white space (all
+entries but `wide` read the first 4,096); without either it skips. The plain entry compares the logits after 2,047 and
+4,096 tokens in calls of 128 to 4,096 on the exact route. Each other entry,
+`infernix_mistral5_prefill_<name>_real_test`, sets a variable that chooses another check:
+
+- `fast` (`INFERNIX_TEST_MISTRAL5_FAST`): the same comparison with the default route's prompt paths. Calls of up to 1,024
+  tokens are compared with each other and wider ones with each other, as the experts' arithmetic goes by the width.
+- `graphs` (`_GRAPHS`, `_K3`): captured graphs against eager decoding, plain and with one and three drafts: the same
+  logits, tokens and accepted drafts. `a8`, `a4` and `blocked` (`_GRAPHS` with `_A8`, `_A4` or `_BLOCKED`) do so with one
+  draft under `--a8-activations`, `--expert-a4-activations` and `--kv-dtype fp8-blocked`.
+- `lent` (`_LENT`): two lanes whose prompt calls borrow memory from the expert cache, alone, together, beside a cancelled
+  one and with loans refused, give the tokens of calls of 128.
+- `wide` (`_WIDE=1`; `0` for no draft, `_WIDE_MIXED8` for that weight set): calls of 4,096, 8,192 and 16,384 tokens give
+  the same logits with as many expert frames, and a planned start gets the frames its plan says.
+
 `infernix_conformance_real_test FAMILY [SCENARIO...]` (GPU; one CTest entry a family, each with its artifact variable) is
 the Engine conformance suite: the same scenarios on every model family through the public Engine, on the reproducible
 route. `withdrawal` reports a row as non-finite (`runtime::testing::set_nonfinite_fault`) in a request's prefill, in its
