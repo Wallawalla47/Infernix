@@ -110,7 +110,7 @@ def test_a_stream_the_client_lost_is_not_a_measured_request(tmp_path):  # DR-993
     make_arm(tmp_path, "treatment", [client_row(1), client_row(2, status="error")],
              [done_event(1), done_event(2)])
     arm = analyze.load_arm(str(tmp_path), "treatment")
-    m = analyze.metrics(arm, set())
+    m = analyze.metrics(arm, set(), set())
     assert m["n"] == 1 and m["n_failed"] == 1
 
 
@@ -184,6 +184,60 @@ def test_clustered_requests_are_resampled_at_the_observed_count(n):
 def test_too_few_blocks_of_requests_give_no_interval():
     assert analyze.request_intervals(interval_rows(40)) == {}
     assert analyze.request_intervals(interval_rows(41))
+
+
+def cold_run(run_dir: Path, sizes):
+    """A run of one isolated no-hit request per column of `sizes` (arm -> prompt sizes), TTFT 8 s then 1 s."""
+    cfg = {"model": "m.infernix", "max_context": 100000, "bat_max_context": 100000, "scale": 1.0, "corpus_commit": "c",
+           "seed": 1, "agent_max_tokens": 100, "control_exe": "old.exe", "treatment_exe": "new.exe"}
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    for arm, arm_sizes in sizes.items():
+        clients = [client_row(11 + i, arm=arm, cls="cold_resume", t_send=100.0 * i + 10, t_first=100.0 * i + 10 + ttft,
+                              t_done=100.0 * i + 30) for i, ttft in enumerate((8.0, 1.0))]
+        make_arm(run_dir, arm, clients, [done_event(11 + i, prompt_tokens=n, computed_prefill_tokens=n)
+                                         for i, n in enumerate(arm_sizes)])
+    analyze.main([str(run_dir)])
+    return json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("short", ["control", "treatment", "alt"])
+def test_the_32k_prefill_rate_covers_the_same_requests_in_every_arm(tmp_path, capsys, short):
+    sizes = {arm: (32767 if arm == short else 32768, 40000) for arm in ("control", "treatment", "alt")}
+    summary = cold_run(tmp_path / "run", sizes)
+    assert summary["cold_seeds"] == [11, 12] and summary["cold_big_seeds"] == [12]
+    for arm in sizes:
+        assert summary[arm]["n_cold_big"] == 1 and summary[arm]["cold_prefill_big"] == pytest.approx(40000.0)
+        assert summary[arm]["n_cold"] == 2                          # the broader row keeps both
+    assert "2 paired requests, 1 of them 32K+" in capsys.readouterr().out
+    report = (tmp_path / "run" / "report.md").read_text(encoding="utf-8")
+    assert "1 of them 32K+ in every arm" in report
+
+
+def test_no_common_32k_request_gives_no_rate(tmp_path):
+    summary = cold_run(tmp_path / "run", {"control": (40000, 8000), "treatment": (8000, 40000)})
+    for arm in ("control", "treatment"):
+        assert summary[arm]["n_cold_big"] == 0 and summary[arm]["cold_prefill_big"] is None
+
+
+def test_the_combined_report_counts_the_paired_requests(tmp_path, capsys):
+    sizes = {"control": (32768, 40000), "treatment": (32767, 40000)}
+    cold_run(tmp_path / "run", sizes)
+    analyze.main(["--aggregate", str(tmp_path), str(tmp_path / "run")])
+    report = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "| Paired no-hit requests | 32K+ of them |" in report and "Validity warnings" not in report
+    # A summary from before the arms shared one 32K+ set is named.
+    path = tmp_path / "run" / "summary.json"
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    del summary["cold_big_seeds"]
+    path.write_text(json.dumps(summary), encoding="utf-8")
+    analyze.main(["--aggregate", str(tmp_path), str(tmp_path / "run")])
+    assert "over each arm's own requests" in (tmp_path / "report.md").read_text(encoding="utf-8")
+
+
+def test_a_planned_abort_is_not_a_paired_prefill_request():
+    arm = {"requests": [request(1, 10.0, 13.0, 14.0, cls="aborted"), request(2, 20.0, 23.0, 24.0)]}
+    assert analyze.matched_cold_seeds({"a": arm}, ["a"]) == {2}
 
 
 def test_arms_that_sent_different_requests_are_flagged(tmp_path):  # DR-210

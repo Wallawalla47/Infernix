@@ -302,13 +302,25 @@ def request_intervals(rows):
 
 def matched_cold_seeds(A, arms):
     """Seeds of the requests with no cache hit and a real prefill in EVERY arm, with no other request in
-    flight in every arm from their send to their first token (their client TTFT is then prefill)."""
-    served = [{r["seed"]: r for r in A[a]["requests"] if r.get("server")} for a in arms]
+    flight in every arm from their send to their first token (their client TTFT is then prefill). Planned
+    aborts are left out, as they are from every metric."""
+    served = [{r["seed"]: r for r in A[a]["requests"] if r.get("server") and r["cls"] != "aborted"} for a in arms]
     spans = {a: in_flight(A[a]) for a in arms}
     return {s for s in served[0]
             if all(s in d and d[s]["hit"] == 0 and d[s]["computed"] >= 4096 and d[s]["ttft"]
                    and alone_while(spans[a], s, d[s]["t_send"], d[s]["t_first"])
                    for a, d in zip(arms, served))}
+
+
+BIG_PREFILL_TOKENS = 32768
+
+
+def big_cold_seeds(A, arms, cold_seeds):
+    """The matched requests that prefilled at least BIG_PREFILL_TOKENS in EVERY arm. One set for all arms: arms
+    tokenize or sample differently enough for a prompt to be just past the bound in one and short of it in another,
+    and each arm's rate over its own set would then compare different requests."""
+    sizes = [{r["seed"]: r["computed"] for r in A[a]["requests"] if r.get("server")} for a in arms]
+    return {s for s in cold_seeds if all(d[s] >= BIG_PREFILL_TOKENS for d in sizes)}
 
 
 def planned_seeds(run_dir):
@@ -339,14 +351,14 @@ def request_identity_problems(A, arms, run_dir):
     return problems
 
 
-def metrics(A, cold_seeds):
+def metrics(A, cold_seeds, big_seeds):
     rows = [r for r in A["requests"] if r.get("server") and r["cls"] != "aborted"]
     cont = [r for r in rows if r["cls"] in CONTINUING]
     newl = [r for r in rows if r["cls"] in NEW_LONG]
     cold = [r for r in rows if r["seed"] in cold_seeds]
     dec = [r for r in rows if r.get("stream_s") and r["stream_s"] > 0 and r["completion"] > 1]
     copy = [r for r in dec if r["copy"]]
-    big = [r for r in cold if r["computed"] >= 32768]
+    big = [r for r in cold if r["seed"] in big_seeds]
     budget = ((A["start"] or {}).get("server") or {}).get("default_thinking_budget")
     tp = sum(r["prompt"] for r in rows)
     th = sum(r["hit"] for r in rows)
@@ -520,7 +532,7 @@ def headline_specs(c):
          ("cont_full_prefill_sub",), f0, "abs", None),
         ("Prefill tok/s, requests with no cache hit (all sizes)", ("cold_prefill_aggregate",),
          ntok, "rel", None),
-        ("Prefill tok/s, requests with no cache hit, 32K+ tokens", ("cold_prefill_big",), ntok,
+        ("Prefill tok/s, requests with no cache hit, 32K+ tokens in every arm", ("cold_prefill_big",), ntok,
          "rel", None),
         ("Output tok/s, one request decoding", ("decode", "one", "tps"), ntok, "rel", None),
         ("Output tok/s, all decoding at the run's own batching", ("decode", "all", "tps"), ntok,
@@ -781,6 +793,9 @@ def aggregate(out_dir, run_dirs):
                 ntok(first["config"].get("max_context")), first["control"]["n"]))
     problems = []
     for seed, (d, s) in zip(seeds, runs):
+        if "cold_big_seeds" not in s:
+            problems.append("seed %d: `%s` takes the 32K+ prefill rate over each arm's own requests; run analyze.py on "
+                            "it again" % (seed, os.path.join(d, "summary.json")))
         if "validity_warnings" in s:
             problems += ["seed %d %s" % (seed, problem) for problem in s["validity_warnings"]]
             continue
@@ -820,6 +835,8 @@ def aggregate(out_dir, run_dirs):
             ("Decode rounds/s, one request", ("decode", "one", "rounds_per_s"), f1, None),
             ("Output tok/s, run's own batching", ("decode", "all", "tps"), ntok, None),
             ("Completion tokens", ("completion_tokens",), ntok, None),
+            ("Paired no-hit requests", ("n_cold",), ntok, None),
+            ("32K+ of them", ("n_cold_big",), ntok, None),
             ("Wall time (min)", ("wall_seconds",), f1, 60.0)]
     L.append("| Seed | Arm | %s |" % " | ".join(k[0] for k in keys))
     L.append("|---|---|" + "---|" * len(keys))
@@ -853,8 +870,9 @@ def main(argv):
     # request in flight in every arm from their send to their first token, so their client TTFT is
     # prefill (no queueing behind others and no other request's work inside the interval).
     cold = matched_cold_seeds(A, arms)
+    big = big_cold_seeds(A, arms, cold)
     mismatched = request_identity_problems(A, arms, run_dir)
-    ms = {a: metrics(A[a], cold) for a in arms}
+    ms = {a: metrics(A[a], cold, big) for a in arms}
     problems = []
     for a in arms:
         if ms[a]["n_failed"]:
@@ -869,7 +887,8 @@ def main(argv):
                             "as failed, not measured)" % (a, client_failed))
     problems += mismatched
     # Kept with the figures: the report over several seeds reads only this file, and must warn too.
-    summary = dict({"config": cfg, "cold_seeds": sorted(cold), "validity_warnings": problems}, **ms)
+    summary = dict({"config": cfg, "cold_seeds": sorted(cold), "cold_big_seeds": sorted(big),
+                    "validity_warnings": problems}, **ms)
     with open(os.path.join(run_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=1)
 
@@ -924,9 +943,12 @@ def main(argv):
              % (c["n_cont"], c["n_new"]))
     L.append("- \"No cache hit\" prefill rates are token-weighted (total prefilled tokens / total client "
              "TTFT) over the %d requests that had no cache hit, prefilled at least 4,096 tokens and were sent "
-             "while no other request was in flight, in *every* arm (%d of them 32K+; per-request table "
-             "below). Per-request median (tok/s): %s."
-             % (c["n_cold"], c["n_cold_big"], per_arm(lambda m: m["cold_prefill_median"], ntok)))
+             "while no other request was in flight, in *every* arm (%d of them 32K+ in every arm, the requests of "
+             "the 32K+ row; 32K+ in each arm by itself: %s; per-request table below). Per-request median (tok/s): %s."
+             % (c["n_cold"], c["n_cold_big"],
+                each(arms, lambda a: sum(1 for r in A[a]["requests"]
+                                         if r["seed"] in cold and r["computed"] >= BIG_PREFILL_TOKENS)),
+                per_arm(lambda m: m["cold_prefill_median"], ntok)))
     L.append("- Output tok/s is tokens after the first over the client's time from the first streamed token "
              "to the last. The one-request row uses the requests that streamed with no other request in "
              "flight (requests / seconds: %s); the *all* row is every streamed token over the time at least "
@@ -987,6 +1009,8 @@ def main(argv):
     with open(os.path.join(run_dir, "report.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(L))
     print(headline(arms, ms))
+    print("requests with no cache hit: %d paired requests, %d of them 32K+ in every arm"
+          % (c["n_cold"], c["n_cold_big"]))
     print("report: %s" % os.path.join(run_dir, "report.md"))
 
 

@@ -237,7 +237,9 @@ prompt 24K tokens under `--max-context`.
 - **Prefill tok/s with no cache hit** is token-weighted (total prefilled tokens over total client
   TTFT) over the requests that, in every arm, had no cache hit, prefilled at least 4,096 tokens and
   were sent while no other request was in flight (so no queueing hides in their TTFT), with a
-  separate 32K+ row; the per-request table shows them by size.
+  separate row for those of them that prefilled 32K+ tokens in every arm (a prompt past the bound in
+  one arm only is in neither arm's 32K+ rate). The report gives the paired counts and each arm's own
+  32K+ count; the per-request table shows them by size.
 - **Output tok/s** is tokens after the first over the client's time from the first streamed token
   to the last. The *one request* row uses the requests that streamed with no other request in
   flight from their first token to their last, so batching and other requests' prefill cannot move
