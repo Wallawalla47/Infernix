@@ -1271,7 +1271,8 @@ for.
 `preserve_thinking` controls reasoning retention according to the selected template. Request
 options override server defaults set with `--no-thinking`, `--reasoning-effort` and `--preserve-thinking`.
 The server's effort applies to a request that names no effort and does not turn thinking off. Unspecified
-thinking, effort and preservation options use the template's defaults.
+thinking, effort and preservation options use the template's defaults. Muse Glimmer 1.5's template keeps every reasoning and has no such
+option: there `false` leaves out the reasoning before the last user message, so a turn keeps its own through its tool calls.
 
 Many clients send assistant messages back without their `reasoning_content`. Where the template
 renders that reasoning (every Qwen template within a tool loop; Qwen3.8's, including

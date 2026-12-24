@@ -1197,6 +1197,31 @@ void loaded_tools(const muse::Frontend& f) {
     require(got.legal && got.calls.size() == 1, "a loaded tool cannot be called");
 }
 
+// preserve_thinking false leaves out the reasoning of the turns that are over, not that of a turn still in its tool loop.
+void closed_reasoning(const muse::Frontend& f) {
+    auto input = asked("Find it", {R"({"type":"function","function":{"name":"search","parameters":{"type":"object"}}})"});
+    const auto step = [&](const std::string& id, const std::string& reasoning) {
+        input.messages.push_back({.role = ChatRole::Assistant, .reasoning_content = reasoning, .tool_calls = {{id, "search", "{}"}}});
+        input.messages.push_back({.role = ChatRole::Tool, .parts = {{.text = "Found."}}, .tool_call_id = id});
+    };
+    const auto shown = [&](std::optional<bool> preserve) { // which of the reasonings the prompt holds
+        input.options.preserve_thinking = preserve;
+        const std::string text          = f.render(input).text;
+        std::string out;
+        for (const char* one : {"alpha", "beta", "gamma"}) { out += text.find(one) != text.npos ? one[0] : '-'; }
+        return out;
+    };
+    step("c1", "alpha");
+    step("c2", "beta");
+    require(shown(false) == "ab-" && shown(true) == "ab-" && shown({}) == "ab-", "the running turn lost its reasoning");
+    input.messages.push_back({.role = ChatRole::Developer, .parts = {{.text = "Be quick."}}});
+    require(shown(false) == "ab-", "an instruction ended the turn");
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "And then?"}}});
+    require(shown(false) == "---" && shown(true) == "ab-" && shown({}) == "ab-", "the reasoning of a turn that is over");
+    step("c3", "gamma");
+    require(shown(false) == "--g" && shown(true) == "abg", "the next turn's reasoning");
+}
+
 // The idle prefill's history (PromptContinuationMode::NextTurnHistory) is the beginning of the next request's prompt, up to that
 // turn's opener. What the model wrote begins that prompt too when the client sends all of it back.
 void next_turns(const muse::Frontend& f) {
@@ -1211,8 +1236,11 @@ void next_turns(const muse::Frontend& f) {
         {"a reasoned answer", "6 times 7", "Forty-two.", {}, " to=self<|message|>6 times 7<|eom|><|start|>assistant to=user<|message|>Forty-two.<|eot|>"},
         {"a call", "Look first", "", {{"c1", "search", R"({"q":"x"})"}}, " to=self<|message|>Look first<|eom|><|start|>assistant" + atem("search", one) + "<|eot|>"},
         {"two calls after a remark", "", "Looking.", {{"c1", "search", R"({"q":"x"})"}, {"c2", "search", R"({"q":"y"})"}}, ""}};
-    for (const Turn& turn : turns) {
+    for (std::size_t at = 0; at < 2 * turns.size(); ++at) {
+        const Turn& turn = turns[at % turns.size()];
+        const bool drops = at >= turns.size(); // the reasoning of the turns that are over
         auto input       = asked("What is it?", {R"({"type":"function","function":{"name":"search","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}})"});
+        if (drops) { input.options.preserve_thinking = false; }
         const auto first = f.prepare(input);
         ChatMessage reply{.role = ChatRole::Assistant};
         if (!turn.text.empty()) { reply.parts.push_back({.text = turn.text}); }
@@ -1229,7 +1257,7 @@ void next_turns(const muse::Frontend& f) {
         require(ids.size() < all.size() && std::equal(ids.begin(), ids.end(), all.begin()), turn.name + ": the history is not where the next prompt begins");
         require(ids.size() > first.token_ids().size() && ids.back() == muse::kEndTurn && all[ids.size()] == muse::kMessageStart,
                 turn.name + ": the history does not end where the next turn begins");
-        if (turn.written.empty()) { continue; }
+        if (turn.written.empty() || (drops && turn.calls.empty() && !turn.reasoning.empty())) { continue; }
         std::vector<TokenId> decoded(first.token_ids().begin(), first.token_ids().end());
         for (const TokenId id : generated(f, turn.written)) { decoded.push_back(id); }
         require(std::ranges::equal(decoded, ids), turn.name + ": the next prompt does not repeat what the model wrote");
@@ -1387,6 +1415,7 @@ int main() {
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},
             {"open names", [&] { open_names(f); }},         {"preparation control", [&] { preparation_control(f); }},
             {"withdrawn tools", [&] { withdrawn_tools(f); }}, {"next turns", [&] { next_turns(f); }},
+            {"closed reasoning", [&] { closed_reasoning(f); }},
             {"unpaired histories", [&] { unpaired_histories(f); }}};
         std::string failed; // each on its own, so one failure does not hide the rest
         for (const auto& [name, run] : behaviours) {

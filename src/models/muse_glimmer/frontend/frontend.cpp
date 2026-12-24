@@ -165,8 +165,8 @@ void register_tool(ToolDeclarations& out, const Json& entry, std::size_t index, 
     out.tools.push_back({name, schema, strict, index});
 }
 
-// `answered`: the call a tool result answers, null for one whose call the conversation no longer holds.
-Json rendered_message(const ChatMessage& message, const PromptOptions& opts, const ToolCall* answered,
+// `answered`: the call a tool result answers, null for one whose call the conversation no longer holds. `reasoning`: a reply shows its own.
+Json rendered_message(const ChatMessage& message, bool reasoning, const ToolCall* answered,
                       std::vector<const OwnedMedia*>* media, MessageSource& source) {
     const bool typed = media && std::any_of(message.parts.begin(), message.parts.end(),
         [](const MessagePart& part) { return part.kind == MessagePartKind::Media; });
@@ -208,8 +208,7 @@ Json rendered_message(const ChatMessage& message, const PromptOptions& opts, con
         }
     }
     Json out{{"role", role_name(message.role)}, {"content", typed ? std::move(typed_content) : Json(std::move(content))}};
-    if (message.role == ChatRole::Assistant && opts.preserve_thinking.value_or(true) &&
-            !message.reasoning_content.empty()) {
+    if (message.role == ChatRole::Assistant && reasoning && !message.reasoning_content.empty()) {
         out["reasoning_content"] = message.reasoning_content;
     }
     if (!message.tool_calls.empty()) {
@@ -299,10 +298,19 @@ Document context(const PromptInput& input, bool add_generation, std::vector<cons
 
     variables["messages"] = Json::array();
     doc.sources.resize(input.messages.size());
+    // preserve_thinking false leaves out the reasoning of the turns that are over: before the last user message, or all of a next turn's
+    // history whose reply calls no tool, as a user message will follow it. The template itself has no such option.
+    std::size_t over = 0;
+    if (opts.preserve_thinking == false) {
+        const auto user = std::find_if(input.messages.rbegin(), input.messages.rend(), [](const ChatMessage& m) { return m.role == ChatRole::User; });
+        const bool ends = opts.continuation == PromptContinuationMode::NextTurnHistory && !input.messages.empty() && input.messages.back().tool_calls.empty();
+        over            = ends ? input.messages.size() : static_cast<std::size_t>(input.messages.rend() - user);
+    }
     const auto add = [&](const ChatMessage& message, const ToolCall* answered = nullptr) {
-        MessageSource& source = doc.sources[static_cast<std::size_t>(&message - input.messages.data())];
+        const auto index      = static_cast<std::size_t>(&message - input.messages.data());
+        MessageSource& source = doc.sources[index];
         source.rendered       = variables["messages"].size();
-        variables["messages"].push_back(rendered_message(message, opts, answered, media, source));
+        variables["messages"].push_back(rendered_message(message, index >= over, answered, media, source));
     };
     bool begun = false; // a user message or a reply came
     for (std::size_t i = 0; i < input.messages.size();) {
