@@ -269,9 +269,13 @@ def request_intervals(rows):
     a metric moves with which stretches of the run it happened to contain; it cannot show how
     differently another run would interleave, which is what repeated seeds are for."""
     rows = sorted(rows, key=lambda r: r.get("t_send") or 0)
-    blocks = [rows[i:i + REQUEST_BLOCK] for i in range(0, len(rows), REQUEST_BLOCK)]
-    if len(blocks) < BOOTSTRAP_MIN_BLOCKS:
+    draws = -(-len(rows) // REQUEST_BLOCK)
+    if draws < BOOTSTRAP_MIN_BLOCKS:
         return {}
+    # Moving blocks: each resample holds exactly as many requests as the run, so a total over it compares with the
+    # run's. A block starts anywhere a whole one fits and the last draw is cut to the requests still missing; the
+    # ends do not wrap round, so the first and last few requests are drawn less often than the others.
+    starts = len(rows) - REQUEST_BLOCK + 1
     stats = {
         "ttft_mean": lambda rs: mean([r["ttft"] for r in rs]),
         "ttft_median": lambda rs: median([r["ttft"] for r in rs]),
@@ -287,7 +291,8 @@ def request_intervals(rows):
     samples = {k: [] for k in stats}
     rng = random.Random(1)
     for _ in range(BOOTSTRAP_RESAMPLES):
-        drawn = [r for _ in blocks for r in blocks[rng.randrange(len(blocks))]]
+        drawn = [r for start in [rng.randrange(starts) for _ in range(draws)]
+                 for r in rows[start:start + REQUEST_BLOCK]][:len(rows)]
         for k, f in stats.items():
             v = f(drawn)
             if v is not None:

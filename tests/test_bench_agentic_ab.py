@@ -159,6 +159,33 @@ def test_cold_prefill_must_be_alone_until_its_first_token():  # DR-588
     assert analyze.matched_cold_seeds({"a": contaminated}, ["a"]) == set()
 
 
+def interval_rows(n, hit=lambda i: 0):
+    return [{"t_send": i + 1.0, "cls": "loop", "ttft": 1.0, "hit": hit(i), "computed": 1000, "prompt": 1000}
+            for i in range(n)]
+
+
+@pytest.mark.parametrize("n", [41, 50, 51, 101])
+def test_identical_requests_give_intervals_of_zero_width(n):
+    intervals = analyze.request_intervals(interval_rows(n))
+    assert intervals["computed_tokens"] == (1000 * n, 1000 * n)
+    assert intervals["cont_full_prefill_main"] == (n, n)
+    assert intervals["ttft_mean"] == (1.0, 1.0) and intervals["hit_rate"] == (0.0, 0.0)
+
+
+@pytest.mark.parametrize("n", [49, 50, 51])
+def test_clustered_requests_are_resampled_at_the_observed_count(n):
+    # Cached requests in one stretch: the counts move with the draws but stay within the requests there are.
+    intervals = analyze.request_intervals(interval_rows(n, hit=lambda i: 1000 if i < 20 else 0))
+    lo, hi = intervals["cont_full_prefill_main"]
+    assert 0 <= lo < n - 20 < hi <= n
+    assert intervals["computed_tokens"] == (1000 * n, 1000 * n)    # a fixed total over exactly n requests
+
+
+def test_too_few_blocks_of_requests_give_no_interval():
+    assert analyze.request_intervals(interval_rows(40)) == {}
+    assert analyze.request_intervals(interval_rows(41))
+
+
 def test_arms_that_sent_different_requests_are_flagged(tmp_path):  # DR-210
     A = {"control": {"requests": [{"seed": 1}, {"seed": 2}]}, "treatment": {"requests": [{"seed": 1}]}}
     assert analyze.request_identity_problems(A, ["control", "treatment"], str(tmp_path))
