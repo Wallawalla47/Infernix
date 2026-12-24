@@ -788,6 +788,107 @@ def test_a_result_of_another_build_is_made_again(tmp_path: Path, monkeypatch) ->
     assert json.loads(result.read_text(encoding="utf-8"))["by"] == "build B, rebuilt"
 
 
+class FinishedRun:
+    """A run folder that build A finished: a measured arm (block D) and an end-to-end check (block F), which the
+    certificate passes. `fail` maps a step to the exit code it then ends with and whether it wrote its results first."""
+
+    def __init__(self, tmp_path: Path, monkeypatch) -> None:
+        self.build, self.folder = tmp_path / "build", tmp_path / "run"
+        self.build.mkdir()
+        self.exe = self.build / "infernix-certify.exe"
+        self.exe.write_bytes(b"build A")
+        (self.folder / "logs").mkdir(parents=True)
+        self.arm, self.check = self.folder / "arms" / "a", self.folder / "checks" / "f.json"
+        self.ran: list[str] = []
+        self.fail: dict[str, tuple[int, bool]] = {}
+        steps = [certify.Step(block="D", name="arm", argv=[str(self.exe), "prefill"],
+                              outputs=[f"{self.arm}.positions.csv", f"{self.arm}.json"], minutes=1),
+                 certify.Step(block="F", name="check", argv=[str(self.exe), "check"], outputs=[str(self.check)], minutes=1)]
+        plan = {"provenance": {"build": str(self.build)}, "disclosures": [{"label": "arm", "arm": str(self.arm)}],
+                "checks": [{"name": "check", "result": str(self.check)}]}
+        certify.publish_plan(self.folder, [certify.asdict(s) for s in steps], plan)
+        monkeypatch.setattr(certify, "run_step", self.measure)
+        assert self.run() == 0 and self.ran == ["arm", "check"]
+        self.ran.clear()
+
+    def measure(self, step, folder) -> tuple[int, float]:
+        self.ran.append(step.name)
+        code, writes = self.fail.get(step.name, (0, True))
+        if writes and step.name == "arm":
+            write_arm(self.arm, range(16))
+        elif writes:  # as tools.quality.iqs_e2e does, which exits 1 beside a failing result
+            self.check.parent.mkdir(exist_ok=True)
+            self.check.write_text(json.dumps({"passed": code == 0, "detail": "measured"}), encoding="utf-8")
+        return code, 1.0
+
+    def run(self, *options: str) -> int:
+        return certify.main(["run", str(self.folder), *options])
+
+    def certificate(self) -> dict:
+        return json.loads((self.folder / "certificate" / "certificate.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("code", [1, certify.TIMED_OUT])
+def test_a_step_that_fails_leaves_no_earlier_builds_result(tmp_path: Path, monkeypatch, code) -> None:
+    """The new build refuses an arm before it writes a row: the old build's complete rows stood for it."""
+    run = FinishedRun(tmp_path, monkeypatch)
+    assert run.run() == 0 and not run.ran  # the same build: every finished step is skipped
+    run.exe.write_bytes(b"build B, rebuilt")
+    run.fail = {"arm": (code, False)}
+    assert run.run() == 2 and run.ran == ["arm", "check"]
+    assert not list((run.folder / "arms").iterdir()), "the failed step left the earlier build's rows"
+    assert not run.certificate()["passed"]
+    run.ran.clear()
+    run.fail = {}
+    assert run.run() == 0 and run.ran == ["arm"], "the failed step was not run again, or a finished one was"
+
+
+def test_the_certificate_refuses_results_the_plans_build_did_not_make(tmp_path: Path, monkeypatch) -> None:
+    run = FinishedRun(tmp_path, monkeypatch)
+    run.exe.write_bytes(b"build B, rebuilt")
+    assert certify.main(["certificate", str(run.folder)]) == 2
+    assert [item["label"] for item in run.certificate()["unusable"]] == ["arm", "check"]
+    # Only some blocks made again: the others' results are still the earlier build's.
+    assert run.run("--blocks", "F") == 2 and run.ran == ["check"]
+    assert [item["label"] for item in run.certificate()["unusable"]] == ["arm"]
+    assert run.run() == 0 and run.ran == ["check", "arm"]
+    assert run.certificate()["unusable"] == []
+
+
+def test_a_measurement_that_ends_with_an_error_is_not_finished_and_a_failing_check_is(tmp_path: Path, monkeypatch) -> None:
+    run = FinishedRun(tmp_path, monkeypatch)
+    run.exe.write_bytes(b"build B, rebuilt")
+    run.fail = {"arm": (1, True), "check": (1, True)}
+    assert run.run() == 2
+    certificate = run.certificate()
+    assert [item["label"] for item in certificate["unusable"]] == ["arm"]
+    assert [(c["name"], c["passed"]) for c in certificate["checks"]] == [("check", False)]
+    run.ran.clear()
+    run.fail = {}
+    assert run.run() == 1 and run.ran == ["arm"], "a check that ran and failed was run again"
+
+
+def test_a_run_stopped_in_a_step_keeps_no_stamp_for_it(tmp_path: Path, monkeypatch) -> None:
+    """Build B is stopped after the arm wrote its rows and before the step ended; build A, back in its place, must not
+    take them for its own."""
+    run = FinishedRun(tmp_path, monkeypatch)
+    built = os.stat(run.exe)
+    run.exe.write_bytes(b"build B, rebuilt")
+
+    def stopped(step, folder):
+        run.measure(step, folder)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(certify, "run_step", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        run.run()
+    monkeypatch.setattr(certify, "run_step", run.measure)
+    run.ran.clear()
+    run.exe.write_bytes(b"build A")
+    os.utime(run.exe, ns=(built.st_atime_ns, built.st_mtime_ns))
+    assert run.run() == 0 and run.ran == ["arm"]
+
+
 def test_a_check_the_watchdog_killed_runs_again_and_a_real_failure_only_on_request(tmp_path: Path, monkeypatch) -> None:
     # DR-955
     result = tmp_path / "checks" / "f.json"

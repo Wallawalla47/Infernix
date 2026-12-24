@@ -689,17 +689,18 @@ def parts(base: Path, value: str | list[str]) -> list[Path]:
     return [base / v for v in ([value] if isinstance(value, str) else value)]
 
 
-def run_certificate(plan_path: Path, out: Path, policy: Policy) -> int:
+def run_certificate(plan_path: Path, out: Path, policy: Policy, unusable: Sequence[dict] = ()) -> int:
     """A run plan: {"provenance": {...}, "decisions": [{"label", "arm", "twin" (optional)}],
     "disclosures": [{"label", "arm", "kv" (absent: a declared activation quantization)}],
     "checks": [{"name", "result": path to a JSON with "passed" and optionally "detail", "require" (optional: fields
     the result must hold, as G1's {"complete": true}), "capture" (optional: the prefix of the capture the result must
     record having compared)}]}; paths relative to the plan. An arm or twin is one prefix or
-    a list of parts holding disjoint windows."""
+    a list of parts holding disjoint windows. `unusable` ({"label", "error"}) are results the caller found not to be
+    this plan's: the certificate lists them and cannot pass."""
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     base = plan_path.parent
     certificate = {"provenance": plan.get("provenance", {}), "policy": policy.__dict__, "decisions": [],
-                   "disclosures": [], "checks": [], "unusable": []}
+                   "disclosures": [], "checks": [], "unusable": list(unusable)}
     for item in plan.get("decisions", []):
         try:
             scored = base / item["scored"] if item.get("scored") else None

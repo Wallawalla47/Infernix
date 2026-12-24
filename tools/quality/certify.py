@@ -8,7 +8,9 @@ steps on one machine, decided into one certificate.
 `plan` writes RUN/steps.json (every command in run order, its outputs and watchdog) and RUN/plan.json (what the
 certificate decides); `run` executes the steps not yet done, in order, logging each to RUN/logs and RUN/status.jsonl,
 then writes RUN/certificate/certificate.{json,html}. A run resumes where it stopped: a step of the same command, build
-and input files whose outputs exist is skipped (a capture's logits only at the length its metadata declares).
+and input files whose outputs exist is skipped (a capture's logits only at the length its metadata declares). A step
+that runs again starts without what it left before, and the certificate calls a result unusable that another command,
+build or input file made, or that a failed step left.
 References and noise twins live in STORE, keyed by artifact, set, route, KV format and scoring generation (SCORING);
 within a generation the lossless route, the design reference and the noise twin should never change their bits, so
 later runs reuse them (the C0 checks re-score a window of the lossless ones with the run's own build), and a scoring
@@ -953,6 +955,51 @@ def in_run(step: Step, run: Path) -> bool:
     return all(Path(o).resolve().is_relative_to(run) for o in step.outputs)
 
 
+def planned_build(plan: dict) -> Path | None:
+    try:
+        return Path(plan["provenance"]["build"]).resolve()
+    except (KeyError, TypeError):
+        return None
+
+
+def read_stamps(run: Path) -> dict[str, str]:
+    """The fingerprint each step of the run had when it finished (RUN/stamps.json)."""
+    try:
+        return json.loads((run / "stamps.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def write_stamps(run: Path, stamps: dict[str, str]) -> None:
+    (run / "stamps.json").write_text(json.dumps(stamps, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def stamped(step: Step, run: Path, build: Path | None, stamps: dict[str, str]) -> bool:
+    return not in_run(step, run) or stamps.get(step.name) == step_fingerprint(step, build)
+
+
+def finished(step: Step, code: int) -> bool:
+    """Whether an attempt that ended with this exit code made the step's results. A measurement that exits with an
+    error did not, whatever it wrote; a check did when it recorded a verdict (an end-to-end check exits 1 beside the
+    failing result it wrote)."""
+    def verdict(path: Path) -> bool:
+        result = json.loads(path.read_text(encoding="utf-8")) if path.suffix == ".json" else None
+        return isinstance(result, dict) and isinstance(result.get("passed"), bool)
+
+    outputs = [Path(o) for o in step.outputs]
+    return all(complete(o) for o in outputs) and (code == 0 or all(verdict(o) for o in outputs))
+
+
+def unusable_results(steps: list[Step], run: Path, plan: dict) -> list[dict]:
+    """The steps whose results in the run are not this plan's, as the certificate lists them. A result that is missing
+    is the certificate's own finding."""
+    build, stamps = planned_build(plan), read_stamps(run)
+    return [{"label": step.name, "error": "its results in the run were made by another command, build or input file than "
+                                          "the plan now names, or by an attempt that failed: run the step again"}
+            for step in steps
+            if all(complete(Path(o)) for o in step.outputs) and not stamped(step, run, build, stamps)]
+
+
 def recorded_time(mtime_ns: int) -> set[int]:
     """A file's modification time as infernix-certify records it (std::filesystem's file clock, `modified`)."""
     if os.name == "nt":
@@ -1042,21 +1089,10 @@ def run_command(args) -> int:
         print(f"unknown block(s) in --blocks: {', '.join(unknown)} (this plan has: "
               f"{', '.join(dict.fromkeys(s.block for s in steps))})", file=sys.stderr)
         return 2
-    try:
-        build = Path(plan["provenance"]["build"]).resolve()
-    except (KeyError, TypeError):
-        build = None
-    stamps_path = run / "stamps.json"
-    try:
-        stamps = json.loads(stamps_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        stamps = {}
-
-    def stamped(step: Step) -> bool:
-        return not in_run(step, run) or stamps.get(step.name) == step_fingerprint(step, build)
-
+    build, stamps = planned_build(plan), read_stamps(run)
     for step in steps:
-        if all(complete(Path(o)) for o in step.outputs) and stamped(step) and not rerun(step, args.retry_failed):
+        if all(complete(Path(o)) for o in step.outputs) and stamped(step, run, build, stamps) and \
+                not rerun(step, args.retry_failed):
             continue
         if blocks is not None and step.block not in blocks:
             continue
@@ -1071,11 +1107,20 @@ def run_command(args) -> int:
                                                         "detail": "not run: its input " + ", ".join(missing) +
                                                                   " is missing or incomplete"}, indent=1) + "\n",
                                             encoding="utf-8")
+                stamps[step.name] = step_fingerprint(step, build)  # this run's own word on it, retried by the next
+                write_stamps(run, stamps)
             print(f"[{step.block}] {step.name} blocked: {', '.join(missing)} missing", flush=True)
             continue
         print(f"[{step.block}] {step.name} ...", flush=True)
         if step.junit:
             Path(step.junit).unlink(missing_ok=True)  # an earlier attempt's report must not speak for this one
+        if in_run(step, run):
+            # Nor its results: a step that fails before it writes would leave another build's complete ones. The stamp
+            # goes first, so a run stopped here vouches for nothing.
+            if stamps.pop(step.name, None) is not None:
+                write_stamps(run, stamps)
+            for output in step.outputs:
+                Path(output).unlink(missing_ok=True)
         code, seconds = run_step(step, run)
         if step.check:
             tail = (run / "logs" / f"{step.name}.log").read_text(encoding="utf-8", errors="replace")[-1500:]
@@ -1084,13 +1129,11 @@ def run_command(args) -> int:
             if step.junit:
                 judge_skips(step, result)
             Path(step.check).write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
-        if in_run(step, run):
-            # Results made now are this command line's and this build's; an incomplete one is not stamped.
-            if all(complete(Path(o)) for o in step.outputs):
-                stamps[step.name] = step_fingerprint(step, build)
-            else:
-                stamps.pop(step.name, None)
-            stamps_path.write_text(json.dumps(stamps, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        if in_run(step, run) and finished(step, code):
+            # Results made now are this command line's and this build's; those of a step that did not finish are not
+            # stamped, so the next run makes them again.
+            stamps[step.name] = step_fingerprint(step, build)
+            write_stamps(run, stamps)
         with status.open("a", encoding="utf-8") as out:
             out.write(json.dumps({"step": step.name, "block": step.block, "exit": code, "seconds": round(seconds, 1),
                                   "finished": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")
@@ -1104,11 +1147,12 @@ def certificate_command(args) -> int:
     from tools.quality import iqs
     run = Path(args.run).resolve()
     try:
-        check_plan(load_plan(run)[0], run)
+        steps, plan = load_plan(run)
+        check_plan(steps, run)
     except PlanError as exc:
         print(exc, file=sys.stderr)
         return 2
-    return iqs.run_certificate(run / "plan.json", run / "certificate", iqs.POLICY)
+    return iqs.run_certificate(run / "plan.json", run / "certificate", iqs.POLICY, unusable_results(steps, run, plan))
 
 
 def main(argv: list[str] | None = None) -> int:

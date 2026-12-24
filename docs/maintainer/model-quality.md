@@ -101,7 +101,12 @@ or acquire a GPU reservation. A plan alone cannot qualify the model.
 The independent whole-capture G1 comparison is required.
 
 For every family, the certificate is of one build and one set of
-artifact files. The G1 capture is made by the run's build in
+artifact files. A step that runs again starts without its earlier
+results. A result in the run that another build, artifact or command
+made, or that a failed step left, is listed as unusable, and the
+certificate fails until `run` has made it again. Build files count by
+size and time, so make the certificate before the build tree is
+rebuilt. The G1 capture is made by the run's build in
 `RUN/conformance`, and the shadow's result counts only for that
 capture. The store's references record the artifact files they were
 made from. An artifact converted again under the same path is refused
