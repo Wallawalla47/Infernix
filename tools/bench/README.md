@@ -244,7 +244,7 @@ other report is deleted and the case runs again. Only cases that exited 0 with a
 bench is rebuilt in the CMake build tree it lives in (`--config` taken from its Release/Debug directory); a binary
 outside any build tree needs `--no-build`.
 
-Each raw report must be `infernix_bench_report` schema v30, the version `infernix_bench` writes. The flattened summary and schema-v5 matrix
+Each raw report must be `infernix_bench_report` schema v33, the version `infernix_bench` writes. The flattened summary and schema-v5 matrix
 manifest carry native facts from the report: architecture, public name, actual formats, prefill signature, artifact,
 load/read/upload/staging values, Engine memory arenas including the non-additive Vision layout
 inside the unified workspace and CUDA Graph allowance, per-test planned logical and

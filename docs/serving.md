@@ -437,9 +437,10 @@ process 1 of a container it then exits with 128 plus the signal's number (143 fo
 Every OpenAI-compatible response carries a unique `x-request-id` header, including streaming and
 error responses. Anthropic endpoints use their separate `request-id` contract.
 
-A generation SSE endpoint commits its response only once the Engine has admitted the request: while
-the request is still queued the client receives no response bytes, and the queue's own answers (a
-queue timeout, an orderly stop) are plain HTTP statuses ([Execution behavior](#execution-behavior)).
+A generation SSE endpoint commits its response once the Engine has admitted the request; Messages and Responses
+do so at the latest 5 s after the request was queued, admitted or not. Until then the client receives no response
+bytes, and the queue's own answers (a queue timeout, an orderly stop) are plain HTTP statuses
+([Execution behavior](#execution-behavior)); after it, they are the stream's error event.
 A started stream emits a heartbeat after five seconds without a protocol event: Chat Completions a
 chunk whose `delta` is empty, Responses `response.in_progress` again (the same response, the next
 `sequence_number`), and Anthropic Messages its `ping` event (before `message_start`, the standard
@@ -448,7 +449,7 @@ only on an event, and an SSE comment is none), so keeps a stream through a long 
 heartbeat changes no generated text, usage, stored Responses or request logs. Accepted connections also use TCP
 keepalive and a 15-second retransmission limit (`TCP_USER_TIMEOUT` on Linux, `TCP_MAXRTMS` on
 Windows); together with the heartbeat, a dead or unacknowledging peer is normally cancelled within
-about 20 seconds, including while the request is waiting (TCP alone) or prefilling. A peer whose TCP stack remains connected and acknowledges data
+about 20 seconds, including while the request is waiting (TCP alone until its stream has started) or prefilling. A peer whose TCP stack remains connected and acknowledges data
 cannot be distinguished from a reading application; proxies must close their upstream Infernix
 connection when the downstream client disappears. A client that stops reading keeps its stream:
 the generation goes on, and a write waits up to 60 seconds for the client once its socket buffers
@@ -538,9 +539,10 @@ The endpoint supports:
 - `temperature` (`0..2`), `top_p` (`0..1`), presence/frequency penalties (`-2..2`), and signed integer `seed`. A
   value outside its range is refused as sent, before it is rounded to the sampler's FP32, and so is a positive
   `temperature` below FP32's smallest (1.4e-45), which would otherwise run as 0 (greedy);
-- the compatible `top_k` (0 or -1 uses the whole vocabulary on Nano, and on Inkling 2 with `top_p` 1 and `min_p` 0
-  ([Inkling 2 Mini](inkling2-mini.md)). Other routes cap at 20. A value above 20
-  samples with 20, which the server's log says the first time) and `min_p` (`0..1`) sampler extensions;
+- the compatible `top_k` (0 or -1 uses the whole vocabulary on Nano and Muse, and on Inkling 2 with `top_p` 1 and
+  `min_p` 0 ([Inkling 2 Mini](inkling2-mini.md)); elsewhere it samples with 20. A value above the model's largest, 64 on
+  Muse and 20 on every other model, samples with that one, which the server's log says the first time) and
+  `min_p` (`0..1`) sampler extensions;
 - up to four non-empty stop strings, applied to the answer only: not to reasoning, and not inside a
   tool call, whose arguments are the tool's data (as on the Responses and Messages endpoints). A call
   opens where the tool-call parser opens one: at the model's `<tool_call>` token, and with
@@ -1476,10 +1478,11 @@ than 256 levels"). The same bound holds inside a history tool call's `arguments`
 body's parse cannot see: HTTP 400 at that argument's path. A history tool call whose arguments are
 not a JSON object (malformed JSON, or another JSON value such as `null` or an array; empty
 arguments are a call without parameters) cannot be rendered and is refused with HTTP 400
-`invalid_prompt`, naming the call. So is one holding a number the prompt would have to round (an
+`invalid_prompt`, naming the call. On the Qwen models so is one holding a number the prompt would have to round (an
 integer beyond 64 bits, or a decimal, that a double does not hold exactly):
-the Qwen templates render a parsed document, so such a number would reach the model changed; send it
-as a string.
+their templates render a parsed document, so such a number would reach the model changed; send it
+as a string. The other models' prompts carry it rounded to a double (Nano keeps an integer of any length), so send it as
+a string there too where its digits matter.
 
 ## OpenAI prompt caching
 
@@ -1962,7 +1965,7 @@ one token after the prefill, which the response leaves out). A pre-warm cannot s
 `thinking.type:"enabled"` or `output_config.format`, or force a tool call (`tool_choice` `any` or `tool`):
 each is a 400. Put the breakpoint on the last block the sessions share (the system prompt or the
 tools), followed by a short placeholder user message. `temperature`, `top_p`, `top_k` (0 or -1 is no limit, and a
-value above 20 samples with 20, as on Chat Completions), and `stop_sequences` enter Engine execution. A matched custom stop is returned as
+value above the model's largest samples with that, as on Chat Completions), and `stop_sequences` enter Engine execution. A matched custom stop is returned as
 `stop_reason:"stop_sequence"` together with the actual `stop_sequence`; context exhaustion returns
 `model_context_window_exceeded`.
 
@@ -2741,7 +2744,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--claude-code-usage-compat` | Anthropic streaming only: report a provisional `0` as `message_start`'s `input_tokens` (its cache-read split stays exact, terminal usage unchanged), so a Claude Code version that keeps the start value when the terminal `message_delta` corrects it to `0` cannot count the prompt twice (see [Anthropic Messages](#anthropic-messages)) | off |
 | `--temperature F` | process-level temperature override | unset |
 | `--top-p F` | process-level top-p override | unset |
-| `--top-k N` | process-level top-k override (`0..20`). Zero uses the full vocabulary on Nano, and on Inkling 2 with top-p 1 and min-p 0. Other routes cap at 20 | unset |
+| `--top-k N` | process-level top-k override (`0..20`; `0..64` on Muse). Zero uses the full vocabulary on Nano and Muse, and on Inkling 2 with top-p 1 and min-p 0. Elsewhere it samples with 20 | unset |
 | `--min-p F` | process-level min-p override | unset |
 | `--presence-penalty F` | process-level presence-penalty override | unset |
 | `--frequency-penalty F` | process-level frequency-penalty override | unset |
@@ -3174,7 +3177,7 @@ server logs a warning, keeps appending to `FILE`, and tries again after another 
 fails deletes no retained file beyond what a completed shift already replaced. Rotated names are also
 checked against the model artifact path.
 
-Every line is one `infernix_serve_request_log` schema-v33 JSON object. All events carry
+Every line is one `infernix_serve_request_log` schema-v34 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance. Successful request-start records include request-scoped acquisition,
 media-preprocessing wall/work, tokenizer, cache hit/miss/single-flight, payload-size fields, and

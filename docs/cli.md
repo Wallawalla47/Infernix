@@ -575,7 +575,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--greedy` | exact argmax decoding | off |
 | `--temperature F` | sampling temperature override | registered model/mode default |
 | `--top-p F` | nucleus-threshold override | registered model/mode default |
-| `--top-k N` | top-k threshold override (`0..20`). Zero uses the full vocabulary on Mistral 5 Nano and on Inkling 2 with top-p 1 and min-p 0. Other routes cap at 20 | registered model/mode default |
+| `--top-k N` | top-k threshold override (`0..20`; `0..64` on Muse Glimmer 1.5). Zero uses the full vocabulary on Mistral 5 Nano and Muse Glimmer 1.5, and on Inkling 2 with top-p 1 and min-p 0. Elsewhere it samples with 20 | registered model/mode default |
 | `--min-p F` | min-p-threshold override | registered model/mode default |
 | `--presence-penalty F` | presence-penalty override | registered model/mode default; `0` with an output constraint |
 | `--frequency-penalty F` | frequency-penalty override | registered model/mode default (`0`) |

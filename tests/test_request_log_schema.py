@@ -36,3 +36,10 @@ def test_every_request_log_reader_accepts_the_schema_serve_writes():
         f"{diagnostics.REQUEST_LOG_SCHEMA_VERSION} while Serve writes {version}; its reports then "
         "degrade to unavailable for every record"
     )
+
+
+def test_the_serving_guide_names_the_schema_serve_writes():
+    # A reader of the log written from the guide gates on the number it states.
+    guide = (REPO_ROOT / "docs" / "serving.md").read_text(encoding="utf-8")
+    stated = re.findall(r"`infernix_serve_request_log` schema-v(\d+)", guide)
+    assert stated == [str(_writer_schema_version())]
