@@ -61,8 +61,8 @@ struct SpeculativeOptions {
     // --ngram-draft-tokens was given, 0 included. Without it --spec auto chooses a window as auto does, beside
     // DFlash2 and Mistral 5 Nano's MTP (Muse Glimmer: on one to four lanes).
     bool ngram_draft_tokens_set = false;
-    // --ngram-draft-tokens auto (every family but Inkling 2): startup sets ngram_draft_tokens
-    // and ngram_min_match to the configuration's measured copy window and minimum match for its
+    // --ngram-draft-tokens auto (every family but Inkling 2): startup sets ngram_draft_tokens,
+    // and ngram_min_match where it holds the default, to the configuration's measured copy window and minimum match for its
     // drafter, or 0 (no copies) where none was measured faster, including wherever speculation is
     // fixed (every round would verify the n-gram window). Engine::options() then reports false and
     // the resolved values.

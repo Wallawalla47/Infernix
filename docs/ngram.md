@@ -57,7 +57,7 @@ token for token. It has the [archive](#retain-sources-through-compaction) and n-
 ## Automatic window
 
 `--ngram-draft-tokens auto` lets startup choose the window and the minimum match (12) the configuration was
-measured fastest with, and logs the result. `--spec auto`, the default, takes it by itself unless
+measured fastest with, and logs the result. `--ngram-min-match N` sets another minimum match beside it. `--spec auto`, the default, takes it by itself unless
 `--ngram-draft-tokens` is given; `0` turns copies off.
 
 | Model | Copies of up to | Where |

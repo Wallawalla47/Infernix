@@ -211,9 +211,11 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     }
     // Which drafter combinations a model supports is the model Program's decision (Qwen3.5
     // verifies copy proposals only beside a neural drafter; Qwen4 also alone).
-    if (options.ngram_draft_tokens != 0 &&
-        (options.ngram_draft_tokens > 63 || options.ngram_min_match < 4 ||
-         options.ngram_min_match > 64)) {
+    // Copies startup may choose by itself (--ngram-draft-tokens auto, or --spec auto) take the same minimum match.
+    const bool copies = options.ngram_draft_tokens != 0 || options.ngram_draft_tokens_auto ||
+                        (options.backend_auto && !options.ngram_draft_tokens_set);
+    if (copies && (options.ngram_draft_tokens > 63 || options.ngram_min_match < 4 ||
+                   options.ngram_min_match > 64)) {
         throw std::invalid_argument("ngram drafts must be 1..63 with a minimum match of 4..64");
     }
     if (options.ngram_draft_tokens_auto && !speculation_requested(options)) {

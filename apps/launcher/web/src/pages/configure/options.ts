@@ -613,7 +613,7 @@ const SPECULATION: FormSection = {
       flag: "--ngram-min-match",
       label: "N-gram minimum match",
       help: "Shortest match, in tokens, that proposes a copy (4-64; default 12).",
-      usage: "A longer minimum gives fewer, surer copies. Leave it unset: N-gram copy drafts auto sets a measured value (12 beside the 27B's DFlash2).",
+      usage: "A longer minimum gives fewer, surer copies. Leave it unset: 12 is the measured value. A number given here also holds beside N-gram copy drafts auto.",
       placeholder: "default",
       min: 4,
       max: 64,

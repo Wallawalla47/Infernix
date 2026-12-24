@@ -936,6 +936,17 @@ NgramSettings auto_ngram_settings(const FastPathConfiguration& configuration, Sp
     return {};
 }
 
+void apply_auto_ngram(SpeculativeOptions& options, const NgramSettings& settings) noexcept {
+    options.ngram_draft_tokens_auto  = false;
+    options.ngram_draft_tokens       = settings.window;
+    options.ngram_batch_draft_tokens = settings.window != 0 ? settings.batch_window : 0U;
+    if (settings.window == 0) {
+        options.ngram_tree_nodes = 0; // n-gram trees verify copies
+    } else if (options.ngram_min_match == SpeculativeOptions{}.ngram_min_match) {
+        options.ngram_min_match = settings.min_match;
+    }
+}
+
 bool FastPathSelection::selected(FastPath path) const noexcept {
     return std::find(paths.begin(), paths.end(), path) != paths.end();
 }

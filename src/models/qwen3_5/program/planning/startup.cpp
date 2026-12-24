@@ -2073,12 +2073,7 @@ std::uint32_t resolve_auto_ngram_impl(const Model& model, EngineOptions& options
                                                             fast.selected(FastPath::AdaptiveDFlash));
     const NgramSettings settings =
         adaptive ? auto_ngram_settings(fast.configuration, spec.backend, adaptive_drafts) : NgramSettings{};
-    spec.ngram_draft_tokens_auto  = false;
-    spec.ngram_draft_tokens       = settings.window;
-    spec.ngram_batch_draft_tokens = settings.window != 0 ? settings.batch_window : 0U;
-    if (settings.window != 0) { spec.ngram_min_match = settings.min_match; }
-    // N-gram trees verify copies: with copies off there are none.
-    if (settings.window == 0) { spec.ngram_tree_nodes = 0; }
+    apply_auto_ngram(spec, settings);
     return settings.window;
 }
 

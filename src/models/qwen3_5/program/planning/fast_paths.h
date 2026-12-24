@@ -219,6 +219,10 @@ struct NgramSettings {
 [[nodiscard]] NgramSettings auto_ngram_settings(const FastPathConfiguration& configuration,
                                                 SpeculativeBackend backend, bool adaptive_drafts) noexcept;
 
+// Resolves --ngram-draft-tokens auto to `settings`. A minimum match other than SpeculativeOptions' was asked for
+// (--ngram-min-match) and stays.
+void apply_auto_ngram(SpeculativeOptions& options, const NgramSettings& settings) noexcept;
+
 struct FastPathSelection {
     FastPathConfiguration configuration;
     // In kFastPaths order.

@@ -414,6 +414,29 @@ int main() {
                                                  SpeculativeBackend::DFlash, true)
                                   .window == 0,
                       "the automatic n-gram window is the NVFP4 27B's beside adaptive DFlash2");
+    // Startup sets that window, and the minimum match unless --ngram-min-match named one.
+    {
+        const q::NgramSettings measured{.window = 63, .batch_window = 31, .min_match = 16};
+        const auto resolved = [](std::uint32_t min_match, const q::NgramSettings& settings) {
+            infernix::SpeculativeOptions options;
+            options.ngram_draft_tokens_auto = true;
+            options.ngram_min_match         = min_match;
+            options.ngram_tree_nodes        = 16;
+            q::apply_auto_ngram(options, settings);
+            return options;
+        };
+        const auto own = resolved(infernix::SpeculativeOptions{}.ngram_min_match, measured);
+        failures += check(!own.ngram_draft_tokens_auto && own.ngram_draft_tokens == 63 && own.ngram_batch_draft_tokens == 31 &&
+                              own.ngram_min_match == 16 && own.ngram_tree_nodes == 16,
+                          "the automatic n-gram window brings its minimum match");
+        const auto given = resolved(24, measured);
+        failures += check(given.ngram_draft_tokens == 63 && given.ngram_min_match == 24,
+                          "--ngram-min-match stays beside the automatic n-gram window");
+        const auto none = resolved(24, {});
+        failures += check(!none.ngram_draft_tokens_auto && none.ngram_draft_tokens == 0 && none.ngram_batch_draft_tokens == 0 &&
+                              none.ngram_tree_nodes == 0,
+                          "no measured window: no copies and no trees of them");
+    }
 
     // The groupwise 27B takes prompt-pv8 by composition (model-quality.md 6.1): the NVFP4 27B's
     // kernels, shapes and clear gain, on the same KV formats.

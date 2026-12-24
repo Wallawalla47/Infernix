@@ -295,6 +295,21 @@ int main() {
     failures += check(ngram_auto.speculative.ngram_draft_tokens_auto &&
                           ngram_auto.speculative.ngram_draft_tokens == 0,
                       "the automatic ngram window was not selected");
+    // A window startup chooses takes the given minimum match, so its range holds there too.
+    for (const auto& chosen : std::vector<std::vector<std::string>>{
+             {"--spec", "auto"}, {"--spec", "dflash2", "--draft-tokens", "auto", "--ngram-draft-tokens", "auto"}}) {
+        for (const std::string minimum : {"3", "4", "64", "65"}) {
+            std::vector<std::string> arguments{"infernix-serve", "model.ninfer", "--ngram-min-match", minimum};
+            arguments.insert(arguments.end(), chosen.begin(), chosen.end());
+            std::string refusal;
+            try {
+                (void)parse(arguments);
+            } catch (const std::invalid_argument& error) { refusal = error.what(); }
+            const bool in_range = minimum == "4" || minimum == "64";
+            failures += check(in_range ? refusal.empty() : refusal.find("minimum match") != std::string::npos,
+                              "the minimum match's range beside an automatic ngram window");
+        }
+    }
     for (const auto& tail : std::vector<std::vector<std::string>>{{"--ngram-draft-tokens", "64"},
                                                                   {"--ngram-draft-tokens", "sometimes"},
                                                                   {"--ngram-min-match", "3"},
