@@ -528,7 +528,8 @@ The endpoint supports:
 
 - `system`, `developer`, `user`, `assistant`, and `tool` history, plus legacy `function` history;
 - string content and ordered text/refusal parts; adjacent parts are preserved without inserted
-  separators, and empty wire content remains an empty turn;
+  separators, and empty wire content remains an empty turn (Mistral 5 Nano's encoding has no empty
+  reply: the conversation is encoded without one);
 - User `image_url` parts, tool-result `image_url` parts used by compatible clients, and the User
   `video_url` extension using HTTP(S) or data URIs; image detail is omitted, `auto` or `high` (both the
   model's native full-quality preprocessing) or `low` (the picture's longer side capped at 512 px,

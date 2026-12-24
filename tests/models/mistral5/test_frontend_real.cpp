@@ -343,6 +343,41 @@ int main() {
             check(std::find(kept.begin(), kept.end(), t.system) != kept.end(), "an instruction after a user message stays one");
         }
 
+        // A reply that was only thinking comes back without content: the conversation goes on as if it were not there.
+        {
+            const auto body = [&](std::vector<ChatMessage> messages) {
+                try {
+                    return frontend.encode(PromptInput{.messages = std::move(messages), .options = {.tool_jsons = {kWeather}}}).ids;
+                } catch (const std::exception& error) {
+                    std::cerr << error.what() << '\n';
+                    return std::vector<TokenId>{};
+                }
+            };
+            ChatMessage text = msg(ChatRole::Assistant, "");
+            text.parts.push_back(infernix::MessagePart{.text = {}});
+            const ChatMessage ask = msg(ChatRole::User, "q"), next = msg(ChatRole::User, "again"), note = msg(ChatRole::System, "Be brief.");
+            const ChatMessage call = call_reply("abc123def", "get_weather"), result = tool_result("abc123def", "sunny");
+            const ChatMessage answer = msg(ChatRole::Assistant, "A.", "r");
+            for (const ChatMessage& empty : {msg(ChatRole::Assistant, ""), text}) {
+                const std::pair<std::vector<ChatMessage>, std::vector<ChatMessage>> histories[] = {
+                    {{ask, empty, next}, {ask, next}},
+                    {{ask, empty}, {ask}},
+                    {{ask, call, result, empty, next}, {ask, call, result, next}},
+                    {{ask, empty, note, next}, {ask, note, next}},
+                    {{ask, answer, empty, note, next}, {ask, answer, note, next}}};
+                for (const auto& [with, without] : histories) {
+                    const auto ids = body(with);
+                    check(!ids.empty() && ids == body(without), "a conversation with an empty reply");
+                }
+            }
+            // The last message of a continuation is the reply itself.
+            check(!refusal([&] {
+                       (void)frontend.encode(PromptInput{
+                           .messages = {ask, text}, .options = {.continuation = infernix::PromptContinuationMode::ContinueFinalAssistant}});
+                   }).empty(),
+                  "an empty message to continue");
+        }
+
         // Null members of a tool are absent ones.
         {
             const auto with = [&](const std::string& tool) {

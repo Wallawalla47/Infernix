@@ -337,8 +337,12 @@ struct Frontend::Impl {
     //     user message, so later declarations are written where they arrive, in that block's JSON.
     //   - The native encoding (the reference's validation) takes no system message after a reply or a tool result: such a
     //     one keeps its text and place under the user role (docs/serving.md, mid-conversation system messages).
-    [[nodiscard]] std::vector<ChatMessage> adapted(const std::vector<ChatMessage>& messages) const {
+    //   - Nor does it take a reply without text, reasoning or calls (one that was only thinking, which its client did not
+    //     keep): the conversation is encoded without it. `new_turn`: a new reply follows the messages. Otherwise the last
+    //     one is what the caller asks about, and stays.
+    [[nodiscard]] std::vector<ChatMessage> adapted(const std::vector<ChatMessage>& messages, bool new_turn) const {
         std::vector<ChatMessage> out;
+        std::vector<std::size_t> dropped;
         const auto copy = [&](std::size_t i) -> ChatMessage& {
             if (out.empty()) {
                 out.reserve(messages.size());
@@ -358,6 +362,7 @@ struct Frontend::Impl {
             }
             return out[i];
         };
+        std::optional<ChatRole> previous; // as encoded
         for (std::size_t i = 0; i < messages.size(); ++i) {
             const ChatMessage& message = messages[i];
             for (std::size_t p = 0; p < message.parts.size(); ++p) {
@@ -371,12 +376,34 @@ struct Frontend::Impl {
                 part.text = (apart ? "\n\n" : "") + std::string("These tools are now also available:\n") +
                             available_tools_json(message.parts[p].tool_jsons);
             }
+            if (tmpl) { continue; }
+            if (empty_reply(message) && (new_turn || i + 1 != messages.size())) {
+                dropped.push_back(i);
+                continue;
+            }
             const bool instruction = message.role == ChatRole::System || message.role == ChatRole::Developer;
-            if (tmpl || !instruction || i == 0) { continue; }
-            const ChatRole previous = out.empty() ? messages[i - 1].role : out[i - 1].role;
-            if (previous == ChatRole::Assistant || previous == ChatRole::Tool) { copy(i).role = ChatRole::User; }
+            if (instruction && (previous == ChatRole::Assistant || previous == ChatRole::Tool)) { copy(i).role = ChatRole::User; }
+            previous = out.empty() ? message.role : out[i].role;
         }
-        return out;
+        if (dropped.empty()) { return out; }
+        (void)copy(0);
+        std::vector<ChatMessage> kept;
+        auto next = dropped.begin();
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            if (next != dropped.end() && *next == i) {
+                ++next;
+            } else {
+                kept.push_back(std::move(out[i]));
+            }
+        }
+        return kept;
+    }
+
+    [[nodiscard]] static bool empty_reply(const ChatMessage& message) {
+        return message.role == ChatRole::Assistant && message.reasoning_content.empty() && message.tool_calls.empty() &&
+               std::all_of(message.parts.begin(), message.parts.end(), [](const MessagePart& part) {
+                   return part.kind == MessagePartKind::Text && part.text.empty();
+               });
     }
 
     // The request's ids and generated flags. Next-turn history (the Engine's idle prefill of a finished turn): the
@@ -404,7 +431,8 @@ struct Frontend::Impl {
                 found.media.push_back(&part.media);
             }
         }
-        const std::vector<ChatMessage> changed    = adapted(input.messages);
+        const bool new_turn = options.continuation == PromptContinuationMode::NewAssistantTurn && !whole_chat;
+        const std::vector<ChatMessage> changed    = adapted(input.messages, new_turn);
         const std::vector<ChatMessage>& messages  = changed.empty() ? input.messages : changed;
         ChatRequest request{.messages   = messages,
                             .tool_jsons = options.tool_jsons,
