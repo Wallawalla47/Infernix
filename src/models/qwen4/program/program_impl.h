@@ -393,6 +393,8 @@ inline constexpr std::int32_t kSampledDraftRanks = 4;
 struct DeviceLayout {
     std::int32_t lanes = 0, token_domain = 0, head_rows = 0, chunk = 0, mtp_k = 0, max_width = 1, columns = 0,
                  pages_per_row = 0, mtp_columns = 0;
+    // The widest call the expert cache's route log takes: a pair call joins a whole chunk and its tail (pair_ready).
+    std::int32_t route_columns = 0;
     // The widest rounds decode() forms (ProgramImpl::verify_rows / verify_columns / round_columns): the rows and
     // columns of its widest verification (0 without speculation), and every round's columns.
     std::int32_t verify_rows = 0, verify_columns = 0, round_columns = 0;

@@ -618,23 +618,28 @@ runtime::ExecutionTiming ProgramImpl::append_forced(std::span<const SequenceHand
         if (lane.proposer) {
             for (const auto token : forced) { lane.proposer->append(token); }
         }
-        timing.resume_submit();
-        const auto begin = static_cast<std::int32_t>(lane.state_tokens);
-        stage_sequence(index, begin, static_cast<std::int32_t>(stride), lane.history);
-        const auto chunk = stage_mtp_chunk(lane, index, begin, static_cast<std::int32_t>(stride));
-        // The last forced token is the next decode input: no logits of this call are read.
-        run(1, static_cast<std::int32_t>(stride), unread_logit_columns(), chunk ? &*chunk : nullptr);
-        timing.begin_wait();
-        device_.synchronize();
-        timing.end_wait();
-        check_device_error();
-        trace_round(RouteTraceKind::ForcedTokens, 1, static_cast<std::int32_t>(stride), stride,
-                    kDecodePromotionsPerLayer, static_cast<std::uint32_t>(begin));
-        residency_->after_round(device_.stream, static_cast<std::int32_t>(stride), kDecodePromotionsPerLayer, {},
-                                staged_lane());
-        apply_vram_target(false);
-        lane.state_tokens += stride;
-        if (dflash2_) { context_advanced(lane, static_cast<std::uint32_t>(stride)); }
+        // Calls of at most a prefill chunk, the columns the staged inputs have room for.
+        for (std::uint32_t done = 0; done < stride;) {
+            timing.resume_submit();
+            const auto begin          = static_cast<std::int32_t>(lane.state_tokens);
+            const std::uint32_t width = std::min(stride - done, static_cast<std::uint32_t>(chunk_));
+            const auto columns        = static_cast<std::int32_t>(width);
+            stage_sequence(index, begin, columns, lane.history);
+            const auto chunk = stage_mtp_chunk(lane, index, begin, columns);
+            // The last forced token is the next decode input: no logits of these calls are read.
+            run(1, columns, unread_logit_columns(), chunk ? &*chunk : nullptr);
+            timing.begin_wait();
+            device_.synchronize();
+            timing.end_wait();
+            check_device_error();
+            trace_round(RouteTraceKind::ForcedTokens, 1, columns, width, kDecodePromotionsPerLayer,
+                        static_cast<std::uint32_t>(begin));
+            residency_->after_round(device_.stream, columns, kDecodePromotionsPerLayer, {}, staged_lane());
+            apply_vram_target(false);
+            lane.state_tokens += width;
+            if (dflash2_) { context_advanced(lane, width); }
+            done += width;
+        }
     }
     return timing.finish();
 }
@@ -881,6 +886,7 @@ bool ProgramImpl::recover_after_failure() noexcept {
         pending_transaction_ = 0;
         round_width_         = 1;
         deferred_.pending    = false; // the failed round's cache update
+        next_waits_          = {};    // a call that failed before its forward pass: its waits name the released lane's events
         device_.synchronize();
         clear_front_exchange();
         if (cpu_service_ && !cpu_service_->reset()) { return false; }
@@ -908,6 +914,7 @@ void ProgramImpl::release_all() noexcept {
     pending_transaction_ = 0;
     round_width_         = 1; // an abandoned verification round leaves no width behind (candidates QA-16)
     deferred_.pending    = false; // after a failure the last round's cache update is dropped (shutdown settles it first)
+    next_waits_          = {};    // likewise the waits of a call that never ran
     try { device_.synchronize(); } catch (...) {}
     if (clear_prefix_on_release_) { // a failed round may have published state it never computed
         if (prefix_) { prefix_->clear(); }

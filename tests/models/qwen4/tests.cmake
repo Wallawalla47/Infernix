@@ -493,6 +493,13 @@ infernix_add_real_case(infernix_qwen4_thinking_budget_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_thinking_budget_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 
+# A prefill chunk of 128 tokens: a prompt's last chunk and its tail in one call (offloaded experts), and a
+# --thinking-budget-message longer than the chunk (lossless: the reply of a start whose chunk holds it).
+infernix_add_real_case(infernix_qwen4_small_chunks_real_test
+  FAMILY qwen4
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_small_chunks_real.cpp"
+  LIBRARIES infernix_engine)
+
 # The default route's screened-lm-head (item 11): where the configuration is registered and the head can be screened, a
 # default plan holds the screen a candidate plan does (Engine::plan, no weights read).
 infernix_add_real_case(infernix_qwen4_head_screen_real_test
@@ -544,7 +551,8 @@ infernix_add_real_group(infernix_qwen4_core_group_real_test FAMILY qwen4 CASES
   queued_growth
   media_reask
   vision_lend
-  thinking_budget)
+  thinking_budget
+  small_chunks)
 # Test switches that stall, fail or squeeze the Engine (each case clears its own when it ends).
 infernix_add_real_group(infernix_qwen4_hooks_group_real_test FAMILY qwen4 CASES
   vram_pressure
