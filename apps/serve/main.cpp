@@ -187,6 +187,9 @@ void install_stop_handlers() {
             sigaddset(&only, signal);
             pthread_sigmask(SIG_UNBLOCK, &only, nullptr);
             std::raise(signal);
+            // Only process 1 of a container comes back from that: the kernel gives it no default action. It ends with
+            // the status a shell reports for the signal.
+            std::_Exit(128 + signal);
         }
     }).detach();
 }

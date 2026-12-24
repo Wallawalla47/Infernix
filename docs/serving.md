@@ -431,7 +431,8 @@ port in use stops the start before the model loads, with `cannot bind HOST:PORT:
 `infernix-serve` exits with status 0 after an orderly stop (Ctrl+C or a termination signal), 130
 when a further Ctrl+C exits before that stop finished, 2 after an Engine-wide failure while
 serving, and 1 for an invalid command line, any startup, bind, warm-up or listen failure, or
-another server exception.
+another server exception. Before the server is ready the signal itself ends the process; as
+process 1 of a container it then exits with 128 plus the signal's number (143 for `docker stop`).
 
 Every OpenAI-compatible response carries a unique `x-request-id` header, including streaming and
 error responses. Anthropic endpoints use their separate `request-id` contract.
