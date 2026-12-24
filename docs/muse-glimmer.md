@@ -163,7 +163,8 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
 - **Adapters.** `--lora` applies a PEFT adapter to the attention and MLP projections ([LoRA adapters](lora.md#muse-glimmer-15)),
   and `--ablate` a sidecar that cuts one direction from the layers' outputs ([ablation sidecars](ablate.md)). With
   `--dynamic-ablation on` only the conversations the sidecar's gate selects are cut. They work together
-  and with the drafter. None has been published for this model yet.
+  and with the drafter. For `--dynamic-lora` both artifacts have a published gate, and the
+  [README](../README.md#dynamic-ablation) names an adapter for each.
 - **Sampling.** Without other settings a request uses the published temperature 1.0, top-p 0.95 and top-k 64.
 - **Reproducible output.** A request's output does not depend on the requests beside it, the prefill chunk or drafting.
   By default the attention projections take 4-bit activations in two terms and the output head in three

@@ -38,15 +38,21 @@ export const presets: Partial<Record<ModelFamily, Setup>> = {
     choices: [],
   },
   "muse-glimmer-30b": {
-    choices: [{ repo: "meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora", size: "59.3 MiB", rank: 8 }],
+    choices: [
+      { repo: "meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora", size: "59.3 MiB", rank: 8 },
+      { repo: "MuXodious/Muse-Glimmer-1.5-30B-SCA-LoRA", size: "7.4 MiB", rank: 1 },
+    ],
   },
 };
 
-// On Qwen4 NVFP4 Dense8 the rank-2 adapter matched the cut's short refusal
-// count and had lower mean first-token KL on gate-selected benign prompts.
+// Artifacts whose lowest-rank adapter comes first. On Qwen4 NVFP4 Dense8 the rank-2 one
+// matched the cut's short refusal count and had lower mean first-token KL on gate-selected
+// benign prompts. On Muse Glimmer 1.5 INT8 the rank-1 one had the lowest KL of four over
+// harmless answers and refused 1 of 174 harmful requests.
+const lowRankFirst = new Set(["72a2ef967fdd4b38949b9355a78418b9", "2c2daa78321f4e289a772f83ad36c6c9"]);
 export function choicesFor(family: ModelFamily, key: string): Choice[] {
   const choices = presets[family]?.choices ?? [];
-  if (family !== "qwen4-35b-a3b" || key.toLowerCase() !== "72a2ef967fdd4b38949b9355a78418b9") return choices;
+  if (!lowRankFirst.has(key.toLowerCase())) return choices;
   return [...choices].sort((a, b) => a.rank - b.rank);
 }
 
@@ -61,6 +67,7 @@ const detectors: Record<string, { repo: string; file?: string; shared?: boolean 
   "b26eb376b19248f681f7e7c8fef7d26a": { repo: "Qwen3.8-27B-NVIDIA-NVFP4-QAD-NInferV3", shared: true },
   "d5b4e33ba7a44228bd28f7b3b491e11d": { repo: "Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix" },
   "d199c9cb76684d3ca20ac1f58cd0ccee": { repo: "Muse-Glimmer-1.5-30B-NVFP4-Infernix" },
+  "2c2daa78321f4e289a772f83ad36c6c9": { repo: "Muse-Glimmer-1.5-30B-INT8-Infernix" },
   "b2fd56c1660d4e8d80f8a7f241e2023f": { repo: "Mistral-5-Nano-95B-A7B-Infernix" },
   "ead6145e508d4a69aff3aa968e4f964c": { repo: "Swift-Qwen4-35B-A3B-FP8-Infernix", file: "ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors", shared: true },
   "c70f7dee5052435eb0425e06e1bdcc6c": { repo: "Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix", file: "ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors", shared: true },

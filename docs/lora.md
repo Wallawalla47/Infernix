@@ -412,8 +412,8 @@ this model has been timed.
 ## Muse Glimmer 1.5
 
 An adapter may target the eight linear projections of every text layer, under `model.language_model.layers.N.` (or a text-only
-export's `model.layers.N.`). The paths and shapes are the released checkpoint's; no public adapter was available to check
-against (2026-12-19).
+export's `model.layers.N.`). The paths and shapes are the released checkpoint's. Four public
+adapters (ranks 1 to 32) ran on the 8-bit artifact on 2026-12-24.
 
 | Module | Maps |
 |---|---|

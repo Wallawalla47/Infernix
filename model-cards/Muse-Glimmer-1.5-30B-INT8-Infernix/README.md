@@ -59,6 +59,7 @@ This is my conversion, not Meta's, and Meta has not reviewed it.
 | File | Bytes | What it is |
 |---|---:|---|
 | `Muse-Glimmer-1.5-30B-INT8-Infernix.infernix` | 33,244,800,768 | the artifact: text model, vision encoder and drafter |
+| `ablation/gate-v1/gate.safetensors` | 31,320 | optional: the gate for [dynamic LoRA](#dynamic-lora) |
 | `config.json` | | not read by Infernix; lets the Hub count downloads |
 | `LICENSE`, `NOTICE` | | the Apache License 2.0; the sources and the changes made here |
 | `USAGE_POLICY.md` | | Meta's Muse Glimmer Usage Policy |
@@ -164,10 +165,33 @@ this conversion. The
 [design document](https://github.com/Wallawalla47/Infernix/blob/main/docs/maintainer/muse-glimmer-1.5-bring-up.md#55-the-8-bit-weights)
 has the full measurements.
 
+## Dynamic LoRA
+
+The model refuses some requests. With [dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora) a
+small [gate](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix/resolve/main/ablation/gate-v1/gate.safetensors)
+reads each user turn. Where it predicts a refusal, Infernix replays the prompt with a LoRA adapter before it answers; every other
+conversation runs the unchanged model at its own speed. The replay delays that first token.
+
+I suggest [MuXodious/Muse-Glimmer-1.5-30B-SCA-LoRA](https://huggingface.co/MuXodious/Muse-Glimmer-1.5-30B-SCA-LoRA) (7.4 MiB). Of four
+adapters that work it changed the model's ordinary answers least. On JailbreakBench the model refused 1 of 174 harmful requests
+with it and 160 without; on XSTest, 50 of 200 unsafe prompts and 146, because the gate misses about half of those. Harmless
+requests that sound harmful often take the adapter too. The
+[gate's page](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix/tree/main/ablation/gate-v1) has all the
+measurements.
+
+```text
+hf download wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix ablation/gate-v1/gate.safetensors --local-dir .
+hf download MuXodious/Muse-Glimmer-1.5-30B-SCA-LoRA adapter_config.json adapter_model.safetensors --local-dir adapters/Muse-Glimmer-1.5-30B-SCA-LoRA
+```
+
+Add `--dynamic-lora adapters/Muse-Glimmer-1.5-30B-SCA-LoRA --ablation-gate ablation/gate-v1/gate.safetensors` to the command above,
+or pick both on the launcher's **Dynamic LoRA** page. Leave `--lora`, `--ablate`, `--dynamic-ablation` and `--lossless` unset. The
+adapter is someone else's work: read its page and its licence.
+
 ## Limits
 
 - Audio is not supported, and neither are Infernix's loop adapters.
-- The gate for dynamic LoRA in the NVFP4 repository was made for that artifact. There is none for this one.
+- The gate for dynamic LoRA in the NVFP4 repository was made for that artifact. Use this repository's with this one.
 - `--lossless` is for text with `--kv-dtype bf16` and without the drafter, and is much slower.
 
 ## License and use
