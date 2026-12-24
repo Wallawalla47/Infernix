@@ -7,14 +7,17 @@
 // A scenario named here runs even where the record calls it absent: how an open defect is seen to fail.
 //
 // Everything runs on the reproducible route, where a request's tokens depend on nothing but the request; `reply`, `next_turn`,
-// `tool_hold` and `waiting` begin on the default one, where every family keeps replies.
+// `tool_hold`, `waiting`, `turn_start`, `turn_start_pass`, `turn_start_paused`, `hold_end`, `side_by_side` and `free_lane` run on
+// the default one, where every family keeps replies.
 
 #include "models/conformance/family_record.h"
 #include "models/conformance/memory.h"
 #include "models/conformance/paused.h"
 #include "models/conformance/reply.h"
 #include "models/conformance/requests.h"
+#include "models/conformance/side_by_side.h"
 #include "models/conformance/tool_hold.h"
+#include "models/conformance/turn_start.h"
 #include "models/conformance/waiting.h"
 #include "models/conformance/withdrawal.h"
 
@@ -36,7 +39,10 @@ struct Scenario {
 };
 constexpr Scenario kScenarios[] = {{"withdrawal", withdrawal}, {"requests", requests}, {"paused", paused}, {"paused_prompt", paused_prompt},
                                    {"memory", memory},         {"reply", reply},       {"next_turn", next_turn},
-                                   {"tool_hold", tool_hold},   {"waiting", waiting}};
+                                   {"tool_hold", tool_hold},   {"waiting", waiting},   {"paused_counts", paused_counts},
+                                   {"turn_start", turn_start}, {"turn_start_pass", turn_start_pass}, {"turn_start_paused", turn_start_paused},
+                                   {"hold_end", hold_end},     {"packed_rows", packed_rows},
+                                   {"side_by_side", side_by_side}, {"free_lane", free_lane}};
 
 } // namespace
 

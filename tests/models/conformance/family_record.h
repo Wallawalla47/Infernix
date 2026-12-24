@@ -58,7 +58,11 @@ struct FamilyRecord {
 inline constexpr Absence kQwen35Absent[] = {{"memory", "infernix_qwen3_5_memory_exhausted_real_test runs its steps"}};
 inline constexpr Absence kQwen4Absent[]  = {{"memory", "infernix_qwen4_memory_exhausted_real_test runs its steps"}};
 
-inline constexpr Absence kInklingAbsent[] = {{"waiting", "its Program does not load a waiting request's blocks ahead of its lane"}};
+inline constexpr Absence kInklingAbsent[] = {{"waiting", "its Program does not load a waiting request's blocks ahead of its lane"},
+                                             {"packed_rows", "it reads the lanes' flags before every publication, with no seam for a planted one"}};
+inline constexpr Absence kNanoAbsent[]    = {{"packed_rows", "it reads the lane's flag at every release, with no seam for a planted one"},
+                                             {"side_by_side", "the first prompt is done before the second has waited for its snapshot, so nothing is computed twice"}};
+inline constexpr Absence kMuseAbsent[]    = {{"packed_rows", "it reads the lane's flag at every release, with no seam for a planted one"}};
 
 inline constexpr FamilyRecord kFamilies[] = {
     {.name = "qwen3_5", .artifact_variable = "INFERNIX_TEST_ARTIFACT", .pause_is_fast_path = true, .absent = kQwen35Absent},
@@ -79,11 +83,13 @@ inline constexpr FamilyRecord kFamilies[] = {
      .artifact_variable = "INFERNIX_TEST_MISTRAL5_FULL",
      .kv                = KvCacheStorage::BFloat16,
      .always_reasons    = true,
-     .host_counts       = HostCounts::Rebuilds},
+     .host_counts       = HostCounts::Rebuilds,
+     .absent            = kNanoAbsent},
     {.name              = "muse_glimmer",
      .artifact_variable = "INFERNIX_TEST_MUSE_TARGET_ARTIFACT",
      .replies_exact     = true,
-     .host_counts       = HostCounts::EveryDraw},
+     .host_counts       = HostCounts::EveryDraw,
+     .absent            = kMuseAbsent},
 };
 
 inline constexpr std::uint32_t kContext = 8192;

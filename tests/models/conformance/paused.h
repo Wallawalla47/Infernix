@@ -10,6 +10,8 @@
 //                  gets there only by timing). First without a failure: its reply is its cache-off run's and its entries serve
 //                  its prompt again. The pause comes after the prompt's first snapshot, which the ladder puts 4,096 tokens before
 //                  its end: a family that takes none at a pause (Muse Glimmer) has nothing in the cache to find before it.
+//   paused_counts  what a request paused inside its reply reports: when its client leaves while it waits, the times it had run;
+//                  when it is restored and completes, the prompt tokens it made reusable, as a request that was not paused does.
 
 #include "models/conformance/family_record.h"
 #include "models/conformance/withdrawal.h"
@@ -94,6 +96,44 @@ inline int paused(const FamilyRecord& family, const char* artifact) {
     failures += check(again.blocks != 0 && again.tokens == generate(engine, kept.prompt, 16, false).tokens,
                       "the other request's entries serve its prompt, which equals its cache-off run (reused " + std::to_string(again.reused) +
                           ", cached blocks " + std::to_string(again.blocks) + ")");
+    return failures;
+}
+
+inline int paused_counts(const FamilyRecord& family, const char* artifact) {
+    Engine engine = paused_engine(family, artifact, 4096);
+    int failures  = 0;
+    const auto alone = generate(engine, prompt(engine, 1500, 60000), 700, true).created;
+    for (const bool leaves : {true, false}) {
+        std::array<GenerationHandle, 2> handles;
+        std::array<std::atomic<bool>, 2> paused{};
+        for (std::size_t i = 0; i < handles.size(); ++i) {
+            GenerationObservationOptions observation;
+            observation.scheduling = [&, i](const GenerationSchedulingObservation& at) {
+                if (at.transition == GenerationSchedulingTransition::Paused) { paused[i] = true; }
+            };
+            const Tokens p = prompt(engine, 1500, 61000 + static_cast<int>(i) * 100 + (leaves ? 0 : 1000));
+            handles[i]     = engine.submit(engine.prepare_tokens(p), greedy(1200, true), OutputConsumerMode::Aggregate, observation);
+        }
+        std::array<GenerationResult, 2> results;
+        const auto wait = [&](std::size_t i) {
+            results[i] = handles[i].wait(nullptr, CancellationView([&, i] { return leaves && paused[i].load(); }));
+        };
+        std::thread other(wait, 1);
+        wait(0);
+        other.join();
+        const std::size_t at = paused[0] ? 0 : 1;
+        failures += check(paused[at], "one request was paused");
+        if (leaves) {
+            const GenerationTimings& times = results[at].timings;
+            failures += check(results[at].finish_reason == FinishReason::Cancelled && times.prefill_seconds > 0.0 && times.decode_seconds > 0.0,
+                              "cancelled while it was paused, it reports the times it had run (" + std::to_string(times.prefill_seconds) + " s of prompt, " +
+                                  std::to_string(times.decode_seconds) + " s of decoding)");
+        } else {
+            const auto created = results[at].cache_created_prompt_tokens;
+            failures += check(created == alone, "completed after a pause, it reports the prompt tokens it made reusable (" +
+                                                    std::to_string(created.value_or(0)) + ", " + std::to_string(alone.value_or(0)) + " without a pause)");
+        }
+    }
     return failures;
 }
 
