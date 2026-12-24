@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace infernix::artifact {
@@ -29,15 +31,43 @@ struct PeftLoraModule {
     float scale         = 0; // alpha / rank, or alpha / sqrt(rank) with rsLoRA (PEFT's `scaling`)
 };
 
+// The two factors of a module that PeftLoraModule does not describe (a mixture's routed experts: PeftExperts, artifact/peft_experts.h).
+struct PeftFactorPair {
+    std::string module; // the path without PEFT's prefix, up to ".lora_A.weight"
+    std::string a_tensor, b_tensor;
+};
+
+// An adapted token embedding: row t becomes W[t] + scale * B A[:, t], with A [rank, vocabulary] and B [width, rank].
+struct PeftEmbedding {
+    std::string module, a_tensor, b_tensor;
+    std::uint32_t rank       = 0;
+    std::uint64_t vocabulary = 0, width = 0;
+    float scale = 0;
+};
+
+// A module's weight that the adapter replaces whole (modules_to_save): `tensor` [out, in].
+struct PeftWholeWeight {
+    std::string module, tensor;
+    std::uint64_t in = 0, out = 0;
+};
+
+// The parts beyond plain LoRA on projections that a model takes. A part it does not take is refused by name.
+struct PeftParts {
+    bool experts   = false; // routed experts: target_parameters, one module an expert, stacked factors
+    bool embedding = false; // lora_embedding_A / lora_embedding_B
+    bool whole     = false; // modules_to_save: PeftWholeWeight, for the model to check
+};
+
 // A PEFT LoRA adapter as Hugging Face stores it: `adapter_model.safetensors` with `adapter_config.json` beside it.
 // The constructor validates the configuration and pairs the tensors; it refuses every feature that is not plain LoRA
 // on linear weights (DoRA, LoRA biases, modules_to_save, trainable tokens, layer replication, fan_in_fan_out,
-// aLoRA, QALoRA, target_parameters, ...) and every tensor it cannot place, naming it. Tensor data is read on request.
+// aLoRA, QALoRA, ...) and every tensor it cannot place, naming it; and the parts of `parts` that the model does not take. Tensor data is read
+// on request.
 class PeftLoraAdapter {
 public:
     // `path`: the adapter's directory, or its .safetensors file (adapter_config.json must lie beside it). A GGUF
     // adapter (llama.cpp's export) is refused by name.
-    explicit PeftLoraAdapter(const std::filesystem::path& path);
+    explicit PeftLoraAdapter(const std::filesystem::path& path, const PeftParts& parts = {});
     ~PeftLoraAdapter();
     PeftLoraAdapter(const PeftLoraAdapter&)            = delete;
     PeftLoraAdapter& operator=(const PeftLoraAdapter&) = delete;
@@ -49,6 +79,13 @@ public:
     [[nodiscard]] const std::string& config_text() const noexcept { return config_text_; }
     [[nodiscard]] const SafetensorsFile& file() const noexcept { return *file_; }
     [[nodiscard]] const std::vector<PeftLoraModule>& modules() const noexcept { return modules_; }
+    // With PeftParts: the routed experts' factor pairs in path order, the adapted embedding, the replaced weights.
+    [[nodiscard]] const std::vector<PeftFactorPair>& expert_pairs() const noexcept { return expert_pairs_; }
+    [[nodiscard]] const std::optional<PeftEmbedding>& embedding() const noexcept { return embedding_; }
+    [[nodiscard]] const std::vector<PeftWholeWeight>& whole_weights() const noexcept { return whole_; }
+    // The configured alpha of the module at `path` and its scale at `rank`: alpha / rank, or alpha / sqrt(rank) with rsLoRA. Refuses a rank that the
+    // configuration contradicts, and a scale FP32 cannot hold.
+    [[nodiscard]] std::pair<double, float> scaling(const std::string& path, std::uint64_t rank) const;
     [[nodiscard]] const std::string& base_model() const noexcept { return base_model_; }
     [[nodiscard]] const std::string& peft_version() const noexcept { return peft_version_; }
     [[nodiscard]] bool rslora() const noexcept { return rslora_; }
@@ -56,9 +93,10 @@ public:
     // prefix cache's fingerprint as the artifact's do.
     [[nodiscard]] std::uint64_t weights_bytes() const noexcept;
     [[nodiscard]] std::int64_t weights_mtime() const noexcept { return weights_mtime_; }
-    // The sum of every module's A and B elements.
+    // The sum of the A and B elements of the modules, the expert pairs and the embedding.
     [[nodiscard]] std::uint64_t parameter_count() const noexcept;
     // The stored element type of the factors ("F32", "BF16" or "F16"; one type for every factor).
+    // The factors' stored type, or each of them ("BF16 and F32").
     [[nodiscard]] const std::string& dtype() const noexcept { return dtype_; }
 
 private:
@@ -66,6 +104,14 @@ private:
     std::string config_text_;
     std::unique_ptr<SafetensorsFile> file_;
     std::vector<PeftLoraModule> modules_;
+    std::vector<PeftFactorPair> expert_pairs_;
+    std::optional<PeftEmbedding> embedding_;
+    std::vector<PeftWholeWeight> whole_;
+    // rank_pattern's and alpha_pattern's keys in file order, and the defaults.
+    std::vector<std::pair<std::string, std::uint64_t>> rank_pattern_;
+    std::vector<std::pair<std::string, double>> alpha_pattern_;
+    std::uint64_t default_rank_ = 8;
+    double default_alpha_       = 8.0;
     std::string base_model_, peft_version_, dtype_;
     bool rslora_                = false;
     std::int64_t weights_mtime_ = 0;

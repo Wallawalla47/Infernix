@@ -10,9 +10,11 @@
 #include <limits>
 #include <map>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 
 namespace infernix::artifact {
 namespace {
@@ -24,6 +26,9 @@ using ConfigJson = nlohmann::ordered_json;
 constexpr std::string_view kPrefix  = "base_model.model.";
 constexpr std::string_view kASuffix = ".lora_A.weight";
 constexpr std::string_view kBSuffix = ".lora_B.weight";
+constexpr std::string_view kEmbeddingA = ".lora_embedding_A";
+constexpr std::string_view kEmbeddingB = ".lora_embedding_B";
+constexpr std::string_view kWeight     = ".weight";
 
 bool ends_with(std::string_view text, std::string_view suffix) {
     return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
@@ -47,9 +52,9 @@ bool feature_set(const ConfigJson& config, const char* key) {
 
 // PEFT's pattern lookup (peft.utils.other.get_pattern_key): the first key of rank_pattern / alpha_pattern that matches
 // the module path as `(.*\.)?(key)$`. `adapter` names the adapter in a refusal.
-const ConfigJson* pattern_value(const ConfigJson& patterns, const std::string& module, const std::string& adapter) {
-    if (!patterns.is_object()) { return nullptr; }
-    for (const auto& [key, value] : patterns.items()) {
+template <typename T>
+const T* pattern_value(const std::vector<std::pair<std::string, T>>& patterns, const std::string& module, const std::string& adapter) {
+    for (const auto& [key, value] : patterns) {
         try {
             if (std::regex_match(module, std::regex("(.*\\.)?(" + key + ")"))) { return &value; }
         } catch (const std::regex_error&) {
@@ -60,9 +65,18 @@ const ConfigJson* pattern_value(const ConfigJson& patterns, const std::string& m
     return nullptr;
 }
 
+// A routed expert's path: "...experts", "...experts.base_layer", "...experts.7.down_proj" or "...experts.w2"; not a shared expert's.
+bool expert_path(std::string_view module) {
+    for (std::size_t at = 0; (at = module.find("experts", at)) != std::string_view::npos; at += 7) {
+        const bool starts = at == 0 || module[at - 1] == '.', ends = at + 7 == module.size() || module[at + 7] == '.';
+        if (starts && ends) { return true; }
+    }
+    return false;
+}
+
 } // namespace
 
-PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
+PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path, const PeftParts& parts) {
     std::filesystem::path weights;
     const std::string extension = lower(path.extension().string());
     if (extension == ".gguf") {
@@ -156,6 +170,8 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
              Feature{"use_bdlora", "is a BD-LoRA adapter (use_bdlora is set)"},
              Feature{"megatron_config", "keeps Megatron's parallel layers (megatron_config is set)"},
          }) {
+        const std::string_view key = feature.key;
+        if ((key == "target_parameters" && parts.experts) || (key == "modules_to_save" && parts.whole)) { continue; } // the tensors say which
         if (feature_set(config, feature.key)) { refuse(feature.what); }
     }
     // A variant's own configuration (arrow, KaSA, VeLoRA, MonteCLoRA, ...) may change the computation; only the
@@ -198,14 +214,14 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
               config.at("use_rslora").get<bool>();
     base_model_   = text("base_model_name_or_path");
     peft_version_ = text("peft_version");
-    const double default_alpha = config.contains("lora_alpha") ? config.at("lora_alpha").get<double>() : 8.0;
-    const std::uint64_t default_rank = config.contains("r") ? config.at("r").get<std::uint64_t>() : 8;
-    const ConfigJson rank_pattern  = config.contains("rank_pattern") && config.at("rank_pattern").is_object()
-                                   ? config.at("rank_pattern")
-                                   : ConfigJson::object();
-    const ConfigJson alpha_pattern = config.contains("alpha_pattern") && config.at("alpha_pattern").is_object()
-                                   ? config.at("alpha_pattern")
-                                   : ConfigJson::object();
+    if (config.contains("lora_alpha")) { default_alpha_ = config.at("lora_alpha").get<double>(); }
+    if (config.contains("r")) { default_rank_ = config.at("r").get<std::uint64_t>(); }
+    if (config.contains("rank_pattern") && config.at("rank_pattern").is_object()) {
+        for (const auto& [key, value] : config.at("rank_pattern").items()) { rank_pattern_.emplace_back(key, value.get<std::uint64_t>()); }
+    }
+    if (config.contains("alpha_pattern") && config.at("alpha_pattern").is_object()) {
+        for (const auto& [key, value] : config.at("alpha_pattern").items()) { alpha_pattern_.emplace_back(key, value.get<double>()); }
+    }
 
     file_ = std::make_unique<SafetensorsFile>(weights);
     {
@@ -214,6 +230,9 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
     }
     // Pair every lora_A with its lora_B; any other tensor is a feature this route does not apply.
     std::map<std::string, std::pair<std::string, std::string>> pairs; // module -> (A, B)
+    std::map<std::string, std::pair<std::string, std::string>> embeddings;
+    std::set<std::string> dtypes;
+    const std::string where = "LoRA adapter " + weights.string() + " is refused: ";
     for (const auto& [name, tensor] : file_->tensors()) {
         std::string_view view = name;
         if (view.substr(0, kPrefix.size()) != kPrefix) {
@@ -225,6 +244,17 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
             pairs[std::string(view.substr(0, view.size() - kASuffix.size()))].first = name;
         } else if (ends_with(view, kBSuffix)) {
             pairs[std::string(view.substr(0, view.size() - kBSuffix.size()))].second = name;
+        } else if (parts.embedding && ends_with(view, kEmbeddingA)) {
+            embeddings[std::string(view.substr(0, view.size() - kEmbeddingA.size()))].first = name;
+        } else if (parts.embedding && ends_with(view, kEmbeddingB)) {
+            embeddings[std::string(view.substr(0, view.size() - kEmbeddingB.size()))].second = name;
+        } else if (parts.whole && ends_with(view, kWeight) && view.find("lora_") == std::string_view::npos && tensor.shape.size() == 2 &&
+                   (tensor.dtype == "F32" || tensor.dtype == "BF16" || tensor.dtype == "F16")) {
+            std::string module(view.substr(0, view.size() - kWeight.size()));
+            // PEFT keeps a saved module under "<module>.modules_to_save" in older files.
+            if (constexpr std::string_view kSaved = ".modules_to_save"; ends_with(module, kSaved)) { module.resize(module.size() - kSaved.size()); }
+            whole_.push_back({std::move(module), name, tensor.shape[1], tensor.shape[0]});
+            continue;
         } else {
             throw ArtifactError("LoRA adapter " + weights.string() + " is refused: it holds tensor '" + name +
                                 "', which is not a lora_A or lora_B factor. Infernix applies plain LoRA only, without "
@@ -235,24 +265,33 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
                                 tensor.dtype + "; Infernix reads LoRA factors stored as F32, BF16 or F16 (not "
                                 "quantized ones)");
         }
-        if (dtype_.empty()) {
-            dtype_ = tensor.dtype;
-        } else if (dtype_ != tensor.dtype) {
-            throw ArtifactError("LoRA adapter " + weights.string() + " is refused: its factors mix " + dtype_ +
-                                " and " + tensor.dtype + "; Infernix reads an adapter whose factors share one type");
-        }
-        if (tensor.shape.size() != 2) {
+        dtypes.insert(tensor.dtype);
+        if (tensor.shape.size() != 2 && !(parts.experts && tensor.shape.size() == 3 && expert_path(view))) {
             throw ArtifactError("LoRA adapter " + weights.string() + " is refused: tensor '" + name +
                                 "' is not two-dimensional, as a LoRA factor is");
         }
     }
-    if (pairs.empty()) {
+    for (const std::string& type : dtypes) { dtype_ += (dtype_.empty() ? "" : " and ") + type; }
+    for (const auto& [module, names] : embeddings) {
+        if (names.first.empty() || names.second.empty()) { throw ArtifactError(where + "embedding '" + module + "' lacks one of its two factors"); }
+        const SafetensorsTensor &a = file_->tensor(names.first), &b = file_->tensor(names.second);
+        if (embedding_) { throw ArtifactError(where + "it adapts two embeddings, '" + embedding_->module + "' and '" + module + "'"); }
+        if (a.shape[0] != b.shape[1] || a.shape[0] == 0 || a.shape[0] > std::numeric_limits<std::uint32_t>::max()) {
+            throw ArtifactError(where + "the ranks of embedding '" + module + "' differ between its factors");
+        }
+        embedding_ = PeftEmbedding{module, names.first, names.second, static_cast<std::uint32_t>(a.shape[0]), a.shape[1], b.shape[0], scaling(module, a.shape[0]).second};
+    }
+    if (pairs.empty() && !embedding_) {
         throw ArtifactError("LoRA adapter " + weights.string() + " is refused: it holds no LoRA factors");
     }
     for (const auto& [module, names] : pairs) {
         if (names.first.empty() || names.second.empty()) {
             throw ArtifactError("LoRA adapter " + weights.string() + " is refused: module '" + module +
                                 "' lacks its " + (names.first.empty() ? "lora_A" : "lora_B") + " factor");
+        }
+        if (parts.experts && expert_path(module)) {
+            expert_pairs_.push_back({module, names.first, names.second});
+            continue;
         }
         const SafetensorsTensor& a = file_->tensor(names.first);
         const SafetensorsTensor& b = file_->tensor(names.second);
@@ -273,35 +312,35 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
         m.rank     = static_cast<std::uint32_t>(a.shape[0]);
         m.in       = a.shape[1];
         m.out      = b.shape[0];
-        // PEFT's per-module rank and alpha: the pattern's when one matches the module path, else r and lora_alpha.
-        const ConfigJson* rank_value  = pattern_value(rank_pattern, module, config_path_.parent_path().string());
-        const ConfigJson* alpha_value = pattern_value(alpha_pattern, module, config_path_.parent_path().string());
-        const std::uint64_t rank = rank_value != nullptr ? rank_value->get<std::uint64_t>() : default_rank;
-        if (rank != m.rank) {
-            throw ArtifactError("LoRA adapter " + weights.string() + " is refused: adapter_config.json gives module '" +
-                                module + "' rank " + std::to_string(rank) + ", but its factors have rank " +
-                                std::to_string(m.rank));
-        }
-        const double alpha = alpha_value != nullptr ? alpha_value->get<double>() : default_alpha;
-        m.alpha            = alpha;
-        // PEFT computes the scaling in Python floats (doubles, from the configured alpha) and multiplies by it in the
-        // factors' dtype.
-        const double scale = rslora_ ? alpha / std::sqrt(static_cast<double>(m.rank))
-                                     : alpha / static_cast<double>(m.rank);
-        // The kernels take the scale as FP32. One FP32 cannot hold (an infinite alpha, a quotient past FLT_MAX, or a
-        // nonzero alpha whose scale rounds to zero, in the division or the conversion) is refused, never clipped: the
-        // module would add an infinite or no update.
-        if (!std::isfinite(scale) || std::fabs(scale) > static_cast<double>(std::numeric_limits<float>::max()) ||
-            (alpha != 0.0 && static_cast<float>(scale) == 0.0F)) {
-            std::ostringstream figures;
-            figures << "alpha " << alpha << " over " << (rslora_ ? "sqrt(rank) " : "rank ") << m.rank << " gives scale "
-                    << scale;
-            throw ArtifactError("LoRA adapter " + weights.string() + " is refused: module '" + module + "': " +
-                                figures.str() + ", which FP32 cannot hold");
-        }
-        m.scale = static_cast<float>(scale);
+        std::tie(m.alpha, m.scale) = scaling(module, m.rank);
         modules_.push_back(std::move(m));
     }
+}
+
+std::pair<double, float> PeftLoraAdapter::scaling(const std::string& path, std::uint64_t factors) const {
+    // PEFT's per-module rank and alpha: the pattern's when one matches the module path, else r and lora_alpha.
+    const std::string source         = config_path_.parent_path().string(), refused = "LoRA adapter " + file_->path().string() + " is refused: ";
+    const std::uint64_t* rank_value  = pattern_value(rank_pattern_, path, source);
+    const double* alpha_value        = pattern_value(alpha_pattern_, path, source);
+    const std::uint64_t rank         = rank_value != nullptr ? *rank_value : default_rank_;
+    if (rank != factors) {
+        throw ArtifactError(refused + "adapter_config.json gives module '" + path + "' rank " + std::to_string(rank) + ", but its factors have rank " +
+                            std::to_string(factors));
+    }
+    const double alpha = alpha_value != nullptr ? *alpha_value : default_alpha_;
+    // PEFT computes the scaling in Python floats (doubles, from the configured alpha) and multiplies by it in the
+    // factors' dtype.
+    const double scale = rslora_ ? alpha / std::sqrt(static_cast<double>(rank)) : alpha / static_cast<double>(rank);
+    // The kernels take the scale as FP32. One FP32 cannot hold (an infinite alpha, a quotient past FLT_MAX, or a
+    // nonzero alpha whose scale rounds to zero, in the division or the conversion) is refused, never clipped: the
+    // module would add an infinite or no update.
+    if (!std::isfinite(scale) || std::fabs(scale) > static_cast<double>(std::numeric_limits<float>::max()) ||
+        (alpha != 0.0 && static_cast<float>(scale) == 0.0F)) {
+        std::ostringstream figures;
+        figures << "alpha " << alpha << " over " << (rslora_ ? "sqrt(rank) " : "rank ") << rank << " gives scale " << scale;
+        throw ArtifactError(refused + "module '" + path + "': " + figures.str() + ", which FP32 cannot hold");
+    }
+    return {alpha, static_cast<float>(scale)};
 }
 
 std::uint16_t peft_factor_to_bf16(float value) {
@@ -326,6 +365,8 @@ std::uint64_t PeftLoraAdapter::weights_bytes() const noexcept { return file_->fi
 std::uint64_t PeftLoraAdapter::parameter_count() const noexcept {
     std::uint64_t count = 0;
     for (const auto& m : modules_) { count += m.rank * (m.in + m.out); }
+    for (const auto& pair : expert_pairs_) { count += file_->tensor(pair.a_tensor).elements() + file_->tensor(pair.b_tensor).elements(); }
+    if (embedding_) { count += embedding_->rank * (embedding_->vocabulary + embedding_->width); }
     return count;
 }
 

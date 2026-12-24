@@ -96,6 +96,24 @@ const PeftLoraModule& module_named(const PeftLoraAdapter& adapter, const std::st
     throw std::runtime_error("module " + name + " missing");
 }
 
+// Each factor is read by its own type.
+void mixed_types() {
+    Dir dir("mixed_types");
+    auto tensors     = factors("BF16");
+    tensors[2].dtype = "F32";
+    tensors[3].dtype = "F16";
+    write_safetensors(dir.path / "adapter_model.safetensors", tensors);
+    write_json(dir.path / "adapter_config.json", config());
+    const PeftLoraAdapter adapter(dir.path);
+    require(adapter.dtype() == "BF16 and F16 and F32", "the types named: " + adapter.dtype());
+    const auto& down = module_named(adapter, kDown);
+    const Dir plain("mixed_types_plain");
+    write_safetensors(plain.path / "adapter_model.safetensors", factors("F32"));
+    write_json(plain.path / "adapter_config.json", config());
+    const PeftLoraAdapter whole(plain.path);
+    require(adapter.file().read_f32(down.a_tensor) == whole.file().read_f32(down.a_tensor), "an F32 factor beside BF16 ones keeps its values");
+}
+
 void valid_adapters() {
     for (const std::string dtype : {"F32", "BF16", "F16"}) {
         Dir dir("valid_" + dtype);
@@ -272,12 +290,6 @@ void refusals() {
         with_tensors("lone lora_A", t, "lacks its lora_B");
     }
     {
-        auto t     = factors("BF16");
-        t[2].dtype = "F32";
-        t[3].dtype = "F32";
-        with_tensors("mixed dtypes", t, "mix");
-    }
-    {
         auto t = factors("BF16");
         t.push_back({"model.embed_tokens.weight", "BF16", {4, 4}, pattern(16, 6)});
         with_tensors("foreign tensor", t, "not a PEFT adapter's");
@@ -422,6 +434,7 @@ int main() {
         bf16_overflow_factors();
         nonfinite_factors();
         valid_adapters();
+        mixed_types();
         null_strings();
         refusals();
         safetensors_validation();

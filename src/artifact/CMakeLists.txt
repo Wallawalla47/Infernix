@@ -8,6 +8,7 @@ add_library(infernix_artifact STATIC
   materializer.cpp
   views.cpp
   safetensors.cpp
+  peft_experts.cpp
   peft_lora.cpp
   ablate_sidecar.cpp
 )

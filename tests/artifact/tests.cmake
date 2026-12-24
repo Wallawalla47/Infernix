@@ -6,6 +6,20 @@ infernix_add_test(infernix_artifact_peft_lora_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peft_lora.cpp"
   LIBRARIES infernix_artifact)
 
+infernix_add_test(infernix_artifact_peft_experts_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peft_experts.cpp"
+  LIBRARIES infernix_artifact)
+# --lora on the output head and the token embedding: an adapter's file against FP64 products on the device.
+infernix_add_test(infernix_token_lora_test GPU
+  SOURCES "${PROJECT_SOURCE_DIR}/tests/models/test_token_lora.cpp"
+  LIBRARIES infernix_model_loading infernix_ops infernix_core infernix::json)
+set_tests_properties(infernix_token_lora_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# A mixture's parts of an adapter as the engine lays them out (models/expert_lora_bank.h, models/moe_lora.h).
+infernix_add_test(infernix_expert_lora_bank_test CPU
+  SOURCES "${PROJECT_SOURCE_DIR}/tests/models/test_expert_lora_bank.cpp"
+  LIBRARIES infernix_model_loading infernix::json)
+
 # The ablation sidecar reader (--ablate, docs/ablate.md) on synthetic sidecars: every refusal names its cause.
 infernix_add_test(infernix_artifact_ablate_sidecar_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ablate_sidecar.cpp"
