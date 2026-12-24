@@ -62,7 +62,7 @@ struct Q8GdnSplitKConvEpilogue {
 // The tile's plain store, its dependents free to start once the grid is resident: the recurrence reads its state, which this kernel does not
 // write, before it waits.
 struct AheadIdentityEpilogue : LinearIdentityEpilogue {
-    static constexpr bool kTriggersEarly = true;
+    using TriggersEarly = void;
 };
 
 // Nine to sixteen columns: the default schedule's eight K slices by four warps, each of which keeps two sums and takes its K blocks for

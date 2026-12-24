@@ -38,13 +38,6 @@ struct Tile {
     __device__ int id(int i) const { return first + i; }
 };
 
-struct Lists {
-    const Winner* winners;
-
-    __device__ unsigned score(int i) const { return winners[i].score; }
-    __device__ int id(int i) const { return winners[i].id; }
-};
-
 // Lists whose scores were read into shared memory; only a selected winner's id is read again.
 struct StagedLists {
     const unsigned* scores;

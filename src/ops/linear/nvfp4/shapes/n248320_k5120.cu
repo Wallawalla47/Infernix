@@ -69,8 +69,6 @@ void launch_a16(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stre
 struct LogitTermsEpilogue {
     const float* inverse;
 
-    __device__ __forceinline__ float apply(int, int token, float value) const { return __fmul_rn(value, inverse[token]); }
-
     template <class S, bool Full, class Output>
     __device__ __forceinline__ void finish_tile(Output output, unsigned char*, float (&acc)[S::kMmaTokens][S::kMmaRows][4], int row_begin, int token_begin,
                                                 int rows, int token_end) const {

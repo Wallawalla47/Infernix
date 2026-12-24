@@ -53,13 +53,13 @@ struct Q8SlicedKPrefetch<Epilogue, std::void_t<typename Epilogue::Prefetched>> :
     using type = typename Epilogue::Prefetched;
 };
 
-// An epilogue whose dependents may start as soon as the grid is resident (kTriggersEarly): for a successor that fetches weights of its own
+// An epilogue whose dependents may start as soon as the grid is resident (a TriggersEarly type): for a successor that fetches weights of its own
 // into the SMs this grid leaves free, where the grid's are in L2 or on their way.
 template <class Epilogue, class = void>
 struct Q8SlicedKEarlyTrigger : std::false_type {};
 
 template <class Epilogue>
-struct Q8SlicedKEarlyTrigger<Epilogue, std::enable_if_t<Epilogue::kTriggersEarly>> : std::true_type {};
+struct Q8SlicedKEarlyTrigger<Epilogue, std::void_t<typename Epilogue::TriggersEarly>> : std::true_type {};
 
 struct Q8SlicedKIdentityRows {
     static constexpr int kOutputRowsPerCta = 16;
