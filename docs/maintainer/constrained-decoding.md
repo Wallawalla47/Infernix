@@ -618,7 +618,8 @@ answer(C) is `<|message_model|><|content_text|>` C `<|end_message|>`; text is a 
 (text, tool_error, invoke_tool_text) and free text; calls is one call block, then more when parallel. A call block
 is `<|message_model|>` the tool's name (optional, as the chat template writes it) `<|content_invoke_tool_json|>`
 `{"name": NAME, "args": ARGS}` `<|end_message|>`, one alternative per callable tool, ARGS the tool's schema when
-it is strict (its root must be an object) or any object; the call JSON, like a JSON answer, takes whitespace in
+it is strict (its root must be an object, whose properties are put in the order of their names, the template's `dictsort`, so
+that the next prompt repeats the call) or any object; the call JSON, like a JSON answer, takes whitespace in
 runs of at most 32. Under `required` or a named choice a supplied JSON answer schema is still built and checked
 (its masks unused), so its errors are the submit's, as with Qwen. The tool policy is selected as §4.3's
 (`select_tool_policy`), and the frontend's refusals are the Qwen ones (custom stops, raw output, preserved special

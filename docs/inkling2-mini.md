@@ -565,7 +565,8 @@ declared with `strict: true`, `parallel_tool_calls: false`, and the protection o
   turn end inside a thinking block, whatever `--end-in-thinking` says.
 - A tool call is the block the chat template writes, `<|message_model|>NAME<|content_invoke_tool_json|>` and
   `{"name": "NAME", "args": {...}}`: the name must be a callable tool's, and the arguments an object (a strict tool's
-  must satisfy its schema, whose root must be an object). An `auto` choice lets the model think and answer in text before
+  must satisfy its schema, whose root must be an object, and come in the order of their names, as the template writes a
+  call back in the next prompt). An `auto` choice lets the model think and answer in text before
   its calls; `required` and named choices allow thinking, then calls; `none` allows no call.
 - A JSON answer and the call JSON take whitespace in runs of at most 32 characters. A JSON answer beside callable
   tools (`auto`) is either the answer or the calls.

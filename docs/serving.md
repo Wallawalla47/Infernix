@@ -1007,7 +1007,8 @@ control argument-value validation. Tool markers inside JSON strings remain ordin
 A function's `strict:true` also constrains its argument values against its schema. Its parameter
 root must reduce to a `type:"object"` schema with `additionalProperties:false`, including supported
 `allOf` and local-reference combinations.
-Properties are emitted in declaration order; optional properties may be omitted. Root
+Properties are emitted in declaration order (on Inkling 2 in the order of their names, as its template
+writes a call back); optional properties may be omitted. Root
 const/enum/unions are not supported. Values use the supported JSON Schema subset described above.
 Top-level pure string parameters use raw text and preserve whitespace. A nullable string (a type list
 of `string` and `null`, an `enum` or `const` of strings and `null`, or an `anyOf`/`oneOf` of such

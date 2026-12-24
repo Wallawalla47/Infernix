@@ -11,7 +11,9 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <map>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace infernix::models::inkling2 {
@@ -19,11 +21,22 @@ namespace {
 
 using Json = nlohmann::ordered_json;
 
-// A call's JSON: {"name": NAME, "args": ARGS}, ARGS the strict tool's schema (its root an object) or any object.
+// A call's JSON: {"name": NAME, "args": ARGS}, ARGS the strict tool's schema (its root an object) or any object. A schema's arguments are
+// generated in its order, so its own ones are put in the order the chat template writes a call back in, by name (dictsort,
+// case-sensitive; what lies inside a value keeps its order there): the next prompt then repeats the call.
 xgrammar::Grammar call_json(const DeclaredTool& tool) {
     return tool_grammar(tool.name, tool.declaration_index, [&](const std::string& pointer) {
         Json args = Json{{"type", "object"}};
-        if (tool.strict) { args = Json::parse(strict_tool_schema(tool.name, tool.parameters, pointer)); }
+        if (tool.strict) {
+            args = Json::parse(strict_tool_schema(tool.name, tool.parameters, pointer));
+            if (const auto declared = args.find("properties"); declared != args.end()) {
+                std::map<std::string, Json> by_name;
+                for (const auto& [name, schema] : declared->items()) { by_name.emplace(name, schema); }
+                Json sorted = Json::object();
+                for (auto& [name, schema] : by_name) { sorted[name] = std::move(schema); }
+                *declared = std::move(sorted);
+            }
+        }
         Json properties     = Json::object();
         properties["name"]  = Json{{"const", tool.name}};
         properties["args"]  = std::move(args);

@@ -8,8 +8,9 @@
 //    schema's shape), a required choice calls, none never does, parallel false calls once.
 // 2. The framing: a walk's first mask admits only <|message_model|>; a token outside a mask is refused (the request's
 //    error) and the session goes on from its committed state; a thinking budget's control is accepted.
-// 3. Refusals: custom stops, raw output, a regex answer beside tools, a named choice of an undeclared tool.
-// 4. Mask cost, printed (not asserted): microseconds a mask by its legal-token count (free text, a JSON string,
+// 3. A strict call as the chat template writes it back in the next prompt is one the masks admit.
+// 4. Refusals: custom stops, raw output, a regex answer beside tools, a named choice of an undeclared tool.
+// 5. Mask cost, printed (not asserted): microseconds a mask by its legal-token count (free text, a JSON string,
 //    structure), and the first mask's wait for the compile beside the prefill.
 //
 //   INFERNIX_TEST_INKLING_TOKENIZER_DIR  tokenizer.json, tokenizer_config.json and generation_config.json
@@ -533,7 +534,32 @@ int main() {
             std::cout << "redefined tool: " << ended << " of 8 walks ended, every call names it\n";
         }
 
-        // 3. Refusals.
+        // 3. The next prompt repeats a strict call, whose arguments the template sorts by name.
+        {
+            infernix::PromptInput input      = question({kSearchStrict});
+            const ink::PreparedPrompt prompt = frontend.prepare(input);
+            input.messages.push_back({.role       = infernix::ChatRole::Assistant,
+                                      .tool_calls = {{"c1", "search", R"({"q":"rain in Oslo","limit":5})"}}});
+            input.messages.push_back({.role = infernix::ChatRole::Tool, .parts = {{.text = "Wet."}}, .tool_call_id = "c1"});
+            const ink::PreparedPrompt next = frontend.prepare(input);
+            const auto before = prompt.token_ids(), after = next.token_ids();
+            check(before.size() < after.size() && std::equal(before.begin(), before.end(), after.begin()), "the next prompt continues the first");
+            ink::OutputSession session = frontend.make_output_session(prompt, {}, {}, {}, {}, basic(ToolChoiceMode::Required));
+            std::vector<std::uint32_t> mask(c.words);
+            std::size_t at = before.size();
+            for (bool ended = false; !ended && at < after.size(); ++at) {
+                (void)session.grammar_masks({}, mask, {});
+                if (!allowed(mask, after[at])) { break; }
+                ended = session.preview_model(after.subspan(at, 1), 4096, FinishReason::OutputLimit).finish_reason == FinishReason::StopToken;
+                (void)session.commit_preview();
+            }
+            check(at > before.size() && after[at - 1] == c.stop,
+                  "the masks refuse the call as the next prompt writes it, at " + frontend.detokenize_bytes(after.subspan(before.size(), at - before.size())));
+            const auto calls = session.take_tool_calls();
+            check(calls.size() == 1 && calls.front().arguments_json == R"({"limit":5,"q":"rain in Oslo"})", "the repeated call");
+        }
+
+        // 4. Refusals.
         {
             const ink::PreparedPrompt plain = frontend.prepare(question());
             const ink::PreparedPrompt tools = frontend.prepare(question({kWeather}));
@@ -576,7 +602,7 @@ int main() {
                   "a GBNF that names a marker is refused");
         }
 
-        // 4. Mask cost.
+        // 5. Mask cost.
         for (auto& [kind, values] : c.costs.us) {
             std::sort(values.begin(), values.end());
             double sum = 0;

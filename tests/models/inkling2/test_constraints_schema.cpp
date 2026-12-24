@@ -1,7 +1,8 @@
 // Inkling 2's turn grammar validates a supplied JSON answer schema under every tool policy (RX-424), on a synthetic
 // vocabulary (CPU only, no artifact): a required (or named) tool choice never answers, yet an invalid schema is still the
 // request's error, the same one auto reports; a valid schema is accepted under each policy. The policy selection: open tool names
-// admit calls to any other name, and a JSON answer beside tools leaves the calls open in either constraint mode.
+// admit calls to any other name, and a JSON answer beside tools leaves the calls open in either constraint mode. A strict call's
+// arguments come in the order of their names.
 
 #include "models/inkling2/frontend/constraints.h"
 
@@ -111,6 +112,24 @@ void open_names(infernix::text::GrammarCompiler& compiler, const ink::OutputMark
           "a JSON answer took the calls away");
 }
 
+// The chat template writes a call's arguments sorted by name, so a strict call is generated that way: all that is required, what is
+// optional or not, and inside a value the schema's own order.
+void argument_order(infernix::text::GrammarCompiler& compiler, const ink::OutputMarkers& markers) {
+    ink::ToolPolicy policy;
+    policy.tools.push_back({.name = "search", .strict = true});
+    policy.tools.back().parameters =
+        R"({"type":"object","properties":{"q":{"type":"string"},"limit":{"type":"integer"},"Zone":{"type":"object","properties":{"to":{"type":"integer"},)"
+        R"("from":{"type":"integer"}},"required":["to","from"],"additionalProperties":false},"page":{"type":"integer"}},"required":["q","limit"],"additionalProperties":false})";
+    const auto called = [&](const std::string& args) {
+        return takes(compiler, markers, policy, {}, "\\m\\c{\"name\":\"search\",\"args\":" + args + "}\\e");
+    };
+    check(called(R"({"Zone":{"to":2,"from":1},"limit":5,"page":3,"q":"x"})") && called(R"({"limit":5,"page":3,"q":"x"})") && called(R"({"limit":5,"q":"x"})"),
+          "a strict call in the order of its arguments' names");
+    check(!called(R"({"q":"x","limit":5})") && !called(R"({"limit":5,"q":"x","Zone":{"to":2,"from":1}})"), "a strict call in another order");
+    check(!called(R"({"Zone":{"from":1,"to":2},"limit":5,"q":"x"})"), "a value's members out of the schema's order");
+    check(!called(R"({"q":"x"})") && !called(R"({"limit":5})") && !called(R"({"limit":5,"other":1,"q":"x"})"), "a strict call lost its schema");
+}
+
 } // namespace
 
 int main() {
@@ -151,6 +170,7 @@ int main() {
         check(after_valid.refused && after_valid.pointer == "/properties/a/type",
               "required: an invalid schema after a cached valid one is refused at its own location");
         open_names(compiler, markers);
+        argument_order(compiler, markers);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         ++failures;
