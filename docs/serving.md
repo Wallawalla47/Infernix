@@ -729,7 +729,9 @@ not declare keep the parameter; `tool_call_parse.arguments_unwrapped` and
 remains a structured call: valid JSON retains its represented type and other text becomes a JSON string so
 the tool consumer can report the validation error and continue the agent loop. Schemas that name no
 type this way (no type keyword, an invalid type name, a remote, missing or circular reference)
-retain untyped inference. Infernix does not apply defaults, enforce required
+retain untyped inference: a value that is JSON becomes that JSON value, and any other text a string that keeps
+its white space, as a declared string does; so do the values of a tool or a parameter the request does not
+declare. Infernix does not apply defaults, enforce required
 properties, or perform recursive JSON Schema validation on this route. A call that leaves out a
 property its tool's schema lists under `required` is published as the model wrote it (a value it
 did not write would be invented); `tool_call_parse.required_arguments_missing` and

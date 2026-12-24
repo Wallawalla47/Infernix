@@ -541,18 +541,21 @@ NormalizedParameter normalize_parameter(std::string_view encoded_value,
         return normalize_declared_parameter(encoded_value, parameter->types, parameter->nullable);
     }
 
-    const std::string_view value = trim_format_whitespace(encoded_value);
+    // Only the test for JSON leaves out the white space around the value; one that is text keeps it, as a declared string
+    // does (an edit's indentation, a file's last line break).
+    const std::string_view framed = remove_parameter_framing_newlines(encoded_value);
+    const std::string_view value  = trim_format_whitespace(framed);
     // JSON nested past kMaxArgumentNesting stays text: a JSON string, never a tree too deep to serialize.
     const auto json_or_text = [&](std::string json) -> NormalizedParameter {
         if (json_nesting(json) > kMaxArgumentNesting) {
-            return {.disposition = ParameterNormalization::SchemaMismatch, .json_value = encode_json_string(value)};
+            return {.disposition = ParameterNormalization::SchemaMismatch, .json_value = encode_json_string(framed)};
         }
         return {.json_value = std::move(json)};
     };
     if (Json::accept(value.begin(), value.end())) { return json_or_text(std::string(value)); }
     JsonValueKind kind;
     if (auto json = parse_json_value(value, kind)) { return json_or_text(std::move(*json)); }
-    return {.json_value = encode_json_string(value)};
+    return {.json_value = encode_json_string(framed)};
 }
 
 // Parses one region of generated text. `tool_calls` are the `<tool_call>` token offsets of the

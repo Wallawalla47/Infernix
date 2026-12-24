@@ -3067,6 +3067,29 @@ int test_lone_arguments_parameter() {
     return failures;
 }
 
+// A value of no declared type that is text keeps every byte between its framing line breaks, as a declared string does:
+// an edit's indentation, a file's last line break. So does one of a tool the client keeps undeclared, a parameter its
+// tool does not list and a property without a type, on every route. White space around a value that is JSON is not part
+// of it.
+int test_untyped_text_keeps_its_white_space() {
+    const std::vector<std::string> definitions = {
+        tool_definition("edit", Json{{"old_string", Json{{"description", "the text to replace"}}}, {"count", Json::object()}})};
+    const auto declarations = fi::build_tool_call_output_contract(definitions, {}, /*open_names=*/true);
+    const std::string code  = "    return x\n\n", deep = "  " + std::string(300, '[') + std::string(300, ']') + "\n";
+    const std::string text  = tool_call("edit", {{"old_string", code}, {"count", " 7\n"}, {"unlisted", "\tx "}}) + "\n" +
+                             tool_call("later_tool", {{"content", code}, {"nested", deep}, {"options", " {\"a\": 1}\n"}, {"blank", "  "}});
+    const std::vector<Json> expected{
+        Json{{"old_string", code}, {"count", 7}, {"unlisted", "\tx "}},
+        Json{{"content", code}, {"nested", deep}, {"options", Json{{"a", 1}}}, {"blank", "  "}}};
+    int failures = 0;
+    for (const Route route : {Route::Strict, Route::Tolerant, Route::Constrained}) {
+        const Turn turn = turn_on(route, declarations, text);
+        failures += check(turn.consistent && turn.arguments() == expected,
+                          "text of no declared type lost its white space" + route_name(route));
+    }
+    return failures;
+}
+
 // Python's `None` (any case, as booleans) is null where a non-string declared type admits null (ZH-06);
 // a string type keeps the text, and a type without null keeps it as a mismatched string.
 int test_python_none() {
@@ -3206,6 +3229,7 @@ int run_tests() {
     failures += test_unclosed_values();
     failures += test_value_cut_inside_closer();
     failures += test_lone_arguments_parameter();
+    failures += test_untyped_text_keeps_its_white_space();
     failures += test_python_none();
     failures += test_inner_quote_repair();
     if (failures == 0) { std::cout << "ok\n"; }
