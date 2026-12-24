@@ -272,7 +272,10 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         if (trunk.target_screen) {
             const int screen_limit = std::min(outputs, ops::kScreenedHeadMaxColumns);
             const int packed = trunk.head.qtype == QType::BF16_P12 ? trunk.head.k : 0;
-            sample = std::max(sample, ops::screened_head_workspace_bytes(vocab, screen_limit, {}, packed));
+            // An adapted head's terms of every row, and their U, stand beside the screen's scratch.
+            const std::size_t terms = trunk.lora.head.present() ? std::size_t(vocab) * screen_limit * sizeof(float) + 512 +
+                                                                      token_lora_workspace_bytes(trunk.lora.head.rank, screen_limit) : 0;
+            sample = std::max(sample, terms + ops::screened_head_workspace_bytes(vocab, screen_limit, {}, packed));
         }
         if (trunk.target_screen) {
             plan.support = b.add_tensor(DType::I32, {kSupportColumns}, 256, "screened support of a draw");
@@ -631,7 +634,8 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
                 const int columns = std::min(kTile, start + width - at);
                 const std::size_t offset = at - begin;
                 auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
-                vocabulary_logits(model_, hidden.slice(1, at - start, columns), logits, main_, stream);
+                const ops::LoraLaneMask every;
+                vocabulary_logits(model_, hidden.slice(1, at - start, columns), logits, main_, stream, model_.dynamic_lora ? nullptr : &every);
                 ops::flag_invalid_logit_columns(logits, vocab, invalid, stream);
                 if (options.argmax_only) {
                     // Ranking needs just the winning IDs. Reuse the

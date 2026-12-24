@@ -129,7 +129,56 @@ void projections() {
         terms(b.latent_up, 768, {{3072,4}}, exact);
         std::printf("LoRA exact=%d verified %zu modules, %zu bytes\n", exact, modules.size(), plan.bytes);
     }
-    const Module invalid[] = {{"layers.2.gate", 3072, 512}, {"layers.2.experts.0.w1", 768, 4096},
+    // The Transformers port's names number blocks (block 1 is this pattern's positions 2 and 3) and fuse the query, key and value rows.
+    const std::string g = "model.language_model.layers.0.", s = "model.language_model.layers.1.";
+    const std::vector<Module> port = {{g + "self_attn.in_proj_qkv", 3072, 16896, 8}, {g + "self_attn.in_proj_z", 3072, 1536, 2},
+                                      {g + "self_attn.in_proj_a", 3072, 24}, {g + "self_attn.in_proj_b", 3072, 72},
+                                      {g + "self_attn.out_proj", 1536, 3072}, {g + "mlp.up_proj", 3072, 12288}, {g + "mlp.down_proj", 12288, 3072},
+                                      {s + "self_attn.q_proj", 3072, 4096}, {s + "self_attn.k_proj", 3072, 256}, {s + "self_attn.v_proj", 3072, 256},
+                                      {s + "self_attn.o_proj", 4096, 3072}, {s + "self_attn.indexer.wq_b", 3072, 512},
+                                      {s + "mlp.shared_experts.up_proj", 3072, 4096}, {s + "mlp.shared_experts.down_proj", 4096, 3072},
+                                      {s + "mlp.fc1_latent_proj", 3072, 768}, {s + "mlp.fc2_latent_proj", 768, 3072}};
+    write(dir.path, port);
+    for (bool exact : {false, true}) {
+        const auto p  = prepare_lora(bind_lora(cfg, layers, dir.path, exact), 2, true);
+        const auto &a = p.layers[0], &b = p.layers[1];
+        terms(a.input, 3072, {{16896,8}, {1536,2}}, exact);
+        if (!exact) { terms(a.input, 3072, {{16896,8}, {1536,2}}, false, true); }
+        terms(a.gates, 3072, {{24,4}, {72,4}}, exact);
+        terms(a.output, 1536, {{3072,4}}, exact);
+        terms(a.ffn_up, 3072, {{12288,4}}, exact);
+        terms(a.ffn_down, 12288, {{3072,4}}, exact);
+        terms(b.input, 3072, {{4096,4}, {256,4}, {256,4}}, exact);
+        terms(b.output, 4096, {{3072,4}}, exact);
+        terms(b.index_query, 3072, {{512,4}}, exact);
+        terms(b.ffn_up, 3072, {{4096,4}}, exact);
+        terms(b.ffn_down, 4096, {{3072,4}}, exact);
+        terms(b.latent_down, 3072, {{768,4}}, exact);
+        terms(b.latent_up, 768, {{3072,4}}, exact);
+    }
+    // One projection adapted twice, a block past the model, and a name of the other mixer.
+    for (const std::vector<Module>& wrong : {std::vector<Module>{port[0], {g + "self_attn.q_proj", 3072, 3072}},
+                                             std::vector<Module>{port[4], {g + "mixer.o_proj", 1536, 3072}},
+                                             std::vector<Module>{{"model.language_model.layers.2.self_attn.q_proj", 3072, 4096}},
+                                             std::vector<Module>{{s + "self_attn.in_proj_qkv", 3072, 16896}}}) {
+        write(dir.path, wrong);
+        bool refused = false;
+        try { (void)bind_lora(cfg, layers, dir.path, false); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "a port's name that does not fit was admitted");
+    }
+    // The router and the routed experts: the native route's, where w1 is an expert's up projection.
+    write(dir.path, {{"layers.2.gate", 3072, 512}, {"layers.2.experts.0.w1", 768, 4096}, {"layers.2.experts.0.w2", 4096, 768}});
+    {
+        const auto plan = bind_lora(cfg, layers, dir.path, false);
+        const auto p = prepare_lora(plan, 2, true);
+        const auto& f = p.layers[1].experts;
+        check(plan.experts && p.factors.bytes == plan.bytes && !f.gate_rows && f.gate.b == nullptr && f.up.b != nullptr && f.down() && !p.layers[0].experts.present(), "expert factors");
+        terms(p.layers[1].router, 3072, {{512,4}}, false);
+        bool refused = false;
+        try { (void)bind_lora(cfg, layers, dir.path, true); } catch (const std::exception&) { refused = true; }
+        check(refused, "the exact route takes no expert terms");
+    }
+    const Module invalid[] = {{"layers.2.experts.0.w3", 768, 4096}, {"layers.0.gate", 3072, 512},
                               {"layers.1.attention.wq", 3072, 4096}, {"layers.0.attention.wq", 3072, 4096},
                               {"layers.0.attention.wo", 1536, 3072, 129}};
     for (const auto& m : invalid) {

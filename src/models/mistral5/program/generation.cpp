@@ -135,7 +135,8 @@ Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
             // Keep the base embeddings of all text, row breaks and
             // image ends. Only cell positions receive a projection.
             result = plan_.embeddings.bind(backing_).slice(1, 0, ids.ne[0]);
-            ops::embedding(ids, model_.embedding, result, stream);
+            const ops::LoraLaneMask every;
+            embed_tokens(model_, ids, result, main_, stream, adapts_prompt(l) ? &every : nullptr);
         }
         auto cells = plan_.image_cells.bind(backing_).slice(2, static_cast<int>(s.lane), 1)
                          .slice(1, 0, static_cast<int>(grid.cells()));
@@ -299,7 +300,9 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     if (head && !(decode && model_.target_screen)) {
         const int scores = verify ? n : batch;
         auto logits = plan_.logits.bind(backing_).slice(1, 0, scores);
-        vocabulary_logits(model_, hidden.slice(1, n - scores, scores), logits, main_, stream);
+        const auto lanes = decode ? head_lanes(selectors, scores / batch) : ops::LoraLaneMask{}; // a prompt's lane is decided eagerly
+        const bool adapted = !model_.dynamic_lora || (decode ? !stock_decode : selected);
+        vocabulary_logits(model_, hidden.slice(1, n - scores, scores), logits, main_, stream, adapted ? &lanes : nullptr);
     }
 }
 
@@ -308,15 +311,18 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
 // constraints. Never feed estimates into a sampled distribution,
 // a forced-history observation or a masked/penalized argmax.
 void Program::decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks,
-                          int batch) {
+                          int batch, const Tensor& selectors) {
     const int n = batch * width;
     const auto stream = device_.stream;
     const auto hidden = plan_.hidden.bind(backing_).slice(1, 0, n);
     auto logits = plan_.logits.bind(backing_).slice(1, 0, n);
     support_ = leads_ = 0;
+    // An adapted head's rows all take their term: the screen ranks its scores with them. A draw's support and a round with a held-back token read the whole head.
+    const bool adapted = adapts_head(rows);
+    const auto lanes = head_lanes(selectors, width);
     bool eligible = n <= ops::kScreenedHeadMaxColumns;
     bool banned = false;
-    bool sampled = plan_.support.region.bytes && n <= kSupportColumns && !plan_.sampled_drafts;
+    bool sampled = !adapted && plan_.support.region.bytes && n <= kSupportColumns && !plan_.sampled_drafts;
     float margin = 0;
     for (std::size_t i = 0; (eligible || sampled) && i < rows.size(); ++i) {
         const auto& request = lane(rows[i]).options;
@@ -332,6 +338,7 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
         sampled &= wanted <= 12.0F && (!i || wanted == margin);
         margin = wanted;
     }
+    eligible &= !(adapted && banned);
     // The draw takes a banned token out itself, but the screen's rows reach only so far below it (banned_lead).
     const auto read_leads = [&] {
         if (!banned) { return; }
@@ -353,21 +360,37 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
         return;
     }
     if (!eligible) {
-        vocabulary_logits(model_, hidden, logits, main_, stream);
+        vocabulary_logits(model_, hidden, logits, main_, stream, adapted ? &lanes : nullptr);
         return;
     }
     const auto& head = model_.head;
     WorkspaceArena work(plan_.sample.bind(backing_));
+    Tensor terms;
+    if (adapted) {
+        terms = work.alloc(DType::FP32, {logits.ne[0], n});
+        head_lora_terms(model_.lora.head, hidden, terms, work, stream, lanes);
+    }
+    const Tensor* const addend = adapted ? &terms : nullptr;
     if (head.qtype == QType::BF16) {
         const Tensor matrix(const_cast<void*>(head.qdata), DType::BF16, {head.k, head.n});
-        ops::screened_head_logits(hidden, matrix, {}, *model_.target_screen, head.n, {}, logits, work, stream);
+        ops::screened_head_logits(hidden, matrix, {}, *model_.target_screen, head.n, {}, logits, work, stream, nullptr, addend);
     } else {
-        ops::screened_head_logits(hidden, {}, head, *model_.target_screen, head.n, {}, logits, work, stream);
+        ops::screened_head_logits(hidden, {}, head, *model_.target_screen, head.n, {}, logits, work, stream, nullptr, addend);
     }
     if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
     read_leads();
 }
 
+bool Program::adapts_head(std::span<const SequenceHandle> rows) {
+    return model_.lora.head.present() && (!model_.dynamic_lora || std::ranges::any_of(rows, [&](auto s) { return lane(s).gate.cut(); }));
+}
+
+ops::LoraLaneMask Program::head_lanes(const Tensor& selectors, int width) const {
+    if (!model_.dynamic_lora) { return {}; }
+    return {static_cast<const std::uint8_t*>(plan_.cut_switch.bind(backing_).data), static_cast<const int*>(selectors.data), width};
+}
+
+// The rounds a screen drew over too narrowly: none of an adapted head's.
 void Program::whole_head(int columns) {
     support_ = leads_ = 0;
     auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
@@ -540,7 +563,8 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     if (!decode && batch == 1 && plan_.mtp && !embedded.data) {
         // The trunk and the draft history read the same rows.
         embedded = prompt_rows(PromptRows::Embeddings, n);
-        ops::embedding(ids, model_.embedding, embedded, stream);
+        const ops::LoraLaneMask every;
+        embed_tokens(model_, ids, embedded, main_, stream, adapts_prompt(lane(rows.front())) ? &every : nullptr);
     }
     if (cache_) { cache_->before_round(stream, !model_.lossless && decode); }
     if (ring.data) { copy_ahead(ring); }
@@ -573,7 +597,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         }
     }
     support_ = leads_ = 0;
-    if (decode && head && model_.target_screen) { decode_head(rows, width, masks, batch); }
+    if (decode && head && model_.target_screen) { decode_head(rows, width, masks, batch, sparse.batch.table_rows); }
     if (plan_.drafts && !verify && !segments.empty()) {
         for (const auto& part : segments) {
             record_history(rows[0], part.first, part.columns, false,

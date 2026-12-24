@@ -21,6 +21,7 @@ std::size_t latent_workspace_bytes(const LatentOperands& p, int max_columns) {
         auto scope = plan.scope();
         (void)plan.alloc(DType::FP32, {512, max_columns});
         if (p.lossless) { (void)plan.alloc_bytes(scratch(p.router)); }
+        if (p.lora && p.lora->router.count) { (void)plan.alloc_bytes(lora_workspace_bytes(p.lora->router, max_columns, false)); }
     }
     auto down = scratch(p.down);
     if (p.lora) { down = std::max(down, lora_workspace_bytes(p.lora->latent_down, max_columns, p.lossless)); }
@@ -47,6 +48,7 @@ void latent_route(const LatentOperands& p, const Tensor& shortcut, ops::MoeRouti
             const Tensor router(const_cast<void*>(p.router.qdata), DType::BF16, {3072, 512});
             const Tensor* rows[] = {&router};
             ops::projection_fp32(shortcut, rows, logits, stream);
+            adapt_projection(p.lora, &LoraLayer::router, shortcut, logits, shortcut.ne[1], false, work, stream);
             ops::moe_route_sigmoid(logits, p.bias, p.scale, routing, stream);
         }
     }

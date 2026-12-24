@@ -159,10 +159,12 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
     const auto placement = eo::cpu_placement(switches, kWorkers);
     const auto clamp = model_.config.relu2_clamp;
     std::vector<Service::Layer> layers;
-    for (const auto& layer : model_.layers) {
+    for (std::size_t i = 0; i < model_.layers.size(); ++i) {
+        const auto& layer = model_.layers[i];
         if (layer.bank) {
             layers.push_back({.records = reinterpret_cast<const std::uint8_t*>(layer.bank->records),
-                              .record_stride = layer.bank->record_stride, .refs = layer.bank->tall_refs});
+                              .record_stride = layer.bank->record_stride, .refs = layer.bank->tall_refs,
+                              .lora = model_.lora.experts ? model_.lora.experts->host(i) : nullptr});
         }
     }
     if (layers.empty() || layers.size() != sources_.size() || !placement.workers) {

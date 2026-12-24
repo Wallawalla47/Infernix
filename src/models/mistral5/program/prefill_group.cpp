@@ -86,7 +86,8 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
         auto ends = main_.alloc(DType::BF16, {3072, count});
         ops::gather_listed_columns(prompt_rows(PromptRows::Hidden, n), std::span(last).first(count), ends, stream);
         auto logits = plan_.logits.bind(backing_).slice(1, 0, count);
-        vocabulary_logits(model_, ends, logits, main_, stream);
+        const ops::LoraLaneMask every; // no grouped prefill under a gate
+        vocabulary_logits(model_, ends, logits, main_, stream, &every);
     }
     if (plan_.drafts) {
         for (int i = 0; i < count; ++i) {

@@ -838,16 +838,20 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     if (const auto& a = plan.lora.adapter) {
         const auto& modules = a->modules();
-        const auto [lo, hi] = std::minmax_element(modules.begin(), modules.end(),
-            [](const auto& x, const auto& y) { return x.rank < y.rank; });
-        const auto [small, large] = std::minmax_element(modules.begin(), modules.end(),
-            [](const auto& x, const auto& y) { return x.scale < y.scale; });
         std::ostringstream label;
-        label << a->weights_path().parent_path().string() << ": " << modules.size() << " projections, rank "
-              << lo->rank;
-        if (lo->rank != hi->rank) { label << ".." << hi->rank; }
-        label << ", scale " << small->scale;
-        if (small->scale != large->scale) { label << ".." << large->scale; }
+        label << a->weights_path().parent_path().string() << ": ";
+        if (!modules.empty()) {
+            const auto [lo, hi] = std::minmax_element(modules.begin(), modules.end(),
+                [](const auto& x, const auto& y) { return x.rank < y.rank; });
+            const auto [small, large] = std::minmax_element(modules.begin(), modules.end(),
+                [](const auto& x, const auto& y) { return x.scale < y.scale; });
+            label << modules.size() << " projections, rank " << lo->rank;
+            if (lo->rank != hi->rank) { label << ".." << hi->rank; }
+            label << ", scale " << small->scale;
+            if (small->scale != large->scale) { label << ".." << large->scale; }
+        }
+        if (plan.lora.experts) { label << (modules.empty() ? "" : "; ") << plan.lora.experts->describe(); }
+        if (plan.lora.tokens) { label << (modules.empty() && !plan.lora.experts ? "" : "; ") << plan.lora.tokens->describe(); }
         label << ", " << a->dtype() << " factors, base " << (a->base_model().empty() ? "unnamed" : a->base_model());
         summary.lora_adapter = label.str();
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info, "Mistral 5 LoRA %s, %.2f MiB device factors",

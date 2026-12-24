@@ -83,8 +83,12 @@ struct TrunkCall {
                                                     bool bf16_prompt_mma = false, bool q8_dual_int8 = false,
                                                     int widest_segment = 0);
 
+// `adapted`: the columns that take a --lora adapter's term on the output head (no lanes named: all), null for a call without it.
 void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& logits,
-                       WorkspaceArena& work, cudaStream_t stream);
+                       WorkspaceArena& work, cudaStream_t stream, const ops::LoraLaneMask* adapted = nullptr);
+// The target's embedding of `ids` (I32 [T]) in x (BF16 [3072, T]), with the adapter's term under the same rule.
+void embed_tokens(const TextTrunk& trunk, const Tensor& ids, Tensor& x, WorkspaceArena& work, cudaStream_t stream,
+                  const ops::LoraLaneMask* adapted, DeviceFault fault = {});
 
 // Unpadded single-sequence or compact decode. States are prospective:
 // commit lengths and publish destination slots only after success.

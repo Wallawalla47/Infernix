@@ -1,8 +1,10 @@
 #pragma once
 
 #include "artifact/peft_lora.h"
+#include "models/expert_lora_bank.h"
 #include "models/mistral5/config.h"
 #include "models/mistral5/execution/lora.h"
+#include "models/token_lora.h"
 
 #include <filesystem>
 #include <memory>
@@ -28,6 +30,12 @@ struct LoraBinding {
 
     std::shared_ptr<const artifact::PeftLoraAdapter> adapter;
     std::vector<Site> sites;
+    // The routed experts' factors by block, at `experts_at` of the device buffer. Null: none.
+    std::shared_ptr<const ExpertLoraBank> experts;
+    std::size_t experts_at = 0;
+    // The output head's and the token embedding's, at `tokens_at`. Null: none.
+    std::shared_ptr<const TokenLora> tokens;
+    std::size_t tokens_at = 0;
     std::size_t bytes = 0;
     bool lossless = false;
 };
@@ -35,6 +43,9 @@ struct LoraBinding {
 struct LoraParameters {
     DeviceBuffer factors;
     std::vector<LoraLayer> layers;
+    std::shared_ptr<const ExpertLoraBank> experts; // the CPU expert engine reads its host copy
+    HeadLora head;
+    EmbeddingLora embedding;
 };
 
 // The checkpoint numbers dense FFNs separately. Resolve PEFT names

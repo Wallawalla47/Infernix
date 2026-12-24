@@ -363,7 +363,7 @@ private:
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
              runtime::TokenMaskProvider* masks = nullptr, bool copied = false,
                  const DraftPaths* paths = nullptr, std::span<const PinnedUpload> beside = {});
-    void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks, int batch);
+    void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks, int batch, const Tensor& selectors);
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {},
                       bool probe = false, bool prompt_math = false, bool copied = false,
@@ -540,6 +540,11 @@ private:
     int leads_ = 0;   // the round's columns whose top row is read back (banned_lead)
     void read_results(std::span<const PinnedResult> results);
     void whole_head(int columns);
+    // --lora: whether a prompt call of the lane, and the head of a round of `rows`, take the adapter's terms; and the round's
+    // columns that do (`selectors`: each row's lane).
+    [[nodiscard]] bool adapts_prompt(const Lane& l) const { return !model_.dynamic_lora || l.gate.cut(); }
+    [[nodiscard]] bool adapts_head(std::span<const SequenceHandle> rows);
+    [[nodiscard]] ops::LoraLaneMask head_lanes(const Tensor& selectors, int width) const;
     [[nodiscard]] ExpertStream experts_beside() {
         return {device_.transfer_stream, ready_, done_};
     }

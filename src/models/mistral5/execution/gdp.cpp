@@ -91,7 +91,7 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
             }
             // Allocated before the input projection's scratch, beside which it may be written.
             Tensor logits = work.alloc(DType::BF16, {96, n});
-            const bool beside = p.beside && batch && !p.lossless && !p.lora && !projection_scratch(p.gates, n, p.policy, false);
+            const bool beside = p.beside && batch && !p.lossless && !(p.lora && p.lora->gates.count) && !projection_scratch(p.gates, n, p.policy, false);
             if constexpr (run) {
                 if (beside) {
                     p.beside->ready.record(stream);

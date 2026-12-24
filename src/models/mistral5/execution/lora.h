@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/layout.h"
+#include "infernix/ops/expert_lora_factors.h"
 #include "infernix/ops/lora.h"
 
 #include <cuda_runtime.h>
@@ -30,6 +31,8 @@ struct LoraLayer {
     LoraGroup index_query, index_key, index_weights;
     LoraGroup ffn_up, ffn_down;
     LoraGroup latent_down, latent_up;
+    LoraGroup router;
+    ops::ExpertLoraFactors experts{};
     ops::LoraLaneMask lanes{}; // set only in the call-local view for a mixed decode batch
 };
 
