@@ -840,7 +840,9 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
                     scan.models.push_back(std::move(model));
                 }
             }
-            if (facts.drafter) {
+            // A truncated one is an issue (above), not a drafter: it would become the default drafter (the newest file
+            // does) and hide a whole copy elsewhere.
+            if (facts.drafter && !facts.truncated) {
                 ++dir.drafters;
                 if (!scan.drafter(facts.drafter->key)) {
                     ScannedDrafter drafter = *facts.drafter;

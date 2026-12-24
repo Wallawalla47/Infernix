@@ -334,6 +334,7 @@ Launcher::Launcher(LauncherOptions options)
         .restart_args = options_.restart_args,
         .changed      = [this](const Json& state) { publish("infernix_release", state); },
     });
+    if (const std::optional<std::string> failure = infernix_update_->install_failure()) { event("error", "launcher", *failure); }
 
     scanner_        = std::thread([this] { scan_loop(); });
     log_flusher_    = std::thread([this] { flush_logs_loop(); });
@@ -374,7 +375,7 @@ bool Launcher::serve() {
     const Settings settings = store_.settings();
     event("info", "launcher",
           "infernix-launcher " + options_.version + " started on " + bound_host_ + ":" + std::to_string(bound_port_) +
-              " (memory " + path_utf8(store_.memory_file()) + ")");
+              " (settings " + path_utf8(store_.memory_file()) + ")");
     if (!is_loopback(bound_host_) && settings.api_keys.empty()) {
         event("warn", "launcher",
               settings.allow_remote_admin
@@ -1134,31 +1135,36 @@ Router::Loaded Launcher::load_model(const std::string& key) {
         scan = library_;
     }
     const ScannedModel* model = scan.model(artifact_key_of(key));
+    // A load that ends without a server to report on is said here: a Load from the page has no request to answer.
+    std::string named_as    = model != nullptr ? model->name : key;
+    const auto report_error = [&](const std::string& message) {
+        result.error           = message;
+        const std::string said = named_as + " was not loaded: " + message;
+        event("error", "model", said, {{"model_key", key}});
+        toast("error", said);
+        return result;
+    };
     if (model == nullptr || (is_named_config(key) && !store_.model_config(key))) {
-        result.error = "the model is not in the library (was its folder removed?)";
-        return result;
+        return report_error("the model is not in the library (was its folder removed?)");
     }
+    named_as = effective_alias(key, *model, scan);
     if (!model->missing_files.empty()) {
-        result.error = model->file_name + " has missing or incomplete parts";
-        return result;
+        return report_error(model->file_name + " has missing or incomplete parts: download it again (Discover), which "
+                                               "fetches only what is missing");
     }
     if (model->family == "unknown") {
-        result.error = model->file_name + " is a " + model->model_type + " model, which Infernix does not run";
-        return result;
+        return report_error(model->file_name + " is a " + model->model_type + " model, which Infernix does not run");
     }
     const std::filesystem::path executable = serve_executable();
     std::error_code error;
     if (!std::filesystem::is_regular_file(executable, error)) {
-        result.error = "infernix-serve was not found at " + path_utf8(executable) + " (Settings, Server)";
-        return result;
+        return report_error("infernix-serve was not found at " + path_utf8(executable) +
+                            " (Settings, infernix-serve, Executable)");
     }
     // Which options this model takes is the server's option table: without it the launch would pass what the model
     // refuses.
     const ServeOptions serve = serve_options();
-    if (serve.option_table.rows.empty()) {
-        result.error = serve.error.value_or("infernix-serve gave no option table");
-        return result;
-    }
+    if (serve.option_table.rows.empty()) { return report_error(serve.error.value_or("infernix-serve gave no option table")); }
     const Settings settings = store_.settings();
     // The switch's split (Router::Switch): which server this load replaces and how long stopping it takes.
     const InstanceSnapshot previous = supervisor_->snapshot();
@@ -1211,10 +1217,7 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     for (int attempt = 1;; ++attempt) {
         try {
             port = settings.child_port != 0 ? settings.child_port : pick_free_port();
-        } catch (const std::exception& failure) {
-            result.error = failure.what();
-            return result;
-        }
+        } catch (const std::exception& failure) { return report_error(failure.what()); }
         spec.port = port;
         spec.args.resize(launch_args);
         spec.args.insert(spec.args.end(), {"--host", "127.0.0.1", "--port", std::to_string(port), "--model-id", alias});
@@ -1229,10 +1232,7 @@ Router::Loaded Launcher::load_model(const std::string& key) {
         }
         try {
             supervisor_->start(spec);
-        } catch (const std::exception& failure) {
-            result.error = failure.what();
-            return result;
-        }
+        } catch (const std::exception& failure) { return report_error(failure.what()); }
         // start() first joins the previous instance's monitor (which can sit in a 20 s plan run): an Unload or another
         // load in that window found the supervisor idle and stopped nothing, so the new instance stops here.
         if (router_ && router_->load_cancelled()) {
@@ -1258,7 +1258,10 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     if (!ready) {
         if (snapshot.state == InstanceState::Starting) {
             supervisor_->stop(std::chrono::seconds(settings.stop_timeout_s));
+            (void)report_error("it did not become ready within " + std::to_string(settings.load_timeout_s) +
+                               " s (Settings, Model switching, Load timeout)");
             result.error = alias + " did not become ready within " + std::to_string(settings.load_timeout_s) + " s";
+            return result;
         } else {
             result.error = snapshot.error.value_or(alias + " stopped while loading");
         }
@@ -1578,13 +1581,16 @@ void Launcher::handle_incident(const InstanceSnapshot& snapshot) {
     } else {
         std::lock_guard lock(incident_mutex_);
         const auto now = std::chrono::steady_clock::now();
-        while (!restarts_.empty() && now - restarts_.front() > kRestartWindow) { restarts_.pop_front(); }
-        if (restarts_.size() >= kRestartLimit) {
-            action = "not restarted: it failed " + std::to_string(kRestartLimit) + " times in " +
-                     std::to_string(kRestartWindow.count()) + " minutes; the next request loads it again";
+        // Each model's own: one that keeps failing does not use up the restarts of the next one loaded.
+        std::deque<std::chrono::steady_clock::time_point>& restarts = restarts_[snapshot.model_key];
+        while (!restarts.empty() && now - restarts.front() > kRestartWindow) { restarts.pop_front(); }
+        if (restarts.size() >= kRestartLimit) {
+            action = "not restarted: it was already restarted " + std::to_string(kRestartLimit) + " times in " +
+                     std::to_string(kRestartWindow.count()) + " minutes; " +
+                     (snapshot.controlled ? "use Retry on the dashboard" : "the next request loads it again");
         } else {
-            restarts_.push_back(now);
-            action = "restarting it (" + std::to_string(restarts_.size()) + " of " + std::to_string(kRestartLimit) +
+            restarts.push_back(now);
+            action = "restarting it (" + std::to_string(restarts.size()) + " of " + std::to_string(kRestartLimit) +
                      " in " + std::to_string(kRestartWindow.count()) + " minutes)";
             restart = true;
         }

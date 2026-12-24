@@ -935,7 +935,6 @@ int main(int argc, char** argv) {
         };
     };
     server.Post(R"((?:/v1)?/v1/chat/completions)", route("openai"));
-    server.Post(R"((?:/v1)?/v1/completions)", route("openai"));
     server.Post(R"((?:/v1)?/v1/responses)", route("responses"));
     server.Post(R"((?:/v1)?/v1/messages)", route("anthropic"));
     server.Post(R"((?:/v1)?/v1/messages/count_tokens)", [](const httplib::Request&, httplib::Response& response) {

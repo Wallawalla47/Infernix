@@ -184,6 +184,10 @@ public:
         auto http = client();
         return answer(http.Put(path, body.dump(), "application/json"));
     }
+    Answer erase(const std::string& path, const Json& body) const {
+        auto http = client();
+        return answer(http.Delete(path, body.dump(), "application/json"));
+    }
     Answer post(const std::string& path, const Json& body) const {
         auto http = client();
         return answer(http.Post(path, body.dump(), "application/json"));
@@ -722,6 +726,132 @@ void test_a_long_form_body_names_the_content_type() {
     fs::remove_all(data, ignored);
 }
 
+// Two configurations never share a model id: a rename to a name that gives another's id gets one of its own, as a new
+// configuration does.
+void test_a_rename_keeps_model_ids_apart() {
+    const fs::path data = fresh_dir("infernix-launcher-service-rename");
+    {
+        Service service(data, Json::object());
+        const std::string model = service.model();
+        const Answer first      = service.post(model + "/configs", {{"name", "Long context"}});
+        const Answer second     = service.post(model + "/configs", {{"name", "Second"}});
+        check(first.status == 200 && second.status == 200, "two named configurations are created");
+        const std::string path = "/launcher/api/models/" + second.body.value("id", "") + "/config";
+        const Answer free      = service.put(path, {{"name", "Third"}});
+        check(free.status == 200 && free.body["alias"] == "Service-Test-third",
+              "a rename changes the derived model id, got " + free.body.dump());
+        const Answer taken = service.put(path, {{"name", "long-context"}});
+        check(taken.status == 200 && taken.body["name"] == "long-context" && taken.body["alias"] != first.body["alias"],
+              "...to one no other configuration has, got " + taken.body.dump());
+        const Json listed = service.get("/v1/models").body["data"];
+        std::vector<std::string> ids;
+        for (const Json& entry : listed) { ids.push_back(entry["id"]); }
+        std::sort(ids.begin(), ids.end());
+        check(ids.size() == 3 && std::adjacent_find(ids.begin(), ids.end()) == ids.end(), "/v1/models lists three ids, got " + listed.dump());
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// The answer to a deletion or a conversion is the library without the file, not the one of before the next scan.
+void test_answers_show_the_library_as_it_is_now() {
+    const fs::path data = fresh_dir("infernix-launcher-service-delete");
+    const fs::path cut  = data / "models" / "cut";
+    fs::create_directories(cut);
+    const Json config = {{"format", "ablate-direction-v2"}, {"direction_dtype", "float32"},      {"direction_dim", 4},
+                         {"direction_layout", "shared"},    {"direction_file", "direction.f32"}, {"default_alpha", 0.0},
+                         {"alpha_attn_per_layer", {{"1", 1.5}}}, {"generation", {{"source", "test prompts"}, {"notes", "n"}}}};
+    std::ofstream(cut / "sidecar.json", std::ios::binary) << config.dump();
+    const float direction[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    std::ofstream(cut / "direction.f32", std::ios::binary).write(reinterpret_cast<const char*>(direction), sizeof(direction));
+    {
+        Service service(data, Json::object());
+        const std::string model = service.model();
+        // The configuration names the old file with forward slashes and another case, as a script may.
+        std::string spelled = path_utf8(cut / "sidecar.json");
+        std::replace(spelled.begin(), spelled.end(), '\\', '/');
+#ifdef _WIN32
+        spelled = lower(spelled);
+#endif
+        check(service.put(model + "/config", {{"args", Json::array({"--ablate", spelled})}}).status == 200, "the configuration is saved");
+        const Json old = service.get("/launcher/api/library").body["old_sidecars"];
+        check(old.size() == 1, "the old sidecar is listed, got " + old.dump());
+        if (old.size() == 1) {
+            const Answer done = service.post("/launcher/api/old-sidecars/" + old[0]["key"].get<std::string>() + "/convert", Json::object());
+            check(done.status == 200 && done.body["library"]["old_sidecars"].empty(), "it is converted and no longer listed, got " + done.body.dump().substr(0, 400));
+            check(done.status == 200 && done.body["configs"] == 1 &&
+                      service.get(model + "/config").body["args"] == Json::array({"--ablate", done.body["target"]}),
+                  "the configuration that spelled its path differently names the new file");
+        }
+        const Answer gone = service.erase(model + "/files", {{"confirm", "Service-Test.infernix"}});
+        check(gone.status == 200 && gone.body["models"].empty() && gone.body["freed_bytes"].get<std::uint64_t>() > 0,
+              "the answer to a deletion does not list the model, got " + gone.body.dump().substr(0, 400));
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// Routes infernix-serve does not have are not the launcher's either: a request there must not load a model for a 404.
+// And /health names no model once none is loaded.
+void test_public_routes_follow_the_server() {
+    const fs::path data = fresh_dir("infernix-launcher-service-routes");
+    {
+        StandIn server;
+        Service service(data, Json::object());
+        (void)service.model();
+        const Answer legacy = service.post("/v1/completions", {{"model", "Service-Test"}, {"prompt", "x"}});
+        check(legacy.status == 404 && service.get("/launcher/api/activity").body["recent"].empty(),
+              "legacy completions are not found, without a load: " + std::to_string(legacy.status));
+        check(attach(service, server) && service.get("/health").body["model"] == StandIn::kModel, "/health names the loaded model");
+        check(service.post("/launcher/api/unload", Json::object()).status == 200 &&
+                  wait_until([&] { return service.get("/launcher/api/instance").body.value("state", "") == "idle"; }),
+              "it is unloaded");
+        check(service.get("/health").body["model"].is_null(), "...and none after an unload");
+        check(service.post("/launcher/api/restart", Json::object()).status == 400, "nothing is left to restart");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// An Unload ends a read-only attach whose server does not answer yet, instead of after its 30 s.
+void test_unload_ends_a_waiting_attach() {
+    const fs::path data = fresh_dir("infernix-launcher-service-waiting");
+    {
+        StandIn server;
+        server.healthy_answers = 1; // the attach's first look; then none
+        Service service(data, Json::object());
+        const auto state = [&] { return service.get("/launcher/api/instance").body.value("state", ""); };
+        check(service.post("/launcher/api/attach", {{"port", server.port()}}).status == 200 && wait_until([&] { return state() == "starting"; }),
+              "the attach waits for its server");
+        check(service.post("/launcher/api/unload", Json::object()).status == 200 && wait_until([&] { return state() == "idle"; }, 8s),
+              "an unload ends it, got " + state());
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// A load that is refused before a server starts is reported: the page that asked has no request to answer.
+void test_a_refused_load_is_reported() {
+    const fs::path data = fresh_dir("infernix-launcher-service-refused");
+    {
+        Service service(data, Json::object()); // its infernix-serve is not there
+        const std::string model = service.model();
+        check(service.post(model + "/load", Json::object()).status == 200, "the load is queued");
+        const auto reported = [&] {
+            const Answer log = service.get("/launcher/api/eventlog?limit=100");
+            for (const Json& record : log.body["lines"]) {
+                if (record["level"] == "error" && record["message"].get<std::string>().find("Service-Test was not loaded: infernix-serve was not found") == 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        check(wait_until(reported, 10s), "a load without an infernix-serve is in the event log");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -744,6 +874,11 @@ int main(int argc, char** argv) {
         {"restore defaults", test_restore_defaults_lists_again},
         {"remote management", test_remote_management_opens_with_a_restart},
         {"form body", test_a_long_form_body_names_the_content_type},
+        {"rename", test_a_rename_keeps_model_ids_apart},
+        {"library answers", test_answers_show_the_library_as_it_is_now},
+        {"public routes", test_public_routes_follow_the_server},
+        {"refused load", test_a_refused_load_is_reported},
+        {"waiting attach", test_unload_ends_a_waiting_attach},
     };
     for (const auto& [name, test] : tests) {
         try {

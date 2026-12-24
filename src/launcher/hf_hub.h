@@ -11,6 +11,10 @@
 
 namespace infernix::launcher {
 
+// What to do about an HTTP 401 or 403 of a gated or private repository.
+inline constexpr const char* kHfAccessHint =
+    "accept the repository's terms on its Hugging Face page and add a token with access under Settings, Downloads";
+
 struct HfFile {
     std::string path;
     std::uint64_t size = 0;

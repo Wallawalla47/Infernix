@@ -996,6 +996,112 @@ ProxyOutcome relay_stream(const std::string& path, const std::string& body, std:
     return outcome;
 }
 
+// A streamed request that waited for its model's load: the server's error answer arrives as one event with the server's
+// own error object (Claude Code compacts for a prompt that is too long, but retries an overloaded server), and a client
+// that leaves meanwhile is recorded as gone.
+void test_errors_after_a_load() {
+    const auto exchange = [](const char* path, StreamDialect dialect, int status, const std::string& body, std::string& received) {
+        std::atomic<int> upstream_port{0};
+        Router router(Router::Hooks{
+            .load =
+                [&](const std::string&) {
+                    Router::Loaded loaded;
+                    loaded.instance = 1;
+                    loaded.port     = upstream_port.load();
+                    return loaded;
+                },
+            .stop            = [] {},
+            .changed         = [] {},
+            .drain_timeout_s = [] { return 60; },
+            .load_timeout_s  = [] { return 30; },
+            .idle_unload_min = [](const std::string&) { return 0; },
+        });
+        httplib::Server upstream;
+        upstream.Post(path, [&](const httplib::Request&, httplib::Response& response) {
+            response.status = status;
+            response.set_content(body, "application/json");
+        });
+        upstream_port = upstream.bind_to_any_port("127.0.0.1");
+        std::thread upstream_thread([&] { upstream.listen_after_bind(); });
+        std::promise<ProxyOutcome> finished;
+        httplib::Server front;
+        front.Post(path, [&](const httplib::Request& request, httplib::Response& response) {
+            forward_after_load(request, response,
+                               [&router](const std::function<bool()>& cancelled, Router::Refusal& refusal) {
+                                   return router.acquire("m", cancelled, refusal);
+                               },
+                               dialect, "loading m", [&](const ProxyOutcome& outcome) { finished.set_value(outcome); },
+                               std::chrono::steady_clock::now(), 0, "");
+        });
+        const int port = front.bind_to_any_port("127.0.0.1");
+        std::thread front_thread([&] { front.listen_after_bind(); });
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(10, 0);
+        const auto answer = client.Post(path, "{}", "application/json");
+        received          = answer ? answer->body : std::string();
+        auto outcome      = finished.get_future();
+        const ProxyOutcome out =
+            outcome.wait_for(std::chrono::seconds(10)) == std::future_status::ready ? outcome.get() : ProxyOutcome{};
+        front.stop();
+        upstream.stop();
+        front_thread.join();
+        upstream_thread.join();
+        router.shutdown();
+        return out;
+    };
+    const auto event_error = [](const std::string& text) {
+        const std::size_t at = text.find("data: ");
+        return at == std::string::npos ? Json(nullptr)
+                                       : Json::parse(text.substr(at + 6, text.find("\n\n", at) - at - 6), nullptr, false)["error"];
+    };
+    std::string text;
+    const Json long_prompt = {{"type", "invalid_request_error"}, {"message", "prompt is too long: 300000 tokens > 262144 maximum"}};
+    ProxyOutcome outcome = exchange("/v1/messages", StreamDialect::Anthropic, 400, Json{{"type", "error"}, {"error", long_prompt}}.dump(), text);
+    check(text.find("event: error") != std::string::npos && event_error(text) == long_prompt && outcome.status == 400,
+          ("an Anthropic client gets the server's error type after a load, got " + text).c_str());
+    const Json openai = {{"message", "too long"}, {"type", "invalid_request_error"}, {"param", "messages"}, {"code", "context_length_exceeded"}};
+    outcome = exchange("/v1/chat/completions", StreamDialect::OpenAI, 400, Json{{"error", openai}}.dump(), text);
+    check(event_error(text) == openai && outcome.status == 400, ("an OpenAI client gets its code, got " + text).c_str());
+    (void)exchange("/v1/messages", StreamDialect::Anthropic, 429, "busy", text);
+    check(event_error(text) == Json{{"message", "busy"}, {"type", "rate_limit_error"}},
+          ("an answer that is no error object gets its type from the status, got " + text).c_str());
+}
+
+// A streamed request whose client leaves while the model loads is recorded as gone (499), not as status 0.
+void test_a_client_that_leaves_during_the_load() {
+    std::atomic<bool> loaded{false};
+    std::promise<ProxyOutcome> finished;
+    httplib::Server front;
+    front.Post("/v1/chat/completions", [&](const httplib::Request& request, httplib::Response& response) {
+        forward_after_load(request, response,
+                           [&](const std::function<bool()>& cancelled, Router::Refusal& refusal) -> std::shared_ptr<Router::Lease> {
+                               while (!cancelled() && !loaded) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+                               refusal.code = "cancelled";
+                               return nullptr;
+                           },
+                           StreamDialect::OpenAI, "loading m", [&](const ProxyOutcome& outcome) { finished.set_value(outcome); },
+                           std::chrono::steady_clock::now(), 0, "");
+    });
+    const int port = front.bind_to_any_port("127.0.0.1");
+    std::thread front_thread([&] { front.listen_after_bind(); });
+    {
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(1, 0);
+        (void)client.Post("/v1/chat/completions", "{}", "application/json"); // gives up after a second
+    }
+    auto future      = finished.get_future();
+    const bool ended = future.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+    check(ended, "the exchange ends once the client is gone");
+    if (ended) {
+        const ProxyOutcome outcome = future.get();
+        check(outcome.status == 499 && outcome.error == "client disconnected while the model loaded",
+              ("it is recorded as the client's doing, got " + std::to_string(outcome.status) + " '" + outcome.error + "'").c_str());
+    }
+    loaded = true;
+    front.stop();
+    front_thread.join();
+}
+
 void test_stream_ends_decide_the_exchange() {
     struct Case {
         const char* path;
@@ -1047,6 +1153,8 @@ int main(int argc, char** argv) {
     }
     test_plan_report_needs_a_finished_run(argv[0]);
     test_stream_ends_decide_the_exchange();
+    test_errors_after_a_load();
+    test_a_client_that_leaves_during_the_load();
     test_router_targeted_unload_and_restart();
     test_router_waiting_switch_is_not_the_loading_model();
     test_event_streams();

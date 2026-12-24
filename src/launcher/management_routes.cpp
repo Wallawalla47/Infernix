@@ -206,7 +206,7 @@ void Launcher::register_settings_routes(const std::string& api) {
                     for (const auto& [name, value] : new_values.items()) {
                         if (old_values.value(name, Json()) == value) { continue; }
                         changed += (changed.empty() ? "" : ", ") + name;
-                        if (name != "api_key_set" && name != "hf_token_set") { changed += " = " + value.dump(); }
+                        if (name != "hf_token_set") { changed += " = " + value.dump(); }
                     }
                     if (!changed.empty()) { event("info", "settings", "settings changed: " + changed); }
                     apply_log_dir();
@@ -326,13 +326,26 @@ void Launcher::register_config_routes(const std::string& api) {
         publish_library();
         publish_model_event("*", "models_reload"); // a model id or the listing may have changed
     };
+    // A named configuration's model id follows its name; where that id is another configuration's, it gets one of its own.
+    const auto settle_alias = [this](const std::string& id, StoredModelConfig& stored, const ScannedModel& model,
+                                     const LibraryScan& scan) {
+        const std::string alias = config_default_alias(id, model, scan);
+        for (const ScannedModel& other : scan.models) {
+            for (const std::string& other_id : config_ids(other)) {
+                if (other_id == id || !iequals(effective_alias(other_id, other, scan), alias)) { continue; }
+                stored.alias = alias + "-" + id.substr(id.find('@') + 1, 4);
+                store_.put_model_config(id, stored);
+                return;
+            }
+        }
+    };
     server_.Get(api + config_path + "/config", admin([this, with_config](const Request& q, Response& s) {
                     with_config(q, [&](const ConfigRef& ref, const LibraryScan& scan) {
                         send_json(s, model_config_json(ref.id, *ref.model, scan));
                     });
                 }));
     server_.Put(api + config_path + "/config",
-                admin([this, with_config, parse_args, parse_changes, parse_env, check_alias,
+                admin([this, with_config, parse_args, parse_changes, parse_env, check_alias, settle_alias,
                        config_changed](const Request& q, Response& s) {
                     const Json patch = body_json(q);
                     std::optional<Args> patch_args =
@@ -392,6 +405,7 @@ void Launcher::register_config_routes(const std::string& api) {
                         }
                         stored.updated_at = now_ms();
                         store_.put_model_config(ref.id, stored);
+                        if (named && patch.contains("name") && !stored.alias) { settle_alias(ref.id, stored, m, scan); }
                         router_->clear_hold(ref.id); // a changed configuration may load now
                         config = model_config_json(ref.id, m, scan);
                     });
@@ -399,8 +413,8 @@ void Launcher::register_config_routes(const std::string& api) {
                     send_json(s, config);
                 }));
     server_.Post(api + R"(/models/([0-9a-f]{32})/configs)",
-                 admin([this, with_config, parse_args, parse_env, check_alias, config_changed](const Request& q,
-                                                                                                        Response& s) {
+                 admin([this, with_config, parse_args, parse_env, check_alias, settle_alias,
+                        config_changed](const Request& q, Response& s) {
                      const Json body        = body_json(q);
                      const std::string name = trim(json_or<std::string>(body, "name", ""));
                      if (name.empty()) { throw std::invalid_argument("a configuration needs a name"); }
@@ -436,18 +450,7 @@ void Launcher::register_config_routes(const std::string& api) {
                          }
                          stored.updated_at = now_ms();
                          store_.put_model_config(id, stored);
-                         // Its derived model id must not clash with another configuration's.
-                         if (!stored.alias) {
-                             const std::string alias = config_default_alias(id, *ref.model, scan);
-                             for (const ScannedModel& other : scan.models) {
-                                 for (const std::string& other_id : config_ids(other)) {
-                                     if (other_id != id && iequals(effective_alias(other_id, other, scan), alias)) {
-                                         stored.alias = alias + "-" + id.substr(id.find('@') + 1, 4);
-                                         store_.put_model_config(id, stored);
-                                     }
-                                 }
-                             }
-                         }
+                         if (!stored.alias) { settle_alias(id, stored, *ref.model, scan); }
                          config = model_config_json(id, *ref.model, scan);
                      });
                      config_changed(config, "created");
@@ -597,7 +600,10 @@ void Launcher::register_config_routes(const std::string& api) {
                  }));
     server_.Post(api + "/restart", admin([this](const Request& q, Response& s) {
                      const InstanceSnapshot instance = supervisor_->snapshot();
-                     if (instance.model_key.empty()) { throw std::invalid_argument("no model is loaded"); }
+                     // After an Unload the snapshot still names the model.
+                     if (instance.model_key.empty() || instance.state == InstanceState::Idle) {
+                         throw std::invalid_argument("no model is loaded");
+                     }
                      // A page that asks for the restart of one model (the one it saved a setting of) must not restart
                      // another that was loaded meanwhile.
                      if (const std::string model = json_or<std::string>(body_json(q), "model", "");
@@ -680,8 +686,9 @@ void Launcher::register_download_routes(const std::string& api) {
                  }));
     server_.Delete(api + R"(/downloads/([0-9a-f]+))", admin([this](const Request& q, Response& s) {
                        if (!downloads_->remove(q.matches[1].str())) {
-                           // Still running or not there: nothing was removed, and the page is told so.
-                           send_error(s, 409, "not_removed", "that download is not finished: cancel it first");
+                           // Not finished, or cancelled and still letting go of its files: the page is told so.
+                           send_error(s, 409, "not_removed",
+                                      "that download is still running or stopping: cancel it, or try again in a moment");
                            return;
                        }
                        send_json(s, downloads_->list());
@@ -847,6 +854,9 @@ void Launcher::register_disk_routes(const std::string& api) {
                        if (!another_copy) {
                            for (const auto& [id, config] : store_.named_configs(key)) { store_.erase_model_config(id); }
                            store_.erase_model_config(key);
+                           // The answer is the library without it, not the one of before the scan that follows.
+                           std::lock_guard lock(library_mutex_);
+                           std::erase_if(library_.models, [&key](const ScannedModel& model) { return model.key == key; });
                        }
                        request_scan();
                        Json answer = library_json();
@@ -860,9 +870,9 @@ void Launcher::register_disk_routes(const std::string& api) {
                        std::vector<std::filesystem::path> named_as;
                        std::filesystem::path folder;
                        std::string file_name;
+                       const std::string kind = q.matches[1].str(), key = q.matches[2].str();
                        {
                            std::lock_guard lock(library_mutex_);
-                           const std::string kind = q.matches[1].str(), key = q.matches[2].str();
                            if (kind == "drafters") {
                                for (const ScannedDrafter& drafter : library_.drafters) {
                                    if (drafter.key == key) { files = named_as = {drafter.path}, file_name = drafter.file_name; }
@@ -933,6 +943,15 @@ void Launcher::register_disk_routes(const std::string& api) {
                            std::error_code ignored;
                            if (std::filesystem::is_empty(folder, ignored)) { std::filesystem::remove(folder, ignored); }
                        }
+                       {
+                           // As for a model: the answer is the library without it.
+                           std::lock_guard lock(library_mutex_);
+                           const auto deleted = [&key](const auto& item) { return item.key == key; };
+                           if (kind == "drafters") { std::erase_if(library_.drafters, deleted); }
+                           if (kind == "ngram") { std::erase_if(library_.ngram_volumes, deleted); }
+                           if (kind == "adapters") { std::erase_if(library_.adapters, deleted); }
+                           if (kind == "sidecars") { std::erase_if(library_.sidecars, deleted); }
+                       }
                        request_scan();
                        Json answer           = library_json();
                        answer["freed_bytes"] = freed;
@@ -955,19 +974,22 @@ void Launcher::register_disk_routes(const std::string& api) {
                      static std::mutex conversion_mutex;
                      std::lock_guard conversion(conversion_mutex);
                      const SidecarConversion done = convert_old_sidecar(json);
+                     // The old name, however a configuration spells it (separators, case, relative to the data folder,
+                     // where the server runs): the file has its new name by now, so the paths are compared.
+                     const std::string old_name  = path_identity(json);
                      const std::size_t repointed = store_.rewrite_model_args([&](Args& args) {
                          const std::optional<std::string> value = flag_value(args, "--ablate");
-                         std::error_code error;
-                         if (!value || !(iequals(*value, path_utf8(json)) ||
-                                         std::filesystem::equivalent(utf8_path(*value), done.kept_as, error))) {
-                             return false;
-                         }
+                         if (!value || path_identity(options_.data_dir / utf8_path(*value)) != old_name) { return false; }
                          set_flag(args, "--ablate", path_utf8(done.target));
                          return true;
                      });
                      event("info", "settings",
                            "Ablation sidecar " + name + " converted to " + path_utf8(done.target) +
                                (repointed ? "; " + std::to_string(repointed) + " configuration(s) now name it" : ""));
+                     {
+                         std::lock_guard lock(library_mutex_); // the answer no longer lists it as old
+                         std::erase_if(library_.old_sidecars, [&json](const OldSidecar& old) { return old.path == json; });
+                     }
                      request_scan();
                      send_json(s, {{"target", path_utf8(done.target)},
                                    {"kept_as", path_utf8(done.kept_as)},

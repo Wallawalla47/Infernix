@@ -1577,7 +1577,9 @@ void test_load_advice() {
                               "Muse Glimmer 1.5: no context fits the free device memory", "CUDA Graph instantiation: out of device memory",
                               "cudaMalloc of 1048576 bytes failed: cudaErrorMemoryAllocation: out of memory",
                               "512 MiB of the model's dense weights were placed in shared system memory by the driver's sysmem fallback: free VRAM "
-                              "and start again"}) {
+                              "and start again",
+                              "Muse Glimmer: the CUDA graphs spilled to system memory", "Mistral 5 CUDA graphs spilled to system memory",
+                              "Qwen4: the KV pool's pages do not fit"}) {
         check(classify_load_failure(error) == "vram", (std::string("a VRAM failure: ") + error).c_str());
     }
     for (const char* error : {"--expert-ram-mib 70000 asks for more Host RAM than is free or pinnable now",

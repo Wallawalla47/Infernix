@@ -294,7 +294,7 @@ private:
     // Proxy activity.
     std::uint64_t activity_begin(const httplib::Request& request, const ApiCall& call);
     // The server's metrics: running requests' progress and finished requests' usage, matched to
-    // activity records by their labels.
+    // activity records by the X-Infernix-Proxy-Id each was forwarded with.
     void absorb_metrics(const Json& metrics);
     void activity_update(std::uint64_t id, const std::string& state, int status, const std::optional<std::string>& error);
     [[nodiscard]] Json activity_json() const;
@@ -384,7 +384,7 @@ private:
     std::uint32_t seen_instance_ = 0;
     InstanceState seen_state_    = InstanceState::Idle;
     Json last_incident_          = nullptr;
-    std::deque<std::chrono::steady_clock::time_point> restarts_;
+    std::map<std::string, std::deque<std::chrono::steady_clock::time_point>> restarts_; // by configuration
     int low_ram_samples_ = 0; // telemetry thread only
     std::uint32_t low_ram_instance_ = 0; // the instance those samples were taken during
 

@@ -114,7 +114,8 @@ HfListing hf_list_files(const std::string& repo, const std::string& token, const
         http_get("https://huggingface.co/api/models/" + repo + "/revision/" + revision + "?blobs=true", token, 60, cancel);
     if (!result.error.empty()) { throw std::runtime_error("cannot reach huggingface.co: " + result.error); }
     if (result.status == 401 || result.status == 403) {
-        throw std::runtime_error(repo + " needs a Hugging Face token with access (Settings, Downloads)");
+        throw std::runtime_error(repo + " is gated, private or not there (HTTP " + std::to_string(result.status) + "): " +
+                                 kHfAccessHint);
     }
     if (result.status == 404) {
         // The endpoint names the revision too: a 404 is a missing repository or a missing revision of one.
@@ -219,6 +220,10 @@ std::vector<HfAdapter> hf_search_adapters(const std::string& base, const std::st
     if (!search.empty()) { url += "&search=" + url_encode_path(search); }
     const HttpResult result = http_get(url, token, 60, cancel);
     if (!result.error.empty()) { throw std::runtime_error("cannot reach huggingface.co: " + result.error); }
+    if (result.status == 401 || result.status == 403) {
+        throw std::runtime_error("huggingface.co refused the search (HTTP " + std::to_string(result.status) +
+                                 "): check the token under Settings, Downloads");
+    }
     if (result.status != 200) {
         throw std::runtime_error("huggingface.co answered HTTP " + std::to_string(result.status));
     }

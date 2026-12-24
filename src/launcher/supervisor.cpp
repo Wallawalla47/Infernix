@@ -512,8 +512,10 @@ void Supervisor::attach_monitor(std::uint32_t instance, int port, std::filesyste
     for (;;) {
         {
             std::unique_lock lock(mutex_);
+            // end_load's verdict (an Unload while the server has not answered yet) ends the attach as a stop does.
             if (cv_.wait_for(lock, ready ? std::chrono::milliseconds(1000) : std::chrono::milliseconds(250),
-                             [this] { return stop_requested_ || shutting_down_; })) {
+                             [this, ready] { return stop_requested_ || shutting_down_ || (!ready && load_verdict_); })) {
+                load_verdict_.reset();
                 break;
             }
         }
@@ -703,6 +705,7 @@ void Supervisor::monitor(std::uint32_t instance, const std::filesystem::path& lo
             // Its last lines (why it ended: infernix-serve logs a start failure and exits at once)
             // are read after the exit is seen. Not under the lock: each line passes observe().
             child_->wait_output(std::chrono::seconds(2));
+            log.poll(logs_, instance, log_file); // a server that was taken over writes them to its --log-file
             std::string error;
             std::string warning;
             {

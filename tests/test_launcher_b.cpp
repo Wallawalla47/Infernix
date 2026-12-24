@@ -197,6 +197,65 @@ void test_script_environment() {
           "RX-493: a doubled percent is a literal, not expanded again");
 }
 
+// What an imported script takes from outside itself: the computer's variables, its own arguments and its folder.
+void test_script_surroundings() {
+    const EnvLookup computer = [](const std::string& name) -> std::optional<std::string> {
+        if (lower(name) == "path") { return "C:\\Windows"; }
+        if (name == "LD_LIBRARY_PATH") { return "/usr/lib"; }
+        if (lower(name) == "programfiles(x86)") { return "C:\\Program Files (x86)"; }
+        return std::nullopt;
+    };
+    const auto one = [&](const std::string& text, ScriptShell shell) {
+        const auto commands = parse_launch_script(text, shell, kTakes, {}, computer);
+        check(commands.size() == 1, ("one server command in: " + text).c_str());
+        return commands.empty() ? ScriptCommand{} : commands[0];
+    };
+    // A variable built on the computer's own: kept as text, it would replace PATH with "%PATH%;..." for the server.
+    ScriptCommand cmd = one("set PATH=%PATH%;C:\\CUDA\\bin\r\nset A=1\r\ninfernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
+    check(env_value(cmd, "PATH") == "C:\\Windows;C:\\CUDA\\bin" && cmd.inherited == std::vector<std::string>{"PATH"},
+          "a batch script's addition to PATH has the computer's value, and says so");
+    cmd = one("infernix-serve.exe \"%ProgramFiles(x86)%\\m.ninfer\" --chat-template \"50% done, 60%.txt\"\r\n", ScriptShell::Cmd);
+    check(cmd.artifact == "C:\\Program Files (x86)\\m.ninfer" && contains(cmd.args, {"--chat-template", "50% done, 60%.txt"}),
+          "a computer's variable in the command, and percent signs that name none");
+    ScriptCommand sh = one("export LD_LIBRARY_PATH=/opt/cuda/lib64:$LD_LIBRARY_PATH\nexport B=2\ninfernix-serve m.ninfer\n", ScriptShell::Sh);
+    check(env_value(sh, "LD_LIBRARY_PATH") == "/opt/cuda/lib64:/usr/lib" && sh.inherited == std::vector<std::string>{"LD_LIBRARY_PATH"},
+          "...and a shell script's");
+    check(env_value(one("export X=$NOT_SET\ninfernix-serve m.ninfer\n", ScriptShell::Sh), "X") == "$NOT_SET",
+          "a variable set nowhere stays as written");
+    // `set X=` removes X: kept as an empty value, CUDA_VISIBLE_DEVICES would hide every GPU.
+    cmd = one("set CUDA_VISIBLE_DEVICES=0\r\nset CUDA_VISIBLE_DEVICES=\r\ninfernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
+    check(!env_value(cmd, "CUDA_VISIBLE_DEVICES").has_value(), "set X= removes the variable");
+
+    // The script's own arguments: infernix-serve would refuse the words as they stand.
+    cmd = one("infernix-serve.exe m.ninfer --max-context %1 --lm-head-draft %* %~f2\r\n", ScriptShell::Cmd);
+    check(cmd.args == Args{"--lm-head-draft"} && cmd.dropped == std::vector<std::string>({"--max-context %1", "%*", "%~f2"}),
+          "a batch script's arguments are dropped, with the option one is the value of");
+    sh = one("infernix-serve m.ninfer --threads 4 \"$@\" ${1}\n", ScriptShell::Sh);
+    check(sh.args == Args({"--threads", "4"}) && sh.dropped == std::vector<std::string>({"$@", "${1}"}), "...and a shell script's");
+    check(one("infernix-serve.exe %1 --threads 4\r\n", ScriptShell::Cmd).artifact.empty(), "an artifact given as an argument is none");
+
+    // The folder the command runs in.
+#ifdef _WIN32
+    const std::string root = "D:\\models";
+#else
+    const std::string root = "/models";
+#endif
+    cmd = one("cd /d \"" + root + "\"\r\ncd sub dir\r\ninfernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
+    check(cmd.folder == path_utf8(utf8_path(root) / "sub dir") && !cmd.folder_unknown, "cd to a folder, then to one inside it");
+    cmd = one("cd /d \"%~dp0\"\r\ninfernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
+    check(cmd.folder.empty() && cmd.folder_unknown && !cmd.script_relative, "cd to the script's own folder");
+    sh = one("cd \"$(dirname \"$0\")\" || exit 1\ninfernix-serve m.ninfer\n", ScriptShell::Sh);
+    check(sh.folder.empty() && sh.folder_unknown, "...in a shell script");
+    cmd = one("infernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
+    check(cmd.folder.empty() && !cmd.folder_unknown, "no cd: the folder it was started in");
+
+    // Which shell a pasted command is for: a drive path's backslashes are lost to a POSIX reader.
+    check(script_shell("infernix-serve D:\\m\\x.infernix --lora D:\\loras\\a", "") == ScriptShell::Cmd &&
+              script_shell("infernix-serve m.infernix ^\r\n --threads 4", "") == ScriptShell::Cmd &&
+              script_shell("infernix-serve /m/x.infernix --chat-template 'a b'", "") == ScriptShell::Sh,
+          "a pasted command line with a drive path or a caret is cmd's");
+}
+
 void test_script_artifact_match() {
     ScannedModel first;
     first.key       = "k1";
@@ -1005,6 +1064,32 @@ void test_scan_caches() {
                                           [](const std::string& f) { return f.find("incomplete") != std::string::npos; }),
           "DR-877: a truncated entry file is listed incomplete, which refuses its load");
 
+    // A drafter still being copied (its header whole, its payload not) is not offered: as the newest file it would become
+    // the default drafter, and its copy elsewhere would be hidden by it.
+    {
+        const Json drafter = {
+            {"components",
+             {{"dflash2",
+               {{"config",
+                 {{"model_type", "qwen3"},
+                  {"target_config",
+                   {{"architectures", Json::array({"Qwen4ExpForCausalLM"})}, {"hidden_size", 2560}, {"num_hidden_layers", 48}, {"vocab_size", 248320}}}}},
+                {"target", "text"}}}}},
+            {"objects", Json::array()},
+            {"files", Json::array({{{"path", nullptr}, {"payload_bytes", 5000}}})},
+            {"metadata", {{"name", "Drafter"}}}};
+        write_entry(dir / "a" / "Drafter.infernix", drafter, 40, 1000);
+        const LibraryScan partial = scan_library({dir}, 1);
+        check(partial.drafters.empty() && std::any_of(partial.issues.begin(), partial.issues.end(),
+                                                      [](const ScanIssue& issue) { return issue.message.find("shorter than its header") != std::string::npos; }),
+              "a truncated drafter is an issue, not a drafter");
+        write_entry(dir / "b" / "Drafter.infernix", drafter, 40, 5000);
+        const LibraryScan both = scan_library({dir}, 1);
+        check(both.drafters.size() == 1 && both.drafters[0].path == dir / "b" / "Drafter.infernix", "...and does not hide a whole copy");
+        fs::remove_all(dir / "a");
+        fs::remove_all(dir / "b");
+    }
+
     // DR-558: a continuation of the right size that belongs to another artifact.
     write_entry(entry, next_directory("Parts"), 1);
     write_part(dir / "Next-00002-of-00002.infernix", 1, 9, 4096 + 2000); // another artifact's id
@@ -1258,20 +1343,24 @@ void test_update_rollback() {
               !fs::exists(dir / "backup" / "chats"),
           "DR-002: only the files the release replaces are backed up");
 #ifdef _WIN32
-    const auto run = [&](const std::vector<std::string>& files_added) {
+    const auto run = [&](const std::vector<std::string>& files_added, std::uint32_t wait_pid = 4294967293u /* none */) {
         UpdateHandOver hand_over;
-        hand_over.wait_pid     = 4294967293u; // no such process
+        hand_over.wait_pid     = wait_pid;
         hand_over.release      = path_utf8(release);
         hand_over.install      = path_utf8(install);
         hand_over.backup       = path_utf8(dir / "backup");
         hand_over.added        = files_added;
         hand_over.retries      = 0;
         hand_over.wait_seconds = 0;
+        hand_over.version      = "2026.12.25";
+        hand_over.failed_note  = path_utf8(dir / "100% not installed.txt");
         const fs::path script  = dir / "apply-update.bat";
         std::ofstream(script, std::ios::binary) << update_hand_over_script(hand_over);
         return std::system(("cmd /d /c \"\"" + path_utf8(script) + "\"\"").c_str());
     };
-    // A locked file fails the copy after a.txt was replaced: everything comes back.
+    const fs::path note = dir / "100% not installed.txt";
+    // A locked file fails the copy after a.txt was replaced: everything comes back, and the launcher that starts again
+    // can say so.
     {
         const HANDLE locked = CreateFileW((install / "z.txt").wstring().c_str(), GENERIC_READ, 0, nullptr,
                                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1282,6 +1371,10 @@ void test_update_rollback() {
         check(text(install / "a.txt") == "old a" && text(install / "z.txt") == "old z" &&
                   !fs::exists(install / "sub" / "new.dll") && text(install / "chats" / "keep.json") == "user data",
               "DR-002: a failed copy left a mixed install instead of the old one");
+        const std::optional<std::string> left = take_failed_update(note);
+        check(left && *left == "2026.12.25",
+              ("a rolled-back update leaves no note of the version: " + left.value_or("none")).c_str());
+        check(!fs::exists(note) && !take_failed_update(note), "the note is read once");
     }
     // Unlocked, the release replaces the old files, keeps the user's and drops the backup.
     reset();
@@ -1291,6 +1384,35 @@ void test_update_rollback() {
               text(install / "sub" / "new.dll") == "new file" && text(install / "chats" / "keep.json") == "user data" &&
               !fs::exists(dir / "backup"),
           "DR-002: a successful update did not install the release and drop the backup");
+    check(!fs::exists(note), "an update that was installed leaves a note that it was not");
+
+    // The script waits for the launcher to exit, whatever tools come first in PATH: here a `find` that never finds.
+    {
+        reset();
+        (void)prepare_update_rollback(release, install, dir / "backup");
+        const fs::path tools = dir / "tools";
+        for (const char* name : {"find.bat", "tasklist.bat", "timeout.bat", "robocopy.bat", "chcp.bat"}) {
+            put(tools / name, "@exit /b 1\r\n");
+        }
+        wchar_t path[32768];
+        const DWORD length = GetEnvironmentVariableW(L"PATH", path, 32768);
+        check(length > 0 && length < 32768, "the test could not read PATH");
+        SetEnvironmentVariableW(L"PATH", (tools.wstring() + L";" + path).c_str());
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        std::wstring line = L"ping.exe -n 4 127.0.0.1";
+        check(CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process),
+              "the test could not start a process to wait for");
+        const int code = run(added, process.dwProcessId);
+        const bool ended = WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0;
+        TerminateProcess(process.hProcess, 0);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        SetEnvironmentVariableW(L"PATH", path);
+        check(ended, "the update did not wait for the launcher to exit with another `find` first in PATH");
+        check(code == 0 && text(install / "a.txt") == "new a", "...nor was it installed with other tools first in PATH");
+    }
 #endif
     std::error_code ignored;
     fs::remove_all(dir, ignored);
@@ -1301,6 +1423,7 @@ void test_update_rollback() {
 int main() {
     test_script_quoting_and_operators();
     test_script_environment();
+    test_script_surroundings();
     test_script_artifact_match();
     test_hub_listing();
     test_download_enqueue();

@@ -11,7 +11,6 @@
 namespace infernix::launcher {
 namespace {
 
-
 // Options that need something of the artifact.
 constexpr std::array<std::string_view, 6> kNeedsVision = {"--vision",          "--vision-offload",  "--vision-max-merged",
                                                           "--media-cache-mib", "--media-live-mib", "--media-preprocess-threads"};

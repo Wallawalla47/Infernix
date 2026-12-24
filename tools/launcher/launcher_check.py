@@ -237,15 +237,13 @@ def serve_log(port: int) -> str:
     return "\n".join(line["text"] for line in call(port, "GET", "/launcher/api/logs?limit=20000")[1]["lines"])
 
 
-# The launcher's families (src/launcher/artifact_scan.cpp) and which of them take the options some checks exercise
-# (src/launcher/option_support.cpp): --lora on the dense Qwen3.5 models, Qwen4-35B-A3B and Inkling 2,
-# --ngram-native-sessions on the Qwen3.5 models.
-QWEN35_DENSE = {"qwen3.8-27b", "qwen3.6-27b", "qwen3.5"}
-QWEN35 = QWEN35_DENSE | {"qwen3.6-35b-a3b", "qwen3.5-122b-a10b"}
+# The launcher's families (src/launcher/artifact_scan.cpp) that take --ngram-native-sessions: the Qwen3.5 models.
+QWEN35 = {"qwen3.8-27b", "qwen3.6-27b", "qwen3.5", "qwen3.6-35b-a3b", "qwen3.5-122b-a10b"}
 
 
 def takes_lora(model: dict) -> bool:
-    return model["family"] in QWEN35_DENSE or model["family"] in ("qwen4-35b-a3b", "inkling2-mini")
+    """Whether the server's option table gives the model --lora."""
+    return "--lora" not in model["option_support"]["unsupported"]
 
 
 
@@ -565,8 +563,8 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         status_lora, adapted = call(port, "POST", f"{cfg}/plan",
                                     {"args": fast + ["--max-context", "65536", "--lora", str(adapter_dir)]})
         labels = [part.get("label") for part in (adapted.get("vram") or {}).get("parts", [])]
-        # The launcher leaves --lora out for a model that does not take it (the MoE models but Qwen4-35B-A3B): there the
-        # LoRA checks are skipped by name, and so is the sidecar's, whose 20 KiB is checked on the same models.
+        # The launcher leaves --lora out for a model that does not take it: there the LoRA checks are skipped by name, and
+        # so is the sidecar's, whose 20 KiB is checked on the same models.
         lora = takes_lora(model)
         no_lora = f"{model['family']} does not take --lora"
         if lora:
@@ -714,6 +712,15 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         text = "".join(piece for _, piece in pieces)
         check("a server's error answer to a stream that waited for the load keeps its message",
               status == 200 and '"error"' in text and "max_tokens must be at least 1" in text, text[:200])
+        # ...and its class: Claude Code compacts for an invalid request, but retries an overloaded server.
+        call(port, "POST", "/launcher/api/unload", {})
+        wait_for(lambda: instance(port)["state"] == "idle", 30)
+        status, kind, headers_at, pieces = stream(port, "/v1/messages", chat("fake-main", -1, True),
+                                                  headers={"anthropic-version": "2023-06-01"})
+        text = "".join(piece for _, piece in pieces)
+        check("...and its type, to an Anthropic client too",
+              status == 200 and "event: error" in text and "invalid_request_error" in text and
+              "overloaded_error" not in text, text[:200])
         # Compaction never streams (the server refuses it): asked to stream during a load, it gets the server's
         # own answer, its status and message, not a stream.
         call(port, "POST", "/launcher/api/unload", {})
@@ -799,6 +806,26 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         status, body = call(port, "POST", "/v1/messages", nameless, headers={"anthropic-version": "2023-06-01"})
         served += status == 200
         check("...an Anthropic one too", status == 200 and (body or {}).get("model") == named_alias, str(body)[:160])
+        # Rejecting names the launcher does not know leaves a request without a name to the loaded model.
+        call(port, "PUT", "/launcher/api/settings", {"unknown_model": "reject"})
+        status, body = call(port, "POST", "/v1/messages", nameless, headers={"anthropic-version": "2023-06-01"})
+        served += status == 200
+        check("...also while unknown names are rejected", status == 200 and (body or {}).get("model") == named_alias, str(body)[:160])
+        status, _ = call(port, "POST", "/v1/chat/completions", chat("gpt-4o", 8))
+        check("...which refuses the names", status == 404, str(status))
+        call(port, "PUT", "/launcher/api/settings", {"unknown_model": "loaded"})
+        # Settings saved while the model runs apply from its next load: until then the list says what the server runs with.
+        named_config = f"/launcher/api/models/{named_id}/config"
+        args_before = call(port, "GET", named_config)[1]["args"]
+        entry = lambda: call(port, "GET", f"/v1/models/{named_alias}")[1]  # noqa: E731
+        before = entry()
+        plain = [a for i, a in enumerate(args_before) if a != "--max-context" and args_before[max(i - 1, 0)] != "--max-context"]
+        call(port, "PUT", named_config, {"args": plain + ["--max-context", "4096"]})
+        now = entry()
+        check("/v1/models describes the running server, not settings saved since",
+              before["state"] == now["state"] == "loaded" and now["context_length"] == before["context_length"] != 4096,
+              f"{before['context_length']} then {now['context_length']}")
+        call(port, "PUT", named_config, {"args": args_before})
         call(port, "PUT", "/launcher/api/settings", {"pin_loaded": True})
         status, _ = call(port, "POST", "/v1/chat/completions", chat("fake-main", 8))
         served += status == 200
@@ -1143,6 +1170,19 @@ def watchdog(launcher: Launcher, port: int, data: Path, skip_ram: bool) -> None:
     kinds = [e["fields"]["kind"] for e in events(port)
              if e["category"] == "watchdog" and isinstance(e.get("fields"), dict) and "kind" in e["fields"]]
     check("every incident is in the event log", kinds == ["crash", "hang", "stall", "crash"], str(kinds))
+
+    # The limit is each configuration's own: another one that crashes now is restarted.
+    status, other = call(port, "POST", f"/launcher/api/models/{key}/configs",
+                         {"name": "Other", "args": base_args + ["--fake-load-ms", "300"]})
+    status, _ = call(port, "POST", "/v1/chat/completions", chat(other["alias"], 8))
+    before = instance(port)
+    try:
+        call(before["port"], "POST", "/fake/crash", {}, timeout=5)
+    except OSError:
+        pass
+    after = incident_after(before["instance"], "crash", 30)
+    check("another configuration's crash is restarted after the first one's limit",
+          status == 200 and bool(after) and after["incident"]["restarted"], str(after and after["incident"]["action"]))
 
     # A load that does not fit in VRAM: the server's own message, and suggestions.
     kv = ("automatic KV capacity requires 11215218944 bytes total (10141477120 bytes minimum Engine runtime "
@@ -1567,6 +1607,26 @@ def takeover(launcher: Launcher, port: int, data: Path) -> None:
             call(port, "POST", f"{api}/unload", {})
         check("takeover: Unload stops the original cleanly",
               bool(wait_for(lambda: original.poll() == 0 and instance(port)["state"] == "idle", 15)))
+        # What a taken-over server writes to its log just before it ends is why it ended.
+        crashing = outside(crash_port := free_port())
+        crash_log = data / "outside-crash.log"
+        crash_log.write_text("", encoding="utf-8")
+        status, _ = call(port, "POST", f"{api}/attach", {"port": crash_port, "take_control": True, "log_file": str(crash_log)})
+        held = ready(port)
+        time.sleep(1.2)  # the log is read once a second: the line below comes between two readings
+        with crash_log.open("a", encoding="utf-8") as lines:
+            lines.write(time.strftime("%Y-%m-%d %H:%M:%S") + ".000  ERROR  engine  the last words of this server\n")
+        try:
+            call(crash_port, "POST", "/fake/crash", {}, timeout=5)
+        except OSError:
+            pass
+        told = wait_for(lambda: (lambda i: i if i and str(crash_port) in i["model_key"] else None)(instance(port).get("incident")),
+                        20, 0.2) or {}
+        check("takeover: a crash names the last error of the server's log", status == 200 and bool(held) and
+              crashing.wait(10) != 0 and "the last words of this server" in told.get("message", ""), str(told)[:240])
+        ready(port, held.get("pid", 0))
+        call(port, "POST", f"{api}/unload", {})
+        wait_for(lambda: instance(port)["state"] == "idle", 15)
         check("takeover: launcher exits", launcher.stop() == 0)
     finally:
         if original.poll() is None:

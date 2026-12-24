@@ -228,10 +228,10 @@ int main(int raw_argc, char** raw_argv) {
         std::printf("  Web UI     %s\n", url.c_str());
         std::printf("  OpenAI     %s/v1\n", url.c_str());
         std::printf("  Anthropic  %s\n", url.c_str());
-        std::printf("  Memory     %s\n",
+        std::printf("  Settings   %s\n",
                     infernix::launcher::path_utf8(options.data_dir / infernix::launcher::Store::kMemoryFile).c_str());
         if (data_fallback) {
-            std::printf("             (the launcher's own folder is read-only, so its memory is kept here)\n");
+            std::printf("             (the launcher's own folder is read-only, so its settings are kept here)\n");
         }
         std::printf("  Event log  %s\n", launcher->event_log_file().c_str());
         std::printf("Press Ctrl+C to stop.\n\n");

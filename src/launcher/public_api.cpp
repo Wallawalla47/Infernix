@@ -93,10 +93,13 @@ std::string body_with_model(const std::string& body, const std::string& model) {
 // supported_parameters).
 Json Launcher::model_entry(const std::string& config_id, const ScannedModel& model, const LibraryScan& scan,
                            bool claude_code) const {
-    const Args args                 = effective_args(config_id, model, scan);
-    const std::uint64_t context     = advertised_context(config_id, model, args);
-    const std::uint64_t max_output  = default_output_tokens(args, context);
     const InstanceSnapshot instance = supervisor_->snapshot();
+    // What the running server was started with, not what was saved since (that applies from the next load), as /props.
+    const bool running = instance.model_key == config_id && !instance.argv.empty() &&
+                         (instance.state == InstanceState::Ready || instance.state == InstanceState::Starting);
+    const Args args                = running ? instance.argv : effective_args(config_id, model, scan);
+    const std::uint64_t context    = advertised_context(config_id, model, args);
+    const std::uint64_t max_output = default_output_tokens(args, context);
     std::string state               = "not-loaded";
     std::string status              = "unloaded";
     std::string state_words         = "loads on first request";
@@ -298,7 +301,8 @@ Json Launcher::props_json(const std::string& config_id, const ScannedModel& mode
     const bool speculative =
         spec ? *spec != "off" && *spec != "none"
              : serve_options().lists_value("--spec", "off") && !has_flag(args, "--lossless") &&
-                   (model.has_mtp || model.has_dflash || model.has_dflash2 || has_flag(args, "--draft-model"));
+                   (model.has_mtp || model.has_dflash || model.has_dflash2 || model.has_dspark ||
+                    has_flag(args, "--draft-model"));
     return {{"default_generation_settings",
              {{"id", 0},
               {"id_task", -1},
@@ -668,7 +672,8 @@ std::optional<std::string> Launcher::route_request(const std::string& name, std:
         routed_by = "name";
         return key;
     }
-    if (settings.unknown_model == "loaded") {
+    // A request that names no model asks for the loaded one: Reject is about names the launcher does not know.
+    if (name.empty() || settings.unknown_model == "loaded") {
         // Like infernix-serve --any-model-name: the loaded (or loading) model, else the default.
         std::optional<std::string> key = loaded();
         if (!key) { key = default_model(); }
@@ -744,9 +749,11 @@ void Launcher::proxy_after_load(const Request& request, Response& response, Acqu
 void Launcher::register_public_routes() {
     server_.Get(R"((?:/v1)?/health)", [this](const Request&, Response& response) {
         const InstanceSnapshot instance = supervisor_->snapshot();
+        // The snapshot keeps the last model's name after it was unloaded.
+        const bool none = instance.alias.empty() || instance.state == InstanceState::Idle;
         send_json(response, {{"status", "ok"},
                              {"state", state_name(instance.state)},
-                             {"model", instance.alias.empty() ? Json(nullptr) : Json(instance.alias)}});
+                             {"model", none ? Json(nullptr) : Json(instance.alias)}});
     });
     // Every public request becomes one event-log line (a proxied one when its exchange ends).
     using PublicHandler = void (Launcher::*)(const Request&, Response&, ApiCall&);
@@ -776,7 +783,7 @@ void Launcher::register_public_routes() {
     server_.Get(R"((?:/v1){0,2}/models)", logged(&Launcher::handle_models));
     server_.Get(R"((?:/v1){0,2}/models/(.+))", logged(&Launcher::handle_models));
     server_.Post(
-        R"((?:/v1)?/v1/(chat/completions|completions|responses|responses/input_tokens|responses/compact|messages|messages/count_tokens|decide|systemone|score))",
+        R"((?:/v1)?/v1/(chat/completions|responses|responses/input_tokens|responses/compact|messages|messages/count_tokens|decide|systemone|score))",
         logged(&Launcher::handle_generation));
     // Stored Responses live in the loaded server.
     server_.Get(R"((?:/v1)?/v1/responses/([^/]+)(/input_items)?)", logged(&Launcher::handle_stateful));

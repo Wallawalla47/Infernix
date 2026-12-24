@@ -10,7 +10,7 @@
 namespace infernix::launcher {
 namespace {
 
-// An NVFP4 conversion, by its recipe or its weight formats ("NVFP4 + FP8").
+// The artifact's file name without its extension and part numbering.
 std::string stem_of(const ScannedModel& model) {
     std::string stem = path_utf8(model.path.stem());
     const std::size_t of = stem.rfind("-of-");

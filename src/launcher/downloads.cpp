@@ -549,7 +549,7 @@ Json Downloads::plan(const Json& request, bool estimate_only) {
             const std::filesystem::path final_path = job->target_dir / utf8_path(file->path);
             if (held_by_other_locked(final_path, *job)) {
                 throw std::invalid_argument(file->path + " in " + path_utf8(job->target_dir) +
-                                            " is already part of another unfinished download: let it finish, or cancel it");
+                                            " is already part of another unfinished download: resume or cancel that one");
             }
         }
         created = job_json_locked(*job);
@@ -1201,8 +1201,13 @@ bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::f
                 }
                 // Discard the partial chunk; it is fetched again whole.
                 file.done -= transfer.written;
-                if (status == 401 || status == 403 || status == 404) {
-                    fail("huggingface.co answered HTTP " + std::to_string(status) + " for " + file.path);
+                if (status == 401 || status == 403) {
+                    fail("huggingface.co refused " + file.path + " (HTTP " + std::to_string(status) + "): " + kHfAccessHint +
+                         ", then resume the download");
+                    break;
+                }
+                if (status == 404) {
+                    fail("huggingface.co has no " + file.path + " in " + job.repo + " (HTTP 404)");
                     break;
                 }
                 last_error = transfer.bad_status ? "unexpected HTTP " + std::to_string(status) + " for a range request"

@@ -368,6 +368,33 @@ std::string error_message(const std::string& body, int status) {
     return body.empty() ? "HTTP " + std::to_string(status) : body.substr(0, 500);
 }
 
+// The server's error answer as one event of the client's protocol: its own error object, type and code included, so the
+// client acts on it as on the plain answer (Claude Code compacts for a prompt that is too long, but retries an
+// overloaded server). A body that holds none gets its type from the status.
+std::string relayed_error_event(StreamDialect dialect, const std::string& body, int status) {
+    const Json value = Json::parse(body, nullptr, false);
+    const bool own   = value.is_object() && value.contains("error") && value["error"].is_object();
+    Json error       = own ? value["error"] : Json{{"message", error_message(body, status)}};
+    if (dialect == StreamDialect::Anthropic) {
+        if (!error.contains("type")) {
+            error["type"] = status == 401   ? "authentication_error"
+                            : status == 403 ? "permission_error"
+                            : status == 404 ? "not_found_error"
+                            : status == 413 ? "request_too_large"
+                            : status == 429 ? "rate_limit_error"
+                            : status < 500  ? "invalid_request_error"
+                            : status == 503 || status == 529 ? "overloaded_error"
+                                                             : "api_error";
+        }
+        return "event: error\ndata: " + dump_lenient({{"type", "error"}, {"error", error}}) + "\n\n";
+    }
+    if (!own) {
+        error["type"] = status < 500 ? "invalid_request_error" : "server_error";
+        error["code"] = "http_" + std::to_string(status);
+    }
+    return "data: " + dump_lenient({{"error", error}}) + "\n\n";
+}
+
 } // namespace
 
 void forward_request(const httplib::Request& request, httplib::Response& response, int port,
@@ -590,8 +617,7 @@ void forward_after_load(const httplib::Request& request, httplib::Response& resp
                     bridge->body.clear();
                     bridge->chunks.clear();
                     lock.unlock();
-                    const std::string event =
-                        error_event(dialect, "http_" + std::to_string(bridge->status), error_message(body, bridge->status));
+                    const std::string event = relayed_error_event(dialect, body, bridge->status);
                     bridge->delivered(event);
                     sink.write(event.data(), event.size());
                     sink.done();
@@ -615,7 +641,13 @@ void forward_after_load(const httplib::Request& request, httplib::Response& resp
         [loading](bool success) {
             if (success) { return; }
             loading->cancelled = true;
-            if (loading->bridge) { loading->bridge->abandon_stream(); }
+            if (loading->bridge) {
+                loading->bridge->abandon_stream();
+            } else if (loading->outcome.status == 0) {
+                // The connection was found closed between two keep-alives, so no write failed.
+                loading->outcome.status = 499;
+                loading->outcome.error  = "client disconnected while the model loaded";
+            }
         });
 }
 
