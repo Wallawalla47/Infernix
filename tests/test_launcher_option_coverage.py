@@ -4,14 +4,18 @@ Every option infernix-serve accepts has a control in the form
 (apps/launcher/web/src/pages/configure/options.ts) or is one the launcher sets itself
 (LAUNCHER_FLAGS there); the form names no option the server lacks; and a control is a switch
 exactly where the server's option takes no value, a list exactly where it may be repeated. Two
-options the server refuses together clear each other. An option added to the server without a control fails here, so the launcher keeps offering
-everything the server can do.
+options the server refuses together clear each other. An option added to the server without a control
+fails here, so the launcher keeps offering everything the server can do.
+
+The form's limits, list values and defaults are repeated in fixtures/launcher_option_limits.json: this
+test holds the form to it, test_option_matrix.cpp the server.
 
 Run with pytest, or directly: python tests/test_launcher_option_coverage.py
 """
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -20,6 +24,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SERVE_OPTIONS = ROOT / "src" / "serve" / "serve_options.cpp"
 FORM_OPTIONS = ROOT / "apps" / "launcher" / "web" / "src" / "pages" / "configure" / "options.ts"
 FORM_ARGS = ROOT / "apps" / "launcher" / "web" / "src" / "lib" / "args.ts"
+LIMITS = ROOT / "tests" / "fixtures" / "launcher_option_limits.json"
+LAUNCHER = ROOT / "src" / "launcher" / "launcher.cpp"
 
 
 def serve_options() -> dict[str, str]:
@@ -94,6 +100,63 @@ def test_switches_match_the_server() -> None:
         if kind == "switch" and flag not in known_switches:
             wrong.append(f"{flag}: a switch missing from KNOWN_SWITCHES in args.ts")
     assert not wrong, "; ".join(wrong)
+
+
+def number_facts(block: str, over: bool = False) -> dict[str, float | None]:
+    """A control's min and max, and the default its placeholder states as "N (default)". `over`: a model's own, where
+    another placeholder means that no number is stated (None)."""
+    bare = re.sub(r'"(?:[^"\\]|\\.)*"', '""', block)
+    facts = {}
+    for name in ("min", "max"):
+        if found := re.search(rf"(?:^|[{{,])\s*{name}: (-?[\d.]+)", bare, re.M):
+            facts[name] = json.loads(found.group(1))
+    if found := re.search(r'placeholder: "(\d+(?:\.\d+)?) \(default\)"', block):
+        facts["default"] = json.loads(found.group(1))
+    elif over and "placeholder:" in bare:
+        facts["default"] = None
+    return facts
+
+
+def form_limits() -> dict[str, dict]:
+    """What options.ts says of its numbers and lists: options (flag -> number_facts), models (a model type's own,
+    over them) and values (flag -> a list's values)."""
+    text = FORM_OPTIONS.read_text(encoding="utf-8")
+    listed = {
+        name: re.findall(r'\{ value: "([^"]*)"', block)
+        for name, block in re.findall(r"export const (\w+_OPTIONS) = \[(.*?)\n\];", text, re.S)
+    }
+    out: dict[str, dict] = {"options": {}, "models": {}, "values": {}}
+    for control in re.split(r"\n\s*\{\s*\n\s*kind: ", text)[1:]:
+        control = control.split("\n    },")[0]
+        flag = re.search(r'flag: "(--[a-z0-9-]+)"', control).group(1)
+        if control.startswith('"select"'):
+            named = re.search(r"options: (\w+_OPTIONS)", control)
+            block = re.search(r"options: \[(.*?)\]", control, re.S)
+            out["values"][flag] = listed[named.group(1)] if named else (
+                re.findall(r'\{ value: "([^"]*)"', block.group(1)) or re.findall(r'"([^"]*)"', block.group(1)))
+        elif facts := number_facts(control):
+            out["options"][flag] = facts
+    models = re.search(r"const MODEL_LIMITS[^=]*= \{\n(.*?)\n\};", text, re.S).group(1)
+    for model, block in re.findall(r"^  (\w+): \{\n(.*?)\n  \},", models, re.S | re.M):
+        own = {flag: number_facts(limits, over=True) for flag, limits in re.findall(r'"(--[a-z0-9-]+)": \{(.*?)\}', block, re.S)}
+        out["models"][model] = {flag: facts for flag, facts in own.items() if facts}
+    return out
+
+
+def test_the_forms_limits_values_and_defaults_are_the_checked_ones() -> None:
+    form = form_limits()
+    assert len(form["options"]) > 45 and len(form["values"]) > 15 and len(form["models"]) == 6, "options.ts was not read"
+    checked = json.loads(LIMITS.read_text(encoding="utf-8"))
+    wrong = [
+        f"{part} {name}: the form has {form[part].get(name)}, the fixture {checked[part].get(name)}"
+        for part in form
+        for name in sorted(set(form[part]) | set(checked[part]))
+        if form[part].get(name) != checked[part].get(name)
+    ]
+    assert not wrong, f"{LIMITS.name}, which test_option_matrix holds the server to: {wrong}"
+    # The one limit that is the launcher's own: what its listener takes.
+    launcher = re.search(r"set_payload_max_length\((\d+)ull << 20\)", LAUNCHER.read_text(encoding="utf-8"))
+    assert launcher and int(launcher.group(1)) == form["options"]["--max-request-mib"]["max"], "the launcher's largest request"
 
 
 def form_excludes() -> dict[str, set[str]]:

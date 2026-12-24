@@ -191,6 +191,17 @@ export function setExcluding(
   return excludes.reduce<string[]>((current, other) => setFlag(current, other, null, takesValue), next);
 }
 
+/** What the server would refuse in a number's `value` (null: nothing), by the limits its option has. */
+export function rangeProblem(value: string, min: number | undefined, max: number | undefined): string | null {
+  if (value === "" || value === "auto") return null;
+  const number = Number(value);
+  if (Number.isNaN(number)) return "The server takes a number here.";
+  if ((min === undefined || number >= min) && (max === undefined || number <= max)) return null;
+  const text = (limit: number) => limit.toLocaleString("en-US");
+  if (max === undefined) return `The server takes ${text(min ?? 0)} or more.`;
+  return min === undefined ? `The server takes at most ${text(max)}.` : `The server takes ${text(min)} to ${text(max)}.`;
+}
+
 /** The parameters with each change made (a LoadSuggestion's). */
 export function applyChanges(
   args: readonly string[],

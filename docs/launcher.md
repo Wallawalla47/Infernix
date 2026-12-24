@@ -325,7 +325,10 @@ less common options are under **More options**, which stays open while one of th
 browser remembers which sections are open. A control appears only for a model it applies to and
 only when the installed `infernix-serve` lists its option.
 [`tests/test_launcher_option_coverage.py`](../tests/test_launcher_option_coverage.py) fails when an
-option of the server has no control.
+option of the server has no control. A number outside its option's limits, typed or saved, is said to be under its box.
+The limits, the values of the lists and the defaults given as numbers are repeated in
+[`tests/fixtures/launcher_option_limits.json`](../tests/fixtures/launcher_option_limits.json): that test compares the
+form with it, and `tests/test_option_matrix.cpp` what the server accepts, refuses and defaults to.
 
 **Help text.** Each control's **?** tooltip says what the option does and what it changes, with the
 server's default (what `infernix-serve` does without the option); where the model's default

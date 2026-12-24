@@ -65,7 +65,7 @@ The default evaluation uses a 4,096-token context and a 2,048-token stride. Use 
 `--stride` to change that protocol, or score one UTF-8 file with `--text FILE`. Each window is
 prefilled in passes of `--prefill-chunk` tokens (a multiple of 128, default 16384 with offloaded experts,
 4096 on Inkling 2, Mistral 5 Nano and Qwen4-35B-A3B with resident experts,
-and 1024 otherwise; one window a call with `--lossless` on Qwen4), recorded in
+2048 on Muse Glimmer 1.5 and 1024 otherwise; one window a call with `--lossless` on Qwen4), recorded in
 `report.json` as `prefill_chunk_tokens`. On Qwen, INT8, NVFP4, FP8 and K8V4 KV round it down to whole
 prompt-attention waves (896 tokens on Qwen3.8-27B). The pass size changes only the order of
 rounding, but on artifacts with 4-bit activations that order matters more than it seems: on the

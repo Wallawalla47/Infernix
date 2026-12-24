@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Hint } from "@/components/ui/tooltip";
-import { getFlag, getFlagValues, setExcluding, setFlagValues, type TakesValue } from "@/lib/args";
+import { getFlag, getFlagValues, rangeProblem, setExcluding, setFlagValues, type TakesValue } from "@/lib/args";
 import { typedValue, type AutoRule } from "@/lib/speculation";
 import { baseName, cleanPath, cn } from "@/lib/utils";
 
@@ -41,6 +41,8 @@ export type Control =
   | (Base & {
       kind: "auto";
       placeholder?: string;
+      min?: number;
+      max?: number;
       autoDefault?: boolean;
       rule?: (args: readonly string[], takesValue: TakesValue) => AutoRule;
     })
@@ -222,6 +224,12 @@ export function CommitInput({
   );
 }
 
+/** A number outside its option's limits, typed or saved: said here, before a load fails on it. */
+function RangeNote({ value, min, max }: { value: string; min?: number; max?: number }) {
+  const problem = rangeProblem(value, min, max);
+  return problem === null ? null : <div className="mt-1 text-xs text-warning">{problem}</div>;
+}
+
 export function ControlField({ control, form }: { control: Control; form: FormContext }) {
   const { args, setArgs, takesValue } = form;
   const current = getFlag(args, control.flag, takesValue);
@@ -253,6 +261,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
             ariaLabel={control.label}
             onCommit={(value) => set(value.length > 0 ? value : null)}
           />
+          <RangeNote value={typeof current === "string" ? current : ""} min={control.min} max={control.max} />
         </Row>
       );
     case "text": {
@@ -354,6 +363,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
               auto
             </label>
           </div>
+          <RangeNote value={text} min={control.min} max={control.max} />
           {rule?.note ? <div className="mt-1 text-xs text-muted-foreground">{rule.note}</div> : null}
         </Row>
       );

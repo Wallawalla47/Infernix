@@ -2,7 +2,8 @@
 // quote is an error and not a silent swallow of the lines after it (RX-569, RX-570), and a flag the server knows to take
 // a value takes the next argument whatever it looks like (DR-386). Run by `npm test` (scripts/test.mjs).
 import {
-  applyChanges, argsToText, dynamicLoraPair, getFlagString, makeTakesValue, quoteArg, setConditionalAdapter, setExcluding, setFlag, tokenize,
+  applyChanges, argsToText, dynamicLoraPair, getFlagString, makeTakesValue, quoteArg, rangeProblem, setConditionalAdapter, setExcluding, setFlag,
+  tokenize,
 } from "@/lib/args";
 
 export function run(): string[] {
@@ -51,6 +52,17 @@ export function run(): string[] {
     check(same(setExcluding(effort, "--no-thinking", false, ["--reasoning-effort"], takesValue), effort), "turning a switch off clears nothing");
     check(same(setExcluding(off, "--reasoning-effort", null, ["--no-thinking"], takesValue), off), "nor does unsetting a value");
   }
+
+  // A number outside its option's limits is said to be, whether typed or saved.
+  check(
+    rangeProblem("0", 1, 1024) === "The server takes 1 to 1,024." && rangeProblem("2.5", 0, 2) !== null && rangeProblem("63", 64, undefined) === "The server takes 64 or more." &&
+      rangeProblem("x", undefined, undefined) !== null,
+    "a value the server refuses is named",
+  );
+  check(
+    [rangeProblem("1", 1, 1024), rangeProblem("1024", 1, 1024), rangeProblem("", 1, 2), rangeProblem("auto", 1, 2), rangeProblem("7", undefined, undefined)].every((one) => one === null),
+    "a value within the limits, none and auto are not",
+  );
 
   // IC-D20: a suggestion is its changes: applied one after the other they all hold, and what was edited since stays.
   {

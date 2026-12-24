@@ -24,4 +24,6 @@ store, formatting and launch-argument helpers. Charts follow the validated refer
 The Configure form is built from one table, [`src/pages/configure/options.ts`](src/pages/configure/options.ts):
 its sections and, for each control, the `infernix-serve` option it edits. An option added to the
 server gets a control there; [`tests/test_launcher_option_coverage.py`](../../../tests/test_launcher_option_coverage.py)
-fails until it has one (or is listed as set by the launcher).
+fails until it has one (or is listed as set by the launcher). A changed limit, list or default also goes into
+[`tests/fixtures/launcher_option_limits.json`](../../../tests/fixtures/launcher_option_limits.json), which holds the
+form to the server.

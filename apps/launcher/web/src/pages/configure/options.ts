@@ -35,10 +35,14 @@ import type { Control } from "./controls";
 
 // Which of these a model shows is the server side's to say (the Engine's option table from infernix-serve
 // --option-table and the artifact's facts, src/launcher/option_support.cpp, sent as the model's option_support):
-// nothing here gates by model type. A number's limits do differ by model (controlFor).
+// nothing here gates by model type. A number's limits do differ by model (controlFor). tests/fixtures/
+// launcher_option_limits.json repeats the limits, the values of the lists and the defaults written "N (default)":
+// tests/test_launcher_option_coverage.py compares it with this file, tests/test_option_matrix.cpp with what
+// infernix-serve accepts, refuses and defaults to.
 
 export const KV_OPTIONS = [
   { value: "int8", label: "INT8 (recommended)" },
+  { value: "bf16", label: "BF16 (the largest)" },
   { value: "fp8", label: "FP8" },
   { value: "fp8-blocked", label: "FP8 blocked (Mistral reference)" },
   { value: "nvfp4", label: "NVFP4" },
@@ -67,24 +71,64 @@ export interface FormSection {
   controls: Control[];
 }
 
-// A model's own limits for a number (src/product/launch_model_limits.h, which the server checks), over the control's.
-const MUSE_LIMITS: Record<string, Pick<Extract<Control, { kind: "number" }>, "help" | "min" | "max" | "step">> = {
-  "--prefill-chunk": {
-    help: "Tokens per prefill step, 1-2048 on Muse Glimmer 1.5 (default 1024).",
-    min: 1,
-    max: 2048,
-    step: 1,
+type ModelLimits = Partial<Pick<Extract<Control, { kind: "number" }>, "help" | "placeholder" | "min" | "max" | "step">>;
+
+// A model's own limits and defaults for a number, over the control's, by its model_type: what the server's parser
+// (src/product/launch_model_limits.h) and the model's start enforce.
+const MODEL_LIMITS: Record<string, Record<string, ModelLimits>> = {
+  qwen3_5_moe_text: {
+    "--prefill-chunk": { placeholder: "default" },
+    "--expert-tail-skip": { max: 7 },
   },
-  "--top-k": {
-    help: "Sample only from the K most likely tokens (0-64 on Muse Glimmer 1.5). 0 is no limit of its own: the top-64 cap. Unset: the model's preset.",
-    min: 0,
-    max: 64,
+  qwen4_exp_text: {
+    "--prefill-chunk": { placeholder: "default" },
+    "--host-context-mib": { min: 1 },
+    "--cache-next-turn-ms": { placeholder: "0 (default)" },
+    "--ngram-draft-tokens": { max: 15 },
+    "--loop-passes": { placeholder: "the adapter's" },
+  },
+  qwen4_moe_text: {
+    "--prefill-chunk": { placeholder: "default" },
+    "--host-context-mib": { min: 1 },
+    "--cache-next-turn-ms": { placeholder: "0 (default)" },
+    "--ngram-draft-tokens": { max: 15 },
+    "--loop-passes": { placeholder: "the adapter's" },
+  },
+  inkling2_loop_text: {
+    "--prefill-chunk": { placeholder: "4096 (default)", max: 8064 },
+    "--host-context-mib": { min: 1 },
+    "--cache-tap-ladder": { min: 0 },
+    "--cache-tap-min-gap": { min: 0 },
+    "--ngram-draft-tokens": { max: 15 },
+  },
+  mistral_large5: {
+    "--prefill-chunk": { placeholder: "default", max: 16384 },
+    "--cache-tap-ladder": { min: 0 },
+    "--cache-tap-min-gap": { min: 0 },
+    "--cache-next-turn-ms": { placeholder: "0 (default)" },
+    "--ngram-draft-tokens": { max: 15 },
+  },
+  muse_glimmer_text: {
+    "--prefill-chunk": {
+      help: "Tokens per prefill step, 1-2048 on Muse Glimmer 1.5 (default 2048 for a request alone and 1024 beside others; 256 with the lossless route).",
+      placeholder: "2048 (default)",
+      min: 1,
+      max: 2048,
+      step: 1,
+    },
+    "--top-k": {
+      help: "Sample only from the K most likely tokens (0-64 on Muse Glimmer 1.5). 0 is no limit of its own: the top-64 cap. Unset: the model's preset.",
+      max: 64,
+    },
+    "--cache-tap-ladder": { min: 0 },
+    "--cache-tap-min-gap": { min: 0 },
+    "--cache-next-turn-ms": { placeholder: "0 (default)" },
   },
 };
 
 /** The control as a model takes it. */
 export function controlFor(control: Control, modelType: string): Control {
-  const own = control.kind === "number" && modelType === "muse_glimmer_text" ? MUSE_LIMITS[control.flag] : undefined;
+  const own = control.kind === "number" || control.kind === "auto" ? MODEL_LIMITS[modelType]?.[control.flag] : undefined;
   return own ? ({ ...control, ...own } as Control) : control;
 }
 
@@ -121,6 +165,7 @@ const CONTEXT: FormSection = {
       help: "VRAM that startup sizing leaves free for the display and other programs (default auto: 1024 MiB with a display on the GPU, 256 without). Qwen3.5 models apply it only with KV capacity auto; with offloaded experts it is left after the expert cache.",
       usage: "Raise it if other programs need VRAM while the model is loaded. Lower it to give the KV cache (or the expert cache) more. Will it fit? shows the effect.",
       placeholder: "auto (default)",
+      min: 0,
     },
     {
       kind: "switch",
@@ -151,9 +196,9 @@ const CONTEXT: FormSection = {
       kind: "number",
       flag: "--prefill-chunk",
       label: "Prefill chunk",
-      help: "Tokens per prefill step, a multiple of 128 (default 16384 with offloaded experts; 4096 on Inkling 2 and on Qwen4-35B-A3B with resident experts; 1024 otherwise). With INT8 and other quantized KV it is rounded down to whole attention waves.",
+      help: "Tokens per prefill step, a multiple of 128 (default 16384 with offloaded experts, on Mistral 5 Nano the widest up to it that fits; 4096 on Inkling 2 and on Qwen4-35B-A3B with resident experts; 1024 on the other Qwen models). With INT8 and other quantized KV it is rounded down to whole attention waves.",
       usage: "Leave at the default. A larger chunk makes every other request wait longer and takes KV cache for its workspace; on the 27Bs prefill already takes 4,096-token steps while nothing else runs.",
-      placeholder: "default",
+      placeholder: "1024 (default)",
       min: 128,
       step: 128,
       more: true,
@@ -166,6 +211,7 @@ const CONTEXT: FormSection = {
       usage: "Lower it only to free KV cache: 1-2K-token chunks over long context then slow (64 MiB: up to 27 % slower attention; 128: 2-5 %; 192 and up: under 1 %). Otherwise leave it.",
       placeholder: "256 (default)",
       min: 0,
+      max: 16384,
       more: true,
     },
     {
@@ -228,6 +274,7 @@ const PREFIX_CACHE: FormSection = {
       help: "Pinned RAM for the prefix cache's Host tier, where KV blocks and state snapshots wait that no longer fit in VRAM. auto (the default): all the RAM the model, its experts and its n-gram table leave beyond 'RAM left free', at least 1024 MiB. 0 keeps the cache in VRAM only.",
       usage: "Leave on auto for the most reuse, or set a size to keep RAM for other programs. Qwen3.8-Flash-Next needs a positive size. Longer histories than the cache holds are recomputed.",
       placeholder: "auto (default)",
+      min: 0,
     },
     {
       kind: "number",
@@ -237,6 +284,7 @@ const PREFIX_CACHE: FormSection = {
       usage: "Use it for many long conversations that outgrow RAM. It writes whenever the Host tier fills, which wears the SSD (the log and /metrics report the bytes written; see the write budget below). The file is removed when the model unloads, unless the prefix cache is kept (Settings, Keep each model's prefix cache, or a prefix cache file below): then the SSD tier is kept too.",
       placeholder: "off (default)",
       min: 1,
+      max: 1048576,
       step: 1,
     },
     {
@@ -262,10 +310,11 @@ const PREFIX_CACHE: FormSection = {
       kind: "number",
       flag: "--cache-next-turn-ms",
       label: "Next-turn prefill (ms)",
-      help: "After a reply, once the server has been idle this long, it prefills the conversation's next turn as its next request will render it. Any request that arrives takes over at once, and the output never changes. 0 turns it off. Default 150 (Inkling 2: 1000, 0 with the lossless route; Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano: 0, off).",
-      usage: "Leave at the default: it makes the next turn of a chat or agent start from a warm cache. Defaults: 150; Inkling 2 1000 (0 with the lossless route); Qwen3.8-Flash-Next 0, and refused with the reproducible and lossless routes.",
-      placeholder: "model default",
+      help: "After a reply, once the server has been idle this long, it prefills the conversation's next turn as its next request will render it. Any request that arrives takes over at once, and the output never changes. 0 turns it off. Default 150 (Inkling 2: 0 with the lossless route); 0, off, on Qwen3.8-Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5.",
+      usage: "Leave at the default: it makes the next turn of a chat or agent start from a warm cache. Qwen3.8-Flash-Next and Qwen4-35B-A3B refuse it with the reproducible and lossless routes.",
+      placeholder: "150 (default)",
       min: 0,
+      max: 3600000,
     },
     {
       kind: "text",
@@ -287,6 +336,7 @@ const PREFIX_CACHE: FormSection = {
       usage: "Use it if a crash or power loss would cost you a long-built cache. Each save rewrites the whole file (several GB) and wears an SSD faster: prefer 15-60 minutes.",
       placeholder: "off (only at stop)",
       min: 1,
+      max: 525600,
       step: 1,
       more: true,
     },
@@ -298,6 +348,7 @@ const PREFIX_CACHE: FormSection = {
       usage: "Raise it if your tools take longer than 30 s to answer (builds, test runs), so the cache is still there when the result comes back.",
       placeholder: "30 (default)",
       min: 0,
+      max: 3600,
       more: true,
     },
     {
@@ -326,40 +377,42 @@ const PREFIX_CACHE: FormSection = {
       kind: "number",
       flag: "--cache-taps-per-request",
       label: "Snapshots per request",
-      help: "Most new prefill snapshots one request may leave in the cache (default 8; 2 without a Host tier). A snapshot is a point a later request can resume from.",
+      help: "Most new prefill snapshots one request may leave in the cache, 0-64 (default 8; 2 without a Host tier). A snapshot is a point a later request can resume from.",
       usage: "A tuning knob for cache hit rates: leave it unset unless you are tuning them.",
       placeholder: "8 (default)",
       min: 0,
+      max: 64,
       more: true,
     },
     {
       kind: "number",
       flag: "--cache-tap-ladder",
       label: "Snapshot ladder base (tokens)",
-      help: "Base of the ladder of snapshots left over a conversation's history, in tokens (default: the larger of 4096 and twice the prefill chunk).",
+      help: "Base of the ladder of snapshots left over a conversation's history, in tokens, 64 or more on the Qwen models; elsewhere 0 turns the ladder off (default: the larger of 4096 and twice the prefill chunk; 4096 on Mistral 5 Nano and Muse Glimmer 1.5).",
       usage: "A tuning knob: leave it unset unless you are tuning cache hit rates.",
       placeholder: "default",
-      min: 0,
+      min: 64,
       more: true,
     },
     {
       kind: "number",
       flag: "--cache-tap-min-gap",
       label: "Snapshot minimum gap (tokens)",
-      help: "Fewest tokens between two ladder snapshots (default: the larger of 1024 and the prefill chunk).",
+      help: "Fewest tokens between two ladder snapshots, 64 or more on the Qwen models (default: the larger of 1024 and the prefill chunk; 1024 on Mistral 5 Nano and Muse Glimmer 1.5).",
       usage: "A tuning knob: leave it unset unless you are tuning cache hit rates.",
       placeholder: "default",
-      min: 0,
+      min: 64,
       more: true,
     },
     {
       kind: "number",
       flag: "--device-snapshot-slots",
       label: "GPU snapshot slots",
-      help: "State snapshot slots kept in VRAM (default 1 with a Host tier, whose snapshots restore from RAM; concurrency + 2 without one). Qwen3.8-Flash-Next has none.",
+      help: "State snapshot slots kept in VRAM, 1-64 (default 1 with a Host tier, whose snapshots restore from RAM; concurrency + 2 without one).",
       usage: "Leave at the default: each further slot takes VRAM the KV cache would hold (115-187 MiB on the 27B).",
       placeholder: "default",
-      min: 0,
+      min: 1,
+      max: 64,
       more: true,
     },
     {
@@ -386,6 +439,7 @@ const EXPERTS: FormSection = {
       help: "Host RAM for the routed experts (default auto: what RAM left free and the other pinned memory leave). If it is less than all of them need, the rest are read from the artifact on the SSD (the SSD expert tier).",
       usage: "Leave on auto. Lower it to leave RAM for other programs; the experts left out then come from the SSD, which is slower. More than is free is an error.",
       placeholder: "auto (default)",
+      min: 1,
     },
     {
       kind: "select",
@@ -413,6 +467,7 @@ const EXPERTS: FormSection = {
       help: "At most this much of the experts' RAM is page-locked for the GPU; the rest stays in ordinary RAM and the CPU serves it (default auto: what Windows allows, the GPU's shared memory).",
       usage: "Leave on auto. Lower it only to limit how much RAM is locked away from other programs: the experts beyond it are served by the CPU.",
       placeholder: "auto (default)",
+      min: 1,
       more: true,
     },
     {
@@ -502,6 +557,8 @@ const SPECULATION: FormSection = {
       help: "Beside the drafter, proposes copies of earlier text when the output starts repeating it (code, files read, quoted text), and verifies them. 1-63 tokens a round (1-15 on Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 and Mistral 5 Nano), 0 off; auto takes the configuration's measured window. Left empty (the default), Speculative decoding Auto takes that window too, and any other choice copies nothing.",
       usage: "Helps most on agent and coding work that repeats text; other text decodes as fast. Auto copies up to 63 tokens on the Qwen3.8-27B (31 with several requests) and on Muse Glimmer 1.5, 15 on Qwen4-35B-A3B with its experts in VRAM and 7 on Mistral 5 Nano with one request and INT8 KV. Elsewhere it keeps copies off (Inkling 2 refuses auto: name a window). Give 0 to turn copies off.",
       placeholder: "with Auto: measured",
+      min: 0,
+      max: 63,
     },
     {
       kind: "number",
@@ -529,7 +586,7 @@ const SPECULATION: FormSection = {
       kind: "number",
       flag: "--draft-tree-paths",
       label: "Tree branches",
-      help: "Most branches (root-to-leaf paths) in each draft or n-gram tree, 2-8 (default 8; Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2, Muse Glimmer 1.5 and Mistral 5 Nano use at most 3).",
+      help: "Most branches (root-to-leaf paths) in each draft or n-gram tree, 2-8 (default 8; Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 and Mistral 5 Nano use at most 3).",
       usage: "Fewer branches make smaller trees. Leave at 8 unless you are tuning trees.",
       placeholder: "8 (default)",
       min: 2,
@@ -542,7 +599,7 @@ const SPECULATION: FormSection = {
       flag: "--ngram-tree-nodes",
       label: "N-gram trees",
       help: "Where copy sources continue differently (such as two versions of a file), verifies them as one tree of up to N tokens (4-32) instead of one copy. Same output distribution. 0, the default, keeps single copies.",
-      usage: "Use it when sessions hold several versions of the same text. Needs N-gram copy drafts. Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2, Muse Glimmer 1.5 and Mistral 5 Nano verify each path as its own row (at most 3; Inkling 2 each on a lane of its own, so Max concurrency 7 or fewer).",
+      usage: "Use it when sessions hold several versions of the same text. Needs N-gram copy drafts. Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 and Mistral 5 Nano verify each path as its own row (at most 3; Inkling 2 each on a lane of its own, so Max concurrency 7 or fewer).",
       placeholder: "0 (off)",
       min: 0,
       max: 32,
@@ -575,10 +632,10 @@ const SPECULATION: FormSection = {
       kind: "number",
       flag: "--ngram-session-mib",
       label: "N-gram sources per session (MiB)",
-      help: "Each session's share of the archive (default 128). Used only with the archive above.",
+      help: "Each session's share of the archive, at most all of it (default 128). Used only with the archive above.",
       usage: "Raise it for sessions that hold a lot of source text.",
       placeholder: "128 (default)",
-      min: 0,
+      min: 1,
       more: true,
     },
     {
@@ -798,16 +855,17 @@ const CLIENTS: FormSection = {
       help: "Longest a request may wait, preparation and admission together, before it is refused with 503 request_queue_timeout. Default 30000.",
       usage: "Raise it to minutes for agents that send several requests at once, so the later ones wait instead of failing. The launcher's default configuration sets 900000.",
       placeholder: "30000 (default)",
-      min: 0,
+      min: 1,
     },
     {
       kind: "number",
       flag: "--max-pending-requests",
       label: "Queued requests",
-      help: "Requests allowed to wait for a lane beside the ones running (default 16). More are refused.",
+      help: "Requests allowed to wait for a lane beside the ones running, 1-1024 (default 16). More are refused.",
       usage: "Raise it if clients send bursts bigger than the lanes plus 16. Each waiting request holds an HTTP worker.",
       placeholder: "16 (default)",
-      min: 0,
+      min: 1,
+      max: 1024,
     },
     {
       kind: "number",
@@ -864,10 +922,11 @@ const CLIENTS: FormSection = {
       kind: "number",
       flag: "--max-request-mib",
       label: "Largest request (MiB)",
-      help: "Largest request body accepted, images included (default 384 MiB).",
+      help: "Largest request body accepted, images included (default 384 MiB). The launcher itself passes on at most 512 MiB.",
       usage: "Raise it if clients send many or large images, or very long prompts, and are refused.",
       placeholder: "384 (default)",
       min: 1,
+      max: 512,
       more: true,
     },
     {
@@ -898,7 +957,7 @@ const CLIENTS: FormSection = {
       help: "How many Responses the server keeps for previous_response_id (default 1024). The least recently used is dropped first.",
       usage: "Raise it if clients continue from older response ids and find them gone. Dropping one removes the stored object, not the cached prompt.",
       placeholder: "1024 (default)",
-      min: 0,
+      min: 1,
       more: true,
     },
     {
@@ -908,7 +967,7 @@ const CLIENTS: FormSection = {
       help: "Memory the stored Responses may take for previous_response_id (default 256 MiB). A request too big for it is refused with response_store_capacity_exceeded.",
       usage: "Raise it for large inputs or images that clients store; retry with store false otherwise.",
       placeholder: "256 (default)",
-      min: 0,
+      min: 1,
       more: true,
     },
     {
@@ -936,6 +995,7 @@ const SAMPLING: FormSection = {
       usage: "Leave unset to use the model's recommended sampling (Qwen3.8: 1.0 thinking, 0.7 non-thinking). Set it to give every client that sends none the same value.",
       placeholder: "model preset",
       min: 0,
+      max: 2,
       step: 0.05,
     },
     {
@@ -977,6 +1037,8 @@ const SAMPLING: FormSection = {
       help: "-2 to 2. A positive value discourages tokens that have already appeared, however often. Unset: the model's preset.",
       usage: "Raise it if answers repeat themselves. Qwen3.8-27B presets: 0 when thinking, 1.5 when not. It is 0 with an output constraint.",
       placeholder: "model preset",
+      min: -2,
+      max: 2,
       step: 0.1,
     },
     {
@@ -986,6 +1048,8 @@ const SAMPLING: FormSection = {
       help: "-2 to 2. A positive value discourages tokens in proportion to how often they have appeared. Unset (the default): the model's preset, 0.",
       usage: "Leave at 0 unless output repeats the same words.",
       placeholder: "0",
+      min: -2,
+      max: 2,
       step: 0.1,
     },
     {
@@ -995,6 +1059,7 @@ const SAMPLING: FormSection = {
       help: "Fixed random seed for requests that send none (default: a fresh random seed per request).",
       usage: "Set it to make sampled output repeatable between runs. With the reproducible route the same request and seed give the same output whatever else is running.",
       placeholder: "random",
+      min: 0,
     },
     {
       kind: "switch",
@@ -1059,7 +1124,7 @@ const VISION: FormSection = {
       help: "Cap on the prepared images and video of the requests being processed, the cache's included (default 2048 MiB).",
       usage: "Leave at the default.",
       placeholder: "2048 (default)",
-      min: 0,
+      min: 1,
       more: true,
     },
     {
@@ -1141,10 +1206,11 @@ const ROUTES: FormSection = {
       kind: "number",
       flag: "--expert-tail-skip",
       label: "Expert tail skip (approximate)",
-      help: "Off by default. Skip a missing expert if every use ranks it at R or lower. R ranges from 1 to 9 on Flash-Next and Mistral 5 Nano, and from 1 to 7 on the 122B. Nano requires CPU assistance and skips jobs of up to eight entries. The output depends on cache contents.",
-      usage: "A trade of quality for decode speed; k-1 skips least. Off by default, and refused by the reproducible route. Prefill is unchanged.",
+      help: "Off (0) by default. Skip a missing expert if every use ranks it at R or lower. R ranges from 1 to 9 on Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano, and from 1 to 7 on the 122B. Nano requires CPU assistance and skips jobs of up to eight entries. The output depends on cache contents.",
+      usage: "A trade of quality for decode speed; 9 (7 on the 122B) skips least. Off by default, and refused by the reproducible route. Prefill is unchanged.",
       placeholder: "off",
-      min: 1,
+      min: 0,
+      max: 9,
     },
     {
       kind: "select",
