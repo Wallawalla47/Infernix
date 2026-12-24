@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -27,6 +28,21 @@
 #endif
 
 namespace infernix::launcher {
+
+std::optional<std::string> environment_variable(const std::string& name) {
+#ifdef _WIN32
+    const std::wstring key = utf8_path(name).wstring();
+    std::wstring value(32768, L'\0'); // the most a variable may hold
+    SetLastError(ERROR_SUCCESS);
+    const DWORD length = GetEnvironmentVariableW(key.c_str(), value.data(), static_cast<DWORD>(value.size()));
+    if (length >= value.size() || (length == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND)) { return std::nullopt; }
+    value.resize(length);
+    return path_utf8(std::filesystem::path(value));
+#else
+    const char* value = std::getenv(name.c_str());
+    return value != nullptr ? std::optional<std::string>(value) : std::nullopt;
+#endif
+}
 
 std::size_t json_text_nesting(std::string_view text) noexcept {
     std::size_t depth = 0, deepest = 0;

@@ -17,6 +17,9 @@ namespace infernix::launcher {
 
 using Json = nlohmann::json;
 
+// A variable of this process's environment, UTF-8; nullopt when it is not set.
+[[nodiscard]] std::optional<std::string> environment_variable(const std::string& name);
+
 // Unix time in milliseconds.
 [[nodiscard]] std::int64_t now_ms();
 

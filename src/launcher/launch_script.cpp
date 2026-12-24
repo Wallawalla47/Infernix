@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <map>
+#include <regex>
 #include <set>
+#include <utility>
 
 namespace infernix::launcher {
 namespace {
@@ -75,14 +78,87 @@ std::string_view without_bom(std::string_view text) {
     return text;
 }
 
+bool variable_name(std::string_view name) {
+    if (name.empty() || std::isdigit(static_cast<unsigned char>(name[0]))) { return false; }
+    return std::all_of(name.begin(), name.end(),
+                       [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; });
+}
+
+// A name between two percent signs that can be a variable's, ProgramFiles(x86) among them, and not the text between two
+// literal ones ("50% done, 60%").
+bool cmd_name(std::string_view name) {
+    return !name.empty() && !std::isdigit(static_cast<unsigned char>(name[0])) &&
+           std::all_of(name.begin(), name.end(), [](char c) {
+               return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '(' || c == ')';
+           });
+}
+
+// Where a script's commands run: the folder of its last `cd` or `pushd` (ScriptCommand::folder).
+struct ScriptFolder {
+    std::string path;
+    bool unknown = false;
+
+    void change(const std::string& target, bool script_relative) {
+        const std::filesystem::path to = utf8_path(target);
+        // A name still to be expanded ($(dirname "$0"), %CD%) is one only the running script knows.
+        const bool plain = !script_relative && !target.empty() && target.find_first_of("$`%") == std::string::npos;
+        if (plain && to.is_absolute()) {
+            path    = path_utf8(to.lexically_normal());
+            unknown = false;
+        } else if (plain && !path.empty()) {
+            path = path_utf8((utf8_path(path) / to).lexically_normal());
+        } else {
+            path.clear();
+            unknown = true;
+        }
+    }
+};
+
+// Whether a word stands for the script's own arguments: %1, %*, %~f1 in a batch file; $1, $@, $*, ${1}, ${@} in a shell.
+bool script_argument(std::string_view word, bool cmd) {
+    if (cmd) {
+        if (word == "%*") { return true; }
+        if (word.size() < 2 || word[0] != '%' || !std::isdigit(static_cast<unsigned char>(word.back()))) { return false; }
+        const std::string_view between = word.substr(1, word.size() - 2);
+        return between.empty() || (between[0] == '~' && std::all_of(between.begin() + 1, between.end(), [](char c) {
+                                       return std::isalpha(static_cast<unsigned char>(c)) != 0;
+                                   }));
+    }
+    if (!word.starts_with("$")) { return false; }
+    word = word.starts_with("${") && word.ends_with("}") ? word.substr(2, word.size() - 3) : word.substr(1);
+    return word == "@" || word == "*" || (word.size() == 1 && std::isdigit(static_cast<unsigned char>(word[0])));
+}
+
+// The command's words without those that stand for the script's own arguments; an option such a word is the value of goes
+// with it. `dropped` lists what went, as written.
+std::vector<std::string> without_script_arguments(std::vector<std::string> words, bool cmd, const TakesValue& takes_value,
+                                                  std::vector<std::string>& dropped) {
+    std::vector<std::string> kept;
+    for (std::string& word : words) {
+        if (!script_argument(word, cmd)) {
+            kept.push_back(std::move(word));
+            continue;
+        }
+        if (!kept.empty() && kept.back().starts_with("--") && takes_value && takes_value(kept.back()) == true) {
+            dropped.push_back(kept.back() + " " + word);
+            kept.pop_back();
+        } else {
+            dropped.push_back(std::move(word));
+        }
+    }
+    return kept;
+}
+
 // --- Windows batch ---------------------------------------------------------------------------
 
 // %NAME% from the variables the script set; %% a literal percent sign; %~dp0 (the script's folder)
 // dropped, leaving a path relative to it (`relative` says so); anything else left as written. One
 // pass: what a variable or %% yields is not expanded again.
 // A variable whose value was built from %~dp0 (`relative_vars`, lower-case names) carries that provenance to what uses it.
+// A name the script did not set is looked up in `inherited` (`outside` says that one was found there).
 std::string expand_cmd(std::string_view line, const std::map<std::string, std::string>& vars,
-                       const std::set<std::string>& relative_vars, bool& relative) {
+                       const std::set<std::string>& relative_vars, bool& relative, const EnvLookup& inherited,
+                       bool& outside) {
     std::string out;
     for (std::size_t i = 0; i < line.size(); ++i) {
         if (line[i] != '%') {
@@ -109,6 +185,10 @@ std::string expand_cmd(std::string_view line, const std::map<std::string, std::s
             out += it->second;
             if (relative_vars.contains(name)) { relative = true; }
             i = end;
+        } else if (const std::optional<std::string> value = inherited && cmd_name(name) ? inherited(name) : std::nullopt) {
+            out += *value;
+            outside = true;
+            i       = end;
         } else {
             out.push_back('%');
         }
@@ -269,38 +349,42 @@ std::size_t cmd_command_position(const std::vector<std::string>& words, std::str
 
 // --- POSIX shell -----------------------------------------------------------------------------
 
+// The variables a shell line can use: the script's, then the environment it would be started in. A value taken from the
+// latter marks the word it is part of (tokenize_sh).
+struct ShNames {
+    const std::map<std::string, std::string>& vars;
+    const EnvLookup& inherited;
+};
+
 // At a '$': ${NAME} or $NAME; unknown names stay as written ("$", `known` false).
-std::string expand_sh_name(std::string_view text, std::size_t& i, const std::map<std::string, std::string>& vars,
-                           bool& known) {
+std::string expand_sh_name(std::string_view text, std::size_t& i, const ShNames& names, bool& known, bool& outside) {
     known = false;
+    const auto value_of = [&](const std::string& name) -> std::optional<std::string> {
+        if (const auto it = names.vars.find(name); it != names.vars.end()) { return it->second; }
+        std::optional<std::string> value = names.inherited && variable_name(name) ? names.inherited(name) : std::nullopt;
+        if (value) { outside = true; }
+        return value;
+    };
     std::size_t start = i + 1, end = start;
     const bool braced = start < text.size() && text[start] == '{';
     if (braced) {
         end = text.find('}', start);
         if (end == std::string_view::npos) { return "$"; }
-        const std::string name(text.substr(start + 1, end - start - 1));
-        if (const auto it = vars.find(name); it != vars.end()) {
+        if (std::optional<std::string> value = value_of(std::string(text.substr(start + 1, end - start - 1)))) {
             i     = end;
             known = true;
-            return it->second;
+            return *std::move(value);
         }
         return "$";
     }
     while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '_')) { ++end; }
     if (end == start) { return "$"; }
-    const std::string name(text.substr(start, end - start));
-    if (const auto it = vars.find(name); it != vars.end()) {
+    if (std::optional<std::string> value = value_of(std::string(text.substr(start, end - start)))) {
         i     = end - 1;
         known = true;
-        return it->second;
+        return *std::move(value);
     }
     return "$";
-}
-
-bool variable_name(std::string_view name) {
-    if (name.empty() || std::isdigit(static_cast<unsigned char>(name[0]))) { return false; }
-    return std::all_of(name.begin(), name.end(),
-                       [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; });
 }
 
 bool assignment(std::string_view token, std::string& name, std::string& value) {
@@ -313,14 +397,17 @@ bool assignment(std::string_view token, std::string& name, std::string& value) {
 
 // Words as the shell makes them: quotes removed, `$VAR` expanded (an unquoted expansion splits into
 // fields at whitespace, except in an assignment's value), and the unquoted operators | & ; < > marked.
-std::vector<Token> tokenize_sh(std::string_view line, const std::map<std::string, std::string>& vars) {
+// `outside` names the variables assigned a value that took one from the environment.
+std::vector<Token> tokenize_sh(std::string_view line, const ShNames& names, std::set<std::string>& outside_names) {
     std::vector<Token> tokens;
     std::string token;
-    bool in_token = false;
+    bool in_token = false, outside = false;
     const auto flush = [&] {
+        std::string name, value;
+        if (in_token && outside && assignment(token, name, value)) { outside_names.insert(name); }
         if (in_token) { tokens.push_back({std::move(token), false}); }
         token.clear();
-        in_token = false;
+        in_token = outside = false;
     };
     for (std::size_t i = 0; i < line.size(); ++i) {
         const char c = line[i];
@@ -355,7 +442,7 @@ std::vector<Token> tokenize_sh(std::string_view line, const std::map<std::string
                     token.push_back(line[++i]);
                 } else if (line[i] == '$') {
                     bool known = false;
-                    token += expand_sh_name(line, i, vars, known);
+                    token += expand_sh_name(line, i, names, known, outside);
                 } else {
                     token.push_back(line[i]);
                 }
@@ -365,7 +452,7 @@ std::vector<Token> tokenize_sh(std::string_view line, const std::map<std::string
             in_token = true;
         } else if (c == '$') {
             bool known              = false;
-            const std::string value = expand_sh_name(line, i, vars, known);
+            const std::string value = expand_sh_name(line, i, names, known, outside);
             std::string name, ignored;
             if (!known || assignment(token + "x", name, ignored)) {
                 token += value;
@@ -434,6 +521,8 @@ struct ShState {
     std::map<std::string, std::string> vars;
     std::set<std::string> exported;
     EnvVars env; // the exported variables that have a value, in the order set
+    ScriptFolder folder;
+    std::set<std::string> outside; // variables whose value took in one of the environment's
 };
 
 void assign_sh(ShState& state, const std::string& name, const std::string& value, bool export_it) {
@@ -491,6 +580,12 @@ std::string posix_quote(std::string_view arg) {
 void sh_command(const std::vector<std::string>& words, ShState& state, const TakesValue& takes_value,
                 std::string_view server_name, std::vector<ScriptCommand>& commands) {
     const std::string& head = words[0];
+    if (head == "cd" || head == "pushd" || head == "popd") {
+        std::size_t at = 1;
+        while (at < words.size() && words[at].starts_with("-") && words[at].size() > 1) { ++at; } // cd -P, cd --
+        state.folder.change(at < words.size() && head != "popd" ? words[at] : std::string(), false);
+        return;
+    }
     if (head == "unset") {
         for (std::size_t i = 1; i < words.size(); ++i) {
             if (words[i].starts_with("-")) { continue; }
@@ -544,8 +639,17 @@ void sh_command(const std::vector<std::string>& words, ShState& state, const Tak
         }
     }
     if (at >= words.size() || !server_executable(words[at], server_name)) { return; }
-    commands.push_back(make_command(words[at], std::vector<std::string>(words.begin() + static_cast<std::ptrdiff_t>(at) + 1, words.end()),
-                                    std::move(command_env), takes_value));
+    std::vector<std::string> dropped;
+    std::vector<std::string> own = without_script_arguments(
+        std::vector<std::string>(words.begin() + static_cast<std::ptrdiff_t>(at) + 1, words.end()), false, takes_value, dropped);
+    ScriptCommand command  = make_command(words[at], std::move(own), std::move(command_env), takes_value);
+    command.dropped        = std::move(dropped);
+    command.folder         = state.folder.path;
+    command.folder_unknown = state.folder.unknown;
+    for (const auto& [variable, ignored] : command.env) {
+        if (state.outside.contains(variable)) { command.inherited.push_back(variable); }
+    }
+    commands.push_back(std::move(command));
 }
 
 } // namespace
@@ -562,11 +666,13 @@ ScriptShell script_shell(std::string_view text, std::string_view file_name) {
         lowered.starts_with("set ") || lowered.find(".exe") != std::string::npos) {
         return ScriptShell::Cmd;
     }
-    return ScriptShell::Sh;
+    // A pasted command line: a drive path (whose backslashes a shell would take out) or cmd's line continuation.
+    static const std::regex windows(R"((^|[\s"'=])[a-z]:\\|\^[ \t]*\r?\n)");
+    return std::regex_search(lowered, windows) ? ScriptShell::Cmd : ScriptShell::Sh;
 }
 
 std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShell shell, const TakesValue& takes_value,
-                                               std::string_view server_name) {
+                                               std::string_view server_name, const EnvLookup& inherited) {
     text = without_bom(text);
     // Logical lines: continuations joined, with nothing in between (batch: a trailing ^; shell: a
     // trailing \ that is not escaped, quoted or in a comment).
@@ -607,6 +713,8 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
         std::set<std::string> relative_vars;
     };
     std::vector<Scope> scopes; // batch: setlocal
+    ScriptFolder folder;       // batch
+    std::set<std::string> outside_vars; // batch: the variables whose value took in one of the environment's
     ShState sh;
     for (const std::string& raw : lines) {
         std::string line = trim(raw);
@@ -640,14 +748,26 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
                 segment = trim(segment);
                 while (segment.starts_with("@")) { segment.erase(0, 1); }
                 const std::string segment_lowered = lower(segment);
-                bool relative                     = false;
+                bool relative = false, outside = false;
                 if (segment_lowered.starts_with("set ") && !segment_lowered.starts_with("set /")) {
                     std::string body = trim(std::string_view(segment).substr(4));
                     if (body.size() >= 2 && body.front() == '"' && body.back() == '"') { body = body.substr(1, body.size() - 2); }
                     const std::size_t equals = body.find('=');
                     if (equals != std::string::npos && equals > 0) {
                         const std::string name = body.substr(0, equals);
-                        vars[lower(name)]      = expand_cmd(body.substr(equals + 1), line_vars, line_relative, relative);
+                        std::string value = expand_cmd(body.substr(equals + 1), line_vars, line_relative, relative, inherited, outside);
+                        if (value.empty()) { // `set X=` removes X
+                            vars.erase(lower(name));
+                            relative_vars.erase(lower(name));
+                            unset_env(env, name, true);
+                            continue;
+                        }
+                        vars[lower(name)] = std::move(value);
+                        if (outside) {
+                            outside_vars.insert(lower(name));
+                        } else {
+                            outside_vars.erase(lower(name));
+                        }
                         if (relative) {
                             relative_vars.insert(lower(name));
                         } else {
@@ -657,20 +777,41 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
                     }
                     continue;
                 }
-                segment = expand_cmd(segment, line_vars, line_relative, relative);
+                segment = expand_cmd(segment, line_vars, line_relative, relative, inherited, outside);
                 for (const std::vector<std::string>& words : split_commands(tokenize_cmd(segment))) {
+                    if (const std::string head = lower(words[0]); head == "cd" || head == "chdir" || head == "pushd" || head == "popd") {
+                        std::string target; // cd takes a path with spaces without quotes
+                        for (std::size_t i = 1; i < words.size() && head != "popd"; ++i) {
+                            if (iequals(words[i], "/d")) { continue; }
+                            target += (target.empty() ? "" : " ") + words[i];
+                        }
+                        // `cd` alone prints the folder.
+                        if (words.size() > 1 || head == "popd") { folder.change(target, relative); }
+                        continue;
+                    }
                     const std::size_t at = cmd_command_position(words, server_name);
                     if (at == std::string::npos) { continue; }
-                    ScriptCommand command = make_command(
-                        words[at], std::vector<std::string>(words.begin() + static_cast<std::ptrdiff_t>(at) + 1, words.end()),
-                        env, takes_value);
+                    std::vector<std::string> dropped;
+                    std::vector<std::string> own = without_script_arguments(
+                        std::vector<std::string>(words.begin() + static_cast<std::ptrdiff_t>(at) + 1, words.end()), true,
+                        takes_value, dropped);
+                    ScriptCommand command   = make_command(words[at], std::move(own), env, takes_value);
                     command.script_relative = relative;
+                    command.dropped         = std::move(dropped);
+                    command.folder          = folder.path;
+                    command.folder_unknown  = folder.unknown;
+                    for (const auto& [variable, ignored] : command.env) {
+                        if (outside_vars.contains(lower(variable))) { command.inherited.push_back(variable); }
+                    }
                     commands.push_back(std::move(command));
                 }
             }
             continue;
         }
-        for (const std::vector<std::string>& words : split_commands(tokenize_sh(line, sh.vars))) {
+        std::set<std::string> outside;
+        const std::vector<Token> tokens = tokenize_sh(line, ShNames{sh.vars, inherited}, outside);
+        sh.outside.insert(outside.begin(), outside.end());
+        for (const std::vector<std::string>& words : split_commands(tokens)) {
             sh_command(words, sh, takes_value, server_name, commands);
         }
     }

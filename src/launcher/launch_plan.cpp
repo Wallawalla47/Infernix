@@ -11,15 +11,52 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <span>
 
 namespace infernix::launcher {
+namespace {
+
+// The options that name a file or folder the server reads or writes.
+constexpr std::string_view kInputPaths[]  = {"--draft-model", "--ngram-volume", "--chat-template", "--expert-stripe", "--lora",
+                                             "--loop-adapter", "--context-cost-presets", "--ablate", "--dynamic-lora",
+                                             "--ablation-gate"};
+constexpr std::string_view kOutputPaths[] = {"--ssd-context-dir", "--prefix-cache-file", "--log-file", "--request-log-jsonl",
+                                             "--route-trace", "--expert-state"};
+
+std::string joined(const std::vector<std::string>& items) {
+    std::string list;
+    for (const std::string& item : items) { list += (list.empty() ? "" : ", ") + item; }
+    return list;
+}
+
+// What removing these managed flags means: most the launcher sets itself, but the options of a --config file are lost, and
+// keys and CORS are the launcher's own settings.
+std::vector<std::string> removed_flag_notes(std::vector<std::string> removed, const char* verb) {
+    std::vector<std::string> notes;
+    const auto take = [&removed](std::string_view flag) { return std::erase(removed, std::string(flag)) != 0; };
+    if (take("--config")) {
+        notes.push_back("--config is " + std::string(verb) + ": the launcher does not read that file, so none of its options "
+                        "apply. Add the ones you need as launch parameters");
+    }
+    const bool key = take("--api-key"), cors = take("--cors");
+    if (key || cors) {
+        notes.push_back(std::string(key && cors ? "--api-key and --cors are " : key ? "--api-key is " : "--cors is ") + verb +
+                        ": the launcher answers clients itself (Settings, " +
+                        (key && cors ? "API keys and Browser access from other origins" : key ? "API keys" : "Browser access from other origins") + ")");
+    }
+    if (!removed.empty()) { notes.push_back("set by the launcher, so " + std::string(verb) + ": " + joined(removed)); }
+    return notes;
+}
+
+} // namespace
 
 Json Launcher::import_script_json(const std::string& text, const std::string& file_name) const {
     const ServeOptions serve = serve_options();
     const TakesValue takes   = [&serve](std::string_view flag) { return serve.takes_value(flag); };
     Json commands            = Json::array();
-    for (ScriptCommand& command :
-         parse_launch_script(text, script_shell(text, file_name), takes, path_utf8(serve_executable().filename()))) {
+    const EnvLookup inherited = [](const std::string& name) { return environment_variable(name); };
+    for (ScriptCommand& command : parse_launch_script(text, script_shell(text, file_name), takes,
+                                                      path_utf8(serve_executable().filename()), inherited)) {
         std::vector<std::string> warnings;
         split_equals_forms(command.args, takes);
         const std::optional<std::string> alias = flag_value(command.args, "--model-id");
@@ -31,10 +68,38 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
             removed.emplace_back("--prefix-cache-file");
         }
         complete_former_switches(command.args); // NInfer's and earlier releases' bare --tolerant-tool-calls meant on
-        if (!removed.empty()) {
-            std::string list;
-            for (const std::string& flag : removed) { list += (list.empty() ? "" : ", ") + flag; }
-            warnings.push_back("set by the launcher, so dropped: " + list);
+        for (std::string& note : removed_flag_notes(std::move(removed), "dropped")) { warnings.push_back(std::move(note)); }
+        if (!command.dropped.empty()) {
+            warnings.push_back("the script's own arguments are not known here, so dropped: " + joined(command.dropped));
+        }
+        if (!command.inherited.empty()) {
+            warnings.push_back(joined(command.inherited) + ": the script adds to the value of the computer's own variable; the "
+                               "configuration keeps the whole value as it is now");
+        }
+        // The script's relative paths start at the folder it changed to; the launcher starts the server in its data folder.
+        const auto rebase = [&](std::string& path) {
+            if (path.empty() || utf8_path(path).is_absolute() || path_identity(utf8_path(command.folder)) == path_identity(options_.data_dir)) {
+                return true;
+            }
+            if (!command.folder.empty()) { path = path_utf8((utf8_path(command.folder) / utf8_path(path)).lexically_normal()); }
+            return !command.folder.empty();
+        };
+        std::vector<std::string> unplaced;
+        if (!command.folder.empty() || command.folder_unknown) {
+            (void)rebase(command.artifact); // else found by its file name
+            for (const auto& flags : {std::span<const std::string_view>(kInputPaths), std::span<const std::string_view>(kOutputPaths)}) {
+                for (const std::string_view flag : flags) {
+                    std::optional<std::string> value = flag_value(command.args, flag);
+                    if (!value || (flag == "--expert-state" && *value == "off")) { continue; }
+                    const std::string written = *value;
+                    if (!rebase(*value)) { unplaced.push_back(std::string(flag) + " " + written); }
+                    if (*value != written) { set_flag(command.args, flag, *value); }
+                }
+            }
+        }
+        if (!unplaced.empty()) {
+            warnings.push_back("the script changes to a folder the launcher does not know, and these paths start there: " +
+                               joined(unplaced) + ". Give them in full");
         }
         if (command.script_relative) {
             warnings.push_back("the command's paths start at the script's own folder (%~dp0), which the launcher does not "
@@ -239,11 +304,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     std::vector<std::string> warnings;
     split_equals_forms(args, takes); // as Save writes them
     const std::vector<std::string> removed = strip_managed_flags(args, takes);
-    if (!removed.empty()) {
-        std::string list;
-        for (const std::string& flag : removed) { list += (list.empty() ? "" : ", ") + flag; }
-        warnings.push_back("set by the launcher, so removed: " + list);
-    }
+    for (std::string& note : removed_flag_notes(removed, "removed")) { warnings.push_back(std::move(note)); }
     // An offload option on a model whose experts would stay resident (Qwen4-35B-A3B's NVFP4 artifacts) keeps them
     // offloaded, which refuses --max-context auto: the strip below drops it, said here as what it is.
     const bool offloaded_auto = context_auto(args) && supports_context_auto(model) && !supports_context_auto(model, args);
@@ -273,8 +334,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     } else if (serve.error) {
         warnings.push_back(*serve.error);
     }
-    for (const char* flag : {"--draft-model", "--ngram-volume", "--chat-template", "--expert-stripe", "--lora",
-                             "--context-cost-presets", "--ablate", "--dynamic-lora", "--ablation-gate"}) {
+    for (const std::string_view flag : kInputPaths) {
         if (const std::optional<std::string> value = flag_value(args, flag)) {
             std::error_code error;
             // The server starts in the data folder: a relative path means a file there.
