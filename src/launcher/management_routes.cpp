@@ -269,7 +269,9 @@ void Launcher::register_config_routes(const std::string& api) {
             args.push_back(arg.get<std::string>());
         }
         const ServeOptions serve = serve_options();
-        strip_managed_flags(args, [&serve](std::string_view f) { return serve.takes_value(f); });
+        const TakesValue takes   = [&serve](std::string_view f) { return serve.takes_value(f); };
+        split_equals_forms(args, takes);
+        strip_managed_flags(args, takes);
         return args;
     };
     // Options to set on a configuration's own parameters (LoadSuggestion::changes).

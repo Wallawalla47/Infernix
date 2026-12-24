@@ -91,6 +91,27 @@ void complete_former_switches(Args& args) {
     }
 }
 
+void split_equals_forms(Args& args, const TakesValue& takes_value) {
+    const auto takes = [&takes_value](std::string_view flag) { return takes_value ? takes_value(flag) : std::nullopt; };
+    Args out;
+    out.reserve(args.size());
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string& token = args[i];
+        const std::size_t equals = is_flag_token(token) ? token.find('=') : std::string::npos;
+        if (equals == std::string::npos) {
+            out.push_back(token);
+            // Its value, whatever it looks like.
+            if (is_flag_token(token) && i + 1 < args.size() && takes(token) == true) { out.push_back(args[++i]); }
+        } else if (takes(std::string_view(token).substr(0, equals)) == false) {
+            out.push_back(token);
+        } else {
+            out.push_back(token.substr(0, equals));
+            out.push_back(token.substr(equals + 1));
+        }
+    }
+    args = std::move(out);
+}
+
 void remove_flag(Args& args, std::string_view flag, const TakesValue& takes_value) {
     Args out;
     out.reserve(args.size());

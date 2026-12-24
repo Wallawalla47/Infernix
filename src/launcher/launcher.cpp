@@ -621,9 +621,16 @@ Args Launcher::effective_args(const std::string& config_id, const ScannedModel& 
     const std::optional<StoredModelConfig> stored = store_.model_config(config_id);
     if (stored && stored->args) {
         // A saved value for an option this model no longer takes never reaches the command line, and a switch saved
-        // bare by an earlier launcher gets the value it meant.
+        // bare, or a `--flag=value` saved as one, by an earlier launcher gets the form infernix-serve reads.
         Args args = *stored->args;
         complete_former_switches(args);
+        {
+            std::lock_guard lock(option_table_mutex_);
+            split_equals_forms(args, [this](std::string_view flag) -> std::optional<bool> {
+                const auto option = option_takes_value_.find(flag);
+                return option == option_takes_value_.end() ? std::nullopt : std::optional<bool>(option->second);
+            });
+        }
         strip_unsupported_options(option_table(), args, model);
         return args;
     }
@@ -797,9 +804,12 @@ OptionTable Launcher::option_table() const {
 }
 
 void Launcher::refresh_option_table() {
-    OptionTable table = serve_options().option_table;
+    ServeOptions serve = serve_options();
+    std::map<std::string, bool, std::less<>> takes_value;
+    for (const ServeOption& option : serve.options) { takes_value.emplace(option.flag, option.arg.has_value()); }
     std::lock_guard lock(option_table_mutex_);
-    option_table_ = std::move(table);
+    option_table_       = std::move(serve.option_table);
+    option_takes_value_ = std::move(takes_value);
 }
 
 std::optional<std::string> Launcher::resolve_model(const std::string& name) const {

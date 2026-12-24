@@ -284,7 +284,7 @@ input under **Vision**. Automatic vision offload keeps the tower in RAM.
 Each model's page edits its launch parameters, the `infernix-serve` options after the artifact
 path. The form and the **Launch parameters** text are two views of the same list: a control changes
 its option in the text, an edit to the text moves the controls, and options without a control are
-kept. The form shows only what the model takes. Which options each model kind (Qwen3.5 dense, Qwen3.5-MoE with
+kept (`--option=value` is saved as two arguments, the only form `infernix-serve` reads). The form shows only what the model takes. Which options each model kind (Qwen3.5 dense, Qwen3.5-MoE with
 resident or offloaded experts, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2, Mistral 5 Nano, Muse Glimmer 1.5) takes is the Engine's one option table
 (`include/infernix/option_table.h`), which the launcher reads from the `infernix-serve` it runs (`--option-table`),
 with the model kinds and the `model_type` each is known by;

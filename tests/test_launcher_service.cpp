@@ -364,6 +364,53 @@ void test_every_command_names_the_kept_prefix_cache() {
     fs::remove_all(data, ignored);
 }
 
+// `--flag=value`, which the form reads and infernix-serve refuses as an unknown argument, is two arguments wherever
+// parameters enter the launcher, and in a configuration an earlier launcher saved as it was typed.
+void test_equals_forms_reach_the_server_as_two_arguments() {
+    const fs::path data = fresh_dir("infernix-launcher-service-equals");
+    const Json typed    = Json::array({"--max-context=65536", "--kv-dtype=int8"});
+    const Json passed   = Json::array({"--max-context", "65536", "--kv-dtype", "int8"});
+    const auto starts   = [&passed](const Json& arguments, std::size_t at) {
+        return arguments.is_array() && arguments.size() >= at + passed.size() &&
+               std::equal(passed.begin(), passed.end(), arguments.begin() + static_cast<std::ptrdiff_t>(at));
+    };
+    {
+        Service service(data, Json::object(), g_self);
+        const std::string model = service.model();
+        const Answer plan       = service.post(model + "/plan", {{"args", typed}});
+        check(plan.status == 200 && plan.body["report"].is_object() && starts(plan.body["report"]["arguments"], 1),
+              "the plan passes two arguments, got " + plan.body.dump());
+        const Answer preview = service.post(model + "/preview", {{"args", typed}});
+        check(preview.status == 200 && starts(preview.body["argv"], 2), "so does the preview");
+        const Answer saved = service.put(model + "/config", {{"args", typed}});
+        check(saved.status == 200 && saved.body["args"] == passed, "they are saved so, got " + saved.body.dump());
+        const Answer script = service.post("/launcher/api/scripts/import",
+                                           {{"file_name", "run.sh"}, {"text", "infernix-serve model.infernix --max-context=65536 --kv-dtype=int8\n"}});
+        check(script.status == 200 && !script.body["commands"].empty() && script.body["commands"][0]["args"] == passed,
+              "and read so from a script, got " + script.body.dump());
+    }
+    {
+        // As an earlier launcher saved it.
+        const fs::path memory = data / "infernix-launcher.json";
+        std::string text;
+        {
+            std::ifstream in(memory, std::ios::binary);
+            text = Json::parse(in).dump();
+        }
+        const std::string split = passed.dump();
+        const std::size_t at    = text.find(split);
+        check(at != std::string::npos, "the saved parameters are in the memory file");
+        if (at != std::string::npos) {
+            text.replace(at, split.size(), typed.dump());
+            std::ofstream(memory, std::ios::binary | std::ios::trunc) << text;
+            Service service(data, Json::object(), g_self);
+            check(service.get(service.model() + "/config").body["args"] == passed, "a configuration saved with the = form launches with two arguments");
+        }
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 // IC-D20: a suggestion of the "did not fit" banner is saved as its change, on the configuration's parameters as they are
 // when it is applied: a second one, and an edit saved in between, undo nothing.
 void test_changes_keep_the_other_parameters() {
@@ -631,6 +678,7 @@ int main(int argc, char** argv) {
     const std::vector<std::pair<const char*, void (*)()>> tests = {
         {"kept prefix cache", test_kept_prefix_cache_needs_a_host_tier},
         {"kept prefix cache everywhere", test_every_command_names_the_kept_prefix_cache},
+        {"equals forms", test_equals_forms_reach_the_server_as_two_arguments},
         {"changes", test_changes_keep_the_other_parameters},
         {"new configuration", test_new_configuration_from_the_defaults},
         {"loading", test_a_load_is_not_a_pending_switch},

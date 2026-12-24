@@ -37,6 +37,9 @@ void set_switch(Args& args, std::string_view flag);
 // (`--tolerant-tool-calls` -> `--tolerant-tool-calls on`): NInfer's commands and configurations saved by earlier
 // launchers write the bare form.
 void complete_former_switches(Args& args);
+// Writes each `--flag=value` as the two arguments infernix-serve reads: it takes no `=` form. A flag known to take no
+// value keeps it, for the server to refuse, and so does a value that merely looks like one (`--log-file --a=b`).
+void split_equals_forms(Args& args, const TakesValue& takes_value = {});
 // Removes every occurrence of `flag` and the value that follows it when it takes one.
 void remove_flag(Args& args, std::string_view flag, const TakesValue& takes_value = {});
 

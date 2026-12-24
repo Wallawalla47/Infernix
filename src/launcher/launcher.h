@@ -330,6 +330,7 @@ private:
 
     mutable std::mutex option_table_mutex_;
     OptionTable option_table_; // option_table_mutex_
+    std::map<std::string, bool, std::less<>> option_takes_value_; // option_table_mutex_: each option of its --help
     mutable std::mutex library_mutex_;
     LibraryScan library_;
     bool scanning_ = false;

@@ -21,6 +21,7 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
     for (ScriptCommand& command :
          parse_launch_script(text, script_shell(text, file_name), takes, path_utf8(serve_executable().filename()))) {
         std::vector<std::string> warnings;
+        split_equals_forms(command.args, takes);
         const std::optional<std::string> alias = flag_value(command.args, "--model-id");
         const std::vector<std::string> removed = strip_managed_flags(command.args, takes);
         complete_former_switches(command.args); // NInfer's and earlier releases' bare --tolerant-tool-calls meant on
@@ -230,6 +231,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     const ServeOptions serve = serve_options();
     const TakesValue takes   = [&serve](std::string_view flag) { return serve.takes_value(flag); };
     std::vector<std::string> warnings;
+    split_equals_forms(args, takes); // as Save writes them
     const std::vector<std::string> removed = strip_managed_flags(args, takes);
     if (!removed.empty()) {
         std::string list;
@@ -256,7 +258,11 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
         for (const std::string& arg : args) {
             if (!arg.starts_with("--")) { continue; }
             const std::string flag = arg.substr(0, arg.find('='));
-            if (!serve.known(flag)) { warnings.push_back(flag + " is not an option of this infernix-serve"); }
+            if (!serve.known(flag)) {
+                warnings.push_back(flag + " is not an option of this infernix-serve");
+            } else if (arg.size() > flag.size() && serve.takes_value(flag) == false) {
+                warnings.push_back(flag + " takes no value, so infernix-serve refuses " + arg);
+            }
         }
     } else if (serve.error) {
         warnings.push_back(*serve.error);

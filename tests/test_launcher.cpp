@@ -105,6 +105,17 @@ void test_args() {
     complete_former_switches(valued);
     check((valued == Args{"--tolerant-tool-calls", "off", "--tolerant-tool-calls=on"}),
           "a former switch given a value keeps it");
+    // infernix-serve takes no `--flag=value`: it is split, except where it is a value itself or the flag takes none.
+    const auto takes = [](std::string_view flag) -> std::optional<bool> {
+        if (flag == "--vision") { return false; }
+        if (flag == "--max-context" || flag == "--log-file" || flag == "--chat-template") { return true; }
+        return std::nullopt;
+    };
+    Args equals = {"--max-context=65536", "--log-file", "--a=b", "--vision=on", "--chat-template=C:/a=b.jinja", "--unknown=", "plain=1", "--vision"};
+    split_equals_forms(equals, takes);
+    check((equals == Args{"--max-context", "65536", "--log-file", "--a=b", "--vision=on", "--chat-template", "C:/a=b.jinja", "--unknown", "",
+                          "plain=1", "--vision"}),
+          "the = form becomes two arguments");
     remove_flag(args, "--kv-dtype");
     check(!has_flag(args, "--kv-dtype") && std::find(args.begin(), args.end(), "int8") == args.end(),
           "remove_flag removes a flag with its value");
