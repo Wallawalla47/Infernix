@@ -310,7 +310,8 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     }
     needs("--prefix-cache-save-mins",
           "a prefix cache file (Settings, Keep each model's prefix cache, or --prefix-cache-file)",
-          has_flag(args, "--prefix-cache-file") || prefix_cache_file(config_id, args).has_value());
+          has_flag(args, "--prefix-cache-file") || has_flag(args, "--causal-scoring") || // which leaves both unused
+              prefix_cache_file(config_id, args).has_value());
     if (refuses_zero_host_tier(model, args)) {
         warnings.push_back("--host-context-mib 0 is refused: " + model.family_label +
                            " keeps its prefix cache's snapshots in RAM. Give it a size (or auto), or turn the cache off with "

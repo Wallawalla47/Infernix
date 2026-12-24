@@ -316,6 +316,7 @@ void test_kept_prefix_cache_needs_a_host_tier() {
     }
     check(saves_prefix_cache({}), "the server's default keeps a Host tier");
     check(!saves_prefix_cache({"--no-prefix-reuse"}), "no prefix cache at all");
+    check(!saves_prefix_cache({"--causal-scoring"}), "a scoring server has none to save");
     check(saves_prefix_cache({"--host-context-mib", "0", "--host-context-mib", "8192"}) &&
               !saves_prefix_cache({"--host-context-mib", "8192", "--host-context-mib", "0"}),
           "the last occurrence decides, as in infernix-serve");
@@ -327,17 +328,22 @@ void test_kept_prefix_cache_needs_a_host_tier() {
         const Answer without = service.post(model + "/preview", {{"args", Json::array({"--host-context-mib", "0"})}});
         check(without.status == 200 && !holds(without.body["argv"], "--prefix-cache-file"),
               "IC-D16: the command of a configuration with --host-context-mib 0 names no prefix cache file");
-        const auto warned = [](const Answer& answer) {
+        const auto warned = [](const Answer& answer, const char* text) {
             const Json& warnings = answer.body["warnings"];
-            return std::any_of(warnings.begin(), warnings.end(), [](const Json& warning) {
-                return warning.get<std::string>().starts_with("--host-context-mib 0 is refused");
-            });
+            return std::any_of(warnings.begin(), warnings.end(),
+                               [text](const Json& warning) { return warning.get<std::string>().starts_with(text); });
         };
-        check(warned(without), "...and its preview says that this model refuses it");
+        const char* const refused = "--host-context-mib 0 is refused";
+        check(warned(without, refused), "...and its preview says that this model refuses it");
         const Answer with = service.post(model + "/preview", {{"args", Json::array({"--host-context-mib", "4096"})}});
         check(with.status == 200 && holds(with.body["argv"], "--prefix-cache-file"),
               "...and that of one with a Host tier does");
-        check(!warned(with), "...without that warning");
+        check(!warned(with, refused), "...without that warning");
+        const Answer scoring = service.post(model + "/preview",
+                                            {{"args", Json::array({"--causal-scoring", "--prefix-cache-save-mins", "30"})}});
+        check(scoring.status == 200 && !holds(scoring.body["argv"], "--prefix-cache-file") &&
+                  !warned(scoring, "--prefix-cache-save-mins"),
+              "a scoring server's command names no prefix cache file, and its preview asks for none");
     }
     std::error_code ignored;
     fs::remove_all(data, ignored);

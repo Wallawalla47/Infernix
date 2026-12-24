@@ -151,7 +151,9 @@ bool keeps_experts_offloaded(const Args& args) {
            (ram && *ram != "auto") || (skip && nonzero_count(*skip));
 }
 
-bool saves_prefix_cache(const Args& args) { return !has_flag(args, "--no-prefix-reuse") && !zero_host_tier(args); }
+bool saves_prefix_cache(const Args& args) {
+    return !has_flag(args, "--no-prefix-reuse") && !has_flag(args, "--causal-scoring") && !zero_host_tier(args);
+}
 
 bool refuses_zero_host_tier(const ScannedModel& model, const Args& args) {
     switch (model_kind(model)) {

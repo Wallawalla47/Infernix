@@ -94,7 +94,8 @@ void validate_common_engine_options(const EngineOptions& options, bool mistral5)
         if (interval.count() < 0 || interval > std::chrono::hours(24 * 366)) {
             throw std::invalid_argument("prefix cache save interval must be in [0, one year]");
         }
-        if (options.context_cache.hybrid.persistent_file.empty()) {
+        // A scoring start has no prefix cache to save, with or without a file.
+        if (options.purpose == EnginePurpose::Generation && options.context_cache.hybrid.persistent_file.empty()) {
             throw std::invalid_argument("a periodic prefix cache save needs a prefix cache file");
         }
     }

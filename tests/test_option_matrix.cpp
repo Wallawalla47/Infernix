@@ -118,6 +118,10 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--host-context-mib", "1024"},
     {"--host-context-mib", "0"}, // the cache on the GPU alone, which only the Qwen3.5 family's can be
     {"--prefix-cache-file", "prefix.cache"},
+    // A scoring start names a generation server's options unused, and takes no automatic context.
+    {"--causal-scoring", "--prefix-cache-file", "prefix.cache"},
+    {"--causal-scoring", "--prefix-cache-save-mins", "30"},
+    {"--causal-scoring", "--max-context", "auto"},
     {"--prefix-cache-file", "prefix.cache", "--prefix-cache-save-mins", "5"},
     {"--cache-next-turn-ms", "100"},
     {"--cache-taps-per-request", "4"},

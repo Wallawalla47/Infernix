@@ -136,6 +136,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
     refuse(o.kv_window_cache && *o.kv_window_cache != KvCacheStorage::BFloat16,
            "--kv-dtype stores the global layers; the sliding windows stay bf16");
     refuse(o.max_context > kTargetMaxContext, "--max-context must be in [1,1048576]");
+    refuse(scoring && o.max_context_auto, kMaxContextAutoScoring);
     if (o.lossless) {
         refuse(o.enable_vision, "--lossless takes text (no --vision)");
         refuse(o.kv_cache != KvCacheStorage::BFloat16, "--lossless keeps K and V exactly (--kv-dtype bf16; V stored as BF16 on this route)");
@@ -220,9 +221,26 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
     if (o.prefill_chunk == 0) { o.prefill_chunk = o.lossless ? kLosslessChunk : kDefaultChunk; }
     auto& cache = o.context_cache;
     refuse(!scoring && cache.enabled && cache.host_capacity_bytes == 0, kPrefixCacheNeedsHostTier);
+    refuse(!scoring && !cache.enabled && (cache.ssd_capacity_bytes != 0 || !cache.hybrid.persistent_file.empty()),
+           "the SSD tier and the prefix cache file need the prefix cache and its Host tier");
+    if (scoring) {
+        // As the other families: a scoring start with a generation server's options names the ones it leaves unused.
+        std::string unused;
+        const auto note = [&unused](bool given, const char* what) {
+            if (given) { unused += (unused.empty() ? "" : ", ") + std::string(what); }
+        };
+        note(o.max_concurrency > 1, "--max-concurrency");
+        note(drafter || copies != 0, "speculative decoding (--spec, --draft-model, --ngram-draft-tokens)");
+        note(!cache.hybrid.persistent_file.empty(), "--prefix-cache-file");
+        note(cache.host_capacity_bytes.value_or(0) != 0, "--host-context-mib");
+        note(cache.ssd_capacity_bytes != 0, "--ssd-context-gib");
+        if (!unused.empty()) {
+            publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                               "Muse Glimmer 1.5: causal scoring runs one request at a time without speculation or the prefix cache: %s unused",
+                               unused.c_str());
+        }
+    }
     if (scoring || !cache.enabled) {
-        refuse(cache.ssd_capacity_bytes != 0 || !cache.hybrid.persistent_file.empty(),
-               "the SSD tier and the prefix cache file need the prefix cache and its Host tier");
         cache                     = {};
         cache.enabled             = false;
         cache.host_capacity_bytes = 0;

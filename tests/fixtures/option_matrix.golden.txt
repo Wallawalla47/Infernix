@@ -526,6 +526,30 @@ qwen4-moe	--prefix-cache-file prefix.cache	ok
 inkling2	--prefix-cache-file prefix.cache	ok
 mistral5	--prefix-cache-file prefix.cache	ok
 muse-glimmer	--prefix-cache-file prefix.cache	ok
+qwen35-dense	--causal-scoring --prefix-cache-file prefix.cache	ok
+qwen35-moe	--causal-scoring --prefix-cache-file prefix.cache	ok
+qwen35-moe-offloaded	--causal-scoring --prefix-cache-file prefix.cache	ok
+flash-next	--causal-scoring --prefix-cache-file prefix.cache	ok
+qwen4-moe	--causal-scoring --prefix-cache-file prefix.cache	ok
+inkling2	--causal-scoring --prefix-cache-file prefix.cache	ok
+mistral5	--causal-scoring --prefix-cache-file prefix.cache	ok
+muse-glimmer	--causal-scoring --prefix-cache-file prefix.cache	ok
+qwen35-dense	--causal-scoring --prefix-cache-save-mins 30	ok
+qwen35-moe	--causal-scoring --prefix-cache-save-mins 30	ok
+qwen35-moe-offloaded	--causal-scoring --prefix-cache-save-mins 30	ok
+flash-next	--causal-scoring --prefix-cache-save-mins 30	ok
+qwen4-moe	--causal-scoring --prefix-cache-save-mins 30	ok
+inkling2	--causal-scoring --prefix-cache-save-mins 30	ok
+mistral5	--causal-scoring --prefix-cache-save-mins 30	ok
+muse-glimmer	--causal-scoring --prefix-cache-save-mins 30	ok
+qwen35-dense	--causal-scoring --max-context auto	refused: --max-context auto sizes a generation server: causal scoring takes N
+qwen35-moe	--causal-scoring --max-context auto	refused: --max-context auto sizes a generation server: causal scoring takes N
+qwen35-moe-offloaded	--causal-scoring --max-context auto	refused: --max-context auto sizes one request to the whole KV cache, which offloaded experts share the VRAM with (their expert cache would shrink to nothing): give --max-context N (infernix-serve --plan reports the largest that fits)
+flash-next	--causal-scoring --max-context auto	refused: --max-context auto sizes a generation server: causal scoring takes N
+qwen4-moe	--causal-scoring --max-context auto	refused: --max-context auto sizes a generation server: causal scoring takes N
+inkling2	--causal-scoring --max-context auto	refused: Inkling 2: --max-context auto sizes a generation server: causal scoring takes N
+mistral5	--causal-scoring --max-context auto	refused: --max-context auto sizes a generation server: causal scoring takes N
+muse-glimmer	--causal-scoring --max-context auto	refused: Muse Glimmer 1.5: --max-context auto sizes a generation server: causal scoring takes N
 qwen35-dense	--prefix-cache-file prefix.cache --prefix-cache-save-mins 5	ok
 qwen35-moe	--prefix-cache-file prefix.cache --prefix-cache-save-mins 5	ok
 qwen35-moe-offloaded	--prefix-cache-file prefix.cache --prefix-cache-save-mins 5	ok
