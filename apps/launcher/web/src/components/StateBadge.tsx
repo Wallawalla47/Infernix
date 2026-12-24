@@ -20,6 +20,14 @@ const ICON_TONE: Record<InstanceState, string> = {
   failed: "text-critical",
 };
 
+const BADGE_TONE: Record<InstanceState, string> = {
+  idle: "bg-background/60",
+  starting: "border-warning/35 bg-warning/10",
+  ready: "border-success/30 bg-success/10",
+  stopping: "border-serious/35 bg-serious/10",
+  failed: "border-critical/35 bg-critical/10",
+};
+
 /** A state is never colour alone: the dot sits beside its label, or carries it as a title. */
 export function StateDot({ state, className, pulse = true }: { state: InstanceState; className?: string; pulse?: boolean }) {
   const busy = pulse && (state === "starting" || state === "stopping");
@@ -37,7 +45,8 @@ export function StateBadge({ state, className }: { state: InstanceState; classNa
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-full border bg-background/60 px-2 py-0.5 text-xs font-medium text-foreground",
+        "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium text-foreground",
+        BADGE_TONE[state],
         className,
       )}
     >

@@ -86,7 +86,7 @@ function NavList({ compact = false, onNavigate }: { compact?: boolean; onNavigat
                 "group relative flex items-center rounded-lg text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
                 compact ? "size-10 justify-center" : "h-11 gap-3 px-3 md:h-10",
                 isActive
-                  ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground before:absolute before:left-0 before:h-5 before:w-0.5 before:rounded-full before:bg-primary"
+                  ? "bg-linear-to-r from-sidebar-accent to-sidebar-accent/50 font-semibold text-sidebar-accent-foreground before:absolute before:left-0 before:h-5 before:w-0.5 before:rounded-full before:bg-primary"
                   : "text-sidebar-foreground/75 hover:bg-sidebar-accent/60 hover:text-sidebar-foreground",
               )
             }

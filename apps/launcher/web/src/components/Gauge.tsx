@@ -1,7 +1,7 @@
 // A speedometer dial in pure SVG, drawn with as few marks as it needs: one 240-degree track, the
-// reading as one arc of one width over it, a needle, five quiet ticks, the scale's two ends, and
-// the reading with its unit in the gap between the arc's ends. The arc and needle are the accent
-// colour; a dial with limits (temperature, memory) turns amber at its warning limit and red at its
+// reading as one arc of one width over it, a needle, tick marks, the scale's two ends, and
+// the reading with its unit in the gap between the arc's ends. The arc uses the accent
+// colour. A dial with limits (temperature, memory) turns amber at its warning limit and red at its
 // critical one, and its card says so in a word.
 
 import { useRef, type ReactNode } from "react";
@@ -101,7 +101,16 @@ export interface GaugeProps {
   className?: string;
 }
 
-const TICKS = [0, 0.25, 0.5, 0.75, 1];
+// All dials share the same geometry. Build the scale once, with longer marks at each quarter.
+const TRACK_PATH = arc(R, START, START + SWEEP);
+const TICK_PATH = Array.from({ length: 21 }, (_, index) => {
+  const angle = START + (index / 20) * SWEEP;
+  const [x1, y1] = polar(R - (index % 5 === 0 ? 17 : 12), angle);
+  const [x2, y2] = polar(R - 9, angle);
+  return `M${x1.toFixed(2)} ${y1.toFixed(2)}L${x2.toFixed(2)} ${y2.toFixed(2)}`;
+}).join(" ");
+const [minX, endY] = polar(R, START);
+const [maxX] = polar(R, START + SWEEP);
 
 export function Gauge({
   label,
@@ -126,8 +135,6 @@ export function Gauge({
   const valueText = hasValue
     ? `${text}${unit ? ` ${unit}` : ""}${tone === "normal" ? "" : tone === "warning" ? " (high)" : " (critical)"}`
     : "no reading";
-  const [minX, endY] = polar(R, START);
-  const [maxX] = polar(R, START + SWEEP);
 
   return (
     <div
@@ -142,7 +149,7 @@ export function Gauge({
       <svg viewBox="0 0 200 162" className="block h-auto w-full" aria-hidden="true">
         {/* track */}
         <path
-          d={arc(R, START, START + SWEEP)}
+          d={TRACK_PATH}
           fill="none"
           strokeWidth={TRACK}
           strokeLinecap="round"
@@ -150,7 +157,7 @@ export function Gauge({
         />
         {/* the reading */}
         <path
-          d={arc(R, START, START + SWEEP)}
+          d={TRACK_PATH}
           fill="none"
           strokeWidth={TRACK}
           strokeLinecap="round"
@@ -159,24 +166,7 @@ export function Gauge({
           className="gauge-anim"
           style={{ stroke: color, strokeDashoffset: 100 - fraction * 100, opacity: hasValue && fraction > 0.004 ? 1 : 0 }}
         />
-        {/* quarter ticks */}
-        {TICKS.map((tick) => {
-          const deg = START + tick * SWEEP;
-          const [x1, y1] = polar(R - 15, deg);
-          const [x2, y2] = polar(R - 10, deg);
-          return (
-            <line
-              key={tick}
-              x1={x1}
-              y1={y1}
-              x2={x2}
-              y2={y2}
-              strokeWidth={1.25}
-              strokeLinecap="round"
-              style={{ stroke: "var(--chart-muted)", opacity: 0.7 }}
-            />
-          );
-        })}
+        <path d={TICK_PATH} stroke="var(--chart-muted)" strokeWidth={1.25} strokeLinecap="round" opacity={0.7} />
         {/* needle */}
         <g
           className="gauge-anim"
@@ -187,9 +177,9 @@ export function Gauge({
             opacity: hasValue ? 1 : 0.3,
           }}
         >
-          <line x1={CX} y1={CY} x2={CX + NEEDLE} y2={CY} strokeWidth={2.5} strokeLinecap="round" style={{ stroke: "var(--foreground)" }} />
+          <path d={`M${CX} ${CY - 2} l${NEEDLE} 1.5 v1 l-${NEEDLE} 1.5 Z`} fill="currentColor" />
         </g>
-        <circle cx={CX} cy={CY} r={5} style={{ fill: "var(--foreground)" }} />
+        <circle cx={CX} cy={CY} r={5} fill="var(--card)" stroke="currentColor" strokeWidth={2.5} />
         {/* reading */}
         <text
           x={CX}
@@ -285,7 +275,7 @@ export function GaugeCard({
     // Share the header, dial and caption rows so adjacent readings line up even when text wraps.
     <Card
       className={cn(
-        "grid grid-cols-1 grid-rows-subgrid gap-1 overflow-hidden px-0 py-3",
+        "grid grid-cols-1 grid-rows-subgrid gap-1 overflow-hidden bg-linear-to-b from-primary/[0.035] to-transparent px-0 py-3",
         footer ? "row-span-4" : "row-span-3",
         className,
       )}
