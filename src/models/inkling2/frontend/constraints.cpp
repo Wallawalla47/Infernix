@@ -21,6 +21,29 @@ namespace {
 
 using Json = nlohmann::ordered_json;
 
+// Makes the local references of a prepared schema (text/json_schema.h), "#" and "#/...", right for a document that holds the schema at the
+// JSON pointer `at`.
+void move_references(Json& schema, const std::string& at) {
+    if (!schema.is_object()) { return; }
+    if (const auto reference = schema.find("$ref"); reference != schema.end()) {
+        *reference = "#" + at + reference->get_ref<const std::string&>().substr(1);
+    }
+    for (const char* key : {"properties", "$defs", "definitions"}) { // schemas by name
+        if (const auto named = schema.find(key); named != schema.end()) {
+            for (Json& part : *named) { move_references(part, at); }
+        }
+    }
+    for (const char* key : {"items", "prefixItems", "additionalItems", "additionalProperties", "anyOf", "oneOf", "allOf"}) {
+        const auto parts = schema.find(key);
+        if (parts == schema.end()) { continue; }
+        if (parts->is_array()) {
+            for (Json& part : *parts) { move_references(part, at); }
+        } else {
+            move_references(*parts, at);
+        }
+    }
+}
+
 // A call's JSON: {"name": NAME, "args": ARGS}, ARGS the strict tool's schema (its root an object) or any object. A schema's arguments are
 // generated in its order, so its own ones are put in the order the chat template writes a call back in, by name (dictsort,
 // case-sensitive; what lies inside a value keeps its order there): the next prompt then repeats the call.
@@ -36,6 +59,7 @@ xgrammar::Grammar call_json(const DeclaredTool& tool) {
                 for (auto& [name, schema] : by_name) { sorted[name] = std::move(schema); }
                 *declared = std::move(sorted);
             }
+            move_references(args, "/properties/args"); // its place in the call's schema below
         }
         Json properties     = Json::object();
         properties["name"]  = Json{{"const", tool.name}};

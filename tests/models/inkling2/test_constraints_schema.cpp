@@ -2,7 +2,7 @@
 // vocabulary (CPU only, no artifact): a required (or named) tool choice never answers, yet an invalid schema is still the
 // request's error, the same one auto reports; a valid schema is accepted under each policy. The policy selection: open tool names
 // admit calls to any other name, and a JSON answer beside tools leaves the calls open in either constraint mode. A strict call's
-// arguments come in the order of their names.
+// arguments come in the order of their names, and its schema may refer to parts of itself.
 
 #include "models/inkling2/frontend/constraints.h"
 
@@ -130,6 +130,41 @@ void argument_order(infernix::text::GrammarCompiler& compiler, const ink::Output
     check(!called(R"({"q":"x"})") && !called(R"({"limit":5})") && !called(R"({"limit":5,"other":1,"q":"x"})"), "a strict call lost its schema");
 }
 
+// Whether a strict tool of these parameters may be called with `args`; a tool that is refused prints why.
+bool strict_call(infernix::text::GrammarCompiler& compiler, const ink::OutputMarkers& markers, const std::string& parameters, const std::string& args) {
+    ink::ToolPolicy policy;
+    policy.tools.push_back({.name = "set", .strict = true});
+    policy.tools.back().parameters = parameters;
+    try {
+        return takes(compiler, markers, policy, {}, "\\m\\c{\"name\":\"set\",\"args\":" + args + "}\\e");
+    } catch (const RequestError& error) {
+        std::cerr << error.what() << '\n';
+        return false;
+    }
+}
+
+// The schema lies inside the call's own, so its references are to be read from its place there: definitions, recursive ones too, and the
+// parameters themselves.
+void references(infernix::text::GrammarCompiler& compiler, const ink::OutputMarkers& markers) {
+    const std::string defined =
+        R"({"type":"object","properties":{"unit":{"$ref":"#/$defs/unit"},"at":{"anyOf":[{"$ref":"#/definitions/place"},{"type":"null"}]},)"
+        R"("all":{"type":"array","items":{"$ref":"#/$defs/unit"}}},"required":["unit"],"additionalProperties":false,)"
+        R"("$defs":{"unit":{"type":"string","enum":["c","f"]}},"definitions":{"place":{"type":"object","properties":{"x":{"type":"integer"},)"
+        R"("in":{"$ref":"#/definitions/place"}},"required":["x"],"additionalProperties":false}}})";
+    const auto by_name = [&](const std::string& args) { return strict_call(compiler, markers, defined, args); };
+    check(by_name(R"({"unit":"c"})") && by_name(R"({"all":["f","c"],"at":{"x":1,"in":{"x":2,"in":{"x":3}}},"unit":"f"})") && by_name(R"({"at":null,"unit":"c"})"),
+          "a strict call through definitions");
+    check(!by_name(R"({"unit":"k"})") && !by_name(R"({"all":["k"],"unit":"c"})") && !by_name(R"({"at":{"x":"1"},"unit":"c"})") &&
+              !by_name(R"({"at":{"x":1,"in":{"y":2}},"unit":"c"})") && !by_name(R"({"at":{"in":{"x":1}},"unit":"c"})"),
+          "a strict call outside its definitions");
+    const std::string itself =
+        R"({"type":"object","properties":{"n":{"type":"integer"},"next":{"$ref":"#"},"twin":{"$ref":"#/properties/n"}},"required":["n"],"additionalProperties":false})";
+    const auto nested = [&](const std::string& args) { return strict_call(compiler, markers, itself, args); };
+    check(nested(R"({"n":1,"next":{"n":2,"next":{"n":3}},"twin":4})"), "a strict call that holds its own parameters");
+    check(!nested(R"({"n":1,"next":{"name":"set","args":{"n":2}}})") && !nested(R"({"n":1,"next":{}})") && !nested(R"({"n":1,"twin":"set"})"),
+          "a reference to the parameters led to the call");
+}
+
 } // namespace
 
 int main() {
@@ -171,6 +206,7 @@ int main() {
               "required: an invalid schema after a cached valid one is refused at its own location");
         open_names(compiler, markers);
         argument_order(compiler, markers);
+        references(compiler, markers);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         ++failures;
