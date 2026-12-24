@@ -160,7 +160,8 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
 - **Reasoning.** The model always reasons: its efforts are `low`, `medium`, `high` and `xhigh`. A request's `none` or `minimal`
   runs as `low` and `max` as `xhigh`, and `--no-thinking` means `low` unless the request names an effort. `/v1/decide` reads
   its answer without reasoning.
-- **Adapters.** `--lora` applies a PEFT adapter to the attention and MLP projections ([LoRA adapters](lora.md#muse-glimmer-15)),
+- **Adapters.** `--lora` applies a PEFT adapter to the attention and MLP projections, the output head and the token embedding
+  ([LoRA adapters](lora.md#muse-glimmer-15)),
   and `--ablate` a sidecar that cuts one direction from the layers' outputs ([ablation sidecars](ablate.md)). With
   `--dynamic-ablation on` only the conversations the sidecar's gate selects are cut. They work together
   and with the drafter. For `--dynamic-lora` both artifacts have a published gate, and the

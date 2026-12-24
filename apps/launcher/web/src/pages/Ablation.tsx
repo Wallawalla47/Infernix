@@ -74,7 +74,7 @@ function Setup({ model, config, library }: { model: ModelArtifact; config: Model
             {local ? local.path === adapter ? "Selected" : "Use installed" : "Download"}
           </Button>
         </div>;
-      }) : <p>No verified recommendation for this model yet. Choose a PEFT adapter for this model. Routed expert banks are unsupported.</p>}
+      }) : <p>No verified recommendation for this model yet. Choose a PEFT adapter for this model.</p>}
       <div className="flex gap-2">
         <Input aria-label="Hugging Face repository" placeholder="Hugging Face URL or owner/repository" value={custom} onChange={e => setCustom(e.target.value)} />
         <Button variant="outline" disabled={!parseRepo(custom)} onClick={() => setDialog(parseRepo(custom) ?? "")}>Review files</Button>

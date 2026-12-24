@@ -166,6 +166,18 @@ and refuse a parent format without one by name. An adapter instance keeps the ke
 returns the no-adapter kernel's bits) and the no-adapter instance is the kernel as it was, so `--lora` changes no
 route and costs nothing without it. Planning counts each site's `U` in the workspace the call uses.
 
+An adapter's other parts have one owner each, shared by the model families. `artifact/peft_experts.h` reads a mixture's expert
+factors in every published form, and `models/expert_lora_bank.h` packs them once (`ops::ExpertLoraFactors`): the device copy
+serves the experts' kernels, the host copy the CPU expert engine. `ops/expert_lora.h` owns their arithmetic, one source for CUDA
+and AVX2, so placement changes no bit. The experts' gate/up kernels call it through a hook in an instance of their own. A
+shared expert that the artifact stores in the routed bank is a further entry of the same launches. The down rows' terms join the pass
+where they cost least, always with the same bits: Qwen4-35B's BF16 narrow down pass, the combine of a call of 17 columns or more
+(rank 4 at most), else a step of their own behind the experts (inside the exact narrow down passes they measured no faster on
+Flash-Next and Qwen4-35B, 2026-12-24). `models/token_lora.h` holds
+the output head's and the token embedding's factors, and `ops/moe_lora.h` what a resident mixture's Op takes. Qwen4's
+hyper-connection updates and whole router rows are merged into the Parameters' matrices at the start
+(`models/qwen4/execution/merged_lora.h`).
+
 A loop adapter (`--loop-adapter`, [Looped Qwen3.8-27B](../looped-qwen.md)) is read and checked by the Qwen3.5 load
 plan (`models/qwen3_5/load/loop.h`). With two or more passes, the text configuration's layers are the adapter's
 visits (each core layer once per pass, then the coda). Each visit has its own KV or Gated DeltaNet state, so every

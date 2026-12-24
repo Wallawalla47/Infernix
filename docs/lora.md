@@ -1,7 +1,8 @@
 # LoRA adapters
 
-`--lora PATH` applies a Hugging Face PEFT adapter to every request. All model families support
-runtime adapters for [specific projections](#dynamic-lora). The
+`--lora PATH` applies a Hugging Face PEFT adapter to every request. Every model family takes adapters on its attention and MLP
+projections, on a mixture's routed experts, router and shared expert, and on the output head and the token embedding
+([what an adapter may adapt](#what-an-adapter-may-adapt)). The
 artifact is unchanged: the engine reads the adapter's own Hugging Face files at load and adds the adapter's term to
 every projection it targets. Every product command takes the option: `infernix-serve`, `infernix` (CLI),
 `infernix-perplexity` and `infernix-bench`. The launcher finds adapters on Hugging Face and downloads them
@@ -19,15 +20,16 @@ infernix-serve model.infernix --dynamic-lora adapters/my-adapter --ablation-gate
 ```
 
 Choose a PEFT adapter for the exact checkpoint. Check all its targets. Unsupported modules
-reject the entire adapter. This includes routed expert banks, embeddings and the vocabulary head.
+reject the entire adapter. The [mixture parts, the output head and the token embedding](#mixtures-the-output-head-and-the-embedding)
+are conditional targets on every family that has them, beside the ones below.
 
 | Family | Conditional targets |
 |---|---|
 | Dense Qwen3.5 family | The regular attention, linear attention and MLP LoRA targets |
-| Qwen3.5 MoE | Attention and linear attention projections only |
-| Qwen4-35B-A3B and Flash-Next | Attention and linear attention, indexer and supported shared expert projections. Shared down requires a dense shared expert and an input width that is a multiple of 256: Qwen4-35B-A3B's 512 is, Flash-Next's 640 is not, and an adapter with it is refused there except on the lossless route |
-| Inkling 2 Mini | `self_attn.o_proj.linear`, including the original `model.llm.layers.N.attn.wo_ud` spelling |
-| Mistral 5 Nano | Regular Nano LoRA targets. NemoChonk PEFT paths `model.language_model.layers.N.{mixer.o_proj,ffn.shared_w2,ffn.routed_expert_up_proj}` use logical block indices |
+| Qwen3.5 MoE | Attention and linear attention projections, the shared expert |
+| Qwen4-35B-A3B and Flash-Next | Attention, linear attention, indexer, shared expert and per-layer embedding projections. Not the hyper-connections, nor a whole router (`modules_to_save`): those change weights at the start, for every request |
+| Inkling 2 Mini | `self_attn.o_proj.linear`, including the original `model.llm.layers.N.attn.wo_ud` spelling, and the parts named above |
+| Mistral 5 Nano | Regular Nano LoRA targets, in any of its [three spellings](#mistral-5-nano) |
 | Muse Glimmer 1.5 | All eight text attention and MLP projections listed below |
 
 For Qwen3.5 MoE, a projection without a fused LoRA epilogue can use a separate term.
@@ -73,7 +75,7 @@ is a folder holding two files:
   the options that would change the computation.
 
 `--lora` takes that folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. The factors may
-be stored as F32, BF16 or F16. A GGUF adapter (llama.cpp's export of the same factors) is not read: download the
+be stored as F32, BF16 or F16, also mixed in one file. A GGUF adapter (llama.cpp's export of the same factors) is not read: download the
 safetensors repository instead. Only these two files are needed; an adapter repository's tokenizer and chat template
 copies are not read (the artifact's own are used).
 
@@ -106,14 +108,16 @@ adapter's `A` is still held in each visit's `A`, about 180 MiB of that.
 For a projection `y = W x` the adapter makes `y = W x + s B (A x)`, with `A` its `lora_A` ([r, in]), `B` its
 `lora_B` ([out, r]) and `s` its scale: `lora_alpha / r`, or `lora_alpha / sqrt(r)` with `use_rslora`, each module's
 `r` and `lora_alpha` from `rank_pattern` and `alpha_pattern` where a key matches its path (as PEFT matches them).
-The rest of this section and the next two describe the Qwen3.5 dense models; [Qwen4-35B-A3B](#qwen4-35b-a3b) and
-[Inkling 2](#inkling-2) and [Muse Glimmer 1.5](#muse-glimmer-15) have their own.
+The table below is the Qwen3.5 family's; [Qwen4-35B-A3B](#qwen4-35b-a3b), [Inkling 2](#inkling-2),
+[Muse Glimmer 1.5](#muse-glimmer-15) and [Mistral 5 Nano](#mistral-5-nano) have their own. The
+[mixture parts, the head and the embedding](#mixtures-the-output-head-and-the-embedding) are the same for all of them.
 
 | Module | Where |
 |---|---|
 | `self_attn.q_proj`, `k_proj`, `v_proj`, `o_proj` | the full-attention layers (every fourth). `q_proj`'s rows are each head's query and then its output gate's, as in the checkpoint |
 | `linear_attn.in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, `out_proj` | the Gated DeltaNet (linear-attention) layers: the query, key and value channels the convolution reads, the output gate, the decay and beta controls, and the output projection |
-| `mlp.gate_proj`, `up_proj`, `down_proj` | every layer's dense MLP |
+| `mlp.gate_proj`, `up_proj`, `down_proj` | every layer's dense MLP (the 27B) |
+| `mlp.shared_expert.gate_proj`, `up_proj`, `down_proj`, `mlp.shared_expert_gate` | a mixture's shared expert and its score (not with `--lossless`) |
 
 Ranks up to 128 (the largest of the adapter's modules' ranks, `r` and `rank_pattern`). Module paths are the
 checkpoint's (`model.language_model.layers.N...`, or a text-only export's `model.layers.N...`) and every module's
@@ -125,18 +129,67 @@ for the weights it is added to. Use the adapter with the checkpoint it was train
 Refused, with a message that names the adapter and says why ("LoRA adapter C:\adapters\x is refused: ..."):
 
 - a rank above 128: "its rank is 256 (module '...'), and Infernix currently supports LoRA adapters up to rank 128";
-- vision, MTP, the embeddings and the head, and other linear-attention leaves (Qwen3-Next's fused `in_proj_qkvz` and
+- vision, MTP and the drafters, and other linear-attention leaves (Qwen3-Next's fused `in_proj_qkvz` and
   `in_proj_ba` among them);
-- MLP projections on Qwen3.5-family MoE checkpoints, including Qwen3.6-35B-A3B and Qwen3.5-122B-A10B.
 - everything that is not plain LoRA on linear weights: DoRA (`use_dora`), LoRA biases (`lora_bias`, `bias` other than
-  `none`), `modules_to_save`, trainable tokens, `layer_replication`, `fan_in_fan_out`, aLoRA, QALoRA,
-  `target_parameters`, and every variant's own `*_config` (an initialization method's config — LoftQ, EVA, CorDA,
+  `none`), `modules_to_save` (but for Qwen4's router and shared expert's score), trainable tokens, `layer_replication`,
+  `fan_in_fan_out`, aLoRA, QALoRA, and every variant's own `*_config` (an initialization method's config — LoftQ, EVA, CorDA,
   LoRA-GA — is accepted: it acts before training);
 - a `rank_pattern` or `alpha_pattern` that is not an object (absent, `null` and `{}` mean no overrides), and a
   module's scale that FP32 cannot hold (infinite, past FP32's largest value, or nonzero but rounding to zero): the
   scale is computed in double, as PEFT does, and is never clipped.
 
+## Mixtures, the output head and the embedding
+
+| Module | Families |
+|---|---|
+| Routed experts | Qwen3.6-35B-A3B, Qwen3.5-122B-A10B and their fine-tunes, Qwen4-35B-A3B, Flash-Next, Inkling 2 Mini, Mistral 5 Nano |
+| Router (`mlp.gate`) | the same |
+| Output head (`lm_head`) and token embedding (`embed_tokens`) | all, Qwen3.8-27B and Muse Glimmer 1.5 included |
+
+An adapter's experts may come in any of the forms that training tools write, and need no conversion:
+
+- PEFT's own for `transformers` 5 (`target_parameters`): `mlp.experts` and `mlp.experts.base_layer`, all experts in one pair of
+  tensors, `lora_A` [experts x rank, in] and `lora_B` [out, rank x experts];
+- one module an expert (`mlp.experts.N.gate_proj`, `up_proj`, `down_proj`);
+- Tinker's `mlp.experts.w1`, `w2`, `w3`, with one factor shared by all experts, and its names for the head and the embedding
+  (`model.unembed_tokens`, `model.embed_tokens`).
+
+In the first form PEFT orders `lora_B`'s columns by rank and then expert, Unsloth by expert and then rank. Both are on the Hub,
+in files that do not say which. Infernix reads the order off the factors: the wrong reading mixes different experts' columns,
+which shows. The startup log names the order it used. Where the values do not tell, it takes PEFT's.
+
+A routed expert's update is PEFT's arithmetic: `g' = bf16(g + bf16(Bg (Ag x)))`, the same for `up`, then the activation, then
+`y' = bf16(y + Bd (Ad h))`, in FP32 with a fixed order of sums. An expert gives the same bits in VRAM, from RAM and on the
+CPU, whatever shares the call, so `--reproducible` stays request-invariant. A zero adapter leaves the model's bits. A shared
+expert that the artifact stores among the routed ones (Flash-Next's QAD conversions, the 122B's NVFP4) takes its terms in the
+same launches.
+
+The router's and the head's terms are added to their FP32 logits before anything is chosen from them. Where a fast path screens the head
+in 2 bits first, the screen ranks its scores with the adapter's terms. The embedding's term is
+added where the row is read, before the model's own scale.
+
+Factors that all experts have in common are stored once. That is most of a refusal adapter: every expert writes along the same
+direction, so Flash-Next's 24,576 experts take 48 MiB for a rank-1 adapter on every layer.
+
+Speed against the same artifact without an adapter (NVFP4 Dense8 and QAD Dense8, RTX 5090, `infernix_bench -pg 2048,128 -r 3`, INT8 KV,
+no drafting, 2026-12-24; one start with each adapter on Qwen4-35B-A3B and three on Flash-Next, whose starts without one differed by up to
+5.4 % in prefill and 0.4 % in decode):
+
+| Model | Adapter | Prefill | Decode |
+|---|---|---|---|
+| Qwen4-35B-A3B | refusal removal, rank 2: the outputs of the experts, the shared expert and the mixer in 31 of 40 layers | −4.3 % | −1.9 % |
+| Qwen4-35B-A3B | the output head, rank 1 | +0.4 % | −0.5 % |
+| Qwen3.8-Flash-Next | refusal removal, rank 1: the outputs of every expert, 97 projections and the embedding | −0.2 % | −4.9 % |
+
+A term of at most rank 4 on the experts' outputs is the cheapest: in prompt calls it joins a pass that runs anyway. Terms on their
+inputs and wider ranks take a step of their own.
+
+`--lossless` does not adapt these parts and refuses an adapter that has them.
+
 ## How it is computed
+
+This section describes the dense projections of the Qwen3.5 family.
 
 The factors are rounded to BF16 at load (round to nearest even, PEFT's cast). Each projection input's adapters are
 stacked: one call computes `U = A x` for q/k/v together, for gate/up together, and alone for o_proj and down_proj.
@@ -183,8 +236,8 @@ to `out_proj`'s output, as PEFT adds them.
 
 ## Qwen4-35B-A3B
 
-Qwen4-35B-A3B takes an adapter on its text layers' linear projections, with its routed experts resident in VRAM or
-offloaded to RAM and the SSD alike (the adapter touches none of them). Paths start `model.language_model.layers.N.`
+Qwen4-35B-A3B takes an adapter on its text layers' linear projections and mixtures, with its routed experts resident in VRAM or
+offloaded to RAM and the SSD alike. Paths start `model.language_model.layers.N.`
 (or a text-only export's `model.layers.N.`):
 
 | Module | Maps | Where |
@@ -200,18 +253,21 @@ offloaded to RAM and the SSD alike (the adapter touches none of them). Paths sta
 | `mlp.shared_expert.gate_proj`, `up_proj` | 2048 → 512 | every layer's shared expert, before its SwiGLU |
 | `mlp.shared_expert.down_proj` | 512 → 2048 | its output |
 | `mlp.shared_expert_gate` | 2048 → 1 | the shared expert's score, before its sigmoid |
+| `mlp.experts`, `mlp.gate`, `lm_head`, `embed_tokens` | | [the mixture parts, the head and the embedding](#mixtures-the-output-head-and-the-embedding) |
+| `ple.key_proj`, `ple.value_proj` | 2048 → 8192, 2048 | the per-layer embeddings' projections (layer 1) |
+| `attn_hyper_connection`, `mlp_hyper_connection`: `input_mix_weight_down`, `block_inject_weight`, `input_mix_weight_up`; `hyper_connection_mixer`'s two | | the hyper-connections and the final mix |
 
-Flash-Next uses its own dimensions for the same projection names. Shared projections require a dense
-shared expert and supported input widths. Infernix refuses the **router**
-(`mlp.gate`: its update would move which experts every token reads) and the **routed experts** (`mlp.experts.*`), the
-shared expert's modules on an artifact that stores it in its expert bank (NVIDIA's NVFP4-QAD layout; no Qwen4-35B-A3B
-artifact does), PLE, the hyper-connections, the embeddings and the head, the vision tower, MTP and the drafters, a
-layer past the model, a mixer of the other kind, a rank above 128, and every PEFT variant the
-[list above](#what-an-adapter-may-adapt) names. Of the 53 Qwen4-35B-A3B adapters on Hugging Face with both files at
-their root on 2026-12-09, 36 load whole (ranks 3 to 96; 5 of them adapt `index_qk_proj`); the other 17 are refused: a
-rank above 128 (8 of them), the routed experts (`target_parameters` or the experts' modules), `modules_to_save`,
-whole router or `shared_expert_gate` weights, PLE, the hyper-connections or the head. None of the 36 adapts the
-router or `shared_expert_gate`.
+Flash-Next uses its own dimensions for the same projection names.
+
+The hyper-connections' updates are merged into their matrices at the start, which then run in BF16, or in 8 bits where they ran in
+8 bits before: they cost no time in a request. The same goes for a router or a `shared_expert_gate` that
+an adapter replaces whole (`modules_to_save`). `--dynamic-lora` and `--lossless` refuse both.
+
+Refused: the vision tower, MTP and the drafters, a
+layer past the model, a mixer of the other kind, a rank above 128, other whole weights (the per-layer embeddings' norms and
+convolution among them), and every PEFT variant the
+[list above](#what-an-adapter-may-adapt) names. On `--lossless` also the routed experts, the router, the per-layer embeddings,
+the head, the embedding, and the shared expert of an artifact that stores it in its expert bank (Flash-Next's QAD conversions).
 
 Every route takes an adapter: the default, `--a8-activations`, `--reproducible` and `--lossless`, with `--spec`
 (MTP, DFlash2, n-grams), `--ablate`, `--dynamic-ablation` and `--loop-adapter` in any combination, at any
@@ -359,9 +415,10 @@ start `model.language_model.layers.N.` (or a text-only export's `model.layers.N.
 
 A core layer's weights are shared by the loop's three passes, so its adapter applies on every pass.
 
-Refused, by name: the **routed experts and the router** (they are `nn.Parameter` tensors of the mixture of experts,
-which a plain PEFT LoRA cannot target; an adapter using PEFT's `target_parameters` is refused by the reader), the
-embeddings, the output head, the vision tower, the DSpark drafter, a sliding layer's `weight_proj`, a message gate
+The routed experts (`mlp.experts`), the router (`mlp.gate`), the output head and the token embedding are adapted
+[as on every family](#mixtures-the-output-head-and-the-embedding).
+
+Refused, by name: the vision tower, the DSpark drafter, a sliding layer's `weight_proj`, a message gate
 outside the core, the wrapper modules without their `.linear`, a rank above 128, and every PEFT variant the
 [list above](#what-an-adapter-may-adapt) names. All text routes take an adapter: the default, `--q8-weights`,
 `--a8-activations`, `--a16-activations`, `--reproducible` and `--lossless`.
@@ -423,7 +480,10 @@ adapters (ranks 1 to 32) ran on the 8-bit artifact on 2026-12-24.
 | `mlp.gate_proj`, `mlp.up_proj` | 6656 → 19968 |
 | `mlp.down_proj` | 19968 → 6656 |
 
-Refused, by name: the embeddings, the output head, the vision tower, the drafter, a layer past the model's 52, another shape, a
+The output head and the token embedding are adapted [as on every family](#mixtures-the-output-head-and-the-embedding). In a layer
+whose MLP the adapter leaves alone the fused MLP runs as without an adapter.
+
+Refused, by name: the vision tower, the drafter, a layer past the model's 52, another shape, a
 rank above 128, and every PEFT variant the [list above](#what-an-adapter-may-adapt) names.
 
 The term is added after the projection's own rounding, as on Inkling 2: `U = bf16(A x)` (`ops::lora_shrink`), then
@@ -442,21 +502,31 @@ follows it. For example, the first query uses
 position N in `layers.N.`, including each separate dense feed-forward position.
 The shortcut MoE shares the mixer's position.
 
-The NemoChonk adapter format instead numbers logical blocks under `model.language_model.layers.N.`.
-In that format `mixer.o_proj` maps to the mixer's `attention.wo`, and a shortcut MoE's `ffn.shared_w2`
-and `ffn.routed_expert_up_proj` map to `shared_experts.w2` and `routed_expert_up_proj`.
+Adapters trained on a port of the model number its blocks instead, under `model.language_model.layers.N.`: a block is a
+mixer with its feed-forward part. Infernix takes the names of the `transformers` port (`self_attn`, `mlp`) and those of the
+older ones (`mixer`, `ffn`). A fused `in_proj_qkv` adapts the rows of `wq`, `wk` and `wv` in that order.
 The adapter's dimensions must still agree with that block.
+
+| Checkpoint | `transformers` port | Older ports |
+|---|---|---|
+| `attention.wq`, `wk`, `wv` | `self_attn.in_proj_qkv` (GDP); `q_proj`, `k_proj`, `v_proj` (MQA) | `mixer.q_proj`, `k_proj`, `v_proj` |
+| `attention.wo_gate`, `w_decay`, `w_beta` | `self_attn.in_proj_z`, `in_proj_a`, `in_proj_b` | `mixer.o_gate_proj`, `decay_proj`, `beta_proj` |
+| `attention.wo` | `self_attn.out_proj` (GDP), `o_proj` (MQA) | `mixer.o_proj` |
+| `ffn.ffn.w1`, `w2` | `mlp.up_proj`, `down_proj` | `ffn.w1`, `w2` |
+| `shared_experts.w1`, `w2` | `mlp.shared_experts.up_proj`, `down_proj` | `ffn.shared_w1`, `shared_w2` |
+| `routed_expert_down_proj`, `routed_expert_up_proj` | `mlp.fc1_latent_proj`, `fc2_latent_proj` | `ffn.routed_expert_down_proj`, `routed_expert_up_proj` |
+| `gate`, `experts` | `mlp.gate`, `mlp.experts` | `ffn.gate`, `ffn.experts` |
 
 | Layer | Supported names after `layers.N.` |
 |---|---|
 | GDP | `attention.wq`, `attention.wk`, `attention.wv`, `attention.wo_gate`, `attention.w_decay`, `attention.w_beta`, `attention.wo` |
 | Sparse MQA | `attention.wq`, `attention.wk`, `attention.wv`, `attention.wo`, `attention.indexer.wq_b`, `attention.indexer.wk`, `attention.indexer.weights_proj` |
 | Dense feed-forward | `ffn.ffn.w1`, `ffn.ffn.w2` |
-| Shortcut MoE | `shared_experts.w1`, `shared_experts.w2`, `routed_expert_down_proj`, `routed_expert_up_proj` |
+| Shortcut MoE | `shared_experts.w1`, `shared_experts.w2`, `routed_expert_down_proj`, `routed_expert_up_proj`, `gate`, `experts` |
 
-Ranks 1–128 are supported. The two latent projections surround the expert bank.
-The router, individual routed experts, convolutions, embeddings, output head,
-vision and drafter cannot be adapted. Unsupported modules fail at load.
+Ranks 1–128 are supported. The two latent projections surround the expert bank. The routed experts, the router, the output
+head and the token embedding are adapted [as on every family](#mixtures-the-output-head-and-the-embedding).
+The convolutions, vision and the drafter cannot be adapted. Unsupported modules fail at load.
 The adapter reads the projection's BF16 input, including with quantized base
 weights or activations. Its term is added after the base projection's rounding
 and before the consumer, including convolution, nonlinearities and cache writes.

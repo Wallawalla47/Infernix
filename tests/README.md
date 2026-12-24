@@ -117,6 +117,23 @@ Every participating comparison emits one `OP_ERROR_STATS` record containing the 
 actual error, active limit, and error-to-limit ratio. The switch changes reporting only; the same
 statistics still drive the normal verdict. Passing tests remain quiet without it.
 
+An adapter on a mixture's experts has its own tests. `infernix_offloaded_moe_lora_test` runs every offloaded expert route (W4A16,
+W4A4, block FP8, MXFP4; Flash-Next's, Qwen4-35B-A3B's, the 122B's and Nano's shapes) with experts in VRAM, staged, on the CPU and
+split between them, against the CPU engine's one-column result with the same factors: bit for bit where the route is exact,
+otherwise within the route's own error, with the adapter's effect along the exact one. It includes a shared expert stored
+as the call's last job, lane masks, CUDA Graph replays, a zero `B` and a check that the call writes no operand. Where a route's
+own down pass adds the down terms, it must give the separate step's bits.
+`infernix_combine_lora_test` holds the combine that adds them in wide calls to that step bit for bit, and
+`infernix_hyper_connection_test` the prompt route's combined mix.
+`infernix_sparse_moe_lora_test` holds the resident mixture to a merged-weight oracle that the unadapted output fails.
+`infernix_expert_lora_test` and `infernix_expert_lora_cpu_test` check the shared arithmetic. On the host,
+`infernix_artifact_peft_experts_test` covers the published forms and both orders of a fused `lora_B`,
+`infernix_expert_lora_bank_test` the packed factors, and `infernix_token_lora_test` the head's and the embedding's terms.
+`infernix_screened_head_test` also checks a screened head with an adapter's terms: a row that only its term lifts must be found.
+On a real Qwen4-35B-A3B, `infernix_qwen4_real_cases lora mixture` runs an adapter of every layer's experts, the router, the
+per-layer embeddings, the head and the embedding: a zero one keeps the outcome, eight prompts together give each one's
+alone, drafting gives plain decoding's, and the decode path's effect follows the prefill path's.
+
 The `lora` family covers `--lora` ([LoRA adapters](../docs/lora.md)). `infernix_lora_mma_position_test`
 checks the hardware assumption the canonical term rests on: a BF16 tensor-core MMA element's result does not depend
 on its position in the fragment or on which operand role carries its inputs. `infernix_lora_test` checks

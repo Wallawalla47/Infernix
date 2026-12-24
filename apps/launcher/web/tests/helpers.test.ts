@@ -162,7 +162,7 @@ export function run(): string[] {
   check(choicesFor("qwen4-35b-a3b", "72a2ef967fdd4b38949b9355a78418b9")[0].rank === 2 &&
     choicesFor("qwen4-35b-a3b", "another-conversion")[0].rank === 50, "Dense8 preference does not change other conversions");
   check(!detectorFor("1f92771e2edb417e875750ecf0dfad1f"), "no detector suggested for the uncensored model");
-  check(presets["qwen3.8-flash-next"]?.choices.length === 0, "Flash does not offer a routed expert adapter");
+  check(presets["qwen3.8-flash-next"]?.choices[0].repo.includes("/qwen3.8-flash-next-") === true, "Flash-Next recommendation");
 
   // RX-625 / RX-626: a companion counts as present only when the launcher finds it compatible with the installed
   // model (or, while the model is not installed, when it is the entry's own file).

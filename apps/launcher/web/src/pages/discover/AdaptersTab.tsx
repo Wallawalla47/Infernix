@@ -218,10 +218,9 @@ export function AdaptersTab({ onDownload }: { onDownload: (repo: string) => void
         <Puzzle />
         <AlertDescription>
           A LoRA adapter fine-tunes a model when it loads (--lora), without changing the artifact. Infernix applies
-          plain LoRA, up to rank 128, on the attention, Gated DeltaNet and MLP projections of the dense 27B models, and
-          on Inkling 2's attention and message-gate projections (its routed experts are not adaptable). Download one
-          here, then pick it on the model's Configure page (LoRA adapter): its "Will it fit?" check asks the server
-          whether it can apply it.
+          plain LoRA, up to rank 128, on every model's attention and MLP projections, routed experts, router, output head
+          and token embedding. Download one here, then pick it on the model's Configure page (LoRA adapter): its "Will it
+          fit?" check asks the server whether it can apply it.
         </AlertDescription>
       </Alert>
 

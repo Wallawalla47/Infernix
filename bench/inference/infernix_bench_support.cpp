@@ -598,7 +598,7 @@ std::string usage_text(std::string_view program) {
         << "  --draft-model <path>       Qwen3.8-Flash-Next and Inkling 2 DFlash2: the drafter's companion artifact\n"
         << "  --dynamic-lora PATH        conditional PEFT adapter (docs/lora.md)\n"
         << "  --ablation-gate FILE       fitted gate or gated sidecar for --dynamic-lora (docs/lora.md)\n"
-        << "  --lora <path>              Qwen3.5 dense, Qwen4-35B-A3B and Inkling 2: a LoRA adapter applied at runtime (PEFT\n"
+        << "  --lora <path>              a LoRA adapter applied at runtime (PEFT\n"
         << "                             directory)\n"
         << "  --loop-adapter <path>      Qwen3.8-27B and Qwen4-35B-A3B: a Looped Qwen adapter (its directory or\n"
         << "                             ckpt_*.safetensors) applied at runtime\n"

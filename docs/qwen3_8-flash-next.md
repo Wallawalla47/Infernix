@@ -860,6 +860,13 @@ experts. On the QAD artifacts, whose shared expert lives in the routed expert ba
 16-bit-activation projections of the same stored weights. What it computes,
 the checks and the measurements are in [Looped Qwen3.8-Flash-Next](looped-qwen.md#looped-qwen38-flash-next).
 
+## LoRA adapters
+
+`--lora FOLDER` applies a Hugging Face PEFT adapter at runtime. It may change the routed experts too, and an expert gives the same
+result from VRAM, RAM or the CPU. The modules are [Qwen4-35B-A3B's](lora.md#qwen4-35b-a3b) at this model's sizes, with the
+[mixture parts, the head and the embedding](lora.md#mixtures-the-output-head-and-the-embedding). An adapter against refusals is best
+used with a gate ([dynamic LoRA](../README.md#dynamic-ablation)).
+
 ## Prefix cache
 
 `infernix-serve` reuses prompt prefixes with the hybrid prefix cache (its default;

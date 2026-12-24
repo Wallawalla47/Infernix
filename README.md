@@ -339,7 +339,7 @@ remembers that decision for follow-ups. Replay adds first-token latency. Raw pro
 | Muse Glimmer 1.5 30B | [NVFP4](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) · [INT8](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) | [meepen, 59.3 MiB](https://huggingface.co/meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora) for NVFP4 · [MuXodious, 7.4 MiB](https://huggingface.co/MuXodious/Muse-Glimmer-1.5-30B-SCA-LoRA) for INT8 |
 | Mistral 5 Nano | [Nano](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) | [abliter8-ai NemoChonk, 2.22 MiB](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw-Abliteration-LoRA) · built for a different quantization |
 | Inkling 2 Mini | [Inkling gate](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/resolve/main/ablation/refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors) | [OpenUncensored, 0.83 MiB](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored-LoRA) |
-| Qwen3.8-Flash-Next | [Flash-Next QAD gate](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix/resolve/main/ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors) | Bring a compatible adapter without routed expert weights |
+| Qwen3.8-Flash-Next | [Flash-Next QAD gate](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix/resolve/main/ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors) | [loraforge, 303 MiB](https://huggingface.co/loraforge/qwen3.8-flash-next-orcarouter-r1) |
 | Other Qwen3.5-family models | Local fitted gate required | Bring a matching PEFT adapter |
 
 **More conversions** — Select the gate for the file you actually run.
@@ -394,8 +394,9 @@ refuse it. In the launcher: **Configure → Loop adapter folder** ([Looped Qwen]
 #### LoRA adapters
 
 Use `--lora FOLDER` for an **always-on** Hugging Face PEFT adapter. The folder holds
-`adapter_model.safetensors` and `adapter_config.json`. Check [supported projections](docs/lora.md)
-for your model. For a refusal-removal adapter, use [dynamic ablation](#dynamic-ablation) above.
+`adapter_model.safetensors` and `adapter_config.json`. It may change the attention and MLP projections, the routed experts,
+the router, the output head and the token embedding of every model
+([details](docs/lora.md#what-an-adapter-may-adapt)). For a refusal-removal adapter, use [dynamic ablation](#dynamic-ablation) above.
 
 ## Benchmarks
 

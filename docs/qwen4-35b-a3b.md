@@ -751,9 +751,10 @@ one prompt call.
 ## LoRA adapters
 
 `--lora FOLDER` applies a Hugging Face PEFT LoRA adapter at runtime on every artifact, its experts resident or
-offloaded: the Gated DeltaNet and attention projections (the QSA indexer's `index_qk_proj` included) and the shared
-expert's, up to rank 128, not the router or the routed experts. It runs on every route (`--lossless` computes it as
-PEFT does), with drafting, `--ablate`, `--dynamic-ablation` and the [loop adapter](#loop-adapter), at any
+offloaded: the Gated DeltaNet and attention projections (the QSA indexer's `index_qk_proj` included), the shared and the
+routed experts, the router, the hyper-connections, the per-layer embeddings' projections, the output head and the token
+embedding, up to rank 128. It runs on every route (`--lossless` computes it as
+PEFT does, for the attention, Gated DeltaNet and shared expert's projections), with drafting, `--ablate`, `--dynamic-ablation` and the [loop adapter](#loop-adapter), at any
 `--concurrency`. The modules, the arithmetic and the memory are in [LoRA adapters](lora.md#qwen4-35b-a3b).
 
 ## Loop adapter

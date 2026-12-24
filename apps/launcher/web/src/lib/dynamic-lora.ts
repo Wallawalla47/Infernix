@@ -35,7 +35,7 @@ export const presets: Partial<Record<ModelFamily, Setup>> = {
     ],
   },
   "qwen3.8-flash-next": {
-    choices: [],
+    choices: [{ repo: "loraforge/qwen3.8-flash-next-orcarouter-r1", size: "303 MiB", rank: 1 }],
   },
   "muse-glimmer-30b": {
     choices: [
