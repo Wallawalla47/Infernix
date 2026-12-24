@@ -243,6 +243,8 @@ struct Frontend::Impl {
         const auto start = Clock::now();
         std::vector<ImageCacheTraits::Key> keys;
         keys.reserve(spans.size());
+        std::vector<std::size_t> first; // the first image that is the same: itself, unless it comes again
+        first.reserve(spans.size());
         std::uint64_t needed = 0;
         for (const ImageSpan& span : spans) {
             check_control(&control, "image preparation");
@@ -251,8 +253,9 @@ struct Frontend::Impl {
                                                        [&] { check_control(&control, "image preparation"); }),
                                       .rows   = grid.rows,
                                       .cols   = grid.cols};
-            // A repeated image is held once.
-            if (std::find(keys.begin(), keys.end(), key) == keys.end()) { needed += ProcessedImage::pixel_bytes(grid); }
+            // A repeated image is held once, whether the cache keeps it or not: the request never waits for bytes it holds itself.
+            first.push_back(static_cast<std::size_t>(std::find(keys.begin(), keys.end(), key) - keys.begin()));
+            if (first.back() == keys.size()) { needed += ProcessedImage::pixel_bytes(grid); }
             keys.push_back(key);
         }
         if (needed > image_cache->live_capacity_bytes()) {
@@ -292,13 +295,18 @@ struct Frontend::Impl {
             };
         };
         for (std::size_t i = 0; i < spans.size(); ++i) {
-            pending.push_back(image_cache->begin_prepare(keys[i], worker, builder(i)));
+            pending.push_back(first[i] == i ? image_cache->begin_prepare(keys[i], worker, builder(i)) : ImageCache::Pending{});
         }
         MediaCacheRequestStats cached;
         std::vector<PromptImage> out;
         out.reserve(spans.size());
         for (std::size_t i = 0; i < spans.size(); ++i) {
             std::shared_ptr<const ProcessedImage> image;
+            if (first[i] != i) {
+                image = out[first[i]].image;
+                ++cached.hits;
+                cached.reused_patch_bytes += ProcessedImage::pixel_bytes(image->grid);
+            }
             while (!image) {
                 try {
                     image = image_cache->await(pending[i], control, cached);

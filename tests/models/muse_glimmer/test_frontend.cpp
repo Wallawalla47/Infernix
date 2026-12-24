@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -784,8 +785,8 @@ void media_prompts(const Path& root, const Json& golden) {
     twice.messages.back().parts[3]     = twice.messages.back().parts[1];
     require(counts(fresh.prepare(twice)) == std::array<std::size_t, 3>{0, 2, 0}, "an image twice in a prompt");
     const auto summary_of = fresh.media_cache_summary();
-    require(summary_of.entries == 3 && summary_of.misses == 3 && summary_of.hits == 5 && summary_of.inflight == 0 && summary_of.preprocess_threads == 2,
-            "the cache's summary");
+    require(summary_of.entries == 3 && summary_of.misses == 3 && summary_of.hits == 4 && summary_of.inflight == 0 && summary_of.preprocess_threads == 2,
+            "the cache's summary: a prompt asks it once for an image it holds twice");
     // Several requests at once build each of them once, and each gets the prompt it gets alone.
     const auto shared = assets({.max_context = 4096, .vision = true});
     std::atomic<int> right{0};
@@ -818,6 +819,27 @@ void media_prompts(const Path& root, const Json& golden) {
     alone.messages.back().parts.resize(3); // before the video
     require(!refusal(tight, alone) && refusal(tight, visual) == RequestErrorKind::MediaBudgetExceeded && !refusal(tight, alone),
             "a cached image beside a video over the limit");
+    // The same media again and again take their bytes once, with a cache that keeps nothing as well: the prompt never waits for itself.
+    auto again = visual;
+    for (int i = 0; i < 6; ++i) {
+        for (const std::size_t part : {std::size_t{3}, std::size_t{1}}) { // the video, then the image
+            auto copy = visual.messages.back().parts[part];
+            again.messages.back().parts.push_back(std::move(copy));
+        }
+    }
+    const auto within = [&](std::size_t cache, std::size_t live) {
+        PreparationControl soon;
+        soon.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        return assets({.max_context = 4096, .vision = true, .media_cache_bytes = cache, .media_live_bytes = live, .media_preprocess_threads = 1}).prepare(again, soon);
+    };
+    const auto roomy = within(std::size_t{64} << 20, std::size_t{64} << 20), bare = within(0, bytes);
+    require(bare.data().media->size() == 14 && same(roomy, bare) && counts(bare) == std::array<std::size_t, 3>{2, 12, 0} &&
+                bare.data().stats.built_patch_bytes == bytes && bare.data().stats.reused_patch_bytes == 6 * bytes &&
+                bare.data().media->at(1).patches == bare.data().media->at(12).patches,
+            "media that come again in a prompt");
+    // A still image takes the bytes it is kept in, one frame's.
+    require(!refusal(assets({.max_context = 4096, .vision = true, .media_cache_bytes = 0, .media_live_bytes = image.patches->size()}), alone),
+            "an image that fills the limit");
 }
 
 std::string atem(std::string_view name, std::string_view lines) {

@@ -647,14 +647,14 @@ struct Frontend::Impl {
         return slots;
     }
 
-    // The prompt's media, in its order, each built once or taken from the cache. Images build side by side. A video's size is known
-    // only once it is decoded, so videos build one after the other, each with what the rest leave of the live bytes: a request never
-    // waits for bytes it holds itself.
+    // The prompt's media, in its order, each built once or taken from the cache; one that comes again takes the first one's, whether the
+    // cache kept it or not. Images build side by side. A video's size is known only once it is decoded, so videos build one after the
+    // other, each with what the rest leave of the live bytes: a request never waits for bytes it holds itself.
     std::vector<MediaTraits::Media> prepare_media(std::span<const OwnedMedia* const> media, const PreparationControl& control,
                                                   PromptPreparationStats& stats) const {
         const auto check = std::function<void()>([&] { checkpoint(control); });
         std::vector<MediaTraits::Key> keys;
-        std::vector<bool> repeated;
+        std::vector<std::size_t> first; // the first item that is the same: itself, unless it comes again
         std::uint64_t taken = 0; // by the images, then by the videos built so far, a repeated one once
         for (const OwnedMedia* item : media) {
             MediaTraits::Key key{.digest = sha256(item->bytes, check), .kind = item->kind};
@@ -664,8 +664,8 @@ struct Frontend::Impl {
                 key.long_side               = shrunk ? item->image_max_long_side : 0;
                 bytes                       = layout.packed_bytes();
             }
-            repeated.push_back(std::ranges::find(keys, key) != keys.end());
-            taken += repeated.back() ? 0 : bytes;
+            first.push_back(static_cast<std::size_t>(std::ranges::find(keys, key) - keys.begin()));
+            taken += first.back() == keys.size() ? bytes : 0;
             keys.push_back(key);
         }
         const std::uint64_t most = media_cache->live_capacity_bytes();
@@ -698,7 +698,12 @@ struct Frontend::Impl {
         };
         MediaCacheRequestStats cached;
         std::vector<MediaTraits::Media> out(media.size());
-        const auto finish = [&](std::size_t i) {
+        const auto finish = [&](std::size_t i) { // after the items before it
+            if (first[i] != i && !out[i]) {
+                out[i] = out[first[i]];
+                ++cached.hits;
+                cached.reused_patch_bytes += out[i]->patches.size();
+            }
             while (!out[i]) {
                 try {
                     out[i] = media_cache->await(pending[i], control, cached);
@@ -706,13 +711,13 @@ struct Frontend::Impl {
             }
         };
         for (std::size_t i = 0; i < media.size(); ++i) {
-            if (media[i]->kind == MediaKind::Image) { begin(i); }
+            if (media[i]->kind == MediaKind::Image && first[i] == i) { begin(i); }
         }
         for (std::size_t i = 0; i < media.size(); ++i) {
-            if (media[i]->kind == MediaKind::Image) { continue; }
+            if (media[i]->kind == MediaKind::Image || first[i] != i) { continue; }
             begin(i);
             finish(i);
-            taken += repeated[i] ? 0 : out[i]->patches.size();
+            taken += out[i]->patches.size();
             if (taken > most) { throw over(); } // one the cache held
         }
         for (std::size_t i = 0; i < media.size(); ++i) { finish(i); }

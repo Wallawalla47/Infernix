@@ -183,6 +183,16 @@ void test_image_cache(const std::shared_ptr<const infernix::text::Tokenizer>& to
                       infernix::RequestErrorKind::MediaBudgetExceeded &&
                   !refusal([&] { (void)tight.prepare(prompt_of({image_part(616, 616, 7)})); }),
               "images over the live budget are refused");
+        // One that comes again needs no room of its own, though nothing is kept: the request would wait for itself.
+        const auto full = with(0, one, 1);
+        infernix::PreparationControl soon;
+        soon.deadline      = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        const auto again   = prompt_of(std::vector<infernix::MessagePart>(12, image_part(616, 616, 7)));
+        const auto prompt  = full.prepare(again, soon);
+        const auto counted = prompt.preparation_stats();
+        check(same(cached.prepare(again), prompt) && counted.media_cache_misses == 1 && counted.media_cache_hits == 11 &&
+                  counted.built_patch_bytes == one && counted.reused_patch_bytes == 11 * one,
+              "an image twelve times in a prompt is built once and held once");
         check(settled(tight, [](const auto&) { return std::size_t{0}; }).live_bytes == 0, "a refused request holds nothing");
         // Retained images give way to a request that needs their bytes.
         const auto turn = with(2 * one, 2 * one);
