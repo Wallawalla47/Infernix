@@ -13,6 +13,8 @@
 #include "serve/generation_service.h"
 #include "serve/serve_options.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -281,6 +283,66 @@ std::string matrix() {
     return out.str();
 }
 
+// The option checks of a start whose artifact holds the drafters `model` names, in their order.
+std::string drafted_outcome(const Kind& kind, const nlohmann::json& model, std::vector<std::string> arguments) {
+    const auto has = [&model](const char* fact) { return model.at(fact).get<bool>(); };
+    arguments.insert(arguments.begin(), {"infernix-serve", "model.infernix"});
+    std::vector<char*> argv;
+    for (std::string& argument : arguments) { argv.push_back(argument.data()); }
+    try {
+        static std::string architecture;
+        architecture = kind.hf_architecture;
+        const serve::ServeOptions options = serve::parse_serve_options(
+            static_cast<int>(argv.size()), argv.data(), [](const std::filesystem::path&) { return architecture; });
+        EngineOptions engine              = serve::make_engine_options(options, {}, {});
+        engine.diagnostic_observer.callback = [](const Diagnostic&) {};
+        if (kind.architecture == models::Architecture::Mistral5) {
+            (void)runtime::normalize_mistral5_options(std::move(engine), has("has_mtp"), true);
+        } else if (kind.architecture == models::Architecture::Inkling2Loop) {
+            (void)runtime::normalize_inkling2_options(std::move(engine), has("has_dspark"));
+        } else if (kind.architecture == models::Architecture::MuseGlimmer) {
+            (void)runtime::normalize_muse_glimmer_options(std::move(engine), has("has_dflash2"));
+        } else {
+            runtime::validate_engine_options(engine, kind.architecture, kind.offloaded);
+            runtime::resolve_auto_speculative_backend(
+                engine, kind.architecture, kind.offloaded,
+                {.mtp = has("has_mtp"), .dflash = has("has_dflash"), .dflash2 = has("has_dflash2")});
+            (void)runtime::normalize_engine_options(std::move(engine), kind.architecture, kind.offloaded);
+        }
+        serve::refuse_unsupported_options(options, kind.hf_architecture);
+        return "ok";
+    } catch (const std::exception& error) { return std::string("refused: ") + error.what(); }
+}
+
+// What the launcher's form makes of each family's default configuration when a drafter is chosen
+// (tests/fixtures/launcher_spec_choices.json, which the form's own test holds it to): a start takes every one.
+int launcher_choices() {
+    std::ifstream in(std::filesystem::path(INFERNIX_SOURCE_DIR) / "tests" / "fixtures" / "launcher_spec_choices.json",
+                     std::ios::binary);
+    const nlohmann::json fixture = nlohmann::json::parse(in);
+    int failures = 0;
+    for (const nlohmann::json& entry : fixture.at("models")) {
+        const std::string wanted = entry.at("kind").get<std::string>();
+        const Kind* const kind   = std::ranges::find_if(kKinds, [&](const Kind& one) { return wanted == one.name; });
+        if (kind == std::end(kKinds)) {
+            std::cerr << "FAIL: launcher_spec_choices.json names no model kind: " << wanted << '\n';
+            ++failures;
+            continue;
+        }
+        const auto takes = [&](const nlohmann::json& arguments) {
+            const auto list          = arguments.get<std::vector<std::string>>();
+            const std::string result = drafted_outcome(*kind, entry.at("model"), list);
+            if (result == "ok") { return; }
+            std::cerr << "FAIL: " << entry.at("name").get<std::string>() << " in the launcher's form: " << joined(list) << ": "
+                      << result << '\n';
+            ++failures;
+        };
+        takes(entry.at("defaults"));
+        for (const nlohmann::json& choice : entry.at("choices")) { takes(choice.at("args")); }
+    }
+    return failures;
+}
+
 // Rows without a probe, and why: each family's fast paths have names of their own (test_inkling2_options, each family's
 // selection test).
 constexpr std::string_view kUnprobed[] = {"--fast-path", "--no-fast-path"};
@@ -350,6 +412,7 @@ int table_consistency() {
 
 int main() {
     if (table_consistency() != 0) { return 1; }
+    if (launcher_choices() != 0) { return 1; }
     {
         // A saved prefix cache is another start's when the split workspace, which decides how a prompt's attention rounds,
         // is another; a file of the default's keeps its name.

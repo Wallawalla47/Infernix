@@ -1122,6 +1122,53 @@ void test_option_support() {
     check(library_row["context_auto"].get<bool>() && library_row["unsupported"].is_array(), "the form's view");
 }
 
+// tests/fixtures/launcher_spec_choices.json holds what the Configure form's drafter controls make of each family's default
+// configuration (the web test checks the form against it, test_option_matrix infernix-serve's parser): its defaults are
+// default_args', and every --spec value a model is offered has its choice there.
+void test_spec_choices_fixture() {
+    const std::filesystem::path path =
+        std::filesystem::path(INFERNIX_SOURCE_DIR) / "tests" / "fixtures" / "launcher_spec_choices.json";
+    std::ifstream in(path, std::ios::binary);
+    const Json fixture = Json::parse(in, nullptr, false);
+    check(fixture.is_object() && fixture.contains("models") && fixture.at("models").size() >= 8,
+          "the drafter choices' fixture is read");
+    if (!fixture.is_object() || !fixture.contains("models")) { return; }
+    for (const Json& entry : fixture.at("models")) {
+        const std::string name = entry.at("name").get<std::string>();
+        const Json& facts      = entry.at("model");
+        const auto has         = [&facts](const char* fact) { return facts.at(fact).get<bool>(); };
+        ScannedModel model;
+        model.key                 = "m";
+        model.model_type          = facts.at("model_type").get<std::string>();
+        model.family              = facts.at("family").get<std::string>();
+        model.native_context      = facts.at("native_context").get<std::uint64_t>();
+        model.offloaded_experts   = has("offloaded_experts");
+        model.has_mtp             = has("has_mtp");
+        model.has_dflash          = has("has_dflash");
+        model.has_dflash2         = has("has_dflash2");
+        model.has_dspark          = has("has_dspark");
+        model.accepts_draft_model = has("accepts_draft_model");
+        LibraryScan scan;
+        for (const Json& listed : entry.at("drafters")) {
+            ScannedDrafter drafter;
+            drafter.path              = listed.at("path").get<std::string>();
+            drafter.kind              = listed.at("kind").get<std::string>();
+            drafter.modified          = listed.at("modified").get<std::int64_t>();
+            drafter.compatible_models = {model.key};
+            scan.drafters.push_back(std::move(drafter));
+        }
+        const Args defaults = default_args(serve_table(), scan, model);
+        check(defaults == entry.at("defaults").get<Args>(),
+              (name + ": the fixture's defaults are the launcher's, " + command_line_for_display(defaults)).c_str());
+        for (const std::string& value : spec_values(model)) {
+            const Json step  = Json::array({Json{{"spec", value}}});
+            const Json& list = entry.at("choices");
+            check(value == "auto" || std::any_of(list.begin(), list.end(), [&](const Json& choice) { return choice.at("steps") == step; }),
+                  (name + ": the fixture holds the choice of --spec " + value).c_str());
+        }
+    }
+}
+
 // A v3 entry file holding `directory`, its artifact id 01 02 .. 10 and 1,000 payload bytes.
 void write_test_entry(const std::filesystem::path& path, const Json& directory) {
     const std::string text = directory.dump();
@@ -3330,6 +3377,7 @@ int main(int argc, char** argv) {
     test_serve_log_files();
     test_library();
     test_option_support();
+    test_spec_choices_fixture();
     test_library_part_paths();
     test_library_own_volume();
     test_scan_folder();

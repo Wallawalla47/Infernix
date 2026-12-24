@@ -29,6 +29,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
+import { draftTokensRule } from "@/lib/speculation";
+
 import type { Control } from "./controls";
 
 // Which of these a model shows is the server side's to say (the Engine's option table from infernix-serve
@@ -465,9 +467,10 @@ const SPECULATION: FormSection = {
       kind: "auto",
       flag: "--draft-tokens",
       label: "Draft tokens",
-      help: "Drafted tokens verified each round. A number drafts and verifies that many every round (MTP 1-7, Qwen3.5/3.6 MTP 1-5; DFlash and DFlash2 1-15, Flash-Next DFlash2 1-7). auto lets the drafter's calibrated probabilities pick each round's width. Unset (the default): auto when Speculative decoding is Auto, else the named drafter's default length.",
-      usage: "Use auto, the recommended setting (Speculative decoding Auto takes it too). Use a number to measure one length, or beside Draft minimum probability.",
+      help: "Drafted tokens verified each round. A number drafts and verifies that many every round (MTP 1-7, on the Qwen3.5 and Qwen3.6 models 1-5; DSpark 1-7; DFlash, DFlash2 and DSpine 1-15, on Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2 1-7). auto lets the drafter's calibrated probabilities pick each round's width. Speculative decoding Auto takes auto only, which is its default; a named drafter needs auto or a number.",
+      usage: "Use auto, the recommended setting. With a named drafter, use a number to measure one length, or beside Draft minimum probability.",
       placeholder: "number",
+      rule: draftTokensRule,
     },
     {
       kind: "switch",

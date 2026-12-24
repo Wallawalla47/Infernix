@@ -393,6 +393,13 @@ cut lanes' copies of the residual are counted.
 **Speculative decoding.** **Off** writes `--spec off` when the server lists `off` among its `--spec`
 values (such a server speculates when `--spec` is absent, and the field then shows **Auto**);
 with an older server, which decodes plainly without the flag and refuses `off`, Off removes it.
+A choice also changes the options that go with the drafter, which the server refuses beside another one. Off removes
+the draft length, the drafter artifact, the draft trees, the forced proposal head and automatic n-gram copies (on the
+Qwen3.5 and Qwen3.6 models, which copy only beside a drafter, every n-gram option). A named drafter keeps the options
+it takes: one that reads no artifact removes `--draft-model`, and one that needs an artifact names the newest in the
+library that fits (it cannot be chosen when there is none). Auto takes the default configuration's companion again.
+**Draft tokens** takes a number only beside a named drafter, which needs a number or `auto`; Auto chooses the length
+itself. Naming a DFlash2 companion while another drafter or Off is chosen returns to Auto, which reads it.
 
 **Idle unload.** Minutes without requests after which this configuration's server is stopped (the
 next request loads it again); **Settings → Idle unload** is the default for configurations that do

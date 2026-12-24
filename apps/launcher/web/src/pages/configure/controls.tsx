@@ -11,6 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Hint } from "@/components/ui/tooltip";
 import { getFlag, getFlagValues, setFlag, setFlagValues, type TakesValue } from "@/lib/args";
+import { typedValue, type AutoRule } from "@/lib/speculation";
 import { baseName, cleanPath, cn } from "@/lib/utils";
 
 export const UNSET = "__unset__";
@@ -36,8 +37,13 @@ export type Control =
    * through cleanPath (a pasted "Copy as path" loses its quotes), with Browse beside the box. */
   | (Base & { kind: "text"; placeholder?: string; mono?: boolean; wide?: boolean; path?: "file" | "new-file" | "folder" })
   | (Base & { kind: "select"; options: { value: string; label: string }[]; unsetLabel: string })
-  /** "auto" or a number. */
-  | (Base & { kind: "auto"; placeholder?: string; autoDefault?: boolean })
+  /** "auto" or a number. `rule`: which of them the other parameters allow now. */
+  | (Base & {
+      kind: "auto";
+      placeholder?: string;
+      autoDefault?: boolean;
+      rule?: (args: readonly string[], takesValue: TakesValue) => AutoRule;
+    })
   /** A repeatable option: names separated by spaces or commas, written once per name. */
   | (Base & { kind: "list"; placeholder?: string });
 
@@ -327,6 +333,8 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
     case "auto": {
       const text = typeof current === "string" ? current : "";
       const isAuto = text === "auto";
+      const rule = control.rule?.(args, takesValue);
+      const cleared = rule?.cleared ?? null;
       return (
         <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} form={form}>
           <div className="flex items-center gap-2">
@@ -335,17 +343,25 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
               placeholder={isAuto ? "auto" : (control.placeholder ?? "default")}
               ariaLabel={control.label}
               className={cn(isAuto && "opacity-60")}
-              onCommit={(value) => set(value.length > 0 ? value : isAuto ? "auto" : null)}
+              // A number already there can still be cleared.
+              disabled={rule !== undefined && !rule.numbers && (isAuto || text.length === 0)}
+              onCommit={(value) => {
+                const next = typedValue(rule, value, isAuto);
+                return next === undefined ? false : set(next);
+              }}
             />
             <label className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
               <Switch
                 checked={isAuto}
-                onCheckedChange={(checked) => set(checked ? "auto" : null)}
+                // Off would leave nothing the server takes: a number in the box replaces auto.
+                disabled={rule !== undefined && (isAuto ? cleared === "auto" : !rule.auto)}
+                onCheckedChange={(checked) => set(checked ? "auto" : cleared)}
                 aria-label={`${control.label}: auto`}
               />
               auto
             </label>
           </div>
+          {rule?.note ? <div className="mt-1 text-xs text-muted-foreground">{rule.note}</div> : null}
         </Row>
       );
     }

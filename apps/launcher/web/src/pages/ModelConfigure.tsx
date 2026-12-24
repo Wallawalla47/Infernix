@@ -69,7 +69,7 @@ import type {
   ModelConfigPatch,
   ServeOption,
 } from "@/lib/api-types";
-import { argsToCommandLine, argsToText, getFlagString, hasFlag, sameArgs, setConditionalAdapter, setDrafter, setFlag, tokenize } from "@/lib/args";
+import { argsToCommandLine, argsToText, getFlagString, hasFlag, sameArgs, setConditionalAdapter, setFlag, tokenize } from "@/lib/args";
 import {
   cleanEnv,
   configPath,
@@ -91,6 +91,7 @@ import { setLeaveGuard } from "@/lib/leave-guard";
 import { NGRAM_FORMAT_LABELS, formatBytes, formatContext, formatInt, quantizationLabel } from "@/lib/format";
 import { useDebounced, useLibrary, useOptionMap, useServeOptions, useSettings, useTakesValue } from "@/lib/hooks";
 import { findConfig, findModel } from "@/lib/library";
+import { chooseSpec, lacksDrafter, setDrafter, type SpecContext } from "@/lib/speculation";
 import { baseName, cn, copyText, readStorage, writeStorage } from "@/lib/utils";
 import { EnvEditor } from "@/pages/configure/EnvEditor";
 import { FitCard } from "@/pages/configure/FitPanel";
@@ -399,8 +400,19 @@ function ConcurrencyField({ form }: { form: FormContext }) {
 /** `specArg` is the server's --spec placeholder ("off|mtp|...|auto"). A server that offers `off`
  * speculates when --spec is absent, so Off must be written out; an older one decodes plainly without
  * the flag, and refuses `off`. */
-function SpecField({ model, form, specArg }: { model: ModelArtifact; form: FormContext; specArg: string | null | undefined }) {
+function SpecField({
+  model,
+  form,
+  library,
+  specArg,
+}: {
+  model: ModelArtifact;
+  form: FormContext;
+  library: Library;
+  specArg: string | null | undefined;
+}) {
   const current = getFlagString(form.args, "--spec", form.takesValue);
+  const context: SpecContext = { model, drafters: library.drafters, defaultArgs: form.defaultArgs, takesValue: form.takesValue };
   const offIsExplicit = (specArg ?? "").split("|").includes("off");
   const labels: Record<string, string> = {
     auto: "Auto (fastest measured drafter)",
@@ -413,14 +425,11 @@ function SpecField({ model, form, specArg }: { model: ModelArtifact; form: FormC
   // The drafters this model takes (option_support); `off` is the Off item below.
   const options = model.option_support.spec_values
     .filter((value) => value !== "off")
-    .map((value) => ({ value, label: labels[value] ?? value }));
+    .map((value) => ({ value, label: labels[value] ?? value, missing: lacksDrafter(form.args, value, context) }));
   // UNSET is the Off item; without the flag the server's own default applies.
   const value = current === "off" ? UNSET : current.length > 0 ? current : offIsExplicit ? "auto" : UNSET;
-  const choose = (next: string) => {
-    let args = setFlag(form.args, "--spec", next === UNSET ? (offIsExplicit ? "off" : null) : next, form.takesValue);
-    if (next === "dspine" || current === "dspine") args = withDSpine(args, next === "dspine", form);
-    form.setArgs(args);
-  };
+  // The settings that go with the drafter change with it: the server refuses the last one's beside another.
+  const choose = (next: string) => form.setArgs(chooseSpec(form.args, next === UNSET ? "off" : next, context, offIsExplicit));
   return (
     <div className="flex flex-col gap-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
       <div>
@@ -446,8 +455,9 @@ function SpecField({ model, form, specArg }: { model: ModelArtifact; form: FormC
           <SelectContent>
             <SelectItem value={UNSET}>Off (plain decode)</SelectItem>
             {options.map((option) => (
-              <SelectItem key={option.value} value={option.value}>
+              <SelectItem key={option.value} value={option.value} disabled={option.missing && option.value !== value}>
                 {option.label}
+                {option.missing ? " · no drafter artifact found" : ""}
               </SelectItem>
             ))}
             {value !== UNSET && !options.some((option) => option.value === value) ? (
@@ -460,15 +470,6 @@ function SpecField({ model, form, specArg }: { model: ModelArtifact; form: FormC
   );
 }
 
-/** The Qwen3.8-27B's drafter artifact is a DSpine drafter and Qwen4-35B-A3B's a DSpine2 one (option_support's
- * drafter_fits). The 27B's DSpine drafts from the full head (the server refuses --lm-head-draft beside it); the 35B's
- * DSpine2 decoded faster from it too. Turning DSpine on drops a forced proposal head; turning it off drops the drafter
- * artifact (the server then picks the head measured fastest). */
-function withDSpine(args: string[], on: boolean, form: FormContext): string[] {
-  if (on) return setFlag(args, "--lm-head-draft", null, form.takesValue);
-  return setFlag(args, "--draft-model", null, form.takesValue);
-}
-
 function DrafterField({ model, form, library }: { model: ModelArtifact; form: FormContext; library: Library }) {
   const current = getFlagString(form.args, "--draft-model", form.takesValue);
   const compatible = library.drafters.filter((drafter) => drafter.compatible_models.includes(model.key));
@@ -479,9 +480,14 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
   const label = dspine ? "DSpine drafter" : dspine2 ? "DSpine2 drafter" : "DFlash2 drafter";
   const kindOf = (path: string) => compatible.find((drafter) => drafter.path === path)?.kind ?? "";
   // On the 27B naming a DSpine drafter selects --spec dspine, on the 35B naming a DSpine2 drafter does; a DFlash2
-  // companion or none returns to --spec auto.
+  // companion or none returns to --spec auto where the --spec chosen does not read it.
   const choose = (next: string) =>
-    form.setArgs(setDrafter(form.args, next === UNSET ? null : next, dspine || (dspine2 && kindOf(next) === "dspine2"), form.takesValue));
+    form.setArgs(
+      setDrafter(form.args, next === UNSET ? null : next, dspine || (dspine2 && kindOf(next) === "dspine2"), {
+        model,
+        takesValue: form.takesValue,
+      }),
+    );
   return (
     <FieldShell
       form={form}
@@ -1377,7 +1383,9 @@ export function ModelConfigurePage() {
               >
                 {fields.includes("--max-context") ? <ContextField model={model} form={form} /> : null}
                 {fields.includes("--max-concurrency") ? <ConcurrencyField form={form} /> : null}
-                {fields.includes("--spec") ? <SpecField model={model} form={form} specArg={optionMap?.get("--spec")} /> : null}
+                {fields.includes("--spec") && library ? (
+                  <SpecField model={model} form={form} library={library} specArg={optionMap?.get("--spec")} />
+                ) : null}
                 {fields.includes("--draft-model") && model.accepts_draft_model && library ? (
                   <DrafterField model={model} form={form} library={library} />
                 ) : null}

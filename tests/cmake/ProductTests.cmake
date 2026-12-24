@@ -177,7 +177,7 @@ infernix_add_test(infernix_console_stats_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_console_stats.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
-infernix_add_test(infernix_launcher_test CPU
+infernix_add_test(infernix_launcher_test CPU NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launcher.cpp"
   LIBRARIES infernix_launcher infernix_option_table)
 # The launcher's persistence, logging, telemetry and argument defects of the 2026-12-16 fix pass.
