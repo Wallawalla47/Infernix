@@ -161,6 +161,30 @@ int main() {
             ++failures;
         }
     }
+    // The MTP drafter's experts wait behind a pool of device slots only where the target's experts are offloaded too: a
+    // card that holds Flash-Next's 512 a layer keeps the drafter's in VRAM, and the resident mode refuses a pool.
+    for (const bool resident : {false, true}) {
+        artifact::Directory directory;
+        artifact::Json config                = text_config();
+        config["num_experts"]                = 512;
+        directory.components["text"].config  = std::move(config);
+        directory.components["mtp"].config   = artifact::Json::object();
+        models::LoadOptions options;
+        options.speculative      = SpeculativeBackend::Mtp;
+        options.mtp_expert_pool  = true;
+        options.resident_experts = resident;
+        try {
+            const auto parsed = parse_config(directory, options);
+            if (!parsed.mtp || (parsed.mtp_expert_slots == 0) != resident) {
+                std::fprintf(stderr, "FAIL MTP with 512 %s experts: %u pool slots\n", resident ? "resident" : "offloaded",
+                             parsed.mtp_expert_slots);
+                ++failures;
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "FAIL MTP with 512 experts: %s\n", error.what());
+            ++failures;
+        }
+    }
     std::printf("%s routed-expert activation resolution (%zu cases%s)\n", failures ? "FAIL" : "PASS",
                 sizeof(cases) / sizeof(cases[0]), a16_decode_switch ? ", INFERNIX_TMP_A16_DECODE=1" : "");
     return failures ? 1 : 0;

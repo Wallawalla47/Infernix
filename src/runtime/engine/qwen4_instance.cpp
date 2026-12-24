@@ -413,8 +413,8 @@ Qwen4Instance::~Qwen4Instance() {
     if (shelf && shelf_key && model) { shelf->keep(std::move(*shelf_key), std::move(model)); }
 }
 
-// Whether a Qwen4 artifact's routed expert banks stay resident (LoadOptions::resident_experts): they fit the card
-// beside the dense weights and kResidentExpertMarginBytes for the KV pool, workspace and graphs, and no offload option
+// Whether a Qwen4 artifact's routed expert banks stay resident (LoadOptions::resident_experts): they fit the card with
+// the MTP drafter's, beside the dense weights and kResidentExpertMarginBytes for the KV pool, workspace and graphs, and no offload option
 // (CSF records, a stripe, an explicit RAM share, the tail skip) asks for the offloaded mode.
 namespace {
 constexpr std::uint64_t kResidentExpertMarginBytes = 6ULL << 30;
@@ -426,7 +426,7 @@ bool resident_expert_banks(const EngineOptions& options, const models::qwen4::Lo
         options.expert_ram_bytes) {
         return false;
     }
-    return plan.device_bytes() + experts + kResidentExpertMarginBytes <= device.props.totalGlobalMem;
+    return plan.device_bytes() + experts + plan.pinned_drafter_bytes() + kResidentExpertMarginBytes <= device.props.totalGlobalMem;
 }
 
 // A resident Program's Vision encode window at a context (design §15B): the handoff of a prompt's aggregate vision
@@ -529,7 +529,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         plan = models::qwen4::plan_load(reader, qwen4_load(false));
     }
     // Resident experts (LoadOptions::resident_experts): routed banks that fit the card beside the dense weights and a
-    // margin for KV, workspace and graphs (Qwen4-35B-A3B's 18 GB of NVFP4 experts on 32 GB, never Flash-Next's 68 GB)
+    // margin for KV, workspace and graphs (Qwen4-35B-A3B's 18 GB of NVFP4 experts on 32 GB, Flash-Next's 68 GB on 96 GB)
     // are bound in VRAM and read in place: no expert cache, RAM bank, CPU engine or SSD tier. The offload options have
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = resident_allowed && resident_expert_banks(options, plan, device);

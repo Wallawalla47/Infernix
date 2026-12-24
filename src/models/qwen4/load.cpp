@@ -707,6 +707,8 @@ std::uint64_t LoadPlan::pinned_other_bytes() const {
     return bytes;
 }
 
+std::uint64_t LoadPlan::pinned_drafter_bytes() const { return impl_->mtp_expert_pinned; }
+
 bool LoadPlan::has_output_head_screen() const {
     return impl_->weights.output_head_screen.valid() || impl_->fit_head_screen;
 }

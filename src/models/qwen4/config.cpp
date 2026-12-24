@@ -373,7 +373,8 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             // +1.9 %; 128 -0.5 %). At least top_k + 2 (a swap holds a slot out of the route, two at a time at most).
             const std::uint32_t experts = out.text.moe.experts;
             const std::uint32_t slots   = out.text.ggml_weights ? 128U : 256U;
-            if (out.mtp && options.mtp_expert_pool && slots < experts) {
+            // Resident experts leave the drafter's in VRAM too: the resident mode has no pool.
+            if (out.mtp && options.mtp_expert_pool && !options.resident_experts && slots < experts) {
                 out.mtp_expert_slots = std::min(experts - 1, std::max(slots, out.text.moe.top_k + 2U));
             }
             if (options.proposal_head == ProposalHead::Optimized) {

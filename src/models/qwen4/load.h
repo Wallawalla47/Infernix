@@ -31,6 +31,9 @@ public:
     // Pinned bytes of the expert banks and of the model's other pinned weights (token embedding).
     [[nodiscard]] std::uint64_t pinned_expert_bytes() const;
     [[nodiscard]] std::uint64_t pinned_other_bytes() const;
+    // Of the latter, the MTP drafter's routed banks behind the drafter pool (0 without one): device bytes where the
+    // experts are resident.
+    [[nodiscard]] std::uint64_t pinned_drafter_bytes() const;
     // Device bytes of the dense weights, and the tokenizer's public token count.
     [[nodiscard]] std::uint64_t device_bytes() const;
     // The same bytes as the load allocates them, each apart: the artifact's device arena, the packed bf16_p12 block
