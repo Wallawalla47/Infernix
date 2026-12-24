@@ -194,7 +194,7 @@ void constrained_turns(const muse::Frontend& f) {
     auto two = session({.mode = ToolChoiceMode::Required});
     got      = walk(f, two, turn(call("weather", city + days) + "<|eom|><|start|>assistant" +
                                  call("note", "<atem:parameter name=\"any\">[1, 2]</atem:parameter>\n")));
-    require(got.legal && got.calls.size() == 2 && got.calls[1].arguments_json == R"({"any":[1,2]})", "parallel calls");
+    require(got.legal && got.calls.size() == 2 && got.calls[1].arguments_json == R"({"any":[1, 2]})", "parallel calls");
     auto single = session({.mode = ToolChoiceMode::Required, .parallel = false});
     require(!walk(f, single, turn(call("weather", city + days) + "<|eom|><|start|>assistant" + call("note", ""))).legal,
             "parallel false took two calls");
@@ -840,13 +840,14 @@ void argument_types(const muse::Frontend& f) {
         R"({"type":"function","function":{"name":"set","parameters":{"type":"object","$defs":{"id":{"type":"string"}},"properties":{)"
         R"("plain":{"type":"string"},"nullable":{"type":["string","null"]},"unit":{"enum":["1","2"]},"either":{"anyOf":[{"type":"string"},{"type":"null"}]},)"
         R"("named":{"$ref":"#/$defs/id"},"count":{"type":"integer"},"flag":{"type":"boolean"},"loose":{}}}}})"}));
-    const auto value = [&](std::string_view name, std::string_view body) {
+    const auto text = [&](std::string_view name, std::string_view body) {
         auto session   = f.make_output_session(prepared, {}, {}, {}, {}, kFree);
         const auto got = walk(f, session, atem("set", "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(body) +
                                                           "</atem:parameter>\n") + "<|eot|>");
         require(got.calls.size() == 1, "the call was not read");
-        return Json::parse(got.calls[0].arguments_json).at(std::string(name));
+        return got.calls[0].arguments_json;
     };
+    const auto value = [&](std::string_view name, std::string_view body) { return Json::parse(text(name, body)).at(std::string(name)); };
     for (const char* name : {"plain", "nullable", "either", "named"}) {
         for (const char* body : {"007", "true", R"({"a": 1})", "[1]"}) {
             require(value(name, body) == Json(body), std::string(name) + ": a string that looks like JSON changed its type");
@@ -856,6 +857,16 @@ void argument_types(const muse::Frontend& f) {
     require(value("plain", "null") == Json("null") && value("nullable", "null").is_null() && value("either", "null").is_null(), "null");
     require(value("count", "3") == Json(3) && value("flag", "true") == Json(true), "a number or a boolean became text");
     require(value("loose", "3") == Json(3) && value("other", "[1]") == Json::array({1}), "an untyped argument takes JSON");
+    // JSON is published as it was written: a parser would round these numbers, or refuse the last one.
+    for (const char* body : {"18446744073709551617", "3.14159265358979323846", "1.50", "[123456789012345678901, {\"a\": 1e400}]"}) {
+        for (const char* name : {"count", "loose", "other"}) {
+            const std::string got = text(name, " " + std::string(body) + "\n");
+            require(got == "{\"" + std::string(name) + "\":" + body + "}", "a number lost its digits: " + got);
+        }
+    }
+    for (const char* body : {"1,\"b\":2", "1}", "01", "\"1\"", "[1", "1 2", "", " "}) {
+        require(text("loose", body) == "{\"loose\":" + Json(body).dump() + "}", std::string("text that is no JSON value: ") + body);
+    }
 }
 
 // --tolerant-tool-calls: what a badly framed call means, and what stays text all the same. Strict, each of them is text.

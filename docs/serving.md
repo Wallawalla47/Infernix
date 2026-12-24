@@ -908,7 +908,8 @@ surrounding whitespace, closing lines followed by more value text are the value'
 ### Tool calls of Muse Glimmer 1.5
 
 Muse Glimmer addresses a message to a tool and frames the call in tags, `<atem:invoke name="NAME">` with an
-`<atem:parameter name="KEY">` a value, inside `<atem:function_calls>`. By default a message that is not one such call to the tool it
+`<atem:parameter name="KEY">` a value, inside `<atem:function_calls>`. A value that is JSON, where the parameter's schema admits no
+string, is published as the model wrote it, so a number keeps its digits. By default a message that is not one such call to the tool it
 names is text. With `--tolerant-tool-calls on` the server also reads:
 
 - several invocations in one message, each a call;

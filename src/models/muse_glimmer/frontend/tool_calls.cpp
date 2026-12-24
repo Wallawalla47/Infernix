@@ -145,6 +145,30 @@ Kinds admitted(const Json& schema, const Json& document, int depth = 0) {
     return out;
 }
 
+std::string json_string(std::string_view raw) { return Json(std::string(raw)).dump(); }
+
+// Whether `body` is one JSON value: judged as the only member of an object, whose check takes a number of any size.
+bool json_value(std::string_view body) {
+    std::vector<std::string> keys;
+    return text::json_object_text("{\"\":" + std::string(body) + "}", &keys) && keys.size() == 1;
+}
+
+// A call's arguments as JSON text. A value that is JSON stays as the model wrote it, so a number keeps its digits.
+class Arguments {
+public:
+    [[nodiscard]] bool contains(const std::string& key) const { return std::ranges::find(keys_, key) != keys_.end(); }
+    void add(const std::string& key, std::string_view value) {
+        members_ += (keys_.empty() ? "" : ",") + json_string(key) + ":";
+        members_ += value;
+        keys_.push_back(key);
+    }
+    [[nodiscard]] std::string json() const { return "{" + members_ + "}"; }
+
+private:
+    std::vector<std::string> keys_;
+    std::string members_;
+};
+
 // A tool's parameter schema, an empty object where it declares none.
 class Schema {
 public:
@@ -161,28 +185,24 @@ public:
 
     [[nodiscard]] bool declares(const std::string& key) const { return properties_ != nullptr && properties_->contains(key); }
 
-    // The template writes a string argument bare and any other as JSON, so `123` alone does not say which it is: the property's schema
-    // does. Where it admits a string the body is one, but for `null` where that is admitted too. An undeclared or untyped property takes
-    // JSON where the body is JSON.
-    [[nodiscard]] Json value(const std::string& key, std::string_view raw) const {
+    // A value's JSON text. The template writes a string argument bare and any other as JSON, so `123` alone does not say which it is: the
+    // property's schema does. Where it admits a string the body is one, but for `null` where that is admitted too. An undeclared or
+    // untyped property takes JSON where the body is JSON.
+    [[nodiscard]] std::string value(const std::string& key, std::string_view raw) const {
         const Kinds kinds = declares(key) ? admitted((*properties_)[key], document_) : Kinds{};
         const auto body   = trim(raw);
         if (kinds.known && (kinds.bits & Kinds::kString) != 0) {
-            if ((kinds.bits & Kinds::kNull) != 0 && body == "null") { return nullptr; }
-            return std::string(raw);
+            return (kinds.bits & Kinds::kNull) != 0 && body == "null" ? "null" : json_string(raw);
         }
-        if (body.empty()) { return std::string(raw); }
         if (text::json_text_nesting(body) > text::kMaxJsonNesting) { malformed("ATEM parameter too deeply nested"); }
-        auto parsed = Json::parse(body, nullptr, false);
-        if (parsed.is_discarded() || parsed.is_string()) { return std::string(raw); }
-        return parsed;
+        return !body.starts_with('"') && json_value(body) ? std::string(body) : json_string(raw);
     }
 
     // What the output's limit left of a value: the beginning of a text. Nothing yet, or a part of a number or another JSON value, is none.
-    [[nodiscard]] std::optional<Json> cut_value(const std::string& key, std::string_view raw) const {
+    [[nodiscard]] std::optional<std::string> cut_value(const std::string& key, std::string_view raw) const {
         const Kinds kinds = declares(key) ? admitted((*properties_)[key], document_) : Kinds{};
         if (raw.empty() || (kinds.known && (kinds.bits & Kinds::kString) == 0)) { return std::nullopt; }
-        return std::string(raw);
+        return json_string(raw);
     }
 
 private:
@@ -201,7 +221,7 @@ GeneratedToolCall parse_atem(std::string_view recipient, std::string_view input,
     auto name = read_attribute(body);
     if (name != recipient || !consume(body, ">")) { malformed("ATEM name does not match recipient"); }
     body = trim(body);
-    Json args = Json::object();
+    Arguments args;
     while (consume(body, "<atem:parameter name=\"")) {
         auto key = read_attribute(body);
         if (!consume(body, ">") || args.contains(key)) { malformed("invalid or repeated ATEM parameter"); }
@@ -209,14 +229,14 @@ GeneratedToolCall parse_atem(std::string_view recipient, std::string_view input,
         // separator are ambiguous on the wire and must not be silently reinterpreted.
         const auto end = body.find(kParameterCloser);
         if (end == body.npos) { malformed("unterminated ATEM parameter"); }
-        args[key] = schema.value(key, body.substr(0, end));
+        args.add(key, schema.value(key, body.substr(0, end)));
         body.remove_prefix(end + kParameterCloser.size());
         body = trim(body);
     }
     if (!consume(body, kInvokeCloser)) { malformed("unterminated ATEM invocation"); }
     body = trim(body);
     if (!consume(body, kCallsCloser) || !trim(body).empty()) { malformed("invalid ATEM closing wrapper"); }
-    return {std::move(name), args.dump()};
+    return {std::move(name), args.json()};
 }
 
 // ---- tolerant ------------------------------------------------------------------------------------------------------------------------
@@ -269,10 +289,10 @@ std::optional<Invocation> recover_invocation(std::string_view recipient, std::st
         return std::nullopt;
     }
     const Schema schema(tools, name);
-    Json args       = Json::object();
+    Arguments args;
     const auto done = [&](bool was_cut) {
         body = at;
-        return Invocation{.call = {name, args.dump()}, .cut = was_cut};
+        return Invocation{.call = {name, args.json()}, .cut = was_cut};
     };
     for (;;) {
         at = trim_left(at);
@@ -312,11 +332,11 @@ std::optional<Invocation> recover_invocation(std::string_view recipient, std::st
         }
         if (end == at.npos) { // a limit inside the value
             if (!cut) { return std::nullopt; }
-            if (auto part = schema.cut_value(*key, without_cut_tag(at, {kParameterCloser}))) { args[*key] = std::move(*part); }
-            at         = {};
+            if (const auto part = schema.cut_value(*key, without_cut_tag(at, {kParameterCloser}))) { args.add(*key, *part); }
+            at = {};
             return done(true);
         }
-        args[*key] = schema.value(*key, at.substr(0, end));
+        args.add(*key, schema.value(*key, at.substr(0, end)));
         at.remove_prefix(next);
     }
 }
