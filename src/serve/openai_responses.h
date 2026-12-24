@@ -108,6 +108,11 @@ struct BuiltOpenAIResponse {
 // Items (DR-013): `request` takes the ancestors' identities of the names it does not declare itself.
 void inherit_tool_identities(OpenAIResponsesCreateRequest& request, const OpenAIResponsesResolvedPrompt& resolved);
 
+// Before a stored request runs: refuses one the store could never hold, its input and what its body echoes counted
+// (OpenAIResponsesStore::check_input_capacity). A request with store:false passes. `previous` is the context it extends.
+void check_openai_response_capacity(const OpenAIResponsesStore& store, const OpenAIResponsesCreateRequest& request,
+                                    const OpenAIResponseContext& previous);
+
 OpenAIResponsesCreateRequest parse_openai_responses_create_request(const RequestJson& body,
                                                                    const RequestLimits& limits);
 

@@ -391,10 +391,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         resolved = resolve_openai_responses_prompt(request.prompt, openai_responses_store_);
         inherit_tool_identities(request, resolved);
         resolved.generation.ngram_session = resolve_ngram_session(req, body, options_);
-        if (request.store) {
-            openai_responses_store_.check_input_capacity(resolved.parent, request.prompt.input_turns,
-                                                         request.prompt.input_items, request.tool_identities);
-        }
+        check_openai_response_capacity(openai_responses_store_, request, resolved.parent);
     } catch (const ApiException& exception) {
         write_openai_error(res, responses_error(exception.error()));
         return;

@@ -1855,10 +1855,11 @@ A request the route refuses (cancel, an invalid page query, a continuation whose
 does not refresh the Response's place in the store's LRU order.
 
 `store:false` Responses cannot be retrieved or used as `previous_response_id`. LRU eviction and
-explicit deletion also make an ID unavailable. A stored request whose input alone (the context it
+explicit deletion also make an ID unavailable. A stored request whose input and echoed members alone (the context it
 extends, its input Items and their files and images, and the record's own bookkeeping, which includes the wire
-identity of every tool the chain declared or loaded, kept by each record) exceeds the configured store capacity is refused
-before it runs, with HTTP 400 `response_store_capacity_exceeded` (`param: store`). One whose output
+identity of every tool the chain declared or loaded, kept by each record; and the `instructions`, `tools`,
+`tool_choice`, `metadata` and `text.format` its body repeats, at their serialized length) exceeds the configured store
+capacity is refused before it runs, with HTTP 400 `response_store_capacity_exceeded` (`param: store`). One whose output
 then takes it past the capacity fails with the same code rather than silently pretending it was
 stored: generation has finished by then, but its output is not returned (an aggregate request gets
 only the error and a streamed one ends with `response.failed`). Repeat it with `store:false` or a

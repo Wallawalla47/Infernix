@@ -2,6 +2,7 @@
 #include "serve/request_validation.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <iterator>
 #include <optional>
@@ -232,6 +233,18 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
 
 void inherit_tool_identities(OpenAIResponsesCreateRequest& request, const OpenAIResponsesResolvedPrompt& resolved) {
     for (const auto& [name, identity] : resolved.inherited_identities) { request.tool_identities.try_emplace(name, identity); }
+}
+
+void check_openai_response_capacity(const OpenAIResponsesStore& store, const OpenAIResponsesCreateRequest& request,
+                                    const OpenAIResponseContext& previous) {
+    if (!request.store) { return; }
+    const nlohmann::json instructions = request.prompt.instructions ? nlohmann::json(*request.prompt.instructions)
+                                                                    : nlohmann::json(nullptr);
+    // The request's own values that response_common copies into the body.
+    const std::array<const nlohmann::json*, 5> echoed{&instructions, &request.tools, &request.tool_choice,
+                                                      &request.metadata, &request.text_format};
+    store.check_input_capacity(previous, request.prompt.input_turns, request.prompt.input_items,
+                               request.tool_identities, echoed);
 }
 
 } // namespace infernix::serve

@@ -2470,6 +2470,76 @@ int test_input_tokens_validates_tool_choice() {
     return failures;
 }
 
+// A request whose echoed members alone exceed the store is refused before it runs; one that only its output takes past
+// the limit fails at commit.
+int test_response_store_capacity_preflight() {
+    int failures      = 0;
+    const auto parsed = [](const Json& extra) {
+        Json body{{"model", "m"}, {"input", "hi"}};
+        body.update(extra);
+        return parse_openai_responses_create_request(body, limits());
+    };
+    const auto preflight = [](const OpenAIResponsesCreateRequest& request, std::size_t limit) {
+        const OpenAIResponsesStore store(4, limit);
+        return api_error([&] { check_openai_response_capacity(store, request, {}); });
+    };
+    const auto refused = [](const ApiError& error) {
+        return error.status == 400 && error.code == "response_store_capacity_exceeded" && error.param == "store";
+    };
+    const std::string large(1U << 20, ' ');
+    const Json schema{{"type", "object"}, {"description", large}};
+    const Json tool{{"type", "function"}, {"name", "f"}, {"description", large}};
+    for (const Json& extra :
+         {Json{{"instructions", large}}, Json{{"tools", Json::array({tool})}},
+          Json{{"text", Json{{"format", Json{{"type", "json_schema"}, {"name", "s"}, {"schema", schema}}}}}}}) {
+        Json unstored     = extra;
+        unstored["store"] = false;
+        failures += check(refused(preflight(parsed(extra), 1U << 20)), "an echo past the store's limit was not refused");
+        failures += check(preflight(parsed(unstored), 1U << 20).status == 0, "a store:false request was refused");
+    }
+    Json metadata = Json::object();
+    for (int index = 0; index < 16; ++index) { metadata["key" + std::to_string(index)] = std::string(512, 'm'); }
+    failures += check(refused(preflight(parsed(Json{{"metadata", metadata}}), 6000)) &&
+                          preflight(parsed(Json::object()), 6000).status == 0,
+                      "the echoed metadata was not counted");
+    // The escapes count: 1,000 control characters are 6,000 serialized bytes.
+    failures += check(refused(preflight(parsed(Json{{"instructions", std::string(1000, '\x01')}}), 5000)),
+                      "escaped instructions were counted at their raw length");
+
+    // What the store accepts, the preflight does not refuse: the limit is exactly the stored record's cost.
+    const auto record = [](const OpenAIResponsesCreateRequest& request, std::string text) {
+        GenerationOutcome outcome;
+        outcome.finish_reason     = infernix::FinishReason::StopToken;
+        outcome.text              = std::move(text);
+        BuiltOpenAIResponse built = make_openai_response_object("resp_echo", 1, request, {}, outcome);
+        StoredOpenAIResponse stored;
+        stored.id              = "resp_echo";
+        stored.response        = std::move(built.body);
+        stored.input_items     = request.prompt.input_items;
+        stored.context         = append_openai_response_context(
+            append_openai_response_context({}, request.prompt.input_turns), std::move(built.output_history));
+        stored.tool_identities = request.tool_identities;
+        return stored;
+    };
+    const auto escaped = parsed(Json{{"instructions", std::string(1000, '\x01') + std::string(1000, '"')}});
+    const StoredOpenAIResponse fitting = record(escaped, "x");
+    OpenAIResponsesStore measure(4, 1ULL << 20);
+    measure.put(fitting);
+    OpenAIResponsesStore exact(4, measure.bytes());
+    failures += check(api_error([&] { check_openai_response_capacity(exact, escaped, {}); }).status == 0 &&
+                          api_error([&] { exact.put(fitting); }).status == 0,
+                      "a response that just fits the store was refused");
+
+    const auto ordinary = parsed(Json::object());
+    OpenAIResponsesStore small(4, 1U << 20);
+    failures += check(api_error([&] { check_openai_response_capacity(small, ordinary, {}); }).status == 0,
+                      "an ordinary request was refused");
+    const ApiError overflow = api_error([&] { small.put(record(ordinary, large)); });
+    failures += check(overflow.status == 500 && overflow.code == "response_store_capacity_exceeded",
+                      "an overflow only the output causes did not fail at commit");
+    return failures;
+}
+
 int test_input_tokens_uses_shared_state_path() {
     OpenAIResponsesStore store(8, 1ULL << 20);
     store.put(stored_parent(
@@ -2778,6 +2848,7 @@ int main() try {
     failures += test_hosted_web_search_declaration();
     failures += test_explicit_rejections();
     failures += test_input_file_documents();
+    failures += test_response_store_capacity_preflight();
     failures += test_deferred_tools_and_hosted_search();
     failures += test_cancelled_stream_after_hosted_search_call();
     failures += test_client_tool_search_and_additional_tools();

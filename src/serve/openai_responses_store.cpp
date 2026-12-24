@@ -52,6 +52,25 @@ std::size_t identity_bytes(const std::unordered_map<std::string, OpenAIResponses
     return bytes;
 }
 
+// No less than value.dump().size(), without serializing: every string byte as a six-byte escape, every number at
+// its longest.
+std::size_t dumped_size_bound(const nlohmann::json& value) {
+    if (value.is_string()) { return 6 * value.get_ref<const std::string&>().size() + 2; }
+    if (value.is_object()) {
+        std::size_t bytes = 2;
+        for (auto member = value.begin(); member != value.end(); ++member) {
+            bytes += 6 * member.key().size() + 4 + dumped_size_bound(*member);
+        }
+        return bytes;
+    }
+    if (value.is_array()) {
+        std::size_t bytes = 2;
+        for (const nlohmann::json& element : value) { bytes += dumped_size_bound(element) + 1; }
+        return bytes;
+    }
+    return 32;
+}
+
 std::size_t record_envelope_bytes(const StoredOpenAIResponse& record) {
     std::size_t bytes = sizeof(StoredOpenAIResponse) + record.id.size() + record.response.dump().size() +
                         identity_bytes(record.tool_identities);
@@ -143,12 +162,19 @@ std::shared_ptr<const StoredOpenAIResponse> OpenAIResponsesStore::peek(const std
 void OpenAIResponsesStore::check_input_capacity(
     const OpenAIResponseContext& previous, const std::vector<ChatTurn>& input_turns,
     const std::vector<nlohmann::json>& input_items,
-    const std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& tool_identities) const {
-    // The stored record's input-only cost: its envelope and tool identities, the context it extends, and the input
-    // context node the commit appends (node + turns, as append_openai_response_context accounts it).
+    const std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& tool_identities,
+    std::span<const nlohmann::json* const> echoed) const {
+    // The least the stored record can cost: its envelope and tool identities, the context it extends, the input
+    // context node the commit appends (node + turns, as append_openai_response_context accounts it), and the members
+    // of the request its body will echo.
     std::size_t bytes = sizeof(StoredOpenAIResponse) + (previous ? previous->cumulative_bytes : 0U) +
                         context_node_bytes(input_turns) + identity_bytes(tool_identities);
     for (const nlohmann::json& item : input_items) { bytes += sizeof(nlohmann::json) + item.dump().size(); }
+    // The echoed members are serialized here only when their bound does not already show that they fit.
+    std::size_t bound = bytes;
+    for (const nlohmann::json* value : echoed) { bound += dumped_size_bound(*value); }
+    if (bound <= max_bytes_) { return; }
+    for (const nlohmann::json* value : echoed) { bytes += value->dump().size(); }
     if (bytes <= max_bytes_) { return; }
     ApiError error;
     error.status  = 400;

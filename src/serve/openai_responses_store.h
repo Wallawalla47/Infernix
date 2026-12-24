@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -74,11 +75,13 @@ public:
     [[nodiscard]] std::shared_ptr<const StoredOpenAIResponse> peek(const std::string& id) const;
     void put(StoredOpenAIResponse response);
     // Before a stored request runs: throws the capacity error (400 response_store_capacity_exceeded) when its
-    // input alone (the context it extends, its input turns and items, and its tool identities) exceeds the store's
-    // byte budget, so a request that could never be stored fails before its generation instead of after it.
+    // input alone (the context it extends, its input turns and items, its tool identities, and `echoed`, the request's
+    // members that the response body repeats) exceeds the store's byte budget, so a request that could never be stored
+    // fails before its generation instead of after it.
     void check_input_capacity(const OpenAIResponseContext& previous, const std::vector<ChatTurn>& input_turns,
                               const std::vector<nlohmann::json>& input_items,
-                              const std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& tool_identities) const;
+                              const std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& tool_identities,
+                              std::span<const nlohmann::json* const> echoed = {}) const;
     bool erase(const std::string& id);
 
     [[nodiscard]] std::size_t size() const;
