@@ -345,6 +345,7 @@ private:
         runtime::prefix_cache::HostImageReservation image;
         std::vector<cudaEvent_t> events; // decoder layers, then MTP
         bool forgotten = false;          // forget_capture before it landed: published without a capture result
+        bool forget_opener = false;      // forget_capture on its `replaces_opener`, whose result it still reads as it lands
     };
     struct StagedCapture {
         runtime::prefix_cache::HostImageReservation image;

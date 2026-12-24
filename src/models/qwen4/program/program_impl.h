@@ -2877,9 +2877,11 @@ private:
         root.plan = plan_prefill(prompt, 0, {}, base.reuse);
         return root;
     }
-    // `resume`: a paused request's binding or quote (its deepest state, and its first binding's PrefixFollow).
+    // `resume`: a paused request's binding or quote (its deepest state, and its first binding's PrefixFollow). `quoted`: a
+    // binding's source, which it takes or none.
     std::optional<PrefixSelection> prefix_select(const qwen3_5::PreparedPromptData& prompt, const BasePlanImpl& base,
-                                                 std::uint32_t lane, const ResumeStateImpl* resume = nullptr);
+                                                 std::uint32_t lane, const ResumeStateImpl* resume = nullptr,
+                                                 std::optional<runtime::prefix_cache::SnapshotRef> quoted = std::nullopt);
     void pc_make_room(std::uint32_t pages);
     // Whether a binding on lane `index` needing `pages` (its selection pinned) can get them from the cache: every
     // evictable cached page, those only in-flight transfers hold once they land, and the pool's growth. Always

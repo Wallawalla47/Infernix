@@ -577,6 +577,7 @@ void PrefixCache::poll() {
         if (result.created && c.capture.replaces_opener != 0) {
             if (const auto opener = published_opener(c.capture.replaces_opener)) { index_->keep_behind(result.snapshot, *opener); }
         }
+        if (c.forget_opener) { published_.erase(c.capture.replaces_opener); }
         if (c.capture.anchor.valid()) { index_->unretain_node(c.capture.anchor); }
         // A capture forgotten while it copied (its lane released with it in flight) keeps no result: nothing would
         // ever read or erase it.
@@ -706,10 +707,15 @@ std::optional<pc::PublishResult> PrefixCache::capture_result(std::uint64_t id) c
 }
 
 void PrefixCache::forget_capture(std::uint64_t id) noexcept {
-    published_.erase(id);
     for (PendingCapture& c : captures_) {
         if (c.capture.id == id) { c.forgotten = true; }
+        // The turn's endpoint, still copying, names its opener's snapshot by this id.
+        if (id != 0 && c.capture.replaces_opener == id) {
+            c.forget_opener = true;
+            return;
+        }
     }
+    published_.erase(id);
 }
 
 // ---- restores --------------------------------------------------------------------------------------

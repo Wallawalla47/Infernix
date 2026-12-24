@@ -124,9 +124,9 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     const BindingFailureGuard guard(*this, index, selection, stage);
     if (prefix_) {
         if (q.prefix && q.prefix->snapshot) {
-            selection = prefix_select(data, b, index, resume != nullptr ? resume->impl_.get() : nullptr);
+            selection = prefix_select(data, b, index, resume != nullptr ? resume->impl_.get() : nullptr, q.prefix->snapshot);
             if (!selection || !selection->snapshot || selection->frontier != source.reused_tokens) {
-                return {}; // the quoted snapshot changed: no shortage, the Engine moves to the root source
+                return {.source_valid = false}; // the quoted snapshot is gone: the Engine moves to the next source
             }
         } else {
             selection = prefix_root(data, b);
