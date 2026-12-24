@@ -60,14 +60,34 @@ void vram_suggestions(const ScannedModel& model, const Args& args, const PlanFig
     const std::uint64_t context     = context_length(args);
     const std::uint64_t lanes       = number_flag(args, "--max-concurrency").value_or(1);
     const std::optional<KvShortfall> kv = kv_shortfall(figures);
-    if (kv) {
+    // A pool given in tokens keeps its size whatever the context: a shorter context alone frees nothing. auto takes what
+    // resident models leave free; with offloaded experts it is a whole context for every lane, which is no less, so
+    // there the two are lowered together (below).
+    const std::optional<std::uint64_t> pool = number_flag(args, "--kv-capacity");
+    const bool offloaded                    = model.offloaded_experts || keeps_experts_offloaded(args);
+    if (pool && !offloaded) {
+        LoadSuggestion follow{"Let the KV capacity follow the free VRAM",
+                              "--kv-capacity " + std::to_string(*pool) + " reserves that many tokens whatever the context" +
+                                  (kv ? ": " + gib(kv->minimum) + " with its workspace, where " + gib(kv->available) +
+                                            " is free beside the weights"
+                                      : std::string()) +
+                                  ". auto takes what the model leaves free.",
+                              {{"--kv-capacity", "auto"}}};
+        // auto holds at least one context, beside a headroom of up to 1 GiB that a pool given in tokens does not keep.
+        const std::uint64_t fit = kv ? fitting_context(*pool, kv->minimum, kv->available - kGiB) : 0;
+        if (fit >= kMinContext && fit < context) {
+            follow.title += " and lower the context to " + thousands(fit) + " tokens";
+            follow.changes.push_back({"--max-context", std::to_string(fit)});
+        }
+        out.push_back(std::move(follow));
+    } else if (kv) {
         const std::uint64_t fit = fitting_context(context, kv->minimum, kv->available - kv->headroom);
         if (fit >= kMinContext && fit < context) {
             out.push_back({"Lower the context to " + thousands(fit) + " tokens",
                            "At " + thousands(context) + " tokens the KV cache and its workspace need " + gib(kv->minimum) +
                                " beside the weights; " + gib(kv->available - kv->headroom) +
                                " is free after the headroom (--max-context " + std::to_string(fit) + ").",
-                           {{"--max-context", std::to_string(fit)}}});
+                           lower_context(args, fit)});
         }
         if (kv->headroom > 0) {
             const bool enough = kv->minimum <= kv->available;
@@ -82,21 +102,27 @@ void vram_suggestions(const ScannedModel& model, const Args& args, const PlanFig
         const std::uint64_t half = std::max<std::uint64_t>(context / 2 / kStep * kStep, kMinContext);
         out.push_back({"Lower the context to " + thousands(half) + " tokens",
                        "The KV cache grows with --max-context" +
-                           std::string(model.offloaded_experts ? " (with offloaded experts it is --max-context x "
-                                                                 "--max-concurrency, and the expert cache takes the rest)"
-                                                               : "") +
+                           std::string(pool        ? " and --kv-capacity, which is lowered with it"
+                                       : offloaded ? " (with offloaded experts it is --max-context x "
+                                                     "--max-concurrency, and the expert cache takes the rest)"
+                                                   : "") +
                            ".",
-                       {{"--max-context", std::to_string(half)}}});
+                       lower_context(args, half)});
     }
     if (lanes > 1) {
-        out.push_back({"Serve one request at a time",
-                       "Each of the " + std::to_string(lanes) +
-                           " lanes keeps its own state and draft buffers (--max-concurrency 1).",
-                       {{"--max-concurrency", "1"}}});
+        LoadSuggestion one{"Serve one request at a time",
+                           "Each of the " + std::to_string(lanes) +
+                               " lanes keeps its own state and draft buffers (--max-concurrency 1).",
+                           {{"--max-concurrency", "1"}}};
+        // A pool of several contexts is more than one lane may have (Mistral 5 Nano refuses it).
+        if (pool && *pool > context) { one.changes.push_back({"--kv-capacity", "auto"}); }
+        out.push_back(std::move(one));
     }
-    const std::optional<std::string> kv_dtype = flag_value(args, "--kv-dtype");
+    // Without the option the cache is BF16, on Muse Glimmer 1.5 INT8 already.
+    const std::string kv_dtype =
+        flag_value(args, "--kv-dtype").value_or(model_kind(model) == ModelKind::MuseGlimmer ? "int8" : "bf16");
     // The lossless route keeps K and V exactly: the Engine refuses any other --kv-dtype there.
-    if ((!kv_dtype || *kv_dtype == "bf16") && !has_flag(args, "--lossless")) {
+    if (kv_dtype == "bf16" && !has_flag(args, "--lossless")) {
         out.push_back({"Store the KV cache as INT8",
                        "Half the size of the default BF16 cache, and the format Infernix recommends (--kv-dtype int8).",
                        {{"--kv-dtype", "int8"}}});
@@ -144,6 +170,14 @@ void ram_suggestions(const ScannedModel& model, const Args& args, const PlanFigu
 }
 
 } // namespace
+
+std::vector<FlagChange> lower_context(const Args& args, std::uint64_t context) {
+    std::vector<FlagChange> changes         = {{"--max-context", std::to_string(context)}};
+    const std::uint64_t now                 = context_length(args);
+    const std::optional<std::uint64_t> pool = number_flag(args, "--kv-capacity");
+    if (pool && now != 0) { changes.push_back({"--kv-capacity", std::to_string(std::max(*pool * context / now, context))}); }
+    return changes;
+}
 
 PlanFigures plan_figures(const Json& report) {
     PlanFigures figures;

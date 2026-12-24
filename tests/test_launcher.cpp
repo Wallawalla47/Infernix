@@ -1657,6 +1657,36 @@ void test_load_advice() {
     check(std::any_of(ram.begin(), ram.end(),
                       [](const LoadSuggestion& s) { return change_of(s, "--host-context-mib") == "4096"; }),
           "a smaller Host prefix cache");
+    // A KV capacity given in tokens does not follow the context: a shorter one alone would come back with the same
+    // shortfall. 600,000 tokens in 10.1 GB where 9.7 GB are free: auto holds the context asked for.
+    {
+        const Args pool = {"--max-context", "131072", "--kv-capacity", "600000", "--kv-dtype", "int8"};
+        const PlanFigures short_pool{10141477120ULL, 0, 9738125312ULL, std::nullopt, std::nullopt};
+        for (const PlanFigures& known : {short_pool, PlanFigures{}}) {
+            const std::vector<LoadSuggestion> kept = suggest_load_fixes("vram", dense, pool, known, facts);
+            check(!kept.empty() && change_of(kept.front(), "--kv-capacity") == "auto", "auto comes first for a KV capacity in tokens");
+            check(std::none_of(kept.begin(), kept.end(), [](const LoadSuggestion& s) { return change_of(s, "--max-context").has_value(); }),
+                  "no shorter context where auto holds this one");
+        }
+        // One context fills the pool: auto alone would not hold it either.
+        const std::vector<LoadSuggestion> both = suggest_load_fixes(
+            "vram", dense, {"--max-context", "240000", "--kv-capacity", "240000", "--kv-dtype", "int8"}, short_pool, facts);
+        check(!both.empty() && change_of(both.front(), "--kv-capacity") == "auto" && change_of(both.front(), "--max-context").has_value() &&
+                  std::stoull(change_of(both.front(), "--max-context").value_or("0")) < 240000,
+              "a pool of one context that does not fit: auto and a shorter context together");
+        // With offloaded experts auto is a context for every lane, so the capacity shrinks with the context.
+        const std::vector<LoadSuggestion> nano = suggest_load_fixes(
+            "vram", offloaded, {"--max-context", "262144", "--max-concurrency", "2", "--kv-capacity", "524288"}, PlanFigures{}, facts);
+        check(!nano.empty() && change_of(nano.front(), "--max-context") == "131072" && change_of(nano.front(), "--kv-capacity") == "262144",
+              "with offloaded experts both are lowered together");
+        const std::vector<FlagChange> plain = lower_context({"--max-context", "262144", "--kv-capacity", "auto"}, 131072);
+        check(plain.size() == 1 && plain.front().flag == "--max-context", "an automatic capacity follows by itself");
+        ScannedModel muse;
+        muse.model_type = "muse_glimmer_text";
+        const std::vector<LoadSuggestion> stored = suggest_load_fixes("vram", muse, {"--max-context", "262144"}, PlanFigures{}, facts);
+        check(std::none_of(stored.begin(), stored.end(), [](const LoadSuggestion& s) { return change_of(s, "--kv-dtype").has_value(); }),
+              "Muse Glimmer 1.5 stores INT8 already");
+    }
     // Without the plan's figures: the suggestions that need none (no estimated context, no RAM-free figure guessed).
     const std::vector<LoadSuggestion> blind = suggest_load_fixes("vram", dense, args, PlanFigures{}, facts);
     check(std::none_of(blind.begin(), blind.end(),

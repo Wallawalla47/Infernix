@@ -9,6 +9,7 @@
 #include "launcher/process.h"
 #include "launcher/route_support.h"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace infernix::launcher {
@@ -206,13 +207,16 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
             const std::uint64_t fit_tokens = out["max_context"].get<std::uint64_t>();
             Json kept = Json::array();
             for (const Json& suggestion : suggestions) {
-                if (!suggestion.value("title", "").starts_with("Lower the context")) { kept.push_back(suggestion); }
+                const Json& changes = suggestion.at("changes");
+                if (std::none_of(changes.begin(), changes.end(), [](const Json& change) { return change.value("flag", "") == "--max-context"; })) {
+                    kept.push_back(suggestion);
+                }
             }
             std::string tokens = std::to_string(fit_tokens);
             for (int at = static_cast<int>(tokens.size()) - 3; at > 0; at -= 3) { tokens.insert(static_cast<std::size_t>(at), ","); }
-            const LoadSuggestion fit{"Lower the context to " + tokens + " tokens",
-                                     "The largest --max-context that fits with these settings, by the server's own sizing.",
-                                     {{"--max-context", std::to_string(fit_tokens)}}};
+            const std::vector<FlagChange> lowered = lower_context(args, fit_tokens);
+            const LoadSuggestion fit{"Lower the context to " + tokens + " tokens" + (lowered.size() > 1 ? " and the KV capacity with it" : ""),
+                                     "The largest --max-context that fits with these settings, by the server's own sizing.", lowered};
             kept.insert(kept.begin(), to_json(fit));
             suggestions = std::move(kept);
         }

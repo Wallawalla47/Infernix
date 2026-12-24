@@ -62,6 +62,10 @@ struct ResourceFacts {
 // setting chose it). Advice only: the launcher, not the launch parameters, sets the port.
 [[nodiscard]] std::vector<LoadSuggestion> suggest_port_fixes(int port, bool fixed);
 
+// The changes that lower a configuration's context to `context`: a KV capacity given in tokens holds as many contexts
+// after it as before, since on its own it would keep the pool's size (and Mistral 5 Nano refuses one past its lanes').
+[[nodiscard]] std::vector<FlagChange> lower_context(const Args& args, std::uint64_t context);
+
 [[nodiscard]] std::vector<LoadSuggestion> suggest_load_fixes(const std::string& kind, const ScannedModel& model,
                                                              const Args& args, const PlanFigures& figures,
                                                              const ResourceFacts& facts);
