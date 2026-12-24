@@ -131,7 +131,7 @@ __device__ __forceinline__ void multiply(const std::uint8_t* matrix, Rows<Tall> 
     }
 }
 
-template <bool Up, int Tiles, bool Tall>
+template <bool Up, int Tiles, bool Tall, bool kLora = false>
 __global__ void __launch_bounds__(kWarpsPerBlock * 32)
 tile(Mxfp4Args a, const int* h_emax) {
     static_assert(!(Up && Tall)); // the up matrix keeps the stored form
@@ -185,8 +185,8 @@ tile(Mxfp4Args a, const int* h_emax) {
                 const int r = group * 16 + i;
                 if constexpr (Up) {
                     auto* h = a.h_rows + static_cast<std::size_t>(dst) * G::kHRowElements;
-                    h[r] = __ldg(a.source.ggml.relu2 + lo);
-                    h[r + 8] = __ldg(a.source.ggml.relu2 + hi);
+                    h[r] = expert_lora::table_activation<kLora>(a.source.lora, slot, r, lo, a.source.ggml.relu2);
+                    h[r + 8] = expert_lora::table_activation<kLora>(a.source.lora, slot, r + 8, hi, a.source.ggml.relu2);
                 } else {
                     auto* y = reinterpret_cast<std::uint16_t*>(a.outputs) + static_cast<std::size_t>(slot) * G::kHidden;
                     y[r] = lo;
@@ -221,7 +221,9 @@ template <int Tiles>
 void launch_tiles(Mxfp4Args a, int* h_emax, int jobs, int columns, bool tall, cudaStream_t stream) {
     constexpr int threads = kWarpsPerBlock * 32;
     const int slices = std::min(16, 1 + (columns * a.top_k - 1) / (8 * Tiles * 512));
-    tile<true, Tiles, false><<<dim3(G::kUpRowGroups / kWarpsPerBlock, jobs, slices), threads, 0, stream>>>(a, h_emax);
+    with_expert_lora(a.source, [&]<bool kLora>() {
+        tile<true, Tiles, false, kLora><<<dim3(G::kUpRowGroups / kWarpsPerBlock, jobs, slices), threads, 0, stream>>>(a, h_emax);
+    });
     check_launch("MXFP4 integer MMA up");
     encode_hidden<<<dim3(std::min(128, columns), jobs), kThreads, 0, stream>>>(a, h_emax);
     check_launch("MXFP4 encode hidden");

@@ -146,6 +146,7 @@ struct ScreenedHeadDraw {
  * Math / indexing:
  *   With e, s and P_t as for screened_head_top (P_t chosen among the rows r < valid_rows, ranks 1):
  *     logits[r,t] = e[r,t] for r in P_t, s[r,t] otherwise.
+ *   With `terms` (FP32 [R, T], an adapter's addend to every logit), s and P_t are those of fl32(s[r,t] + terms[r,t]), and e[r,t] is fl32(e[r,t] + terms[r,t]).
  *
  * Logical shapes:
  *   x BF16 [K, T] with screened_head_width(K) and T in [1, 16]; head [R, K] and screen [R, K] with R a positive
@@ -173,7 +174,8 @@ struct ScreenedHeadDraw {
  */
 void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                           std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits,
-                          WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw = nullptr);
+                          WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw = nullptr,
+                          const Tensor* terms = nullptr);
 
 /**
  * screened_head_logits without its estimates, for a draw over a filtered support: logits[r,t] = e[r,t] for r in P_t,

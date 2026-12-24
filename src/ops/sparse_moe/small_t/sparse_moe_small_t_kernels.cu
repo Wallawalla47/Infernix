@@ -185,21 +185,21 @@ void launch_s2(const float* partial_scores, int* token_ids, float* token_alpha, 
 
 void launch_s3_tiled(const Tensor& x, const SparseMoeWeights& weights,
                      const SparseMoeSmallTPlan& plan, const SparseMoeSmallTWorkspace& workspace,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, const SparseMoeLoraPlanes* lora) {
     sparse_moe_decode_launch_d3_small_t(
         x, weights, static_cast<const int*>(workspace.token_ids.data),
-        static_cast<float*>(workspace.scratch.data), plan.tokens, plan.d3_schedule, stream);
+        static_cast<float*>(workspace.scratch.data), plan.tokens, plan.d3_schedule, stream, nullptr, lora);
 }
 
 void launch_s4_tiled(const SparseMoeWeights& weights, Tensor& destination,
                      const SparseMoeSmallTPlan& plan, const SparseMoeSmallTWorkspace& workspace,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, const SparseMoeLoraPlanes* lora) {
     sparse_moe_decode_launch_d4_small_t(
         weights, destination, static_cast<const int*>(workspace.token_ids.data),
         static_cast<const float*>(workspace.token_alpha.data),
         static_cast<const float*>(workspace.shared_scale.data),
         static_cast<const float*>(workspace.scratch.data), plan.tokens, plan.d4_schedule, stream, nullptr,
-        plan.next_weight_prefetch, plan.next_weight_prefetch_bytes);
+        plan.next_weight_prefetch, plan.next_weight_prefetch_bytes, lora);
 }
 
 template <class Launch>
@@ -352,23 +352,36 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 
 void sparse_moe_small_t_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoeSmallTPlan& plan,
-                               const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream) {
+                               const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream,
+                               const SparseMoeLoraCall* lora) {
+    if (lora != nullptr) { lora->input(x); }
+    // A term on the scores needs them complete: the column-invariant router's.
+    const bool complete = plan.column_invariant || (lora != nullptr && lora->routes());
     // The shared expert's down codes: [hidden, intermediate] bytes, as T = 1's D1 warms them.
     const auto* shared_down = static_cast<const char*>(weights.shared_down.qdata);
     const auto shared_down_bytes = static_cast<unsigned long long>(kHidden) * kSharedIntermediate;
     dispatch_tokens(plan.tokens, [&]<int Tokens>() {
         launch_s1<Tokens>(static_cast<const __nv_bfloat16*>(x.data),
                           static_cast<const __nv_bfloat16*>(weights.router_shared_gate.qdata),
-                          static_cast<float*>(workspace.scratch.data), plan.column_invariant,
+                          static_cast<float*>(workspace.scratch.data), complete,
                           shared_down, shared_down_bytes, stream);
     });
+    if (lora != nullptr) { lora->routing(static_cast<float*>(workspace.scratch.data), kRouterRows); }
     launch_s2(static_cast<const float*>(workspace.scratch.data),
               static_cast<int*>(workspace.token_ids.data),
               static_cast<float*>(workspace.token_alpha.data),
-              static_cast<float*>(workspace.shared_scale.data), plan.tokens, plan.column_invariant,
+              static_cast<float*>(workspace.shared_scale.data), plan.tokens, complete,
               stream);
-    launch_s3_tiled(x, weights, plan, workspace, stream);
-    launch_s4_tiled(weights, destination, plan, workspace, stream);
+    const auto* ids = static_cast<const int*>(workspace.token_ids.data);
+    SparseMoeLoraPlanes own;
+    if (lora != nullptr) {
+        lora->experts(x, ids);
+        own = lora->planes();
+    }
+    const SparseMoeLoraPlanes* const planes = lora != nullptr ? &own : nullptr;
+    launch_s3_tiled(x, weights, plan, workspace, stream, planes);
+    if (lora != nullptr) { lora->down(ids); }
+    launch_s4_tiled(weights, destination, plan, workspace, stream, planes);
 }
 
 } // namespace infernix::ops::detail

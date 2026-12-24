@@ -5,10 +5,12 @@
 #include "ops/sparse_moe/decode/sparse_moe_decode.h"
 #include "ops/sparse_moe/prefill/sparse_moe_prefill.h"
 #include "ops/sparse_moe/small_t/sparse_moe_small_t.h"
+#include "ops/sparse_moe/sparse_moe_lora.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -213,6 +215,18 @@ std::size_t sparse_moe_workspace_capacity_bytes(QType routed_gate_up, QType rout
     return required;
 }
 
+std::size_t sparse_moe_workspace_capacity_bytes(const SparseMoeWeights& weights, std::int32_t min_tokens, std::int32_t max_tokens) {
+    const std::size_t base =
+        sparse_moe_workspace_capacity_bytes(weights.routed_gate_up.qtype, weights.routed_down.qtype, weights.policy, min_tokens, max_tokens);
+    if (!weights.lora.any()) { return base; }
+    const bool q8 = weights.routed_gate_up.qtype == QType::Q8_G32_FP16;
+    std::size_t own = detail::sparse_moe_lora_workspace_bytes(weights.lora, std::min(max_tokens, detail::kSparseMoeSmallTMax), false, q8);
+    if (!column_invariant(weights.policy) && detail::sparse_moe_uses_prefill(max_tokens, weights.routed_gate_up.qtype, weights.routed_down.qtype)) {
+        own = std::max(own, detail::sparse_moe_lora_workspace_bytes(weights.lora, std::min(max_tokens, detail::kSparseMoePrefillSliceMax), true, q8));
+    }
+    return base + own;
+}
+
 bool sparse_moe_geometry(const SparseMoeWeights& weights) noexcept {
     return weights.router_shared_gate.n == kRouterRows && weights.router_shared_gate.k == kHidden &&
            weights.routed_gate_up.n == kRoutedGateRows && weights.routed_gate_up.k == kHidden &&
@@ -250,12 +264,19 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
         throw std::invalid_argument("sparse_moe: invalid compute policy");
     }
 
+    // An adapter's planes stand behind the route's own workspace; its products run between the route's kernels.
+    const MoeLoraTerms& lora = weights.lora;
+    const auto adapter = [&](const MoeLoraTerms& terms, std::int32_t count, bool grouped) -> std::optional<detail::SparseMoeLoraCall> {
+        if (!terms.any()) { return std::nullopt; }
+        return detail::SparseMoeLoraCall(terms, detail::allocate_sparse_moe_lora_workspace(workspace, terms, count, grouped, weights.routed_gate_up.qtype == QType::Q8_G32_FP16),
+                                         count, stream);
+    };
+
     if (column_invariant(weights.policy)) {
         // The request-invariant exact route: decode for one token, small-T slices of at most
         // kSparseMoeSmallTMax tokens otherwise (a one-token remainder runs decode). Per token the
         // two routes compute the same router reduction and the same expert arithmetic.
-        const std::size_t required = sparse_moe_workspace_capacity_bytes(
-            weights.routed_gate_up.qtype, weights.routed_down.qtype, weights.policy, tokens, tokens);
+        const std::size_t required = sparse_moe_workspace_capacity_bytes(weights, tokens, tokens);
         if (workspace.base() == nullptr || workspace.capacity() < required ||
             workspace.used() > workspace.capacity() - required) {
             throw std::invalid_argument("sparse_moe: insufficient workspace capacity");
@@ -266,7 +287,7 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
                                                 : nvtx::Name::SparseMoeSmallT,
                                     nvtx::Category::Moe, static_cast<std::uint64_t>(tokens));
         for (std::int32_t offset = 0; offset < tokens;) {
-            const std::int32_t count = std::min(tokens - offset, detail::kSparseMoeSmallTMax);
+            const std::int32_t count = detail::sparse_moe_lora_slice_columns(lora, offset, tokens, detail::kSparseMoeSmallTMax);
             const Tensor x_slice     = x.slice(1, offset, count);
             Tensor destination_slice = destination.slice(1, offset, count);
             auto scope               = workspace.scope();
@@ -275,15 +296,17 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
                     weights.routed_gate_up.qtype, weights.routed_down.qtype, hints);
                 const detail::SparseMoeDecodeWorkspace views =
                     detail::allocate_sparse_moe_decode_workspace(workspace);
+                const auto adapted = adapter(detail::sparse_moe_lora_slice(lora, offset, count), count, false);
                 detail::sparse_moe_decode_launch(x_slice, weights, destination_slice, plan, views,
-                                                 stream);
+                                                 stream, adapted ? &*adapted : nullptr);
             } else {
                 const detail::SparseMoeSmallTPlan plan = detail::resolve_sparse_moe_small_t_plan(
                     count, weights.routed_gate_up.qtype, weights.routed_down.qtype, true, hints);
                 const detail::SparseMoeSmallTWorkspace views =
                     detail::allocate_sparse_moe_small_t_workspace(workspace, count);
+                const auto adapted = adapter(detail::sparse_moe_lora_slice(lora, offset, count), count, false);
                 detail::sparse_moe_small_t_launch(x_slice, weights, destination_slice, plan, views,
-                                                  stream);
+                                                  stream, adapted ? &*adapted : nullptr);
             }
             offset += count;
         }
@@ -311,6 +334,7 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
                                                           weights.routed_down.qtype)
                        .workspace_bytes;
     }
+    if (lora.any()) { required = sparse_moe_workspace_capacity_bytes(weights, tokens, tokens); }
     if (workspace.base() == nullptr || workspace.capacity() < required ||
         workspace.used() > workspace.capacity() - required) {
         throw std::invalid_argument("sparse_moe: insufficient workspace capacity");
@@ -325,7 +349,10 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
         const detail::SparseMoePrefillWorkspace views =
             detail::allocate_sparse_moe_prefill_workspace(
                 workspace, plan.slice_tokens, weights.routed_gate_up.qtype == QType::Q8_G32_FP16);
-        detail::sparse_moe_prefill_launch(x, weights, destination, plan, views, execution);
+        const auto adapted = lora.any() ? std::optional(detail::allocate_sparse_moe_lora_workspace(workspace, lora, plan.slice_tokens, true,
+                                                                                                   weights.routed_gate_up.qtype == QType::Q8_G32_FP16))
+                                        : std::nullopt;
+        detail::sparse_moe_prefill_launch(x, weights, destination, plan, views, execution, adapted ? &*adapted : nullptr);
         return;
     }
     if (use_small_t) {
@@ -333,7 +360,8 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
             tokens, weights.routed_gate_up.qtype, weights.routed_down.qtype, false, hints);
         const detail::SparseMoeSmallTWorkspace views =
             detail::allocate_sparse_moe_small_t_workspace(workspace, tokens);
-        detail::sparse_moe_small_t_launch(x, weights, destination, plan, views, stream);
+        const auto adapted = adapter(lora, tokens, false);
+        detail::sparse_moe_small_t_launch(x, weights, destination, plan, views, stream, adapted ? &*adapted : nullptr);
         return;
     }
 
@@ -344,8 +372,10 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
     for (std::int32_t token = 0; token < tokens; ++token) {
         const Tensor x_column     = x.slice(1, token, 1);
         Tensor destination_column = destination.slice(1, token, 1);
+        auto column_scope         = workspace.scope();
+        const auto adapted        = adapter(detail::sparse_moe_lora_slice(lora, token, 1), 1, false);
         detail::sparse_moe_decode_launch(x_column, weights, destination_column, plan, views,
-                                         stream);
+                                         stream, adapted ? &*adapted : nullptr);
     }
 }
 

@@ -151,7 +151,7 @@ struct Nmma16GateUpShared {
                   "the later K parts' sums fit the rings");
 };
 
-template <class G, int KSplit>
+template <class G, int KSplit, bool kLora>
 __global__ void __launch_bounds__(Nmma16GateUpWarps<KSplit>::kThreads) gate_up_nmma16_kernel(Nmma16Args a) {
     using S = Nmma16Shape<G>;
     using W = Nmma16GateUpWarps<KSplit>;
@@ -264,7 +264,8 @@ __global__ void __launch_bounds__(Nmma16GateUpWarps<KSplit>::kThreads) gate_up_n
                 const int c = 2 * t + (i & 1);
                 const int k = group * 8 + g / 2 + (i < 2 ? 0 : 4); // rows g, g + 8: intermediates g / 2, g / 2 + 4
                 if (c < count) {
-                    h[static_cast<std::size_t>(first + c) * moe::wide::A16Planes<G>::kHRowElements + k] = canon::swiglu_bf16(y[i], up[i]);
+                    h[static_cast<std::size_t>(first + c) * moe::wide::A16Planes<G>::kHRowElements + k] =
+                        expert_lora::swiglu<kLora>(a.source.lora, kLora ? work.entry(c) : 0, k, y[i], up[i]);
                 }
             }
         }
@@ -402,15 +403,17 @@ void launch_expert_pass_a16_nmma(int columns, const MoeDispatch& dispatch, const
             // 117.5, 8 133.9 / 135.7, 16 232.3 / 236.4; same hashes; FP4-Local decode, BF16 KV, three ABBA blocks: DFlash2
             // after a 16K prompt 227.25 -> 227.70 tok/s, 3 of 3 ahead, the struct fixture 430.83 -> 431.27, plain decode
             // (one column, never split) 128.90 -> 128.80, the same text and rounds).
-            if (columns < kNmma16SplitColumns) {
-                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
-                                            {dim3(S::kGateUpCtas, jobs), dim3(Nmma16GateUpWarps<1>::kThreads), 0, stream},
-                                            gate_up_nmma16_kernel<G, 1>, args));
-            } else {
-                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
-                                            {dim3(S::kGateUpCtas, jobs), dim3(Nmma16GateUpWarps<2>::kThreads), 0, stream},
-                                            gate_up_nmma16_kernel<G, 2>, args));
-            }
+            with_expert_lora(source, [&]<bool kLora>() {
+                if (columns < kNmma16SplitColumns) {
+                    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
+                                                {dim3(S::kGateUpCtas, jobs), dim3(Nmma16GateUpWarps<1>::kThreads), 0, stream},
+                                                gate_up_nmma16_kernel<G, 1, kLora>, args));
+                } else {
+                    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
+                                                {dim3(S::kGateUpCtas, jobs), dim3(Nmma16GateUpWarps<2>::kThreads), 0, stream},
+                                                gate_up_nmma16_kernel<G, 2, kLora>, args));
+                }
+            });
             check_launch("A16 tensor-core gate/up");
         }
         if (part == PassPart::GateUp) { return; }

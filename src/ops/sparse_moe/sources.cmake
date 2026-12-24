@@ -5,5 +5,6 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/prefill/sparse_moe_prefill_plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/small_t/sparse_moe_small_t_kernels.cu"
   "${CMAKE_CURRENT_LIST_DIR}/small_t/sparse_moe_small_t_plan.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/sparse_moe_lora.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/../wrapper/sparse_moe.cpp"
 )

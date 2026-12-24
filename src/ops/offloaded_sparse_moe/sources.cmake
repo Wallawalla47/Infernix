@@ -10,7 +10,8 @@ add_library(infernix_offloaded_moe_cpu STATIC
   "${CMAKE_CURRENT_LIST_DIR}/cpu/fp8_expert.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/cpu/mxfp4_expert.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/cpu/expert_team.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/csf_record.cpp")
+  "${CMAKE_CURRENT_LIST_DIR}/csf_record.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/../expert_lora/cpu_expert_lora.cpp")
 infernix_internal_includes(infernix_offloaded_moe_cpu)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(infernix_offloaded_moe_cpu PRIVATE -ffp-contract=off -fno-fast-math)

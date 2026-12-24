@@ -111,7 +111,7 @@ __device__ __forceinline__ const std::uint16_t* fp8_scales(const std::uint8_t* r
     return reinterpret_cast<const std::uint16_t*>(record + 3 * Fp8Geometry<G>::kMatrixBytes);
 }
 
-template <class G>
+template <class G, bool kLora>
 __global__ void __launch_bounds__(kGgmlThreads)
     gate_up_kernel_fp8(const std::uint8_t* __restrict__ x_limbs, const std::int32_t* __restrict__ x_emax,
                        MoeDispatch dispatch, MoeExpertSource source, int top_k,
@@ -166,7 +166,7 @@ __global__ void __launch_bounds__(kGgmlThreads)
                 const std::uint16_t other = static_cast<std::uint16_t>(__shfl_xor_sync(0xFFFFFFFFU, y, 16));
                 if (lane == 0) {
                     h_plane[static_cast<std::size_t>(first + pass + c) * moe::wide::A16Planes<G>::kHRowElements + i] =
-                        canon::swiglu_bf16(y, other);
+                        expert_lora::swiglu<kLora>(source.lora, kLora ? dispatch.entries[first + pass + c] : 0, i, y, other);
                 }
             }
         }
@@ -410,7 +410,7 @@ __device__ __forceinline__ void compute(Shared& sm, RowOf row_of, int slices, Co
 
 } // namespace fp8t
 
-template <class G>
+template <class G, bool kLora>
 __global__ void __launch_bounds__(fp8t::kThreads, 3)
     gate_up_tile_fp8(const std::uint8_t* __restrict__ x_limbs, const std::int32_t* __restrict__ x_emax,
                      MoeDispatch dispatch, MoeExpertSource source, int top_k,
@@ -462,7 +462,7 @@ __global__ void __launch_bounds__(fp8t::kThreads, 3)
                 if (tl.column0 + c < tl.count) {
                     const std::uint16_t y = fp8b128::output_bf16(acc[nt][q], e_min, x_emax[token(c)]);
                     h_plane[static_cast<std::size_t>(tl.first + tl.column0 + c) * moe::wide::A16Planes<G>::kHRowElements +
-                            i0 + r] = canon::swiglu_bf16(y, sm.up[r][c]);
+                            i0 + r] = expert_lora::swiglu<kLora>(source.lora, kLora ? dispatch.entries[tl.first + tl.column0 + c] : 0, i0 + r, y, sm.up[r][c]);
                 }
             }
         }
@@ -534,11 +534,11 @@ void launch_expert_pass_fp8(const MoeDispatch& dispatch, const MoeExpertSource& 
     auto* h_plane        = reinterpret_cast<std::uint16_t*>(layout.h_rows);
     const int narrow_max = entries > 0 ? moe::kMaxColumns : std::numeric_limits<int>::max();
     // The bank's geometry (moe_experts checked moe::fp8_shape).
-    moe::with_nmma_geometry(source.shape, [&]<class G>() {
+    moe::with_nmma_geometry(source.shape, [&]<class G>() { with_expert_lora(source, [&]<bool kLora>() {
         static_assert(G::kIntermediate % kGgmlGateUpUnits == 0 && G::kHidden % kGgmlDownRows == 0 &&
                       G::kIntermediate % 16 == 0 && G::kHidden % fp8t::kRows == 0);
         if (part != PassPart::Down) {
-            gate_up_kernel_fp8<G><<<dim3(G::kIntermediate / kGgmlGateUpUnits, jobs), kGgmlThreads, 0, stream>>>(
+            gate_up_kernel_fp8<G, kLora><<<dim3(G::kIntermediate / kGgmlGateUpUnits, jobs), kGgmlThreads, 0, stream>>>(
                 layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, flags, base, h_plane, phase,
                 narrow_max);
             check_launch("fp8 gate/up");
@@ -551,11 +551,11 @@ void launch_expert_pass_fp8(const MoeDispatch& dispatch, const MoeExpertSource& 
         if (entries == 0) { return; }
         const unsigned tile_bound = static_cast<unsigned>(jobs + (entries + kGgmlTileColumns - 1) / kGgmlTileColumns);
         if (moe::wide::fp8_a8_route(source.wide_a16)) {
-            launch_tiles_fp8_a8<G>(moe::wide::fp8_a8_terms(source.wide_a16), dispatch, top_k, job_records, base, jobs,
+            launch_tiles_fp8_a8<G, kLora>(moe::wide::fp8_a8_terms(source.wide_a16), source.lora, dispatch, top_k, job_records, base, jobs,
                                    layout, outputs, tile_bound, stream);
             return;
         }
-        gate_up_tile_fp8<G><<<dim3(G::kIntermediate / 16, tile_bound, 2), fp8t::kThreads, 0, stream>>>(
+        gate_up_tile_fp8<G, kLora><<<dim3(G::kIntermediate / 16, tile_bound, 2), fp8t::kThreads, 0, stream>>>(
             layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, layout.tiles, layout.pass_tiles, base,
             jobs, h_plane);
         check_launch("fp8 gate/up tiles");
@@ -566,5 +566,5 @@ void launch_expert_pass_fp8(const MoeDispatch& dispatch, const MoeExpertSource& 
             dispatch, source, static_cast<int>(G::kHidden), job_records, layout.tiles, layout.pass_tiles, base, jobs,
             h_plane, layout.h_emax, outputs);
         check_launch("fp8 down tiles");
-    });
+    }); });
 }

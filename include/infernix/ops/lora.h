@@ -68,7 +68,9 @@ struct LoraShrinkWeight {
 };
 
 /**
- * U = A x under the canonical arithmetic above. x is BF16 [k, T] (any T >= 1), u BF16 [rows, T]; neither may overlap
+ * U = A x under the canonical arithmetic above. x is BF16 [k, T] (any T >= 1), or [w, T] with w a multiple of 16 and k its
+ * next multiple of kLoraShrinkChunk, at most 1024: x's values past w then count as zero, and nothing reads them (A's columns
+ * there are the caller's padding). u is BF16 [rows, T]; neither may overlap
  * A. The oracle is the represented BF16 A and x in FP64, compared under an FP32-accumulation criterion; equality of the
  * canonical bits across T and column positions is checked separately. No workspace; the Op has no persistent state.
  */

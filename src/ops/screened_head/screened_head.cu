@@ -123,6 +123,7 @@ struct ScreenParams {
     float2* lists;              // [T][grid][kListLength]: (score, row bits)
     float2* partials;           // [T][grid]: (max, sum of exp(score - max)) (the top form)
     const std::int32_t* draw = nullptr; // ScreenedHeadDraw::word (the logits form)
+    const float* terms = nullptr;       // [logit_rows, T]: added to every score (the Terms instances)
 };
 
 // The column's quantized int8 copy in the MMA's K order. Inside each 16-weight word of a code row,
@@ -172,7 +173,7 @@ __device__ void quantize_columns(const ScreenParams& p, std::uint8_t* xq, float2
 
 // One persistent CTA per SM over 16-row items i = blockIdx.x + k * gridDim.x. A column's screen
 // scores, lists and partials depend on that column alone (its own int8 copy, a fixed grid).
-template <class W, int Tiles, bool Logits, bool Softmax>
+template <class W, int Tiles, bool Logits, bool Softmax, bool Terms>
 __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams p) {
     constexpr int kGroups = W::kGroups, kWarpGroups = W::kWarpGroups, kCodeRowBytes = W::kCodeRowBytes,
                   kCodePitch = W::kCodePitch, kScaleRowBytes = W::kScaleRowBytes,
@@ -238,6 +239,15 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
         __syncthreads(); // item k landed; every thread is done with item k - 1's stage and scores
         if (k + kStages - 1 < mine) { issue(k + kStages - 1); }
         cp_commit();
+        // The scores' terms leave before the products and return behind them.
+        [[maybe_unused]] float term[Tiles];
+        if constexpr (Terms) {
+#pragma unroll
+            for (int nt = 0; nt < Tiles; ++nt) {
+                const int e = tid + nt * kScreenThreads, column = e % C, row = (first + k * stride) * kItemRows + e / C;
+                term[nt]    = column < p.columns && row < p.logit_rows ? __ldcg(p.terms + static_cast<std::size_t>(column) * p.logit_rows + row) : 0.0f;
+            }
+        }
         const std::uint8_t* stage = stages + (k % kStages) * kStageBytes;
         const auto* scales        = reinterpret_cast<const __half*>(stage + kStageCodeBytes);
         float acc[Tiles][4];
@@ -293,8 +303,9 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
 #pragma unroll
         for (int nt = 0; nt < Tiles; ++nt) {
             const int e = tid + nt * kScreenThreads, column = e % C, row = row0 + e / C;
-            const float v = ((partial[e] + partial[kItemRows * C + e]) + partial[2 * kItemRows * C + e]) +
-                            partial[3 * kItemRows * C + e];
+            float v = ((partial[e] + partial[kItemRows * C + e]) + partial[2 * kItemRows * C + e]) +
+                      partial[3 * kItemRows * C + e];
+            if constexpr (Terms) { v = __fadd_rn(v, term[nt]); }
             if (column >= p.columns) { continue; }
             if constexpr (Logits) {
                 if (row < p.logit_rows) { p.logits[static_cast<std::size_t>(column) * p.logit_rows + row] = drawing ? negative_infinity() : v; }
@@ -674,6 +685,17 @@ struct Q8RescoreParams {
     float* logits;
 };
 
+// The adapter's terms on the listed rows, once they hold their exact logits.
+__global__ void __launch_bounds__(kSelectThreads) listed_terms_kernel(const std::int32_t* entries, const std::int32_t* counts, int cap, int rows, const float* terms,
+                                                                      float* logits) {
+    pdl::enter();
+    const int column = static_cast<int>(blockIdx.x), n = min(cap, __ldcg(counts + column));
+    for (int i = static_cast<int>(threadIdx.x); i < n; i += kSelectThreads) {
+        const std::size_t at = static_cast<std::size_t>(column) * rows + __ldcg(entries + static_cast<std::size_t>(column) * cap + i);
+        logits[at]           = __fadd_rn(__ldcg(logits + at), __ldcg(terms + at));
+    }
+}
+
 template <class W>
 __global__ void __launch_bounds__(kSelectThreads) q8_rescore_kernel(Q8RescoreParams p) {
     constexpr int kHidden = W::kHidden;
@@ -848,9 +870,9 @@ int screen_grid(int items) {
     return std::min(grid, items);
 }
 
-template <class W, int Tiles, bool Logits, bool Softmax>
+template <class W, int Tiles, bool Logits, bool Softmax, bool Terms>
 void launch_screen(const ScreenParams& p, int grid, cudaStream_t stream) {
-    constexpr auto kernel = screen_kernel<W, Tiles, Logits, Softmax>;
+    constexpr auto kernel = screen_kernel<W, Tiles, Logits, Softmax, Terms>;
     constexpr int bytes   = screen_shared_bytes<W, Tiles>();
     static const cudaError_t configured =
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
@@ -859,12 +881,12 @@ void launch_screen(const ScreenParams& p, int grid, cudaStream_t stream) {
                                     kernel, p));
 }
 
-template <class W, bool Logits, bool Softmax>
+template <class W, bool Logits, bool Softmax, bool Terms = false>
 void run_screen(const ScreenParams& p, int grid, cudaStream_t stream) {
     if (p.columns <= 8) {
-        launch_screen<W, 1, Logits, Softmax>(p, grid, stream);
+        launch_screen<W, 1, Logits, Softmax, Terms>(p, grid, stream);
     } else {
-        launch_screen<W, 2, Logits, Softmax>(p, grid, stream);
+        launch_screen<W, 2, Logits, Softmax, Terms>(p, grid, stream);
     }
 }
 
@@ -1023,7 +1045,7 @@ namespace {
 // screened_head_logits, or with `support` (its counts) screened_head_support.
 void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                      std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits, const Tensor* support,
-                     WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw = nullptr) {
+                     WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw = nullptr, const Tensor* terms = nullptr) {
     validate_policy(policy);
     const std::int32_t cap = draw != nullptr ? draw->policy.rescored : policy.rescored;
     if (draw != nullptr) {
@@ -1061,6 +1083,9 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
     require(support == nullptr || (support->data != nullptr && support->dtype == DType::I32 && support->is_contiguous() &&
                                    support->numel() == T),
             "counts must be contiguous I32 [T]");
+    require(terms == nullptr || (terms->data != nullptr && terms->dtype == DType::FP32 && terms->is_contiguous() && terms->ne[0] == R && terms->ne[1] == T &&
+                                 terms->numel() == static_cast<std::int64_t>(R) * T && support == nullptr),
+            "an adapter's terms must be contiguous FP32 [R, T] beside logits");
     auto scope            = workspace.scope();
     const Scratch scratch = allocate_scratch(workspace, T, cap);
     const int grid        = screen_grid(items_rows / kItemRows);
@@ -1075,7 +1100,14 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
         with_width(hidden, [&](auto width) { run_screen<decltype(width), false, false>(params, grid, stream); });
     } else {
         params.logits = static_cast<float*>(logits.data);
-        with_width(hidden, [&](auto width) { run_screen<decltype(width), true, false>(params, grid, stream); });
+        params.terms  = terms != nullptr ? static_cast<const float*>(terms->data) : nullptr;
+        with_width(hidden, [&](auto width) {
+            if (terms != nullptr) {
+                run_screen<decltype(width), true, false, true>(params, grid, stream);
+            } else {
+                run_screen<decltype(width), true, false>(params, grid, stream);
+            }
+        });
     }
     const ListParams list{.lists   = static_cast<const float2*>(scratch.lists.data),
                           .grid    = grid,
@@ -1136,14 +1168,18 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
                 q8_rescore_kernel<decltype(width)>, q8));
         });
     }
+    if (terms != nullptr) {
+        CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, listed_terms_kernel, list.entries, list.counts, cap, R,
+                                        params.terms, static_cast<float*>(logits.data)));
+    }
 }
 
 } // namespace
 
 void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                           std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits,
-                          WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw) {
-    rescored_logits(x, bf16_head, head, screen, valid_rows, policy, logits, nullptr, workspace, stream, draw);
+                          WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw, const Tensor* terms) {
+    rescored_logits(x, bf16_head, head, screen, valid_rows, policy, logits, nullptr, workspace, stream, draw, terms);
 }
 
 void screened_head_support(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,

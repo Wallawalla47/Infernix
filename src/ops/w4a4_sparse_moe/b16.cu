@@ -95,13 +95,14 @@ struct B16Call {
     float gate_cap, up_cap;
     std::uint16_t* h;       // gate/up: h by position
     std::uint16_t* outputs; // down: [entries][H]
+    ExpertLoraHook lora;    // Workspace::lora
 };
 
 // The epilogues' sums: accumulator acc[m][r][v] of a consumer thread holds column 16 m + group + 8 (v >> 1) of the tile and
 // weight row 16 RowGroups row_block + 16 warp + 8 r + 2 tig + (v & 1) (rows 2i, 2i + 1: gate_i and up_i of the gate/up
 // matrix).
 
-template <wide::Matrix M, class S, bool Exact>
+template <wide::Matrix M, class S, bool Exact, bool kLora>
 __global__ void __launch_bounds__(S::kThreads, S::kPerSm) b16_grouped_kernel(const B16Call c) {
     constexpr bool kGateUp   = M == wide::Matrix::GateUp;
     constexpr int kK         = kGateUp ? kHidden : kInter;
@@ -252,9 +253,10 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) b16_grouped_kernel(con
                 for (int half = 0; half < 2; ++half) {
 #pragma unroll
                     for (int r = 0; r < 2; ++r) {
-                        const std::uint16_t gate = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half], rs));
-                        const std::uint16_t up   = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half + 1], rs));
-                        hv[m][half][r]           = detail::swiglu_pick<Exact>(gate, up, gm[m][half], caps);
+                        std::uint16_t gate = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half], rs));
+                        std::uint16_t up   = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half + 1], rs));
+                        detail::add_terms<kLora>(c.lora, entry[m][half], (row_block * S::kRowGroups * 16 + 16 * warp + 8 * r + 2 * t) / 2, gate, up);
+                        hv[m][half][r]     = detail::swiglu_pick<Exact>(gate, up, gm[m][half], caps);
                     }
                 }
             }
@@ -265,7 +267,11 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) b16_grouped_kernel(con
                     if (m * 16 + g + 8 * half >= columns) { continue; }
                     std::uint16_t* hp = c.h + static_cast<std::size_t>(first + m * 16 + g + 8 * half) * kInter;
 #pragma unroll
-                    for (int r = 0; r < 2; ++r) { hp[(row_block * S::kRowGroups * 16 + 16 * warp + 8 * r + 2 * t) / 2] = hv[m][half][r]; }
+                    for (int r = 0; r < 2; ++r) {
+                        const int i = (row_block * S::kRowGroups * 16 + 16 * warp + 8 * r + 2 * t) / 2;
+                        hp[i]       = hv[m][half][r];
+                        detail::keep_h<kLora>(c.lora, entry[m][half], i, hv[m][half][r]);
+                    }
                 }
             }
         } else {
@@ -294,22 +300,25 @@ void check_launch(const char* what) {
     }
 }
 
-template <wide::Matrix M, class S, bool Exact>
+template <wide::Matrix M, class S, bool Exact, bool kLora = false>
 void launch(const B16Call& call, cudaStream_t stream) {
     static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(b16_grouped_kernel<M, S, Exact>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(typename S::Storage)));
-        CUDA_CHECK(cudaFuncSetAttribute(b16_grouped_kernel<M, S, Exact>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+        CUDA_CHECK(cudaFuncSetAttribute(b16_grouped_kernel<M, S, Exact, kLora>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(typename S::Storage)));
+        CUDA_CHECK(cudaFuncSetAttribute(b16_grouped_kernel<M, S, Exact, kLora>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
         return true;
     }();
     (void)configured;
     const int ctas = wide::persistent_ctas() / wide::Schedule::kMinBlocksPerSm * S::kPerSm;
-    b16_grouped_kernel<M, S, Exact><<<ctas, S::kThreads, sizeof(typename S::Storage), stream>>>(call);
+    b16_grouped_kernel<M, S, Exact, kLora><<<ctas, S::kThreads, sizeof(typename S::Storage), stream>>>(call);
 }
 
 template <class S>
 void run(const B16Call& call, const Workspace& ws, const Bank& bank, std::uint16_t* outputs, cudaStream_t stream) {
     detail::plan_prompt_tiles(S::kColumns, ws, bank, stream);
-    if (detail::swiglu_caps_exact(call.gate_cap, call.up_cap)) {
+    if (call.lora.present()) {
+        detail::swiglu_caps_exact(call.gate_cap, call.up_cap) ? launch<wide::Matrix::GateUp, S, true, true>(call, stream)
+                                                              : launch<wide::Matrix::GateUp, S, false, true>(call, stream);
+    } else if (detail::swiglu_caps_exact(call.gate_cap, call.up_cap)) {
         launch<wide::Matrix::GateUp, S, true>(call, stream);
     } else {
         launch<wide::Matrix::GateUp, S, false>(call, stream);
@@ -340,6 +349,7 @@ void detail::experts_prompt_b16(const std::uint16_t* x, std::int32_t columns, co
     call.gate_cap     = bank.gate_softcap;
     call.up_cap       = bank.up_softcap;
     call.h            = ws.h;
+    call.lora         = ws.lora;
     // Narrow tiles up to 256 columns (2026-11-30, A16 prompt calls: 1 column 10.35 ms against the wide shape's 12.9, 32
     // 24.6 / 28.7, 128 32.4 / 35.6, 256 42.2 / 43.0, 512 63.4 / 59.1): the same bits either way.
     if (columns <= 256) {

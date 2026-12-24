@@ -945,7 +945,7 @@ void inject_mix_oracle(cudaStream_t stream) {
 // hyper_connection_combine_mix: moe_combine_inject then the mix, in one pass. The residual, x and the injects have the
 // separate Ops' bits exactly (both operand forms, both norm weight dtypes, Dense8's form with its injection rows in down,
 // the bit-exact artifact's split form and a BF16 form without injects), the shared output as its own tensor and as the
-// routed outputs' tail; calls of 96 columns or fewer are not served (the predicate), so they keep the separate Ops.
+// routed outputs' tail, and with an adapter's down terms (CombineLora) those of expert_lora_down before the separate Ops; calls of 96 columns or fewer are not served (the predicate), so they keep the separate Ops.
 void combine_mix_identity(cudaStream_t stream) {
     std::printf("combine mix\n");
     constexpr int kTopK = infernix::ops::kHyperConnectionCombineTopK;
@@ -970,10 +970,11 @@ void combine_mix_identity(cudaStream_t stream) {
             for (const auto routes : route_sets) {
                 for (const bool fp32_norm : {false, true}) {
                     if (fp32_norm && (T != 300 || routes != infernix::ops::LinearRoutes::Exact)) { continue; }
-                    for (const bool tail : {false, true}) {
-                        if (tail && T != 300 && T != 4096) { continue; }
+                    for (const int variant : {0, 1, 2, 3}) { // the shared output's place; 2, 3: with the terms, A per expert and common
+                        const bool tail = variant % 2 == 1, adapted = variant >= 2;
+                        if (variant != 0 && T != 300 && T != 4096) { continue; }
                         const std::string label = "combine mix " + name + (routes != infernix::ops::LinearRoutes::Exact ? " a8" : "") +
-                                                  (fp32_norm ? " fp32 norm" : "") + (tail ? " shared tail" : "");
+                                                  (fp32_norm ? " fp32 norm" : "") + (tail ? " shared tail" : "") + (adapted ? " adapted" : "");
                         std::uint32_t state = 9100U + static_cast<std::uint32_t>(T);
                         const auto r = residual(T, 9200U + static_cast<std::uint32_t>(T));
                         std::vector<std::uint16_t> outputs(static_cast<std::size_t>(kH) * (kTopK + 1) * T);
@@ -1003,6 +1004,38 @@ void combine_mix_identity(cudaStream_t stream) {
                                                              Tensor(gd.p, DType::FP32, {T}),
                                                              tail ? all.slice(1, kTopK * T, T)
                                                                   : Tensor(sd.p, DType::BF16, {kH, T})};
+                        // The adapter: random h and factors, two ranks on the routed outputs and three on the shared one.
+                        constexpr int kI = 128, kPool = 6, kRoutedRank = 2, kSharedRank = 3;
+                        struct Halves : Device {
+                            Halves(std::size_t n, float size, std::uint32_t& state) : Device(n * 2) {
+                                std::vector<std::uint16_t> v(n);
+                                for (auto& e : v) { e = t::f32_to_bf16(size * uniform(state)); }
+                                t::cuda_check(cudaMemcpy(p, v.data(), n * 2, cudaMemcpyHostToDevice), "adapter");
+                            }
+                            [[nodiscard]] std::uint16_t* at() const { return static_cast<std::uint16_t*>(p); }
+                        };
+                        const Halves hd(static_cast<std::size_t>(kI) * (kTopK + 1) * T, 1.0F, state), fa(static_cast<std::size_t>(kPool) * kRoutedRank * kI, 0.1F, state),
+                            fb(static_cast<std::size_t>(kRoutedRank) * kH, 0.5F, state), ga(static_cast<std::size_t>(kSharedRank) * kI, 0.1F, state),
+                            gb(static_cast<std::size_t>(kSharedRank) * kH, 0.5F, state);
+                        std::vector<std::int32_t> ids(static_cast<std::size_t>(kTopK) * T);
+                        for (std::size_t i = 0; i < ids.size(); ++i) { ids[i] = static_cast<std::int32_t>((i * 7 + i / 5) % kPool); }
+                        Device idd(ids.size() * 4), oa(outputs.size() * 2);
+                        t::cuda_check(cudaMemcpy(idd.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids");
+                        t::cuda_check(cudaMemcpy(oa.p, outputs.data(), outputs.size() * 2, cudaMemcpyHostToDevice), "outputs with terms");
+                        infernix::ops::MoeCombinePending reference = moe;
+                        if (adapted) {
+                            infernix::ops::MoeExpertLora call;
+                            call.factors.down_a = fa.at(), call.factors.down_b = fb.at();
+                            call.factors.down_rank = kRoutedRank, call.factors.down_a_shared = variant == 3, call.factors.down_b_shared = true;
+                            call.shared.down_a = ga.at(), call.shared.down_b = gb.at();
+                            call.shared.down_rank = kSharedRank, call.shared.down_a_shared = call.shared.down_b_shared = true;
+                            call.ids = static_cast<const std::int32_t*>(idd.p);
+                            Tensor with_terms(oa.p, DType::BF16, {kH, (kTopK + 1) * T});
+                            infernix::ops::expert_lora_down(Tensor(hd.p, DType::BF16, {kI, (kTopK + 1) * T}), Tensor(idd.p, DType::I32, {kTopK, T}), call.factors, {}, with_terms,
+                                                            stream, {.shared = &call.shared});
+                            reference.routed = with_terms.slice(1, 0, kTopK * T), reference.shared = with_terms.slice(1, kTopK * T, T);
+                            moe.lora = infernix::ops::combine_lora(call, {.h = hd.at(), .entries = (kTopK + 1) * T, .inter = kI}, kTopK, T);
+                        }
                         const Tensor w = fp32_norm ? Tensor(q.p.norm32_device->p, DType::FP32, {kW})
                                                    : Tensor(q.p.norm_device->p, DType::BF16, {kW});
                         Tensor R(rd.p, DType::BF16, {kW, T}), Rr(rr.p, DType::BF16, {kW, T});
@@ -1014,7 +1047,7 @@ void combine_mix_identity(cudaStream_t stream) {
                         infernix::ops::MoeRouting routing{};
                         routing.weights     = moe.weights;
                         routing.shared_gate = moe.shared_gate;
-                        infernix::ops::moe_combine_inject(moe.routed, routing, moe.shared, pending_ref, Rr, stream);
+                        infernix::ops::moe_combine_inject(reference.routed, routing, reference.shared, pending_ref, Rr, stream);
                         if (rows != nullptr) {
                             infernix::ops::hyper_connection_mix_split(Rr, w, q.p.down_w, *rows, q.p.up_w, policy, policy, kS,
                                                                       kRank, kEps, xref, out_ref, ws, stream, routes);

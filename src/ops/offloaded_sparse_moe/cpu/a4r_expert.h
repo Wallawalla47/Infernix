@@ -42,7 +42,7 @@ void rg16_row_sums_a4r(CpuIsa isa, const Rg16Matrix& matrix, int rg_begin, int r
 // terms of column col with row scale x_scale[col]; writes h[col][16 * unit + i] in BF16.
 void gate_up_units_a4r(CpuIsa isa, const Rg16Record& record, const ExpertScales& scales,
                        const canon::A4Block* const* x, const float* x_scale, int ncols, int unit_begin, int unit_end,
-                       std::uint16_t* const* h, int prefetch_bytes = kDefaultPrefetchBytes);
+                       std::uint16_t* const* h, int prefetch_bytes = kDefaultPrefetchBytes, const CpuExpertTerms* terms = nullptr);
 
 // Phase B for down row groups [rg_begin, rg_end): h[col] are the terms of column col's h with row
 // scale h_scale[col]; writes y[col][row] in BF16 for those rows.

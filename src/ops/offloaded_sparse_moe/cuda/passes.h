@@ -39,6 +39,17 @@ enum class PassPart : int { Both = 0, GateUp = 1, Down = 2 };
 // 9.39-9.40, four requests 4.971 -> 4.979-4.992 (that width's run-to-run round counts move it by as much).
 enum class PassPhase : int { All = 0, Resident = 1, Staged = 2, InPlace = 3, InPlaceFrameless = 4 };
 
+// Runs `launch<true>()` for a call with low-rank expert terms (MoeExpertSource::lora), else `launch<false>()`: the gate/up kernels' instances with the hook and those
+// without it.
+template <class Launch>
+void with_expert_lora(const MoeExpertSource& source, Launch&& launch) {
+    if (source.lora.present()) {
+        launch.template operator()<true>();
+    } else {
+        launch.template operator()<false>();
+    }
+}
+
 } // namespace moe_pass
 
 namespace moe_nvfp4 {

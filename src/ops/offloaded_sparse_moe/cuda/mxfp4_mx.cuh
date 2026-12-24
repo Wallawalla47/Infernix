@@ -70,13 +70,17 @@ struct Arguments {
 
 // The four values in a lane belong to rows i,i+8,i+16,i+24
 // of one 32-channel block. Lanes 4 apart share the same token.
-template <bool A4>
-__device__ __forceinline__ void write_group(std::uint8_t* dst, int row, int i,
+template <bool A4, bool kLora>
+__device__ __forceinline__ void write_group(std::uint8_t* dst, int row, int i, const ExpertLoraHook& lora, int entry,
                                              const std::uint16_t* relu2, float a, float b, float c, float d) {
-    const auto read = [=](float f) {
-        return static_cast<unsigned>(__ldg(relu2 + __bfloat16_as_ushort(__float2bfloat16_rn(f))));
+    const auto read = [&](float f, int at) {
+        const std::uint16_t up = __bfloat16_as_ushort(__float2bfloat16_rn(f));
+        if constexpr (kLora) {
+            if (dst == nullptr) { return 0U; } // no such entry; its lanes only take part in the reduction
+        }
+        return static_cast<unsigned>(expert_lora::table_activation<kLora>(lora, entry, at, up, relu2));
     };
-    const unsigned x0 = read(a), x1 = read(b), x2 = read(c), x3 = read(d);
+    const unsigned x0 = read(a, row + i), x1 = read(b, row + i + 8), x2 = read(c, row + i + 16), x3 = read(d, row + i + 24);
     unsigned peak = max(max(x0, x1), max(x2, x3));
 #pragma unroll
     for (int mask = 4; mask <= 16; mask *= 2) {
@@ -135,7 +139,7 @@ __device__ __forceinline__ void dot(float (&v)[4], const std::uint8_t* unit, con
 // A is the expert's 16-row group, B is eight entries. The record's
 // packed words are already ordered as MMA quads, with the two row
 // halves sharing a byte. K32 or K64 steps always accumulate in ascending K.
-template <bool Up, bool A4>
+template <bool Up, bool A4, bool kLora = false>
 __global__ void __launch_bounds__(32 * kWarpsPerBlock) product(Arguments p) {
     constexpr int rows = Up ? 32 : 16;
     constexpr int groups = (Up ? kX : kH) / 32;
@@ -175,8 +179,8 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlock) product(Arguments p) {
             if constexpr (Up) {
                 // All lanes participate in the exponent reduction,
                 // including columns whose stores are masked off.
-                write_group<A4>(col < count ? p.h + static_cast<std::size_t>(dst) * kPitch<A4> : nullptr,
-                            row, i, p.source.ggml.relu2, acc[0][j], acc[0][j + 2], acc[1][j], acc[1][j + 2]);
+                write_group<A4, kLora>(col < count ? p.h + static_cast<std::size_t>(dst) * kPitch<A4> : nullptr,
+                            row, i, p.source.lora, kLora && col < count ? p.dispatch.entries[dst] : 0, p.source.ggml.relu2, acc[0][j], acc[0][j + 2], acc[1][j], acc[1][j + 2]);
             } else if (col < count) {
                 auto* out = p.y + static_cast<std::size_t>(p.dispatch.entries[dst]) * kX + row + i;
                 out[0] = __float2bfloat16_rn(acc[0][j]);
@@ -191,7 +195,7 @@ void launch(const Arguments& p, int jobs, int columns, cudaStream_t stream, Pass
     const int slices = std::min(16, 1 + (columns * p.top_k - 1) / (8 * 512));
     constexpr int threads = 32 * kWarpsPerBlock;
     if (part != PassPart::Down) {
-        product<true, A4><<<dim3(kH / (32 * kWarpsPerBlock), jobs, slices), threads, 0, stream>>>(p);
+        with_expert_lora(p.source, [&]<bool kLora>() { product<true, A4, kLora><<<dim3(kH / (32 * kWarpsPerBlock), jobs, slices), threads, 0, stream>>>(p); });
         check_launch("MXFP4 grouped up");
     }
     if (part != PassPart::GateUp) {

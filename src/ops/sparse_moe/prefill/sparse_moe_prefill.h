@@ -4,6 +4,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "infernix/ops/sparse_moe.h"
+#include "ops/sparse_moe/sparse_moe_lora.h"
 
 #include <cuda_runtime.h>
 
@@ -128,6 +129,6 @@ resolve_sparse_moe_prefill_plan(std::int32_t tokens, QType routed_gate_up, QType
 void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoePrefillPlan& plan,
                                const SparseMoePrefillWorkspace& workspace,
-                               DeviceExecutionView execution);
+                               DeviceExecutionView execution, const SparseMoeLoraWorkspace* lora = nullptr);
 
 } // namespace infernix::ops::detail

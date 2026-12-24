@@ -1,7 +1,9 @@
 #include "ops/offloaded_sparse_moe/cpu/w4a4_expert.h"
 
+#include "ops/expert_lora/cpu_expert_lora.h"
 #include "ops/offloaded_sparse_moe/csf_record.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <stdexcept>
@@ -639,10 +641,22 @@ void swiglu_bf16_n(CpuIsa isa, const std::uint16_t* g, const std::uint16_t* u, i
     for (; i < n; ++i) { h[i] = canon::swiglu_bf16(g[i], u[i]); }
 }
 
+void swiglu_terms_n(CpuIsa isa, const CpuExpertTerms* terms, int col, int first, const std::uint16_t* g, const std::uint16_t* u, int n, std::uint16_t* h) {
+    const std::uint16_t* own = terms != nullptr ? terms->column[col] : nullptr;
+    if (own == nullptr) {
+        swiglu_bf16_n(isa, g, u, n, h);
+        return;
+    }
+    std::uint16_t gate[16], up[16];
+    expert_lora::cpu_adapt(isa != CpuIsa::kScalar, g, own + first, n, gate);
+    expert_lora::cpu_adapt(isa != CpuIsa::kScalar, u, own + terms->inter + first, n, up);
+    swiglu_bf16_n(isa, gate, up, n, h);
+}
+
 void gate_up_units(CpuIsa isa, const Rg16Record& record, const ExpertScales& scales,
                    const canon::A4Block* const* x_gate, const canon::A4Block* const* x_up,
                    int ncols, int unit_begin, int unit_end, canon::A4Block* const* h_blocks,
-                   int prefetch_bytes) {
+                   int prefetch_bytes, const CpuExpertTerms* terms, std::uint16_t* const* h_out) {
     // No allocation on the miss path: one unit's sums fit on the stack.
     std::int64_t s_gate[32 * kMaxColumns];
     std::int64_t s_up[32 * kMaxColumns];
@@ -662,7 +676,14 @@ void gate_up_units(CpuIsa isa, const Rg16Record& record, const ExpertScales& sca
                 p[16 * c + i] = canon::a4_row_output(up_sums[static_cast<std::size_t>(2 * i + 1) * ncols + c], scales.alpha_up);
             }
         }
-        swiglu_bf16_n(isa, g, p, 16 * ncols, h);
+        if (terms == nullptr) {
+            swiglu_bf16_n(isa, g, p, 16 * ncols, h);
+        } else {
+            for (int c = 0; c < ncols; ++c) { swiglu_terms_n(isa, terms, c, 16 * u, g + 16 * c, p + 16 * c, 16, h + 16 * c); }
+        }
+        if (h_out != nullptr) {
+            for (int c = 0; c < ncols; ++c) { std::copy_n(h + 16 * c, 16, h_out[c] + 16 * u); }
+        }
         canon::A4Block hq[kMaxColumns];
         quantize_a4(isa, h, 16 * ncols, scales.input_down, hq);
         for (int c = 0; c < ncols; ++c) { h_blocks[c][u] = hq[c]; }

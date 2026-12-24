@@ -59,7 +59,7 @@ void ggml_row_sums(CpuIsa isa, QType format, const std::uint8_t* matrix, int row
 // bank's geometry: Flash-Next's for a GGUF bank, fp8_shape for a block-FP8 bank (fp8_expert.h).
 void ggml_gate_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const GgmlExpertFormat& format,
                   const CpuLimbSlice* const* x, const int* x_emax, int ncols, int i_begin, int i_end,
-                  std::uint16_t* const* h);
+                  std::uint16_t* const* h, const CpuExpertTerms* terms = nullptr);
 
 // Phase B for down rows [row_begin, row_end): writes y[col][row] in BF16.
 void ggml_down(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const GgmlExpertFormat& format,
@@ -96,7 +96,7 @@ void ggml_a8_encode_column(const std::uint16_t* v, int n, CpuA8Slice* out);
 
 // Phase A for intermediates [i_begin, i_end): gate and up rows, SwiGLU; writes h[col][i] in BF16.
 void ggml_a8_gate_up(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format, const CpuA8Slice* const* x,
-                     int ncols, int i_begin, int i_end, std::uint16_t* const* h);
+                     int ncols, int i_begin, int i_end, std::uint16_t* const* h, const CpuExpertTerms* terms = nullptr);
 
 // Phase B for down rows [row_begin, row_end) against h quantized by ggml_a8_encode_column: writes
 // y[col][row] in BF16.

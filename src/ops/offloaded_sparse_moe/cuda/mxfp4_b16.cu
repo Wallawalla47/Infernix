@@ -79,6 +79,7 @@ struct Args {
     const std::int32_t* tiles; // [count][2]: job, first column
     const std::int32_t* count;
     int top_k;
+    ExpertLoraHook lora; // MoeExpertSource::lora
 };
 
 // The pass's work tiles in job order. At most kMaxPassJobs jobs a pass, so two rounds of 256.
@@ -122,7 +123,7 @@ __device__ __forceinline__ unsigned scale_splat(unsigned s) {
     return ((min(s, static_cast<unsigned>(kMaxScale)) + 86U) << 7) * 0x00010001U;
 }
 
-template <bool Up, bool Tall, class S>
+template <bool Up, bool Tall, class S, bool kLora>
 __global__ void __launch_bounds__(S::kThreads, S::kPerSm) mxfp4_b16_kernel(const Args p) {
     static_assert(!Tall || (!Up && S::kRowGroups % tall::kGroups == 0));
     // A stage's weights arrive a row group at a time, or a band of eight.
@@ -299,8 +300,9 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) mxfp4_b16_kernel(const
                 for (int r = 0; r < 2; ++r) {
                     std::uint32_t y0 = output(acc[m][r][2 * half]), y1 = output(acc[m][r][2 * half + 1]);
                     if constexpr (Up) {
-                        y0 = __ldg(p.relu2 + y0);
-                        y1 = __ldg(p.relu2 + y1);
+                        const int slot = kLora ? d.entries[entry] : 0;
+                        y0 = expert_lora::table_activation<kLora>(p.lora, slot, row + 8 * r, static_cast<std::uint16_t>(y0), p.relu2);
+                        y1 = expert_lora::table_activation<kLora>(p.lora, slot, row + 8 * r + 1, static_cast<std::uint16_t>(y1), p.relu2);
                     }
                     *reinterpret_cast<std::uint32_t*>(out + row + 8 * r) = y0 | (y1 << 16);
                 }
@@ -309,10 +311,10 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) mxfp4_b16_kernel(const
     }
 }
 
-template <bool Up, bool Tall, class S>
+template <bool Up, bool Tall, class S, bool kLora = false>
 void launch(const Args& args, cudaStream_t stream) {
     constexpr int bytes = static_cast<int>(sizeof(typename S::Storage));
-    static constexpr auto kernel = mxfp4_b16_kernel<Up, Tall, S>;
+    static constexpr auto kernel = mxfp4_b16_kernel<Up, Tall, S, kLora>;
     static const bool configured = [] {
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -327,7 +329,7 @@ void launch(const Args& args, cudaStream_t stream) {
 
 template <class S>
 void run(const Args& args, bool raised, cudaStream_t stream) {
-    launch<true, false, S>(args, stream);
+    args.lora.present() ? launch<true, false, S, true>(args, stream) : launch<true, false, S>(args, stream);
     if (raised) { launch<false, true, S>(args, stream); }
     else { launch<false, false, S>(args, stream); }
 }
@@ -343,7 +345,7 @@ void launch_pass_mxfp4_b16(const bf16* x, const MoeDispatch& dispatch, const Moe
     plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, base, jobs, tile, layout.tiles, layout.pass_tiles);
     CUDA_CHECK(cudaGetLastError());
     const Args args{dispatch, job_records, x, reinterpret_cast<std::uint16_t*>(layout.h_rows),
-                    reinterpret_cast<std::uint16_t*>(outputs), source.ggml.relu2, layout.tiles, layout.pass_tiles, top_k};
+                    reinterpret_cast<std::uint16_t*>(outputs), source.ggml.relu2, layout.tiles, layout.pass_tiles, top_k, source.lora};
     if (tile == NarrowTile::kColumns) { run<NarrowTile>(args, source.ggml.tall_down, stream); }
     else { run<WideTile>(args, source.ggml.tall_down, stream); }
 }

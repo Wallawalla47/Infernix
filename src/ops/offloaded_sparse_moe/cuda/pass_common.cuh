@@ -17,6 +17,7 @@
 #include "ops/common/mbarrier.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/expert_lora/expert_lora.cuh"
 #include "ops/ggml/ggml_a8.h"
 #include "ops/ggml/ggml_a8_tile.cuh"
 #include "ops/ggml/ggml_dp4a.cuh"
@@ -55,6 +56,7 @@ namespace {
 
 using moe_pass::PassPart;
 using moe_pass::PassPhase;
+using moe_pass::with_expert_lora;
 
 namespace moe = offloaded_moe;
 namespace csf = offloaded_moe::csf;
@@ -274,7 +276,7 @@ __device__ __forceinline__ JobEntries job_entries(const MoeDispatch& dispatch, i
 // on each other). No record: nothing to compute (no such job, a CPU or wide job, or one of another pass).
 struct PassJob {
     const std::uint8_t* record = nullptr;
-    int first = 0, count = 0;
+    int expert = 0, first = 0, count = 0;
     float alpha_gate = 0.0F, alpha_up = 0.0F, alpha_down = 0.0F;
     const std::int32_t* table = nullptr;       // the entries, or null:
     std::uint64_t low = 0, high = 0;           // entries 0 to 3 and 4 to 7, 16 bits each
@@ -295,6 +297,7 @@ __device__ __forceinline__ PassJob pass_job(const Args& a, int job, uint4 (&line
         __syncthreads();
         const uint4 v0 = line[0], v1 = line[1], v2 = line[2];
         out.record     = reinterpret_cast<const std::uint8_t*>(static_cast<std::uint64_t>(v0.x) | static_cast<std::uint64_t>(v0.y) << 32);
+        out.expert     = static_cast<int>(v0.w);
         out.first      = static_cast<int>(v0.z & 0xFFFFU);
         out.count      = static_cast<int>(v0.z >> 16);
         out.low        = static_cast<std::uint64_t>(v1.x) | static_cast<std::uint64_t>(v1.y) << 32;
@@ -311,6 +314,7 @@ __device__ __forceinline__ PassJob pass_job(const Args& a, int job, uint4 (&line
     const moe::ExpertScales scales = a.source.scales[entries.expert];
     if (entries.whole && moe::wide_route(moe::route_count(dispatch, entries.expert), scales)) { return out; }
     out.record     = record;
+    out.expert     = entries.expert;
     out.first      = entries.first;
     out.count      = entries.count;
     out.table      = dispatch.entries;

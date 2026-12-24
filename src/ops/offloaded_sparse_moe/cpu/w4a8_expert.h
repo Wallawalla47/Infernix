@@ -44,7 +44,7 @@ void rg16_rows_a8(CpuIsa isa, const Rg16Matrix& matrix, int partials, int rg_beg
 // is units 2t and 2t + 1.
 void gate_up_units_a8(CpuIsa isa, const ExpertShape& shape, const Rg16Record& record, const ExpertScales& scales,
                       const CpuW4A8Slice* const* x, int ncols, int unit_begin, int unit_end, std::uint16_t* const* h,
-                      int prefetch_bytes = kDefaultPrefetchBytes);
+                      int prefetch_bytes = kDefaultPrefetchBytes, const CpuExpertTerms* terms = nullptr);
 
 // Phase B for down row groups [rg_begin, rg_end): `h[col]` is column col's h quantized (shape.intermediate / 32
 // slices); writes y[col][row] in BF16 for those rows.

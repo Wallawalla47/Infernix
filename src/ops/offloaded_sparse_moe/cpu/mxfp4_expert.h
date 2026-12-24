@@ -46,7 +46,8 @@ void mxfp8_round(const std::uint16_t* v, int n, std::uint16_t* out);
 // x_emax[col].
 void mxfp4_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const A16CpuBlock* const* x,
               const std::uint8_t* const* x_flags, const int* x_emax, int ncols, int rg_begin, int rg_end,
-              const std::uint16_t* relu2, std::uint16_t* const* h, int prefetch_bytes = kDefaultPrefetchBytes);
+              const std::uint16_t* relu2, std::uint16_t* const* h, int prefetch_bytes = kDefaultPrefetchBytes,
+              const CpuExpertTerms* terms = nullptr);
 
 // Down rows [16 rg_begin, 16 rg_end) of a record (rg_end <= H / 16): y[col][row] in BF16. `h[col]`: I / 16 encoded
 // blocks, flags h_flags[col] (either encoder's: without zero-quad bits every quad is summed), A16 exponent h_emax[col].

@@ -127,7 +127,7 @@ struct Nmma4GateUpLayout {
 template <class G>
 std::size_t gate_up_nmma4_shared_bytes(int columns) { return static_cast<std::size_t>(Nmma4GateUpLayout<G>::bytes(columns)); }
 
-template <class G>
+template <class G, bool kLora>
 __global__ void __launch_bounds__(kNmma4GuThreads, 1) gate_up_nmma4_kernel(Nmma4Args a, int columns) { // 1: see ggml_expert.cuh
     using S = Nmma4Shape<G>;
     using L = Nmma4GateUpLayout<G>;
@@ -242,7 +242,10 @@ __global__ void __launch_bounds__(kNmma4GuThreads, 1) gate_up_nmma4_kernel(Nmma4
             for (int i = 0; i < 4; ++i) {
                 const int c = 2 * t + (i & 1);
                 const int k = rg * 8 + g / 2 + (i < 2 ? 0 : 4); // rows g, g + 8: intermediates g / 2, g / 2 + 4
-                if (c < count) { sm.h[c][k] = canon::swiglu_bf16(y[i], up[i]); }
+                if (c < count) {
+                    sm.h[c][k] = expert_lora::swiglu<kLora>(a.source.lora, kLora ? dispatch.entries[first + c] : 0, static_cast<int>(blockIdx.x) * S::kCtaIntermediates + k,
+                                                            y[i], up[i]);
+                }
             }
         }
     }
@@ -361,7 +364,7 @@ void launch_prepare_a4_nmma(int max_jobs, const moe::wide::ExpertsWorkspace& lay
 // One pass of the tensor-core narrow kernels at geometry G (a4_shape): a gate/up CTA per kNmma4Warps row groups and a
 // down CTA per kNmma4Warps output row groups of each job. Flash-Next: 20 gate/up and 40 down CTAs a job; Qwen4-35B-A3B:
 // 16 and 32.
-template <class G>
+template <class G, bool kLora>
 void launch_expert_pass_a4_nmma_g(const bf16* x, int columns, const MoeDispatch& dispatch, const MoeExpertSource& source,
                                   int top_k, const std::uint8_t* const* job_records, const std::int32_t* flags, int base,
                                   int jobs, const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
@@ -391,7 +394,7 @@ void launch_expert_pass_a4_nmma_g(const bf16* x, int columns, const MoeDispatch&
                    cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                         cudaSharedmemCarveoutMaxShared) == cudaSuccess;
         };
-        return set(gate_up_nmma4_kernel<G>, gate_up_nmma4_shared_bytes<G>(moe::kMaxColumns)) &&
+        return set(gate_up_nmma4_kernel<G, kLora>, gate_up_nmma4_shared_bytes<G>(moe::kMaxColumns)) &&
                set(down_nmma4_kernel<G>, nmma4_down_shared_bytes<G>(moe::kMaxColumns));
     }();
     if (!configured) { throw std::runtime_error("offloaded_sparse_moe: the A4 tensor-core kernels' shared memory"); }
@@ -407,7 +410,7 @@ void launch_expert_pass_a4_nmma_g(const bf16* x, int columns, const MoeDispatch&
         // With the encode, a programmatic dependent of it: the CTAs fill their rings before their PDL wait.
         CUDA_CHECK(pdl::launch_with(encoded ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized,
                                     {dim3(S::kGateUpCtas, jobs), dim3(kNmma4GuThreads), gate_up_nmma4_shared_bytes<G>(call_columns), stream},
-                                    gate_up_nmma4_kernel<G>, args, call_columns));
+                                    gate_up_nmma4_kernel<G, kLora>, args, call_columns));
         check_launch("A4 tensor-core gate/up");
     }
     if (part == PassPart::GateUp) { return; }
@@ -435,7 +438,8 @@ void launch_expert_pass_a4_nmma(const bf16* x, int columns, const MoeDispatch& d
         return;
     }
     moe::with_nmma_geometry(source.shape, [&]<class G>() { // a4_shape (a4_nmma_call)
-        launch_expert_pass_a4_nmma_g<G>(x, columns, dispatch, source, top_k, job_records, flags, base, jobs, layout,
-                                        outputs, stream, phase, part);
+        with_expert_lora(source, [&]<bool kLora>() {
+            launch_expert_pass_a4_nmma_g<G, kLora>(x, columns, dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream, phase, part);
+        });
     });
 }

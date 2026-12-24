@@ -32,6 +32,8 @@ inline constexpr int kMaxLandingSlots   = 32;  // landing frames of one call (Mo
 inline constexpr int kMessageColumns       = 32;
 inline constexpr int kMessageBuffers       = 2;
 inline constexpr std::uint32_t kMissingWord = 0xFFFFFFFFU;
+// Beside a job column's x index (MissRequest::column): the column takes the layer's low-rank expert terms.
+inline constexpr std::int32_t kAdaptedColumn = 1 << 30;
 
 #if defined(__CUDACC__)
 #define INFERNIX_MISS_HD __host__ __device__
@@ -65,7 +67,7 @@ struct alignas(64) MissRequest {
     std::uint64_t record[kMaxCpuJobs];
     std::int32_t expert[kMaxCpuJobs];
     std::int32_t ncols[kMaxCpuJobs];
-    std::int32_t column[kMaxCpuJobs][kMaxCpuColumns]; // x column of each of the job's columns
+    std::int32_t column[kMaxCpuJobs][kMaxCpuColumns]; // x column of each of the job's columns, with kAdaptedColumn
 };
 
 } // namespace infernix::ops::offloaded_moe

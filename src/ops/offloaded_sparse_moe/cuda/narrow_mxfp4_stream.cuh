@@ -118,7 +118,7 @@ struct Held {
     }
 };
 
-template <bool Notify>
+template <bool Notify, bool kLora>
 __global__ void __launch_bounds__(kBlockThreads, kBlocksPerSm) up_kernel(Mxfp4Args a, int jobs, int columns, bool early) {
     extern __shared__ __align__(16) unsigned char shared_bytes[];
     auto& sm              = *reinterpret_cast<Shared*>(shared_bytes);
@@ -224,6 +224,13 @@ __global__ void __launch_bounds__(kBlockThreads, kBlocksPerSm) up_kernel(Mxfp4Ar
             held.stored  = static_cast<std::uint32_t>(16 * job.count);
         }
         const auto hold = [&](int r, int j, const exact::I128& sum) {
+            if constexpr (kLora) {
+                if (2 * q + j < job.count) {
+                    held.value[j][r] = expert_lora::table_activation<true>(a.source.lora, a.dispatch.entries[job.first + 2 * q + j], 16 * group + i + 8 * r,
+                                                                           mxfp4::output_bf16(sum, rows[r].least, emax[j]), a.source.ggml.relu2);
+                }
+                return;
+            }
             const std::uint16_t* from = a.source.ggml.relu2 + mxfp4::output_bf16(sum, rows[r].least, emax[j]);
             asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(held.value[j][r]) : "l"(from));
         };
@@ -260,10 +267,13 @@ void launch(const Mxfp4Args& args, int jobs, int columns, cudaStream_t stream) {
     // Resident: a forked call, whose staged pass depends on the front kernel's end and joins this pass before anything else of the
     // call runs, so that kernel is over before the next call's front uses its memory again.
     const bool early  = args.phase == PassPhase::Resident && args.dispatch.lines_ready != nullptr;
-    const auto kernel = args.job_wait != 0 ? up_kernel<true> : up_kernel<false>;
-    CUDA_CHECK(pdl::launch_with(early ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized,
-                                {dim3(std::min(kBlocksPerSm * sms, jobs * kTiles)), dim3(kBlockThreads), sizeof(Shared) + columns * kXStride, stream},
-                                kernel, args, jobs, columns, early));
+    if (early && args.source.lora.terms != nullptr) { throw std::logic_error("MXFP4 up stream: the expert terms follow the route, so no pass starts beside it"); }
+    with_expert_lora(args.source, [&]<bool kLora>() {
+        const auto kernel = args.job_wait != 0 ? up_kernel<true, kLora> : up_kernel<false, kLora>;
+        CUDA_CHECK(pdl::launch_with(early ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized,
+                                    {dim3(std::min(kBlocksPerSm * sms, jobs * kTiles)), dim3(kBlockThreads), sizeof(Shared) + columns * kXStride, stream},
+                                    kernel, args, jobs, columns, early));
+    });
     check_launch("MXFP4 up stream");
 }
 

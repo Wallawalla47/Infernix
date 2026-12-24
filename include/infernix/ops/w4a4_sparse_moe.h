@@ -17,6 +17,8 @@
 // a column's outputs never depend on the call's other columns (decode and verify columns agree bit for bit). The
 // routed outputs are BF16 [entries][H], entry t * top_k + j; the caller combines a column's top_k outputs.
 
+#include "infernix/ops/expert_lora.h"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -124,7 +126,17 @@ struct Workspace {
     // [2][65,536] FP32: the softcapped SwiGLU's two factors of every BF16 input (gate: softcap(g) sigmoid(g), up: softcap(u)) for the
     // model's caps, written once by moe_fill_swiglu_tables (the prompt gate/up epilogues read them: the bits of swiglu_fast; a call before it throws).
     float* swiglu                     = nullptr;
+    // A call's low-rank expert terms (--lora on the routed experts), which the caller sets for that call: `terms` (expert_lora_gate_up's, of this workspace's
+    // routing) join the gate and up outputs before the SwiGLU; `h` where moe_h_by_entry is false. The caller adds the down rows' terms to the outputs from the
+    // call's h, which holds the routing weight as the experts' down projection reads it (expert_lora_down). moe_single takes no gate or up terms.
+    ExpertLoraHook lora{};
 };
+
+// Whether a call leaves its experts' h in Workspace::h by entry ([entry][I]): every route but the 16-bit prompt GEMMs, which keep it in dispatch order and
+// write ExpertLoraHook::h by entry instead. `prompt`: moe_experts_prompt.
+[[nodiscard]] constexpr bool moe_h_by_entry(ExpertFormat format, ExpertActivation activation, bool prompt) noexcept {
+    return !prompt || !(activation == ExpertActivation::A16 || (activation == ExpertActivation::A4R3 && format == ExpertFormat::Mxfp8));
+}
 
 // The prompt route's plane rows (NVFP4 layers, H = 2304, I = 1152): codes then E4M3 scales, 16-byte strides.
 inline constexpr std::int32_t kPromptXRowBytes = 2304 / 2 + 2304 / 16;     // 1,296

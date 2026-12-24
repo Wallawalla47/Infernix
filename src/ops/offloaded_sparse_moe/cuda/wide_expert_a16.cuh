@@ -310,9 +310,9 @@ __global__ __launch_bounds__(ScheduleA16::kThreads, ScheduleA16::kMinBlocksPerSm
 // The gate and up outputs of each column (canonical, with its x exponent), SwiGLU into the entry's
 // BF16 h row: rows 2i and 2i + 1 of the matrix are gate_i and up_i, in the same thread (a16_tile_row).
 // `token` maps an entry to its token (the x exponent's index).
-template <class G, class Token>
+template <class G, bool kLora, class Token>
 __device__ __forceinline__ void gate_up_a16_finish(SumsA16& sums, const TileContext& ctx, const ExpertScales* scales,
-                                                   const std::int32_t* x_emax, std::uint8_t* h_rows, Token token) {
+                                                   const std::int32_t* x_emax, std::uint8_t* h_rows, const ExpertLoraHook& lora, const std::int32_t* entries, Token token) {
     using S               = ScheduleA16;
     const ExpertScales sc = scales[ctx.expert];
 #pragma unroll
@@ -328,28 +328,30 @@ __device__ __forceinline__ void gate_up_a16_finish(SumsA16& sums, const TileCont
             for (int r = 0; r < S::kMmaRows; ++r) {
                 const std::uint16_t gate = canon::a16_row_output(sums[m][r][2 * half], emax, sc.alpha_gate);
                 const std::uint16_t up   = canon::a16_row_output(sums[m][r][2 * half + 1], emax, sc.alpha_up);
-                h[(ctx.row_block * S::kBlockRows + a16_tile_row(ctx.warp_n, r, ctx.tig)) / 2] = canon::swiglu_bf16(gate, up);
+                const int k = (ctx.row_block * S::kBlockRows + a16_tile_row(ctx.warp_n, r, ctx.tig)) / 2;
+                h[k]        = expert_lora::swiglu<kLora>(lora, kLora ? entries[entry] : 0, k, gate, up);
             }
         }
     }
 }
 
 // Routed entries only: entry e is token e / top_k.
-template <class G>
+template <class G, bool kLora = false>
 struct GateUpEpilogueA16 {
     const ExpertScales* scales;
     const std::int32_t* entries;
     const std::int32_t* x_emax; // per token
     std::uint8_t* h_rows;
     int top_k;
+    ExpertLoraHook lora{}; // with kLora
 
     __device__ __forceinline__ void operator()(SumsA16& sums, const TileContext& ctx) const {
-        gate_up_a16_finish<G>(sums, ctx, scales, x_emax, h_rows, [this](int entry) { return entries[entry] / top_k; });
+        gate_up_a16_finish<G, kLora>(sums, ctx, scales, x_emax, h_rows, lora, entries, [this](int entry) { return entries[entry] / top_k; });
     }
 };
 
 // With shared-expert jobs in the call (MoeDispatch::shared_first): entry_column.
-template <class G>
+template <class G, bool kLora = false>
 struct SharedGateUpEpilogueA16 {
     const ExpertScales* scales;
     const std::int32_t* entries;
@@ -357,9 +359,10 @@ struct SharedGateUpEpilogueA16 {
     std::uint8_t* h_rows;
     int top_k;
     int shared_first;
+    ExpertLoraHook lora{}; // with kLora
 
     __device__ __forceinline__ void operator()(SumsA16& sums, const TileContext& ctx) const {
-        gate_up_a16_finish<G>(sums, ctx, scales, x_emax, h_rows,
+        gate_up_a16_finish<G, kLora>(sums, ctx, scales, x_emax, h_rows, lora, entries,
                               [this](int entry) { return entry_column(entries[entry], top_k, shared_first); });
     }
 };

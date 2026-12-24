@@ -885,7 +885,8 @@ void ExpertOffload::create_cpu_service() {
                           .record_stride = bank->planes.record_stride,
                           .csf           = bank->planes.records != nullptr ? bank->csf.host : nullptr,
                           .scales        = bank->scales.data(),
-                          .ggml          = ggml_format(*bank)});
+                          .ggml          = ggml_format(*bank),
+                          .lora          = bank->lora});
     }
     const ExpertBank& front = *setup_.banks.front();
     cpu_service_ = std::make_unique<moe::CpuMissService>(

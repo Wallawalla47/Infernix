@@ -35,6 +35,7 @@ constexpr int kNarrowMaxColumns = 2 * kColumns;
 constexpr int kMaxSegments = 4;
 constexpr int kMaxK        = 3072;
 constexpr int kMaxLaneChunks = kMaxK / 8 / 32; // 8-element chunks one lane reads per row
+constexpr int kMaxStaged     = kColumns * kMaxK * static_cast<int>(sizeof(bf16)); // above the 32 KiB a kernel may use without asking
 
 struct Segments {
     const bf16* data[kMaxSegments];
@@ -695,6 +696,8 @@ void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Te
     const std::size_t staged = static_cast<std::size_t>(std::min(kColumns, columns)) * k * sizeof(bf16);
     constexpr int threads = 128, rows_per_cta = threads / 32;
     detail::with_lora_term(&lora, 0, [&](auto term) {
+        static const bool configured = cudaFuncSetAttribute(projection_kernel<threads, 1, decltype(term)>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxStaged) == cudaSuccess;
+        require(configured, "the kernel's shared memory could not be configured");
         CUDA_CHECK(pdl::launch_consumer({dim3((rows + rows_per_cta - 1) / rows_per_cta, (columns + kColumns - 1) / kColumns),
                                          dim3(threads), staged, stream},
                                         projection_kernel<threads, 1, decltype(term)>, static_cast<const bf16*>(x.data),
@@ -748,11 +751,15 @@ void detail::projection_fp32_route(const Tensor& x, std::span<const Tensor* cons
             static_cast<const bf16*>(x.data), k, columns, segments, static_cast<float*>(out.data), 0);
     } else if (columns <= kNarrowMaxColumns) {
         constexpr int threads = 128, rows_per_warp = 1, rows_per_cta = threads / 32 * rows_per_warp;
+        static const bool configured = cudaFuncSetAttribute(projection_kernel<threads, rows_per_warp>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxStaged) == cudaSuccess;
+        require(configured, "the kernel's shared memory could not be configured");
         CUDA_CHECK(pdl::launch_consumer({dim3((rows + rows_per_cta - 1) / rows_per_cta, column_groups.y), dim3(threads),
                                          staged, stream},
                                         projection_kernel<threads, rows_per_warp>, static_cast<const bf16*>(x.data), k,
                                         columns, segments, static_cast<float*>(out.data), detail::LoraNone{}));
     } else {
+        static const bool configured = cudaFuncSetAttribute(projection_kernel<kThreads, kRowsPerWarp>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxStaged) == cudaSuccess;
+        require(configured, "the kernel's shared memory could not be configured");
         CUDA_CHECK(pdl::launch_consumer({dim3((rows + kRowsPerCta - 1) / kRowsPerCta, column_groups.y), dim3(kThreads),
                                          staged, stream},
                                         projection_kernel<kThreads, kRowsPerWarp>, static_cast<const bf16*>(x.data), k,

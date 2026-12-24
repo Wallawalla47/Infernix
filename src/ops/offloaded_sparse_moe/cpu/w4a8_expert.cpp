@@ -378,7 +378,7 @@ void rg16_rows_a8(CpuIsa isa, const Rg16Matrix& matrix, int partials, int rg_beg
 
 void gate_up_units_a8(CpuIsa isa, const ExpertShape& shape, const Rg16Record& record, const ExpertScales& scales,
                       const CpuW4A8Slice* const* x, int ncols, int unit_begin, int unit_end, std::uint16_t* const* h,
-                      int prefetch_bytes) {
+                      int prefetch_bytes, const CpuExpertTerms* terms) {
     float p0[32 * kMaxColumns]; // one unit's rows: no allocation on the miss path
     for (int u = unit_begin; u < unit_end; ++u) {
         // Unit u is row groups 2u, 2u+1: rows 32u..32u+31, gate_i at even rows, up_i at odd rows.
@@ -390,7 +390,7 @@ void gate_up_units_a8(CpuIsa isa, const ExpertShape& shape, const Rg16Record& re
                 g[i] = nvfp4_a8::row_output(p0[static_cast<std::size_t>(2 * i) * ncols + c], scales.alpha_gate);
                 p[i] = nvfp4_a8::row_output(p0[static_cast<std::size_t>(2 * i + 1) * ncols + c], scales.alpha_up);
             }
-            swiglu_bf16_n(isa, g, p, 16, &h[c][16 * u]);
+            swiglu_terms_n(isa, terms, c, 16 * u, g, p, 16, &h[c][16 * u]);
         }
     }
 }

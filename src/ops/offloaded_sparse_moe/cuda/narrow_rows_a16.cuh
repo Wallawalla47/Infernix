@@ -168,7 +168,7 @@ struct RowsGateUpShared {
 
 // One CTA per (gate/up row group, job): gate rows even, up rows odd, so it gives h elements 8 g .. 8 g + 7 of each of
 // the job's columns.
-template <class G, int MinCtas>
+template <class G, int MinCtas, bool kLora>
 __global__ void __launch_bounds__(kThreads, MinCtas) gate_up_rows_kernel(RowsArgs a) {
     __shared__ RowsGateUpShared<G> sm;
     // The down pass (a programmatic dependent in captured graphs) may launch and load its weights now: it reads h only
@@ -210,7 +210,7 @@ __global__ void __launch_bounds__(kThreads, MinCtas) gate_up_rows_kernel(RowsArg
         if (threadIdx.x < 8) {
             const int k = static_cast<int>(threadIdx.x);
             a.h_rows[static_cast<std::size_t>(first + c) * moe::wide::A16Planes<G>::kHRowElements + 8 * g + k] =
-                canon::swiglu_bf16(sm.y[2 * k], sm.y[2 * k + 1]);
+                expert_lora::swiglu<kLora>(a.source.lora, kLora ? work.entry(c) : 0, 8 * g + k, sm.y[2 * k], sm.y[2 * k + 1]);
             // Counted for the job's down CTAs: fire-and-forget, the release orders this thread's h store before it.
             // Eight per column and row group, one per element, so every store is covered without a barrier.
             asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(a.job_counts + job) : "memory");
@@ -365,9 +365,10 @@ void launch_expert_pass_a16_rows(int columns, const MoeDispatch& dispatch, const
         args.job_wait = part != PassPart::Down ? 1 : 0;
         constexpr int kMinCtas = RowsShape<G>::kMinCtas;
         if (part != PassPart::Down) {
-            CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
-                                        {dim3(G::kGateUpRowGroups, jobs), dim3(kThreads), 0, stream},
-                                        gate_up_rows_kernel<G, kMinCtas>, args));
+            with_expert_lora(source, [&]<bool kLora>() {
+                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, {dim3(G::kGateUpRowGroups, jobs), dim3(kThreads), 0, stream},
+                                            gate_up_rows_kernel<G, RowsShape<G>::kMinCtas, kLora>, args));
+            });
             check_launch("A16 rows gate/up");
         }
         if (part == PassPart::GateUp) { return; }

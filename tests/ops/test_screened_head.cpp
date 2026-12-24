@@ -37,6 +37,7 @@
 #include <iostream>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -521,6 +522,49 @@ std::vector<float> run_logits(const LogitsHead& head, const Tensor& x, const inf
     return out.host();
 }
 
+// An adapter's addend to every logit (`terms`). A listed row holds the exact head's logit plus its term, any other row its screen score plus its own, and the best
+// row by exact logits is found: also one that only its term lifts, which the screen alone would never list.
+void check_terms(const LogitsHead& head, const std::vector<std::uint16_t>& xbits, std::int32_t T, const infernix::ops::ScreenedHeadPolicy& policy, WorkspaceArena& work) {
+    DeviceArray<std::uint16_t> dx(std::vector<std::uint16_t>(xbits.begin(), xbits.begin() + static_cast<std::ptrdiff_t>(K) * T));
+    const Tensor x(dx.p, DType::BF16, {K, T});
+    const auto plain = run_logits(head, x, policy, work), exact = head.exact(x);
+    const std::size_t R = static_cast<std::size_t>(head.rows);
+    std::mt19937 rng(static_cast<unsigned>(R) + T);
+    std::normal_distribution<float> normal(0.0F, 1.5F);
+    std::vector<float> addend(R * T);
+    for (float& v : addend) { v = normal(rng); }
+    for (const bool lift : {false, true}) {
+        if (lift) {
+            for (std::int32_t t = 0; t < T; ++t) { addend[t * R + (7919U * (t + 1)) % head.valid] = 90.0F; }
+        }
+        DeviceArray<float> da(addend), out(R * T);
+        const Tensor terms(da.p, DType::FP32, {head.rows, T});
+        Tensor logits(out.p, DType::FP32, {head.rows, T});
+        infernix::ops::screened_head_logits(x, head.bf16_rows ? head.bf16_tensor : Tensor{}, head.bf16_rows ? Weight{} : head.q8_weight, head.screen_weight, head.valid, policy, logits,
+                                            work, nullptr, nullptr, &terms);
+        cuda(cudaDeviceSynchronize(), "screened_head_logits with terms");
+        const auto got = out.host();
+        std::vector<float> want(R * T);
+        for (std::size_t i = 0; i < want.size(); ++i) { want[i] = exact[i] + addend[i]; }
+        long unexplained = 0, missed = 0;
+        for (std::int32_t t = 0; t < T; ++t) {
+            long listed = 0;
+            for (std::size_t i = t * R; i < (t + 1) * R; ++i) {
+                const float scored = plain[i] + addend[i];
+                const bool own     = std::memcmp(&got[i], &want[i], 4) == 0;
+                listed += own;
+                // A row that the call without terms listed shows no screen score here: at most `rescored` a column.
+                unexplained += !own && std::memcmp(&got[i], &scored, 4) != 0;
+            }
+            const std::int32_t best = top_rows(want, R, t, head.valid, 1)[0], found = top_rows(got, R, t, head.valid, 1)[0];
+            missed += best != found || std::memcmp(&got[t * R + best], &want[t * R + best], 4) != 0;
+            check(listed >= 1 && (!lift || best == static_cast<std::int32_t>((7919U * (t + 1)) % head.valid)), head.label + ": the terms' listed rows are the exact logits plus theirs");
+        }
+        check(unexplained <= static_cast<long>(policy.rescored) * T, head.label + ": every row takes its term (" + std::to_string(unexplained) + " do not)");
+        check(missed <= (lift ? 0 : 1), head.label + ": the adapted argmax is the full head's (" + std::to_string(missed) + " of " + std::to_string(T) + " columns differ)");
+    }
+}
+
 // Checks one call of the logits form on columns `columns` (all columns' argmax; the selection and every
 // row's screen bound on `full` columns, sampled rows elsewhere).
 void check_logits_call(const LogitsHead& head, const std::vector<std::uint16_t>& xbits, std::int32_t T,
@@ -708,6 +752,7 @@ void logits_case(LogitsHead& head, std::uint64_t seed) {
                           T >= 8 ? std::vector<std::int32_t>{0, T - 1} : std::vector<std::int32_t>{0}, differs);
     }
     check_logits_call(head, flat, 16, policy, work, head.label + " flat T=16", {0}, flat_differs);
+    for (const std::int32_t T : {1, 7, 16}) { check_terms(head, columns, T, policy, work); }
     // The rows form at the DSpine2 drafter's pass-1 policy (64 ranks of at most 128 rows) and at one rank.
     const infernix::ops::ScreenedHeadPolicy pass_one{.margin = 5.0F, .rescored = 128};
     check_rows_call(head, columns, 7, 64, pass_one, work, head.label + " rows ranks=64 T=7");

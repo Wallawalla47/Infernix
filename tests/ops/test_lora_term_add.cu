@@ -16,6 +16,8 @@
 // score, the mixer outputs and the shared down (2048 rows).
 
 #include "infernix/ops/lora_term_add.h"
+
+#include "core/device.h"
 #include "ops/common/canonical_math.h"
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
@@ -147,7 +149,7 @@ void free_target(Target& t) {
 // One launch over `shapes` (one output type a launch). With `u_stride`, target i reads U's rows from u_offsets[i] of a
 // stack of u_stride rows a column (a Qwen4 site's lora_shrink output).
 void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t seed, int u_stride = 0,
-              const std::vector<int>& u_offsets = {}, bool gated = false) {
+              const std::vector<int>& u_offsets = {}, bool gated = false, int width = 1) {
     std::mt19937 gen(seed);
     const bool fp32 = shapes.front().fp32;
     std::vector<Target> targets;
@@ -162,16 +164,17 @@ void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t s
         reset_y(t);
         a.targets[a.count++] = op_target(t, 0);
     }
-    std::vector<int> slots(T);
+    std::vector<int> slots(T / width); // a lane's columns stand together
     std::vector<std::uint8_t> enabled{0, 1};
     if (gated) {
-        for (int c = 0; c < T; ++c) { slots[c] = 1 - c % 3; }
-        auto* map = dalloc<int>(T);
+        for (int c = 0; c < T / width; ++c) { slots[c] = 1 - c % 3; }
+        auto* map = dalloc<int>(T / width);
         auto* flags = dalloc<std::uint8_t>(2);
         up(map, slots);
         up(flags, enabled);
         a.slots = map;
         a.enabled = flags;
+        a.width = width;
     }
     ops::lora_term_add(a, nullptr);
     cuda_check(cudaDeviceSynchronize(), "lora_term_add");
@@ -192,7 +195,7 @@ void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t s
                 const double before  = fp32 ? static_cast<double>(t.y32[at]) : bf16_value(t.y16[at]);
                 const double after   = fp32 ? static_cast<double>(got32[i][at]) : bf16_value(got16[i][at]);
                 const int n          = e - s.first;
-                if (n < 0 || n >= s.rows || (gated && slots[c] != 1)) { // outside the target or disabled
+                if (n < 0 || n >= s.rows || (gated && slots[c / width] != 1)) { // outside the target or disabled
                     if (std::memcmp(&before, &after, sizeof(double)) != 0) {
                         fail("a row outside the target changed", rank, T, static_cast<int>(i), e, c);
                     }
@@ -226,7 +229,7 @@ void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t s
         one.rank     = rank;
         one.fp32_out = fp32;
         for (const Target& t : targets) { one.targets[one.count++] = op_target(t, c); }
-        if (!gated || slots[c] == 1) { ops::lora_term_add(one, nullptr); }
+        if (!gated || slots[c / width] == 1) { ops::lora_term_add(one, nullptr); }
         cuda_check(cudaDeviceSynchronize(), "lora_term_add column");
         for (std::size_t i = 0; i < targets.size(); ++i) {
             const Shape& s = targets[i].shape;
@@ -247,6 +250,30 @@ void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t s
 }
 
 // B = 0: y's bits exactly, in every output form.
+void alone_case(const Shape& shape, int rank, int T, std::uint32_t seed) {
+    std::mt19937 gen(seed);
+    Target t = make_target(shape, rank, T, gen, false);
+    ops::LoraTermArgs a;
+    a.columns = T, a.rank = rank, a.fp32_out = true, a.count = 1;
+    a.targets[0] = op_target(t, 0);
+    std::vector<float> terms[2];
+    for (const bool alone : {false, true}) { // on zeros, then over what must not be read
+        up(t.dy32, std::vector<float>(t.y32.size(), alone ? std::nanf("") : 0.0F));
+        a.alone = alone;
+        ops::lora_term_add(a, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        terms[alone].resize(t.y32.size());
+        CUDA_CHECK(cudaMemcpy(terms[alone].data(), t.dy32, t.y32.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    for (int c = 0; c < T; ++c) {
+        for (int n = 0; n < shape.rows; ++n) {
+            const std::size_t at = static_cast<std::size_t>(c) * shape.stride + shape.first + n;
+            if (std::memcmp(&terms[0][at], &terms[1][at], 4) != 0) { fail("the term alone differs from the term added to zero", rank, T, 0, n, c); }
+        }
+    }
+    free_target(t);
+}
+
 void zero_b_case(const Shape& shape, int rank, int T, std::uint32_t seed) {
     std::mt19937 gen(seed);
     Target t = make_target(shape, rank, T, gen, true);
@@ -287,6 +314,8 @@ INFERNIX_OP_TEST(lora_term_add) {
         for (const int T : {1, 8, 100}) {
             run_case(wo, rank, T, seed++);
             run_case(wo, rank, T, seed++, 0, {}, true);
+            if (T % 2 == 0) { run_case(wo, rank, T, seed++, 0, {}, true, 2); }
+            if (T % 5 == 0) { run_case(wo, rank, T, seed++, 0, {}, true, 5); }
             run_case(downs, rank, T, seed++);
             run_case(gate_fg, rank, T, seed++);
         }
@@ -294,6 +323,9 @@ INFERNIX_OP_TEST(lora_term_add) {
     }
     for (const Shape& s : {k2[0], k2[3], gate_fg[1]}) {
         for (const int T : {1, 16}) { zero_b_case(s, 64, T, seed++); }
+    }
+    for (const int rank : {16, 128}) {
+        for (const int T : {1, 8, 16}) { alone_case({"head", 4100, 4112, 0, true}, rank, T, seed++); }
     }
     // Every other k-step count: each has its own compiled instances, narrow and wide, BF16 and FP32.
     for (const int rank : {32, 48, 80, 96, 112}) {

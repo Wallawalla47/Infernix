@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "core/tensor.h"
 #include "infernix/ops/linear.h"
+#include "infernix/ops/moe_lora.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,10 @@ struct SparseMoeWeights {
     // width or other tokens (T=1 the decode route, wider calls the small-T route in slices of at
     // most 46 tokens whose router reduces each token as decode does; never the prefill route).
     LinearPolicy policy = LinearPolicy::A16Only;
+    // --lora: the router's rows and the shared score's take their terms on the FP32 scores, before the selection; an expert's gate and up rows theirs before
+    // SiLU(gate) up, its down rows theirs before the routing weight, all on the FP32 sums (the grouped route rounds an expert's output to BF16 first, as it
+    // does without one). A term is the adapter's product with U = A x rounded to BF16. Nothing without an adapter, whose kernels stay as they are.
+    MoeLoraTerms lora{};
 };
 
 enum class SparseMoeEpilogue : std::uint8_t {
@@ -62,6 +67,9 @@ struct SparseMoeHints {
                                                               LinearPolicy policy,
                                                               std::int32_t min_tokens,
                                                               std::int32_t max_tokens);
+
+/// The same query for these weights, with their adapter's planes.
+[[nodiscard]] std::size_t sparse_moe_workspace_capacity_bytes(const SparseMoeWeights& weights, std::int32_t min_tokens, std::int32_t max_tokens);
 
 /**
  * Closed sparse-MoE Op for the exact future 35B-A3B geometry.

@@ -446,8 +446,207 @@ struct CodecProfile {
     bool verify_graph_replay;
 };
 
+// An adapter on every part of the mixture, or on some: its factors in the Op's layouts, and what they add to each matrix. The values are represented BF16.
+struct MoeAdapter {
+    enum Parts : unsigned { kRouter = 1, kSharedGateUp = 2, kSharedDown = 4, kGateUp = 8, kDown = 16, kDownShared = 32, kAll = 31 };
+    static constexpr int kRank = 16; // the padded rank of the projections' terms
+    static constexpr int kInRank = 5, kDownRank = 3; // the routed experts': gate's ranks 0-2, up's 3-4 of one A
+    unsigned parts;
+
+    // values[i] of a factor: a positive mean, so that the products do not cancel.
+    static std::vector<float> factor(std::size_t n, std::uint32_t seed, float size) {
+        std::vector<float> out(n);
+        for (std::size_t i = 0; i < n; ++i) { out[i] = size * (0.6F + 0.1F * static_cast<float>((i * 7 + i / 13 + seed) % 9)); }
+        round_to_bf16(out);
+        return out;
+    }
+    static std::vector<float> zeros(std::size_t n) { return std::vector<float>(n, 0.0F); }
+
+    std::vector<float> input_a, routing_b, gate_up_b, product_a, down_b;           // [rows, K], [parent rows, rank]
+    std::vector<float> in_a, gate_b, up_b, expert_down_a, expert_down_b;           // [experts, rank, width]
+    std::unique_ptr<DeviceBuffer> d_input_a, d_routing_b, d_gate_up_b, d_product_a, d_down_b, d_in_a, d_gate_b, d_up_b, d_expert_down_a, d_expert_down_b;
+    static constexpr float kScale = 0.5F;
+
+    explicit MoeAdapter(unsigned which) : parts(which) {
+        const auto up = [](const std::vector<float>& v) { return std::make_unique<DeviceBuffer>(to_device(bf16_bits(v))); };
+        if (parts & (kRouter | kSharedGateUp)) {
+            input_a = factor(std::size_t{4} * kRank * kHidden, 3, 0.02F); // the router's U, the score's, the gate's, the up's
+            d_input_a = up(input_a);
+        }
+        if (parts & kRouter) {
+            routing_b = factor(std::size_t{272} * kRank, 5, 0.004F);
+            std::copy_n(routing_b.begin() + 254 * kRank, kRank, routing_b.begin() + 255 * kRank); // the boundary tie of the second pattern stays one
+            std::fill(routing_b.begin() + 257 * kRank, routing_b.end(), 0.0F);
+            d_routing_b = up(routing_b);
+        }
+        if (parts & kSharedGateUp) { gate_up_b = factor(std::size_t{kSharedGateRows} * kRank, 7, 0.01F), d_gate_up_b = up(gate_up_b); }
+        if (parts & kSharedDown) {
+            product_a = factor(std::size_t{kRank} * kIntermediate, 9, 0.02F), down_b = factor(std::size_t{kHidden} * kRank, 11, 0.01F);
+            d_product_a = up(product_a), d_down_b = up(down_b);
+        }
+        if (parts & kGateUp) {
+            in_a = factor(std::size_t{kExperts} * kInRank * kHidden, 13, 0.02F);
+            gate_b = factor(std::size_t{kExperts} * 3 * kIntermediate, 15, 0.02F), up_b = factor(std::size_t{kExperts} * 2 * kIntermediate, 17, 0.02F);
+            d_in_a = up(in_a), d_gate_b = up(gate_b), d_up_b = up(up_b);
+        }
+        if (parts & (kDown | kDownShared)) { // kDownShared: one direction out for every expert, as an ablation's
+            expert_down_a = factor(std::size_t{kExperts} * kDownRank * kIntermediate, 19, 0.02F);
+            expert_down_b = factor((parts & kDownShared ? 1 : std::size_t{kExperts}) * kDownRank * kHidden, 21, 0.02F);
+            d_expert_down_a = up(expert_down_a), d_expert_down_b = up(expert_down_b);
+        }
+    }
+
+    [[nodiscard]] ops::MoeLoraTerms terms(const ops::LoraLaneMask& lanes) const {
+        ops::MoeLoraTerms t;
+        t.lanes = lanes;
+        if (d_input_a) { t.input = {d_input_a->p, 4 * kRank, kHidden, lanes}; }
+        if (d_routing_b) {
+            t.routing.b = d_routing_b->p, t.routing.rank = kRank, t.routing.segments = 2;
+            t.routing.segment[0] = {kExperts, 0, kScale}, t.routing.segment[1] = {kExperts + 1, kRank, 2 * kScale};
+        }
+        if (d_gate_up_b) {
+            t.gate_up.b = d_gate_up_b->p, t.gate_up.rank = kRank, t.gate_up.segments = 2;
+            t.gate_up.segment[0] = {kIntermediate, 2 * kRank, kScale}, t.gate_up.segment[1] = {2 * kIntermediate, 3 * kRank, kScale};
+        }
+        if (d_product_a) {
+            t.product = {d_product_a->p, kRank, kIntermediate, lanes};
+            t.down.b = d_down_b->p, t.down.rank = kRank, t.down.segments = 1;
+            t.down.segment[0] = {kHidden, 0, kScale};
+        }
+        const auto bits = [](const std::unique_ptr<DeviceBuffer>& b) { return b ? static_cast<const std::uint16_t*>(b->p) : nullptr; };
+        if (d_in_a) {
+            t.experts.in_a = bits(d_in_a), t.experts.in_rank = kInRank;
+            t.experts.gate = {bits(d_gate_b), 0, 3, false}, t.experts.up = {bits(d_up_b), 3, 2, false};
+        }
+        if (d_expert_down_a) {
+            t.experts.down_a = bits(d_expert_down_a), t.experts.down_b = bits(d_expert_down_b), t.experts.down_rank = kDownRank;
+            t.experts.down_b_shared = (parts & kDownShared) != 0;
+        }
+        return t;
+    }
+
+    // matrix [rows, columns] += scale B A for parent rows [first, first + rows): b's element of row r and rank j is b[r * b_row + j * b_rank].
+    static void merge(std::vector<float>& matrix, std::int32_t first, std::int32_t rows, std::int32_t columns, const float* a, const float* b, std::size_t b_row, std::size_t b_rank,
+                      int rank, float scale) {
+        for (std::int32_t r = 0; r < rows; ++r) {
+            float* const row = matrix.data() + static_cast<std::size_t>(first + r) * columns;
+            for (int j = 0; j < rank; ++j) {
+                const float factor = scale * b[static_cast<std::size_t>(r) * b_row + static_cast<std::size_t>(j) * b_rank];
+                const float* from  = a + static_cast<std::size_t>(j) * columns;
+                for (std::int32_t c = 0; c < columns; ++c) { row[c] += factor * from[c]; }
+            }
+        }
+    }
+    void merge_router(std::vector<float>& router) const {
+        if (!(parts & kRouter)) { return; }
+        merge(router, 0, kExperts, kHidden, input_a.data(), routing_b.data(), kRank, 1, kRank, kScale);
+        merge(router, kExperts, 1, kHidden, input_a.data() + std::size_t{kRank} * kHidden, routing_b.data() + std::size_t{kExperts} * kRank, kRank, 1, kRank, 2 * kScale);
+    }
+    void merge_shared(std::vector<float>& gate_up, std::vector<float>& down) const {
+        if (parts & kSharedGateUp) {
+            merge(gate_up, 0, kIntermediate, kHidden, input_a.data() + std::size_t{2} * kRank * kHidden, gate_up_b.data(), kRank, 1, kRank, kScale);
+            merge(gate_up, kIntermediate, kIntermediate, kHidden, input_a.data() + std::size_t{3} * kRank * kHidden, gate_up_b.data() + std::size_t{kIntermediate} * kRank, kRank, 1,
+                  kRank, kScale);
+        }
+        if (parts & kSharedDown) { merge(down, 0, kHidden, kIntermediate, product_a.data(), down_b.data(), kRank, 1, kRank, kScale); }
+    }
+    void merge_expert(int e, std::vector<float>& gate_up, std::vector<float>& down) const {
+        const auto at = [&](const std::vector<float>& v, std::size_t rank, std::size_t width) { return v.data() + static_cast<std::size_t>(e) * rank * width; };
+        if (parts & kGateUp) {
+            const float* a = at(in_a, kInRank, kHidden);
+            merge(gate_up, 0, kIntermediate, kHidden, a, at(gate_b, 3, kIntermediate), 1, kIntermediate, 3, 1.0F);
+            merge(gate_up, kIntermediate, kIntermediate, kHidden, a + std::size_t{3} * kHidden, at(up_b, 2, kIntermediate), 1, kIntermediate, 2, 1.0F);
+        }
+        if (parts & (kDown | kDownShared)) {
+            merge(down, 0, kHidden, kIntermediate, at(expert_down_a, kDownRank, kIntermediate), parts & kDownShared ? expert_down_b.data() : at(expert_down_b, kDownRank, kHidden), 1, kHidden,
+                  kDownRank, 1.0F);
+        }
+    }
+};
+
 class SparseMoeFixture {
 public:
+    // The adapted model's oracle: the same formula over the merged weights.
+    [[nodiscard]] std::vector<std::vector<double>> adapted_references(const MoeAdapter& adapter) const {
+        std::vector<float> router = router_;
+        adapter.merge_router(router);
+        std::vector<HostExpert> experts = experts_;
+        for (HostExpert& expert : experts) { adapter.merge_expert(expert.id, expert.gate_up.dequant, expert.down.dequant); }
+        quantized_weight::PackedWeight gate_up = shared_gate_host_, down = shared_down_host_;
+        adapter.merge_shared(gate_up.dequant, down.dequant);
+        std::vector<std::vector<double>> out;
+        for (int pattern = 0; pattern < static_cast<int>(kRoutePatterns.size()); ++pattern) {
+            out.push_back(sparse_moe_oracle(inputs_[pattern], residuals_[pattern], router, experts, gate_up, down, kRoutePatterns[pattern]));
+        }
+        return out;
+    }
+
+    // An adapted call of `tokens` columns against `references`. With `width` != 0 the columns are lanes of `width`, every third pair of them without the
+    // adapter: those columns give the bits of a call without one under the column-invariant policy, and its values under the other.
+    int run_adapted(DeviceExecutionView execution, const MoeAdapter& adapter, const std::vector<std::vector<double>>& references, std::int32_t tokens, ops::LinearPolicy policy,
+                    std::int32_t width) {
+        const std::string label = std::string(profile_.name) + " adapter parts " + std::to_string(adapter.parts) + " T=" + std::to_string(tokens) +
+                                  (ops::column_invariant(policy) ? " column-invariant" : "") + (width != 0 ? " lanes of " + std::to_string(width) : "");
+        std::vector<std::int32_t> slots(width != 0 ? static_cast<std::size_t>(tokens / width) : 0);
+        for (std::size_t i = 0; i < slots.size(); ++i) { slots[i] = i % 3 == 1 ? 0 : 2; }
+        const std::vector<std::uint8_t> enabled{0, 1, 1};
+        DeviceBuffer d_slots = to_device(slots.empty() ? std::vector<std::int32_t>{0} : slots), d_enabled = to_device(enabled);
+        const ops::LoraLaneMask lanes = width != 0 ? ops::LoraLaneMask{static_cast<const std::uint8_t*>(d_enabled.p), static_cast<const std::int32_t*>(d_slots.p), width} : ops::LoraLaneMask{};
+        std::vector<float> input(static_cast<std::size_t>(kHidden) * tokens), residual(input.size());
+        std::vector<double> reference(input.size());
+        for (std::int32_t token = 0; token < tokens; ++token) {
+            const int pattern = (tokens == 1 ? 1 : token) % static_cast<int>(kRoutePatterns.size());
+            const bool on     = width == 0 || slots[static_cast<std::size_t>(token / width)] == 2;
+            const auto offset = static_cast<std::ptrdiff_t>(token) * kHidden;
+            std::copy(inputs_[pattern].begin(), inputs_[pattern].end(), input.begin() + offset);
+            std::copy(residuals_[pattern].begin(), residuals_[pattern].end(), residual.begin() + offset);
+            const auto& from = on ? references[pattern] : references_[pattern];
+            std::copy(from.begin(), from.end(), reference.begin() + offset);
+        }
+        DeviceBuffer device_input = to_device(bf16_bits(input));
+        const auto run            = [&](const ops::MoeLoraTerms& terms) {
+            GuardedBf16Output destination(residual.size());
+            const DeviceBuffer seed = to_device(bf16_bits(residual));
+            cuda_check(cudaMemcpy(destination.data(), seed.p, seed.bytes, cudaMemcpyDeviceToDevice), "seed SparseMoe destination");
+            ops::SparseMoeWeights weights{dense_bf16_weight(device_router_.p, kExperts + 1, kHidden), routed_gate_.weight(), routed_down_.weight(), shared_gate_.weight(),
+                                          shared_down_device_.weight()};
+            weights.policy = policy, weights.lora = terms;
+            Tensor x(device_input.p, DType::BF16, {kHidden, tokens}), out(destination.data(), DType::BF16, {kHidden, tokens});
+            WorkspaceArena workspace(ops::sparse_moe_workspace_capacity_bytes(weights, tokens, tokens));
+            ops::sparse_moe(x, weights, ops::SparseMoeEpilogue::AddResidual, out, workspace, execution);
+            cuda_synchronize();
+            if (destination.verify_guards(label) != 0) { throw std::runtime_error(label + ": wrote outside the destination"); }
+            return destination.values();
+        };
+        const std::vector<double> got = run(adapter.terms(lanes));
+        int failures                  = compare_output(label, got, reference);
+        // The part of the adapter's change that the call has: 0 for one that left it out, however small the change is beside the criterion above. Rounding has no direction.
+        double along = 0, square = 0;
+        for (std::int32_t token = 0; token < tokens; ++token) {
+            const int pattern = (tokens == 1 ? 1 : token) % static_cast<int>(kRoutePatterns.size());
+            for (std::size_t i = 0; i < static_cast<std::size_t>(kHidden); ++i) {
+                const std::size_t at = static_cast<std::size_t>(token) * kHidden + i;
+                const double change  = reference[at] - references_[pattern][i];
+                along += (got[at] - references_[pattern][i]) * change, square += change * change;
+            }
+        }
+        if (!(std::abs(along / square - 1) <= 0.25)) {
+            std::cerr << label << ": the call has " << along / square << " of the adapter's change\n";
+            ++failures;
+        }
+        if (width != 0 && ops::column_invariant(policy)) {
+            const std::vector<double> without = run({});
+            for (std::int32_t token = 0; token < tokens; ++token) {
+                const auto offset = static_cast<std::ptrdiff_t>(token) * kHidden;
+                if (slots[static_cast<std::size_t>(token / width)] != 2 && !std::equal(got.begin() + offset, got.begin() + offset + kHidden, without.begin() + offset)) {
+                    std::cerr << label << ": token " << token << " of a lane without the adapter changed\n";
+                    return failures + 1;
+                }
+            }
+        }
+        return failures;
+    }
+
     explicit SparseMoeFixture(const CodecProfile& profile)
         : profile_(profile), router_(make_router()), router_bits_(bf16_bits(router_)),
           device_router_(to_device(router_bits_)),
@@ -717,6 +916,25 @@ int run_profile(DeviceExecutionView execution, const CodecProfile& profile) {
     // one-token remainder at 47 runs decode).
     for (const std::int32_t tokens : {2, 9, 46, 47, 48, 93, 129}) {
         failures += fixture.run_invariant(execution, tokens);
+    }
+    failures += fixture.verify_persistent_inputs();
+    return failures;
+}
+
+int run_adapters(DeviceExecutionView execution, const CodecProfile& profile) {
+    SparseMoeFixture fixture(profile);
+    int failures = 0;
+    for (const unsigned parts : {+MoeAdapter::kAll, +MoeAdapter::kDownShared, +MoeAdapter::kGateUp, +MoeAdapter::kRouter, MoeAdapter::kSharedGateUp | MoeAdapter::kSharedDown}) {
+        const MoeAdapter adapter(parts);
+        const auto references = fixture.adapted_references(adapter);
+        // Decode, small T, and the grouped route's narrow, wide and staging-ring plans.
+        for (const std::int32_t tokens : {1, 2, 9, 46, 47, 64, 200, 800, 2900}) {
+            if (parts != MoeAdapter::kAll && tokens > 64 && tokens != 800) { continue; }
+            failures += fixture.run_adapted(execution, adapter, references, tokens, ops::LinearPolicy::A16Only, 0);
+        }
+        for (const auto& [tokens, width] : {std::pair{1, 1}, {8, 1}, {12, 4}, {48, 6}, {128, 64}}) {
+            failures += fixture.run_adapted(execution, adapter, references, tokens, ops::LinearPolicy::A16ColumnInvariant, width);
+        }
     }
     failures += fixture.verify_persistent_inputs();
     return failures;
@@ -1052,8 +1270,9 @@ std::vector<RouteCase> routed_cases(const CodecProfile& profile) {
 INFERNIX_OP_TEST(sparse_moe) {
     const bool wide_only   = argc == 2 && std::string_view(argv[1]) == "--wide-only";
     const bool routed_only = argc == 2 && std::string_view(argv[1]) == "--routed-only";
-    if (argc != 1 && !wide_only && !routed_only) {
-        std::cerr << "usage: " << argv[0] << " [--wide-only | --routed-only]\n";
+    const bool lora_only   = argc == 2 && std::string_view(argv[1]) == "--lora-only";
+    if (argc != 1 && !wide_only && !routed_only && !lora_only) {
+        std::cerr << "usage: " << argv[0] << " [--wide-only | --routed-only | --lora-only]\n";
         return 2;
     }
     if (cuda_unavailable()) {
@@ -1090,7 +1309,9 @@ INFERNIX_OP_TEST(sparse_moe) {
     const DeviceExecutionView execution = context.execution_view().on_stream(nullptr);
     int failures                        = 0;
     for (const CodecProfile& profile : profiles) {
-        if (routed_only) {
+        if (lora_only) {
+            failures += run_adapters(execution, profile);
+        } else if (routed_only) {
             // Routes over every expert, per-token inputs and every job-tile residue (one fixture a profile).
             RoutedMoeFixture fixture(profile, routed_cases(profile));
             failures += fixture.run(execution);

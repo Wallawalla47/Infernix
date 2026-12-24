@@ -1,6 +1,7 @@
 #include "ops/hyper_connection/hyper_connection_prefill.h"
 
 #include "core/tma_descriptor_staging.cuh"
+#include "ops/expert_lora/expert_lora.cuh"
 #include "ops/common/mbarrier.cuh"
 #include "ops/linear/bf16/bf16_a16_tma_mma.cuh"
 #include "ops/linear/bf16/bf16_mma_common.cuh"
@@ -134,6 +135,7 @@ struct HcNormOperands {
     // [T]: the int8 up GEMM operand's flags, which the down GEMM's epilogue sets (HcMixCodes): zeroed here, so no
     // memset sits between the norm and the down GEMM. Null on the BF16 route (read only by the int8 one).
     std::uint8_t* clear_bad;
+    CombineLora lora; // the pending combine's down terms
 };
 
 constexpr int kNormThreads = 256; // thread x: features [8x, 8x + 8) of every stream
@@ -171,7 +173,24 @@ __device__ __forceinline__ unsigned pack2(float a, float b) {
 // Features [d0, d0 + 8) of column t of a pending MoE combine's value, eight BF16 packed: moe_combine_inject's
 // (combine_inject_kernel's) sum over the top-k slots in slot order of weight * output as one FP32 multiply-add each
 // from zero, then the shared expert's gate * output, rounded to BF16 once.
-__device__ __forceinline__ uint4 hc_combined(const HcNormOperands& o, int t, int d0) {
+// Eight outputs (BF16 values) of an entry with ranks u and their terms: expert_lora_down's expand and add.
+__device__ __forceinline__ void hc_adapt(const CombineLora::Part& part, int d0, const float* u, float (&y)[8]) {
+    float c[8] = {};
+#pragma unroll
+    for (int j = 0; j < kCombineLoraMaxRank; ++j) {
+        if (j >= part.rank) { continue; }
+        const uint4 b = __ldg(reinterpret_cast<const uint4*>(part.b + static_cast<std::size_t>(j) * kHidden + d0));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { c[i] = __fmaf_rn(bf16_at(b, i), u[j], c[i]); }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (c[i] != 0.0F) { y[i] = __bfloat162float(__float2bfloat16_rn(__fadd_rn(y[i], c[i]))); }
+    }
+}
+
+template <bool Adapted>
+__device__ __forceinline__ uint4 hc_combined(const HcNormOperands& o, int t, int d0, [[maybe_unused]] const float* u) {
     constexpr int K = kHyperConnectionCombineTopK;
     const bf16* column = o.routed + static_cast<std::size_t>(t) * K * kHidden + d0;
     float sum[8]       = {};
@@ -179,13 +198,21 @@ __device__ __forceinline__ uint4 hc_combined(const HcNormOperands& o, int t, int
     for (int k = 0; k < K; ++k) {
         const float w  = o.weights[static_cast<std::size_t>(t) * K + k];
         const uint4 ov = *reinterpret_cast<const uint4*>(column + static_cast<std::size_t>(k) * kHidden);
+        float out[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { sum[i] = fmaf(w, bf16_at(ov, i), sum[i]); }
+        for (int i = 0; i < 8; ++i) { out[i] = bf16_at(ov, i); }
+        if constexpr (Adapted) { hc_adapt(o.lora.routed, d0, u + k * kCombineLoraMaxRank, out); }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { sum[i] = fmaf(w, out[i], sum[i]); }
     }
     const float gate = o.gate[t];
     const uint4 own  = *reinterpret_cast<const uint4*>(o.shared + static_cast<std::size_t>(t) * kHidden + d0);
+    float out[8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { sum[i] = fmaf(gate, bf16_at(own, i), sum[i]); }
+    for (int i = 0; i < 8; ++i) { out[i] = bf16_at(own, i); }
+    if constexpr (Adapted) { hc_adapt(o.lora.shared, d0, u + K * kCombineLoraMaxRank, out); }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { sum[i] = fmaf(gate, out[i], sum[i]); }
     return make_uint4(pack2(sum[0], sum[1]), pack2(sum[2], sum[3]), pack2(sum[4], sum[5]), pack2(sum[6], sum[7]));
 }
 
@@ -193,7 +220,7 @@ __device__ __forceinline__ uint4 hc_combined(const HcNormOperands& o, int t, int
 // then the warps in order), r = rsqrt(sum / H + eps), f = (R r)(1 + w) in FP32, the injection rows' dots over f (per
 // thread in stream then feature order, reduced likewise; inject = 2 sigmoid(z / 4)) and the operand from f.
 // InjectKind: 0 none, 1 Q8 rows, 2 BF16 rows. Limbs: 0 BF16 Rn, else the q8-dual-int8 codec's. Pending: 0 none, 1 the
-// block output `y`, 2 a MoE combine's value formed here from its operands (hc_combined).
+// block output `y`, 2 a MoE combine's value formed here from its operands (hc_combined), 3 the same with an adapter's down terms.
 template <class Norm, int Pending, int InjectKind, int Limbs>
 __global__ __launch_bounds__(kNormThreads, kNormMinBlocks<Limbs>) void hc_prefill_norm_kernel(HcNormOperands o) {
     __shared__ float partial[kStreams][kNormThreads / 32];
@@ -210,7 +237,14 @@ __global__ __launch_bounds__(kNormThreads, kNormMinBlocks<Limbs>) void hc_prefil
         if constexpr (Pending == 1) {
             yw = *reinterpret_cast<const uint4*>(o.y + static_cast<std::size_t>(t) * kHidden + d0);
         } else {
-            yw = hc_combined(o, t, d0);
+            float* u = nullptr;
+            if constexpr (Pending == 3) {
+                u = expert_lora::combine_store<kHyperConnectionCombineTopK + 1>();
+                expert_lora::combine_ranks<kNormThreads / 32>(o.lora, t, kHyperConnectionCombineTopK,
+                                                              [&](int slot, int j, float value) { u[slot * kCombineLoraMaxRank + j] = value; });
+                __syncthreads();
+            }
+            yw = hc_combined<Pending == 3>(o, t, d0, u);
         }
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
@@ -357,7 +391,7 @@ void launch_norm_limbs(const HcNormOperands& o, int limbs, int T, cudaStream_t s
 
 template <class Norm>
 void launch_norm(const HcNormOperands& o, int inject_kind, int limbs, int T, cudaStream_t stream) {
-    const int pending = o.y != nullptr ? 1 : o.routed != nullptr ? 2 : 0;
+    const int pending = o.y != nullptr ? 1 : o.routed == nullptr ? 0 : o.lora.present() ? 3 : 2;
     const auto by_inject = [&]<int Pending>() {
         if (inject_kind == 0) {
             launch_norm_limbs<Norm, Pending, 0>(o, limbs, T, stream);
@@ -371,8 +405,10 @@ void launch_norm(const HcNormOperands& o, int inject_kind, int limbs, int T, cud
         by_inject.template operator()<0>();
     } else if (pending == 1) {
         by_inject.template operator()<1>();
-    } else {
+    } else if (pending == 2) {
         by_inject.template operator()<2>();
+    } else {
+        by_inject.template operator()<3>();
     }
 }
 
@@ -977,6 +1013,14 @@ void hc_prefill(Tensor& residual, const Tensor& norm_weight, float eps, const Te
             !aligned(moe->shared)) {
             throw std::invalid_argument("hyper_connection: the prefill route's pending MoE combine disagrees with the call");
         }
+        const auto fits = [](const CombineLora::Part& p) {
+            return p.rank == 0 || (p.rank > 0 && p.rank <= kCombineLoraMaxRank && p.a != nullptr && p.b != nullptr && reinterpret_cast<std::uintptr_t>(p.a) % 16 == 0 &&
+                                   reinterpret_cast<std::uintptr_t>(p.b) % 16 == 0);
+        };
+        if (moe->lora.present() && (moe->lora.entries != K * T || moe->lora.inter <= 0 || moe->lora.inter % 8 != 0 || !fits(moe->lora.routed) || !fits(moe->lora.shared) ||
+                                    reinterpret_cast<std::uintptr_t>(moe->lora.h) % 16 != 0 || (moe->lora.routed.rank > 0 && !moe->lora.routed.a_shared && moe->lora.ids == nullptr))) {
+            throw std::invalid_argument("hyper_connection: the pending combine's down terms are not CombineLora's");
+        }
     }
     if (y != nullptr && (y->ne[0] != kHidden || y->ne[1] != T || pending->ne[0] != kStreams || pending->ne[1] != T)) {
         throw std::invalid_argument("hyper_connection: the prefill route's pending inject disagrees with the call");
@@ -993,6 +1037,7 @@ void hc_prefill(Tensor& residual, const Tensor& norm_weight, float eps, const Te
         o.weights = static_cast<const float*>(moe->weights.data);
         o.gate    = static_cast<const float*>(moe->shared_gate.data);
         o.shared  = static_cast<const bf16*>(moe->shared.data);
+        o.lora    = moe->lora;
     }
     o.weight   = norm_weight.data;
     o.eps      = eps;

@@ -102,6 +102,7 @@ struct GateUpLayout {
     __host__ __device__ static constexpr int bytes(int columns) { return kX + columns * kXRowBytes; }
 };
 
+template <bool kLora>
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(Nmma4Args a, int columns) {
     extern __shared__ __align__(16) unsigned char nfp4_gu_shared[];
     auto* ring_base = reinterpret_cast<std::uint8_t (*)[kDepth][kStageBytes]>(nfp4_gu_shared + GateUpLayout::kRing);
@@ -179,7 +180,8 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(Nmma4Args a, int colu
         for (int f = 0; f < 2; ++f) {
             const std::uint16_t gate = canon::f32_to_bf16_rn(canon::mul_rn(acc[f][0], scales.alpha_gate));
             const std::uint16_t up   = canon::f32_to_bf16_rn(canon::mul_rn(acc[f][1], scales.alpha_up));
-            sh[g][rg * 8 + 4 * f + t] = canon::swiglu_bf16(gate, up);
+            const int k               = rg * 8 + 4 * f + t;
+            sh[g][k] = expert_lora::swiglu<kLora>(a.source.lora, kLora ? dispatch.entries[first + g] : 0, static_cast<int>(blockIdx.x) * kCtaIntermediates + k, gate, up);
         }
     }
     __syncthreads();
@@ -297,7 +299,8 @@ __global__ void __launch_bounds__(kThreads) down_kernel(Nmma4Args a) {
 
 // One pass at Qwen4-35B-A3B's geometry: an encode (calls of kNmma4EncodeMinColumns or more), the gate/up CTAs and the
 // down CTAs of each job, as launch_expert_pass_a4_nmma_g launches the canonical kernels.
-inline void launch_pass(const bf16* x, int columns, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
+template <bool kLora>
+void launch_pass(const bf16* x, int columns, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                         const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                         const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream, PassPhase phase,
                         PassPart part) {
@@ -313,7 +316,7 @@ inline void launch_pass(const bf16* x, int columns, const MoeDispatch& dispatch,
                    cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                         cudaSharedmemCarveoutMaxShared) == cudaSuccess;
         };
-        return set(gate_up_kernel, static_cast<std::size_t>(GateUpLayout::bytes(moe::kMaxColumns))) &&
+        return set(gate_up_kernel<kLora>, static_cast<std::size_t>(GateUpLayout::bytes(moe::kMaxColumns))) &&
                set(down_kernel, down_shared_bytes(moe::kMaxColumns));
     }();
     if (!configured) { throw std::runtime_error("offloaded_sparse_moe: the A4 FP4 narrow kernels' shared memory"); }
@@ -328,7 +331,7 @@ inline void launch_pass(const bf16* x, int columns, const MoeDispatch& dispatch,
                                                                          : pdl::Dependency::Serialized,
                                     {dim3(kGateUpCtas, jobs), dim3(kThreads),
                                      static_cast<std::size_t>(GateUpLayout::bytes(call_columns)), stream},
-                                    gate_up_kernel, args, call_columns));
+                                    gate_up_kernel<kLora>, args, call_columns));
         check_launch("A4 FP4 narrow gate/up");
     }
     if (part == PassPart::GateUp) { return; }
@@ -344,6 +347,7 @@ void launch_expert_pass_a4_fp4(const bf16* x, int columns, const MoeDispatch& di
                                int top_k, const std::uint8_t* const* job_records, const std::int32_t* flags, int base,
                                int jobs, const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
                                PassPhase phase, PassPart part) {
-    nfp4::launch_pass(x, columns, dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream, phase,
-                      part);
+    with_expert_lora(source, [&]<bool kLora>() {
+        nfp4::launch_pass<kLora>(x, columns, dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream, phase, part);
+    });
 }

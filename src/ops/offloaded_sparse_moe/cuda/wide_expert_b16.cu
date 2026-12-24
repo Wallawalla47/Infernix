@@ -76,7 +76,7 @@ __device__ __forceinline__ std::uint16_t b16_output(float acc, float rs) {
 // The consumers' sums: accumulator acc[m][r][v] of a consumer thread holds column 16 m + group + 8 (v >> 1) of the tile
 // and weight row 16 RowGroups row_block + 16 warp + 8 r + 2 tig + (v & 1) (rows 2i, 2i + 1: gate_i and up_i of the
 // gate/up matrix).
-template <class G, Matrix M, class S, bool SharedJobs>
+template <class G, Matrix M, class S, bool SharedJobs, bool kLora>
 __global__ void __launch_bounds__(S::kThreads, S::kPerSm) b16_grouped_kernel(const Call call, const int pass) {
     constexpr bool kGateUp   = M == Matrix::GateUp;
     constexpr int kH         = G::kHidden;
@@ -258,7 +258,8 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) b16_grouped_kernel(con
                     for (int r = 0; r < 2; ++r) {
                         const std::uint16_t gate = b16_output(acc[m][r][2 * half], rs_gate);
                         const std::uint16_t up   = b16_output(acc[m][r][2 * half + 1], rs_up);
-                        hp[(row0 + 8 * r + 2 * t) / 2] = canon::swiglu_bf16(gate, up);
+                        const int k = (row0 + 8 * r + 2 * t) / 2;
+                        hp[k]       = expert_lora::swiglu<kLora>(call.lora, kLora ? d.entries[first + col] : 0, k, gate, up);
                     }
                 }
             }
@@ -283,11 +284,11 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) b16_grouped_kernel(con
     }
 }
 
-template <class G, Matrix M, class S, bool SharedJobs>
+template <class G, Matrix M, class S, bool SharedJobs, bool kLora = false>
 void launch_b16(const Call& call, std::int32_t pass, cudaStream_t stream) {
     constexpr int bytes = static_cast<int>(sizeof(typename S::Storage));
     // Static: MSVC 2022 rejects the lambda's use of an automatic constexpr local (C2326).
-    static constexpr auto kernel = b16_grouped_kernel<G, M, S, SharedJobs>;
+    static constexpr auto kernel = b16_grouped_kernel<G, M, S, SharedJobs, kLora>;
     static const bool configured = [] {
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -304,11 +305,14 @@ void launch_b16(const Call& call, std::int32_t pass, cudaStream_t stream) {
 template <class G, class S>
 void run_shape(const Call& call, std::int32_t pass, cudaStream_t stream) {
     // A call with shared-expert jobs maps entries through entry_column; a routed-only call keeps the token row.
-    if (call.dispatch.shared_first != 0x7FFFFFFF) {
-        launch_b16<G, Matrix::GateUp, S, true>(call, pass, stream);
-    } else {
-        launch_b16<G, Matrix::GateUp, S, false>(call, pass, stream);
-    }
+    const auto gate_up = [&]<bool kLora>() {
+        if (call.dispatch.shared_first != 0x7FFFFFFF) {
+            launch_b16<G, Matrix::GateUp, S, true, kLora>(call, pass, stream);
+        } else {
+            launch_b16<G, Matrix::GateUp, S, false, kLora>(call, pass, stream);
+        }
+    };
+    call.lora.present() ? gate_up.template operator()<true>() : gate_up.template operator()<false>();
     launch_b16<G, Matrix::Down, S, false>(call, pass, stream);
 }
 

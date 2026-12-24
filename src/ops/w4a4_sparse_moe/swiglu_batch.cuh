@@ -8,6 +8,7 @@
 // selects and fused multiply-adds, so the compiler interleaves the pairs of one thread.
 
 #include "ops/common/canonical_fast.cuh"
+#include "ops/expert_lora/expert_lora.cuh"
 #include "ops/w4a4_sparse_moe/expert_math.cuh"
 
 #include <cstdint>
@@ -63,6 +64,26 @@ __device__ __forceinline__ std::uint16_t swiglu_pick(std::uint16_t g, std::uint1
         return swiglu_fast(g, u, gamma, c);
     } else {
         return swiglu(g, u, gamma, c.gate, c.up);
+    }
+}
+
+// The gate and up outputs of intermediate i at an entry with the call's low-rank terms (Workspace::lora); the pair itself in the instance without them.
+template <bool kLora>
+__device__ __forceinline__ void add_terms(const ExpertLoraHook& hook, int entry, int i, std::uint16_t& g, std::uint16_t& u) {
+    if constexpr (kLora) {
+        if (hook.terms != nullptr) {
+            const std::uint16_t* terms = hook.terms + 2 * static_cast<std::int64_t>(entry) * hook.inter;
+            g                          = expert_lora::adapted(g, terms[i]);
+            u                          = expert_lora::adapted(u, terms[hook.inter + i]);
+        }
+    }
+}
+
+// h of intermediate i at an entry for the down rows' term, from a kernel that keeps its own by position.
+template <bool kLora>
+__device__ __forceinline__ void keep_h(const ExpertLoraHook& hook, int entry, int i, std::uint16_t h) {
+    if constexpr (kLora) {
+        if (hook.h != nullptr) { hook.h[static_cast<std::int64_t>(entry) * hook.inter + i] = h; }
     }
 }
 

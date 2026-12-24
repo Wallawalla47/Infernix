@@ -276,6 +276,7 @@ MoeCpuChannel CpuMissService::channel(int layer) const {
     out.narrow_a16      = options_.narrow_a16;
     out.ggml_a8         = options_.ggml_a8 ? 1 : 0;
     out.shape           = options_.shape;
+    out.expert_lora     = layers_.at(static_cast<std::size_t>(layer)).lora != nullptr;
     return out;
 }
 
@@ -314,6 +315,7 @@ void CpuMissService::serve() {
                             .mxfp4      = options_.mxfp4,
                             .mxfp4_clamp = options_.mxfp4_clamp,
                             .mxfp4_tall = options_.mxfp4 && !layers_.empty() && layers_.front().refs != nullptr,
+                            .lora       = std::any_of(layers_.begin(), layers_.end(), [](const Layer& l) { return l.lora != nullptr; }),
                             .shape      = options_.shape,
                             .cpus       = options_.cpus});
         const std::size_t hidden = static_cast<std::size_t>(options_.shape.hidden);
@@ -500,8 +502,13 @@ void CpuMissService::serve() {
                     status    = EINVAL;
                     continue;
                 }
+                job.lora    = layer.lora;
+                job.expert  = r.expert[j];
+                job.adapted = 0;
                 for (int c = 0; c < job.ncols; ++c) {
-                    job.x[c] = x + static_cast<std::size_t>(r.column[j][c]) * hidden;
+                    const std::int32_t at = r.column[j][c];
+                    if (layer.lora != nullptr && (at & kAdaptedColumn) != 0) { job.adapted |= 1U << c; }
+                    job.x[c] = x + static_cast<std::size_t>(at & ~kAdaptedColumn) * hidden;
                     job.y[c] = y_ + (static_cast<std::size_t>(j) * kMaxCpuColumns + c) * hidden;
                 }
                 if (job.record != nullptr) {

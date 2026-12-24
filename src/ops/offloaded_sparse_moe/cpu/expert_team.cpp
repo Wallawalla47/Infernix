@@ -1,5 +1,6 @@
 #include "ops/offloaded_sparse_moe/cpu/expert_team.h"
 
+#include "ops/expert_lora/cpu_expert_lora.h"
 
 #if defined(_WIN32)
 #    ifndef WIN32_LEAN_AND_MEAN
@@ -163,6 +164,11 @@ CpuExpertTeam::CpuExpertTeam(Options options)
         x_exp_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns);
         h_exp_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns);
     }
+    if (options.lora) {
+        terms_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns * 2 * shape_.intermediate);
+        hv_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns * shape_.intermediate); // a W4A4 team keeps h in BF16 too
+        adapted_columns_.reserve(static_cast<std::size_t>(max_jobs_) * kMaxColumns);
+    }
     if (activation_ != ExpertActivation::kA16) {
         x_gate_.resize(xs_index(max_jobs_, 0));
         x_up_.resize(xs_index(max_jobs_, 0));
@@ -237,8 +243,9 @@ void CpuExpertTeam::work_a16(int w) {
             exps[c] = x_exp_[column(j, c)];
             hv[c]   = &hv_[column(j, c) * intermediate];
         }
+        CpuExpertTerms terms;
         gate_up_units_a16(isa_, shape_, job.rg16(), job.scales, xb, xn, exps, job.ncols, u, u + 1, hv,
-                          prefetch_bytes_);
+                          prefetch_bytes_, terms_of(j, terms));
         beat(w);
     }
     barrier();
@@ -397,7 +404,8 @@ void CpuExpertTeam::work_mxfp4(int w) {
             exps[c] = x_exp_[k];
             hv[c]   = &hv_[column(j, c) * intermediate];
         }
-        mxfp4_up(isa_, shape_, job.record, xb, xf, exps, job.ncols, rows, end, relu2_.data(), hv, prefetch_bytes_);
+        CpuExpertTerms terms;
+        mxfp4_up(isa_, shape_, job.record, xb, xf, exps, job.ncols, rows, end, relu2_.data(), hv, prefetch_bytes_, terms_of(j, terms));
         for (int c = 0; h_slices_ > 1 && c < job.ncols; ++c) {
             int peak = 0;
             for (int row = 16 * rows; row < 16 * end; ++row) { peak = std::max(peak, hv[c][row] & 0x7FFF); }
@@ -415,7 +423,11 @@ void CpuExpertTeam::work_mxfp4(int w) {
         auto* blocks = &h16_[h_index(j, c, h_blocks)];
         auto* flags  = &h16n_[h_index(j, c, h_blocks)];
         if (h_slices_ == 1) {
-            if (a8) { mxfp8_round(h, intermediate, h); }
+            std::uint16_t rounded[kMistral5Shape.intermediate];
+            if (a8) { // beside h, which the down rows' low-rank term reads as it was
+                mxfp8_round(h, intermediate, rounded);
+                h = rounded;
+            }
             h_exp_[column(j, c)] = mxfp4_encode(h, intermediate, blocks, flags);
         } else {
             const auto peak = static_cast<std::uint16_t>(h_peak_[column(j, c)].load(std::memory_order_relaxed));
@@ -491,7 +503,8 @@ void CpuExpertTeam::work_a4r(int w) {
             scales[c] = x_scale_[column(j, c)];
             hv[c]     = &hv_[column(j, c) * kIntermediate];
         }
-        gate_up_units_a4r(isa_, job.rg16(), job.scales, xb, scales, job.ncols, u, u + 1, hv, prefetch_bytes_);
+        CpuExpertTerms terms;
+        gate_up_units_a4r(isa_, job.rg16(), job.scales, xb, scales, job.ncols, u, u + 1, hv, prefetch_bytes_, terms_of(j, terms));
         beat(w);
     }
     barrier();
@@ -558,7 +571,8 @@ void CpuExpertTeam::work_a8(int w) {
             xs[c] = &x8_[column(j, c) * x_slices];
             hv[c] = &hv_[column(j, c) * intermediate];
         }
-        gate_up_units_a8(isa_, shape_, job.rg16(), job.scales, xs, job.ncols, u, u + 1, hv, prefetch_bytes_);
+        CpuExpertTerms terms;
+        gate_up_units_a8(isa_, shape_, job.rg16(), job.scales, xs, job.ncols, u, u + 1, hv, prefetch_bytes_, terms_of(j, terms));
         const int t = u / 2;
         if (h8_units_[static_cast<std::size_t>(j) * h_slices + t].fetch_add(1, std::memory_order_acq_rel) == 1) {
             for (int c = 0; c < job.ncols; ++c) { encode_a8_slices(hv[c], t, t + 1, &h8_[column(j, c) * h_slices]); }
@@ -645,8 +659,9 @@ void CpuExpertTeam::work_ggml(int w) {
                 xs[c] = &xg_[column(j, c) * x_slices];
                 hv[c] = &hv_[column(j, c) * intermediate];
             }
+            CpuExpertTerms terms;
             ggml_gate_up(isa_, shape_, job.record, job.ggml, xs, &x_exp_[column(j, 0)], job.ncols, kGgmlUnitSize * u,
-                         kGgmlUnitSize * u + kGgmlUnitSize, hv);
+                         kGgmlUnitSize * u + kGgmlUnitSize, hv, terms_of(j, terms));
         },
         [&](int j) {
             for (int c = 0; c < jobs_[static_cast<std::size_t>(j)].ncols; ++c) {
@@ -687,7 +702,8 @@ void CpuExpertTeam::work_ggml_a8(int w) {
                 xs[c] = &xa_[column(j, c) * kGgmlXSlices];
                 hv[c] = &hv_[column(j, c) * kIntermediate];
             }
-            ggml_a8_gate_up(isa_, job.record, job.ggml, xs, job.ncols, kGgmlUnitSize * u, kGgmlUnitSize * u + kGgmlUnitSize, hv);
+            CpuExpertTerms terms;
+            ggml_a8_gate_up(isa_, job.record, job.ggml, xs, job.ncols, kGgmlUnitSize * u, kGgmlUnitSize * u + kGgmlUnitSize, hv, terms_of(j, terms));
         },
         [&](int j) {
             for (int c = 0; c < jobs_[static_cast<std::size_t>(j)].ncols; ++c) {
@@ -703,7 +719,43 @@ void CpuExpertTeam::work_ggml_a8(int w) {
         });
 }
 
+const CpuExpertTerms* CpuExpertTeam::terms_of(int j, CpuExpertTerms& terms) const {
+    const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
+    if (!lora_gate_up_ || job.adapted == 0) { return nullptr; }
+    terms.inter = shape_.intermediate;
+    for (int c = 0; c < job.ncols; ++c) {
+        terms.column[c] = (job.adapted >> c & 1U) != 0 ? &terms_[(static_cast<std::size_t>(j) * kMaxColumns + c) * 2 * shape_.intermediate] : nullptr;
+    }
+    return &terms;
+}
+
 void CpuExpertTeam::work(int w) {
+    const bool vector = isa_ != CpuIsa::kScalar;
+    const int columns = static_cast<int>(adapted_columns_.size());
+    const auto each   = [&](std::atomic<int>& items, auto&& item) {
+        for (int i = items.fetch_add(1, std::memory_order_relaxed); i < columns; i = items.fetch_add(1, std::memory_order_relaxed)) {
+            const auto packed = static_cast<std::size_t>(adapted_columns_[static_cast<std::size_t>(i)]);
+            item(jobs_[packed / kMaxColumns], packed % kMaxColumns, packed);
+            beat(w);
+        }
+    };
+    const std::size_t inter = static_cast<std::size_t>(shape_.intermediate);
+    if (lora_gate_up_) {
+        each(next_terms_, [&](const CpuExpertJob& job, std::size_t c, std::size_t packed) {
+            expert_lora::cpu_gate_up_terms(vector, *job.lora, job.expert, job.x[c], shape_.hidden, shape_.intermediate, &terms_[packed * 2 * inter]);
+        });
+        barrier();
+    }
+    round(w);
+    if (lora_down_) {
+        barrier();
+        each(next_added_, [&](const CpuExpertJob& job, std::size_t c, std::size_t packed) {
+            expert_lora::cpu_add_down(vector, *job.lora, job.expert, &hv_[packed * inter], shape_.hidden, shape_.intermediate, job.y[c]);
+        });
+    }
+}
+
+void CpuExpertTeam::round(int w) {
     if (mxfp4_) {
         work_mxfp4(w);
         return;
@@ -770,8 +822,12 @@ void CpuExpertTeam::work(int w) {
             xu[c] = shared ? xg[c] : &x_up_[xs_index(j, c)];
             hb[c] = &h_[h_index(j, c)];
         }
+        CpuExpertTerms terms;
+        std::uint16_t* hv[kMaxColumns]{};
+        for (int c = 0; lora_down_ && c < job.ncols; ++c) { hv[c] = &hv_[(static_cast<std::size_t>(j) * kMaxColumns + c) * shape_.intermediate]; }
         // Equal scales: the same array for both (gate_up_units compares the arrays, and then walks the rows once).
-        gate_up_units(isa_, job.rg16(), job.scales, xg, shared ? xg : xu, job.ncols, u, u + 1, hb, prefetch_bytes_);
+        gate_up_units(isa_, job.rg16(), job.scales, xg, shared ? xg : xu, job.ncols, u, u + 1, hb, prefetch_bytes_, terms_of(j, terms),
+                      lora_down_ ? hv : nullptr);
         beat(w);
     }
     barrier();
@@ -827,6 +883,7 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat h
             (ggml && job.csf != nullptr) || (mxfp4_ && (ggml || a16 || job.csf != nullptr)) ||
             (job.refs != nullptr) != raised || (raised && live_.empty()) ||
             (ggml && (!ggml_ || !ggml_cpu_supported(job.ggml, shape_))) ||
+            (job.adapted != 0 && (job.lora == nullptr || terms_.empty())) ||
             (a8 && !mxfp4_ && (ggml ? xa_.empty() || job.ggml.gate_up == QType::FP8_E4M3FN_B128 : x8_.empty()))) {
             throw std::invalid_argument("CpuExpertTeam: invalid job");
         }
@@ -835,6 +892,18 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat h
         const std::size_t counters = jobs.size() * static_cast<std::size_t>(shape_.intermediate / 32);
         for (std::size_t i = 0; i < counters; ++i) { h8_units_[i].store(0, std::memory_order_relaxed); }
     }
+    adapted_columns_.clear();
+    lora_gate_up_ = lora_down_ = false;
+    for (std::size_t j = 0; j < jobs.size(); ++j) {
+        if (jobs[j].adapted == 0) { continue; }
+        lora_gate_up_ = lora_gate_up_ || jobs[j].lora->gate_up();
+        lora_down_    = lora_down_ || jobs[j].lora->down();
+        for (int c = 0; c < jobs[j].ncols; ++c) {
+            if ((jobs[j].adapted >> c & 1U) != 0) { adapted_columns_.push_back(static_cast<std::int32_t>(j * kMaxColumns + static_cast<std::size_t>(c))); }
+        }
+    }
+    next_terms_.store(0, std::memory_order_relaxed);
+    next_added_.store(0, std::memory_order_relaxed);
     jobs_      = jobs;
     heartbeat_ = heartbeat;
     if (ggml) { // each job's countdowns, published by the epoch below

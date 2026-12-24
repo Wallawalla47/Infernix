@@ -43,6 +43,8 @@ public:
         // Options::a16_requests: a W4A4 bank's W4A16 scalars (alpha = the stored multipliers), host [E], which its
         // 16-bit requests (MissRequest::a16) read in place of `scales`.
         const ExpertScales* decode_scales = nullptr;
+        // The layer's low-rank expert factors in host memory (they outlive the service): an adapted column's y carries every term. Null: none.
+        const ExpertLoraFactors* lora = nullptr;
     };
     struct Options {
         int workers     = 8;     // including the service thread

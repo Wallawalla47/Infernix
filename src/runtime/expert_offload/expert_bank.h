@@ -6,6 +6,7 @@
 // once at load.
 
 #include "core/weight_view.h"
+#include "infernix/ops/expert_lora_factors.h"
 #include "ops/offloaded_sparse_moe/cpu/ggml_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a4_expert.h"
 #include "ops/offloaded_sparse_moe/csf_record.h"
@@ -35,6 +36,8 @@ struct ExpertBank {
     // The bank's CSF tables when its pinned records were compressed at load (compress_banks; record e's table at
     // csf.host / csf.device + e * table words): every reader then takes them. Empty: the records as stored.
     ops::offloaded_moe::csf::BankTables csf;
+    // A --lora adapter's factors for the layer's routed experts in host memory, which the CPU expert engine reads (models/expert_lora_bank.h); null: none.
+    const ops::ExpertLoraFactors* lora = nullptr;
 
     [[nodiscard]] ops::offloaded_moe::ExpertShape shape() const noexcept {
         return {static_cast<int>(planes.hidden), static_cast<int>(planes.intermediate)};

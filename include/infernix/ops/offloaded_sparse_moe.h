@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "infernix/ops/expert_lora.h"
 #include "infernix/ops/expert_miss_plan.h"
 #include "ops/offloaded_sparse_moe/cpu/fetch_request.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_request.h"
@@ -231,6 +232,9 @@ struct MoeCpuChannel {
     std::int32_t one_column_divisor     = 0;
     const std::int32_t* one_column_divisor_device = nullptr;
     std::int32_t max_job_columns        = offloaded_moe::kMaxCpuColumns; // 1..kMaxCpuColumns
+    // Whether the service holds this layer's low-rank expert factors: it adds all three terms of an expert it computes itself, so the y it returns is whole
+    // (the same bits as the GPU's). moe_experts requires it of a call with such terms.
+    bool expert_lora                    = false;
     // Prefill CPU assist (design §19.3.1 P7): calls of at least wide_from columns (0: none) take up
     // to wide_jobs <= kMaxCpuJobs CPU-served misses.
     std::int32_t wide_from              = 0;
@@ -319,6 +323,28 @@ struct MoeGgmlBank {
     // (src/ops/offloaded_sparse_moe/mxfp4_tall.h): kExact and kBf16 calls of kA16 experts. The same outputs either way.
     bool tall_down = false;
 };
+
+/// A call's low-rank expert terms (--lora and --dynamic-lora on a mixture's routed experts), launched by moe_experts around its passes.
+struct MoeExpertLora {
+    ExpertLoraFactors factors; // the routed experts'
+    ExpertLoraFactors shared;  // the shared job's (MoeExpertSource::shared_expert)
+    const std::int32_t* ids = nullptr; // the route's experts, device I32 [top_k, T]
+    bool down_in_combine    = false;   // the caller's combine adds the down rows' terms (combine_lora below): moe_experts leaves the outputs without them
+    bool down_in_experts    = false;   // the experts' own down pass adds them (moe_experts_take_down): the hook then has no h
+
+    [[nodiscard]] bool gate_up() const noexcept { return factors.gate_up() || shared.gate_up(); }
+    [[nodiscard]] bool down() const noexcept { return factors.down() || shared.down(); }
+    [[nodiscard]] bool present() const noexcept { return factors.present() || shared.present(); }
+    // The entries of a call of `columns` columns that have a row in the hook's planes.
+    [[nodiscard]] std::int32_t entries(std::int32_t top_k, std::int32_t columns) const noexcept { return (top_k + (shared.present() ? 1 : 0)) * columns; }
+};
+
+// Whether a call's combine can add its down terms, and that combine's operands.
+[[nodiscard]] inline bool combine_lora_takes(const MoeExpertLora& call) noexcept { return call.down() && combine_lora_takes(call.factors) && combine_lora_takes(call.shared); }
+[[nodiscard]] inline CombineLora combine_lora(const MoeExpertLora& call, const ExpertLoraHook& hook, std::int32_t top_k, std::int32_t columns) noexcept {
+    const auto part = [](const ExpertLoraFactors& f) { return f.down() ? CombineLora::Part{f.down_a, f.down_b, f.down_rank, f.down_a_shared} : CombineLora::Part{}; };
+    return {.routed = part(call.factors), .shared = part(call.shared), .h = hook.h, .ids = call.ids, .inter = hook.inter, .entries = top_k * columns, .lanes = hook.lanes};
+}
 
 struct MoeExpertSource {
     const std::uint8_t* frame_base   = nullptr;
@@ -477,6 +503,11 @@ struct MoeExpertSource {
     // renormalisation). It changes the output; the routing and route log are unchanged, so the
     // expert is still credited as routed.
     std::int32_t tail_skip_rank = 0;
+    // Low-rank terms on the routed experts (ops/expert_lora.h): what every gate/up kernel adds and hands out, and what the call launches for them: the terms before its
+    // passes, and the down rows' terms on `outputs` once every output is in place (moe_experts_cpu_wait). `lora_call` is the caller's host memory for the length of the
+    // call; the hook's planes are device memory that stays until `outputs` is read.
+    ExpertLoraHook lora;
+    const MoeExpertLora* lora_call = nullptr;
     // Multiplicity miss planner (ops/expert_miss_plan.h): when `plan_cost_params` is non-null on a
     // CPU-served generation call (decode or verification, across single or multiple lanes),
     // `cpu_plan_body` cuts the PCIe-vs-CPU split by its cost model, fused inside
@@ -548,21 +579,26 @@ void moe_experts_prepare(const Tensor& x, const MoeExpertSource& source, std::in
                                            RouterLogits precision = RouterLogits::kFp32,
                                            bool shared_job = false);
 
+/// Whether every expert of the call takes its down term in its own down pass, with expert_lora_down's bits: calls whose jobs all run on the BF16 narrow passes
+/// (NarrowA16::kBf16), at most kCombineLoraMaxRank ranks and no shared job's term. The operands are moe_experts'.
+[[nodiscard]] bool moe_experts_take_down(const Tensor& x, const MoeExpertLora& call, const MoeExpertSource& source, std::int32_t max_jobs, void* workspace,
+                                         const Tensor& outputs);
+
 /// Waits for the host's answer to a moe_experts call made with wait_for_cpu == false and places
 /// its outputs; a no-op when that call published no request.
 void moe_experts_cpu_wait(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
                           std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream);
 
 /// y = bf16(sum_slot w * outputs + shared_gate * shared), BF16 [H, T]; 0 in a column
-/// routing.mask masks.
+/// routing.mask masks. `lora` (null: none): the down terms of every output and of `shared` first (CombineLora with its `u`).
 void moe_combine(const Tensor& outputs, const MoeRouting& routing, const Tensor& shared, Tensor& y,
-                 cudaStream_t stream);
+                 cudaStream_t stream, const CombineLora* lora = nullptr);
 /// moe_combine followed by hyper_connection_inject(y, inject, residual) without materializing y:
 /// residual[s*H+d, t] = bf16(residual[s*H+d, t] + inject[s, t] * y[d, t]), y the BF16 combine of
 /// column t, with the same bits as the two calls. inject: FP32 [S, T]; residual: BF16 [S*H, T]; at most
-/// 4 streams and top-16 routing (the kernel holds a column's loads in registers).
+/// 4 streams and top-16 routing (the kernel holds a column's loads in registers). `lora`: moe_combine's.
 void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const Tensor& shared,
-                        const Tensor& inject, Tensor& residual, cudaStream_t stream);
+                        const Tensor& inject, Tensor& residual, cudaStream_t stream, const CombineLora* lora = nullptr);
 
 namespace testing {
 /// Process-wide counts of moe_experts calls of `columns` columns (1..16; 0 outside) offered the fork route (a fork

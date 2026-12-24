@@ -359,7 +359,7 @@ thread_local PairSlice Columns::pair_storage_[kMaxColumns * (kMaxSlices / 2)];
 } // namespace
 
 void fp8_gate_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const CpuLimbSlice* const* x,
-                 const int* x_emax, int ncols, int i_begin, int i_end, std::uint16_t* const* h) {
+                 const int* x_emax, int ncols, int i_begin, int i_end, std::uint16_t* const* h, const CpuExpertTerms* terms) {
     constexpr int kUnit = 16;
     exact::I128 g[kUnit * kMaxColumns], u[kUnit * kMaxColumns];
     int ge[kUnit], ue[kUnit];
@@ -377,7 +377,7 @@ void fp8_gate_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* recor
                 gate[i - i0]  = fp8b128::output_bf16(g[at], ge[i - i0], x_emax[c]);
                 value[i - i0] = fp8b128::output_bf16(u[at], ue[i - i0], x_emax[c]);
             }
-            swiglu_bf16_n(isa, gate, value, i1 - i0, &h[c][i0]);
+            swiglu_terms_n(isa, terms, c, i0, gate, value, i1 - i0, &h[c][i0]);
         }
     }
 }

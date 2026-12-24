@@ -140,7 +140,7 @@ static_assert(nvfp4_record_bytes(kFlashNextShape) == kRecordBytes &&
 // per job and the passes' task counters.
 inline constexpr int kRingColumns      = 64;
 inline constexpr int kA16ActBytes      = 48;
-inline constexpr int kRingCounterSlots = 3; // one per concurrent pass phase (All, Resident, Staged)
+inline constexpr int kRingCounterSlots = 5; // one per pass phase (moe_pass::PassPhase)
 // The A4 residual routes keep the ring: it computes the narrow experts only, which are exact on
 // every W4A16 route, and their wide experts take the residual GEMM beside it.
 [[nodiscard]] inline bool ring_call(const ExpertShape& shape, ExpertActivation activation, WideA16 wide_a16,
@@ -445,6 +445,7 @@ struct Call {
     bool b16                   = false;
     const std::uint16_t* x_bf16 = nullptr;
     std::int32_t tile_columns  = kTileColumns;
+    ExpertLoraHook lora; // MoeExpertSource::lora
 };
 
 // Plans the call's wide work tiles in passes of `pass_jobs` jobs (the passes moe_experts stages),

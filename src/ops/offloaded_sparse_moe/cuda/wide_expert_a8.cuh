@@ -280,10 +280,12 @@ __device__ __forceinline__ int a8_tile_column(const TileContext& ctx, int m, int
 
 // SwiGLU of the gate/up tile into the entry's BF16 h row (A16Planes<G>::kHRowBytes apart): gate and up are
 // nvfp4_a8::row_output of rows 2i and 2i + 1 with the expert's multipliers.
-template <class G>
+template <class G, bool kLora = false>
 struct GateUpEpilogueA8 {
     const ExpertScales* scales;
     std::uint8_t* h_rows;
+    ExpertLoraHook lora{}; // with kLora
+    const std::int32_t* entries = nullptr;
 
     __device__ __forceinline__ void operator()(AccumulatorsA8& acc, const TileContext& ctx) const {
         using S               = ScheduleA8;
@@ -299,7 +301,8 @@ struct GateUpEpilogueA8 {
                 for (int r = 0; r < S::kMmaRows; ++r) {
                     const std::uint16_t gate = nvfp4_a8::row_output(acc[m][r][2 * half], sc.alpha_gate);
                     const std::uint16_t up   = nvfp4_a8::row_output(acc[m][r][2 * half + 1], sc.alpha_up);
-                    h[(ctx.row_block * S::kBlockRows + 16 * ctx.warp_n + 8 * r + 2 * ctx.tig) / 2] = canon::swiglu_bf16(gate, up);
+                    const int k = (ctx.row_block * S::kBlockRows + 16 * ctx.warp_n + 8 * r + 2 * ctx.tig) / 2;
+                    h[k]        = expert_lora::swiglu<kLora>(lora, kLora ? entries[ctx.first + column] : 0, k, gate, up);
                 }
             }
         }

@@ -174,7 +174,7 @@ struct NmmaPassArgs {
 
 // Gate/up CTA tile `bx` (intermediates 32 bx ..) of job `job`: every thread of the CTA calls it. The codebook is
 // in sm.cb already, or (load_codebook) loaded here and published by the x barrier.
-template <QType GU>
+template <QType GU, bool kLora>
 __device__ __forceinline__ void gate_up_nmma_task(NmmaGateUpShared<GU>& sm, const NmmaPassArgs& a, int job, int bx,
                                                   bool load_codebook) {
     namespace nm = ggml::nmma;
@@ -253,7 +253,7 @@ __device__ __forceinline__ void gate_up_nmma_task(NmmaGateUpShared<GU>& sm, cons
             const std::uint16_t up = static_cast<std::uint16_t>(__shfl_down_sync(0xFFFFFFFFU, y, 16));
             if (c < n && lane < 16 && lane % 4 == 0) {
                 h_plane[static_cast<std::size_t>(first + pass + c) * moe::wide::kA16HRowElements + i0 + lane / 4] =
-                    canon::swiglu_bf16(y, up);
+                    expert_lora::swiglu<kLora>(a.source.lora, kLora ? a.dispatch.entries[first + pass + c] : 0, i0 + lane / 4, y, up);
             }
         }
     };
@@ -288,11 +288,11 @@ __device__ __forceinline__ void gate_up_nmma_task(NmmaGateUpShared<GU>& sm, cons
 template <QType GU>
 constexpr int kNmmaGateUpBlocks = GU == QType::GGML_IQ2_S || GU == QType::GGML_IQ2_XS ? 1 : 2;
 
-template <QType GU>
+template <QType GU, bool kLora>
 __global__ void __launch_bounds__(kNmmaThreads, kNmmaGateUpBlocks<GU>) gate_up_nmma_ggml(NmmaPassArgs a) {
     extern __shared__ __align__(16) unsigned char nmma_shared[];
     pdl::trigger_dependents();
-    gate_up_nmma_task<GU>(*reinterpret_cast<NmmaGateUpShared<GU>*>(nmma_shared), a, a.job_base + static_cast<int>(blockIdx.y),
+    gate_up_nmma_task<GU, kLora>(*reinterpret_cast<NmmaGateUpShared<GU>*>(nmma_shared), a, a.job_base + static_cast<int>(blockIdx.y),
                           static_cast<int>(blockIdx.x), true);
 }
 
@@ -490,7 +490,7 @@ __device__ __forceinline__ bool ggml_tile_of(const MoeDispatch& dispatch, const 
     return out.column0 < out.count;
 }
 
-template <QType GU>
+template <QType GU, bool kLora>
 __global__ void __launch_bounds__(kGgmlTileThreads, 1)
     gate_up_tile_ggml(const std::uint8_t* __restrict__ x_limbs, const std::int32_t* __restrict__ x_emax,
                       MoeDispatch dispatch, MoeExpertSource source, int top_k,
@@ -558,7 +558,7 @@ __global__ void __launch_bounds__(kGgmlTileThreads, 1)
                 if (mi < wt.mtiles && nt < wt.ntiles && r < kGgmlTileUnits && tl.column0 + c < tl.count) {
                     const std::uint16_t y = ggml::output_bf16(acc.r[mi][nt][q], x_emax[token(c)], GU);
                     h_plane[static_cast<std::size_t>(tl.first + tl.column0 + c) * moe::wide::kA16HRowElements + i0 + r] =
-                        canon::swiglu_bf16(y, up[r][c]);
+                        expert_lora::swiglu<kLora>(source.lora, kLora ? dispatch.entries[tl.first + tl.column0 + c] : 0, i0 + r, y, up[r][c]);
                 }
             }
         }
@@ -783,7 +783,7 @@ __device__ __forceinline__ std::uint16_t bf16_bits(float v) { return __bfloat16_
 // Gate/up tiles of the pass: CTA (p, y) takes row pair p (intermediates 64 p .. 64 p + 63: its gate
 // rows, then its up rows) of the pass's tiles y, y + gridDim.y, ...
 // T: the CTA's threads (ggml::bf16::kDecodeThreads).
-template <QType GU, int T>
+template <QType GU, int T, bool kLora>
 __global__ void __launch_bounds__(T, 1)
     ggml_gate_up_decode(const std::uint16_t* __restrict__ x, MoeDispatch dispatch, MoeExpertSource source, int top_k,
                         const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ tiles,
@@ -844,7 +844,9 @@ __global__ void __launch_bounds__(T, 1)
                             if (col0 + c < count) {
                                 const std::uint16_t y = bf16_bits(ldexpf(acc.r[mi][nt][q], kappa_log2));
                                 h_plane[static_cast<std::size_t>(first + col0 + c) * moe::wide::kA16HRowElements +
-                                        pair * ggml::tile::kTileRows + r] = canon::swiglu_bf16(y, up[r * b::kColumns + c]);
+                                        pair * ggml::tile::kTileRows + r] =
+                                    expert_lora::swiglu<kLora>(source.lora, kLora ? dispatch.entries[first + col0 + c] : 0, pair * ggml::tile::kTileRows + r, y,
+                                                               up[r * b::kColumns + c]);
                             }
                         }
                     }
@@ -926,7 +928,7 @@ int bf16_expert_sms() {
 
 // The stage-decode route's wide jobs of a pass (after its narrow kernels): one plan, one gate/up
 // launch and one down launch over every wide job of the pass.
-template <QType GU, QType D>
+template <QType GU, QType D, bool kLora>
 void launch_decode_pass_ggml(const std::uint16_t* x, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                              const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                              const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream) {
@@ -938,7 +940,7 @@ void launch_decode_pass_ggml(const std::uint16_t* x, const MoeDispatch& dispatch
                   "the stage-decode tiles' shared memory fits a CTA");
     constexpr int kT = b::kDecodeThreads;
     static const bool configured = [] {
-        return cudaFuncSetAttribute(ggml_gate_up_decode<GU, kT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        return cudaFuncSetAttribute(ggml_gate_up_decode<GU, kT, kLora>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     kGateUpShared) == cudaSuccess &&
                cudaFuncSetAttribute(ggml_down_decode<D, kT>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDownShared) ==
                    cudaSuccess;
@@ -952,7 +954,7 @@ void launch_decode_pass_ggml(const std::uint16_t* x, const MoeDispatch& dispatch
     const int sms = bf16_expert_sms();
     const dim3 gate_up_grid(kBf16GateUpPairs, (2 * sms + kBf16GateUpPairs - 1) / kBf16GateUpPairs);
     const dim3 down_grid(kBf16DownTiles, (2 * sms + kBf16DownTiles - 1) / kBf16DownTiles);
-    ggml_gate_up_decode<GU, kT><<<gate_up_grid, kT, kGateUpShared, stream>>>(
+    ggml_gate_up_decode<GU, kT, kLora><<<gate_up_grid, kT, kGateUpShared, stream>>>(
         x, dispatch, source, top_k, job_records, layout.tiles, layout.pass_tiles, jobs, h_plane, ggml::kappa_log2(GU));
     check_launch("ggml stage-decode gate/up tiles");
     ggml_down_decode<D, kT><<<down_grid, kT, kDownShared, stream>>>(
@@ -963,7 +965,7 @@ void launch_decode_pass_ggml(const std::uint16_t* x, const MoeDispatch& dispatch
 
 // `entries` is the call's entry count when the call is wide (planned by launch_plan_ggml), else 0;
 // `columns` its column count (T).
-template <QType GU, QType D>
+template <QType GU, QType D, bool kLora>
 void launch_expert_pass_ggml(const bf16* x, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                              const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                              const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
@@ -977,7 +979,7 @@ void launch_expert_pass_ggml(const bf16* x, const MoeDispatch& dispatch, const M
                    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)) ==
                        cudaSuccess;
         };
-        return shared_carveout(gate_up_nmma_ggml<GU>, sizeof(NmmaGateUpShared<GU>)) &&
+        return shared_carveout(gate_up_nmma_ggml<GU, kLora>, sizeof(NmmaGateUpShared<GU>)) &&
                shared_carveout(down_nmma_ggml<D>, nmma_down_shared_bytes<D>(moe::kMaxColumns));
     }();
     if (!configured_narrow) {
@@ -1006,7 +1008,7 @@ void launch_expert_pass_ggml(const bf16* x, const MoeDispatch& dispatch, const M
     if (part != PassPart::Down) {
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
                                     {dim3(kNmmaGateUpCtas, jobs), dim3(kNmmaThreads), sizeof(NmmaGateUpShared<GU>), stream},
-                                    gate_up_nmma_ggml<GU>, args));
+                                    gate_up_nmma_ggml<GU, kLora>, args));
         check_launch("ggml gate/up");
     }
     if (part == PassPart::GateUp) { return; }
@@ -1018,7 +1020,7 @@ void launch_expert_pass_ggml(const bf16* x, const MoeDispatch& dispatch, const M
     if (entries == 0) { return; }
     if (source.wide_a16 == moe::WideA16::kGgmlBf16 &&
         moe::route_width(source, columns) >= moe::wide::kGgmlStageDecodeMinColumns) {
-        launch_decode_pass_ggml<GU, D>(reinterpret_cast<const std::uint16_t*>(x), dispatch, source, top_k, job_records, flags,
+        launch_decode_pass_ggml<GU, D, kLora>(reinterpret_cast<const std::uint16_t*>(x), dispatch, source, top_k, job_records, flags,
                                        base, jobs, layout, outputs, stream);
         return;
     }
@@ -1027,13 +1029,13 @@ void launch_expert_pass_ggml(const bf16* x, const MoeDispatch& dispatch, const M
     constexpr int kTileShared = static_cast<int>(sizeof(ggml::tile::Shared));
     constexpr int kDownShared = static_cast<int>(sizeof(GgmlDownShared<D>));
     static const bool configured = [] {
-        return cudaFuncSetAttribute(gate_up_tile_ggml<GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, kTileShared) ==
+        return cudaFuncSetAttribute(gate_up_tile_ggml<GU, kLora>, cudaFuncAttributeMaxDynamicSharedMemorySize, kTileShared) ==
                    cudaSuccess &&
                cudaFuncSetAttribute(down_resident_ggml<D>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDownShared) ==
                    cudaSuccess;
     }();
     if (!configured) { throw std::runtime_error("offloaded_sparse_moe: the ggml tiles' shared memory exceeds the device's"); }
-    gate_up_tile_ggml<GU><<<dim3(moe::kIntermediate / kGgmlTileUnits, tile_bound), kGgmlTileThreads, kTileShared, stream>>>(
+    gate_up_tile_ggml<GU, kLora><<<dim3(moe::kIntermediate / kGgmlTileUnits, tile_bound), kGgmlTileThreads, kTileShared, stream>>>(
         layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, layout.tiles, layout.pass_tiles, base, jobs,
         h_plane);
     check_launch("ggml gate/up tiles");
@@ -1059,8 +1061,10 @@ void launch_pass_ggml(const bf16* x, const MoeDispatch& dispatch, const MoeExper
     const QType gu = source.ggml.gate_up_format, d = source.ggml.down_format;
 #define INFERNIX_GGML_PAIR(G, DD)                                                                                       \
     if (gu == G && d == DD) {                                                                                          \
-        launch_expert_pass_ggml<G, DD>(x, dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs,   \
-                                       stream, phase, entries, columns, part);                                        \
+        with_expert_lora(source, [&]<bool kLora>() {                                                                   \
+            launch_expert_pass_ggml<G, DD, kLora>(x, dispatch, source, top_k, job_records, flags, base, jobs, layout, \
+                                                  outputs, stream, phase, entries, columns, part);                    \
+        });                                                                                                            \
         return;                                                                                                        \
     }
     INFERNIX_GGML_PAIR(QType::GGML_IQ2_XXS, QType::GGML_IQ4_NL)

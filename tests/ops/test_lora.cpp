@@ -90,6 +90,48 @@ int compare_bits(const std::string& label, const std::uint16_t* got, const std::
     return 1;
 }
 
+// An input narrower than A's K (Flash-Next's shared down: 640 values under a K of 768): the bits of the whole form over x with zeros behind it, whatever A holds in
+// the columns past x's width, and nothing read there (x's buffer ends with its last column).
+int check_partial_shrink() {
+    int failures = 0;
+    for (const auto [rows, width, k] : {std::array{16, 640, 768}, std::array{64, 640, 768}, std::array{32, 16, 256}, std::array{48, 1008, 1024}}) {
+        constexpr std::int32_t kMaxT = 300;
+        const auto a = random_bf16(static_cast<std::size_t>(rows) * k, 31 + rows, -0.03F, 0.03F);
+        const auto x = random_bf16(static_cast<std::size_t>(width) * kMaxT, 37 + width, -2.0F, 2.0F);
+        std::vector<std::uint16_t> padded(static_cast<std::size_t>(k) * kMaxT, 0);
+        for (std::int32_t t = 0; t < kMaxT; ++t) { std::copy_n(x.begin() + static_cast<std::ptrdiff_t>(t) * width, width, padded.begin() + static_cast<std::ptrdiff_t>(t) * k); }
+        DeviceBuffer a_d(a.size() * 2), padded_d(padded.size() * 2);
+        a_d.copy_from_host(a.data(), a_d.bytes);
+        padded_d.copy_from_host(padded.data(), padded_d.bytes);
+        const std::uint8_t flags[] = {0, 1};
+        DeviceBuffer flags_d(sizeof(flags));
+        flags_d.copy_from_host(flags, sizeof(flags));
+        for (const std::int32_t t : {1, 2, 8, 9, 16, 17, 33, 300}) {
+            DeviceBuffer x_d(static_cast<std::size_t>(width) * t * 2), u_d(static_cast<std::size_t>(rows) * t * 2), slots_d(static_cast<std::size_t>(t) * 4);
+            x_d.copy_from_host(x.data(), x_d.bytes);
+            std::vector<std::int32_t> slots(static_cast<std::size_t>(t));
+            for (std::int32_t i = 0; i < t; ++i) { slots[static_cast<std::size_t>(i)] = i % 2; }
+            slots_d.copy_from_host(slots.data(), slots_d.bytes);
+            for (const bool gated : {false, true}) {
+                ops::LoraShrinkWeight weight{a_d.p, rows, k};
+                if (gated) { weight.lanes = {static_cast<const std::uint8_t*>(flags_d.p), static_cast<const std::int32_t*>(slots_d.p), 1}; }
+                const auto run = [&](void* data, std::int32_t columns) {
+                    Tensor u(u_d.p, DType::BF16, {rows, t});
+                    ops::lora_shrink(Tensor(data, DType::BF16, {columns, t}), weight, u, nullptr);
+                    test::cuda_synchronize();
+                    std::vector<std::uint16_t> out(static_cast<std::size_t>(rows) * t);
+                    u_d.copy_to_host(out.data(), u_d.bytes);
+                    return out;
+                };
+                const auto got = run(x_d.p, width), want = run(padded_d.p, k);
+                failures += compare_bits("partial shrink [" + std::to_string(rows) + "," + std::to_string(k) + "] of " + std::to_string(width) + " values, T " + std::to_string(t) + (gated ? ", gated" : ""),
+                                         got.data(), want.data(), got.size());
+            }
+        }
+    }
+    return failures;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 int check_shrink() {
     int failures                 = 0;
@@ -1472,6 +1514,8 @@ int check_qwen4_35b() {
          {{512, 0, 2.0F}, {1024, 1, 0.5F}}},
         {"projection_fp32 router [257,2048]", Q35Op::Router, 257, 2048, {1, 2, 7, 8, 9, 16}, 16,
          {{256, -1, 0.0F}, {257, 0, 2.0F}}},
+        // The 122B's: eight staged columns are 48 KiB of shared memory.
+        {"projection_fp32 router [257,3072]", Q35Op::Router, 257, 3072, {1, 5, 6, 8, 9, 16}, 16, {{256, 0, 2.0F}, {257, 1, 0.5F}}},
     };
     int failures = 0;
     for (const Q35Problem& p : problems) {
@@ -1771,11 +1815,16 @@ INFERNIX_OP_TEST(lora) {
     // the 122B's K 3072 / 8192 only).
     const qw::PatternedWeightOptions fp8_static{.activation_scale = 1.0F / 256.0F};
     // `qwen4-35b` alone: that section only (the 35B's Dense8 instances).
+    if (argc >= 2 && std::string(argv[1]) == "partial-shrink") {
+        run("partial shrink", [&] { return check_partial_shrink(); });
+        return failures == 0 ? 0 : 1;
+    }
     if (argc >= 2 && std::string(argv[1]) == "qwen4-35b") {
         run("qwen4-35b", [&] { return check_qwen4_35b(); });
         run("rounded linear", [&] { return check_rounded_linear(); });
         return failures == 0 ? 0 : 1;
     }
+    run("partial shrink", [&] { return check_partial_shrink(); });
     run("shrink", [&] { return check_shrink(); });
     run("qwen4-35b", [&] { return check_qwen4_35b(); });
     run("rounded linear", [&] { return check_rounded_linear(); });

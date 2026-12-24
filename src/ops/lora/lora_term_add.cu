@@ -31,6 +31,8 @@ struct TermParams {
     std::int32_t columns;
     const std::uint8_t* enabled;
     const std::int32_t* slots;
+    std::int32_t width;
+    bool alone;
 };
 
 template <bool Fp32>
@@ -99,14 +101,15 @@ __device__ __forceinline__ void term_body(const TermParams& a) {
         // operand: U's column g of the fragment.
         const int c0 = t0 + mn * 8 + 2 * q, c1 = c0 + 1;
         const auto live = [&](int c) {
-            return c < a.columns && (!a.enabled || (a.slots[c] >= 0 && a.enabled[a.slots[c]]));
+            return c < a.columns && (!a.enabled || (a.slots[c / a.width] >= 0 && a.enabled[a.slots[c / a.width]]));
         };
         const bool live0 = live(c0), live1 = live(c1);
         float acc[4];
-        acc[0] = has_lo && live0 ? load_y<Fp32>(t.y, t.y_stride, c0, r_lo) : 0.0F;
-        acc[1] = has_lo && live1 ? load_y<Fp32>(t.y, t.y_stride, c1, r_lo) : 0.0F;
-        acc[2] = has_hi && live0 ? load_y<Fp32>(t.y, t.y_stride, c0, r_hi) : 0.0F;
-        acc[3] = has_hi && live1 ? load_y<Fp32>(t.y, t.y_stride, c1, r_hi) : 0.0F;
+        const bool read = !a.alone;
+        acc[0] = read && has_lo && live0 ? load_y<Fp32>(t.y, t.y_stride, c0, r_lo) : 0.0F;
+        acc[1] = read && has_lo && live1 ? load_y<Fp32>(t.y, t.y_stride, c1, r_lo) : 0.0F;
+        acc[2] = read && has_hi && live0 ? load_y<Fp32>(t.y, t.y_stride, c0, r_hi) : 0.0F;
+        acc[3] = read && has_hi && live1 ? load_y<Fp32>(t.y, t.y_stride, c1, r_hi) : 0.0F;
         const int token  = t0 + mn * 8 + g;
         const bool has_u = token < a.columns;
         const std::uint16_t* u_col = t.u + static_cast<std::int64_t>(has_u ? token : 0) * t.u_stride;
@@ -179,12 +182,14 @@ void lora_term_add(const LoraTermArgs& a, cudaStream_t stream) {
     }
     TermParams p{};
     p.count   = a.count;
-    if ((a.enabled == nullptr) != (a.slots == nullptr)) {
+    if ((a.enabled == nullptr) != (a.slots == nullptr) || a.width <= 0 || a.columns % a.width != 0) {
         throw std::invalid_argument("lora_term_add: incomplete lane selection");
     }
     p.enabled = a.enabled;
     p.slots = a.slots;
+    p.width = a.width;
     p.columns = a.columns;
+    p.alone = a.alone;
     int ctas  = 0;
     for (int i = 0; i < a.count; ++i) {
         const LoraTermTarget& t = a.targets[i];

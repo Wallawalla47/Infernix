@@ -13,6 +13,7 @@
 #include "ops/linear/q5/q5_rowsplit_storage.cuh"
 #include "ops/linear/q6/q6_ring_codec.cuh"
 #include "ops/linear/q6/q6_rowsplit_storage.cuh"
+#include "infernix/ops/expert_lora.h"
 #include "ops/sparse_moe/decode/sparse_moe_decode.h"
 #include "ops/sparse_moe/sparse_moe_route.cuh"
 #include "ops/sparse_moe/small_t/sparse_moe_small_t.h"
@@ -23,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 
 namespace infernix::ops::detail {
@@ -281,6 +283,29 @@ sparse_moe_prefill_index_kernel(const int* __restrict__ ids, const int* __restri
     packed_token[packed]     = token;
 }
 
+// Each packed column's expert and token, for an adapter's terms.
+__global__ void sparse_moe_prefill_packed_entries_kernel(const int* __restrict__ ids, const int* __restrict__ packed_index, int* __restrict__ packed_ids,
+                                                         int* __restrict__ packed_token, int assignments) {
+    const int assignment = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (assignment >= assignments) { return; }
+    const int packed     = packed_index[assignment];
+    packed_ids[packed]   = ids[assignment];
+    packed_token[packed] = assignment / kTopK;
+}
+
+// SiLU(gate) up of row `row` in activation column `column`, with an adapter's terms (BF16 [columns][2 I], null: none) on both sums first.
+template <bool Lora>
+__device__ __forceinline__ float activate(const std::uint16_t* terms, std::int64_t column, int row, float gate, float up) {
+    if constexpr (Lora) {
+        if (terms != nullptr) {
+            const std::uint16_t* own = terms + column * (2 * kIntermediate) + row;
+            gate += __uint_as_float(static_cast<std::uint32_t>(own[0]) << 16);
+            up += __uint_as_float(static_cast<std::uint32_t>(own[kIntermediate]) << 16);
+        }
+    }
+    return silu(gate) * up;
+}
+
 constexpr int kExpertBM     = 64;
 constexpr int kExpertBN     = 64;
 constexpr int kExpertBK     = 64;
@@ -320,13 +345,13 @@ constexpr int kGateUpDeepJobsDen = 4;
 // RingTails: the job list holds 128-column jobs (the staging-ring plan below) and this kernel takes only those of at
 // most ExpertBN columns; the ring kernel takes the rest.
 template <int ExpertWarps, int ExpertBN, int Stages = kExpertStages,
-          GateUpRoute Route = GateUpRoute::Any, bool RingTails = false>
+          GateUpRoute Route = GateUpRoute::Any, bool RingTails = false, bool Lora = false>
 __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gate_up_kernel(
     const __nv_bfloat16* __restrict__ x, const int* __restrict__ packed_token,
     const int* __restrict__ expert_offsets, const int* __restrict__ route_job_experts,
     const int* __restrict__ route_job_columns, const int* __restrict__ route_job_count,
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
-    __nv_bfloat16* __restrict__ activation) {
+    __nv_bfloat16* __restrict__ activation, const std::uint16_t* __restrict__ terms) {
     if constexpr (Route != GateUpRoute::Any) {
         const bool spread =
             route_job_count[0] * kGateUpDeepJobsDen < kGateUpDeepJobsNum * route_job_count[1];
@@ -533,15 +558,15 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
                     const int local_col1 = local_col0 + 1;
                     if (local_col0 < cols) {
                         activation[static_cast<std::int64_t>(col0) * kIntermediate + row0] =
-                            __float2bfloat16_rn(silu(acc[mi][ni][0]) * acc[mi + 2][ni][0]);
+                            __float2bfloat16_rn(activate<Lora>(terms, col0, row0, acc[mi][ni][0], acc[mi + 2][ni][0]));
                         activation[static_cast<std::int64_t>(col0) * kIntermediate + row1] =
-                            __float2bfloat16_rn(silu(acc[mi][ni][2]) * acc[mi + 2][ni][2]);
+                            __float2bfloat16_rn(activate<Lora>(terms, col0, row1, acc[mi][ni][2], acc[mi + 2][ni][2]));
                     }
                     if (local_col1 < cols) {
                         activation[static_cast<std::int64_t>(col1) * kIntermediate + row0] =
-                            __float2bfloat16_rn(silu(acc[mi][ni][1]) * acc[mi + 2][ni][1]);
+                            __float2bfloat16_rn(activate<Lora>(terms, col1, row0, acc[mi][ni][1], acc[mi + 2][ni][1]));
                         activation[static_cast<std::int64_t>(col1) * kIntermediate + row1] =
-                            __float2bfloat16_rn(silu(acc[mi][ni][3]) * acc[mi + 2][ni][3]);
+                            __float2bfloat16_rn(activate<Lora>(terms, col1, row1, acc[mi][ni][3], acc[mi + 2][ni][3]));
                     }
                 }
             }
@@ -649,12 +674,12 @@ __device__ __forceinline__ void store_split_activation(__nv_bfloat16* high, __nv
 // both were declared before, eight warps had an SM to themselves. RTX 5090, sparse_moe_bench (q4-q5, the whole MoE
 // call, CUDA graph, cold L2, A B B A, same output hash, 2026-11-10): -2.7 .. -4.6 % at 1,024-4,096 tokens, level
 // at 512; the 35B's prefill -1.6 % at 1,024 tokens, -1.7 % at 4,096.
-template <bool Routed, bool Adaptive = false>
+template <bool Routed, bool Adaptive = false, bool Lora = false>
 __global__ __launch_bounds__(kExpertThreads, 3) void sparse_moe_prefill_q8_gate_up_kernel(
     const __nv_bfloat16* __restrict__ input, const int* __restrict__ expert_offsets,
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     __nv_bfloat16* __restrict__ activation, __nv_bfloat16* __restrict__ activation_low, int tokens,
-    const int* __restrict__ route_job_count) {
+    const int* __restrict__ route_job_count, const std::uint16_t* __restrict__ terms) {
     __shared__ __align__(16) __nv_bfloat16 As[kExpertBM * kExpertBK];
     __shared__ __align__(16) __nv_bfloat16 Bs[kExpertStages][kExpertBN * kExpertBK];
     __shared__ __align__(16) std::uint8_t Cr[kExpertBM * kExpertBK];
@@ -766,18 +791,18 @@ __global__ __launch_bounds__(kExpertThreads, 3) void sparse_moe_prefill_q8_gate_
                 if (local_col0 < cols) {
                     store_split_activation(activation, activation_low,
                                            static_cast<std::int64_t>(col0) * kIntermediate + row0,
-                                           silu(acc[mi][0]) * acc[mi + 2][0]);
+                                           activate<Lora>(terms, col0, row0, acc[mi][0], acc[mi + 2][0]));
                     store_split_activation(activation, activation_low,
                                            static_cast<std::int64_t>(col0) * kIntermediate + row1,
-                                           silu(acc[mi][2]) * acc[mi + 2][2]);
+                                           activate<Lora>(terms, col0, row1, acc[mi][2], acc[mi + 2][2]));
                 }
                 if (local_col1 < cols) {
                     store_split_activation(activation, activation_low,
                                            static_cast<std::int64_t>(col1) * kIntermediate + row0,
-                                           silu(acc[mi][1]) * acc[mi + 2][1]);
+                                           activate<Lora>(terms, col1, row0, acc[mi][1], acc[mi + 2][1]));
                     store_split_activation(activation, activation_low,
                                            static_cast<std::int64_t>(col1) * kIntermediate + row1,
-                                           silu(acc[mi][3]) * acc[mi + 2][3]);
+                                           activate<Lora>(terms, col1, row1, acc[mi][3], acc[mi + 2][3]));
                 }
             }
         }
@@ -1062,12 +1087,13 @@ struct ExpertGateUpRingCodec {
     }
 };
 
+template <bool Lora>
 __global__ __launch_bounds__(ExpertGateUpRing::kThreads, 1) void sparse_moe_prefill_q4_gate_up_ring_kernel(
     const __nv_bfloat16* __restrict__ x, const int* __restrict__ packed_token,
     const int* __restrict__ expert_offsets, const int* __restrict__ route_job_experts,
     const int* __restrict__ route_job_columns, const int* __restrict__ route_job_count,
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
-    __nv_bfloat16* __restrict__ activation) {
+    __nv_bfloat16* __restrict__ activation, const std::uint16_t* __restrict__ terms) {
     using Ring = ExpertGateUpRing;
     using Tile = ExpertRingTile;
     constexpr int kTileLogicalRows = Tile::BM / 2; // gate rows (and up rows) of a tile
@@ -1124,14 +1150,15 @@ __global__ __launch_bounds__(ExpertGateUpRing::kThreads, 1) void sparse_moe_pref
 #pragma unroll
             for (int ni = 0; ni < Tile::NT; ++ni) {
                 const int local = wn * Tile::WN + ni * 8 + 2 * lid;
-                auto* out = activation + static_cast<std::int64_t>(begin + column_base + local) * kIntermediate + row0;
+                const std::int64_t column = begin + column_base + local;
+                auto* out = activation + column * kIntermediate + row0;
                 if (local < cols) {
-                    out[0] = __float2bfloat16_rn(silu(acc[mi][ni][0]) * acc[mi + Tile::MT / 2][ni][0]);
-                    out[8] = __float2bfloat16_rn(silu(acc[mi][ni][2]) * acc[mi + Tile::MT / 2][ni][2]);
+                    out[0] = __float2bfloat16_rn(activate<Lora>(terms, column, row0, acc[mi][ni][0], acc[mi + Tile::MT / 2][ni][0]));
+                    out[8] = __float2bfloat16_rn(activate<Lora>(terms, column, row0 + 8, acc[mi][ni][2], acc[mi + Tile::MT / 2][ni][2]));
                 }
                 if (local + 1 < cols) {
-                    out[kIntermediate]     = __float2bfloat16_rn(silu(acc[mi][ni][1]) * acc[mi + Tile::MT / 2][ni][1]);
-                    out[kIntermediate + 8] = __float2bfloat16_rn(silu(acc[mi][ni][3]) * acc[mi + Tile::MT / 2][ni][3]);
+                    out[kIntermediate]     = __float2bfloat16_rn(activate<Lora>(terms, column + 1, row0, acc[mi][ni][1], acc[mi + Tile::MT / 2][ni][1]));
+                    out[kIntermediate + 8] = __float2bfloat16_rn(activate<Lora>(terms, column + 1, row0 + 8, acc[mi][ni][3], acc[mi + Tile::MT / 2][ni][3]));
                 }
             }
         }
@@ -1211,14 +1238,14 @@ __global__ __launch_bounds__(ExpertDownRing::kThreads, 1) void sparse_moe_prefil
 
 // Q8 down: the gate/up kernel's activation high and low planes, each through the exact Q8
 // arithmetic (q8_expert_tile_mma).
-template <bool Routed, bool Adaptive = false>
+template <bool Routed, bool Adaptive = false, bool Lora = false>
 __global__ __launch_bounds__(kExpertThreads, 2) void sparse_moe_prefill_q8_down_kernel(
     const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ input_low,
     const int* __restrict__ expert_offsets,
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     __nv_bfloat16* __restrict__ grouped_output, const float* __restrict__ routed_sum,
     const float* __restrict__ shared_scale, __nv_bfloat16* __restrict__ destination, int tokens,
-    const int* __restrict__ route_job_count) {
+    const int* __restrict__ route_job_count, const std::uint16_t* __restrict__ terms) {
     __shared__ __align__(16) __nv_bfloat16 As[kExpertBM * kExpertBK];
     __shared__ __align__(16) __nv_bfloat16 Bs[kExpertStages][kExpertBN * kExpertBK];
     __shared__ __align__(16) __nv_bfloat16 Bl[kExpertStages][kExpertBN * kExpertBK];
@@ -1331,6 +1358,7 @@ __global__ __launch_bounds__(kExpertThreads, 2) void sparse_moe_prefill_q8_down_
                         grouped_output[static_cast<std::int64_t>(col) * kHidden + row] =
                             __float2bfloat16_rn(value);
                     } else {
+                        if constexpr (Lora) { value += __uint_as_float(static_cast<std::uint32_t>(terms[static_cast<std::int64_t>(col) * kHidden + row]) << 16); }
                         const float merged =
                             __bfloat162float(
                                 destination[static_cast<std::int64_t>(col) * kHidden + row]) +
@@ -1402,7 +1430,7 @@ __global__ void sparse_moe_prefill_reduce_kernel(const __nv_bfloat16* __restrict
 void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoePrefillPlan& plan,
                                const SparseMoePrefillWorkspace& workspace,
-                               DeviceExecutionView execution) {
+                               DeviceExecutionView execution, const SparseMoeLoraWorkspace* lora_workspace) {
     if (x.ne[1] != plan.tokens || destination.ne[1] != plan.tokens || plan.slice_tokens < 1) {
         throw std::invalid_argument("sparse_moe prefill: launch plan does not match tensors");
     }
@@ -1456,13 +1484,25 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
         const int adaptive_last = weights.routed_down.qtype == QType::Q5_G64_FP16   ? 51
                                   : weights.routed_down.qtype == QType::Q6_G64_FP16 ? 52
                                                                                     : 0;
-        const bool adaptive     = tokens >= 47 && tokens <= adaptive_last;
+        // An adapter's terms are the grouped route's packed columns: its calls leave the token route aside.
+        const bool adaptive     = tokens >= 47 && tokens <= adaptive_last && lora_workspace == nullptr;
+        std::optional<SparseMoeLoraCall> lora;
+        if (lora_workspace != nullptr) {
+            SparseMoeLoraWorkspace own = *lora_workspace;
+            const auto narrow          = [&](Tensor& t, int columns) { if (t.data != nullptr) { t = t.slice(1, 0, columns); } };
+            narrow(own.input_u, tokens), narrow(own.product_u, tokens), narrow(own.shared_terms, tokens), narrow(own.shared_down_terms, tokens), narrow(own.packed_ids, tokens);
+            // A Q4 routed gate/up gathers nothing: its terms stand where the down rows write afterwards.
+            if (own.terms.data == nullptr) { own.terms = Tensor(grouped_io, DType::BF16, {2 * kIntermediate, assignments}); } else { narrow(own.terms, assignments); }
+            lora.emplace(sparse_moe_lora_slice(weights.lora, token0, tokens), own, tokens, stream);
+            lora->input(input_slice);
+        }
 
         sparse_moe_prefill_router_mma_kernel<<<dim3((kRouterRows + kRouterBM - 1) / kRouterBM,
                                                     (tokens + kRouterBN - 1) / kRouterBN),
                                                kRouterThreads, 0, stream>>>(input, router, scores,
                                                                             tokens);
         CUDA_CHECK(cudaGetLastError());
+        if (lora) { lora->routing(scores, kSparseMoeRouterScoreRows); }
 
         sparse_moe_prefill_select_count_kernel<<<route_tiles, kRouterThreads, 0, stream>>>(
             scores, ids, alpha, shared_scale, local_rank, tile_counts, tokens);
@@ -1522,45 +1562,58 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
         }
         CUDA_CHECK(cudaGetLastError());
 
+        const bool expert_terms = lora && lora->terms().experts.gate_up();
+        const auto* terms       = expert_terms ? static_cast<const std::uint16_t*>(lora->workspace().terms.data) : nullptr;
+        auto* packed_ids        = lora ? static_cast<int*>(lora->workspace().packed_ids.data) : nullptr;
+        if (lora && lora->terms().experts.present()) {
+            sparse_moe_prefill_packed_entries_kernel<<<index_blocks, kExpertThreads, 0, stream>>>(ids, packed_index, packed_ids, packed_token, assignments);
+            CUDA_CHECK(cudaGetLastError());
+            lora->experts(input_slice, packed_ids, packed_token);
+        }
+
         const dim3 routed_gate_grid(kIntermediate / (kExpertBM / 2), kExperts);
+        const auto launch_gate_up = [&]<bool Lora>() {
         // Same predicate that decided whether packed_token was written above.
         if (ring) {
-            sparse_moe_prefill_q4_gate_up_ring_kernel
+            sparse_moe_prefill_q4_gate_up_ring_kernel<Lora>
                 <<<ring_gate_blocks, ExpertGateUpRing::kThreads,
-                   reserve_dynamic_shared<sparse_moe_prefill_q4_gate_up_ring_kernel, ExpertGateUpRing::kSharedBytes>(),
+                   reserve_dynamic_shared<sparse_moe_prefill_q4_gate_up_ring_kernel<Lora>, ExpertGateUpRing::kSharedBytes>(),
                    stream>>>(input, packed_token, offsets, route_job_experts, route_job_columns, route_job_count,
-                             routed_gate_codes, routed_gate_scales, routed_activation);
+                             routed_gate_codes, routed_gate_scales, routed_activation, terms);
             CUDA_CHECK(cudaGetLastError());
-            sparse_moe_prefill_q4_gate_up_kernel<8, 64, kExpertStages, GateUpRoute::Any, true>
+            sparse_moe_prefill_q4_gate_up_kernel<8, 64, kExpertStages, GateUpRoute::Any, true, Lora>
                 <<<routed_gate_blocks, 8 * 32, 0, stream>>>(
                     input, packed_token, offsets, route_job_experts, route_job_columns, route_job_count,
-                    routed_gate_codes, routed_gate_scales, routed_activation);
+                    routed_gate_codes, routed_gate_scales, routed_activation, terms);
         } else if (routed_gate_up_q4) {
             if (wide_plan) {
-                sparse_moe_prefill_q4_gate_up_kernel<8, 64>
+                sparse_moe_prefill_q4_gate_up_kernel<8, 64, kExpertStages, GateUpRoute::Any, false, Lora>
                     <<<routed_gate_blocks, 8 * 32, 0, stream>>>(
                         input, packed_token, offsets, route_job_experts, route_job_columns,
-                        route_job_count, routed_gate_codes, routed_gate_scales, routed_activation);
+                        route_job_count, routed_gate_codes, routed_gate_scales, routed_activation, terms);
             } else {
-                sparse_moe_prefill_q4_gate_up_kernel<4, 32, kExpertStages, GateUpRoute::Packed>
+                sparse_moe_prefill_q4_gate_up_kernel<4, 32, kExpertStages, GateUpRoute::Packed, false, Lora>
                     <<<routed_gate_blocks, 4 * 32, 0, stream>>>(
                         input, packed_token, offsets, route_job_experts, route_job_columns,
-                        route_job_count, routed_gate_codes, routed_gate_scales, routed_activation);
+                        route_job_count, routed_gate_codes, routed_gate_scales, routed_activation, terms);
                 sparse_moe_prefill_q4_gate_up_kernel<4, 32, kGateUpNarrowStages,
-                                                     GateUpRoute::Spread>
+                                                     GateUpRoute::Spread, false, Lora>
                     <<<routed_gate_blocks, 4 * 32, 0, stream>>>(
                         input, packed_token, offsets, route_job_experts, route_job_columns,
-                        route_job_count, routed_gate_codes, routed_gate_scales, routed_activation);
+                        route_job_count, routed_gate_codes, routed_gate_scales, routed_activation, terms);
             }
         } else if (weights.routed_gate_up.qtype == QType::Q8_G32_FP16) {
-            sparse_moe_prefill_q8_gate_up_kernel<true>
+            sparse_moe_prefill_q8_gate_up_kernel<true, false, Lora>
                 <<<routed_gate_grid, kExpertThreads, 0, stream>>>(
                     grouped_io, offsets, routed_gate_codes, routed_gate_scales, routed_activation,
-                    routed_activation_low, tokens, nullptr);
+                    routed_activation_low, tokens, nullptr, terms);
         } else {
             throw std::invalid_argument("sparse_moe prefill: unsupported gate/up codec");
         }
         CUDA_CHECK(cudaGetLastError());
+
+        };
+        if (expert_terms) { launch_gate_up.template operator()<true>(); } else { launch_gate_up.template operator()<false>(); }
 
         const dim3 shared_gate_grid(kIntermediate / (kExpertBM / 2),
                                     (tokens + kExpertBN - 1) / kExpertBN);
@@ -1568,12 +1621,17 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
             sparse_moe_prefill_q8_gate_up_kernel<false, true>
                 <<<shared_gate_grid, kExpertThreads, 0, stream>>>(
                     input, nullptr, shared_gate_codes, shared_gate_scales, shared_activation,
-                    shared_activation_low, tokens, route_job_count);
+                    shared_activation_low, tokens, route_job_count, nullptr);
+        } else if (lora && lora->terms().gate_up.present()) {
+            sparse_moe_prefill_q8_gate_up_kernel<false, false, true>
+                <<<shared_gate_grid, kExpertThreads, 0, stream>>>(
+                    input, nullptr, shared_gate_codes, shared_gate_scales, shared_activation,
+                    shared_activation_low, tokens, nullptr, lora->planes().shared_terms);
         } else {
             sparse_moe_prefill_q8_gate_up_kernel<false, false>
                 <<<shared_gate_grid, kExpertThreads, 0, stream>>>(
                     input, nullptr, shared_gate_codes, shared_gate_scales, shared_activation,
-                    shared_activation_low, tokens, nullptr);
+                    shared_activation_low, tokens, nullptr, nullptr);
         }
         CUDA_CHECK(cudaGetLastError());
 
@@ -1637,12 +1695,18 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
             sparse_moe_prefill_q8_down_kernel<true>
                 <<<routed_down_grid, kExpertThreads, 0, stream>>>(
                     routed_activation, routed_activation_low, offsets, routed_down_codes,
-                    routed_down_scales, grouped_io, nullptr, nullptr, nullptr, tokens, nullptr);
+                    routed_down_scales, grouped_io, nullptr, nullptr, nullptr, tokens, nullptr, nullptr);
             break;
         default:
             throw std::invalid_argument("sparse_moe prefill: unsupported down codec");
         }
         CUDA_CHECK(cudaGetLastError());
+        if (lora && lora->terms().experts.down()) {
+            Tensor outputs(grouped_io, DType::BF16, {kHidden, assignments});
+            expert_lora_down(Tensor(routed_activation, DType::BF16, {kIntermediate, assignments}), lora->workspace().packed_ids, lora->terms().experts,
+                             lora->terms().lanes, outputs, stream, {.columns = packed_token});
+        }
+        if (lora) { lora->shared_down(Tensor(shared_activation, DType::BF16, {kIntermediate, tokens})); }
 
         if (adaptive) {
             sparse_moe_prefill_reduce_kernel<true><<<tokens, kExpertThreads, 0, stream>>>(
@@ -1659,12 +1723,17 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                 <<<shared_down_grid, kExpertThreads, 0, stream>>>(
                     shared_activation, shared_activation_low, nullptr, shared_down_codes,
                     shared_down_scales, nullptr, routed_sum, shared_scale, output, tokens,
-                    route_job_count);
+                    route_job_count, nullptr);
+        } else if (lora && lora->terms().product.a != nullptr) {
+            sparse_moe_prefill_q8_down_kernel<false, false, true>
+                <<<shared_down_grid, kExpertThreads, 0, stream>>>(
+                    shared_activation, shared_activation_low, nullptr, shared_down_codes,
+                    shared_down_scales, nullptr, routed_sum, shared_scale, output, tokens, nullptr, lora->planes().shared_down_terms);
         } else {
             sparse_moe_prefill_q8_down_kernel<false, false>
                 <<<shared_down_grid, kExpertThreads, 0, stream>>>(
                     shared_activation, shared_activation_low, nullptr, shared_down_codes,
-                    shared_down_scales, nullptr, routed_sum, shared_scale, output, tokens, nullptr);
+                    shared_down_scales, nullptr, routed_sum, shared_scale, output, tokens, nullptr, nullptr);
         }
         CUDA_CHECK(cudaGetLastError());
     }

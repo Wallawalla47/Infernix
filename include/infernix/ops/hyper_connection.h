@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "infernix/ops/expert_lora.h"
 #include "infernix/ops/linear.h"
 
 #include <cuda_runtime.h>
@@ -85,11 +86,13 @@ void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending, Tensor&
 /// t]), the products accumulated in slot order in FP32 (one contracted multiply-add each, from 0), and the residual
 /// gets hyper_connection_inject's expression of v. `routed` BF16 [H, top_k * T], `weights` FP32 [top_k, T],
 /// `shared_gate` FP32 [T], `shared` BF16 [H, T]: contiguous, 16-byte aligned.
+/// `lora` (none without h): the down terms that `routed` and `shared` still lack (CombineLora, its `u` unused), added first as moe_combine_inject adds them.
 struct MoeCombinePending {
     Tensor routed;
     Tensor weights;
     Tensor shared_gate;
     Tensor shared;
+    CombineLora lora{};
 };
 
 /// The top-k the combined mix is built for.

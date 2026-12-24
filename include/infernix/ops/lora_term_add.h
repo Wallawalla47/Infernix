@@ -39,9 +39,12 @@ struct LoraTermArgs {
     bool fp32_out        = false;
     LoraTermTarget targets[kMaxLoraTermTargets];
     std::int32_t count = 0;
-    // Optional device lane selection. One slot per column, negative for padding. Disabled outputs stay untouched.
+    // Optional device lane selection. One slot for every `width` columns, negative for padding. Disabled outputs stay untouched.
     const std::uint8_t* enabled = nullptr;
     const std::int32_t* slots = nullptr;
+    std::int32_t width = 1;
+    // The terms by themselves, fl32(c * scale) as the outputs would take them: y is written, not read.
+    bool alone = false;
 };
 
 // Adds every target's term to its output in one launch. Reads y, U and B; writes y; no workspace. A consumer of the

@@ -1,5 +1,6 @@
 #include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
 
+#include "ops/expert_lora/cpu_expert_lora.h"
 #include "ops/mxfp4/mxfp4_exact.h"
 #include "ops/offloaded_sparse_moe/cpu/x86_mad.h"
 
@@ -819,10 +820,15 @@ void mxfp4_relu2_table(float clamp, std::uint16_t* table) {
 
 void mxfp4_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const A16CpuBlock* const* x,
               const std::uint8_t* const* x_flags, const int* x_emax, int ncols, int rg_begin, int rg_end,
-              const std::uint16_t* relu2, std::uint16_t* const* h, int prefetch_bytes) {
+              const std::uint16_t* relu2, std::uint16_t* const* h, int prefetch_bytes, const CpuExpertTerms* terms) {
     if (rg_end > shape.intermediate / 16) { throw std::invalid_argument("offloaded_moe: MXFP4 up rows beyond I"); }
     rows_bf16(isa, record, shape.hidden / 32, rg_begin, rg_end, x, x_flags, x_emax, ncols, prefetch_bytes,
               [&](int rg, int c, const std::uint16_t* u) {
+                  std::uint16_t up[16];
+                  if (terms != nullptr && terms->column[c] != nullptr) {
+                      expert_lora::cpu_adapt(isa != CpuIsa::kScalar, u, terms->column[c] + 16 * rg, 16, up);
+                      u = up;
+                  }
                   for (int row = 0; row < 16; ++row) { h[c][16 * rg + row] = relu2[u[row]]; }
               });
 }

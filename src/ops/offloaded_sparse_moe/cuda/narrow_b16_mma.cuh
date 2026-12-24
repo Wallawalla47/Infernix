@@ -44,6 +44,10 @@ struct B16Args {
     PassPhase phase;
     int job_wait;
     int gate_up_ctas; // a job's
+    // The down pass's kLora instance (MoeExpertLora::down_in_experts): the down rows' factors, the columns that take them, and where its B16DownTerms lie.
+    ExpertLoraFactors factors{};
+    LoraLaneMask lanes{};
+    int terms_at = 0;
 };
 
 // One unit's product for thread (g, t) of a warp: rows g and g + 8 of the unit against the thread's column (g) of the tile. `x`: the
@@ -76,7 +80,7 @@ struct B16GateUpShared {
     static_assert(F::kGroups * 32 * 4 * sizeof(float) <= sizeof(ring), "the second half's sums fit the rings");
 };
 
-template <class G, class F>
+template <class G, class F, bool kLora>
 __global__ void __launch_bounds__(F::kThreads, F::kPerSm) gate_up_b16_kernel(B16Args a) {
     constexpr int kB16Groups = F::kGroups, kB16Threads = F::kThreads, kB16Depth = F::kDepth, kB16SharedX = F::kSharedX;
     constexpr int kStages = G::kGateUpBlocks / kB16StageUnits / F::kSplit; // a warp's
@@ -170,7 +174,10 @@ __global__ void __launch_bounds__(F::kThreads, F::kPerSm) gate_up_b16_kernel(B16
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int c = 2 * t + (i & 1), k = group * 8 + g / 2 + (i < 2 ? 0 : 4); // rows g, g + 8: intermediates g / 2, g / 2 + 4
-                if (c < count) { a.h_rows[static_cast<std::size_t>(first + c) * moe::wide::A16Planes<G>::kHRowElements + k] = canon::swiglu_bf16(y[i], up[i]); }
+                if (c < count) {
+                    a.h_rows[static_cast<std::size_t>(first + c) * moe::wide::A16Planes<G>::kHRowElements + k] =
+                        expert_lora::swiglu<kLora>(a.source.lora, kLora ? work.entry(c) : 0, k, y[i], up[i]);
+                }
             }
         }
     }
@@ -186,7 +193,14 @@ struct B16DownShared {
     alignas(16) std::uint8_t h[1][kNmma16RowStride<2 * G::kIntermediate>]; // [columns] at launch
 };
 
+// Shared memory behind B16DownShared, with an adapter: the expert's rows of A, and each column's ranks.
 template <class G>
+struct B16DownTerms {
+    alignas(16) std::uint16_t a[kCombineLoraMaxRank][G::kIntermediate];
+    float u[moe::kMaxColumns][kCombineLoraMaxRank];
+};
+
+template <class G, bool kLora>
 __global__ void __launch_bounds__(kB16DownThread, 1) down_b16_kernel(B16Args a) {
     constexpr int kDownBytes = G::kDownBlocks * static_cast<int>(moe::kUnitBytes); // a row group's
     static_assert(G::kDownRowGroups % kB16DownWarps == 0 && G::kDownBlocks % 4 == 0 && kDownBytes % 16 == 0);
@@ -202,6 +216,21 @@ __global__ void __launch_bounds__(kB16DownThread, 1) down_b16_kernel(B16Args a) 
         const std::uint8_t* src    = record + G::kGateUpBytes + static_cast<std::size_t>(group) * kDownBytes;
         const std::uint64_t policy = l2_weight_policy(kExpertsLeaveL2);
         for (int i = lane; i < kDownBytes / 16; i += 32) { cp_async_hint<16, Cache::cg>(sm.units[warp] + 16 * i, src + 16 * i, policy); }
+    }
+    // The factors do not depend on h either: A to shared memory, this lane's two rows of B by rank.
+    [[maybe_unused]] auto* terms = reinterpret_cast<B16DownTerms<G>*>(b16_shared + a.terms_at);
+    [[maybe_unused]] std::uint16_t b_rows[2][kCombineLoraMaxRank];
+    if constexpr (kLora) {
+        const ExpertLoraFactors& f = a.factors;
+        if (record != nullptr) {
+            const std::uint16_t* rows = f.down_a + (f.down_a_shared ? 0 : static_cast<std::int64_t>(work.expert) * f.down_rank * G::kIntermediate);
+            for (int i = tid; i < f.down_rank * G::kIntermediate / 8; i += kB16DownThread) { ggml::tile::cp_async16(terms->a[0] + 8 * i, rows + 8 * i, 16); }
+            const std::uint16_t* b = f.down_b + (f.down_b_shared ? 0 : static_cast<std::int64_t>(work.expert) * f.down_rank * G::kHidden) + group * 16 + g;
+#pragma unroll
+            for (int j = 0; j < kCombineLoraMaxRank; ++j) {
+                if (j < f.down_rank) { b_rows[0][j] = __ldg(b + j * G::kHidden), b_rows[1][j] = __ldg(b + j * G::kHidden + 8); }
+            }
+        }
     }
     ggml::tile::cp_async_commit();
     // The combine is small and waits for this grid: it may take its places as soon as every CTA here has one.
@@ -224,6 +253,16 @@ __global__ void __launch_bounds__(kB16DownThread, 1) down_b16_kernel(B16Args a) 
     ggml::tile::cp_async_commit();
     ggml::tile::cp_async_wait<0>();
     __syncthreads(); // h, the table and every lane's weight copies
+    if constexpr (kLora) {
+        const int rank = a.factors.down_rank;
+        for (int i = warp; i < count * rank; i += kB16DownWarps) {
+            const int c = i / rank, j = i % rank;
+            const bool on = expert_lora::column_on(a.lanes, moe::wide::entry_column(work.entry(c), a.top_k, a.dispatch.shared_first));
+            const float u = on ? expert_lora::warp_product(terms->a[0] + j * G::kIntermediate, reinterpret_cast<const std::uint16_t*>(sm.h[c]), G::kIntermediate) : 0.0F;
+            if (lane == 0) { terms->u[c][j] = u; }
+        }
+        __syncthreads();
+    }
     const auto* h             = reinterpret_cast<const std::uint16_t*>(sm.h[min(g, count - 1)]);
     const std::uint8_t* units = sm.units[warp];
     float c[2][2][4]          = {};
@@ -243,7 +282,16 @@ __global__ void __launch_bounds__(kB16DownThread, 1) down_b16_kernel(B16Args a) 
         const int col = 2 * t + (i & 1);
         if (col < count) {
             const float sum = canon::add_rn(canon::add_rn(c[0][0][i], c[0][1][i]), canon::add_rn(c[1][0][i], c[1][1][i]));
-            out[static_cast<std::size_t>(work.entry(col)) * G::kHidden + group * 16 + g + (i < 2 ? 0 : 8)] = b16_narrow_output(sum, rs);
+            std::uint16_t y = b16_narrow_output(sum, rs);
+            if constexpr (kLora) { // expert_lora_down's expand and add
+                float term = 0.0F;
+#pragma unroll
+                for (int j = 0; j < kCombineLoraMaxRank; ++j) {
+                    if (j < a.factors.down_rank) { term = __fmaf_rn(canon::bf16_to_f32(b_rows[i < 2 ? 0 : 1][j]), terms->u[col][j], term); }
+                }
+                if (term != 0.0F) { y = canon::f32_to_bf16_rn(canon::add_rn(canon::bf16_to_f32(y), term)); }
+            }
+            out[static_cast<std::size_t>(work.entry(col)) * G::kHidden + group * 16 + g + (i < 2 ? 0 : 8)] = y;
         }
     }
 }
@@ -259,8 +307,10 @@ void launch_expert_pass_b16(const bf16* x, int columns, const MoeDispatch& dispa
     const auto gate_up = [&]<class F>() {
         args.gate_up_ctas = G::kGateUpRowGroups / F::kGroups;
         if (part != PassPart::Down) {
-            CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, {dim3(args.gate_up_ctas, jobs), dim3(F::kThreads), 0, stream},
-                                        gate_up_b16_kernel<G, F>, args));
+            with_expert_lora(source, [&]<bool kLora>() {
+                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, {dim3(args.gate_up_ctas, jobs), dim3(F::kThreads), 0, stream},
+                                            gate_up_b16_kernel<G, F, kLora>, args));
+            });
             check_launch("BF16 narrow gate/up");
         }
     };
@@ -273,9 +323,19 @@ void launch_expert_pass_b16(const bf16* x, int columns, const MoeDispatch& dispa
         gate_up.template operator()<B16Form<4, 2, 2, 3>>();
     }
     if (part == PassPart::GateUp) { return; }
-    const std::size_t shared = offsetof(B16DownShared<G>, h) + static_cast<std::size_t>(std::min(columns, moe::kMaxColumns)) * kNmma16RowStride<2 * G::kIntermediate>;
-    CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
-                                {dim3(G::kDownRowGroups / kB16DownWarps, jobs), dim3(kB16DownThread), shared, stream},
-                                down_b16_kernel<G>, args));
+    std::size_t shared = offsetof(B16DownShared<G>, h) + static_cast<std::size_t>(std::min(columns, moe::kMaxColumns)) * kNmma16RowStride<2 * G::kIntermediate>;
+    const auto down    = [&](auto kernel) {
+        CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
+                                    {dim3(G::kDownRowGroups / kB16DownWarps, jobs), dim3(kB16DownThread), shared, stream}, kernel, args));
+    };
+    if (source.lora_call != nullptr && source.lora_call->down_in_experts) {
+        args.factors  = source.lora_call->factors;
+        args.lanes    = source.lora.lanes;
+        args.terms_at = static_cast<int>((shared + 15) / 16 * 16);
+        shared        = static_cast<std::size_t>(args.terms_at) + sizeof(B16DownTerms<G>);
+        down(down_b16_kernel<G, true>);
+    } else {
+        down(down_b16_kernel<G, false>);
+    }
     check_launch("BF16 narrow down");
 }

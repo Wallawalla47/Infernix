@@ -37,6 +37,7 @@
 #include "ops/offloaded_sparse_moe/cpu/w4a8_expert.h"
 
 #include "core/scoped_threads.h"
+#include "infernix/ops/expert_lora_factors.h"
 
 #include <atomic>
 #include <cstddef>
@@ -61,6 +62,10 @@ struct CpuExpertJob {
     // A W4A4 team's (Options::a16_jobs) job on 16-bit activations (MissRequest::a16): the exact W4A16 route over
     // `scales` (the stored multipliers). Every job of a round has the same value.
     bool a16  = false;
+    // The layer's low-rank factors (host memory), the expert's place in them and the columns that take its terms (bit c: column c): their y holds all three.
+    const ExpertLoraFactors* lora = nullptr;
+    int expert       = 0;
+    unsigned adapted = 0;
     int ncols = 0;                          // 1..kMaxColumns
     const std::uint16_t* x[kMaxColumns]{};  // BF16 [H] per column (H: the team's shape.hidden)
     std::uint16_t* y[kMaxColumns]{};        // BF16 [H] per column
@@ -104,6 +109,7 @@ public:
         bool mxfp4 = false;
         float mxfp4_clamp = 16.0F;
         bool mxfp4_tall = false; // MXFP4 jobs may have down matrices in the tall form (CpuExpertJob::refs)
+        bool lora = false;       // jobs may have low-rank terms (CpuExpertJob::lora)
         // Every job's expert geometry: Flash-Next's for every bank, or another registered one
         // (w4a4_expert.h) for NVFP4 A16 banks and an fp8_shape one for block-FP8 banks (ggml).
         ExpertShape shape = kFlashNextShape;
@@ -132,6 +138,10 @@ private:
 
     void worker_main(int w);
     void work(int w);
+    // A round with adapted columns: their gate and up terms first, a barrier, the round, a barrier, their down terms.
+    void round(int w);
+    // Job j's terms for its gate/up items, null when none of its columns has any.
+    const CpuExpertTerms* terms_of(int j, CpuExpertTerms& terms) const;
     void work_a16(int w);
     void work_a4r(int w);
     void work_a8(int w);
@@ -178,6 +188,10 @@ private:
     std::vector<CpuLimbSlice> xg_, hg_; // ggml jobs: [job][col][H / 32], [job][col][I / 32] (the team's shape)
     std::vector<CpuA8Slice> xa_, ha_;   // ggml jobs on the 8-bit route: the same shapes
     ExpertActivation activation_;
+    // Options::lora: BF16 [job][col][2 I] gate and up terms, the round's adapted columns (packed as round_columns_) and what they need.
+    std::vector<std::uint16_t> terms_;
+    std::vector<std::int32_t> adapted_columns_;
+    bool lora_gate_up_ = false, lora_down_ = false;
     bool ggml_ = false;
     bool a16_jobs_ = false; // Options::a16_jobs
     bool mxfp4_ = false;    // Options::mxfp4
@@ -216,6 +230,7 @@ private:
     alignas(64) std::atomic<int> next_encode_h_{0};
     alignas(64) std::atomic<int> next_live_{0};
     alignas(64) std::atomic<int> next_rows_{0};
+    alignas(64) std::atomic<int> next_terms_{0}, next_added_{0};
     alignas(64) std::atomic<int> inputs_left_{0}; // MXFP4 rounds: distinct inputs not yet encoded
     alignas(64) std::atomic<bool> stop_{false};
     // Last: destroyed first, after it has stopped and joined the workers (also when a later worker failed to start).

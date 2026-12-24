@@ -170,7 +170,8 @@ __global__ void __launch_bounds__(1024) fill_swiglu_tables_kernel(float* tables)
 __host__ __device__ __forceinline__ detail::SwigluTables swiglu_tables(const Workspace& ws) { return {ws.swiglu, ws.swiglu + 65536}; }
 
 // g, u = bf16(acc * rs) (rs = (amax_x * amax_w) * rcp), h = swiglu(g, u) * gamma into the entry's BF16 h row.
-template <bool Exact, int Unit = 1536, int BlockRows = wide::Schedule::kBlockRows>
+// kLora: a call with low-rank terms on g and u, whose factors are formed for each pair (the tables' values).
+template <bool Exact, int Unit = 1536, int BlockRows = wide::Schedule::kBlockRows, bool kLora = false>
 struct GateUpEpilogue {
     const std::int32_t* entries;
     const float* x_amax;
@@ -180,6 +181,7 @@ struct GateUpEpilogue {
     float gate_cap, up_cap;
     std::uint16_t* h;
     detail::SwigluTables tables; // Exact: every BF16 input's factors
+    ExpertLoraHook lora{};       // kLora
 
     template <int T, int kRows>
     __device__ __forceinline__ void operator()(float (&acc)[T][kRows][4], const wide::TileContext& ctx) const {
@@ -211,7 +213,7 @@ struct GateUpEpilogue {
 #pragma unroll
         for (int r0 = 0; r0 < kRows; r0 += kChunk) {
             std::uint16_t out[T][2][kChunk];
-            if constexpr (Exact) {
+            if constexpr (Exact && !kLora) {
                 // All loads before the first use: a chunk's factors overlap.
                 float tg[T][2][kChunk], tu[T][2][kChunk];
 #pragma unroll
@@ -245,9 +247,10 @@ struct GateUpEpilogue {
                     for (int half = 0; half < 2; ++half) {
 #pragma unroll
                         for (int r = 0; r < kChunk; ++r) {
-                            const std::uint16_t gate = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r0 + r][2 * half], rs[m][half]));
-                            const std::uint16_t up   = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r0 + r][2 * half + 1], rs[m][half]));
-                            out[m][half][r]          = detail::swiglu_pick<Exact>(gate, up, gm[m][half], caps);
+                            std::uint16_t gate = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r0 + r][2 * half], rs[m][half]));
+                            std::uint16_t up   = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r0 + r][2 * half + 1], rs[m][half]));
+                            detail::add_terms<kLora>(lora, entry[m][half], (ctx.row_block * BlockRows + wide::tile_row<kRows>(ctx.warp_n, r0 + r, ctx.tig)) / 2, gate, up);
+                            out[m][half][r]    = detail::swiglu_pick<Exact>(gate, up, gm[m][half], caps);
                         }
                     }
                 }
@@ -565,7 +568,7 @@ struct A8Call {
     std::uint16_t* outputs;
 };
 
-template <bool Down, bool Exact>
+template <bool Down, bool Exact, bool kLora = false>
 __global__ void __launch_bounds__(kA8Threads, 2) a8_grouped_kernel(const A8Call c) {
     __shared__ __align__(16) A8Smem sm;
     constexpr int kBlocks   = Down ? kInter / 32 : kHidden / 32; // K blocks: 36 or 72
@@ -674,7 +677,10 @@ __global__ void __launch_bounds__(kA8Threads, 2) a8_grouped_kernel(const A8Call 
 #pragma unroll
                 for (int n = 0; n < 8; ++n) {
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) { hv[n][i] = detail::swiglu_pick<Exact>(y[n][i], up[n][i], gm[n][i & 1], caps); }
+                    for (int i = 0; i < 4; ++i) {
+                        detail::add_terms<kLora>(c.ws.lora, entry[n][i & 1], (16 * rg + g + (i < 2 ? 0 : 8)) / 2, y[n][i], up[n][i]);
+                        hv[n][i] = detail::swiglu_pick<Exact>(y[n][i], up[n][i], gm[n][i & 1], caps);
+                    }
                 }
 #pragma unroll
                 for (int n = 0; n < 8; ++n) {
@@ -748,7 +754,7 @@ __device__ __forceinline__ void cp_async_mbarrier_arrive_noinc(std::uint64_t* ba
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" : : "r"(smem_addr(barrier)) : "memory");
 }
 
-template <bool Down, bool Exact>
+template <bool Down, bool Exact, bool kLora = false>
 __global__ void __launch_bounds__(kM8Threads, 1) m8_grouped_kernel(const A8Call c) {
     constexpr int kK       = Down ? kInter : kHidden;
     constexpr int kBlocksK = kK / 32;  // 36 or 72 units a row group
@@ -902,7 +908,10 @@ __global__ void __launch_bounds__(kM8Threads, 1) m8_grouped_kernel(const A8Call 
 #pragma unroll
                     for (int n = 0; n < 4; ++n) {
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) { hv[n][i] = detail::swiglu_pick<Exact>(y[n][i], up[n][i], gm[n][i & 1], caps); }
+                        for (int i = 0; i < 4; ++i) {
+                            detail::add_terms<kLora>(c.ws.lora, entry[n][i & 1], (16 * rg + g + (i < 2 ? 0 : 8)) / 2, y[n][i], up[n][i]);
+                            hv[n][i] = detail::swiglu_pick<Exact>(y[n][i], up[n][i], gm[n][i & 1], caps);
+                        }
                     }
 #pragma unroll
                     for (int n = 0; n < 4; ++n) {
@@ -919,17 +928,17 @@ __global__ void __launch_bounds__(kM8Threads, 1) m8_grouped_kernel(const A8Call 
     }
 }
 
-template <bool Down, bool Exact>
+template <bool Down, bool Exact, bool kLora = false>
 void launch_m8(const A8Call& call, cudaStream_t stream) {
     static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(m8_grouped_kernel<Down, Exact>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        CUDA_CHECK(cudaFuncSetAttribute(m8_grouped_kernel<Down, Exact, kLora>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(sizeof(M8Smem))));
-        CUDA_CHECK(cudaFuncSetAttribute(m8_grouped_kernel<Down, Exact>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+        CUDA_CHECK(cudaFuncSetAttribute(m8_grouped_kernel<Down, Exact, kLora>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
         return true;
     }();
     (void)configured;
     const int ctas = wide::persistent_ctas() / wide::Schedule::kMinBlocksPerSm; // one an SM
-    m8_grouped_kernel<Down, Exact><<<ctas, kM8Threads, sizeof(M8Smem), stream>>>(call);
+    m8_grouped_kernel<Down, Exact, kLora><<<ctas, kM8Threads, sizeof(M8Smem), stream>>>(call);
 }
 
 
@@ -959,7 +968,7 @@ struct MxA16Call {
     std::uint16_t* outputs;
 };
 
-template <bool Down, bool Exact>
+template <bool Down, bool Exact, bool kLora = false>
 __global__ void __launch_bounds__(kA8Threads, 2) mx_a16_grouped_kernel(const MxA16Call c) {
     __shared__ __align__(16) MxA16Smem sm;
     constexpr int kBlocks = Down ? kInter / 32 : kHidden / 32;   // K blocks: 36 or 72
@@ -1068,17 +1077,26 @@ __global__ void __launch_bounds__(kA8Threads, 2) mx_a16_grouped_kernel(const MxA
             }
             if ((g & 1) == 0) {
                 const detail::SwigluCaps caps = detail::swiglu_caps(c.gate_cap, c.up_cap);
+                int entry[8][2];
                 float gm[8][2];
 #pragma unroll
                 for (int n = 0; n < 8; ++n) {
 #pragma unroll
-                    for (int b = 0; b < 2; ++b) { gm[n][b] = c.gamma[c.ws.entries[first + min(8 * n + 2 * t + b, count - 1)]]; }
+                    for (int b = 0; b < 2; ++b) { entry[n][b] = c.ws.entries[first + min(8 * n + 2 * t + b, count - 1)]; }
+                }
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+#pragma unroll
+                    for (int b = 0; b < 2; ++b) { gm[n][b] = c.gamma[entry[n][b]]; }
                 }
                 std::uint16_t hv[8][4];
 #pragma unroll
                 for (int n = 0; n < 8; ++n) {
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) { hv[n][i] = detail::swiglu_pick<Exact>(y[n][i], up[n][i], gm[n][i & 1], caps); }
+                    for (int i = 0; i < 4; ++i) {
+                        detail::add_terms<kLora>(c.ws.lora, entry[n][i & 1], (16 * rg + g + (i < 2 ? 0 : 8)) / 2, y[n][i], up[n][i]);
+                        hv[n][i] = detail::swiglu_pick<Exact>(y[n][i], up[n][i], gm[n][i & 1], caps);
+                    }
                 }
 #pragma unroll
                 for (int n = 0; n < 8; ++n) {
@@ -1087,6 +1105,7 @@ __global__ void __launch_bounds__(kA8Threads, 2) mx_a16_grouped_kernel(const MxA
                         if (8 * n + 2 * t + (i & 1) >= count) { continue; }
                         const int j = (16 * rg + g + (i < 2 ? 0 : 8)) / 2;
                         c.ws.h[static_cast<std::size_t>(first + 8 * n + 2 * t + (i & 1)) * kInter + j] = hv[n][i];
+                        detail::keep_h<kLora>(c.ws.lora, entry[n][i & 1], j, hv[n][i]);
                     }
                 }
             }
@@ -1197,7 +1216,16 @@ void grouped_experts(const float* x_amax, const Routing& routing, const Bank& ba
     host_descriptors<S::kBlockTokens, S::kTerms>() = make_descriptors<S>(ws);
     call.descriptors = &host_descriptors<S::kBlockTokens, S::kTerms>();
 #endif
-    if (detail::swiglu_caps_exact(bank.gate_softcap, bank.up_softcap)) {
+    if (ws.lora.terms != nullptr) {
+        const auto adapted = [&]<bool Exact>() {
+            wide::launch<wide::Matrix::GateUp, S, G>(call, 0,
+                                                     GateUpEpilogue<Exact, Unit, S::kBlockRows, true>{ws.entries, x_amax, routing.gamma, bank.amax, bank.denominators,
+                                                                                bank.gate_softcap, bank.up_softcap, ws.h, detail::SwigluTables{}, ws.lora},
+                                                     stream);
+        };
+        if (detail::swiglu_caps_exact(bank.gate_softcap, bank.up_softcap)) { adapted.template operator()<true>(); }
+        else { adapted.template operator()<false>(); }
+    } else if (detail::swiglu_caps_exact(bank.gate_softcap, bank.up_softcap)) {
         if (ws.swiglu_ready == 0) {
             throw std::invalid_argument("w4a4_sparse_moe prompt: the workspace's SwiGLU tables are not filled "
                                         "(moe_fill_swiglu_tables)");
@@ -1353,7 +1381,10 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
     if (a16) {
         const MxA16Call call{ws, bank.records, bank.record_stride, x.x16, routing.gamma, bank.gate_softcap, bank.up_softcap,
                              outputs};
-        if (exact) {
+        if (ws.lora.present()) {
+            if (exact) { mx_a16_grouped_kernel<false, true, true><<<a8_ctas(), kA8Threads, 0, stream>>>(call); }
+            else { mx_a16_grouped_kernel<false, false, true><<<a8_ctas(), kA8Threads, 0, stream>>>(call); }
+        } else if (exact) {
             mx_a16_grouped_kernel<false, true><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
         } else {
             mx_a16_grouped_kernel<false, false><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
@@ -1367,7 +1398,9 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
         const A8Call call{ws, bank.records, bank.record_stride, x.rows, routing.gamma, bank.gate_softcap, bank.up_softcap,
                           outputs};
         if (m8) {
-            if (exact) {
+            if (ws.lora.terms != nullptr) {
+                exact ? launch_m8<false, true, true>(call, stream) : launch_m8<false, false, true>(call, stream);
+            } else if (exact) {
                 launch_m8<false, true>(call, stream);
             } else {
                 launch_m8<false, false>(call, stream);
@@ -1379,7 +1412,10 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
             check_launch("MXFP8 pipelined down");
             return;
         }
-        if (exact) {
+        if (ws.lora.terms != nullptr) {
+            if (exact) { a8_grouped_kernel<false, true, true><<<a8_ctas(), kA8Threads, 0, stream>>>(call); }
+            else { a8_grouped_kernel<false, false, true><<<a8_ctas(), kA8Threads, 0, stream>>>(call); }
+        } else if (exact) {
             a8_grouped_kernel<false, true><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
         } else {
             a8_grouped_kernel<false, false><<<a8_ctas(), kA8Threads, 0, stream>>>(call);

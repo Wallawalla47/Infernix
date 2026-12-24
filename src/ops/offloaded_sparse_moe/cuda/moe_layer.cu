@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <type_traits>
 
 namespace infernix::ops {
 namespace {
@@ -925,6 +926,11 @@ __device__ __forceinline__ void plan_barrier() {
     }
 }
 
+// What a request's column says beside its index: the service adds the experts' low-rank terms to it.
+__device__ __forceinline__ int adapted_flag(const MoeExpertSource& source, int column) {
+    return (source.lora.terms != nullptr || source.lora.h != nullptr) && source.lora.experts && expert_lora::column_on(source.lora.lanes, column) ? offloaded_moe::kAdaptedColumn : 0;
+}
+
 // A message's words (miss_request.h): each stored once, and never as kMissingWord.
 __device__ __forceinline__ void send_word(void* to, std::uint32_t v) {
     asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(to), "r"(v) : "memory");
@@ -1374,7 +1380,7 @@ __device__ __forceinline__ void cpu_plan_body(const Tables& tables, int shared_f
         for (int c = 0; c < width; ++c) {
             const int column = moe::wide::entry_column(tables.entry(first + c), top_k, shared_first);
             if constexpr (Named) {
-                put(&request->column[slot][c], column); // every column at its own index
+                put(&request->column[slot][c], column | adapted_flag(source, column)); // every column at its own index
             } else {
                 atomicOr(&sm.used[column / 32], 1U << (column % 32));
             }
@@ -1393,7 +1399,7 @@ __device__ __forceinline__ void cpu_plan_body(const Tables& tables, int shared_f
             const int slot = i / offloaded_moe::kMaxCpuColumns, c = i % offloaded_moe::kMaxCpuColumns;
             if (c < sm.slot_width[slot]) {
                 const int t = moe::wide::entry_column(tables.entry(sm.slot_first[slot] + c), top_k, shared_first);
-                channel.request->column[slot][c] = __popc(used & ((1U << t) - 1U));
+                channel.request->column[slot][c] = __popc(used & ((1U << t) - 1U)) | adapted_flag(source, t);
             }
         }
         // The k-th compact column is the lowest set bit of `rest` once k_at = k lower ones are cleared;
@@ -1438,7 +1444,7 @@ __device__ __forceinline__ void cpu_plan_body(const Tables& tables, int shared_f
             const int slot = i / offloaded_moe::kMaxCpuColumns, c = i % offloaded_moe::kMaxCpuColumns;
             if (c < sm.slot_width[slot]) {
                 const int t = moe::wide::entry_column(tables.entry(sm.slot_first[slot] + c), top_k, shared_first);
-                channel.request->column[slot][c] = sm.rank[t / 32] + __popc(sm.used[t / 32] & ((1U << (t % 32)) - 1U));
+                channel.request->column[slot][c] = (sm.rank[t / 32] + __popc(sm.used[t / 32] & ((1U << (t % 32)) - 1U))) | adapted_flag(source, t);
             }
         }
         const int publish_count = sm.publish_count;
@@ -1686,7 +1692,7 @@ __device__ void warm_l2(const MoeL2Warm& warm, int w) {
 // zeroed for the combine. CTA b clears the entries of jobs b, b + gridDim.x, ... flagged 2.
 __global__ void __launch_bounds__(kThreads)
     tail_zero_kernel(MoeDispatch dispatch, int max_jobs, const std::int32_t* __restrict__ cpu_flags, int hidden,
-                     bf16* __restrict__ outputs) {
+                     bf16* __restrict__ outputs, ExpertLoraHook lora) {
     const int jobs    = min(*dispatch.job_count, max_jobs);
     const int vectors = hidden * 2 / 16; // 16-byte vectors per column
     auto* out         = reinterpret_cast<int4*>(outputs);
@@ -1698,6 +1704,12 @@ __global__ void __launch_bounds__(kThreads)
             out[static_cast<std::size_t>(dispatch.entries[first + i / vectors]) * vectors + i % vectors] =
                 make_int4(0, 0, 0, 0);
         }
+        if (lora.h != nullptr) { // h = 0 gives a zero down term
+            const int own = lora.inter * 2 / 16;
+            for (int i = threadIdx.x; i < count * own; i += blockDim.x) {
+                reinterpret_cast<int4*>(lora.h)[static_cast<std::size_t>(dispatch.entries[first + i / own]) * own + i % own] = make_int4(0, 0, 0, 0);
+            }
+        }
     }
 }
 
@@ -1708,6 +1720,7 @@ __global__ void __launch_bounds__(kThreads)
 // Every read of the host's memory is a round trip of about a microsecond, and the layer waits for the slowest of these CTAs, so
 // what follows the answer is one trip: where its columns go (the call's dispatch) is worked out before the wait, kPollers warps ask
 // for the answer's word in turn, and the other warps start the copy on the first that sees it, the answer's status beside it.
+template <bool kLora>
 __global__ void __launch_bounds__(kThreads)
     cpu_wait_kernel(MoeDispatch dispatch, MoeExpertSource source, const CpuCall* __restrict__ call, int hidden,
                     bf16* __restrict__ outputs) {
@@ -1827,19 +1840,41 @@ __global__ void __launch_bounds__(kThreads)
             if (entry >= 0) { out[static_cast<std::size_t>(entry) * vectors + item % vectors] = loaded[b]; }
         }
     }
+    if constexpr (kLora) { // the service's y holds the down rows' term already: h = 0 adds none here
+        const int own = source.lora.inter * 2 / 16;
+        for (int item = copier; item < mine * offloaded_moe::kMaxCpuColumns * own; item += copiers) {
+            const int entry = entries[item / own];
+            if (entry >= 0) { reinterpret_cast<int4*>(source.lora.h)[static_cast<std::size_t>(entry) * own + item % own] = make_int4(0, 0, 0, 0); }
+        }
+    }
     if (status != 0) { report_error(source, status); }
 }
 
 // --------------------------------------------------------------------------------------- combine
 
+struct NoLora {}; // a combine without an adapter's terms
+template <class Lora>
+inline constexpr bool kAdapted = !std::is_same_v<Lora, NoLora>;
+constexpr int kCombineInjectMaxTopK = 16, kCombineInjectMaxStreams = 4;
+
+// The ranks of slot k (top_k: the shared expert's) of column t.
+__device__ __forceinline__ const float* slot_ranks(const CombineLora& lora, int t, int top_k, int k) {
+    return lora.u + (k == top_k ? static_cast<std::int64_t>(lora.entries) + t : static_cast<std::int64_t>(t) * top_k + k) * kCombineLoraMaxRank;
+}
+
 // A wider call than a grid's rows (a 122B prefill pass of 94K columns) gives each row of blocks
 // several columns, each computed as alone (core/grid_rows.h).
-template <bool kMasked>
+template <bool kMasked, class Lora>
 __global__ void combine_kernel(const bf16* __restrict__ outputs, const float* __restrict__ weights,
                                const float* __restrict__ shared_gate, const bf16* __restrict__ shared,
-                               int hidden, int top_k, int columns, bf16* __restrict__ y, MoeColumnMask mask) {
+                               int hidden, int top_k, int columns, bf16* __restrict__ y, MoeColumnMask mask, Lora lora) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= hidden) { return; }
+    [[maybe_unused]] float routed_b[kCombineLoraMaxRank], shared_b[kCombineLoraMaxRank];
+    if constexpr (kAdapted<Lora>) {
+        expert_lora::combine_row(lora.routed, hidden, d, routed_b);
+        expert_lora::combine_row(lora.shared, hidden, d, shared_b);
+    }
     for (int t = blockIdx.y; t < columns; t += gridDim.y) {
         if constexpr (kMasked) {
             // A masked column has no outputs (no dispatch entry): its y is 0.
@@ -1850,10 +1885,13 @@ __global__ void combine_kernel(const bf16* __restrict__ outputs, const float* __
         }
         float sum = 0.0F;
         for (int k = 0; k < top_k; ++k) { // fixed rank order: placement-invariant
-            sum += weights[static_cast<std::size_t>(t) * top_k + k] *
-                   __bfloat162float(outputs[(static_cast<std::size_t>(t) * top_k + k) * hidden + d]);
+            float o = __bfloat162float(outputs[(static_cast<std::size_t>(t) * top_k + k) * hidden + d]);
+            if constexpr (kAdapted<Lora>) { o = expert_lora::combine_add(routed_b, slot_ranks(lora, t, top_k, k), lora.routed.rank, o); }
+            sum += weights[static_cast<std::size_t>(t) * top_k + k] * o;
         }
-        sum += shared_gate[t] * __bfloat162float(shared[static_cast<std::size_t>(t) * hidden + d]);
+        float own = __bfloat162float(shared[static_cast<std::size_t>(t) * hidden + d]);
+        if constexpr (kAdapted<Lora>) { own = expert_lora::combine_add(shared_b, slot_ranks(lora, t, top_k, top_k), lora.shared.rank, own); }
+        sum += shared_gate[t] * own;
         y[static_cast<std::size_t>(t) * hidden + d] = __float2bfloat16_rn(sum);
     }
 }
@@ -1863,11 +1901,11 @@ __global__ void combine_kernel(const bf16* __restrict__ outputs, const float* __
 // experts' outputs and weights, the shared expert, the injects and the residual streams) all issue before the sums use
 // any, one L2 round trip rather than one per batch the compiler formed from a runtime-length loop (candidates TM-08,
 // ninferpro 4dd57a0d9a); the sums keep their order, so the bits are those of moe_combine + hyper_connection_inject.
-constexpr int kCombineInjectMaxTopK = 16, kCombineInjectMaxStreams = 4;
+template <class Lora>
 __global__ void combine_inject_kernel(const bf16* __restrict__ outputs, const float* __restrict__ weights,
                                       const float* __restrict__ shared_gate, const bf16* __restrict__ shared,
                                       const float* __restrict__ inject, int hidden, int top_k, int streams,
-                                      int columns, bf16* __restrict__ residual) {
+                                      int columns, bf16* __restrict__ residual, Lora lora) {
     // A programmatic dependent; its small grid lets the next mixer launch and fetch its weights at once.
     pdl::enter();
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1883,7 +1921,7 @@ __global__ void combine_inject_kernel(const bf16* __restrict__ outputs, const fl
             }
         }
         const float gate = shared_gate[t];
-        const float own  = __bfloat162float(shared[static_cast<std::size_t>(t) * hidden + d]);
+        float own        = __bfloat162float(shared[static_cast<std::size_t>(t) * hidden + d]);
         float a[kCombineInjectMaxStreams], r[kCombineInjectMaxStreams];
 #pragma unroll
         for (int s = 0; s < kCombineInjectMaxStreams; ++s) {
@@ -1891,6 +1929,16 @@ __global__ void combine_inject_kernel(const bf16* __restrict__ outputs, const fl
                 a[s] = inject[static_cast<std::size_t>(t) * streams + s];
                 r[s] = __bfloat162float(residual[static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * hidden + d]);
             }
+        }
+        if constexpr (kAdapted<Lora>) {
+            float routed_b[kCombineLoraMaxRank], shared_b[kCombineLoraMaxRank];
+            expert_lora::combine_row(lora.routed, hidden, d, routed_b);
+            expert_lora::combine_row(lora.shared, hidden, d, shared_b);
+#pragma unroll
+            for (int k = 0; k < kCombineInjectMaxTopK; ++k) {
+                if (k < top_k) { o[k] = expert_lora::combine_add(routed_b, slot_ranks(lora, t, top_k, k), lora.routed.rank, o[k]); }
+            }
+            own = expert_lora::combine_add(shared_b, slot_ranks(lora, t, top_k, top_k), lora.shared.rank, own);
         }
         float sum = 0.0F;
 #pragma unroll
@@ -1907,6 +1955,14 @@ __global__ void combine_inject_kernel(const bf16* __restrict__ outputs, const fl
             }
         }
     }
+}
+
+void require_combine_lora(const CombineLora& lora, int top_k, int columns) {
+    const auto fits = [](const CombineLora::Part& p) {
+        return p.rank == 0 || (p.rank > 0 && p.rank <= kCombineLoraMaxRank && p.b != nullptr);
+    };
+    require(lora.present() && lora.u != nullptr && lora.entries == top_k * columns && fits(lora.routed) && fits(lora.shared),
+            "combine: an adapter's down terms need their ranks (expert_lora_combine_ranks) and factors of at most four");
 }
 
 } // namespace
@@ -2444,15 +2500,70 @@ bool moe_route_dispatch_plan(const Tensor& logits, std::int32_t top_k, MoeRoutin
     return true;
 }
 
+namespace {
+
+// The route's experts of a call with expert terms, and what follows their entries.
+Tensor lora_ids(const MoeExpertSource& source, const Tensor& x) {
+    const auto columns = static_cast<std::int32_t>(x.ne[1]);
+    return Tensor(const_cast<std::int32_t*>(source.lora_call->ids), DType::I32, {source.lora.entries / columns - (source.lora_call->shared.present() ? 1 : 0), columns});
+}
+ExpertLoraForm lora_form(const MoeExpertSource& source) { return {.shared = source.lora_call->shared.present() ? &source.lora_call->shared : nullptr}; }
+
+// Whether the call has low-rank expert terms; checks that what it names is complete.
+bool expert_lora_call(const Tensor& x, const MoeExpertSource& source, std::int32_t top_k) {
+    if (!source.lora.present()) { return false; }
+    const auto* call = source.lora_call;
+    require(call != nullptr && call->ids != nullptr && (source.lora.terms != nullptr) == call->gate_up() && (source.lora.h != nullptr) == (call->down() && !call->down_in_experts) &&
+                source.lora.entries == call->entries(top_k, static_cast<std::int32_t>(x.ne[1])) && source.lora.experts == call->factors.present() &&
+                (!call->shared.present() || source.shared_expert >= 0) && source.lora.inter == source.shape.intermediate,
+            "experts: the low-rank terms' hook, factors and route disagree");
+    require(source.cpu.request == nullptr || source.cpu.expert_lora || !source.lora.experts, "experts: the CPU service does not hold the layer's low-rank factors");
+    return true;
+}
+
+// The down rows' terms, once every output and h is in place: the last launch of a call with expert terms.
+void finish_expert_lora(const Tensor& x, const MoeExpertSource& source, Tensor& outputs, cudaStream_t stream) {
+    if (source.lora.h == nullptr || source.lora_call->down_in_combine) { return; }
+    const Tensor h(source.lora.h, DType::BF16, {source.lora.inter, source.lora.entries});
+    // Chained as the combine is behind a call without terms: the kernel before it wrote the outputs, and each job's h was stored before the count its down blocks waited for.
+    ExpertLoraForm form = lora_form(source);
+    form.chained        = true;
+    expert_lora_down(h, lora_ids(source, x), source.lora_call->factors, source.lora.lanes, outputs, stream, form);
+}
+
+void wait_for_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
+                      std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream);
+
+} // namespace
+
+bool moe_experts_take_down(const Tensor& x, const MoeExpertLora& call, const MoeExpertSource& source, std::int32_t max_jobs, void* workspace, const Tensor& outputs) {
+    const auto columns = static_cast<int>(x.ne[1]);
+    if (!call.factors.down() || call.shared.down() || call.factors.down_rank > kCombineLoraMaxRank || cpu_served(x, source) || fetch_served(source) || source.tail_skip_rank > 0 ||
+        source.route_columns > moe::kMaxColumns || source.shared_record != nullptr) {
+        return false;
+    }
+    // Every job narrow: at most eight columns, or the call split into jobs of so many.
+    if (columns > moe::kMaxColumns && moe_split_columns(source, columns, static_cast<std::int32_t>(outputs.ne[1])) == 0) { return false; }
+    return b16_narrow_call(source, moe::wide::carve_experts_workspace(workspace, source.shape, max_jobs, outputs.ne[1], columns, source.activation, source.wide_a16));
+}
+
 void moe_experts_cpu_wait(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
                           std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream) {
+    wait_for_experts(x, dispatch, source, max_jobs, workspace, outputs, stream);
+    finish_expert_lora(x, source, outputs, stream);
+}
+
+namespace {
+
+void wait_for_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
+                      std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream) {
     if (forked(source, max_jobs, x.ne[1])) { CUDA_CHECK(cudaStreamWaitEvent(stream, source.fork_events[1], 0)); }
     if (!cpu_served(x, source)) { return; }
     std::int32_t* cpu_flags = nullptr;
     CpuCall* call    = cpu_call_of(workspace, x, source, max_jobs, outputs.ne[1], &cpu_flags);
     if (source.tail_skip_rank > 0) {
         tail_zero_kernel<<<kWaitCtas, kThreads, 0, stream>>>(dispatch, static_cast<int>(max_jobs), cpu_flags,
-                                                             source.shape.hidden, static_cast<bf16*>(outputs.data));
+                                                             source.shape.hidden, static_cast<bf16*>(outputs.data), source.lora);
         check_launch("tail zero");
     }
     bool warm        = false;
@@ -2462,10 +2573,15 @@ void moe_experts_cpu_wait(const Tensor& x, const MoeDispatch& dispatch, const Mo
         warm = warm || source.l2_warm.bytes[i] >= 16;
     }
     const int ctas = kWaitCtas + (warm ? kWarmCtas : 0);
-    cpu_wait_kernel<<<ctas, kThreads, 0, stream>>>(dispatch, source, call, source.shape.hidden,
-                                                   static_cast<bf16*>(outputs.data));
+    if (source.lora.h != nullptr) {
+        cpu_wait_kernel<true><<<ctas, kThreads, 0, stream>>>(dispatch, source, call, source.shape.hidden, static_cast<bf16*>(outputs.data));
+    } else {
+        cpu_wait_kernel<false><<<ctas, kThreads, 0, stream>>>(dispatch, source, call, source.shape.hidden, static_cast<bf16*>(outputs.data));
+    }
     check_launch("cpu wait");
 }
+
+} // namespace
 
 std::int32_t moe_split_columns(const MoeExpertSource& source, std::int32_t columns, std::int32_t entries) {
     const bool resident = source.staging_slots == 0 && source.cpu.request == nullptr && !fetch_served(source) &&
@@ -2498,9 +2614,11 @@ bool moe_routes_by_width(const MoeExpertSource& source, std::int32_t columns) {
            own.narrow_a16 != moe::NarrowA16::kExact;
 }
 
-void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
-                 std::int32_t top_k, std::int32_t max_jobs, void* workspace, Tensor& outputs,
-                 cudaStream_t stream, bool wait_for_cpu, bool cpu_planned, bool x_prepared) {
+namespace {
+
+void compute_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
+                     std::int32_t top_k, std::int32_t max_jobs, void* workspace, Tensor& outputs,
+                     cudaStream_t stream, bool wait_for_cpu, bool cpu_planned, bool x_prepared) {
     require(contiguous(x, DType::BF16) && contiguous(outputs, DType::BF16), "experts need BF16 x and outputs");
     const bool ggml  = ggml_bank(source);
     const bool fp8   = source.ggml.gate_up_format == QType::FP8_E4M3FN_B128;
@@ -2624,6 +2742,14 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         }
     }
     const std::int32_t* flags = cpu ? cpu_flags : nullptr;
+    if (expert_lora_call(x, source, top_k)) {
+        require(source.wide_a16 != moe::WideA16::kLossless, "experts: the lossless route has its own low-rank expert terms");
+        if (source.lora.terms != nullptr) { // after the plans, which the host waits for, and before every pass
+            Tensor terms(const_cast<std::uint16_t*>(source.lora.terms), DType::BF16,
+                         {(source.lora_call->factors.gate_rows ? 2 : 1) * source.lora.inter, source.lora.entries});
+            expert_lora_gate_up(x, lora_ids(source, x), source.lora_call->factors, source.lora.lanes, terms, stream, lora_form(source));
+        }
+    }
     if (source.wide_a16 == moe::WideA16::kLossless) {
         require(!cpu && source.landing_slots == 0, "the lossless route computes every expert on the GPU, in serial passes");
         lossless_experts(x, dispatch, source, top_k, max_jobs, layout, fetch, outputs, stream);
@@ -2721,7 +2847,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
             if (wide) { moe::wide::run_pass(*wide, pass, stream); }
             CUDA_CHECK(cudaEventRecord(events[3 + b], stream));
         }
-        if (wait_for_cpu) { moe_experts_cpu_wait(x, dispatch, source, max_jobs, workspace, outputs, stream); }
+        if (wait_for_cpu) { wait_for_experts(x, dispatch, source, max_jobs, workspace, outputs, stream); }
         return;
     }
     const bool fork = forked(source, max_jobs, x.ne[1]);
@@ -2765,7 +2891,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
             launch_pass(x.ne[1], xs, dispatch, source, top_k, job_records, flags, 0, max_jobs, layout, outputs.ne[1],
                         out, stream, PassPhase::Resident);
             CUDA_CHECK(cudaEventRecord(source.fork_events[1], source.split_stream));
-            if (wait_for_cpu) { moe_experts_cpu_wait(x, dispatch, source, max_jobs, workspace, outputs, stream); }
+            if (wait_for_cpu) { wait_for_experts(x, dispatch, source, max_jobs, workspace, outputs, stream); }
             return;
         }
         stage_kernel<<<kStageCtas, kThreads, 0, source.fork_stream>>>(dispatch, source, 0, max_jobs, flags,
@@ -2778,7 +2904,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         CUDA_CHECK(cudaEventRecord(source.fork_events[1], source.fork_stream));
         // Joined here, or in moe_experts_cpu_wait so the caller's unrelated work (the shared
         // expert) also overlaps the staging.
-        if (wait_for_cpu) { moe_experts_cpu_wait(x, dispatch, source, max_jobs, workspace, outputs, stream); }
+        if (wait_for_cpu) { wait_for_experts(x, dispatch, source, max_jobs, workspace, outputs, stream); }
         return;
     }
     if (use_wide) {
@@ -2820,7 +2946,16 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         }
         if (wide) { moe::wide::run_pass(*wide, base / pass_jobs, stream); }
     }
-    if (wait_for_cpu) { moe_experts_cpu_wait(x, dispatch, source, max_jobs, workspace, outputs, stream); }
+    if (wait_for_cpu) { wait_for_experts(x, dispatch, source, max_jobs, workspace, outputs, stream); }
+}
+
+} // namespace
+
+void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
+                 std::int32_t top_k, std::int32_t max_jobs, void* workspace, Tensor& outputs,
+                 cudaStream_t stream, bool wait_for_cpu, bool cpu_planned, bool x_prepared) {
+    compute_experts(x, dispatch, source, top_k, max_jobs, workspace, outputs, stream, wait_for_cpu, cpu_planned, x_prepared);
+    if (wait_for_cpu) { finish_expert_lora(x, source, outputs, stream); }
 }
 
 std::int32_t moe_narrow_call_columns(QType gate_up_format, offloaded_moe::WideA16 wide_a16) noexcept {
@@ -2851,7 +2986,7 @@ std::size_t lossless_experts_bytes(const ExpertShape& shape, std::int32_t max_jo
 } // namespace offloaded_moe::wide
 
 void moe_combine(const Tensor& outputs, const MoeRouting& routing, const Tensor& shared, Tensor& y,
-                 cudaStream_t stream) {
+                 cudaStream_t stream, const CombineLora* lora) {
     require(contiguous(outputs, DType::BF16) && contiguous(shared, DType::BF16) && contiguous(y, DType::BF16) &&
                 contiguous(routing.weights, DType::FP32) && contiguous(routing.shared_gate, DType::FP32),
             "combine requires contiguous BF16 tensors and FP32 routing weights");
@@ -2870,18 +3005,27 @@ void moe_combine(const Tensor& outputs, const MoeRouting& routing, const Tensor&
     const auto* weights    = static_cast<const float*>(routing.weights.data);
     const auto* gate       = static_cast<const float*>(routing.shared_gate.data);
     const auto* shared_out = static_cast<const bf16*>(shared.data);
-    if (masked) {
-        combine_kernel<true><<<grid, kThreads, 0, stream>>>(routed_out, weights, gate, shared_out, hidden, top_k, columns,
-                                                            static_cast<bf16*>(y.data), routing.mask);
+    const auto launch = [&](auto adapter) {
+        using Lora = decltype(adapter);
+        if (masked) {
+            combine_kernel<true, Lora><<<grid, kThreads, 0, stream>>>(routed_out, weights, gate, shared_out, hidden, top_k, columns,
+                                                                      static_cast<bf16*>(y.data), routing.mask, adapter);
+        } else {
+            combine_kernel<false, Lora><<<grid, kThreads, 0, stream>>>(routed_out, weights, gate, shared_out, hidden, top_k,
+                                                                       columns, static_cast<bf16*>(y.data), routing.mask, adapter);
+        }
+    };
+    if (lora != nullptr) {
+        require_combine_lora(*lora, top_k, columns);
+        launch(*lora);
     } else {
-        combine_kernel<false><<<grid, kThreads, 0, stream>>>(routed_out, weights, gate, shared_out, hidden, top_k,
-                                                             columns, static_cast<bf16*>(y.data), routing.mask);
+        launch(NoLora{});
     }
     check_launch("combine");
 }
 
 void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const Tensor& shared,
-                        const Tensor& inject, Tensor& residual, cudaStream_t stream) {
+                        const Tensor& inject, Tensor& residual, cudaStream_t stream, const CombineLora* lora) {
     require(contiguous(outputs, DType::BF16) && contiguous(shared, DType::BF16) &&
                 contiguous(residual, DType::BF16) && contiguous(inject, DType::FP32) &&
                 contiguous(routing.weights, DType::FP32) && contiguous(routing.shared_gate, DType::FP32),
@@ -2895,13 +3039,21 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
                 streams <= kCombineInjectMaxStreams && top_k > 0 && top_k <= kCombineInjectMaxTopK &&
                 residual.ne[0] == streams * hidden && residual.ne[1] == columns,
             "combine inject shapes disagree (at most 4 streams and top-16)");
-    CUDA_CHECK(pdl::launch_consumer({dim3((hidden + kThreads - 1) / kThreads, grid_rows(columns)),
-                                     dim3(kThreads), 0, stream},
-                                    combine_inject_kernel, static_cast<const bf16*>(outputs.data),
-                                    static_cast<const float*>(routing.weights.data),
-                                    static_cast<const float*>(routing.shared_gate.data),
-                                    static_cast<const bf16*>(shared.data), static_cast<const float*>(inject.data),
-                                    hidden, top_k, streams, columns, static_cast<bf16*>(residual.data)));
+    const auto launch = [&](auto adapter) {
+        CUDA_CHECK(pdl::launch_consumer({dim3((hidden + kThreads - 1) / kThreads, grid_rows(columns)),
+                                         dim3(kThreads), 0, stream},
+                                        combine_inject_kernel<decltype(adapter)>, static_cast<const bf16*>(outputs.data),
+                                        static_cast<const float*>(routing.weights.data),
+                                        static_cast<const float*>(routing.shared_gate.data),
+                                        static_cast<const bf16*>(shared.data), static_cast<const float*>(inject.data),
+                                        hidden, top_k, streams, columns, static_cast<bf16*>(residual.data), adapter));
+    };
+    if (lora != nullptr) {
+        require_combine_lora(*lora, top_k, columns);
+        launch(*lora);
+    } else {
+        launch(NoLora{});
+    }
 }
 
 } // namespace infernix::ops

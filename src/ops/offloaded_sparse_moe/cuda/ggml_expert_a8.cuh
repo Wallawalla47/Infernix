@@ -120,7 +120,7 @@ __device__ __forceinline__ void a8_copy_rows(std::uint8_t* dst, const std::uint8
 
 // Jobs of more than narrow_max columns are the wide tiles' (an 8-bit call of more than kA8MaxCallColumns
 // columns), and their CTAs exit.
-template <QType GU>
+template <QType GU, bool kLora>
 __global__ void __launch_bounds__(kGgmlThreads)
     gate_up_kernel_ggml_a8(const std::uint8_t* __restrict__ x_rows, MoeDispatch dispatch, MoeExpertSource source,
                            int top_k, const std::uint8_t* const* __restrict__ job_records,
@@ -184,7 +184,7 @@ __global__ void __launch_bounds__(kGgmlThreads)
                 const std::uint16_t other = static_cast<std::uint16_t>(__shfl_xor_sync(0xFFFFFFFFU, y, 16));
                 if (lane == 0) {
                     h_plane[static_cast<std::size_t>(first + pass + c) * moe::wide::kA16HRowElements + i] =
-                        canon::swiglu_bf16(y, other);
+                        expert_lora::swiglu<kLora>(source.lora, kLora ? dispatch.entries[first + pass + c] : 0, i, y, other);
                 }
             }
         }
@@ -315,7 +315,7 @@ struct A8GatherColumns {
     }
 };
 
-template <QType GU>
+template <QType GU, bool kLora>
 __global__ void __launch_bounds__(a8w::kThreads, 1)
     ggml_gate_up_a8_wide(const std::uint8_t* __restrict__ x_rows, MoeDispatch dispatch, MoeExpertSource source, int top_k,
                          const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ tiles,
@@ -372,7 +372,13 @@ __global__ void __launch_bounds__(a8w::kThreads, 1)
                         for (int q = 0; q < 4; ++q) {
                             const int r = a8w::out_row(warp, lane, mi, q), c = a8w::decode_out_column<NT>(warp, lane, nt, q);
                             const std::uint16_t gate = canon::f32_to_bf16_rn(a8::output_f32(acc.r[mi][nt][q], kappa_log2));
-                            hbuf[r * a8w::kColumns + c] = canon::swiglu_bf16(gate, hbuf[r * a8w::kColumns + c]);
+                            const std::uint16_t up = hbuf[r * a8w::kColumns + c];
+                            if constexpr (kLora) {
+                                if (col0 + c >= count) { continue; } // no such entry
+                                hbuf[r * a8w::kColumns + c] = expert_lora::swiglu<true>(source.lora, dispatch.entries[first + col0 + c], pair * 64 + r, gate, up);
+                            } else {
+                                hbuf[r * a8w::kColumns + c] = canon::swiglu_bf16(gate, up);
+                            }
                         }
                     }
                 }
@@ -464,7 +470,7 @@ __global__ void __launch_bounds__(a8w::kThreads, 1)
 
 // The wide jobs of a pass (after its narrow kernels): one plan, one gate/up launch and one down launch over every
 // wide job of the pass, in 2 x SMs CTAs each (grid-stride over the pass's tiles, as the BF16 stage-decode route).
-template <QType GU, QType D>
+template <QType GU, QType D, bool kLora>
 void launch_wide_pass_ggml_a8(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                               const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                               const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream) {
@@ -472,7 +478,7 @@ void launch_wide_pass_ggml_a8(const MoeDispatch& dispatch, const MoeExpertSource
     constexpr int kGateUpShared = static_cast<int>(sizeof(a8w::DecodeShared<GU>));
     constexpr int kDownShared   = static_cast<int>(sizeof(a8w::DecodeShared<D>));
     static const bool configured = [] {
-        return cudaFuncSetAttribute(ggml_gate_up_a8_wide<GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, kGateUpShared) ==
+        return cudaFuncSetAttribute(ggml_gate_up_a8_wide<GU, kLora>, cudaFuncAttributeMaxDynamicSharedMemorySize, kGateUpShared) ==
                    cudaSuccess &&
                cudaFuncSetAttribute(ggml_down_a8_wide<D>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDownShared) ==
                    cudaSuccess;
@@ -482,7 +488,7 @@ void launch_wide_pass_ggml_a8(const MoeDispatch& dispatch, const MoeExpertSource
                                                                layout.pass_tiles);
     check_launch("ggml a8 wide plan");
     const int sms = bf16_expert_sms();
-    ggml_gate_up_a8_wide<GU><<<dim3(kA8WidePairs, (2 * sms + kA8WidePairs - 1) / kA8WidePairs), a8w::kThreads, kGateUpShared,
+    ggml_gate_up_a8_wide<GU, kLora><<<dim3(kA8WidePairs, (2 * sms + kA8WidePairs - 1) / kA8WidePairs), a8w::kThreads, kGateUpShared,
                                stream>>>(layout.x_limbs, dispatch, source, top_k, job_records, layout.tiles, layout.pass_tiles,
                                          jobs, layout.h_rows, ggml::kappa_log2(GU));
     check_launch("ggml a8 wide gate/up tiles");
@@ -502,7 +508,7 @@ void launch_encode_x_ggml_a8(const Tensor& x, const moe::wide::ExpertsWorkspace&
 
 // One pass of the 8-bit kernels; `wide` (an a8_wide_call) leaves the jobs of more than moe::kMaxColumns columns to
 // the wide tiles, launched after the narrow kernels.
-template <QType GU, QType D>
+template <QType GU, QType D, bool kLora>
 void launch_expert_pass_ggml_a8(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                                 const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                                 const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
@@ -514,7 +520,7 @@ void launch_expert_pass_ggml_a8(const MoeDispatch& dispatch, const MoeExpertSour
     auto* h_plane        = reinterpret_cast<std::uint16_t*>(layout.h_rows);
     const int narrow_max = wide ? moe::kMaxColumns : std::numeric_limits<int>::max();
     if (part != PassPart::Down) {
-        gate_up_kernel_ggml_a8<GU><<<dim3(moe::kIntermediate / kGgmlGateUpUnits, jobs), kGgmlThreads, 0, stream>>>(
+        gate_up_kernel_ggml_a8<GU, kLora><<<dim3(moe::kIntermediate / kGgmlGateUpUnits, jobs), kGgmlThreads, 0, stream>>>(
             layout.x_limbs, dispatch, source, top_k, job_records, flags, base, h_plane, phase, narrow_max);
         check_launch("ggml a8 gate/up");
     }
@@ -523,7 +529,7 @@ void launch_expert_pass_ggml_a8(const MoeDispatch& dispatch, const MoeExpertSour
                                 {dim3(moe::kHidden / kGgmlDownRows, jobs), dim3(kGgmlThreads), 0, stream},
                                 down_kernel_ggml_a8<D>, dispatch, source, static_cast<int>(moe::kHidden), job_records,
                                 flags, base, static_cast<const std::uint16_t*>(h_plane), outputs, phase, narrow_max));
-    if (wide) { launch_wide_pass_ggml_a8<GU, D>(dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream); }
+    if (wide) { launch_wide_pass_ggml_a8<GU, D, kLora>(dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream); }
 }
 
 // launch_pass_ggml's pairs on the 8-bit route.
@@ -539,8 +545,10 @@ void launch_pass_ggml_a8(const MoeDispatch& dispatch, const MoeExpertSource& sou
     const QType gu = source.ggml.gate_up_format, d = source.ggml.down_format;
 #define INFERNIX_GGML_A8_PAIR(G, DD)                                                                                   \
     if (gu == G && d == DD) {                                                                                          \
-        launch_expert_pass_ggml_a8<G, DD>(dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs,   \
-                                          stream, phase, part, wide);                                                 \
+        with_expert_lora(source, [&]<bool kLora>() {                                                                   \
+            launch_expert_pass_ggml_a8<G, DD, kLora>(dispatch, source, top_k, job_records, flags, base, jobs, layout, \
+                                                     outputs, stream, phase, part, wide);                             \
+        });                                                                                                            \
         return;                                                                                                        \
     }
     INFERNIX_GGML_A8_PAIR(QType::GGML_IQ2_XXS, QType::GGML_IQ4_NL)

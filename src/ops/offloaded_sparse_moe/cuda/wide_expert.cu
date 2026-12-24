@@ -759,6 +759,7 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
     call.dispatch    = dispatch;
     call.shape       = source.shape;
     call.scales      = source.scales;
+    call.lora        = source.lora;
     call.job_records = workspace.job_records;
     call.tiles       = workspace.tiles;
     call.pass_tiles  = workspace.pass_tiles;
@@ -886,6 +887,16 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
 // kWarpTile64MinColumns columns per expert on average.
 bool wide_t64(const Call& call) { return call.mean_job_columns >= kWarpTile64MinColumns; }
 
+namespace {
+
+// As moe_pass::with_expert_lora: the gate/up epilogues with the expert hook for a call with low-rank expert terms.
+template <class Launch>
+void with_lora(const Call& call, Launch&& launch) {
+    call.lora.present() ? launch.template operator()<true>() : launch.template operator()<false>();
+}
+
+} // namespace
+
 void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
     if (pass < 0 || pass >= call.passes) { throw std::out_of_range("offloaded_sparse_moe wide: pass out of range"); }
     if (call.b16) {
@@ -895,12 +906,14 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
     if (call.a8) {
         with_expert_geometry(call.shape, [&]<class G>() {
             // A call with shared-expert jobs maps entries through entry_column; a routed-only call keeps the token row.
-            const GateUpEpilogueA8<G> gate_up{call.scales, call.h_rows};
-            if (call.dispatch.shared_first != 0x7FFFFFFF) {
-                launch_a8<A8Matrix<G, Matrix::GateUp, true>>(call, pass, gate_up, stream);
-            } else {
-                launch_a8<A8Matrix<G, Matrix::GateUp>>(call, pass, gate_up, stream);
-            }
+            with_lora(call, [&]<bool kLora>() {
+                const GateUpEpilogueA8<G, kLora> gate_up{call.scales, call.h_rows, call.lora, call.dispatch.entries};
+                if (call.dispatch.shared_first != 0x7FFFFFFF) {
+                    launch_a8<A8Matrix<G, Matrix::GateUp, true>>(call, pass, gate_up, stream);
+                } else {
+                    launch_a8<A8Matrix<G, Matrix::GateUp>>(call, pass, gate_up, stream);
+                }
+            });
             encode_h_a8_kernel<G><<<persistent_ctas(), kEncodeWarps * 32, 0, stream>>>(call.dispatch, call.tiles,
                                                                                        call.pass_tiles, pass, call.h_rows);
             check_launch("encode h a8");
@@ -912,13 +925,15 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
     if (call.a4_residual) {
         with_expert_geometry(call.shape, [&]<class G>() {
             const auto gate_up = [&]<int Terms>() {
-                const GateUpEpilogueResidual<G> epilogue{call.scales, call.dispatch.entries, call.x_row_scale, call.h_rows,
-                                                         call.top_k, call.dispatch.shared_first};
-                if (wide_t64(call)) {
-                    launch<Matrix::GateUp, WarpTile64<ScheduleResidual<Terms, G>>, G>(call, pass, epilogue, stream);
-                } else {
-                    launch<Matrix::GateUp, ScheduleResidual<Terms, G>, G>(call, pass, epilogue, stream);
-                }
+                with_lora(call, [&]<bool kLora>() {
+                    const GateUpEpilogueResidual<G, kLora> epilogue{call.scales, call.dispatch.entries, call.x_row_scale, call.h_rows,
+                                                                    call.top_k, call.dispatch.shared_first, call.lora};
+                    if (wide_t64(call)) {
+                        launch<Matrix::GateUp, WarpTile64<ScheduleResidual<Terms, G>>, G>(call, pass, epilogue, stream);
+                    } else {
+                        launch<Matrix::GateUp, ScheduleResidual<Terms, G>, G>(call, pass, epilogue, stream);
+                    }
+                });
             };
             const auto down = [&]<int Terms>() {
                 quantize_h_terms_kernel<G, Terms><<<persistent_ctas(), kEncodeWarps * 32, 0, stream>>>(
@@ -940,18 +955,20 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
         with_expert_geometry(call.shape, [&]<class G>() {
             // A call with shared-expert jobs maps entries through entry_column; a routed-only call
             // (every Qwen3.8-Flash-Next call) keeps the plain token row.
-            if (call.dispatch.shared_first != 0x7FFFFFFF) {
-                launch_a16<A16Matrix<G, Matrix::GateUp, true>>(
-                    call, pass,
-                    SharedGateUpEpilogueA16<G>{call.scales, call.dispatch.entries, call.x_emax, call.h_rows,
-                                               call.top_k, call.dispatch.shared_first},
-                    stream);
-            } else {
-                launch_a16<A16Matrix<G, Matrix::GateUp>>(
-                    call, pass,
-                    GateUpEpilogueA16<G>{call.scales, call.dispatch.entries, call.x_emax, call.h_rows, call.top_k},
-                    stream);
-            }
+            with_lora(call, [&]<bool kLora>() {
+                if (call.dispatch.shared_first != 0x7FFFFFFF) {
+                    launch_a16<A16Matrix<G, Matrix::GateUp, true>>(
+                        call, pass,
+                        SharedGateUpEpilogueA16<G, kLora>{call.scales, call.dispatch.entries, call.x_emax, call.h_rows,
+                                                          call.top_k, call.dispatch.shared_first, call.lora},
+                        stream);
+                } else {
+                    launch_a16<A16Matrix<G, Matrix::GateUp>>(
+                        call, pass,
+                        GateUpEpilogueA16<G, kLora>{call.scales, call.dispatch.entries, call.x_emax, call.h_rows, call.top_k, call.lora},
+                        stream);
+                }
+            });
             encode_h_kernel<G><<<persistent_ctas(), kEncodeWarps * 32, 0, stream>>>(
                 call.dispatch, call.tiles, call.pass_tiles, pass, call.h_rows, call.h_emax);
             check_launch("encode h");
@@ -963,21 +980,23 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
     // W4A4 at a4_shape: Flash-Next's instances are the qualified and timed ones; Qwen4-35B-A3B's the same schedules
     // over its 8 gate/up and 16 down 128-row blocks, 16 and 4 K tiles.
     with_nmma_geometry(call.shape, [&]<class G>() {
-        const GateUpEpilogue<G> gate_up{call.scales, call.h_plane};
         const DownEpilogue<G> down{call.scales, call.dispatch.entries, call.outputs};
+        const auto both = [&]<class S>() {
+            with_lora(call, [&]<bool kLora>() {
+                launch<Matrix::GateUp, S, G>(call, pass, GateUpEpilogue<G, kLora>{call.scales, call.h_plane, call.lora, call.dispatch.entries}, stream);
+            });
+            launch<Matrix::Down, S, G>(call, pass, down, stream);
+        };
         if (wide_t64(call)) {
-            launch<Matrix::GateUp, WarpTile64<Schedule>, G>(call, pass, gate_up, stream);
-            launch<Matrix::Down, WarpTile64<Schedule>, G>(call, pass, down, stream);
+            both.template operator()<WarpTile64<Schedule>>();
             return;
         }
         // Qwen4-35B-A3B's narrower calls skip the idle 16-column MMA tiles (ScheduleA4Skip); Flash-Next's keep Schedule.
         if constexpr (G::kHidden == Qwen4_35BExperts::kHidden && G::kIntermediate == Qwen4_35BExperts::kIntermediate) {
-            launch<Matrix::GateUp, ScheduleA4Skip, G>(call, pass, gate_up, stream);
-            launch<Matrix::Down, ScheduleA4Skip, G>(call, pass, down, stream);
-            return;
+            both.template operator()<ScheduleA4Skip>();
+        } else {
+            both.template operator()<Schedule>();
         }
-        launch<Matrix::GateUp, Schedule, G>(call, pass, gate_up, stream);
-        launch<Matrix::Down, Schedule, G>(call, pass, down, stream);
     });
 }
 

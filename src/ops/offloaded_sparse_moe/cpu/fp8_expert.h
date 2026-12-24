@@ -17,7 +17,7 @@ namespace infernix::ops::offloaded_moe {
 
 // Gate and up rows [i_begin, i_end) and SwiGLU: h[col][i] in BF16.
 void fp8_gate_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const CpuLimbSlice* const* x,
-                 const int* x_emax, int ncols, int i_begin, int i_end, std::uint16_t* const* h);
+                 const int* x_emax, int ncols, int i_begin, int i_end, std::uint16_t* const* h, const CpuExpertTerms* terms = nullptr);
 
 // Down rows [row_begin, row_end): y[col][row] in BF16.
 void fp8_down(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const CpuLimbSlice* const* h,

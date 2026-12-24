@@ -63,11 +63,12 @@ __device__ __forceinline__ int group_begin(int rank, int ranks, int groups) { re
 // - Each rank adds its groups' chunk partials in order and stores the group sums into rank 0's shared memory
 //   (distributed shared memory); after one cluster barrier rank 0 adds every group sum in order from its own memory.
 // Dynamic shared memory: part [G][4][NT][32] float4, then group_sum [groups][NT][32] float4 (read on rank 0).
-template <int NT, int G, bool Gated>
+// Partial: x's columns are `width` values, fewer than K, whose last chunk they do not fill (lora_shrink).
+template <int NT, int G, bool Gated, bool Partial = false>
 __global__ __launch_bounds__(kThreads * G) void lora_shrink_split_kernel(const __nv_bfloat16* x,
                                                                          const __nv_bfloat16* __restrict__ a,
                                                                          __nv_bfloat16* u, int rows, int k, int tokens,
-                                                                         LoraLaneMask lanes) {
+                                                                         LoraLaneMask lanes, int width) {
     extern __shared__ __align__(16) unsigned char split_shared[];
     cg::cluster_group cluster = cg::this_cluster();
     // A rank writes its group sums into rank 0's shared memory, which is valid only once every CTA of the cluster has
@@ -110,12 +111,13 @@ __global__ __launch_bounds__(kThreads * G) void lora_shrink_split_kernel(const _
             const int token = token_base + nt * 8 + g;
             if (token_base + nt * 8 >= tokens) { break; } // warp-uniform: no tile past the call
             const bool live            = token < tokens;
-            const __nv_bfloat16* x_col = x + static_cast<std::int64_t>(live ? token : 0) * k + k0;
+            const __nv_bfloat16* x_col = x + static_cast<std::int64_t>(live ? token : 0) * (Partial ? width : k) + k0;
             unsigned bf[kChunk / 16][2];
 #pragma unroll
             for (int step = 0; step < kChunk / 16; ++step) {
-                bf[step][0] = live ? load_pair(x_col + step * 16) : 0U;
-                bf[step][1] = live ? load_pair(x_col + step * 16 + 8) : 0U;
+                const bool held = live && (!Partial || k0 - 2 * q + step * 16 < width);
+                bf[step][0] = held ? load_pair(x_col + step * 16) : 0U;
+                bf[step][1] = held ? load_pair(x_col + step * 16 + 8) : 0U;
             }
 #pragma unroll
             for (int step = 0; step < kChunk / 16; ++step) {
@@ -1190,13 +1192,13 @@ void launch_stream(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaSt
                                   tokens));
 }
 
-template <int NT, int G, bool Gated>
+template <int NT, int G, bool Gated, bool Partial = false>
 void launch_split_as(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaStream_t stream, int ranks) {
-    constexpr auto kernel = lora_shrink_split_kernel<NT, G, Gated>;
+    constexpr auto kernel = lora_shrink_split_kernel<NT, G, Gated, Partial>;
     // The largest K (kMaxRanks * kMaxGroupsPerRank groups) sets the attribute once.
     constexpr int kMaxBytes = (G * 4 + kMaxRanks * kMaxGroupsPerRank) * NT * 32 * 16;
     static bool configured  = [] { // names the kernel itself, as launch_stream's (MSVC 14.44 C2326)
-        CUDA_CHECK(cudaFuncSetAttribute(lora_shrink_split_kernel<NT, G, Gated>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        CUDA_CHECK(cudaFuncSetAttribute(lora_shrink_split_kernel<NT, G, Gated, Partial>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         kMaxBytes));
         return true;
     }();
@@ -1225,7 +1227,7 @@ void launch_split_as(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cuda
     config.numAttrs         = count;
     CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, static_cast<const __nv_bfloat16*>(x.data),
                                   static_cast<const __nv_bfloat16*>(a.a), static_cast<__nv_bfloat16*>(u.data), a.rows,
-                                  a.k, tokens, a.lanes));
+                                  a.k, tokens, a.lanes, x.ne[0]));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1233,6 +1235,7 @@ template <int NT, bool Gated>
 void launch_split_tiles(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaStream_t stream) {
     const int groups = (a.k + kGroupValues - 1) / kGroupValues;
     const int ranks  = std::min(groups, kMaxRanks);
+    if (x.ne[0] != a.k) { return launch_split_as<NT, 1, Gated, true>(x, a, u, stream, ranks); }
     switch ((groups + ranks - 1) / ranks) { // the most groups a rank takes
     case 1: return launch_split_as<NT, 1, Gated>(x, a, u, stream, ranks);
     case 2: return launch_split_as<NT, 2, Gated>(x, a, u, stream, ranks);
@@ -1260,9 +1263,10 @@ void lora_shrink(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaStre
     if (a.k > kLoraShrinkChunk * kLoraShrinkGroup * detail::kMaxRanks * detail::kMaxGroupsPerRank) {
         fail("k exceeds 24 groups of 1024");
     }
-    if (x.data == nullptr || x.dtype != DType::BF16 || !x.is_contiguous() || x.ne[0] != a.k || x.ne[1] <= 0 ||
+    const bool partial = x.ne[0] > a.k - kLoraShrinkChunk && x.ne[0] < a.k && x.ne[0] % 16 == 0 && a.k <= kLoraShrinkChunk * kLoraShrinkGroup;
+    if (x.data == nullptr || x.dtype != DType::BF16 || !x.is_contiguous() || (x.ne[0] != a.k && !partial) || x.ne[1] <= 0 ||
         x.ne[2] != 1 || x.ne[3] != 1) {
-        fail("x must be contiguous BF16 [k, T]");
+        fail("x must be contiguous BF16 [k, T], or [w, T] with k its next multiple of 256, at most 1024");
     }
     if (u.data == nullptr || u.dtype != DType::BF16 || !u.is_contiguous() || u.ne[0] != a.rows || u.ne[1] != x.ne[1] ||
         u.ne[2] != 1 || u.ne[3] != 1) {
@@ -1286,7 +1290,7 @@ void lora_shrink(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaStre
     const std::int32_t tokens = x.ne[1];
     // A K with a partial group (not a multiple of 1024: Qwen4-35B-A3B's shared down, 512) takes the split schedule at
     // every width; the stream and tile schedules take whole groups.
-    if (a.k % (kLoraShrinkChunk * kLoraShrinkGroup) != 0) {
+    if (partial || a.k % (kLoraShrinkChunk * kLoraShrinkGroup) != 0) {
         detail::launch_split(x, a, u, stream);
         return;
     }

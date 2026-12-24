@@ -275,13 +275,24 @@ void quantize_a4(CpuIsa isa, const std::uint16_t* v, int n, float input_scale, c
 // for bit (the SwiGLU of every CPU expert route: NVFP4, GGUF and block FP8).
 void swiglu_bf16_n(CpuIsa isa, const std::uint16_t* g, const std::uint16_t* u, int n, std::uint16_t* h);
 
+// The low-rank terms of a job's columns on its gate and up outputs (ops/expert_lora): column[col] is BF16 [I, the gate's rows, then I, the up rows'] ([I] for an
+// expert without a gate), null for a column that takes none.
+struct CpuExpertTerms {
+    const std::uint16_t* column[kMaxColumns]{};
+    int inter = 0;
+};
+
+// swiglu_bf16_n for the intermediates [first, first + n) of column `col`, n at most 16, with the column's terms added to both inputs first (`terms` null: none).
+void swiglu_terms_n(CpuIsa isa, const CpuExpertTerms* terms, int col, int first, const std::uint16_t* g, const std::uint16_t* u, int n, std::uint16_t* h);
+
 // Phase A for 16-intermediate units [unit_begin, unit_end): gate/up rows, SwiGLU, and A4 of h
 // with the down input scale. `x_gate[col]` / `x_up[col]` are x quantized with the gate and up
-// input scales (the same pointers when the scales are equal). Writes h_blocks[col][unit].
+// input scales (the same pointers when the scales are equal). Writes h_blocks[col][unit], and h itself, BF16, to h_out[col] where that is given.
 void gate_up_units(CpuIsa isa, const Rg16Record& record, const ExpertScales& scales,
                    const canon::A4Block* const* x_gate, const canon::A4Block* const* x_up,
                    int ncols, int unit_begin, int unit_end, canon::A4Block* const* h_blocks,
-                   int prefetch_bytes = kDefaultPrefetchBytes);
+                   int prefetch_bytes = kDefaultPrefetchBytes, const CpuExpertTerms* terms = nullptr,
+                   std::uint16_t* const* h_out = nullptr);
 
 // Phase B for down row groups [rg_begin, rg_end): writes y[col][row] in BF16 for those rows.
 void down_rows(CpuIsa isa, const Rg16Record& record, const ExpertScales& scales,

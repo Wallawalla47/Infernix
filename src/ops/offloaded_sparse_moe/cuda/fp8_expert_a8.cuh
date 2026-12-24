@@ -218,11 +218,11 @@ __global__ void __launch_bounds__(256) encode_x_fp8_a8(const bf16* __restrict__ 
 // Gate/up of a wide pass's tiles on 8-bit activations: CTA (x, y) takes intermediates 32 x .. 32 x + 31 (their gate
 // rows, then their up rows) of the pass's planned tile y (64 columns), and writes each entry's h for them as one
 // MXFP8 group of every term into the entry's h row.
-template <class G, int Terms>
+template <class G, int Terms, bool kLora>
 __global__ void __launch_bounds__(fp8m::kThreads, Terms == 1 ? 3 : 2)
     gate_up_tile_fp8_a8(const std::uint8_t* __restrict__ x_mx, MoeDispatch dispatch, int top_k,
                         const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ tiles,
-                        const std::int32_t* __restrict__ first_tile, int job_base, int jobs, std::uint8_t* __restrict__ h_rows) {
+                        const std::int32_t* __restrict__ first_tile, int job_base, int jobs, std::uint8_t* __restrict__ h_rows, ExpertLoraHook lora) {
     using F = Fp8Geometry<G>;
     __shared__ fp8m::Shared<G::kHidden, Terms> sm;
     GgmlTile tl;
@@ -271,8 +271,14 @@ __global__ void __launch_bounds__(fp8m::kThreads, Terms == 1 ? 3 : 2)
             for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    std::uint16_t& cell = yh[16 * mt + g + 8 * (q >> 1)][32 * wn + 8 * nt + 2 * t + (q & 1)];
-                    cell                = canon::swiglu_bf16(canon::f32_to_bf16_rn(out[mt][nt][q]), cell);
+                    const int r = 16 * mt + g + 8 * (q >> 1), c = 32 * wn + 8 * nt + 2 * t + (q & 1);
+                    std::uint16_t& cell = yh[r][c];
+                    if constexpr (kLora) {
+                        if (tl.column0 + c >= tl.count) { continue; } // no such entry
+                        cell = expert_lora::swiglu<true>(lora, dispatch.entries[tl.first + tl.column0 + c], i0 + r, canon::f32_to_bf16_rn(out[mt][nt][q]), cell);
+                    } else {
+                        cell = canon::swiglu_bf16(canon::f32_to_bf16_rn(out[mt][nt][q]), cell);
+                    }
                 }
             }
         }
@@ -353,8 +359,8 @@ void launch_encode_x_fp8_a8(const Tensor& x, const MoeExpertSource& source, cons
 // The wide jobs of a pass of a block-FP8 bank's MXFP8 wide call (planned by launch_plan_ggml; `tile_bound` bounds
 // the pass's tiles), on `terms` MXFP8 terms per activation (moe::wide::fp8_a8_terms): gate/up with SwiGLU and h's
 // MXFP8 terms, then down into `outputs`.
-template <class G>
-void launch_tiles_fp8_a8(int terms, const MoeDispatch& dispatch, int top_k, const std::uint8_t* const* job_records,
+template <class G, bool kLora>
+void launch_tiles_fp8_a8(int terms, const ExpertLoraHook& lora, const MoeDispatch& dispatch, int top_k, const std::uint8_t* const* job_records,
                          int base, int jobs, const moe::wide::ExpertsWorkspace& layout, bf16* outputs,
                          unsigned tile_bound, cudaStream_t stream) {
     static_assert(G::kIntermediate % fp8m::kGateUnits == 0 && G::kHidden % fp8m::kRows == 0);
@@ -362,8 +368,8 @@ void launch_tiles_fp8_a8(int terms, const MoeDispatch& dispatch, int top_k, cons
                       moe::wide::A16Planes<G>::kHRowBytes,
                   "a wide entry's h terms fit its h row");
     const auto run = [&]<int Terms>() {
-        gate_up_tile_fp8_a8<G, Terms><<<dim3(G::kIntermediate / fp8m::kGateUnits, tile_bound), fp8m::kThreads, 0, stream>>>(
-            layout.x_terms_plane, dispatch, top_k, job_records, layout.tiles, layout.pass_tiles, base, jobs, layout.h_rows);
+        gate_up_tile_fp8_a8<G, Terms, kLora><<<dim3(G::kIntermediate / fp8m::kGateUnits, tile_bound), fp8m::kThreads, 0, stream>>>(
+            layout.x_terms_plane, dispatch, top_k, job_records, layout.tiles, layout.pass_tiles, base, jobs, layout.h_rows, lora);
         check_launch("fp8 a8 gate/up tiles");
         down_tile_fp8_a8<G, Terms><<<dim3(G::kHidden / fp8m::kRows, tile_bound), fp8m::kThreads, 0, stream>>>(
             dispatch, static_cast<int>(G::kHidden), job_records, layout.tiles, layout.pass_tiles, base, jobs, layout.h_rows,

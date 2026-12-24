@@ -23,6 +23,7 @@
 #include "ops/common/mbarrier.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/expert_lora/expert_lora.cuh"
 #include "ops/linear/nvfp4/nvfp4_a4_tma.cuh"
 #include "ops/linear/nvfp4/nvfp4_shared.cuh"
 
@@ -31,6 +32,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 namespace infernix::ops::offloaded_moe::wide {
 
@@ -654,10 +656,12 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
 // with two shuffles each, and lane tig owns code bytes tig and 4 + tig of the plane layout.
 // Every epilogue takes a warp's T 16-column MMA tiles (T = 2: Schedule's; 4: WarpTile64's). G is the bank's
 // geometry (a4_shape): the h row stride and code bytes of W4A4Planes<G>.
-template <class G = FlashNextExperts>
+template <class G = FlashNextExperts, bool kLora = false>
 struct GateUpEpilogue {
     const ExpertScales* scales;
     std::uint8_t* h_plane;
+    ExpertLoraHook lora{}; // with kLora
+    const std::int32_t* entries = nullptr;
     // Qwen4-35B-A3B's instances: the A4(h) encoders on the conversion instructions, and no epilogue for a 16-column MMA tile
     // past the tile's valid columns (its outputs are never stored). The same bytes; Flash-Next's instances keep their
     // qualified and timed code.
@@ -682,7 +686,13 @@ struct GateUpEpilogue {
                 for (int r = 0; r < S::kMmaRows; ++r) {
                     const std::uint16_t gate = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half], sc.alpha_gate));
                     const std::uint16_t up = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half + 1], sc.alpha_up));
-                    h[r]           = canon::swiglu_bf16(gate, up);
+                    if constexpr (kLora) {
+                        h[r] = column < ctx.columns ? expert_lora::swiglu<true>(lora, entries[ctx.first + column],
+                                                                                (ctx.row_block * S::kBlockRows + tile_row(ctx.warp_n, r, ctx.tig)) / 2, gate, up)
+                                                    : std::uint16_t{0};
+                    } else {
+                        h[r] = canon::swiglu_bf16(gate, up);
+                    }
                     const float a  = canon::f32_from_bits(canon::f32_bits(canon::bf16_to_f32(h[r])) & 0x7FFFFFFFU);
                     amax           = a > amax ? a : amax;
                 }
@@ -774,11 +784,17 @@ struct DownEpilogue {
     }
 };
 
+// In the place of the hook in an epilogue without an adapter.
+struct NoExpertLora {
+    NoExpertLora() = default;
+    __host__ __device__ explicit(false) NoExpertLora(const ExpertLoraHook&) {}
+};
+
 // Two-term A4 (W4A16 fast path) at expert geometry G: the accumulators are in units of the row scale,
 // so the gate/up outputs are bf16_rn(acc * row_scale(token) * alpha), h = swiglu_bf16(gate, up) is
 // written as the entry's BF16 h row (the A16 h_rows layout), and its terms are formed by a separate
 // pass. An entry's token is entry_column (a shared-expert job's entries follow the routed ones).
-template <class G = FlashNextExperts>
+template <class G = FlashNextExperts, bool kLora = false>
 struct GateUpEpilogueResidual {
     const ExpertScales* scales;
     const std::int32_t* entries;
@@ -786,6 +802,8 @@ struct GateUpEpilogueResidual {
     std::uint8_t* h_rows;
     int top_k;
     int shared_first; // MoeDispatch::shared_first (0x7FFFFFFF: routed entries only)
+    // The hook only where it is used: carried along, it cost the instances without an adapter registers.
+    std::conditional_t<kLora, ExpertLoraHook, NoExpertLora> lora{};
 
     template <int T>
     __device__ __forceinline__ void operator()(float (&acc)[T][Schedule::kMmaRows][4], const TileContext& ctx) const {
@@ -807,7 +825,12 @@ struct GateUpEpilogueResidual {
                         canon::f32_to_bf16_rn(canon::mul_rn(canon::mul_rn(acc[m][r][2 * half], rs), sc.alpha_gate));
                     const std::uint16_t up =
                         canon::f32_to_bf16_rn(canon::mul_rn(canon::mul_rn(acc[m][r][2 * half + 1], rs), sc.alpha_up));
-                    h[(ctx.row_block * S::kBlockRows + tile_row(ctx.warp_n, r, ctx.tig)) / 2] = canon::swiglu_bf16(gate, up);
+                    if constexpr (kLora) {
+                        const int k = (ctx.row_block * S::kBlockRows + tile_row(ctx.warp_n, r, ctx.tig)) / 2;
+                        h[k]        = expert_lora::swiglu<true>(lora, entries[entry], k, gate, up);
+                    } else {
+                        h[(ctx.row_block * S::kBlockRows + tile_row(ctx.warp_n, r, ctx.tig)) / 2] = canon::swiglu_bf16(gate, up);
+                    }
                 }
             }
         }

@@ -70,7 +70,7 @@ void rg16_row_sums_a4r(CpuIsa isa, const Rg16Matrix& matrix, int rg_begin, int r
 
 void gate_up_units_a4r(CpuIsa isa, const Rg16Record& record, const ExpertScales& scales,
                        const canon::A4Block* const* x, const float* x_scale, int ncols, int unit_begin, int unit_end,
-                       std::uint16_t* const* h, int prefetch_bytes) {
+                       std::uint16_t* const* h, int prefetch_bytes, const CpuExpertTerms* terms) {
     std::int64_t s[32 * kMaxColumns]; // one unit's sums
     for (int u = unit_begin; u < unit_end; ++u) {
         // Unit u is row groups 2u, 2u+1: rows 32u..32u+31, gate_i at even rows, up_i at odd rows.
@@ -81,7 +81,7 @@ void gate_up_units_a4r(CpuIsa isa, const Rg16Record& record, const ExpertScales&
                 g[i] = canon::a4r_row_output(s[static_cast<std::size_t>(2 * i) * ncols + c], x_scale[c], scales.alpha_gate);
                 p[i] = canon::a4r_row_output(s[static_cast<std::size_t>(2 * i + 1) * ncols + c], x_scale[c], scales.alpha_up);
             }
-            swiglu_bf16_n(isa, g, p, 16, &h[c][16 * u]);
+            swiglu_terms_n(isa, terms, c, 16 * u, g, p, 16, &h[c][16 * u]);
         }
     }
 }

@@ -76,7 +76,8 @@ void gate_up_units_a16(CpuIsa isa, const ExpertShape& shape, const Rg16Record& r
                        const ExpertScales& scales,
                        const A16CpuBlock* const* x, const std::uint8_t* const* x_narrow, const int* x_exp,
                        int ncols, int unit_begin,
-                       int unit_end, std::uint16_t* const* h, int prefetch_bytes = kDefaultPrefetchBytes);
+                       int unit_end, std::uint16_t* const* h, int prefetch_bytes = kDefaultPrefetchBytes,
+                       const CpuExpertTerms* terms = nullptr);
 
 // Phase B for down row groups [rg_begin, rg_end): `h[col]` is the encoded h of column col (narrow flags
 // h_narrow[col]) with exponent h_exp[col]; writes y[col][row] in BF16 for those rows.

@@ -773,7 +773,7 @@ void a8_rows_scalar(const std::uint8_t* matrix, int row_bytes, int slices, int r
 
 template <QType F>
 void a8_gate_up_scalar(const std::uint8_t* record, int row_bytes, const CpuA8Slice* const* x, int ncols, int i_begin,
-                       int i_end, std::uint16_t* const* h) {
+                       int i_end, std::uint16_t* const* h, const CpuExpertTerms* terms) {
     constexpr int kRows = 16;
     float g[kRows * kMaxColumns], u[kRows * kMaxColumns];
     const std::uint8_t* up = record + static_cast<std::size_t>(kIntermediate) * row_bytes;
@@ -781,11 +781,14 @@ void a8_gate_up_scalar(const std::uint8_t* record, int row_bytes, const CpuA8Sli
         const int i1 = std::min(i_end, i0 + kRows);
         a8_rows_scalar<F, a8::kGateUpPartials>(record, row_bytes, kGgmlXSlices, i0, i1, x, ncols, g);
         a8_rows_scalar<F, a8::kGateUpPartials>(up, row_bytes, kGgmlXSlices, i0, i1, x, ncols, u);
-        for (int i = i0; i < i1; ++i) {
-            for (int c = 0; c < ncols; ++c) {
+        for (int c = 0; c < ncols; ++c) {
+            std::uint16_t gate[kRows], value[kRows];
+            for (int i = i0; i < i1; ++i) {
                 const std::size_t at = static_cast<std::size_t>(i - i0) * ncols + c;
-                h[c][i]              = canon::swiglu_bf16(a8_output<F>(g[at]), a8_output<F>(u[at]));
+                gate[i - i0]         = a8_output<F>(g[at]);
+                value[i - i0]        = a8_output<F>(u[at]);
             }
+            swiglu_terms_n(CpuIsa::kScalar, terms, c, i0, gate, value, i1 - i0, &h[c][i0]);
         }
     }
 }
@@ -966,7 +969,7 @@ inline void a8_decode20(const std::uint8_t* row, Weights (&w)[kGgmlHSlices], __m
         INFERNIX_TARGET(Target)                                                                                         \
         void Name##_gate_up(const std::uint8_t* record, int row_bytes, const CpuA8Slice* const* x,                      \
                             const float (*xd)[kGgmlXSlices], int ncols, int i_begin, int i_end,                         \
-                            std::uint16_t* const* h) {                                                                  \
+                            std::uint16_t* const* h, const CpuExpertTerms* terms) {                                     \
             constexpr int P        = a8::kGateUpPartials;                                                               \
             const std::uint8_t* up = record + static_cast<std::size_t>(kIntermediate) * row_bytes;                      \
             /* Each column's gate and up outputs of up to 16 rows, then their SwiGLU eight at a time. */                \
@@ -1002,7 +1005,7 @@ inline void a8_decode20(const std::uint8_t* row, Weights (&w)[kGgmlHSlices], __m
                 }                                                                                                       \
                 if (i + 1 - first == 16 || i + 1 == i_end) {                                                            \
                     for (int c = 0; c < ncols; ++c) {                                                                   \
-                        swiglu_bf16_n(CpuIsa::kAvx2, gate[c], value[c], i + 1 - first, &h[c][first]);                   \
+                        swiglu_terms_n(CpuIsa::kAvx2, terms, c, first, gate[c], value[c], i + 1 - first, &h[c][first]); \
                     }                                                                                                   \
                     first = i + 1;                                                                                      \
                 }                                                                                                       \
@@ -1123,7 +1126,8 @@ inline void a8_isums16x2(const __m512i (&wg)[16], const __m512i (&wu)[16], const
 template <QType F>
 INFERNIX_TARGET(INFERNIX_A8_AVX512)
 void a8_avx512_gate_up(const std::uint8_t* record, int row_bytes, const CpuA8Slice* const* x,
-                       const float (*xd)[kGgmlXSlices], int ncols, int i_begin, int i_end, std::uint16_t* const* h) {
+                       const float (*xd)[kGgmlXSlices], int ncols, int i_begin, int i_end, std::uint16_t* const* h,
+                       const CpuExpertTerms* terms) {
     constexpr int P        = a8::kGateUpPartials;
     const std::uint8_t* up = record + static_cast<std::size_t>(kIntermediate) * row_bytes;
     // Each column's gate and up outputs of up to 16 rows, then their SwiGLU eight at a time.
@@ -1153,7 +1157,7 @@ void a8_avx512_gate_up(const std::uint8_t* record, int row_bytes, const CpuA8Sli
         }
         if (i + 1 - first == 16 || i + 1 == i_end) {
             for (int c = 0; c < ncols; ++c) {
-                swiglu_bf16_n(CpuIsa::kAvx2, gate[c], value[c], i + 1 - first, &h[c][first]);
+                swiglu_terms_n(CpuIsa::kAvx2, terms, c, first, gate[c], value[c], i + 1 - first, &h[c][first]);
             }
             first = i + 1;
         }
@@ -1202,7 +1206,7 @@ void a8_avx512_down(const std::uint8_t* down, int row_bytes, const CpuA8Slice* c
 
 template <QType F>
 void a8_gate_up_format(CpuIsa isa, const std::uint8_t* record, int row_bytes, const CpuA8Slice* const* x, int ncols,
-                       int i_begin, int i_end, std::uint16_t* const* h) {
+                       int i_begin, int i_end, std::uint16_t* const* h, const CpuExpertTerms* terms) {
 #if defined(INFERNIX_GGML_X86)
     if (isa != CpuIsa::kScalar) {
         // The columns' slice scales, contiguous: a group's 16 load as partials' lanes.
@@ -1211,14 +1215,14 @@ void a8_gate_up_format(CpuIsa isa, const std::uint8_t* record, int row_bytes, co
             for (int s = 0; s < kGgmlXSlices; ++s) { xd[c][s] = x[c][s].d; }
         }
         switch (isa) {
-        case CpuIsa::kAvx2: a8_avx2_gate_up<F>(record, row_bytes, x, xd, ncols, i_begin, i_end, h); return;
-        case CpuIsa::kAvxVnni: a8_avxvnni_gate_up<F>(record, row_bytes, x, xd, ncols, i_begin, i_end, h); return;
-        case CpuIsa::kAvx512Vnni: a8_avx512_gate_up<F>(record, row_bytes, x, xd, ncols, i_begin, i_end, h); return;
+        case CpuIsa::kAvx2: a8_avx2_gate_up<F>(record, row_bytes, x, xd, ncols, i_begin, i_end, h, terms); return;
+        case CpuIsa::kAvxVnni: a8_avxvnni_gate_up<F>(record, row_bytes, x, xd, ncols, i_begin, i_end, h, terms); return;
+        case CpuIsa::kAvx512Vnni: a8_avx512_gate_up<F>(record, row_bytes, x, xd, ncols, i_begin, i_end, h, terms); return;
         default: break;
         }
     }
 #endif
-    a8_gate_up_scalar<F>(record, row_bytes, x, ncols, i_begin, i_end, h);
+    a8_gate_up_scalar<F>(record, row_bytes, x, ncols, i_begin, i_end, h, terms);
 }
 
 template <QType F>
@@ -1306,9 +1310,9 @@ void ggml_row_sums(CpuIsa isa, QType format, const std::uint8_t* matrix, int row
 
 void ggml_gate_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const GgmlExpertFormat& format,
                   const CpuLimbSlice* const* x, const int* x_emax, int ncols, int i_begin, int i_end,
-                  std::uint16_t* const* h) {
+                  std::uint16_t* const* h, const CpuExpertTerms* terms) {
     if (format.gate_up == QType::FP8_E4M3FN_B128) {
-        fp8_gate_up(isa, shape, record, x, x_emax, ncols, i_begin, i_end, h);
+        fp8_gate_up(isa, shape, record, x, x_emax, ncols, i_begin, i_end, h, terms);
         return;
     }
     if (shape != kFlashNextShape) { throw std::invalid_argument("offloaded_moe ggml: GGUF experts at Flash-Next's geometry only"); }
@@ -1333,7 +1337,7 @@ void ggml_gate_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* reco
                 gate[i - i0]  = ggml::output_bf16(g[at], x_emax[c], format.gate_up);
                 value[i - i0] = ggml::output_bf16(u[at], x_emax[c], format.gate_up);
             }
-            swiglu_bf16_n(isa, gate, value, i1 - i0, &h[c][i0]);
+            swiglu_terms_n(isa, terms, c, i0, gate, value, i1 - i0, &h[c][i0]);
         }
     }
 }
@@ -1404,7 +1408,7 @@ void ggml_a8_encode_column(const std::uint16_t* v, int n, CpuA8Slice* out) {
 }
 
 void ggml_a8_gate_up(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format, const CpuA8Slice* const* x,
-                     int ncols, int i_begin, int i_end, std::uint16_t* const* h) {
+                     int ncols, int i_begin, int i_end, std::uint16_t* const* h, const CpuExpertTerms* terms) {
     require(cpu_isa_supported(isa), "unsupported CPU ISA");
     require(a8_supported(format), "not a GGUF expert pair of the 8-bit route");
     require(ncols >= 1 && ncols <= kMaxColumns && 0 <= i_begin && i_begin <= i_end && i_end <= kIntermediate,
@@ -1412,22 +1416,22 @@ void ggml_a8_gate_up(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFor
     const int row_bytes = static_cast<int>(format.gate_row_bytes);
     switch (format.gate_up) {
     case QType::GGML_IQ2_XXS:
-        a8_gate_up_format<QType::GGML_IQ2_XXS>(isa, record, row_bytes, x, ncols, i_begin, i_end, h);
+        a8_gate_up_format<QType::GGML_IQ2_XXS>(isa, record, row_bytes, x, ncols, i_begin, i_end, h, terms);
         return;
     case QType::GGML_IQ2_XS:
-        a8_gate_up_format<QType::GGML_IQ2_XS>(isa, record, row_bytes, x, ncols, i_begin, i_end, h);
+        a8_gate_up_format<QType::GGML_IQ2_XS>(isa, record, row_bytes, x, ncols, i_begin, i_end, h, terms);
         return;
     case QType::GGML_IQ2_S:
-        a8_gate_up_format<QType::GGML_IQ2_S>(isa, record, row_bytes, x, ncols, i_begin, i_end, h);
+        a8_gate_up_format<QType::GGML_IQ2_S>(isa, record, row_bytes, x, ncols, i_begin, i_end, h, terms);
         return;
     case QType::GGML_IQ3_XXS:
-        a8_gate_up_format<QType::GGML_IQ3_XXS>(isa, record, row_bytes, x, ncols, i_begin, i_end, h);
+        a8_gate_up_format<QType::GGML_IQ3_XXS>(isa, record, row_bytes, x, ncols, i_begin, i_end, h, terms);
         return;
     case QType::GGML_IQ3_S:
-        a8_gate_up_format<QType::GGML_IQ3_S>(isa, record, row_bytes, x, ncols, i_begin, i_end, h);
+        a8_gate_up_format<QType::GGML_IQ3_S>(isa, record, row_bytes, x, ncols, i_begin, i_end, h, terms);
         return;
     case QType::GGML_IQ4_XS:
-        a8_gate_up_format<QType::GGML_IQ4_XS>(isa, record, row_bytes, x, ncols, i_begin, i_end, h);
+        a8_gate_up_format<QType::GGML_IQ4_XS>(isa, record, row_bytes, x, ncols, i_begin, i_end, h, terms);
         return;
     default: throw std::invalid_argument("offloaded_moe ggml: not a gate/up format of the 8-bit route");
     }

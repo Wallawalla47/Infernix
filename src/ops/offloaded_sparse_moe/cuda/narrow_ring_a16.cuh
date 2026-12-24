@@ -140,7 +140,7 @@ __device__ std::uint32_t ring_job_end(const RingArgs& a, std::uint32_t i, int jo
     return gate_up + ((i - gate_up) / kDown + 1) * kDown;
 }
 
-template <class G, int Columns>
+template <class G, int Columns, bool kLora>
 __global__ void __launch_bounds__(kRingThreads, kRingMinBlocksPerSm) narrow_ring_kernel_a16(RingArgs a) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& sm       = *reinterpret_cast<RingShared<Columns>*>(smem_raw);
@@ -333,7 +333,7 @@ __global__ void __launch_bounds__(kRingThreads, kRingMinBlocksPerSm) narrow_ring
             for (int i = ctid; i < 8 * n; i += RingConsumers::kThreads) {
                 const int kk = i % 8, c = i / 8;
                 a.h_rows[static_cast<std::size_t>(t.first + c) * moe::wide::A16Planes<G>::kHRowElements + 8 * t.rg + kk] =
-                    canon::swiglu_bf16(sm.y[c][2 * kk], sm.y[c][2 * kk + 1]);
+                    expert_lora::swiglu<kLora>(a.source.lora, kLora ? a.dispatch.entries[t.first + c] : 0, 8 * t.rg + kk, sm.y[c][2 * kk], sm.y[c][2 * kk + 1]);
             }
             __threadfence();
             RingConsumers::sync();
@@ -397,24 +397,24 @@ void launch_ring_prepare(const Tensor& x, const moe::wide::ExpertsWorkspace& lay
     check_launch("A16 ring prepare");
 }
 
-template <class G, int Columns>
+template <class G, int Columns, bool kLora>
 void launch_ring_pass_a16(const RingArgs& args, cudaStream_t stream) {
     constexpr int kBytes = static_cast<int>(sizeof(RingShared<Columns>));
     static const int ctas = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(narrow_ring_kernel_a16<G, Columns>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        CUDA_CHECK(cudaFuncSetAttribute(narrow_ring_kernel_a16<G, Columns, kLora>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         kBytes));
-        CUDA_CHECK(cudaFuncSetAttribute(narrow_ring_kernel_a16<G, Columns>,
+        CUDA_CHECK(cudaFuncSetAttribute(narrow_ring_kernel_a16<G, Columns, kLora>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
         int device = 0, sms = 0, per_sm = 0;
         CUDA_CHECK(cudaGetDevice(&device));
         CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, narrow_ring_kernel_a16<G, Columns>,
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, narrow_ring_kernel_a16<G, Columns, kLora>,
                                                                  kRingThreads, kBytes));
         return std::max(1, per_sm) * sms;
     }();
     const int tasks = args.jobs * ((args.part == PassPart::Down ? 0 : G::kGateUpRowGroups) +
                                    (args.part == PassPart::GateUp ? 0 : G::kDownRowGroups));
-    narrow_ring_kernel_a16<G, Columns><<<std::min(ctas, tasks), kRingThreads, kBytes, stream>>>(args);
+    narrow_ring_kernel_a16<G, Columns, kLora><<<std::min(ctas, tasks), kRingThreads, kBytes, stream>>>(args);
     check_launch("A16 ring");
 }
 
@@ -442,18 +442,21 @@ void launch_ring_pass(int columns, const MoeDispatch& dispatch, const MoeExpertS
     args.h_emax      = layout.h_emax;
     args.job_done    = layout.ring_done;
     args.job_ready   = layout.ring_ready;
+    static_assert(static_cast<int>(PassPhase::InPlaceFrameless) + 1 == moe::wide::kRingCounterSlots, "every phase has a counter that launch_ring_prepare clears");
     args.counter     = layout.ring_counters + 2 * static_cast<int>(phase);
     args.outputs     = reinterpret_cast<std::uint16_t*>(outputs);
     args.part        = part;
     // An expert has at most min(columns, kMaxColumns) entries.
     const int most = std::min(columns, moe::kMaxColumns);
-    if (most <= 1) {
-        launch_ring_pass_a16<G, 1>(args, stream);
-    } else if (most <= 2) {
-        launch_ring_pass_a16<G, 2>(args, stream);
-    } else if (most <= 4) {
-        launch_ring_pass_a16<G, 4>(args, stream);
-    } else {
-        launch_ring_pass_a16<G, 8>(args, stream);
-    }
+    with_expert_lora(source, [&]<bool kLora>() {
+        if (most <= 1) {
+            launch_ring_pass_a16<G, 1, kLora>(args, stream);
+        } else if (most <= 2) {
+            launch_ring_pass_a16<G, 2, kLora>(args, stream);
+        } else if (most <= 4) {
+            launch_ring_pass_a16<G, 4, kLora>(args, stream);
+        } else {
+            launch_ring_pass_a16<G, 8, kLora>(args, stream);
+        }
+    });
 }

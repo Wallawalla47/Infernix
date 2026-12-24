@@ -440,7 +440,7 @@ struct GateUpMxA16Smem {
 };
 
 // gate_up_a8_kernel's shape over BF16 x (two K-half chains, half 0 + half 1); h stays BF16 in the workspace.
-template <class G>
+template <class G, bool kLora>
 __global__ void __launch_bounds__(kGuThreads) gate_up_mx_a16_kernel(Args a) {
     using S = Shape<G, true>;
     static_assert(kSplit == detail::kMxA16GateUpChains, "the prompt route's grouped W8A16 GEMM keeps these chains");
@@ -507,8 +507,9 @@ __global__ void __launch_bounds__(kGuThreads) gate_up_mx_a16_kernel(Args a) {
                     const int col = 2 * t + (i & 1);
                     if (col < n) {
                         const int entry = a.ws.entries[v.first + base + col];
-                        sm.h[col][rg * 8 + g / 2 + (i < 2 ? 0 : 4)] =
-                            swiglu(y[i], up[i], a.routing.gamma[entry], a.bank.gate_softcap, a.bank.up_softcap);
+                        const int k     = rg * 8 + g / 2 + (i < 2 ? 0 : 4);
+                        detail::add_terms<kLora>(a.ws.lora, entry, h_first + k, y[i], up[i]);
+                        sm.h[col][k] = swiglu(y[i], up[i], a.routing.gamma[entry], a.bank.gate_softcap, a.bank.up_softcap);
                     }
                 }
             }
@@ -949,7 +950,7 @@ struct GateUpB16Smem {
     static_assert(sizeof(Half) <= sizeof(ring), "the half sums fit the rings");
 };
 
-template <bool Exact>
+template <bool Exact, bool kLora>
 __global__ void __launch_bounds__(kB16Threads, 3) gate_up_b16_kernel(Args a) {
     constexpr int Pass = 8 * kB16Tiles;
     using G = Inkling;
@@ -1056,8 +1057,9 @@ __global__ void __launch_bounds__(kB16Threads, 3) gate_up_b16_kernel(Args a) {
                             const int col = 8 * m + 2 * t + (i & 1);
                             if (col < n) {
                                 const int entry = a.ws.entries[v.first + base + col];
-                                sm.h[col][rg * 8 + g / 2 + (i < 2 ? 0 : 4)] =
-                                    detail::swiglu_pick<Exact>(y[i], up[i], a.routing.gamma[entry], caps);
+                                const int k     = rg * 8 + g / 2 + (i < 2 ? 0 : 4);
+                                detail::add_terms<kLora>(a.ws.lora, entry, h_first + k, y[i], up[i]);
+                                sm.h[col][k] = detail::swiglu_pick<Exact>(y[i], up[i], a.routing.gamma[entry], caps);
                             }
                         }
                     }
@@ -1365,6 +1367,7 @@ void moe_single(const std::uint16_t* x, const Activations& rows, const std::uint
         throw std::invalid_argument("w4a4_sparse_moe single: the device cannot hold its grid resident");
     }
     SingleArgs args;
+    if (workspace.lora.terms != nullptr) { throw std::invalid_argument("w4a4_sparse_moe single: low-rank gate and up terms need the route first"); }
     args.e           = Args{rows, Routing{workspace.routed, workspace.gamma}, bank, workspace, outputs};
     args.x           = x;
     args.router      = router;
@@ -1415,19 +1418,21 @@ void moe_experts(const Activations& x, const Routing& routing, const Bank& bank,
         throw std::invalid_argument("w4a4_sparse_moe: NVFP4 calls take at most 128 columns (a workspace's h rows)");
     }
     const Args args{x, routing, bank, workspace, outputs};
+    const bool adapted = workspace.lora.terms != nullptr;
     // A job per expert with entries: at most min(E, columns * top_k) jobs; CTAs past the job count exit.
     const int jobs = std::min(bank.experts, x.columns * kTopK);
     if (bank.format == ExpertFormat::Mxfp8) {
         using S = Shape<G, true>;
         static const bool configured = [] {
-            allow_shared(gate_up_mx_a16_kernel<G>, sizeof(GateUpMxA16Smem<G>));
+            allow_shared(gate_up_mx_a16_kernel<G, false>, sizeof(GateUpMxA16Smem<G>));
+            allow_shared(gate_up_mx_a16_kernel<G, true>, sizeof(GateUpMxA16Smem<G>));
             allow_shared(down_mx_a16_kernel<G>, sizeof(DownMxA16Smem<G>));
             return true;
         }();
         (void)configured;
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
                                     {dim3(MxLaunch<G>::kGateUpCtas, jobs), dim3(kGuThreads), sizeof(GateUpMxA16Smem<G>), stream},
-                                    gate_up_mx_a16_kernel<G>, args));
+                                    adapted ? gate_up_mx_a16_kernel<G, true> : gate_up_mx_a16_kernel<G, false>, args));
         check_launch("MXFP8 A16 gate/up");
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Programmatic,
                                     {dim3(MxLaunch<G>::kDownCtas, jobs), dim3(MxLaunch<G>::kDownThreads), sizeof(DownMxA16Smem<G>), stream},
@@ -1437,8 +1442,10 @@ void moe_experts(const Activations& x, const Routing& routing, const Bank& bank,
     }
     // NVFP4 on BF16 tensor cores.
     static const bool configured = [] {
-        allow_shared(gate_up_b16_kernel<true>, sizeof(GateUpB16Smem));
-        allow_shared(gate_up_b16_kernel<false>, sizeof(GateUpB16Smem));
+        allow_shared(gate_up_b16_kernel<true, false>, sizeof(GateUpB16Smem));
+        allow_shared(gate_up_b16_kernel<false, false>, sizeof(GateUpB16Smem));
+        allow_shared(gate_up_b16_kernel<true, true>, sizeof(GateUpB16Smem));
+        allow_shared(gate_up_b16_kernel<false, true>, sizeof(GateUpB16Smem));
         allow_shared(down_b16_kernel, sizeof(DownB16Smem));
         return true;
     }();
@@ -1446,7 +1453,9 @@ void moe_experts(const Activations& x, const Routing& routing, const Bank& bank,
     const bool exact = detail::swiglu_caps_exact(bank.gate_softcap, bank.up_softcap);
     CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
                                 {dim3(kB16GuCtas, jobs), dim3(kB16Threads), sizeof(GateUpB16Smem), stream},
-                                exact ? gate_up_b16_kernel<true> : gate_up_b16_kernel<false>, args));
+                                adapted ? (exact ? gate_up_b16_kernel<true, true> : gate_up_b16_kernel<false, true>)
+                                        : (exact ? gate_up_b16_kernel<true, false> : gate_up_b16_kernel<false, false>),
+                                args));
     check_launch("NVFP4 BF16 gate/up");
     CUDA_CHECK(pdl::launch_with(pdl::Dependency::Programmatic,
                                 {dim3(kB16DnCtas, jobs), dim3(kB16DnThreads), sizeof(DownB16Smem), stream},

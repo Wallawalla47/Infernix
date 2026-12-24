@@ -108,7 +108,7 @@ __global__ void __launch_bounds__(kNvfp4A8EncodeThreads)
     reinterpret_cast<float*>(row + a8::scales_offset(G::kHidden))[s] = o.d;
 }
 
-template <class G>
+template <class G, bool kLora>
 __global__ void __launch_bounds__(kNvfp4A8Threads, kNvfp4A8MinBlocks)
     gate_up_kernel_nvfp4_a8(const std::uint8_t* __restrict__ x_rows, MoeDispatch dispatch, MoeExpertSource source,
                             int top_k, const std::uint8_t* const* __restrict__ job_records,
@@ -208,8 +208,9 @@ __global__ void __launch_bounds__(kNvfp4A8Threads, kNvfp4A8MinBlocks)
                         std::uint16_t* h = h_plane +
                                            static_cast<std::size_t>(first + pass + c) * moe::wide::A16Planes<G>::kHRowElements +
                                            8 * group + i / 2;
-                        h[0] = canon::swiglu_bf16(ya, ua); // rows i, i + 1: intermediate 8 group + i / 2
-                        h[4] = canon::swiglu_bf16(yb, ub); // rows i + 8, i + 9: four intermediates on
+                        const int entry = kLora ? dispatch.entries[first + pass + c] : 0;
+                        h[0] = expert_lora::swiglu<kLora>(source.lora, entry, 8 * group + i / 2, ya, ua);     // rows i, i + 1: intermediate 8 group + i / 2
+                        h[4] = expert_lora::swiglu<kLora>(source.lora, entry, 8 * group + i / 2 + 4, yb, ub); // rows i + 8, i + 9: four intermediates on
                     }
                 }
             }
@@ -321,7 +322,7 @@ void launch_encode_x_nvfp4_a8(const Tensor& x, const MoeExpertSource& source, co
 // One pass of the 8-bit kernels at geometry G: a gate/up CTA per row group (eight intermediates) and a down CTA
 // per four row groups (64 output rows) of each job of at most narrow_max columns; `part` launches only one matrix
 // (a split forked call).
-template <class G>
+template <class G, bool kLora>
 void launch_expert_pass_nvfp4_a8(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                                  const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                                  const std::uint8_t* x_rows, std::uint16_t* h_plane, bf16* outputs, cudaStream_t stream,
@@ -329,14 +330,14 @@ void launch_expert_pass_nvfp4_a8(const MoeDispatch& dispatch, const MoeExpertSou
     // The largest carveout, as the A16 narrow kernels take: three CTAs of either kernel per SM (two of the 122B's
     // down CTAs), and the passes' CTAs may share SMs with the other NVFP4 narrow kernels.
     static const bool configured = [] {
-        return cudaFuncSetAttribute(gate_up_kernel_nvfp4_a8<G>, cudaFuncAttributePreferredSharedMemoryCarveout,
+        return cudaFuncSetAttribute(gate_up_kernel_nvfp4_a8<G, kLora>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
                cudaFuncSetAttribute(down_kernel_nvfp4_a8<G>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared) == cudaSuccess;
     }();
     if (!configured) { throw std::runtime_error("offloaded_sparse_moe: the NVFP4 A8 narrow kernels' carveout"); }
     if (part != PassPart::Down) {
-        gate_up_kernel_nvfp4_a8<G><<<dim3(G::kGateUpRowGroups, jobs), kNvfp4A8Threads, 0, stream>>>(
+        gate_up_kernel_nvfp4_a8<G, kLora><<<dim3(G::kGateUpRowGroups, jobs), kNvfp4A8Threads, 0, stream>>>(
             x_rows, dispatch, source, top_k, job_records, flags, base, h_plane, phase, narrow_max);
         check_launch("nvfp4 a8 gate/up");
     }
@@ -358,7 +359,8 @@ void launch_pass_nvfp4_a8(const MoeDispatch& dispatch, const MoeExpertSource& so
     auto* h_plane              = reinterpret_cast<std::uint16_t*>(layout.h_rows);
     const int narrow_max       = wide ? moe::kMaxColumns : std::numeric_limits<int>::max();
     moe::with_expert_geometry(source.shape, [&]<class G>() {
-        launch_expert_pass_nvfp4_a8<G>(dispatch, source, top_k, job_records, flags, base, jobs, x_rows, h_plane, outputs,
-                                       stream, phase, part, narrow_max);
+        with_expert_lora(source, [&]<bool kLora>() {
+            launch_expert_pass_nvfp4_a8<G, kLora>(dispatch, source, top_k, job_records, flags, base, jobs, x_rows, h_plane, outputs, stream, phase, part, narrow_max);
+        });
     });
 }
