@@ -3,7 +3,9 @@
 #include "serve/request.h"
 #include "serve/request_json.h"
 
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,6 +16,55 @@ struct ParsedJsonNumbers;
 
 namespace infernix::serve {
 void validate_schema_number_input(const text::ParsedJsonNumbers& parsed);
+
+// Whether a double is exactly the integer a JSON value holds, without rounding either to the other's type.
+template <class Json>
+[[nodiscard]] bool json_integer_equals_double(const Json& integer, double number) {
+    if (std::trunc(number) != number) { return false; }
+    if (!integer.is_number_unsigned() && integer.template get<std::int64_t>() < 0) {
+        return number >= -0x1p63 && number < 0.0 &&
+               static_cast<std::int64_t>(number) == integer.template get<std::int64_t>();
+    }
+    return number >= 0.0 && number < 0x1p64 && static_cast<std::uint64_t>(number) == integer.template get<std::uint64_t>();
+}
+
+// Whether two JSON values whose members differ in order alone are equal: a schema means the same, evidence a model reads does not.
+enum class JsonMemberOrder { Ignored, Kept };
+
+// Equality of two client JSON values, numbers by their value. The JSON library's == converts between its signed, unsigned and
+// floating forms, so that -1 equals 18446744073709551615.
+template <class Json>
+[[nodiscard]] bool json_values_equal(const Json& a, const Json& b, JsonMemberOrder order) {
+    if (a.is_number() && b.is_number()) {
+        if (a.is_number_float()) {
+            return b.is_number_float() ? a.template get<double>() == b.template get<double>()
+                                       : json_integer_equals_double(b, a.template get<double>());
+        }
+        if (b.is_number_float()) { return json_integer_equals_double(a, b.template get<double>()); }
+        const bool a_negative = !a.is_number_unsigned() && a.template get<std::int64_t>() < 0;
+        const bool b_negative = !b.is_number_unsigned() && b.template get<std::int64_t>() < 0;
+        if (a_negative != b_negative) { return false; }
+        return a_negative ? a.template get<std::int64_t>() == b.template get<std::int64_t>()
+                          : a.template get<std::uint64_t>() == b.template get<std::uint64_t>();
+    }
+    if (a.is_array() && b.is_array()) {
+        if (a.size() != b.size()) { return false; }
+        for (std::size_t index = 0; index < a.size(); ++index) {
+            if (!json_values_equal(a[index], b[index], order)) { return false; }
+        }
+        return true;
+    }
+    if (a.is_object() && b.is_object()) {
+        if (a.size() != b.size()) { return false; }
+        auto beside = b.begin();
+        for (auto member = a.begin(); member != a.end(); ++member, ++beside) {
+            const auto found = order == JsonMemberOrder::Ignored ? b.find(member.key()) : beside.key() == member.key() ? beside : b.end();
+            if (found == b.end() || !json_values_equal(*member, *found, order)) { return false; }
+        }
+        return true;
+    }
+    return a == b;
+}
 
 [[noreturn]] void bad_request(std::string message, std::string param = {}, std::string code = {});
 

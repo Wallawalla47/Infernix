@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <string>
 #include <string_view>
@@ -437,6 +439,29 @@ void test_criteria_and_aliases() {
     Json choice                        = choice_body(2);
     choice["questions"]["q"]["options"] = Json::object({{"other", nullptr}, {"second", nullptr}});
     check(api_code(choice) == "conflicting_fields", "criteria and a different options alias were both accepted");
+
+    // Numbers agree by value: neither the integer form nor a double's rounding makes two of them one.
+    const auto aliases = [&](const Json& instructions, const Json& question) {
+        body["questions"]["q"]["instructions"] = Json::object({{"id", instructions}});
+        body["questions"]["q"]["question"]     = Json::object({{"id", question}});
+        return api_code(body);
+    };
+    check(aliases(-1, std::uint64_t{18446744073709551615ULL}) == "conflicting_fields", "-1 equalled 2^64-1");
+    check(aliases(std::int64_t{9007199254740993}, 9007199254740992.0) == "conflicting_fields",
+          "an integer equalled its rounded double");
+    check(aliases(std::uint64_t{18446744073709551615ULL}, 18446744073709551616.0) == "conflicting_fields",
+          "2^64-1 equalled 2^64");
+    check(aliases(std::int64_t{9007199254740992}, 9007199254740992.0).empty(), "an integer and its double differ");
+    check(aliases(5, std::uint64_t{5}).empty(), "a signed and an unsigned 5 differ");
+    const std::int64_t lowest = std::numeric_limits<std::int64_t>::min();
+    check(aliases(lowest, lowest).empty(), "the lowest integer differs from itself");
+
+    // The prompt shows the members in the order they were written: another order is another value.
+    body["questions"]["q"]["instructions"] = Json::object({{"a", 1}, {"b", 2}});
+    body["questions"]["q"]["question"]     = Json::object({{"b", 2}, {"a", 1}});
+    check(api_code(body) == "conflicting_fields", "an alias with its members in another order was dropped in silence");
+    body["questions"]["q"]["question"] = Json::object({{"a", 1}, {"b", 2}});
+    check(api_code(body).empty(), "an alias equal to its field was refused");
 }
 
 void test_generated_prompts() {

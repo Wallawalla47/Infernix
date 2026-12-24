@@ -2365,7 +2365,8 @@ definitions to load; they need not appear in `tools`, and remain callable in lat
 which renders as a System message there: a template that refuses System messages after the first
 message refuses the request. A tool loaded twice is one tool when the definitions are identical; two
 different definitions of one name, in one Item (`tool_definition_conflict`, naming both `tools[...]`
-positions) or in different Items of the input (`invalid_tool_history`), are refused. A loaded
+positions) or in different Items of the input (`invalid_tool_history`), are refused. Schemas compare as
+JSON values: member order is no difference, and two numbers agree when the 64-bit integers or doubles they are read as are equal. A loaded
 definition with `strict:true` keeps its schema numbers exactly or is refused
 (`unsupported_json_schema`), as a strict tool in `tools` is.
 
@@ -2427,7 +2428,8 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   is kept: the model reads the evidence in the order it was written.
 - **`questions`** maps ids of your choosing to questions, answered under the same ids in the same
   order. A question has `type`, `instructions` (alias `question`: a string, object or array) and
-  `criteria` (alias `options`; giving both an alias and its field requires equal values):
+  `criteria` (alias `options`; giving both an alias and its field requires equal values, their members in the same
+  order):
   - `noul`: optional `{"true": description, "false": description}` (defaults `Yes`, `No`); answers
     `noul`, the true option's probability.
   - `choice`: an object of option name to description, `null` meaning the name describes itself;

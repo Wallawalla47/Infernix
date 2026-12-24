@@ -1841,7 +1841,7 @@ bool same_loaded_tool_definition(const ToolDefinition& a, const ToolDefinition& 
     if (a.input_schema_json == b.input_schema_json) { return true; }
     const nlohmann::json left  = nlohmann::json::parse(a.input_schema_json, nullptr, false);
     const nlohmann::json right = nlohmann::json::parse(b.input_schema_json, nullptr, false);
-    return !left.is_discarded() && !right.is_discarded() && left == right;
+    return !left.is_discarded() && !right.is_discarded() && json_values_equal(left, right, JsonMemberOrder::Ignored);
 }
 
 ChatTurn lower_openai_tool_search_output(

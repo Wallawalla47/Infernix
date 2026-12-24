@@ -2642,6 +2642,28 @@ int test_loaded_tool_redefinition_and_pdf_result_breakpoint() {
     const auto agreeing = resolve_openai_responses_prompt(declaring("string", "string").prompt, store);
     failures += check(agreeing.generation.tools.size() == 1, "a declared tool equal to its loaded one was refused");
 
+    // Schemas that differ only in an integer the signed and unsigned forms or a double would confuse are different.
+    const auto enumerated = [](Json value) {
+        Json tool = typed_function("f", "integer");
+        tool["parameters"]["properties"]["v"]["enum"] = Json::array({std::move(value)});
+        return tool;
+    };
+    const auto judged = [&](const Json& declared, const Json& loaded) {
+        const auto request = parse_openai_responses_create_request(
+            Json{{"model", "m"},
+                 {"input", Json::array({user, Json{{"type", "additional_tools"}, {"role", "developer"},
+                                                   {"tools", Json::array({enumerated(loaded)})}}})},
+                 {"tools", Json::array({enumerated(declared)})}},
+            limits());
+        return api_code([&] { (void)resolve_openai_responses_prompt(request.prompt, store); });
+    };
+    const std::uint64_t all_ones = 18446744073709551615ULL;
+    failures += check(judged(-1, all_ones) == "invalid_tool_history", "an enum of -1 equalled one of 2^64-1");
+    failures += check(judged(std::int64_t{9007199254740993}, 9007199254740992.0) == "invalid_tool_history",
+                      "an integer enum equalled its rounded double");
+    failures += check(judged(all_ones, all_ones).empty() && judged(-1, -1).empty() && judged(5, 5.0).empty(),
+                      "equal enum numbers were refused");
+
     // RX-764: a continuation refused during resolution does not refresh its parent's recency, so a newer valid
     // response is not the one evicted by the next store.
     {

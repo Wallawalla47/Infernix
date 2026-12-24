@@ -76,7 +76,8 @@ bool content_parts_shaped(const Json& state) {
 const Json* field(const std::string& id, const Json& object, const char* name, const char* alias) {
     const bool named   = object.contains(name) && !object.at(name).is_null();
     const bool aliased = alias != nullptr && object.contains(alias) && !object.at(alias).is_null();
-    if (named && aliased && object.at(name) != object.at(alias)) {
+    // The model reads the members in the order they were written, so another order is another value.
+    if (named && aliased && !json_values_equal(object.at(name), object.at(alias), JsonMemberOrder::Kept)) {
         refuse(id, std::string("\"") + name + "\" and its alias \"" + alias + "\" differ; send one of them",
                "conflicting_fields");
     }
