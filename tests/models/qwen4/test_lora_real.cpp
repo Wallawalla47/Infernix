@@ -57,6 +57,10 @@
 //      with section 9's gated, and section 9's with a gated one on out_proj and o_proj, so each of the two adapts what
 //      the other leaves alone. A request that the gate leaves alone gives the --lora run's outcome and a selected one
 //      moves; eight requests of both kinds together give each one's outcome alone. `lora pair` runs it alone.
+//  11. --dynamic-lora alone, one kind of module gated at a time: a request that the gate leaves alone gives the outcome
+//      without any adapter, alone and beside selected ones. An adapter of several kinds can hide a site that forgets the
+//      mask: the shared expert's gate_proj and up_proj reached every request of a decode round, but only in an adapter
+//      without the router and the shared expert's score (IC-D165). `lora kinds` runs it alone.
 //
 // Runs on a resident-expert artifact (Dense8) and an offloaded one (FP8) alike. Skips (77) without
 // INFERNIX_QWEN4_ARTIFACT or when the artifact is not Qwen4-35B-A3B; INFERNIX_QWEN4_NGRAM names the n-gram volume.
@@ -88,6 +92,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -618,30 +623,58 @@ void mixture_section(const std::vector<infernix::TokenId>& window) {
     }
 }
 
+// Prompts 1, 3, 5 and 7 think, so the synthetic gate leaves them alone; the others it selects.
+using Outcomes = std::map<std::uint32_t, Outcome>;
+
+// The eight prompts one after the other, then together.
+std::pair<Outcomes, Outcomes> play(const std::string& name, const Setup& setup) {
+    std::printf("engine: %s\n", name.c_str());
+    infernix::Engine engine(generation(setup), infernix::test::engine_host());
+    Outcomes alone, together;
+    std::vector<infernix::GenerationHandle> handles;
+    for (std::uint32_t i = 0; i < 8; ++i) { alone[i] = outcome(engine.generate(engine.prepare(prompt(i, i % 2 == 1)), greedy())); }
+    for (std::uint32_t i = 0; i < 8; ++i) { handles.push_back(engine.submit(engine.prepare(prompt(i, i % 2 == 1)), greedy())); }
+    for (std::uint32_t i = 0; i < 8; ++i) { together[i] = outcome(handles[i].wait()); }
+    return {std::move(alone), std::move(together)};
+}
+
+Outcomes of_kind(const Outcomes& of, bool selected) {
+    Outcomes out;
+    for (const auto& [i, o] : of) {
+        if ((i % 2 == 0) == selected) { out.emplace(i, o); }
+    }
+    return out;
+}
+
+void kinds_section() {
+    const Outcomes stock = play("11. no adapter", {}).first;
+    struct Kind {
+        const char* name;
+        std::vector<std::string> modules;
+    };
+    const std::vector<Kind> kinds{{"shared_gate_up", {"shared_expert.gate_proj", "shared_expert.up_proj"}},
+                                  {"shared_down", {"shared_expert.down_proj"}},
+                                  {"shared_score", {"shared_expert_gate"}},
+                                  {"gdn_input", {"in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"}},
+                                  {"attention_input", {"q_proj", "k_proj", "v_proj", "index_qk_proj"}}};
+    for (const Kind& kind : kinds) {
+        const std::filesystem::path dir = g_dir / (std::string("kind_") + kind.name);
+        write_adapter(dir, false, true, kind.modules);
+        const std::string name       = std::string("11. ") + kind.name + " gated alone";
+        const auto [alone, together] = play(name, {.sidecar = g_dir / "gated.safetensors", .gated_lora = dir, .dynamic = true});
+        Comparison c = compare(of_kind(stock, false), alone);
+        check(keeps(c, 4), name + ": a request the gate leaves alone gives the outcome without an adapter" + c.differing);
+        check(moves(compare(of_kind(stock, true), alone), 4), name + ": the adapter moves a selected request's outcome");
+        c = compare(alone, together);
+        check(keeps(c, 8), name + ": eight requests of both kinds together give each one's outcome alone" + c.differing);
+    }
+}
+
 void pair_section() {
     const std::filesystem::path projections = g_dir / "pair_projections", writers = g_dir / "pair_writers", mixture = g_dir / "pair_mixture";
     write_adapter(projections, false);
     write_adapter(writers, false, true, {"out_proj", "o_proj"});
     write_mixture_adapter(mixture, false);
-    // Prompts 1, 3, 5 and 7 think, so the gate leaves them alone; the others it selects.
-    using Outcomes  = std::map<std::uint32_t, Outcome>;
-    const auto play = [](const std::string& name, const Setup& setup) {
-        std::printf("engine: %s\n", name.c_str());
-        infernix::Engine engine(generation(setup), infernix::test::engine_host());
-        Outcomes alone, together;
-        std::vector<infernix::GenerationHandle> handles;
-        for (std::uint32_t i = 0; i < 8; ++i) { alone[i] = outcome(engine.generate(engine.prepare(prompt(i, i % 2 == 1)), greedy())); }
-        for (std::uint32_t i = 0; i < 8; ++i) { handles.push_back(engine.submit(engine.prepare(prompt(i, i % 2 == 1)), greedy())); }
-        for (std::uint32_t i = 0; i < 8; ++i) { together[i] = outcome(handles[i].wait()); }
-        return std::pair{std::move(alone), std::move(together)};
-    };
-    const auto kind = [](const Outcomes& of, bool selected) {
-        Outcomes out;
-        for (const auto& [i, o] : of) {
-            if ((i % 2 == 0) == selected) { out.emplace(i, o); }
-        }
-        return out;
-    };
     struct Pair {
         const char* name;
         std::filesystem::path always, gated;
@@ -650,9 +683,9 @@ void pair_section() {
         const std::string name = std::string("10. ") + pair.name;
         const Outcomes lora    = play(name + ": --lora alone", {.lora = pair.always}).first;
         const auto [alone, together] = play(name + ": both", {.lora = pair.always, .sidecar = g_dir / "gated.safetensors", .gated_lora = pair.gated, .dynamic = true});
-        Comparison c = compare(kind(lora, false), alone);
+        Comparison c = compare(of_kind(lora, false), alone);
         check(keeps(c, 4), name + ": a request the gate leaves alone gives the --lora run's outcome" + c.differing);
-        check(moves(compare(kind(lora, true), alone), 4), name + ": the gated adapter moves a selected request's outcome");
+        check(moves(compare(of_kind(lora, true), alone), 4), name + ": the gated adapter moves a selected request's outcome");
         c = compare(alone, together);
         check(keeps(c, 8), name + ": eight requests of both kinds together give each one's outcome alone" + c.differing);
     }
@@ -710,6 +743,11 @@ INFERNIX_REAL_TEST(lora) {
         if (argc > 1 && std::string(argv[1]) == "pair") {
             pair_section();
             std::printf(failures == 0 ? "lora pair: ok\n" : "lora pair: %d failure(s)\n", failures);
+            return failures == 0 ? 0 : 1;
+        }
+        if (argc > 1 && std::string(argv[1]) == "kinds") {
+            kinds_section();
+            std::printf(failures == 0 ? "lora kinds: ok\n" : "lora kinds: %d failure(s)\n", failures);
             return failures == 0 ? 0 : 1;
         }
         std::map<Route, Scores> base, adapted;
@@ -868,6 +906,7 @@ INFERNIX_REAL_TEST(lora) {
         }
         mixture_section(window);
         pair_section();
+        kinds_section();
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());
         return 1;

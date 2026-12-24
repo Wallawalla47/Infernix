@@ -133,7 +133,8 @@ own down pass adds the down terms, it must give the separate step's bits.
 On a real Qwen4-35B-A3B, `infernix_qwen4_real_cases lora mixture` runs an adapter of every layer's experts, the router, the
 per-layer embeddings, the head and the embedding: a zero one keeps the outcome, eight prompts together give each one's
 alone, drafting gives plain decoding's, and the decode path's effect follows the prefill path's. `lora pair` runs `--lora`
-beside `--dynamic-lora`, each adapting what the other leaves alone, with selected and other requests together.
+beside `--dynamic-lora`, each adapting what the other leaves alone, with selected and other requests together. `lora kinds`
+gates one kind of module at a time: a request that the gate leaves alone gives the outcome without an adapter.
 
 The `lora` family covers `--lora` ([LoRA adapters](../docs/lora.md)). `infernix_lora_mma_position_test`
 checks the hardware assumption the canonical term rests on: a BF16 tensor-core MMA element's result does not depend
