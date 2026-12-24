@@ -45,26 +45,29 @@ struct LaunchSpec {
     std::vector<std::string> args;
     EnvOverlay env;
     std::filesystem::path working_dir;
+    std::filesystem::path artifact; // resolved by the server for takeover, including --config
     int port = 0;
+    bool controlled = false; // a standalone server taken over, or a restart of it
     // A failure to bind its (automatic) port is retried on another port: the launcher does not report it. Kept with
     // the instance, so the report of one start is judged by that start's own attempt, not a later one's.
     bool port_retry = false;
 };
 
-// An infernix-serve the launcher did not start, attached read-only (candidates ML-05, issue #113): the launcher reads
-// its /health and /metrics and follows its log file, routes requests to it, and never signals it; stop() detaches.
+// A server discovered on loopback. Read-only attachments use attach(), takeovers use start().
 struct AttachSpec {
-    std::string model_key;           // the launcher's key for it (Launcher: "attached:PORT")
+    std::string model_key;           // "attached:PORT" or "controlled:PORT"
     std::string alias;               // the model its requests name (its /v1/models)
     bool alias_read = true;          // false: /v1/models gave none, alias is a placeholder the first real id replaces
     std::string name;                // what the dashboard shows
     int port = 0;                    // on 127.0.0.1
     std::filesystem::path log_file;  // its --log-file, followed into the log view (empty: none)
+    std::optional<LaunchSpec> restart; // only for takeover
 };
 
 struct InstanceSnapshot {
     InstanceState state      = InstanceState::Idle;
-    bool attached            = false; // a server the launcher did not start (AttachSpec)
+    bool attached            = false; // uses the external model's advertised id and card
+    bool controlled          = false; // an attachment under full supervision
     std::uint32_t instance   = 0;
     std::string model_key; // the configuration id
     std::string artifact_key;
@@ -77,6 +80,8 @@ struct InstanceSnapshot {
     std::optional<std::int64_t> ready_at;
     std::string phase;
     std::vector<std::string> argv;
+    std::filesystem::path working_dir;
+    std::filesystem::path artifact;
     std::optional<int> exit_code;
     std::optional<std::string> error;
     // Failed while ready: "crash", "hang" or "stall" (the watchdog's incident).
@@ -129,7 +134,8 @@ public:
     ~Supervisor();
 
     // Starts `spec`; the previous instance must be stopped. Throws when the process cannot start.
-    void start(const LaunchSpec& spec);
+    void start(const LaunchSpec& spec, std::shared_ptr<ChildProcess> existing = {},
+               const std::filesystem::path& log_file = {});
     // Attaches to the server `spec` names; the previous instance must be stopped. It is ready once its /health answers
     // (within 30 s, else Failed); one that stops answering for the hang timeout is detached (Failed, incident
     // "detached"). stop() detaches without signalling it.
@@ -154,7 +160,7 @@ public:
     void observe(const LogRecord& record);
 
 private:
-    void monitor(std::uint32_t instance);
+    void monitor(std::uint32_t instance, const std::filesystem::path& log_file);
     void attach_monitor(std::uint32_t instance, int port, std::filesystem::path log_file, bool alias_read);
     void notify();
 
@@ -163,7 +169,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     InstanceSnapshot state_;
-    std::unique_ptr<ChildProcess> child_;
+    std::shared_ptr<ChildProcess> child_;
     std::thread monitor_;
     bool stop_requested_ = false;
     bool stop_forced_    = false; // the stop ended the process itself (no signal, or past its timeout)

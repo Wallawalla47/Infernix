@@ -352,7 +352,18 @@ bool Launcher::serve() {
                         "change every setting and choose the program the launcher runs"
                   : "listening on " + bound_host_ + " without an API key: anyone who can reach the port can use the models");
     }
-    if (settings.autoload) {
+    if (options_.takeover_port) {
+        try {
+            const auto key = attach_server(*options_.takeover_port, {}, true);
+            // Do not accept requests against an empty library before the router publishes the server.
+            Router::Refusal refusal;
+            if (!router_->acquire(key, {}, refusal)) { throw std::runtime_error(refusal.message); }
+        } catch (const std::exception& failure) {
+            event("error", "launcher", "takeover failed: " + std::string(failure.what()));
+            std::fprintf(stderr, "infernix-launcher: takeover failed: %s\n", failure.what());
+            return false;
+        }
+    } else if (settings.autoload) {
         if (settings.default_model || store_.last_model()) {
             autoloader_ = std::thread([this] {
                 // The first scan (after `infernix-serve --help`, however long both take) makes the model
@@ -845,10 +856,11 @@ std::optional<std::filesystem::path> Launcher::prefix_cache_file(const std::stri
 std::optional<std::string> Launcher::attached_conflict(const std::string& key) const {
     const InstanceSnapshot instance = supervisor_->snapshot();
     std::string attached;
-    if (instance.attached && (instance.state == InstanceState::Ready || instance.state == InstanceState::Starting)) {
+    if (instance.attached && !instance.controlled &&
+        (instance.state == InstanceState::Ready || instance.state == InstanceState::Starting)) {
         attached = instance.model_key;
     } else if (const std::optional<std::string> loading = router_ ? router_->loading_model() : std::nullopt;
-               loading && is_attach_key(*loading)) {
+               loading && loading->starts_with("attached:")) {
         attached = *loading;
     }
     if (attached.empty() || key == attached) { return std::nullopt; }
@@ -858,7 +870,7 @@ std::optional<std::string> Launcher::attached_conflict(const std::string& key) c
            "(Unload on the dashboard)";
 }
 
-std::string Launcher::attach_server(int port, const std::filesystem::path& log_file) {
+std::string Launcher::attach_server(int port, const std::filesystem::path& log_file, bool control) {
     if (port <= 0 || port > 65535) {
         throw std::invalid_argument("give the port (1-65535) of the infernix-serve to attach to");
     }
@@ -869,10 +881,11 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
     const InstanceSnapshot current = supervisor_->snapshot();
     if (current.state == InstanceState::Ready || current.state == InstanceState::Starting ||
         current.state == InstanceState::Stopping || (router_ && (router_->loading_model() || router_->pending_model()))) {
-        throw std::invalid_argument(
-            current.attached ? "the launcher is attached to " + current.alias + " already: detach it first (Unload)"
-                             : "unload " + (current.alias.empty() ? std::string("the model") : current.alias) +
-                                   " first: the launcher attaches only while it runs no model of its own");
+        if (current.attached && !current.controlled) {
+            throw std::invalid_argument("the launcher is attached to " + current.alias + " already: detach it first (Unload)");
+        }
+        throw std::invalid_argument("unload " + (current.alias.empty() ? std::string("the model") : current.alias) +
+                                    " first: the launcher attaches only while it runs no model of its own");
     }
     std::error_code error;
     if (!log_file.empty() && !std::filesystem::is_regular_file(log_file, error)) {
@@ -891,10 +904,14 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
     const httplib::Headers accept = {{"Accept", "application/json"}};
     const auto metrics            = client.Get("/metrics?format=json", accept);
     bool serve_metrics            = false;
+    std::string identity;
     if (metrics && metrics->status == 200) {
         try {
             const Json snapshot = Json::parse(metrics->body);
             serve_metrics       = snapshot.is_object() && snapshot.contains("live");
+            if (serve_metrics && snapshot.at("live").is_object()) {
+                identity = json_or<std::string>(snapshot.at("live"), "instance_id", "");
+            }
         } catch (const Json::exception&) {}
     }
     if (!serve_metrics) {
@@ -917,12 +934,32 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
         } catch (const Json::exception&) {}
     }
     AttachSpec spec;
-    spec.model_key = "attached:" + std::to_string(port);
+    spec.model_key = (control ? "controlled:" : "attached:") + std::to_string(port);
     spec.alias     = alias;
     spec.alias_read = alias_read;
     spec.name      = "infernix-serve on " + where + " (attached)";
     spec.port      = port;
     spec.log_file  = log_file;
+    std::function<Router::Loaded()> initial_load;
+    if (control) {
+        if (!alias_read || alias.empty()) { throw std::invalid_argument("takeover needs the server's /v1/models id"); }
+        ServerInvocation invocation;
+        auto existing = ChildProcess::claim(identity, port, serve_executable(), invocation);
+        LaunchSpec& restart = spec.restart.emplace();
+        restart.controlled = true;
+        restart.model_key = spec.model_key;
+        restart.name = spec.name;
+        restart.alias = alias;
+        restart.port = port;
+        restart.executable = std::move(invocation.executable);
+        restart.working_dir = std::move(invocation.working_dir);
+        restart.artifact = std::move(invocation.artifact);
+        restart.args = std::move(invocation.args);
+        if (spec.log_file.empty()) { spec.log_file = std::move(invocation.log_file); }
+        initial_load = [this, key = spec.model_key, existing = std::move(existing)]() mutable {
+            return attach_model(key, std::move(existing));
+        };
+    }
     {
         // The probes above take seconds, without a lock: a request or the dashboard may have loaded a model of the
         // launcher's own meanwhile. The router queues the attach only if it is still idle, deciding that with the
@@ -944,7 +981,7 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
             std::lock_guard activity(activity_mutex_);
             first_activity = next_activity_;
         }
-        if (!router_->request_load_if_idle(spec.model_key)) {
+        if (!router_->request_load_if_idle(spec.model_key, std::move(initial_load))) {
             if (kept_spec) { attach_specs_[spec.model_key] = *kept_spec; } else { attach_specs_.erase(spec.model_key); }
             if (kept_entry) { attach_entries_[spec.model_key] = *kept_entry; } else { attach_entries_.erase(spec.model_key); }
             throw std::invalid_argument("a model was loaded while the launcher probed " + where +
@@ -954,12 +991,13 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
         attached_from_activity_ = first_activity;
         attached_since_         = since;
     }
-    event("info", "model", "attach to the infernix-serve on " + where + " (" + alias + ") requested from the launcher",
+    const std::string action = control ? "take control of " : "attach to ";
+    event("info", "model", action + "the infernix-serve on " + where + " (" + alias + ") requested from the launcher",
           {{"model_key", spec.model_key}, {"port", port}});
     return spec.model_key;
 }
 
-Router::Loaded Launcher::attach_model(const std::string& key) {
+Router::Loaded Launcher::attach_model(const std::string& key, std::shared_ptr<ChildProcess> existing) {
     Router::Loaded result;
     // Until the running server is stopped, a refusal leaves it running (the router keeps it as the ready model).
     result.kept_running = true;
@@ -975,6 +1013,10 @@ Router::Loaded Launcher::attach_model(const std::string& key) {
     }
     const Settings settings         = store_.settings();
     const InstanceSnapshot previous = supervisor_->snapshot();
+    if (spec.restart && !existing && previous.model_key != key) {
+        result.error = "the controlled server is no longer current";
+        return result;
+    }
     const bool replacing = previous.state == InstanceState::Ready || previous.state == InstanceState::Starting ||
                            previous.state == InstanceState::Stopping;
     const auto stop_began = std::chrono::steady_clock::now();
@@ -990,12 +1032,19 @@ Router::Loaded Launcher::attach_model(const std::string& key) {
     if (router_ && router_->load_cancelled()) { return cancelled(); }
     const auto started = std::chrono::steady_clock::now();
     try {
-        supervisor_->attach(spec);
+        if (spec.restart) {
+            // The first admission uses the pinned process. Only restarts spawn a child.
+            const auto log = existing ? spec.log_file : std::filesystem::path{};
+            supervisor_->start(*spec.restart, std::move(existing), log);
+        } else {
+            supervisor_->attach(spec);
+        }
     } catch (const std::exception& failure) {
         result.error = failure.what();
         return result;
     }
-    const bool ready                = supervisor_->wait_ready(started + std::chrono::seconds(35));
+    const auto timeout = std::chrono::seconds(spec.restart ? settings.load_timeout_s : 35);
+    const bool ready                = supervisor_->wait_ready(started + timeout);
     const InstanceSnapshot snapshot = supervisor_->snapshot();
     if (!ready) {
         if (snapshot.state == InstanceState::Starting) { supervisor_->stop(std::chrono::seconds(settings.stop_timeout_s)); }
@@ -1003,7 +1052,8 @@ Router::Loaded Launcher::attach_model(const std::string& key) {
         result.error = snapshot.error.value_or(spec.alias + ": the attach did not complete");
         return result;
     }
-    toast("success", "attached to " + spec.alias + " on 127.0.0.1:" + std::to_string(spec.port) + " (read-only)");
+    toast("success", spec.alias + " on 127.0.0.1:" + std::to_string(spec.port) +
+                     (spec.restart ? " is under launcher control" : " attached (read-only)"));
     result.port          = spec.port;
     result.instance      = snapshot.instance;
     result.alias         = spec.alias;
@@ -1014,7 +1064,7 @@ Router::Loaded Launcher::attach_model(const std::string& key) {
 }
 
 Router::Loaded Launcher::load_model(const std::string& key) {
-    // An attached server starts no process (attach_server).
+    // External models keep their own invocation and model id across restarts.
     if (is_attach_key(key)) { return attach_model(key); }
     Router::Loaded result;
     // Until the running server is stopped, a refusal leaves it running (the router keeps it as the ready model).
@@ -1022,7 +1072,7 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     // Refused where loads are asked for (attached_conflict); this catches one that raced an attach. Not a failure of
     // the model: it is not held off.
     if (const InstanceSnapshot now = supervisor_->snapshot();
-        now.attached && (now.state == InstanceState::Ready || now.state == InstanceState::Starting)) {
+        now.attached && !now.controlled && (now.state == InstanceState::Ready || now.state == InstanceState::Starting)) {
         result.error     = "the launcher is attached to " + now.alias + ": it loads no other model until it detaches";
         result.cancelled = true;
         return result;
@@ -1089,9 +1139,10 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     spec.name         = model->name;
     spec.executable   = executable;
     spec.working_dir  = options_.data_dir;
+    spec.artifact     = std::filesystem::absolute(model->path, error);
     spec.env          = effective_env(key);
     // Absolute, as the server starts in the data folder (a model folder may be named relatively).
-    spec.args = {path_utf8(std::filesystem::absolute(model->path, error))};
+    spec.args = {path_utf8(spec.artifact)};
     spec.args.insert(spec.args.end(), args.begin(), args.end());
     if (const std::optional<std::filesystem::path> cache = prefix_cache_file(key, args)) {
         std::filesystem::create_directories(cache->parent_path(), error);
@@ -1197,13 +1248,14 @@ Json Launcher::instance_json() const {
     const Settings settings         = store_.settings();
     const std::int64_t last_request = router_ ? router_->last_activity_ms() : 0;
     Json idle_unload_at             = nullptr;
-    if (s.state == InstanceState::Ready && router_ && router_->in_flight() == 0 && last_request > 0) {
+    if (!s.attached && s.state == InstanceState::Ready && router_ && router_->in_flight() == 0 && last_request > 0) {
         const std::optional<StoredModelConfig> stored = store_.model_config(s.model_key);
         const int minutes = stored && stored->idle_unload_min ? *stored->idle_unload_min : settings.idle_unload_min;
         if (minutes > 0) { idle_unload_at = last_request + static_cast<std::int64_t>(minutes) * 60000; }
     }
     return {{"state", state_name(s.state)},
             {"attached", s.attached},
+            {"controlled", s.controlled},
             {"instance", s.instance},
             {"model_key", s.model_key.empty() ? Json(nullptr) : Json(s.model_key)},
             {"alias", s.alias.empty() ? Json(nullptr) : Json(s.alias)},
@@ -1423,8 +1475,8 @@ std::string Launcher::loaded_from_folder(const std::filesystem::path& folder) co
     const InstanceSnapshot instance = supervisor_->snapshot();
     if (instance.state == InstanceState::Idle || instance.state == InstanceState::Failed) { return {}; }
     std::filesystem::path artifact;
-    if (!instance.attached && instance.argv.size() > 1) {
-        artifact = utf8_path(instance.argv[1]); // the executable, then the artifact path it was started with
+    if (!instance.artifact.empty()) {
+        artifact = instance.artifact;
     } else {
         std::lock_guard lock(library_mutex_);
         const ScannedModel* loaded = library_.model(instance.artifact_key);
@@ -1469,10 +1521,11 @@ void Launcher::handle_incident(const InstanceSnapshot& snapshot) {
     const std::optional<std::string> next = router_ ? router_->pending_model() : std::nullopt;
     std::string action;
     bool restart = false;
-    if (snapshot.attached) {
+    if (snapshot.attached && !snapshot.controlled) {
         action = "not restarted: the launcher does not restart a server it did not start";
     } else if (!settings.watchdog || !settings.restart_on_failure) {
-        action = "not restarted (automatic restarts are off); the next request loads it again";
+        action = snapshot.controlled ? "not restarted (automatic restarts are off); use Retry on the dashboard"
+                                     : "not restarted (automatic restarts are off); the next request loads it again";
     } else if (next && *next != snapshot.model_key) {
         action = "not restarted: another model is loading next";
     } else if (router_ && router_->unloaded(snapshot.instance)) {

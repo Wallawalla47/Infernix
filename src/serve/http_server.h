@@ -87,6 +87,7 @@ public:
     void stop();
 
     [[nodiscard]] const std::string& public_model_id() const noexcept { return public_model_id_; }
+    [[nodiscard]] const std::string& instance_id() const noexcept { return request_jsonl_.server_instance_id(); }
 
 private:
     // A generation request from its submission to the Engine to its terminal record; it is listed in

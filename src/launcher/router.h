@@ -122,7 +122,8 @@ public:
     // ready, loading or queued), decided under the router's lock with the queueing. False: refused, nothing queued.
     // Attach checks the launcher's state, then probes the server for seconds; a request or the dashboard can load a
     // model meanwhile, which the attach must not then stop (candidates RX-129).
-    [[nodiscard]] bool request_load_if_idle(const std::string& key);
+    // An optional one-shot load owns a pending takeover claim until admitted or cancelled.
+    [[nodiscard]] bool request_load_if_idle(const std::string& key, std::function<Loaded()> initial_load = {});
     // The watchdog's restart of `key` after its instance `instance` crashed: request_load, unless
     // that instance was unloaded (from the launcher, idle or replaced), before its end was seen or
     // after; false then.
@@ -168,6 +169,7 @@ private:
         // Asked for by the UI (Load, restart, attach), not only by requests: it stays queued without a waiting
         // request. An epoch made by requests alone ends when the last of them has gone, before it switches models.
         bool requested = false;
+        std::function<Loaded()> initial_load;
         bool failed    = false;
         std::string error;
     };

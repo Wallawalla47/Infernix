@@ -64,6 +64,8 @@ void print_usage(const char* program) {
         "OpenAI- and Anthropic-compatible endpoint that loads whichever model a request names.\n\n"
         "  --host H          listen address (default: settings, 127.0.0.1)\n"
         "  --port N          listen port (default: settings, 1234)\n"
+        "  --take-over N     manage a running local infernix-serve on port N instead of\n"
+        "                    autoloading a model. Unload and launcher exit stop it.\n"
         "  --data-dir DIR    the folder of infernix-launcher.json (settings, model\n"
         "                    configurations, downloads) and, unless Settings name another,\n"
         "                    the logs (default: the launcher's own folder, else\n"
@@ -134,7 +136,7 @@ int main(int raw_argc, char** raw_argv) {
         }
         if (arg == "--host") {
             options.host = value();
-        } else if (arg == "--port") {
+        } else if (arg == "--port" || arg == "--take-over") {
             const std::string text = value();
             try {
                 // The whole token: "80x" or "8 0" is a mistake, not port 80.
@@ -144,9 +146,9 @@ int main(int raw_argc, char** raw_argv) {
                     port > 65535) {
                     throw std::out_of_range("port");
                 }
-                options.port = port;
+                (arg == "--port" ? options.port : options.takeover_port) = port;
             } catch (const std::exception&) {
-                std::fprintf(stderr, "infernix-launcher: --port takes 1-65535, not %s\n", text.c_str());
+                std::fprintf(stderr, "infernix-launcher: %s takes 1-65535, not %s\n", arg.c_str(), text.c_str());
                 return 1;
             }
         } else if (arg == "--data-dir") {

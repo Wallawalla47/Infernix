@@ -30,6 +30,7 @@
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
+#include "../src/serve/launcher_handoff.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1003,6 +1004,11 @@ int main(int argc, char** argv) {
         return port_refused();
     }
     if (!server.bind_to_port(host, port)) { return port_refused(); }
+    infernix::serve::LauncherHandoff handoff;
+    if (!handoff.offer(g_state.instance_id, port, argc, argv, argc > 1 ? argv[1] : "", "", [] {
+            log("INFO", "server stopped");
+            std::_Exit(0);
+        })) { log("WARN", "launcher takeover unavailable"); }
     std::thread loader([load_ms, hog_mib, fail_load, host, port] {
         std::vector<std::unique_ptr<char[]>> hog;
         log("INFO", "loading weights | 21.4 GiB");

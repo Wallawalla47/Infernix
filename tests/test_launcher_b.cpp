@@ -765,6 +765,9 @@ void test_restart_arguments() {
               std::vector<std::string>{"--host", "--data-dir", "--no-browser"},
           "a value that looks like an option is a value, as the launcher reads it");
     check(restart_arguments({}).empty(), "no arguments");
+    check(restart_arguments({"--take-over", "8080", "--port", "1234"}) ==
+              std::vector<std::string>{"--port", "1234"},
+          "an update never takes control of a replacement on the original port");
 }
 
 // ---------------------------------------------------------------------------------------------------------------

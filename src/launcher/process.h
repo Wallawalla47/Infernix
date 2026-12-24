@@ -29,9 +29,22 @@ struct ProcessUsage {
 // earlier; Windows names are case-insensitive).
 using EnvOverlay = std::vector<std::pair<std::string, std::string>>;
 
+struct ServerInvocation {
+    std::filesystem::path executable;
+    std::filesystem::path working_dir;
+    std::filesystem::path artifact;
+    std::vector<std::string> args;
+    std::filesystem::path log_file;
+};
+
 class ChildProcess {
 public:
     using OutputHandler = std::function<void(std::string_view chunk)>;
+
+    // Pin a standalone process and exclusively claim its offer. Dropping a claim never
+    // signals the process. Only the supervisor, after admission, asks it to stop.
+    static std::shared_ptr<ChildProcess> claim(const std::string& id, int port,
+                                               const std::filesystem::path& configured, ServerInvocation& invocation);
 
     // Starts `executable` with `args` (argv[1..]) in `working_dir`, its environment the launcher's
     // with `env` on top. `on_output` runs on the reader thread for every chunk read. Throws
@@ -46,7 +59,7 @@ public:
     ~ChildProcess();
 
     [[nodiscard]] std::uint32_t pid() const noexcept;
-    // The exit status once the process ended.
+    // The exit status once the process ended. On Linux a non-parent sees exit but no status (-1).
     [[nodiscard]] std::optional<int> exit_code();
     // Waits up to `timeout`; true when the process has ended.
     bool wait_for(std::chrono::milliseconds timeout);

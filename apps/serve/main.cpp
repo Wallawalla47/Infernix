@@ -8,6 +8,7 @@
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
 #include "serve/http_transport.h"
+#include "serve/launcher_handoff.h"
 #include "serve/plan_report.h"
 #include "serve/serve_options.h"
 #include "infernix/option_table.h"
@@ -424,6 +425,12 @@ int main(int argc, char** argv) {
             std::chrono::duration<double>(Clock::now() - warmup_started).count());
         server.attach(service);
         const ServingScope serving_scope(stop_control, server);
+        infernix::serve::LauncherHandoff handoff;
+        if (options.api_key.empty() &&
+            !handoff.offer(server.instance_id(), options.port, argc, argv, options.artifact_path, options.log_file,
+                           [] { StopEvents::dispatch(StopEvent::Terminate); })) {
+            logger->warn("local launcher takeover is unavailable for this server");
+        }
 
         serving = true;
         operational_log.server_ready(options.host, options.port, server.public_model_id(),

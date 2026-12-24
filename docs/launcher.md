@@ -7,9 +7,9 @@ stops the current `infernix-serve`, starts the requested model with its saved co
 forwards the request to it, as LM Studio does.
 
 The launcher runs no inference itself. It supervises one `infernix-serve` process at a time on a
-private loopback port and relays requests and streamed answers to it. The server never outlives
-the launcher: if the launcher ends without stopping it (a crash, a forced kill), the system ends
-the server too, on Windows and Linux, so it does not keep holding the GPU.
+private loopback port and relays requests and streamed answers to it. If the launcher crashes or
+is forcibly closed, Windows and Linux end its child server too, freeing the GPU. A server you
+[started separately](#attach-to-a-running-server) can survive a launcher crash.
 
 ## Start
 
@@ -31,6 +31,7 @@ The console prints the addresses and the browser opens the web UI:
 | Option | Meaning |
 |---|---|
 | `--host H`, `--port N` | listen address for this run (default: the saved settings, `127.0.0.1:1234`) |
+| `--take-over N` | [Take control of a running server](#attach-to-a-running-server) on local port N instead of autoloading a model. Quitting the launcher stops it. |
 | `--data-dir DIR` | the folder of the launcher's memory file and logs (default below) |
 | `--serve FILE` | the `infernix-serve` to run (default: the one beside the launcher) |
 | `--no-browser` | do not open the web UI |
@@ -160,25 +161,40 @@ One page, top to bottom:
 
 ### Attach to a running server
 
-An `infernix-serve` you started yourself (from a script, say) can be shown here without the launcher
-running it: **Attach…** (with no model loaded) asks for its port on 127.0.0.1 and, optionally, its log
-file (start it with `--log-file`; without one its log stays in its own console). The launcher checks
-that an `infernix-serve` answers there (`/health` and `/metrics?format=json`), takes its model id from its
-`/v1/models`, and then:
+With no model loaded, choose **Attach…** on the dashboard and enter the port of a ready
+`infernix-serve` on 127.0.0.1. The launcher needs a different port of its own. Both modes keep the
+same server process, loaded model and caches. The launcher reads `/health`, `/metrics?format=json`
+and `/v1/models`, shows live statistics and lists the model first. Requests naming that model or
+no model, routes to the loaded model and the pin go to it. You can follow a log file from its
+last 256 KiB. The server keeps its original console. Idle unload is disabled because clients can
+still use the server directly.
 
-- shows its status, gauges, memory, statistics and requests, as for a model it runs, and follows its log
-  file from its last 256 KiB (the server process's memory and CPU are not shown: the launcher has no handle
-  on the process);
-- routes requests that name its model, or none, to it, as do model routes to the loaded model and the
-  pin, and lists it first in `/v1/models`;
-- refuses to switch models while attached, including through Load and `/models/load`.
-  Requests naming another model receive `409 model_attached`. The attached server keeps its GPU memory.
-  The launcher never stops or restarts it. Idle unload and watchdog restarts are disabled.
+**Read-only** is the default. **Detach** and quitting the launcher leave the server running.
+The launcher has no process CPU or RAM readings and never stops or restarts the server. It refuses
+other loads, including `/models/load`, and answers requests for another model with
+`409 model_attached`. If the server stops answering for the watchdog's hang timeout, the launcher
+detaches and reports the incident.
 
-**Detach** (the Unload button) ends the attachment; the server keeps running. A server that stops
-answering for the watchdog's hang timeout (Settings) is detached the same way, with an incident on the
-dashboard (**The attached infernix-serve stopped answering**), and not restarted. Attaching is refused
-on the launcher's own port or while a model of its own is loaded or loading.
+**Take control** makes the launcher responsible for the running process. Turn it on in **Attach…**
+or start the launcher with the server's port, for example `infernix-launcher --take-over 8080`.
+The startup option replaces autoload for this run and fails if the server cannot be claimed.
+The management API accepts `POST /launcher/api/attach` with `{"port":8080,"take_control":true}`.
+Omit `take_control` for read-only access. If already attached read-only, detach first.
+
+- The dashboard shows **Managed**, process CPU and RAM, and follows the server's `--log-file`
+  automatically unless you specify a different file.
+- **Unload**, switching models and an orderly launcher exit stop the server, including any
+  requests sent directly to it. The normal stop timeout and watchdog apply. Keep the original
+  console open. If the launcher itself crashes, the original process can keep running and
+  another launcher can take control of it.
+- **Restart** and watchdog recovery start a managed child with the original executable, arguments,
+  working folder and port. The child inherits the launcher's environment. Keep any referenced
+  config files in place. This creates no saved library configuration.
+- Use a standalone server built with takeover support, running under the same user on Windows
+  (same session) or Linux (with /proc and pidfd support). The launcher checks a local, exclusive
+  handoff for the server's instance id. A port alone cannot authorize a stop. Older servers and
+  servers managed by a different launcher only support read-only attachment. Both modes need
+  direct access to metrics and models, so leave `--api-key` off on the server.
 
 ## Model folders and detection
 
@@ -840,7 +856,8 @@ instead, so the form shows every control.
 [`tools/launcher/launcher_check.py`](../tools/launcher/launcher_check.py) runs a launcher against it
 and checks the features (configurations, model ids, environment, the memory breakdown, script export
 and import, the fit plan, keep-alive streams, routes and the pin, prompt progress, usage, API keys
-and sign-in, chats, idle unload), attaching to a server it did not start (`attach`) and the watchdog, the event log and the request log, and, on Windows, that a launcher
+and sign-in, chats, idle unload), read-only attachment (`attach`), taking control of a running server
+(`takeover`), the watchdog, the event log and the request log, and, on Windows, that a launcher
 started on a console without a window still stops its server in order. Its groups configure the first Qwen3.8-27B in `--models`, for which every check was written, else the
 first supported model; a check of an option that model does not take (the n-gram archive
 off Qwen3.5) or that needs two models is then skipped by name in its summary.

@@ -131,12 +131,18 @@ std::optional<std::filesystem::path> release_root(const std::filesystem::path& d
 } // namespace
 
 std::vector<std::string> restart_arguments(std::vector<std::string> arguments) {
-    for (std::size_t i = 0; i + 1 < arguments.size(); ++i) {
+    for (std::size_t i = 0; i + 1 < arguments.size();) {
         const std::string& option = arguments[i];
+        if (option == "--take-over") {
+            // The old launcher stops that process on exit. Never adopt a replacement at its port.
+            arguments.erase(arguments.begin() + i, arguments.begin() + i + 2);
+            continue;
+        }
         const bool path = option == "--data-dir" || option == "--serve" || option == "--ui-dir";
-        if (!path && option != "--host" && option != "--port") { continue; } // takes no value
         ++i;
+        if (!path && option != "--host" && option != "--port") { continue; } // takes no value
         if (path) { arguments[i] = path_utf8(std::filesystem::absolute(utf8_path(arguments[i]))); }
+        ++i;
     }
     return arguments;
 }

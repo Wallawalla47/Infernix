@@ -1,6 +1,7 @@
 #include "launcher/supervisor.h"
 
 #include "launcher/args.h"
+#include "serve/launcher_handoff.h"
 
 #include <httplib.h>
 
@@ -243,7 +244,8 @@ void Supervisor::notify() {
     if (callbacks_.changed) { callbacks_.changed(); }
 }
 
-void Supervisor::start(const LaunchSpec& spec) {
+void Supervisor::start(const LaunchSpec& spec, std::shared_ptr<ChildProcess> existing,
+                       const std::filesystem::path& log_file) {
     {
         std::lock_guard lock(mutex_);
         if (shutting_down_) { throw std::runtime_error("the launcher is shutting down"); }
@@ -262,10 +264,14 @@ void Supervisor::start(const LaunchSpec& spec) {
         if (shutting_down_) { throw std::runtime_error("the launcher is shutting down"); }
         instance          = next_instance_++;
         state_            = {};
-        state_.state      = InstanceState::Starting;
+        state_.state      = existing ? InstanceState::Ready : InstanceState::Starting;
+        state_.attached   = spec.controlled;
+        state_.controlled = spec.controlled;
         state_.instance   = instance;
         state_.model_key    = spec.model_key;
         state_.artifact_key = spec.artifact_key;
+        state_.working_dir  = spec.working_dir;
+        state_.artifact     = spec.artifact;
         state_.config_name  = spec.config_name;
         state_.alias        = spec.alias;
         state_.name       = spec.name;
@@ -273,6 +279,10 @@ void Supervisor::start(const LaunchSpec& spec) {
         state_.port_retry = spec.port_retry;
         state_.started_at = now_ms();
         state_.phase      = "starting infernix-serve";
+        if (existing) {
+            state_.ready_at = state_.started_at;
+            state_.phase = "ready (taken over)";
+        }
         load_verdict_.reset();
         listening_ = false;
         // The ready line is an Info record: a --log-level above info hides it, and that server's /health is taken
@@ -293,12 +303,20 @@ void Supervisor::start(const LaunchSpec& spec) {
     }
     child_.reset();
     logs_.begin_instance(instance, spec.alias);
-    logs_.add(instance, "info", "launcher", "loading " + spec.alias + " on port " + std::to_string(spec.port));
+    logs_.add(instance, "info", "launcher", (existing ? "taking control of " : "loading ") + spec.alias +
+              " on port " + std::to_string(spec.port));
     logs_.add(instance, "debug", "launcher", command_line_for_display(state_.argv));
     try {
-        child_ = ChildProcess::start(
-            spec.executable, spec.args, spec.working_dir,
-            [this, instance](std::string_view chunk) { logs_.append_output(instance, chunk); }, spec.env);
+        if (existing) {
+            if (existing->exit_code()) { throw std::runtime_error("the server exited before takeover"); }
+            child_ = std::move(existing);
+        } else {
+            auto env = spec.env;
+            env.emplace_back(serve::kManagedServer, "1");
+            child_ = ChildProcess::start(
+                spec.executable, spec.args, spec.working_dir,
+                [this, instance](std::string_view chunk) { logs_.append_output(instance, chunk); }, env);
+        }
     } catch (const std::exception& error) {
         {
             std::lock_guard lock(mutex_);
@@ -314,7 +332,7 @@ void Supervisor::start(const LaunchSpec& spec) {
         std::lock_guard lock(mutex_);
         state_.pid = child_->pid();
     }
-    monitor_ = std::thread([this, instance] { monitor(instance); });
+    monitor_ = std::thread([this, instance, log_file] { monitor(instance, log_file); });
     notify();
 }
 
@@ -397,7 +415,8 @@ void Supervisor::stop(std::chrono::seconds timeout) {
         alias     = state_.alias;
         was_ready = state_.state == InstanceState::Ready && child_ && !child_->exit_code();
         port      = state_.port;
-        if (state_.attached && (state_.state == InstanceState::Starting || state_.state == InstanceState::Ready)) {
+        if (state_.attached && !state_.controlled &&
+            (state_.state == InstanceState::Starting || state_.state == InstanceState::Ready)) {
             // Detached, never signalled: its monitor ends at once and the server keeps running.
             stop_requested_ = true;
             state_.state    = InstanceState::Stopping;
@@ -451,6 +470,31 @@ void Supervisor::stop(std::chrono::seconds timeout) {
     child_.reset();
 }
 
+namespace {
+
+// The original console stays with the server in either mode. Start at the last 256 KiB of
+// its log, settling a partial line before reading a replacement or truncated file.
+struct AttachedLog {
+    LogFollowState state;
+    bool reported = false;
+
+    void poll(LogBuffer& logs, std::uint32_t instance, const std::filesystem::path& file) {
+        if (file.empty()) { return; }
+        const LogFollowRead read = follow_log_file(file, state, 256 << 10);
+        if (read.error) {
+            if (!reported) {
+                reported = true;
+                logs.add(instance, "warn", "launcher", "cannot read " + path_utf8(file) + ": " + *read.error);
+            }
+            return;
+        }
+        if (read.restarted) { logs.settle_partial(); }
+        if (!read.text.empty()) { logs.append_output(instance, read.text); }
+    }
+};
+
+} // namespace
+
 void Supervisor::attach_monitor(std::uint32_t instance, int port, std::filesystem::path log_file, bool alias_read) {
     httplib::Client client("127.0.0.1", port);
     client.set_connection_timeout(std::chrono::seconds(2));
@@ -458,26 +502,7 @@ void Supervisor::attach_monitor(std::uint32_t instance, int port, std::filesyste
     client.set_keep_alive(true);
     const std::string where = "127.0.0.1:" + std::to_string(port);
     using Clock = std::chrono::steady_clock;
-
-    // Its log file from its last 256 KiB on (whole lines), then what it appends; a truncated file, or another file
-    // renamed over it (at any size), is read again from its start (follow_log_file, DR-309).
-    constexpr std::uint64_t kLogBackfill = 256 << 10;
-    LogFollowState log_state;
-    bool log_reported = false;
-    const auto follow_log = [&] {
-        if (log_file.empty()) { return; }
-        const LogFollowRead read = follow_log_file(log_file, log_state, kLogBackfill);
-        if (read.error) {
-            if (!log_reported) {
-                log_reported = true;
-                logs_.add(instance, "warn", "launcher", "cannot read " + path_utf8(log_file) + ": " + *read.error);
-            }
-            return;
-        }
-        // An unfinished line of the old content is not joined to the new file's first record.
-        if (read.restarted) { logs_.settle_partial(); }
-        if (!read.text.empty()) { logs_.append_output(instance, read.text); }
-    };
+    AttachedLog log;
 
     bool ready = false;
     int polls_since_identity = 0;
@@ -492,7 +517,7 @@ void Supervisor::attach_monitor(std::uint32_t instance, int port, std::filesyste
                 break;
             }
         }
-        follow_log();
+        log.poll(logs_, instance, log_file);
         const auto now    = Clock::now();
         const auto health = client.Get("/health");
         if (health && health->status == 200) {
@@ -640,7 +665,8 @@ void Supervisor::attach_monitor(std::uint32_t instance, int port, std::filesyste
     if (callbacks_.metrics) { callbacks_.metrics(Json(nullptr)); }
 }
 
-void Supervisor::monitor(std::uint32_t instance) {
+void Supervisor::monitor(std::uint32_t instance, const std::filesystem::path& log_file) {
+    AttachedLog log;
     int port = 0;
     {
         std::lock_guard lock(mutex_);
@@ -683,6 +709,9 @@ void Supervisor::monitor(std::uint32_t instance) {
                 std::lock_guard lock(mutex_);
                 const bool expected = stop_requested_;
                 state_.exit_code    = *code;
+#ifdef __linux__
+                if (*code == -1) { state_.exit_code.reset(); } // no wait status for another process's child
+#endif
                 state_.pid.reset();
                 state_.usage.reset();
                 if (expected) {
@@ -712,7 +741,8 @@ void Supervisor::monitor(std::uint32_t instance) {
                     if (reason.empty() && !serving) {
                         for (const LogRecord& record : logs_.recent(instance, 1, false)) { reason = record.text; }
                     }
-                    error = "infernix-serve " + exit_status_meaning(*code, serving) + (reason.empty() ? "" : ": " + reason);
+                    const std::string meaning = state_.exit_code ? exit_status_meaning(*code, serving) : "exited";
+                    error = "infernix-serve " + meaning + (reason.empty() ? "" : ": " + reason);
                     state_.state = InstanceState::Failed;
                     state_.error = error;
                     if (state == InstanceState::Ready) { state_.incident = "crash"; }
@@ -797,6 +827,7 @@ void Supervisor::monitor(std::uint32_t instance) {
             continue;
         }
         if (state == InstanceState::Ready && !incident) {
+            log.poll(logs_, instance, log_file);
             const WatchdogConfig watch = callbacks_.watchdog ? callbacks_.watchdog() : WatchdogConfig{};
             httplib::Headers headers   = {{"Accept", "application/json"}};
             const auto response        = client.Get("/metrics?format=json", headers);

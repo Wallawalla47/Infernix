@@ -512,9 +512,10 @@ export type InstanceState = "idle" | "starting" | "ready" | "stopping" | "failed
 
 export interface InstanceInfo {
   state: InstanceState;
-  /** An infernix-serve the launcher did not start, attached read-only (POST attach): no pid, no restart; Unload
-   * detaches it and it keeps running. model_key is then "attached:<port>". */
+  /** An external model, identified by its advertised id instead of a library configuration. */
   attached: boolean;
+  /** The launcher owns its lifecycle. False for read-only attachments. */
+  controlled: boolean;
   /** Increments on every start; log lines carry it. */
   instance: number;
   model_key: string | null;

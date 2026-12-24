@@ -15,20 +15,19 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 
-/**
- * Attach to an infernix-serve the launcher did not start (one started from a script, say): the dashboard then shows
- * its stats and log and the launcher routes requests to it, read-only; Detach (or the server stopping) ends it.
- */
+/** Each new attachment defaults to read-only, even after taking control of a previous server. */
 export function AttachDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const [port, setPort] = useState("8080");
   const [logFile, setLogFile] = useState("");
   const [picking, setPicking] = useState(false);
+  const [control, setControl] = useState(false);
   const attach = useMutation({
-    mutationFn: () => api.attach(Number(port), logFile.trim()),
+    mutationFn: () => api.attach(Number(port), logFile.trim(), control),
     onSuccess: () => {
-      toast.success(`Attaching to the server on port ${port}`);
+      toast.success(`${control ? "Taking control of" : "Attaching to"} the server on port ${port}`);
       onOpenChange(false);
     },
   });
@@ -42,8 +41,8 @@ export function AttachDialog({ open, onOpenChange }: { open: boolean; onOpenChan
           <DialogHeader>
             <DialogTitle>Attach to a running server</DialogTitle>
             <DialogDescription>
-              An infernix-serve you started yourself, on this computer. The dashboard shows its stats and log and
-              requests go to it; the launcher never stops or restarts it, and loads no other model until you detach.
+              Connect to an infernix-serve on this computer to see its stats and route requests to it.
+              The loaded model stays in memory.
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-3">
@@ -61,7 +60,7 @@ export function AttachDialog({ open, onOpenChange }: { open: boolean; onOpenChan
               <div className="flex gap-2">
                 <Input
                   id="attach-log"
-                  placeholder="No log: its console keeps it"
+                  placeholder={control ? "Use the server's log if available" : "Leave logs in its console"}
                   value={logFile}
                   onChange={(event) => setLogFile(event.target.value)}
                 />
@@ -70,13 +69,22 @@ export function AttachDialog({ open, onOpenChange }: { open: boolean; onOpenChan
                 </Button>
               </div>
             </div>
+            <div className="flex items-center justify-between gap-3">
+              <Label htmlFor="take-control">Take control</Label>
+              <Switch id="take-control" checked={control} onCheckedChange={setControl} disabled={attach.isPending} />
+            </div>
+            <p className="text-sm text-muted-foreground" aria-live="polite">
+              {control
+                ? "Unload, switching models and quitting the launcher will stop this server. Restart and watchdog recovery use its original command and the launcher's environment."
+                : "Read-only. Detach leaves the server running. You must detach before switching models."}
+            </p>
           </div>
           <DialogFooter>
             <Button variant="ghost" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
             <Button disabled={!valid || attach.isPending} onClick={() => attach.mutate()}>
-              Attach
+              {control ? "Take control" : "Attach"}
             </Button>
           </DialogFooter>
         </DialogContent>

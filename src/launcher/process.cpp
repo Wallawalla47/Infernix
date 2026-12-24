@@ -3,10 +3,12 @@
 #include "launcher/args.h"
 #include "launcher/route_support.h"
 #include "launcher/util.h"
+#include "serve/launcher_handoff.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <condition_variable>
 #include <cwchar>
 #include <cwctype>
@@ -40,7 +42,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <poll.h>
+#include <sys/file.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 extern char** environ;
 #endif
@@ -115,6 +120,8 @@ struct Handle {
 
 struct ChildProcess::Impl {
     HANDLE process = nullptr;
+    Handle claim;
+    Handle stop;
     HANDLE job     = nullptr;
     HANDLE pipe    = nullptr;
     DWORD pid      = 0;
@@ -122,7 +129,7 @@ struct ChildProcess::Impl {
     std::shared_ptr<OutputEnd> output_end = std::make_shared<OutputEnd>();
 
     ~Impl() {
-        if (process != nullptr && WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
+        if (!claim.value && process != nullptr && WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
             TerminateProcess(process, 1);
             WaitForSingleObject(process, 5000);
         }
@@ -276,6 +283,7 @@ bool ChildProcess::wait_for(std::chrono::milliseconds timeout) {
 bool ChildProcess::wait_output(std::chrono::milliseconds timeout) { return impl_->output_end->wait(timeout); }
 
 bool ChildProcess::request_stop() {
+    if (impl_->stop.value) { return SetEvent(impl_->stop.value) != 0; }
     return GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, impl_->pid) != 0;
 }
 
@@ -468,6 +476,8 @@ pid_t fork_child(const char* path, char* const* argv, char* const* envp, const c
 
 struct ChildProcess::Impl {
     pid_t pid = -1;
+    int pidfd = -1;
+    int claim = -1;
     int pipe  = -1;
     std::thread reader;
     std::shared_ptr<OutputEnd> output_end = std::make_shared<OutputEnd>();
@@ -477,6 +487,14 @@ struct ChildProcess::Impl {
     std::optional<int> poll() {
         std::lock_guard lock(mutex);
         if (status) { return status; }
+#ifdef __linux__
+        if (pidfd >= 0) {
+            // A non-parent can observe exit but cannot reap the process or read its exit status.
+            pollfd descriptor{pidfd, POLLIN, 0};
+            if (::poll(&descriptor, 1, 0) > 0) { status = -1; }
+            return status;
+        }
+#endif
         int raw = 0;
         if (waitpid(pid, &raw, WNOHANG) == pid) {
             status = WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
@@ -485,6 +503,12 @@ struct ChildProcess::Impl {
     }
 
     ~Impl() {
+        if (claim >= 0) { close(claim); }
+        if (pidfd >= 0) {
+            close(pidfd);
+            return;
+        }
+        if (pid <= 0) { return; }
         if (!poll()) {
             ::kill(-pid, SIGKILL);
             int raw = 0;
@@ -571,9 +595,22 @@ bool ChildProcess::wait_for(std::chrono::milliseconds timeout) {
     }
 }
 
-bool ChildProcess::request_stop() { return ::kill(-impl_->pid, SIGTERM) == 0; }
+bool ChildProcess::request_stop() {
+#ifdef __linux__
+    if (impl_->pidfd >= 0) { return syscall(SYS_pidfd_send_signal, impl_->pidfd, SIGTERM, nullptr, 0) == 0; }
+#endif
+    return ::kill(-impl_->pid, SIGTERM) == 0;
+}
 
-void ChildProcess::kill() { ::kill(-impl_->pid, SIGKILL); }
+void ChildProcess::kill() {
+#ifdef __linux__
+    if (impl_->pidfd >= 0) {
+        syscall(SYS_pidfd_send_signal, impl_->pidfd, SIGKILL, nullptr, 0);
+        return;
+    }
+#endif
+    ::kill(-impl_->pid, SIGKILL);
+}
 
 std::optional<ProcessUsage> ChildProcess::usage() const {
     std::ifstream status("/proc/" + std::to_string(impl_->pid) + "/status");
@@ -773,6 +810,87 @@ std::optional<std::filesystem::path> find_program(std::string_view name) {
 
 ChildProcess::ChildProcess(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 ChildProcess::~ChildProcess() = default;
+
+std::shared_ptr<ChildProcess> ChildProcess::claim(const std::string& id, int port,
+                                                  const std::filesystem::path& configured, ServerInvocation& invocation) {
+    const std::invalid_argument unavailable(
+        "cannot take control of this server. Use a current standalone infernix-serve on this computer, "
+        "or attach read-only. Servers started by another launcher cannot be taken over.");
+    const std::invalid_argument busy("another launcher already controls this server");
+    // Server instance ids are serve-PID-START (the stand-in uses fake-PID-START).
+    const auto first = id.find('-');
+    const auto last = id.rfind('-');
+    int pid = 0;
+    if (first == last || last + 1 == id.size() || id.size() > 80 ||
+        id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string::npos) { throw unavailable; }
+    const auto parsed = std::from_chars(id.data() + first + 1, id.data() + last, pid);
+    if (parsed.ec != std::errc{} || parsed.ptr != id.data() + last || pid <= 0) { throw unavailable; }
+    auto impl = std::make_unique<Impl>();
+    std::string text;
+    std::error_code error;
+    const std::string name = "infernix-" + id;
+#ifdef _WIN32
+    impl->claim.reset(CreateEventA(nullptr, TRUE, FALSE, (name + "-owner").c_str()));
+    if (!impl->claim.value) { throw unavailable; }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) { throw busy; }
+    impl->pid = static_cast<DWORD>(pid);
+    impl->process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, impl->pid);
+    if (!impl->process) { throw unavailable; }
+    std::wstring path(32768, L'\0');
+    DWORD count = static_cast<DWORD>(path.size());
+    if (!QueryFullProcessImageNameW(impl->process, 0, path.data(), &count)) { throw unavailable; }
+    path.resize(count);
+    invocation.executable = path;
+    Handle mapping(OpenFileMappingA(FILE_MAP_READ, FALSE, name.c_str()));
+    impl->stop.reset(OpenEventA(EVENT_MODIFY_STATE, FALSE, (name + "-stop").c_str()));
+    if (!mapping.value || !impl->stop.value) { throw unavailable; }
+    text.resize(serve::kHandoffBytes);
+    const void* view = MapViewOfFile(mapping.value, FILE_MAP_READ, 0, 0, text.size());
+    if (!view) { throw unavailable; }
+    std::memcpy(text.data(), view, text.size());
+    UnmapViewOfFile(view);
+    if (const auto end = text.find('\0'); end != std::string::npos) { text.resize(end); }
+#elif defined(__linux__)
+    // Pin before consulting /proc. If the process disappears during inspection the pinned
+    // descriptor reports exit, and a replacement with the same pid can never receive a signal.
+    impl->pidfd = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
+    if (impl->pidfd < 0 || syscall(SYS_pidfd_send_signal, impl->pidfd, 0, nullptr, 0) != 0) { throw unavailable; }
+    impl->pid = pid;
+    const std::filesystem::path proc = "/proc/" + std::to_string(pid);
+    invocation.executable = std::filesystem::read_symlink(proc / "exe", error);
+    if (error) { throw unavailable; }
+    const std::string target = "/memfd:" + name + " (deleted)";
+    for (std::filesystem::directory_iterator it(proc / "fd", error), end; !error && it != end; it.increment(error)) {
+        std::error_code ignored;
+        if (std::filesystem::read_symlink(it->path(), ignored) != target) { continue; }
+        impl->claim = ::open(it->path().c_str(), O_RDONLY | O_CLOEXEC);
+        break;
+    }
+    if (impl->claim < 0) { throw unavailable; }
+    if (::flock(impl->claim, LOCK_EX | LOCK_NB) != 0) { throw busy; }
+    text.resize(serve::kHandoffBytes);
+    const ssize_t size = ::read(impl->claim, text.data(), text.size());
+    if (size <= 0) { throw unavailable; }
+    text.resize(static_cast<std::size_t>(size));
+#else
+    throw unavailable;
+#endif
+    if (!std::filesystem::equivalent(invocation.executable, configured, error) &&
+        !iequals(path_utf8(invocation.executable.stem()), "infernix-serve")) { throw unavailable; }
+    try {
+        const Json data = Json::parse(text);
+        if (data.at("id") != id || data.at("port") != port) { throw unavailable; }
+        invocation.working_dir = utf8_path(data.at("cwd").get<std::string>());
+        invocation.artifact = invocation.working_dir / utf8_path(data.at("artifact").get<std::string>());
+        invocation.args = data.at("args").get<std::vector<std::string>>();
+        const auto log = data.at("log").get<std::string>();
+        if (!log.empty()) { invocation.log_file = invocation.working_dir / utf8_path(log); }
+    } catch (const Json::exception&) { throw unavailable; }
+    impl->output_end->finish(); // the original console stays with the server
+    auto process = std::shared_ptr<ChildProcess>(new ChildProcess(std::move(impl)));
+    if (process->exit_code()) { throw unavailable; }
+    return process;
+}
 
 std::optional<CaptureResult> run_capture(const std::filesystem::path& executable,
                                          const std::vector<std::string>& args, std::chrono::milliseconds timeout,

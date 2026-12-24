@@ -1,7 +1,7 @@
 """The launcher against the stand-in server (no GPU): its features and its watchdog.
 
 python -I tools/launcher/launcher_check.py --launcher <infernix-launcher> --fake <infernix_launcher_fake_serve>
-    --models <dir> [--groups features,watchdog,windowless,autoload,cutoff,attach]
+    --models <dir> [--groups features,watchdog,windowless,autoload,cutoff,attach,takeover]
 Runs on Windows and Linux. An unknown or empty --groups is refused, the port must be free (the harness starts its own
 launcher and never tests one already listening), and a run in which no check ran (only `windowless` selected off
 Windows) fails. <dir> holds at least one supported artifact (only its header is read;
@@ -27,6 +27,8 @@ attach: a stand-in server the launcher did not start, attached read-only: its re
           nothing listening, a model of its own loaded), its requests, model list, metrics and log file, other
           models' loads, and restarts refused while it is attached, Unload detaching it (the server
           keeps running), a lock-up detaching it with no restart (about 40 s).
+takeover: an outside server taken over in place through the dashboard API and at launcher startup,
+          exclusive control, request routing, restart, watchdog recovery, switching and orderly stops.
 """
 
 from __future__ import annotations
@@ -1466,7 +1468,131 @@ def _answers(port: int) -> bool:
         return False
 
 
-GROUPS = ("features", "watchdog", "windowless", "autoload", "cutoff", "attach")
+def takeover(launcher: Launcher, port: int, data: Path) -> None:
+    """Take control in place, restart, switch, unload, and take over directly at startup."""
+    model = first_model(port)
+    api = "/launcher/api"
+
+    def free_port() -> int:
+        with socket.socket() as holder:
+            holder.bind(("127.0.0.1", 0))
+            return holder.getsockname()[1]
+
+    def ready(target: int, previous: int = 0) -> dict:
+        def current():
+            row = instance(target)
+            return row if row["state"] == "ready" and row["pid"] != previous else None
+        return wait_for(current, 20, 0.2) or {}
+
+    def outside(server_port: int) -> subprocess.Popen:
+        output = data / f"outside-{server_port}.log"
+        with output.open("wb") as log_file:
+            process = subprocess.Popen([str(launcher.fake.resolve()), "relative model.infernix", "--port", str(server_port),
+                                        "--model-id", "outside-model", "--fake-load-ms", "150"], cwd=data,
+                                       stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT,
+                                       creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
+        last = ""
+
+        def started():
+            nonlocal last
+            if process.poll() is not None:
+                return True
+            try:
+                status, body = call(server_port, "GET", "/health", timeout=2)
+                last = f"HTTP {status} {body}"
+                return status == 200
+            except OSError as error:
+                last = repr(error)
+                return False
+
+        if not wait_for(started, 10, 0.2) or process.poll() is not None:
+            last += f" (exit {process.poll()})"
+            if process.poll() is None:
+                process.kill()
+            process.wait(10)
+            raise RuntimeError(f"outside server did not start: {last}, {output.read_text(errors='replace')[-500:]}")
+        return process
+
+    server_port = free_port()
+    args = {"port": server_port, "take_control": True}
+    original = outside(server_port)
+    other = Launcher(launcher.exe, launcher.fake, scratch("other-owner-"), free_port())
+    try:
+        other.start()
+        status, _ = call(port, "POST", f"{api}/attach", {**args, "take_control": "true"})
+        check("takeover: only an explicit boolean grants control", status == 400 and original.poll() is None)
+        status, body = call(port, "POST", f"{api}/attach", args)
+        first = ready(port) if status == 200 else {}
+        check("takeover: same live PID and original command", first.get("controlled") and
+              first.get("pid") == original.pid and first["argv"][1] == "relative model.infernix",
+              str(first or body)[:300])
+        if not first:
+            return
+        status, _ = call(other.port, "POST", f"{api}/attach", args)
+        check("takeover: no second owner", status == 400 and original.poll() is None)
+        status, _ = call(port, "POST", "/v1/chat/completions", chat("outside-model", 8))
+        check("takeover: serves requests in place", status == 200 and original.poll() is None)
+        status, _ = call(port, "POST", f"{api}/restart", {})
+        after = ready(port, original.pid)
+        check("takeover: orderly restart replays original command and port", status == 200 and
+              original.poll() == 0 and after.get("controlled") and after.get("argv") == first["argv"] and
+              after.get("port") == server_port and after.get("alias") == "outside-model", str(after)[:300])
+        status, _ = call(other.port, "POST", f"{api}/attach", args)
+        check("takeover: launcher children cannot be claimed", status == 400 and _answers(server_port))
+        try:
+            call(server_port, "POST", "/fake/crash", {}, timeout=5)
+        except OSError:
+            pass  # the server closes the connection while exiting
+        recovered = ready(port, after["pid"])
+        check("takeover: watchdog recovers the same invocation", recovered.get("controlled") and
+              recovered.get("argv") == first["argv"] and (recovered.get("incident") or {}).get("restarted"),
+              str(recovered)[:300])
+        status, _ = call(port, "POST", "/v1/chat/completions", chat(model["config"]["alias"], 8))
+        check("takeover: switching to a library model releases the original port",
+              status == 200 and instance(port)["model_key"] == model["key"] and not _answers(server_port))
+        call(port, "POST", f"{api}/unload", {})
+        wait_for(lambda: instance(port)["state"] == "idle", 15)
+        check("takeover: second launcher exits", other.stop() == 0)
+    finally:
+        other.kill()
+        if original.poll() is None:
+            original.kill()
+            original.wait(10)
+
+    server_port = free_port()
+    original = outside(server_port)
+    try:
+        status, _ = call(port, "POST", f"{api}/attach", {"port": server_port, "take_control": True})
+        if status == 200 and ready(port).get("pid") == original.pid:
+            call(port, "POST", f"{api}/unload", {})
+        check("takeover: Unload stops the original cleanly",
+              bool(wait_for(lambda: original.poll() == 0 and instance(port)["state"] == "idle", 15)))
+        check("takeover: launcher exits", launcher.stop() == 0)
+    finally:
+        if original.poll() is None:
+            original.kill()
+            original.wait(10)
+
+    server_port = free_port()
+    original = outside(server_port)
+    startup = Launcher(launcher.exe, launcher.fake, data, port, extra=("--take-over", str(server_port)))
+    try:
+        memory = data / "infernix-launcher.json"
+        saved = json.loads(memory.read_text(encoding="utf-8"))
+        saved["settings"]["autoload"] = True
+        saved["settings"]["default_model"] = model["key"]
+        memory.write_text(json.dumps(saved), encoding="utf-8")
+        startup.start()
+        check("takeover: startup serves the running process ahead of autoload", instance(port).get("pid") == original.pid)
+        check("takeover: launcher shutdown stops that process cleanly", startup.stop() == 0 and original.poll() == 0)
+    finally:
+        startup.kill()
+        if original.poll() is None:
+            original.kill()
+            original.wait(10)
+
+
+GROUPS = ("features", "watchdog", "windowless", "autoload", "cutoff", "attach", "takeover")
 
 
 def selected_groups(text: str) -> list[str]:
@@ -1497,6 +1623,8 @@ def run_groups(options: argparse.Namespace, groups: list[str]) -> None:
         run_group("cutoff", options, {"load_timeout_s": 60, "stop_timeout_s": 10}, cutoff)
     if "attach" in groups:
         run_group("attach", options, {"load_timeout_s": 60, "stop_timeout_s": 10, "hang_timeout_s": 10}, attach)
+    if "takeover" in groups:
+        run_group("takeover", options, {"load_timeout_s": 60, "stop_timeout_s": 10}, takeover)
 
 
 def main() -> int:

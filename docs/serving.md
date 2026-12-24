@@ -179,6 +179,10 @@ kept. Ctrl+C with console text selected only copies the text. Windows ends the
 process about 5 seconds after its console window is closed, so stop with Ctrl+C when a large Host
 tier must be saved. Before the server is ready, one Ctrl+C ends startup at once.
 
+A ready standalone server can also hand control to the [Infernix Launcher](launcher.md#attach-to-a-running-server).
+The launcher's orderly stop uses the same termination handling as Ctrl+Break or SIGTERM. The handoff
+is local to the machine and adds no HTTP stop route.
+
 ### Sizing a start without loading
 
 ```bash

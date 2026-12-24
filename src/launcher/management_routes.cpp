@@ -579,16 +579,18 @@ void Launcher::register_config_routes(const std::string& api) {
                      router_->request_unload();
                      send_json(s, instance_json());
                  }));
-    // Attach to an infernix-serve the launcher did not start (read-only; Unload detaches it).
+    // Read-only unless control was explicitly requested.
     server_.Post(api + "/attach", admin([this](const Request& q, Response& s) {
                      const Json body = body_json(q);
                      const Json port = body.value("port", Json(nullptr));
-                     if (!port.is_number_integer()) {
+                     if (!port.is_number_integer() || port < 1 || port > 65535) {
                          throw std::invalid_argument("give the port of the infernix-serve to attach to");
                      }
                      const std::string log_file = trim(json_or<std::string>(body, "log_file", ""));
-                     (void)attach_server(port.get<int>(), log_file.empty() ? std::filesystem::path()
-                                                                           : std::filesystem::path(utf8_path(log_file)));
+                     if (body.contains("take_control") && !body.at("take_control").is_boolean()) {
+                         throw std::invalid_argument("take_control must be true or false");
+                     }
+                     (void)attach_server(port.get<int>(), utf8_path(log_file), body.value("take_control", false));
                      send_json(s, instance_json());
                  }));
     server_.Post(api + "/restart", admin([this](const Request& q, Response& s) {
@@ -600,7 +602,7 @@ void Launcher::register_config_routes(const std::string& api) {
                          !model.empty() && model != instance.model_key) {
                          throw std::invalid_argument("that model is not the one loaded now (" + instance.alias + ")");
                      }
-                     if (instance.attached) {
+                     if (instance.attached && !instance.controlled) {
                          throw std::invalid_argument("the launcher does not restart a server it did not start (attached)");
                      }
                      event("info", "model", "restart of " + instance.alias + " requested from the launcher");
@@ -819,8 +821,9 @@ void Launcher::register_disk_routes(const std::string& api) {
                        const auto names = [&key](const std::optional<std::string>& config) {
                            return config && artifact_key_of(*config) == key;
                        };
-                       if ((instance.artifact_key == key && instance.state != InstanceState::Idle &&
-                            instance.state != InstanceState::Failed) ||
+                       const bool loaded = instance.artifact_key == key ||
+                                           (!instance.artifact.empty() && same_or_inside(instance.artifact, files.front(), 0));
+                       if ((loaded && instance.state != InstanceState::Idle && instance.state != InstanceState::Failed) ||
                            (router_ && (names(router_->pending_model()) || names(router_->loading_model())))) {
                            throw std::invalid_argument(file_name + " is loaded or about to load: unload it first");
                        }
@@ -893,8 +896,8 @@ void Launcher::register_disk_routes(const std::string& api) {
                        const InstanceSnapshot instance = supervisor_->snapshot();
                        if (instance.state != InstanceState::Idle && instance.state != InstanceState::Failed) {
                            // An option's value may be given as `--flag=value`, and as a path relative to the folder the
-                           // server runs in (the launcher's data folder): the file is the same one.
-                           const auto names = [this](const std::string& arg, const std::filesystem::path& path) {
+                           // server runs in, which can differ from the data folder on takeover.
+                           const auto names = [&instance](const std::string& arg, const std::filesystem::path& path) {
                                std::string value = arg;
                                if (arg.starts_with("--")) {
                                    const std::size_t equals = arg.find('=');
@@ -903,7 +906,7 @@ void Launcher::register_disk_routes(const std::string& api) {
                                }
                                if (iequals(value, path_utf8(path))) { return true; }
                                std::filesystem::path given = utf8_path(value);
-                               if (given.is_relative()) { given = store_.data_dir() / given; }
+                               if (given.is_relative()) { given = instance.working_dir / given; }
                                std::error_code error;
                                return std::filesystem::equivalent(given, path, error) && !error;
                            };

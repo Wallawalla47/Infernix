@@ -624,7 +624,7 @@ void Launcher::handle_generation(const Request& request, Response& response, Api
 std::optional<std::string> Launcher::route_request(const std::string& name, std::string& routed_by) const {
     const Settings settings         = store_.settings();
     const InstanceSnapshot instance = supervisor_->snapshot();
-    // An attached server (read-only, Launcher::attach_server) takes the requests that name its model or none.
+    // Both attachment modes take the requests that name this model or none.
     if (names_attached_model(instance, name, true)) {
         routed_by = "attached";
         return instance.model_key;

@@ -109,7 +109,8 @@ export function StatusHero() {
     incident.model_key === instance.model_key &&
     (instance.started_at === null || incident.t >= instance.started_at);
 
-  const attached = instance?.attached === true;
+  const controlled = instance?.controlled === true;
+  const attached = instance?.attached === true && !controlled;
   const requestUnload = () => {
     // Detaching cancels nothing: the server keeps running.
     if ((instance?.in_flight ?? 0) > 0 && !attached) setConfirmUnload(true);
@@ -127,7 +128,13 @@ export function StatusHero() {
               {title ?? "No model loaded"}
             </div>
             <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-              {active && attached ? (
+              {active && controlled ? (
+                <Hint label="The launcher controls this server. Unloading, switching models or exiting stops it.">
+                  <Badge variant="accent" className="cursor-default">
+                    Managed · port {instance?.port}
+                  </Badge>
+                </Hint>
+              ) : active && attached ? (
                 <Hint label="A server the launcher did not start: it shows its stats and log and routes requests to it, and never stops or restarts it">
                   <Badge variant="accent" className="cursor-default">
                     <Unplug />
@@ -188,7 +195,12 @@ export function StatusHero() {
               </Button>
             </>
           ) : null}
-          {state === "failed" && instance?.model_key && !attached ? (
+          {state === "failed" && controlled ? (
+            <Button size="sm" disabled={restart.isPending} onClick={() => restart.mutate()}>
+              <RotateCw />
+              Retry
+            </Button>
+          ) : state === "failed" && instance?.model_key && !attached ? (
             <Button size="sm" disabled={loading} onClick={() => load(instance.model_key ?? "", title ?? "the model")}>
               <RotateCw />
               Retry
@@ -336,7 +348,7 @@ export function StatusHero() {
       </div>
 
       {dialog}
-      <AttachDialog open={attaching} onOpenChange={setAttaching} />
+      {attaching ? <AttachDialog open onOpenChange={setAttaching} /> : null}
       <ConfirmDialog
         open={confirmUnload}
         onOpenChange={setConfirmUnload}

@@ -421,6 +421,8 @@ void test_usage_of_an_attached_server() {
         server.add_row("launcher-2");
         {
             Service service(data, Json::object());
+            check(service.post("/launcher/api/attach", {{"port", server.port()}, {"take_control", true}}).status == 400,
+                  "health and metrics alone do not confer process control");
             check(attach(service, server) && server.read_again(), "the launcher attaches and reads the server's rows");
             check(counted(service)["requests"] == 0, "IC-D22: requests served before the attach are not counted, got " +
                                                          counted(service).dump());

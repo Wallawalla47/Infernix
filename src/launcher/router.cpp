@@ -201,12 +201,14 @@ void Router::request_load(const std::string& key, bool force) {
     queue_load(key, force, std::nullopt);
 }
 
-bool Router::request_load_if_idle(const std::string& key) {
+bool Router::request_load_if_idle(const std::string& key, std::function<Loaded()> initial_load) {
     {
         std::lock_guard lock(mutex_);
         if (stopping_ || !epochs_.empty() || !loading_key_.empty() || !ready_key_.empty()) { return false; }
         holds_.erase(key);
-        push_epoch_locked(key)->requested = true;
+        auto epoch = push_epoch_locked(key);
+        epoch->requested = true;
+        epoch->initial_load = std::move(initial_load);
     }
     cv_.notify_all();
     announce(hooks_.changed);
@@ -489,7 +491,9 @@ void Router::run() {
         ready_instance_   = 0;
         lock.unlock();
         announce(hooks_.changed);
-        Loaded loaded = hooks_.load(key);
+        auto initial_load = std::move(front->initial_load);
+        Loaded loaded = initial_load ? initial_load() : hooks_.load(key);
+        initial_load = {};
         lock.lock();
         loading_key_.clear();
         load_cancelled_ = false;

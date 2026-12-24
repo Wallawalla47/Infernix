@@ -138,7 +138,8 @@ export const api = {
   unload: (force = false) => request<unknown>("POST", "unload", { force }),
   /** `model` is the configuration id the page means: the launcher refuses when another is loaded now. */
   restart: (model?: string) => request<unknown>("POST", "restart", model === undefined ? undefined : { model }),
-  attach: (port: number, logFile: string) => request<unknown>("POST", "attach", { port, log_file: logFile }),
+  attach: (port: number, logFile: string, takeControl: boolean) =>
+    request<unknown>("POST", "attach", { port, log_file: logFile, take_control: takeControl }),
 
   instance: () => request<InstanceInfo>("GET", "instance"),
   logs: (options: { after?: number; limit?: number } = {}) => request<LogPage>("GET", `logs${pageQuery(options)}`),
