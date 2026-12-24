@@ -23,7 +23,9 @@ backend, and binds and prepares only the selected features and their shared depe
 
 An Engine's purpose is fixed at startup. CausalScoring is used for offline text scoring;
 `CausalScoreCore` calls the Program serially, each window uses temporary State and Main KV, and it does
-not enter the Generation Scheduler or the context cache.
+not enter the Generation Scheduler or the context cache. A score that fails inside the Program (not one it refuses) has it
+recovered before the next one starts (`recover_after_failure`, as a failed unit of generation does), and a Program that
+cannot be recovered scores nothing more.
 Scoring-only staging is allocated only when CausalScoring starts.
 
 ### 1.1 Architecture, instance and weights

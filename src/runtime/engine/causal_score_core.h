@@ -86,6 +86,7 @@ public:
             waiting_.push_back(job.get());
             queue_cv_.wait(queue_lock, [&] { return stopping_ || (!active_ && waiting_.front() == job.get()); });
             waiting_.erase(std::find(waiting_.begin(), waiting_.end(), job.get()));
+            if (failed_) { throw EngineStopping("the causal scoring engine could not recover from a failed score: restart it"); }
             if (stopping_) { throw EngineStopping("causal scoring engine is stopping"); }
             active_ = true;
             job_    = std::move(job);
@@ -131,6 +132,12 @@ private:
         std::promise<ScoreResult> promise;
     };
 
+    static void fail(Job& job, const std::exception_ptr& error) noexcept {
+        try {
+            job.promise.set_exception(error);
+        } catch (...) {}
+    }
+
     void worker_loop() noexcept {
         for (;;) {
             std::unique_ptr<Job> job;
@@ -157,10 +164,23 @@ private:
                                                              job->first_target, job->options);
                 }
                 job->promise.set_value(std::move(result));
+            } catch (const std::invalid_argument&) { // a refused request (RequestError among them): the Program is as it was
+                fail(*job, std::current_exception());
             } catch (...) {
-                try {
-                    job->promise.set_exception(std::current_exception());
-                } catch (...) {}
+                const std::exception_ptr error = std::current_exception();
+                // As the generation core does after a failed unit: the CPU expert service's unread messages and what else the
+                // score left half done go before the next one starts. A Program that cannot be recovered scores nothing more.
+                bool recovered = false;
+                {
+                    std::scoped_lock lock(execution_mutex_);
+                    recovered = instance_.program->recover_after_failure();
+                }
+                if (!recovered) {
+                    std::lock_guard lock(queue_mutex_);
+                    failed_ = stopping_ = true;
+                }
+                if (!recovered) { queue_cv_.notify_all(); }
+                fail(*job, error);
             }
         }
     }
@@ -176,6 +196,7 @@ private:
     std::deque<const Job*> waiting_; // callers without the slot, first come first (queue_mutex_)
     bool active_ = false; // a call owns the slot, from its job's acceptance to its result (queue_mutex_)
     bool stopping_ = false;
+    bool failed_   = false; // stopping_ because a failed score left a Program that cannot be recovered (queue_mutex_)
     std::thread worker_;
 };
 

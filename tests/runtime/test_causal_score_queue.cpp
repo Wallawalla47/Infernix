@@ -1,5 +1,7 @@
 // CausalScoreCore's callers, with a Program that only records its calls: a window announced as the next one is the next
 // one scored, every caller gets its own result, and a stop refuses the waiting callers while the accepted one completes.
+// A score that fails inside the Program has it recovered before the next score starts, a refused request does not, and a
+// Program that cannot be recovered scores nothing more.
 // It needs a device because the core binds one to its thread. No kernel runs.
 
 #include "runtime/engine/causal_score_core.h"
@@ -30,6 +32,15 @@ struct Program {
     std::optional<int> announced;
     int announcements = 0;
     std::string error;
+    int failing = -1, refused = -1; // the windows whose score fails inside the Program, and is refused by it
+    bool dirty = false, recovers = true;
+    int recoveries = 0;
+
+    bool recover_after_failure() noexcept {
+        ++recoveries;
+        if (recovers) { dirty = false; }
+        return recovers;
+    }
 
     void expect_score(const Window& window, const Window* next, std::uint32_t next_first, const infernix::ScoreOptions* options) {
         if (announced && *announced != window.id) {
@@ -47,6 +58,12 @@ struct Program {
             release.get_future().wait();
         }
         order.push_back(window.id);
+        if (dirty) { error = "window " + std::to_string(window.id) + " was scored over a failed score's state"; }
+        if (window.id == refused) { throw std::invalid_argument("refused"); }
+        if (window.id == failing) {
+            dirty = true;
+            throw rt::RecoverableExecutionError("the expert service did not answer");
+        }
         std::this_thread::sleep_for(2ms);
         infernix::ScoreResult result;
         result.logprobs = {static_cast<float>(window.id)};
@@ -114,6 +131,28 @@ void test_stop(infernix::DeviceContext& device) {
     require(accepted.get() == 0.0F, "the accepted window did not complete");
 }
 
+void test_failure(infernix::DeviceContext& device, bool recovers) {
+    Fixture f(device);
+    f.program.release.set_value();
+    f.program.refused  = 1;
+    f.program.failing  = 2;
+    f.program.recovers = recovers;
+    const auto fails = [&](int id) {
+        try {
+            (void)f.call(id).get();
+        } catch (const infernix::EngineStopping&) { return 2; } catch (const std::exception&) { return 1; }
+        return 0;
+    };
+    require(fails(0) == 0 && fails(1) == 1 && f.program.recoveries == 0, "a refused request had the Program recovered");
+    require(fails(2) == 1, "the failed score's own error did not reach its caller");
+    const int after = fails(3);
+    require(f.program.recoveries == 1, "a failed score did not have the Program recovered once");
+    require(f.program.error.empty(), f.program.error);
+    require(after == (recovers ? 0 : 2), recovers ? "the score after a recovered failure failed"
+                                                  : "a Program that could not be recovered went on scoring");
+    require(f.core.is_available() == recovers, "the core's availability does not follow the recovery");
+}
+
 } // namespace
 
 int main() {
@@ -126,6 +165,8 @@ int main() {
         infernix::DeviceContext device(0);
         for (int i = 0; i < 10; ++i) { test_order(device); }
         test_stop(device);
+        test_failure(device, true);
+        test_failure(device, false);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;
