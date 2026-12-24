@@ -155,7 +155,7 @@ def test_the_forms_limits_values_and_defaults_are_the_checked_ones() -> None:
     ]
     assert not wrong, f"{LIMITS.name}, which test_option_matrix holds the server to: {wrong}"
     # The one limit that is the launcher's own: what its listener takes.
-    launcher = re.search(r"set_payload_max_length\((\d+)ull << 20\)", LAUNCHER.read_text(encoding="utf-8"))
+    launcher = re.search(r"kMaxRequestBytes = (\d+)ull << 20;", LAUNCHER.read_text(encoding="utf-8"))
     assert launcher and int(launcher.group(1)) == form["options"]["--max-request-mib"]["max"], "the launcher's largest request"
 
 

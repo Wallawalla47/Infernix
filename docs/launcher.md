@@ -594,6 +594,9 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   sent), which ties the server's per-request figures to the launcher's record even when clients'
   labels repeat, and `X-Infernix-Request-Label: launcher-<n>` unless the client sent its own label;
   the answer carries `X-Infernix-Request-Id: <n>`.
+- A request body is sent with `Content-Type: application/json`. One sent as a web form (what `curl -d` sends without that
+  header) is read up to 8 KiB; a longer one is answered `415 unsupported_content_type`, as by `infernix-serve`. The
+  launcher takes bodies of up to 512 MiB (`413 request_too_large` beyond).
 - Stored Responses (`previous_response_id`, `GET /v1/responses/{id}`) live in the running server and
   end with it: after a switch, earlier response ids are unknown.
 

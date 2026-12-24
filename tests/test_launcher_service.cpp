@@ -680,6 +680,44 @@ void test_remote_management_opens_with_a_restart() {
     fs::remove_all(data, ignored);
 }
 
+// A body sent as a web form, which `curl -d` does unless told otherwise, is read up to 8 KiB: a longer one is refused for its
+// content type, in the form the route's clients read. As JSON it reaches the route, and so does a short form.
+void test_a_long_form_body_names_the_content_type() {
+    const fs::path data = fresh_dir("infernix-launcher-service-form");
+    {
+        Service service(data, Json::object());
+        const auto post = [&service](const char* path, std::size_t size, const char* type) {
+            auto http         = service.client();
+            const auto result = http.Post(path, std::string(size, 'x'), type);
+            Answer out;
+            if (!result) { return out; }
+            out.status = result->status;
+            out.body   = Json::parse(result->body, nullptr, false); // an empty body: discarded, no object
+            return out;
+        };
+        const char* const form = "application/x-www-form-urlencoded";
+        const auto names_type  = [](const Answer& answer) {
+            return answer.status == 415 && answer.body.is_object() &&
+                   answer.body["error"].value("message", "").find("Content-Type: application/json") != std::string::npos;
+        };
+        const Answer chat = post("/v1/chat/completions", 9000, form);
+        check(names_type(chat) && chat.body["error"].value("code", "") == "unsupported_content_type" &&
+                  chat.body["error"].value("type", "") == "invalid_request_error",
+              "a long chat body sent as a form: " + std::to_string(chat.status));
+        const Answer messages = post("/v1/messages", 9000, "application/x-www-form-urlencoded; charset=UTF-8");
+        check(names_type(messages) && messages.body.value("type", "") == "error", "...and on the Anthropic route");
+        const Answer managed = post("/launcher/api/unload", 9000, form);
+        check(names_type(managed), "...and on the management API");
+        for (const auto& [size, type] : {std::pair{9000, "application/json"}, std::pair{100, form}}) {
+            const Answer read = post("/v1/chat/completions", static_cast<std::size_t>(size), type);
+            check(read.status == 400 && read.body.is_object() && read.body["error"].value("code", "") == "invalid_json",
+                  "a body the launcher reads reaches the route: " + std::to_string(read.status));
+        }
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -701,6 +739,7 @@ int main(int argc, char** argv) {
         {"cors", test_relayed_answers_have_one_cors_origin},
         {"restore defaults", test_restore_defaults_lists_again},
         {"remote management", test_remote_management_opens_with_a_restart},
+        {"form body", test_a_long_form_body_names_the_content_type},
     };
     for (const auto& [name, test] : tests) {
         try {

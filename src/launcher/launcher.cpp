@@ -64,6 +64,37 @@ void write_console(const std::vector<std::string>& lines) {
 
 constexpr const char* kServeLogDir    = "serve-logs";
 
+// The largest request body the launcher takes; infernix-serve holds what is forwarded to its own --max-request-mib.
+constexpr std::size_t kMaxRequestBytes = 512ull << 20;
+
+// cpp-httplib refuses a body before its route runs, with an empty 413: one over kMaxRequestBytes, and one sent as a web form
+// (what `curl -d` sends unless the command names a type) over 8 KiB, since it parses a form into parameters. A JSON body
+// meets the second as a conversation grows, so that answer names the content type to send, as infernix-serve's does.
+httplib::Server::HandlerResponse explain_refused_body(const Request& request, Response& response) {
+    // An answer relayed from infernix-serve has its body in a content provider.
+    if (response.status != 413 || !response.body.empty() || response.content_provider_) {
+        return httplib::Server::HandlerResponse::Unhandled;
+    }
+    const std::string sent = request.get_header_value("Content-Type");
+    const bool form        = lower(trim(sent.substr(0, sent.find(';')))) == "application/x-www-form-urlencoded" &&
+                      request.body.size() > CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH &&
+                      request.get_header_value_u64("Content-Length") <= kMaxRequestBytes;
+    const int status          = form ? 415 : 413;
+    const std::string code    = form ? "unsupported_content_type" : "request_too_large";
+    const std::string message = form ? "the request body was sent as application/x-www-form-urlencoded, which is read up to " +
+                                           std::to_string(CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH) +
+                                           " bytes only; send the JSON body with the header Content-Type: application/json"
+                                     : "the request body exceeds the launcher's limit of " + std::to_string(kMaxRequestBytes >> 20) + " MiB";
+    if (request.path.starts_with("/launcher/")) {
+        send_error(response, status, code, message);
+    } else if (request.path.find("/messages") != std::string::npos) {
+        anthropic_error(response, status, form ? "invalid_request_error" : code, message);
+    } else {
+        openai_error(response, status, "invalid_request_error", code, message);
+    }
+    return httplib::Server::HandlerResponse::Handled;
+}
+
 // Settings::log_dir, else the launcher's data folder.
 std::filesystem::path resolve_log_dir(const Settings& settings, const std::filesystem::path& data_dir) {
     return settings.log_dir.empty() ? data_dir : utf8_path(settings.log_dir);
@@ -1916,7 +1947,8 @@ bool Launcher::client_authorized(const Request& request, Response& response, boo
 void Launcher::register_routes() {
     const Settings settings = store_.settings();
     server_.new_task_queue  = [] { return new httplib::ThreadPool(16, 512); };
-    server_.set_payload_max_length(512ull << 20);
+    server_.set_payload_max_length(kMaxRequestBytes);
+    server_.set_error_handler(&explain_refused_body);
     // As infernix-serve: every proxied stream event is sent at once, not held behind the client's delayed ACK.
     server_.set_tcp_nodelay(true);
     server_.set_read_timeout(std::chrono::minutes(5));
