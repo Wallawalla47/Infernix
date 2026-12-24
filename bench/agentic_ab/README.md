@@ -162,7 +162,7 @@ Several workload seeds (`--seeds`) show how much a result depends on the particu
 | `AB_CONTROL_MODEL` | the control arm's model file, when its engine reads its own artifact of the same model (NInfer's Inkling 2 conversion); default `AB_MODEL` |
 | `AB_TREATMENT_EXE` | `build-windows\apps\Release\infernix-serve.exe` in this checkout |
 | `AB_CONTROL_EXE` | `bench\agentic_ab\control\build\apps\Release\ninfer-serve.exe` |
-| `AB_TREATMENT_EXTRA_FLAGS` | none; `--switch --name=value ...`, a value replacing the bat's |
+| `AB_TREATMENT_EXTRA_FLAGS` | none; `--switch --name=value ...`, a value replacing the bat's (`--fast-path` and `--no-fast-path`, which repeat, add to the ones already there) |
 | `AB_ALT_EXTRA_FLAGS` | none (added to the treatment's flags, the same form) |
 | `AB_CONTROL_EXTRA_FLAGS` | none (added to the control's flags, the same form; each must be in its `--help`) |
 | `AB_ALT_EXE` | the treatment executable; another build puts a second Infernix build in the alt arm |

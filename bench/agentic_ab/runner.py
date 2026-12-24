@@ -80,9 +80,16 @@ def _extra_flags(name):
             for item in split_args(os.environ.get(name, ""))]
 
 
+# The serve options that repeat (src/serve/serve_options.cpp's table): each value counts, none replaces another.
+REPEATABLE_FLAGS = ("--fast-path", "--no-fast-path")
+
+
 def apply_extras(flags, extras):
     for flag, value in extras:
-        if value is not None:
+        if flag in REPEATABLE_FLAGS:
+            if (flag, value) not in flags:
+                flags = flags + [(flag, value)]
+        elif value is not None:
             flags = set_flag(flags, flag, value)
         elif flag not in dict(flags):
             flags = flags + [(flag, None)]

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -228,6 +229,20 @@ def test_split_args_keeps_quoted_paths_whole():  # DR-254
 def test_extra_flags_keep_quoted_values_whole(monkeypatch):  # DR-254
     monkeypatch.setenv("AB_X", '--lora="C:\\Model Library\\adapter" --switch --n=3')
     assert runner._extra_flags("AB_X") == [("--lora", "C:\\Model Library\\adapter"), ("--switch", None), ("--n", "3")]
+
+
+def test_extra_flags_that_repeat_add_up_and_the_others_replace():
+    treatment = runner.apply_extras([("--no-fast-path", "A"), ("--draft-tokens", "3")],
+                                    [("--no-fast-path", "B"), ("--no-fast-path", "C"), ("--fast-path", "D"),
+                                     ("--draft-tokens", "7"), ("--vision", None)])
+    assert treatment == [("--no-fast-path", "A"), ("--no-fast-path", "B"), ("--no-fast-path", "C"), ("--fast-path", "D"),
+                         ("--draft-tokens", "7"), ("--vision", None)]
+    # The alternative arm adds to the treatment's; a value already there is not given twice (some models refuse that).
+    alt = runner.apply_extras(treatment, [("--fast-path", "E"), ("--no-fast-path", "B"), ("--vision", None)])
+    assert alt == treatment + [("--fast-path", "E")]
+    # The server's own table of the options that repeat.
+    table = (ROOT / "src" / "serve" / "serve_options.cpp").read_text(encoding="utf-8")
+    assert set(re.findall(r'ServeOptionArity\{"([^"]+)", true, true\}', table)) == set(runner.REPEATABLE_FLAGS)
 
 
 def test_launch_script_with_caret_continuations(tmp_path):  # DR-992
