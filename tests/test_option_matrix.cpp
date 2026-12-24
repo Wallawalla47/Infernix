@@ -556,10 +556,51 @@ int table_consistency() {
     return failures;
 }
 
+// What a refusal tells the user to change is an option they can give: every --name in it is one of infernix-serve's.
+int refusals_name_server_options() {
+    // Combinations beyond the table's options, and Mistral 5 Nano's answer to each.
+    const std::vector<std::pair<std::vector<std::string>, std::string>> combined = {
+        {{"--lossless", "--kv-dtype", "int8"}, "refused: Mistral 5 --lossless requires bf16 KV, no --a16-activations and no speculation"},
+        {{"--lossless", "--vision"}, "refused: Mistral 5 --lossless takes text only (no --vision)"},
+        {{"--ngram-draft-tokens", "1", "--ngram-tree-nodes", "8"},
+         "refused: Mistral 5 --ngram-tree-nodes is 4-32 with --ngram-draft-tokens 2-15"},
+        {{"--spec", "mtp", "--draft-tokens", "3", "--spec-min-p", "0.3", "--draft-tree-nodes", "8"},
+         "refused: Mistral 5 trees take no --lossless, --dynamic-ablation or packed KV, and MTP trees no --spec-min-p or "
+         "sampled-mtp-drafts"},
+    };
+    std::vector<std::vector<std::string>> rows = kRows;
+    int failures                               = 0;
+    for (const auto& [arguments, nano] : combined) {
+        rows.push_back(arguments);
+        for (const Kind& kind : kKinds) {
+            if (kind.architecture != models::Architecture::Mistral5) { continue; }
+            if (const std::string result = outcome(kind, arguments); result != nano) {
+                std::cerr << "FAIL: " << kind.name << ' ' << joined(arguments) << ": " << result << '\n';
+                ++failures;
+            }
+        }
+    }
+    const auto options = serve::serve_option_arities();
+    for (const auto& row : rows) {
+        for (const Kind& kind : kKinds) {
+            const std::string result = outcome(kind, row);
+            for (std::size_t at = result.find("--"); at != std::string::npos; at = result.find("--", at + 2)) {
+                const std::size_t end  = result.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-", at);
+                const std::string name = result.substr(at, end == std::string::npos ? end : end - at);
+                if (std::ranges::none_of(options, [&](const product::ConfigOption& option) { return option.name == name; })) {
+                    std::cerr << "FAIL: infernix-serve has no " << name << ", which " << kind.name << " names: " << result << '\n';
+                    ++failures;
+                }
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
-    if (table_consistency() != 0) { return 1; }
+    if (table_consistency() != 0 || refusals_name_server_options() != 0) { return 1; }
     if (launcher_choices() + launcher_limits() != 0) { return 1; }
     {
         // A saved prefix cache is another start's when the split workspace, which decides how a prompt's attention rounds,

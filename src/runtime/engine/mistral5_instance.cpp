@@ -206,8 +206,9 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     }
     const bool reference_cache = o.reference && o.kv_cache == KvCacheStorage::Fp8Blocked;
     if (o.lossless && ((o.kv_cache != KvCacheStorage::BFloat16 && !reference_cache) || mtp || o.expert_a16_activations)) {
-        throw std::invalid_argument("Mistral 5 --lossless requires bf16 KV and --reference accepts bf16 or fp8-blocked "
-                                    "KV. Both require no --a16-activations and no speculation");
+        // infernix-serve has no --reference: a start names the route it was given.
+        throw std::invalid_argument(std::string("Mistral 5 ") + (o.reference ? "--reference requires bf16 or fp8-blocked KV" : "--lossless requires bf16 KV") +
+                                    ", no --a16-activations and no speculation");
     }
     if (o.logits_dtype != LogitsDtype::FP32 && o.logits_dtype != LogitsDtype::BF16) {
         throw std::invalid_argument("Mistral 5 requires fp32 or bf16 logits");
@@ -282,7 +283,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
     } else {
         if (o.enable_vision && o.lossless) {
-            throw std::invalid_argument("Mistral 5 --lossless and --reference require text");
+            throw std::invalid_argument(std::string("Mistral 5 ") + (o.reference ? "--reference" : "--lossless") + " takes text only (no --vision)");
         }
         if (!o.enable_vision && o.vision_offload == VisionOffload::On) {
             throw std::invalid_argument("Mistral 5 --vision-offload on needs --vision");
@@ -307,7 +308,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
                                         "1-15 drafts");
         }
         if (o.speculative.ngram_batch_draft_tokens) {
-            throw std::invalid_argument("Mistral 5 copies with one window at every lane count (no --ngram-batch-draft-tokens)");
+            throw std::invalid_argument("Mistral 5 copies with one window at every lane count (ngram_batch_draft_tokens must be 0)");
         }
         const auto& trees = o.speculative;
         const auto nodes = trees.draft_tree_nodes[0];
@@ -319,14 +320,14 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         }
         if (trees.ngram_tree_nodes || nodes) {
             if (trees.ngram_tree_nodes && (trees.ngram_tree_nodes < 4 || trees.ngram_tree_nodes > 32 || trees.ngram_draft_tokens < 2)) {
-                throw std::invalid_argument("Mistral 5 --ngram-tree-nodes is 4-32 with --ngram-draft-tokens 2-7");
+                throw std::invalid_argument("Mistral 5 --ngram-tree-nodes is 4-32 with --ngram-draft-tokens 2-15");
             }
             if (nodes && (!mtp || nodes < 4 || nodes > 32)) {
                 throw std::invalid_argument("Mistral 5 --draft-tree-nodes is 4-32 with --spec mtp");
             }
             if (o.lossless || o.dynamic_ablation || o.kv_cache == KvCacheStorage::Bf16Packed || (nodes && (trees.draft_min_p || candidate(o, FastPath::SampledMtpDrafts)))) {
                 throw std::invalid_argument("Mistral 5 trees take no --lossless, --dynamic-ablation or packed KV, "
-                                            "and MTP trees no --draft-min-p or sampled-mtp-drafts");
+                                            "and MTP trees no --spec-min-p or sampled-mtp-drafts");
             }
         }
         if (mtp) {

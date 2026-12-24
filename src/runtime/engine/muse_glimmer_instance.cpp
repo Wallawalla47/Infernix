@@ -178,7 +178,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
                spec.proposal_head == ProposalHead::Optimized,
            "the drafter is DFlash2 (--spec dflash2)");
     const SpeculativeOptions defaults;
-    refuse(spec.ngram_batch_draft_tokens != 0, "a round of several requests copies as one of one does (no --ngram-batch-draft-tokens)");
+    refuse(spec.ngram_batch_draft_tokens != 0, "a round of several requests copies as one of one does (ngram_batch_draft_tokens must be 0)");
     const std::size_t archive_bytes = spec.ngram_archive_bytes, session_bytes = spec.ngram_session_bytes;
     // --spec auto copies repeated text as well, unless --ngram-draft-tokens says otherwise (0: none), on one to four lanes: an edit of
     // a file the request holds decodes 1.2 to 4.7 times as fast and other text alike (2026-12-22), but with eight requests other text
