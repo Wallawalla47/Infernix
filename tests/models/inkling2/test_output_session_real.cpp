@@ -346,6 +346,23 @@ void rule_cases(const Harness& h) {
                   session.tool_call_parse_diagnostics().required_arguments_missing == 1,
               "required: a call without a required property was changed or not counted once");
     }
+    { // Beside tools of the client's own any name is a call that the API takes back; one it refuses would end the conversation.
+        for (const auto& [name, call] : {std::pair{std::string("mcp__a__b-1"), true}, std::pair{std::string("lookup"), true}, std::pair{std::string("functions.lookup"), false},
+                                         std::pair{std::string("a b"), false}, std::pair{std::string(128, 'n'), true}, std::pair{std::string(129, 'n'), false}}) {
+            auto s          = h.settings(nullptr);
+            auto names      = std::make_shared<ink::ToolNames>();
+            names->declared = {"lookup"};
+            names->open     = true;
+            s.tools         = std::move(names);
+            ink::OutputSession session(std::move(s));
+            const std::string body = R"({"name":")" + name + R"(","args":{}})";
+            const Turn turn        = Harness::run(session, cat({M, CJ, h.encode(body), E, EOS}), 3, true);
+            check(call ? turn.calls.size() == 1 && turn.calls.front().name == name && turn.content.empty()
+                       : turn.calls.empty() && turn.content == body &&
+                             session.tool_call_parse_diagnostics().fallback_reason == infernix::ToolCallParseFallbackReason::InvalidToolName,
+                  "open names: " + name);
+        }
+    }
     { // The envelope's keys as any JSON reader decodes them (RX-50): an escaped "name" or "args" is that key, and of a
       // repeated one the last (decoded) member counts, so a call is neither demoted to text nor sent to another tool.
         auto s     = h.settings(nullptr);

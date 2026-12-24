@@ -912,6 +912,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     // tool_choice none: the turn makes no call (its grammar has none, or, free, a call is text).
     rules->calls            = tools != nullptr && tool_choice.mode != ToolChoiceMode::None && !output.raw;
     rules->any_name         = tools != nullptr && tools->open;
+    rules->name_max_length  = output.tool_name_max_length;
     rules->tolerant         = output.tolerant_tool_calls;
     rules->reasoning_opened = prompt.data().reasoning_opened;
     if (tools != nullptr) { rules->names = tools->names; }

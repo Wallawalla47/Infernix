@@ -99,6 +99,11 @@ std::size_t stop_hold_size(std::string_view text, OutputChannel channel, const S
     return hold;
 }
 
+bool returnable_tool_name(std::string_view name, std::size_t most) noexcept {
+    constexpr std::string_view kBytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+    return !name.empty() && name.size() <= most && name.find_first_not_of(kBytes) == name.npos;
+}
+
 std::vector<std::string> required_properties(const nlohmann::ordered_json& schema) {
     std::vector<std::string> names;
     if (!schema.is_object()) { return names; }

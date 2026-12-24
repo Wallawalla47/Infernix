@@ -60,7 +60,7 @@ struct DeclaredTool {
     std::size_t declaration_index = 0;
 };
 
-// The tools a call may name: the declared ones, or any name when the client keeps its own (PromptOptions::
+// The tools a call may name: the declared ones, or any name it can send back when the client keeps its own (PromptOptions::
 // open_tool_names). Without one, a call is text.
 struct ToolNames {
     std::unordered_set<std::string> declared;

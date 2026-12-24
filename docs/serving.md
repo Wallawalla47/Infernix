@@ -2326,7 +2326,8 @@ Such a client may know tools it does not declare at all: Claude Code declares on
 `DeferredToolPlaceholder` and lists its MCP tools by name in a system reminder until its search
 loads them. A request with a deferred tool and no tool search tool therefore takes a model's direct
 call to an undeclared name as a `tool_use` for the client to judge (Claude Code runs a deferred MCP
-tool called this way) instead of turning it into text. The default constraints
+tool called this way) instead of turning it into text, but for a name that no later request could send
+back (over 256 characters, or others than ASCII letters, digits, `_` and `-`). The default constraints
 (`tool_constraints:"basic"`) then admit any name of ASCII letters, digits, `_` and `-`, with free
 arguments, beside the declared tools; a `tool_choice` that names tools still admits those alone. With
 a tool search tool every deferred tool is declared, and a call outside the declared names stays text

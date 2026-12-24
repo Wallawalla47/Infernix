@@ -27,6 +27,10 @@ inline constexpr std::string_view kUtf8Replacement = "\xef\xbf\xbd";
 // The bytes at the end of `text` that could start one of the policy's stop strings on `channel`.
 [[nodiscard]] std::size_t stop_hold_size(std::string_view text, OutputChannel channel, const StopPolicy& policy);
 
+// Whether a client can send a call of this name back: the APIs take 1 to `most` ASCII letters, digits, `_` and `-`. A call of any other
+// name would have every later request of the conversation refused.
+[[nodiscard]] bool returnable_tool_name(std::string_view name, std::size_t most) noexcept;
+
 // The properties a tool's parameter schema requires at its root (`"required": [names]`), in order; empty when it
 // requires none or is not an object.
 [[nodiscard]] std::vector<std::string> required_properties(const nlohmann::ordered_json& schema);

@@ -294,6 +294,25 @@ int main() {
             check(frontend.prepare(PromptInput{.messages = hi}).data().tools == nullptr, "no tools, nothing callable");
         }
 
+        // A client that keeps tools of its own gets free calls to any name it can send back, of the length its protocol gives.
+        {
+            const auto prompt = frontend.prepare(PromptInput{.messages = hi, .options = {.tool_jsons = {kWeather}, .open_tool_names = true}});
+            const auto calls = [&](const std::string& name) {
+                auto session = frontend.make_output_session(prompt, {}, {.tool_name_max_length = 200}, {}, {},
+                                                            {.constraints = infernix::ToolConstraintMode::Automatic});
+                std::vector<TokenId> turn{t.tool_calls};
+                for (const TokenId id : frontend.tokenize_text(name)) { turn.push_back(id); }
+                turn.push_back(t.args);
+                for (const TokenId id : frontend.tokenize_text("{}")) { turn.push_back(id); }
+                turn.push_back(t.eos);
+                (void)session.preview_model(turn, 1000, infernix::FinishReason::OutputLimit);
+                (void)session.commit_preview();
+                return session.take_tool_calls().size();
+            };
+            check(calls("get_weather") == 1 && calls("mcp__a__b") == 1 && calls(std::string(200, 'n')) == 1, "a call the client can send back");
+            check(calls("functions.get_weather") == 0 && calls(std::string(201, 'n')) == 0, "a call the client cannot send back");
+        }
+
         // Tools a message loads are written where they arrive, in [AVAILABLE_TOOLS]' JSON, and later turns are accepted.
         {
             const std::string late = R"({"type": "function", "function": {"name": "late_tool", "description": "Runs late.", "parameters": {"type": "object"}}})";

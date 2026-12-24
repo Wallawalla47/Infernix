@@ -494,7 +494,7 @@ as tokens, not as text. Infernix departs from the publisher's parser in these ca
 |---|---|---|
 | The prompt left `[THINK]` open | starts in content | starts in reasoning |
 | Arguments that are not one JSON object | published as raw text | the call is text |
-| An empty or undeclared name | published | text, unless the client keeps its own tools |
+| An empty or undeclared name | published | text, unless the client keeps its own tools and the API takes the name back |
 | `name{json}` without `[ARGS]`, or text after the JSON | accepted | only with `--tolerant-tool-calls` |
 | A marker inside a name or arguments | its spelling joins the call | the call is text |
 | `[TOOL_CALLS]` without callable tools | parsed as a call | text |

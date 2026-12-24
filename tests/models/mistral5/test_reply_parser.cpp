@@ -192,6 +192,17 @@ int main() {
         r.any_name = true;
         return r;
     }(), {CALLS, T("zzz"), ARGS, T("{}")}, {"", "", {{"zzz", "{}"}}});
+    {
+        // But for one the API would not take back, which would end the conversation at the next request.
+        const m5::ReplyRules open{.calls = true, .any_name = true, .names = {"kept.name"}, .name_max_length = 12};
+        for (const char* name : {"functions.a", "get weather", "caf\xC3\xA9", "mcp__a__b__cd"}) {
+            expect(std::string("dep a name the API refuses is text: ") + name, open, {CALLS, T(name), ARGS, T("{}")},
+                   {"", "[TOOL_CALLS]" + std::string(name) + "[ARGS]{}", {}, Reason::InvalidToolName});
+        }
+        for (const char* name : {"mcp__a__b-c1", "kept.name"}) {
+            expect(std::string("dep a name the API takes, or a declared one: ") + name, open, {CALLS, T(name), ARGS, T("{}")}, {"", "", {{name, "{}"}}});
+        }
+    }
     expect("dep a fallback keeps the whitespace before it", tools, {T("Hi "), CALLS, T("bad"), ARGS, T("{")},
            {"", "Hi [TOOL_CALLS]bad[ARGS]{", {}, Reason::UndeclaredTool});
     expect("dep invalid UTF-8 in a name", tools, {CALLS, T("a\xFF"), ARGS, T("{}")},

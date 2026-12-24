@@ -168,6 +168,9 @@ void ReplyParser::close_call(ReplyText& out) {
     if (!rules_->any_name && !rules_->names.contains(name)) {
         return fall_back(std::move(call), ToolCallParseFallbackReason::UndeclaredTool, out);
     }
+    if (!rules_->names.contains(name) && !returnable_tool_name(name, rules_->name_max_length)) {
+        return fall_back(std::move(call), ToolCallParseFallbackReason::InvalidToolName, out);
+    }
     bool recovered = call.brace;
     std::string arguments;
     if (!call.separator) {

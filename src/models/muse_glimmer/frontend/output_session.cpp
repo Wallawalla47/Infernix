@@ -139,12 +139,9 @@ struct OutputSession::Impl {
         for (GeneratedToolCall& call : calls) { p.calls.push_back(std::move(call)); }
     }
 
-    // Whether the client can send a call of this name back: the API takes letters, digits, `_` and `-`.
+    // Whether the client can send a call of this name back.
     bool callable(const GeneratedToolCall& call) const {
-        constexpr std::string_view kNameBytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
-        return settings.declarations->schemas.contains(call.name) ||
-               (!call.name.empty() && call.name.size() <= settings.output.tool_name_max_length &&
-                call.name.find_first_not_of(kNameBytes) == call.name.npos);
+        return settings.declarations->schemas.contains(call.name) || returnable_tool_name(call.name, settings.output.tool_name_max_length);
     }
 
     // Reads the message to a tool that ends here; `cut`: at the output's limit. False: it was published as text.

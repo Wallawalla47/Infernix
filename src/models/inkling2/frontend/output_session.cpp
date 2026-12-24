@@ -499,6 +499,10 @@ public:
             fall_back(state, std::move(body), ToolCallParseFallbackReason::UndeclaredTool, emitted);
             return;
         }
+        if (!s.tools->declared.contains(tool) && !returnable_tool_name(tool, s.output.tool_name_max_length)) {
+            fall_back(state, std::move(body), ToolCallParseFallbackReason::InvalidToolName, emitted);
+            return;
+        }
         const auto declared = std::find_if(s.tools->tools.begin(), s.tools->tools.end(),
                                            [&](const DeclaredTool& entry) { return entry.name == tool; });
         if (declared != s.tools->tools.end() && omits_required(args, declared->required)) {

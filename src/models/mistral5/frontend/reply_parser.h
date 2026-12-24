@@ -7,7 +7,7 @@
 // content), [TOOL_CALLS] ends reasoning or content and opens a call, whose name runs to [ARGS] and whose arguments run
 // to the next [TOOL_CALLS] or the turn's end; nothing returns to content after a call. Their spellings in ordinary
 // tokens are text; every other special token is dropped. A call is published only when it is well formed: a declared
-// (or, for a client keeping its own tools, any) non-empty name and arguments that are one JSON object, empty arguments
+// name (or, for a client keeping its own tools, any it can send back) and arguments that are one JSON object, empty arguments
 // meaning `{}`. A call that is not one is published as the turn's text, its markers' spellings included, with its
 // reason in the diagnostics. Tolerant mode (`--tolerant-tool-calls`) also takes the reference's recoveries: a `{` ending
 // the name, a missing [ARGS] (arguments `{}`), and the first JSON object of arguments followed by other text.
@@ -37,8 +37,9 @@ enum class ReplyToken : std::uint8_t { Text, Think, ThinkEnd, ToolCalls, Args, S
 
 struct ReplyRules {
     bool calls    = false;              // the turn has callable tools: [TOOL_CALLS] opens a call
-    bool any_name = false;              // the client keeps its own tools: any non-empty name is one
-    std::unordered_set<std::string> names; // the declared tools (when !any_name)
+    bool any_name = false;              // the client keeps its own tools: any name it can send back is one
+    std::unordered_set<std::string> names; // the declared tools
+    std::size_t name_max_length = 128;  // of an undeclared one (OutputOptions::tool_name_max_length)
     bool tolerant = false;              // --tolerant-tool-calls
     bool reasoning_opened = false;      // the prompt left [THINK] open: the turn starts in reasoning
 };
