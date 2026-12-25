@@ -1254,6 +1254,20 @@ void run() {
         require(Json::parse(null_decoder.finish().tool_calls.at(0).arguments_json)["x"].is_null(),
                 ("a nullable string's null was not null: " + nullable.dump()).c_str());
     }
+    // IC-D270: a length bound compiles nothing, so its size costs nothing. Unrolled into a grammar, one of 1,000 characters took
+    // minutes with a real vocabulary and one above 5,000 was refused.
+    for (const std::size_t most : {std::size_t{1000}, std::size_t{100000}}) {
+        for (const Json& long_text : {Json{{"type", "string"}, {"minLength", 3}, {"maxLength", most}},
+                                      Json{{"anyOf", {{{"type", "string"}, {"minLength", 5}, {"maxLength", most}}, {{"type", "null"}}}}}}) {
+            const auto bound  = contract(schema(long_text), true, required);
+            const auto session = frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, {}, {}, infernix::text::GrammarCompiler::Compile::Deferred);
+            require(!session->pending(), "a length bound left something to compile");
+            const std::string full(most, 'x');
+            require(accepts(compiled, *bound, call(full)) && !accepts(compiled, *bound, call(full + 'x')), "a long string's upper bound");
+            require(accepts(compiled, *bound, call("12345")) && !accepts(compiled, *bound, call("12")), "a long string's lower bound");
+            require(accepts(compiled, *bound, call("null")) == true, "four letters are a string, or null");
+        }
+    }
     // A nullable string's enum or const keeps its members (NInfer #425's status filter, its anyOf
     // form, Pydantic's Optional[Status] through a reference): the grammar takes the members and the
     // text `null`, which reads as JSON null, and refuses other text. Bounds or a pattern that refuse

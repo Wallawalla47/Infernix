@@ -452,7 +452,14 @@ lookahead mask is that reading's, so a token the decoder would read as no call i
 Until 2026-12-03 an xgrammar grammar read the calls too and admitted a few such tokens, which the
 decoder then refused in the committed call (RE-01 stages 2 and 3).
 
-A strict tool's JSON values and constrained raw values (a pattern, a length bound or members) are read
+A raw value whose schema bounds its length alone (`minLength`, `maxLength`, null beside them allowed) is
+counted: the companion follows the value to its terminator and allows the tokens that leave a value within
+the bounds possible (`models/bounded_text.h`, one table per vocabulary; far from the bounds a comparison).
+Nothing compiles for it, and the grammars below take it for free text. Until 2026-12-25 it was a grammar
+too, one rule for each length and each part of the terminator: 142 s of compile at 1,000 characters, and a
+refusal above 5,000. Muse Glimmer counts such values in its calls' companion in the same way.
+
+A strict tool's JSON values and other constrained raw values (a pattern or members) are read
 by a second compiled grammar, the values grammar (`GrammarCompiler::compile_part`, `tool_grammar.cpp`):
 `<function=T>\n` and each such tool's parameter object from the converter, with nothing required. Each
 value gets its own matcher, forked from one that read `<function=T>\n<parameter=P>`; it takes the

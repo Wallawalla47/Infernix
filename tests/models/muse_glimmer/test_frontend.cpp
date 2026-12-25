@@ -995,6 +995,26 @@ void strict_unions(const muse::Frontend& f) {
     require(one("code", "7") == R"({"code":"7"})", "a string behind an encoded reference became a number");
 }
 
+// IC-D270: a strict string's length bound is counted, not compiled: 1,000 characters took minutes and more than 5,000 were refused.
+void strict_lengths(const muse::Frontend& f) {
+    const auto prepared = f.prepare(asked("Go", {
+        R"({"type":"function","function":{"name":"set","strict":true,"parameters":{"type":"object","properties":{"text":{"type":"string","minLength":2,"maxLength":1000},)"
+        R"("note":{"anyOf":[{"type":"string","minLength":6,"maxLength":20000},{"type":"null"}]},"a<b":{"type":"string","maxLength":3},"free":{"type":"string"}},)"
+        R"("additionalProperties":false}}})"}));
+    const auto started = std::chrono::steady_clock::now();
+    const auto legal   = [&](std::string_view name, const std::string& body) {
+        auto session = f.make_output_session(prepared, {}, {});
+        return walk(f, session, atem("set", "<atem:parameter name=\"" + std::string(name) + "\">" + body + "</atem:parameter>\n") + "<|eot|>").legal;
+    };
+    require(legal("text", std::string(1000, '7')) && !legal("text", std::string(1001, '7')) && legal("text", "ab") && !legal("text", "a"),
+            "the bounds of a string of up to 1,000 characters");
+    require(legal("text", "a < b, </atem:x> and </atem:parameter") && legal("free", "a"), "text that begins as the closing tag does");
+    require(legal("note", "null") && legal("note", "nullify") && !legal("note", "nul") && !legal("note", "nulls"), "null beside a bounded string");
+    require(legal("a&lt;b", "abc") && !legal("a&lt;b", "abcd") && legal("a&lt;b", "") && legal("a&lt;b", "\xC3\xA9\xC3\xA9\xC3\xA9"),
+            "a bounded string whose name the tag escapes");
+    require(std::chrono::steady_clock::now() - started < std::chrono::seconds(30), "length bounds were compiled");
+}
+
 // A strict tool's whole schema is held, whatever its preparation has to reduce: numeric bounds, a oneOf, assertions that meet, references,
 // also where the parameters themselves lie behind one. A schema that cannot be held is refused.
 void strict_schemas(const muse::Frontend& f) {
@@ -1478,7 +1498,7 @@ int main() {
         shared_beginnings(root);
         const std::pair<const char*, std::function<void()>> behaviours[] = {
             {"argument types", [&] { argument_types(f); }}, {"variant types", [&] { variant_types(f); }}, {"broken UTF-8", [&] { broken_utf8(f); }},
-            {"strict unions", [&] { strict_unions(f); }},   {"strict schemas", [&] { strict_schemas(f); }}, {"repeated names", [&] { repeated_names(f); }},
+            {"strict unions", [&] { strict_unions(f); }},   {"strict schemas", [&] { strict_schemas(f); }}, {"strict lengths", [&] { strict_lengths(f); }}, {"repeated names", [&] { repeated_names(f); }},
             {"tolerant calls", [&] { tolerant_calls(f); }},
             {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},

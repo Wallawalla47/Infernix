@@ -467,6 +467,13 @@ void prepare_strict_parameters(Contract::Tool& tool) {
         } else {
             parameter.plain = string && free_text(schema, document);
         }
+        if (string && !parameter.plain) {
+            parameter.bounds = length_bounds(schema, document);
+            if (parameter.bounds) {
+                grammar_object["properties"][name] = Json{{"type", "string"}};
+                rewritten                          = true;
+            }
+        }
         parameter.encoding = string ? Contract::Encoding::RawString : Contract::Encoding::Json;
         tool.parameters.push_back(std::move(parameter));
     }
