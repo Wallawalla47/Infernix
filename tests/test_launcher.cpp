@@ -38,6 +38,10 @@
 #include <csignal>
 #include <cstring>
 #include <filesystem>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -3347,6 +3351,63 @@ void test_store_invalid_utf8() {
 // and a memory file that is not valid JSON (a power loss after the rename, before the data reached the disk) or is
 // missing (a crash between the backup's rename and the new file's) loads the backup instead of defaults. The
 // temporary files of the atomic write leave nothing behind.
+// IC-D296: a save that fails says so without writing to the console while it holds the lock requests need: an old console
+// with text selected holds a write until a click, here a pipe that nobody reads.
+void test_failed_saves_hold_no_lock() {
+#ifdef _WIN32
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("infernix-d296-" + std::to_string(GetCurrentProcessId()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    Store store(dir);
+    UsageBook book(dir);
+    // Both files are held open without sharing their deletion: no write can replace them.
+    store.update_settings([](Settings& settings) { settings.idle_unload_min = 1; });
+    std::ofstream(dir / UsageBook::kFile, std::ios::binary | std::ios::app) << "";
+    std::vector<HANDLE> held;
+    for (const fs::path& file : {store.memory_file(), dir / UsageBook::kFile}) {
+        held.push_back(CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                   nullptr));
+        check(held.back() != INVALID_HANDLE_VALUE, "IC-D296: the test could not hold a file");
+    }
+    int ends[2] = {};
+    check(_pipe(ends, 16, _O_BINARY) == 0, "IC-D296: no pipe");
+    const int console = _dup(2);
+    std::fflush(stderr);
+    (void)_dup2(ends[1], 2);
+    UsageSample sample;
+    sample.t         = now_ms();
+    sample.config_id = "c";
+    std::thread saver([&] { (void)store.patch_settings(Json{{"idle_unload_min", 5}}); });
+    std::thread counter([&] { book.add(sample); });
+    std::this_thread::sleep_for(500ms);
+    auto settings = std::async(std::launch::async, [&] { return store.settings().idle_unload_min; });
+    auto rows     = std::async(std::launch::async, [&] { return book.rows("0000-01-01", "9999-12-31").size(); });
+    const bool settings_answered = settings.wait_for(3s) == std::future_status::ready;
+    const bool rows_answered     = rows.wait_for(3s) == std::future_status::ready;
+    // The console reads again, so that a writer that was held can end.
+    std::thread reader([end = ends[0]] {
+        char buffer[256];
+        while (_read(end, buffer, sizeof(buffer)) > 0) {}
+    });
+    saver.join();
+    counter.join();
+    std::fflush(stderr);
+    (void)_dup2(console, 2);
+    _close(console);
+    _close(ends[1]);
+    reader.join();
+    _close(ends[0]);
+    for (const HANDLE handle : held) { CloseHandle(handle); }
+    check(settings_answered, "IC-D296: the settings wait for the console while a save fails");
+    check(rows_answered, "IC-D296: the usage rows wait for the console while a save fails");
+    check(store.take_save_failure().has_value(), "IC-D296: the failed settings save is still reported");
+    check(book.take_save_failure().has_value(), "IC-D296: the failed usage save is reported");
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+#endif
+}
+
 void test_store_durability() {
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix-launcher-test-store";
     std::error_code ignored;
@@ -3619,6 +3680,7 @@ int main(int argc, char** argv) {
     test_blob_ids();
     test_chats();
     test_store_durability();
+    test_failed_saves_hold_no_lock();
     test_store_invalid_utf8();
     test_download_cancel_race();
     test_records();

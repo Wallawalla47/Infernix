@@ -189,7 +189,14 @@ void UsageBook::save_locked() {
     try {
         write_file_atomic(file_, Json{{"schema", 1}, {"rows", rows}}.dump(1) + "\n");
         dirty_ = false; // clean only once published, so a flush after a failed write retries
-    } catch (const std::exception& error) { std::fprintf(stderr, "launcher: %s\n", error.what()); }
+    } catch (const std::exception& error) { // not printed: see Store::save
+        save_failure_ = error.what();
+    }
+}
+
+std::optional<std::string> UsageBook::take_save_failure() {
+    std::lock_guard lock(mutex_);
+    return std::exchange(save_failure_, std::nullopt);
 }
 
 } // namespace infernix::launcher

@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <tuple>
 
@@ -56,6 +57,8 @@ public:
     // Writes the file when something changed and the last write was at least `interval_ms` ago: the launcher's
     // housekeeping thread calls it, so totals do not wait for later traffic to be saved.
     void flush_if_due(std::int64_t interval_ms = 30000);
+    // Why the last save failed, once (then empty until another fails): the totals are kept and saved again later.
+    [[nodiscard]] std::optional<std::string> take_save_failure();
 
 private:
     struct Totals {
@@ -74,6 +77,7 @@ private:
     std::map<Key, Totals> rows_;
     bool dirty_                = false;
     std::int64_t last_save_ms_ = 0;
+    std::optional<std::string> save_failure_;
 };
 
 } // namespace infernix::launcher

@@ -485,6 +485,9 @@ void Launcher::flush_logs_loop() {
                                         "unless a later save succeeds: " + *failure);
             toast("error", "Settings could not be saved: " + *failure);
         }
+        if (const std::optional<std::string> failure = usage_.take_save_failure()) {
+            event("warn", "settings", "the usage totals could not be saved; they are kept and saved again later: " + *failure);
+        }
         std::vector<LogRecord> batch;
         std::vector<EventRecord> events;
         {

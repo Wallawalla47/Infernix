@@ -567,11 +567,10 @@ void Store::save(std::unique_lock<std::mutex>& lock) const {
                          {"last_model", last_model_ ? Json(*last_model_) : Json(nullptr)},
                          {"downloads", downloads_}};
     // The change stays in memory when it cannot be saved (and is saved again by the next change); the launcher's
-    // event log reports the failure (take_save_failure), since a hidden console shows no one the line printed here.
-    const auto failed = [this](const std::exception& error) {
-        std::fprintf(stderr, "launcher: %s\n", error.what());
-        save_failure_ = error.what();
-    };
+    // event log reports the failure (take_save_failure).
+    // Nothing is printed here: a console with selected text holds the write until a click, and every request waits for
+    // the lock held around it.
+    const auto failed = [this](const std::exception& error) { save_failure_ = error.what(); };
     std::string text;
     try {
         // A string that is not UTF-8 (an OS error message in the system code page) is written with U+FFFD
