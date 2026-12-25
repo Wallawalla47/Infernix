@@ -145,7 +145,10 @@ int main() {
                                                 candidate({1, 2, 3, 40, 50, 60, 70, 80}, 25),
                                                 candidate({10, 20, 30}, 12)};
             const infernix::runtime::speculative::NgramTree tree = infernix::runtime::speculative::build_ngram_tree(three, limits, kDomain);
-            check_round_keys({tree, infernix::runtime::speculative::build_ngram_tree(three, {.depth = 7, .nodes = 16, .paths = 4}, kDomain)});
+            // The next round's branch leaves at the anchor: its column 8 is at depth 1, where this tree's is at depth 4.
+            const std::vector<infernix::runtime::speculative::NgramMatch> next{candidate({1, 2, 3, 4, 5, 6, 7, 8}, 30),
+                                                                             candidate({10, 20, 30, 40, 50, 60, 70, 80}, 25)};
+            check_round_keys({tree, infernix::runtime::speculative::build_ngram_tree(next, limits, kDomain)});
             check_layout(tree, three, limits);
             require(tree.columns == 1 + 7 + 4 + 3 && tree.row.paths == 3, "main 7, a 4-column branch and a 3-column one");
             require(tree.row.parent[8] == 3 && tree.drafts[7] == 40, "the second branch hangs off draft 3");
