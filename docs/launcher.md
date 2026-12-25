@@ -917,7 +917,7 @@ start the launcher with `--serve <build>/tests/Release/infernix_launcher_fake_se
 the model folders; only its header is read) and requests get plausible figures on the dashboard,
 the chat (thinking, prompt progress, timings) and the usage page, and **Will it fit?** gets a plan
 that fits up to 225,280 tokens of context. It crashes, locks up or stalls on request (`POST
-/fake/crash`, `/fake/hang`, `/fake/stall` on its own port) and fails or overfills its load with
+/fake/crash`, `/fake/hang`, `/fake/stall`, `/fake/silent` on its own port) and fails or overfills its load with
 `--fake-fail-load TEXT` and `--fake-hog-mib N` in the model's parameters; `--fake-experts` there
 makes it an offloaded-expert model (an expert cache, experts in RAM and an SSD tier on the
 dashboard's **Memory**) and `--fake-no-memory` a server too old to report its memory. With `--ablate FILE`

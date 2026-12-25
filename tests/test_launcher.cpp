@@ -310,6 +310,59 @@ void test_session_end_window() {
 #endif
 }
 
+// IC-D293, infernix-serve's half (the vendored server's stop grace): a stop waits for the answers being made, and for no
+// client that has not sent its request.
+void test_a_server_stop_waits_for_its_answers_only() {
+    httplib::Server server;
+    server.set_stop_grace(1s);
+    std::atomic<bool> asked{false};
+    server.Get("/slow", [&](const httplib::Request&, httplib::Response& response) {
+        asked = true;
+        std::this_thread::sleep_for(3s);
+        response.set_content("done", "text/plain");
+    });
+    server.Post("/slow", [](const httplib::Request&, httplib::Response&) {});
+    const int port = server.bind_to_any_port("127.0.0.1");
+    std::thread listener([&] { (void)server.listen_after_bind(); });
+    server.wait_until_ready();
+    std::string answer;
+    std::thread client([&] {
+        httplib::Client http("127.0.0.1", port);
+        if (const auto result = http.Get("/slow")) { answer = result->body; }
+    });
+    // A request whose body comes one byte at a time, within every read limit.
+    const socket_t dripping = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in to{};
+    to.sin_family      = AF_INET;
+    to.sin_port        = htons(static_cast<std::uint16_t>(port));
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    check(connect(dripping, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == 0, "the dripping client connects");
+    const std::string head = "POST /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000\r\n\r\n";
+    (void)::send(dripping, head.data(), static_cast<int>(head.size()), 0);
+    std::atomic<bool> stopped{false};
+    std::thread drip([&] {
+        for (int i = 0; i < 30 && !stopped; ++i) { // 15 s at most: a stop that waits for it returns then
+#ifdef MSG_NOSIGNAL
+            (void)::send(dripping, " ", 1, MSG_NOSIGNAL);
+#else
+            (void)::send(dripping, " ", 1, 0);
+#endif
+            std::this_thread::sleep_for(500ms);
+        }
+    });
+    for (int i = 0; i < 100 && !asked; ++i) { std::this_thread::sleep_for(20ms); }
+    const auto began = std::chrono::steady_clock::now();
+    server.stop();
+    listener.join();
+    const auto took = std::chrono::steady_clock::now() - began;
+    stopped = true;
+    client.join();
+    drip.join();
+    httplib::detail::close_socket(dripping);
+    check(answer == "done", "IC-D293: an answer that takes longer than the grace is still sent");
+    check(took < 8s, "IC-D293: the stop does not wait for a client that sends its body in drips");
+}
+
 void test_records() {
     const auto info = parse_serve_record("2026-10-30 11:55:04.605  INFO  build windows-2026.10.18");
     check(info && info->level == "info" && info->message == "build windows-2026.10.18", "INFO record");
@@ -3588,6 +3641,7 @@ int main(int argc, char** argv) {
     test_http_access();
     test_who_is_this_computer();
     test_one_line();
+    test_a_server_stop_waits_for_its_answers_only();
     test_session_end_window();
     test_batch_spawn();
     test_blob_ids();
