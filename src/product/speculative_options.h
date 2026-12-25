@@ -202,18 +202,19 @@ speculative_verify_drafts(const SpeculativeOptions& options) noexcept {
 }
 
 inline void validate_speculative_cli_options(const SpeculativeOptions& options) {
+    // Copies asked for, or ones startup may choose by itself (--ngram-draft-tokens auto, or --spec auto without
+    // --ngram-draft-tokens): the Engine refuses what it then has no copies for.
+    const bool copies = options.ngram_draft_tokens != 0 || options.ngram_draft_tokens_auto ||
+                        (options.backend_auto && !options.ngram_draft_tokens_set);
     if (options.ngram_archive_bytes != 0 &&
-        ((options.ngram_draft_tokens == 0 && !options.ngram_draft_tokens_auto) ||
-         options.ngram_session_bytes < (1ULL << 20) ||
+        (!copies || options.ngram_session_bytes < (1ULL << 20) ||
          options.ngram_session_bytes > options.ngram_archive_bytes)) {
         throw std::invalid_argument("ngram archive requires ngram drafting and session capacity "
                                     "between 1 MiB and total archive capacity");
     }
     // Which drafter combinations a model supports is the model Program's decision (Qwen3.5
     // verifies copy proposals only beside a neural drafter; Qwen4 also alone).
-    // Copies startup may choose by itself (--ngram-draft-tokens auto, or --spec auto) take the same minimum match.
-    const bool copies = options.ngram_draft_tokens != 0 || options.ngram_draft_tokens_auto ||
-                        (options.backend_auto && !options.ngram_draft_tokens_set);
+    // Copies startup may choose by itself take the same minimum match.
     if (copies && (options.ngram_draft_tokens > 63 || options.ngram_min_match < 4 ||
                    options.ngram_min_match > 64)) {
         throw std::invalid_argument("ngram drafts must be 1..63 with a minimum match of 4..64");

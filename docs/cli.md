@@ -199,7 +199,11 @@ calls (tools supplied in `--messages`), each completed call follows the content 
 stdout, `{"type":"function","function":{"name":"...","arguments":"<arguments JSON as a string>"}}`
 (the OpenAI chat shape without an id, which `tool_calls` in `--messages` accepts); the CLI executes no
 tool, and a call cut by the output limit or the context is not written. If writing to stdout fails
-(a full disk, a closed pipe) the generation stops and the CLI exits 1 with an error on stderr. Human-readable startup milestones and runtime errors are
+(a full disk, a closed pipe) the generation stops and the CLI exits 1 with an error on stderr. On a terminal the
+control characters of the model's text (escape sequences' `ESC`, the bell, a carriage return and the rest of
+U+0000-U+001F, U+007F and U+0080-U+009F, newlines and tabs aside) are not written, so that a reply cannot clear the
+screen, retitle the window or set the clipboard; a file, a pipe and `--raw-output` get the bytes as they are.
+Human-readable startup milestones and runtime errors are
 written to stderr without service timestamps. Reasoning and the CLI result report (timings,
 throughput, GPU memory, token IDs when requested, and speculative-decoding statistics) also use
 stderr as unprefixed product output, so stdout can be redirected independently. On a terminal,

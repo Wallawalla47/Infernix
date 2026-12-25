@@ -173,6 +173,19 @@ int test_standard_field_policy() {
     neutral["prompt_cache_key"]       = "cache-1";
     neutral["prompt_cache_options"]   = Json{{"retention", "24h"}};
     neutral["prompt_cache_retention"] = "24h";
+    // The official SDKs' types spell the other value with a hyphen (IC-D185).
+    for (const char* value : {"in_memory", "in-memory"}) {
+        Json retention = base_request();
+        retention["prompt_cache_retention"] = value;
+        failures += check(api_error([&] { (void)parse(retention); }).status == 0,
+                          std::string("prompt_cache_retention accepts ") + value);
+    }
+    {
+        Json retention = base_request();
+        retention["prompt_cache_retention"] = "inmemory";
+        failures += check(api_error([&] { (void)parse(retention); }).param == "prompt_cache_retention",
+                          "another prompt_cache_retention is refused");
+    }
     neutral["service_tier"]           = "priority";
     neutral["future_unknown_field"]   = Json{{"value", 1}};
     failures += check(parse(neutral).generation.messages.size() == 1,
@@ -618,19 +631,32 @@ int test_tools() {
     failures += check(api_error([&] { (void)parse(body); }).param == "tools[0].function.strict",
                       "a non-boolean strict is refused");
     body["tools"][0]["function"]["strict"] = true;
+    // OpenAI's Chat form nests `syntax` and `definition` in an object under `grammar` (IC-D182).
     body["tools"] = Json::array({Json{{"type", "custom"},
                                       {"custom",
                                        Json{{"name", "shell"},
                                             {"description", "Run a shell command"},
                                             {"format", Json{{"type", "grammar"},
-                                                             {"grammar", "start: /.+/"}}}}}}});
+                                                             {"grammar", Json{{"syntax", "lark"},
+                                                                              {"definition", "start: /.+/"}}}}}}}}});
     const GenerationRequest custom_tools = parse(body).generation;
     failures += check(custom_tools.tools.size() == 1 && custom_tools.tools[0].name == "shell" &&
                           custom_tools.tools[0].input_schema_json.find("\"input\"") !=
                               std::string::npos &&
-                          custom_tools.tools[0].input_schema_json.find("start: /.+/") !=
+                          custom_tools.tools[0].input_schema_json.find("It must match this lark grammar:\\nstart: /.+/") !=
                               std::string::npos,
-                      "custom tools are served as a single-string-input function");
+                      "custom tools are served as a single-string-input function that states the grammar");
+    // A grammar format that cannot be read is refused, as on Responses, not dropped.
+    for (const Json& format : {Json{{"type", "grammar"}, {"grammar", "start: /.+/"}},
+                               Json{{"type", "grammar"}},
+                               Json{{"type", "grammar"}, {"grammar", Json{{"syntax", "ebnf"}, {"definition", "a"}}}},
+                               Json{{"type", "grammar"}, {"grammar", Json{{"syntax", "regex"}}}},
+                               Json{{"type", "xml"}}}) {
+        Json bad = body;
+        bad["tools"][0]["custom"]["format"] = format;
+        failures += check(api_error([&] { (void)parse(bad); }).status == 400,
+                          "an unreadable custom tool format is refused: " + format.dump());
+    }
     body["tool_choice"] = Json{{"type", "custom"}, {"custom", Json{{"name", "shell"}}}};
     const GenerationRequest custom_choice = parse(body).generation;
     failures += check(custom_choice.tool_choice.mode == ToolChoiceMode::Required &&
@@ -639,6 +665,16 @@ int test_tools() {
                           !custom_choice.tool_choice.parallel,
                       "custom choice selects exactly one invocation of that tool");
     body.erase("tool_choice");
+
+    // Two tools of one name, functions or custom ones: refused for every model, as the Qwen frontend did (IC-D329).
+    for (const Json& second : {function_tool("weather"),
+                               Json{{"type", "custom"}, {"custom", Json{{"name", "weather"}}}}}) {
+        body          = base_request();
+        body["tools"] = Json::array({function_tool("weather"), function_tool("search"), second});
+        const ApiError twice = api_error([&] { (void)parse(body); });
+        failures += check(twice.status == 400 && twice.code == "invalid_tool_constraint" && twice.param == "tools/2",
+                          "a repeated tool name was accepted: " + second.dump());
+    }
 
     body                        = base_request();
     body["tools"]               = Json::array({function_tool()});

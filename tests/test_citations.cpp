@@ -1092,10 +1092,109 @@ int test_citation_boundaries() {
     return failures;
 }
 
+// IC-D292: a chunk outside the location's range is passed over without reading its text. The oracle reads every
+// chunk whole (a chunk's significant range: its first to one past its last character that is no whitespace).
+int test_char_locations_against_every_chunk() {
+    // Whitespace, then not: ASCII, U+00A0, U+3000 and U+2028 against letters of one to four bytes.
+    const std::array<std::string, 9> spaces = {" ", "\n", "\t", "\r", "\xC2\xA0", "\xE3\x80\x80", "\xE2\x80\xA8", " ", " "};
+    const std::array<std::string, 6> letters = {"a", "b", ".", "\xC3\xA9", "\xE4\xB8\xAD", "\xF0\x9F\x99\x82"};
+    std::uint64_t state = 0x9E3779B97F4A7C15ULL;
+    const auto below    = [&](std::uint64_t n) {
+        state ^= state << 13U;
+        state ^= state >> 7U;
+        state ^= state << 17U;
+        return state % n;
+    };
+    int failures = 0;
+    for (int document = 0; document < 2000 && failures == 0; ++document) {
+        CitableSource source;
+        source.format = document % 4 == 3 ? DocumentSource::Format::Content : DocumentSource::Format::Text;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> significant;
+        std::uint64_t point = 0;
+        const std::uint64_t chunks = below(7);
+        for (std::uint64_t index = 0; index < chunks; ++index) {
+            CitationChunk chunk;
+            chunk.start               = point;
+            std::uint64_t first       = 0;
+            std::uint64_t last        = 0;
+            bool seen                 = false;
+            const std::uint64_t length = below(9);
+            const bool blank           = below(5) == 0;
+            for (std::uint64_t at = 0; at < length; ++at, ++point) {
+                if (blank || below(3) == 0) {
+                    chunk.text += spaces[below(spaces.size())];
+                    continue;
+                }
+                chunk.text += letters[below(letters.size())];
+                if (!seen) { first = point; }
+                seen = true;
+                last = point + 1U;
+            }
+            chunk.end = point;
+            if (source.format == DocumentSource::Format::Content) {
+                chunk.start = index;
+                chunk.end   = index + 1U;
+                first       = chunk.start;
+                last        = chunk.end;
+                seen        = true;
+            }
+            significant.push_back(seen ? std::pair{first, last} : std::pair{chunk.start, chunk.start});
+            source.chunks.push_back(std::move(chunk));
+        }
+        const DocumentSource::Format format = source.format;
+        CitationRegistry registry;
+        registry.add(std::move(source));
+        const std::uint64_t limit = (format == DocumentSource::Format::Content ? chunks : point) + 3U;
+        for (std::uint64_t start = 0; start < limit; ++start) {
+            for (std::uint64_t end = 0; end < limit; ++end) {
+                std::vector<CitationId> expected;
+                for (std::size_t chunk = 0; end > start && chunk < significant.size(); ++chunk) {
+                    const auto [from, to] = significant[chunk];
+                    if (from < to && from < end && to > start) {
+                        expected.push_back(CitationId{0, static_cast<std::uint32_t>(chunk)});
+                    }
+                }
+                const CitationLocation location{.kind = format == DocumentSource::Format::Text ? CitationLocation::Kind::Char
+                                                                                               : CitationLocation::Kind::ContentBlock,
+                                                .source_index = 0, .start = start, .end = end, .cited_text = ""};
+                if (registry.ids_for(location) != expected) {
+                    failures += check(false, "document " + std::to_string(document) + ": [" + std::to_string(start) + ", " +
+                                                 std::to_string(end) + ") cites other chunks than the whole scan");
+                    start = end = limit;
+                }
+            }
+        }
+    }
+
+    // 500 citations over a 1 MB text: each walks only the chunks its range overlaps (about 2 s before).
+    CitableSource large;
+    large.format = DocumentSource::Format::Text;
+    const std::string sentence = "The measured value of the sample was recorded in the table below. ";
+    for (std::uint64_t at = 0; at + sentence.size() <= (std::size_t{1} << 20U); at += sentence.size()) {
+        large.chunks.push_back(CitationChunk{.text = sentence, .start = at, .end = at + sentence.size(), .page = 0});
+    }
+    const std::uint64_t width = sentence.size();
+    CitationRegistry registry;
+    registry.add(std::move(large));
+    const auto began = std::chrono::steady_clock::now();
+    std::size_t cited = 0;
+    for (std::uint64_t citation = 0; citation < 500; ++citation) {
+        cited += registry.ids_for({.kind = CitationLocation::Kind::Char, .source_index = 0, .start = citation * width,
+                                   .end = citation * width + 10, .cited_text = ""})
+                     .size();
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    std::cout << "500 citations over 1 MB: " << seconds * 1000.0 << " ms\n";
+    failures += check(cited == 500, "the large document's citations did not each cite one sentence");
+    failures += check(seconds < 0.25, "citations read the whole document each");
+    return failures;
+}
+
 } // namespace
 
 int main() {
     int failures = 0;
+    failures += test_char_locations_against_every_chunk();
     failures += test_sentences();
     failures += test_citation_boundaries();
     failures += test_registry();

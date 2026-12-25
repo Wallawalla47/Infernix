@@ -210,7 +210,7 @@ one JSON object to `FILE` and exits:
 |---:|---|
 | `0` | a start with these options fits now |
 | `3` | it does not: `fits` is `false` and `error` is the message the start would refuse with |
-| `1` | no plan could be made (invalid options, an unreadable artifact); `FILE` then holds `{"schema": 1, "error": "..."}` when it can be written |
+| `1` | no plan could be made (invalid options, an unreadable artifact); `FILE` then holds `{"schema": 1, "error": "..."}` when it can be written. A command line or artifact refused before the plan starts writes it only where nothing can be lost: standard output, a pipe, no file yet, an empty one or an earlier report |
 
 Free memory is read live, so another process's VRAM and RAM count as used: with another server on the
 GPU, `gpu.free_bytes` is far below `gpu.total_bytes`.
@@ -465,13 +465,14 @@ cannot be distinguished from a reading application; proxies must close their ups
 connection when the downstream client disappears. A client that stops reading keeps its stream:
 the generation goes on, and a write waits up to 60 seconds for the client once its socket buffers
 are full (on Linux a zero receive window held for the 15-second retransmission limit can end the
-connection sooner) before the request is cancelled as disconnected.
+connection sooner) before the request is cancelled as disconnected. A request body may pause as long, 60 seconds, on
+its way; one that never arrives whole is a 400 `request_body_incomplete`, logged.
 
 A non-streamed request whose client disconnected answers as far as a client still reads it: Chat
 Completions returns the cut answer, which is not kept for reasoning continuation; Responses returns a
 `cancelled` Response, which is not stored even with `store: true`; Anthropic Messages, which has no
 cancelled message, answers HTTP 499 with `request_cancelled`. A request the server's own stop cuts
-answers HTTP 503 (`server_stopping`) on all three routes, and a stream that has started ends with its
+answers HTTP 503 (`service_unavailable`) on all three routes, and a stream that has started ends with its
 protocol's error event carrying the same code or message, never with a normal finish.
 
 ## Models
@@ -584,7 +585,10 @@ The endpoint supports:
   streaming `return_progress` observations;
 - function tools with optional `strict:true` argument schemas, and free-form `custom` tools, the
   latter served to the model as a single-string-input function under the caller's own tool name so
-  callers that dispatch by name keep working;
+  callers that dispatch by name keep working. A custom tool's `format` is `text` or a `grammar` object with `syntax`
+  `lark` or `regex` and its `definition`, described in that parameter and not enforced; another shape is refused. Two
+  tools of one name (a function and a custom tool share the namespace) are refused with 400
+  `invalid_tool_constraint`;
 - `tool_choice` `auto`/`none`/`required`, named function or `custom` selection, `allowed_tools`, and
   `parallel_tool_calls`; assistant tool-call history, tool-result messages, and legacy
   function-call history (the run of tool results after an assistant turn of several calls must be a
@@ -1012,7 +1016,10 @@ parameter contract below.
 
 Top-level `tool_constraints:"auto"` opts into request-driven constraints: ordinary non-strict
 `tool_choice:"auto"` then uses free generation. Strict tools, selection/count restrictions, and
-`tool_choice:"none"` still enforce their requirements. `tool_constraints:"basic"` is the default.
+`tool_choice:"none"` still enforce their requirements. `tool_constraints:"basic"` is the default. Free generation reads
+a bare call opener by its spelling, so under `auto` text that the model repeats, a web
+page among it, can become a tool call, which `basic` does not allow (there a call needs the model's own `<tool_call>`
+token); ask for `auto` only where the client decides what a call may do.
 
 With JSON object/schema output, `auto` permits either a JSON answer or a complete tool-call sequence.
 Required/named choices permit calls for that turn; after supplying the tool result, use `auto` for
@@ -1860,7 +1867,7 @@ Resource behavior:
 |---|---|
 | `GET /v1/responses/{id}` | returns the stored terminal object, or 404 `response_not_found`; stream recovery and non-empty `include` are rejected rather than ignored |
 | `DELETE /v1/responses/{id}` | removes public retrieval and returns `response.deleted`; descendant contexts already retained by other Responses remain usable |
-| `GET /v1/responses/{id}/input_items` | returns normalized Items supplied to that request; supports `after`, `limit` `1..100` (default `20`), and `order` `asc|desc` (default `desc`); image URLs are redacted unless `include=message.input_image.image_url` |
+| `GET /v1/responses/{id}/input_items` | returns normalized Items supplied to that request; supports `after`, `limit` `1..100` (default `20`), and `order` `asc|desc` (default `desc`); image URLs are redacted unless `include=message.input_image.image_url` (or `include[]=`, as the official SDKs write a list) |
 | `POST /v1/responses/{id}/cancel` | explicitly fails because background execution is unsupported |
 | `POST /v1/responses/compact` | explicitly fails with `compaction_not_supported` |
 
@@ -2002,7 +2009,7 @@ one token after the prefill, which the response leaves out). A pre-warm cannot s
 `thinking.type:"enabled"` or `output_config.format`, or force a tool call (`tool_choice` `any` or `tool`):
 each is a 400. Put the breakpoint on the last block the sessions share (the system prompt or the
 tools), followed by a short placeholder user message. `temperature`, `top_p`, `top_k` (0 or -1 is no limit, and a
-value above the model's largest samples with that, as on Chat Completions), and `stop_sequences` enter Engine execution. A matched custom stop is returned as
+value above the model's largest samples with that, as on Chat Completions), and `stop_sequences` (at most 64) enter Engine execution. A matched custom stop is returned as
 `stop_reason:"stop_sequence"` together with the actual `stop_sequence`; context exhaustion returns
 `model_context_window_exceeded`.
 
@@ -2058,7 +2065,8 @@ enforces a single-call limit. See the common tool contract above for schema and 
 [Deferred tools and tool search](#deferred-tools-and-tool-search). Tools that exclude direct model
 calls, other Anthropic-provided/server tools, toolsets, MCP, and containers remain unsupported: a
 request that declares one is refused, except with `tool_choice` `none`, which drops toolsets and
-Anthropic-provided tools (the model calls no tool) and renders the other declarations as `auto` does.
+Anthropic-provided tools (the model calls no tool) and renders the other declarations as `auto` does. A non-empty
+`mcp_servers` (the first MCP connector beta) is refused with `mcp_servers_not_supported`, again except under `none`.
 `tool_result` preserves text/image order and marks
 `is_error:true` explicitly in the model prompt. For a visible Assistant tool-use turn, the next
 User turn must provide exactly one leading result for every declared ID; valid results are matched
@@ -2106,7 +2114,7 @@ Documents (plain text, custom content, and base64 or URL PDFs) and search result
 citations, are described in [Documents, PDFs and citations](#documents-pdfs-and-citations). Files
 API sources (`file_id`), server-tool blocks other than tool search, container uploads, and other
 execution-dependent blocks are rejected with the missing capability identified. Metadata,
-service tier, inference geography, protocol-version/beta headers, cache TTL, and unknown advisory
+service tier, inference geography, protocol-version/beta headers, cache TTL, `context_management`, and unknown advisory
 fields do not block an otherwise executable request. The request `model` is any non-empty local
 proxy label and is echoed in the response; it does not select the resident artifact.
 
@@ -2652,6 +2660,13 @@ curl http://127.0.0.1:8080/v1/models \
 
 `--cors` adds permissive browser CORS headers. It is disabled by default.
 
+Without `--api-key` and `--cors`, a request from a web page (it carries an `Origin` header, or `Sec-Fetch-Site` other
+than `none`) is answered only when its `Host` is an IP address or `localhost`: a page that renames itself to this
+machine's address (DNS rebinding) is refused with 403 `foreign_host`. Programs, proxies and containers send neither
+header and may use any name. A page that reaches the server by machine name, or a desktop client built on a browser that
+does, needs `--api-key` or `--cors`, or the IP address. Over plain HTTP a browser marks neither header on a page's own
+`GET`, so this does not keep such a page from reading `/metrics`, `/monitor` or `/slots`; `--api-key` does.
+
 ## Server options
 
 The table lists executable defaults. The startup example selects a long-context FP8/MTP3 profile.
@@ -2724,6 +2739,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--expert-pin-mib N\|auto` | Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B, Mistral 5 Nano): at most N MiB of the experts' RAM page-locked for the GPU; the rest stays in RAM unpinned and the CPU serves it ([Page-locking limit](qwen3_8-flash-next.md#page-locking-limit)) | `auto` (what Windows lets the GPU page-lock) |
 | `--context-cost-presets FILE` | optional runtime context-cost preset registry for the Qwen3.5 models; the Qwen4 family (Qwen3.8-Flash-Next, Qwen4-35B-A3B) and Inkling 2 refuse it (their prefix caches weigh a read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate); refused with `--no-prefix-reuse`, which leaves nothing for them to price | generic + compiled defaults |
 | `--max-request-mib N` | body-size limit before JSON parsing | `384` |
+| `--remote-media on\|off` | whether a request may name a picture, video (with `--vision`) or PDF by a public `http(s)` URL, which this machine then fetches (up to 3 redirects, 60 s, 256 MiB); private, loopback and link-local addresses are never fetched. `off`: such a request is a 400 `invalid_media`; inline (`data:`) content is read either way | `on` |
 | `--media-cache-mib N` | LRU-retained prepared media payloads; `0` disables retention | `1024` |
 | `--media-live-mib N` | all live prepared media payloads | `2048` |
 | `--media-preprocess-threads N` | bounded media preprocessing workers; `0` selects at most 16 from host concurrency | `0` |
@@ -2748,7 +2764,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--ngram-draft-tokens N\|auto` | verified n-gram copy proposals per round beside the `--spec` drafter (Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2: also alone, `1..15`; [Inkling 2](inkling2-mini.md#n-gram-copies); Mistral 5 Nano: also alone, `1..15`, in rounds of one request), `1..63`; `0` disables. `auto` takes the window measured for the configuration, and `--spec auto` takes it unless this option is given: up to 63 drafts on the NVFP4 27B beside DFlash2 (31 in rounds of several requests) and on Muse Glimmer 1.5 (`--spec auto`: on one to four lanes), 15 on Qwen4-35B-A3B with its experts in VRAM, 7 on Mistral 5 Nano with one request; elsewhere copies stay off; see [ngram copy proposals](ngram.md#automatic-window) | `auto` with `--spec auto`, else `0` |
 | `--ngram-min-match N` | minimum matched tokens for an n-gram proposal, `4..64`, also for the window `auto` chooses | `12` |
 | `--ngram-tree-nodes N` | with `--ngram-draft-tokens`: where a copy round's sources continue differently (several earlier occurrences of the text, such as two versions of a file), verify them as one tree of at most N tokens instead of one copy, so the round continues along whichever source the model follows; same output distribution. `4..32`, and with `--max-concurrency` above 1 at least a batched round's neural draft tokens + 2 (Qwen3.5/3.6 family); Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano verify each path of the tree as its own row (at most 3; the two Qwen4 models refuse `k4v2` and `bf16p` KV); Inkling 2 each path on a lane of its own (at most 3 and 9 − `--max-concurrency`; refused as its DFlash2 trees are), its output plain decoding's ([Inkling 2 trees](maintainer/tree-verification.md#inkling-2-trees)); Muse Glimmer 1.5 refuses it: its rounds' trees hold the copies too ([its trees](maintainer/tree-verification.md#muse-glimmer-15-trees)); see [n-gram trees](ngram.md#n-gram-trees) | `0` |
-| `--ngram-archive-mib N` | RAM archive that keeps n-gram sources across the requests of a conversation; requires `--ngram-draft-tokens`; `0` keeps drafting request-local | `0` |
+| `--ngram-archive-mib N` | RAM archive that keeps n-gram sources across the requests of a conversation; requires copies: `--ngram-draft-tokens`, or `--spec auto` (the default) without it, which copies beside DFlash2 and on Muse Glimmer 1.5 (a start that ends with no copies refuses the archive); `0` keeps drafting request-local | `0` |
 | `--ngram-session-mib N` | one conversation's share of the n-gram archive; no effect without `--ngram-archive-mib` | `128` |
 | `--ngram-native-sessions` | also recognize Kilo, Codex and Claude session metadata as conversation identities; requires `--ngram-archive-mib` | off |
 | `--default-max-tokens N` | output limit when omitted by a request; startup logs an `output limit` note when `--max-context` is at least four times it | `8192` |
@@ -2773,7 +2789,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--cache-tool-hold-secs N` | after a reply that ends in a tool call, hold the snapshots its next turn resumes from (and their blocks) like a queued request's, after every queued one, for `N` seconds (`0..3600`), since an agent client usually sends the next turn once its tool has run; `0` turns the holds off. A hold ends when the conversation's next request resumes ([spec §9.7](maintainer/hybrid-prefix-cache-spec.md#97-tool-call-holds)) | `30` |
 | `--cache-next-turn-ms N` | after a reply that ended on its own, once the server has had nothing to run for `N` ms (`0..3600000`), prefill the conversation's history as its next request will render it ([next-turn prefill](#next-turn-prefill), [spec §7.9](maintainer/hybrid-prefix-cache-spec.md#79-next-turn-prefill)); it yields to any request at its next unit and never changes output; `0` turns it off. Qwen3.8-Flash-Next and Qwen4-35B-A3B: off by default, refused with `--reproducible` and `--lossless`. Mistral 5 Nano and Muse Glimmer 1.5: off by default | `150` (Inkling 2 `0` with `--lossless`; Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5 `0`) |
 | `--cache-host-state fp32\|fp24\|bf16` | Qwen3.5: Host-tier form of snapshot recurrent (Gated DeltaNet) state; the attention KV cache keeps `--kv-dtype` and the Device copies stay exact. `fp24` and `bf16` round it to 15 or 7 mantissa bits, shrinking each 27B snapshot by 36 or 72 MiB (about 19 % and 39 % of a DFlash2 image), so the same Host tier keeps more snapshots and restores move fewer bytes; a snapshot restored from the Host then resumes from the rounded state, so output is no longer bit-identical to `fp32`. A cache file written with another form is not loaded; `fp24` and `bf16` are refused with `--reproducible` (whether a turn resumes from the Host depends on eviction) and for Qwen3.8-Flash-Next ([spec §5.6](maintainer/hybrid-prefix-cache-spec.md#56-host-state-precision)). Under the `fp16-gdn-state` fast-path candidate the pool itself stores the state as FP16, and the Host keeps those bytes exactly whatever this option says | `fp32`: exact |
-| `--prefix-cache-file PATH` | at startup, restore the Host tier from `PATH` if the file exists; when the server stops ([Stop the server](#stop-the-server)), save it there once running and queued requests are cancelled (every Host-backed snapshot, including those a later turn superseded, which a retried or re-sent prompt resumes from, and the block path each resumes through). A save cut short is abandoned and the previous file kept: one more Ctrl+C during the stop also deletes the unfinished file beside it (`PATH.<pid>-<n>.tmp`, a name the save creates, so a file of another name, `PATH.tmp` included, is never touched), while Windows ending a closed console's process about 5 s after the close leaves it until the next save, so stop large caches with Ctrl+C. `PATH` may be relative (resolved against the launch directory) or absolute, e.g. `--prefix-cache-file "e:\NInfer-Deploy-V3\file.cache"`. Its directory must exist, it may not be the model artifact or another output file (`--log-file`, `--request-log-jsonl`, `--route-trace`), and the flag needs a Host tier (not `--host-context-mib 0`). A file written for another artifact, KV format, speculative backend, RoPE scaling, prefill chunk, fast-path, lossless, 8-bit activation or `--expert-tail-skip` setting, `infernix-serve` binary or GPU model is ignored and replaced at shutdown. The startup log shows the read's progress and reports what was restored; with a `--host-context-mib` smaller than the file needs, the most valuable snapshots and only the blocks they resume through are restored, and the log warns with the size the file needs; when no snapshot fits, it warns that nothing was restored and that the save at shutdown replaces the file; a restore that brings back every saved snapshot and block is reported as restored whatever the Host size (entries kept on SSD need no Host slab), and a file with damaged Host slabs is restored without the damaged entries and warns `prefix cache data dropped` with the reason. Saving writes up to `--host-context-mib` of data. With `--ssd-context-gib`, the SSD tier is kept too: its file in `--ssd-context-dir` is named after `PATH` and stays when the server exits, the save names the snapshots and blocks it holds (with a hash of each slab, written beside the file's tables, so saving them writes no slab bytes), and the next start with the same `PATH`, SSD size and directory takes them back without reading them (the log reports `prefix cache SSD tier kept`); each is read only when a request resumes from it, and a slab whose bytes no longer match the saved hash (written over after the save, for example by a run that crashed) is dropped instead of used. | off: nothing is saved or restored |
+| `--prefix-cache-file PATH` | at startup, restore the Host tier from `PATH` if the file exists; when the server stops ([Stop the server](#stop-the-server)), save it there once running and queued requests are cancelled (every Host-backed snapshot, including those a later turn superseded, which a retried or re-sent prompt resumes from, and the block path each resumes through). A save cut short is abandoned and the previous file kept: one more Ctrl+C during the stop also deletes the unfinished file beside it (`PATH.<pid>-<n>.tmp`, a name the save creates, so a file of another name, `PATH.tmp` included, is never touched), while Windows ending a closed console's process about 5 s after the close leaves it until the next save, so stop large caches with Ctrl+C. `PATH` may be relative (resolved against the launch directory) or absolute, e.g. `--prefix-cache-file "e:\NInfer-Deploy-V3\file.cache"`. Its directory must exist, it may not be the model artifact or another output file (`--log-file`, `--request-log-jsonl`, `--route-trace`), and the flag needs a Host tier (not `--host-context-mib 0`). A file written for another artifact, KV format, speculative backend, RoPE scaling, prefill chunk, fast-path, lossless, 8-bit activation or `--expert-tail-skip` setting, `infernix-serve` binary or GPU model is ignored and replaced at shutdown. The startup log shows the read's progress and reports what was restored; with a `--host-context-mib` smaller than the file needs, the most valuable snapshots and only the blocks they resume through are restored, and the log warns with the size the file needs; when no snapshot fits, it warns that nothing was restored and that the save at shutdown replaces the file; a restore that brings back every saved snapshot and block is reported as restored whatever the Host size (entries kept on SSD need no Host slab), and a file with damaged Host slabs is restored without the damaged entries and warns `prefix cache data dropped` with the reason. Saving writes up to `--host-context-mib` of data. With `--ssd-context-gib`, the SSD tier is kept too: its file in `--ssd-context-dir` is named after `PATH` and stays when the server exits, the save names the snapshots and blocks it holds (with a hash of each slab, written beside the file's tables, so saving them writes no slab bytes), and the next start with the same `PATH`, SSD size and directory takes them back without reading them (the log reports `prefix cache SSD tier kept`); each is read only when a request resumes from it, and a slab whose bytes no longer match the saved hash (written over after the save, for example by a run that crashed) is dropped instead of used. The file, and the SSD tier kept beside it, hold the text of past prompts and replies of every client, and deleting a chat does not remove them; deleting the file while no server uses it is safe. | off: nothing is saved or restored |
 | `--ssd-context-gib N` | an SSD tier of `N` GiB below the Host tier, for every model ([spec §5.7](maintainer/hybrid-prefix-cache-spec.md#57-ssd-tier-opt-in)). When the Host tier fills, the snapshots it would give up next and their blocks are written to a scratch file in `--ssd-context-dir` (each block once while the SSD keeps it; superseded snapshots and blocks no snapshot needs are never written), and a request that resumes from them reads them back into the Host tier first (it waits in the queue meanwhile) instead of recomputing them. Snapshot images are stored losslessly compressed where that saves space (about 12 % of a Qwen3.8-Flash-Next image), and Qwen3.8-Flash-Next's copies leave out the DFlash2 drafter's context (about a quarter of an image; a restored request's drafter starts it afresh, which can cost speculative acceptance but never changes what the model computes). The file's space is reserved at startup and the file is removed when the server exits, unless `--prefix-cache-file` is set, which keeps it for the next start (a later start with a smaller `N` gives up the kept SSD-only snapshots and blocks that no longer fit, and if that start then fails, the kept file no longer holds them either: the Host tier's saved snapshots are not affected); it is read and written without the OS file cache, so it takes no RAM. Size it for the conversations you want to keep (a 160K-token Qwen3.8-Flash-Next conversation is about 2.4 GB with INT8 KV). WARNING: it writes to the drive whenever the Host tier fills, which wears an SSD, up to `--ssd-context-gib-per-hour`; the `throughput` log record (`context_cache.hybrid.ssd`) and `/metrics` (`ssd_context_write_bytes_total`) report what it wrote. Needs a Host tier and `--ssd-context-dir`. | off |
 | `--ssd-context-dir DIR` | the existing directory for the SSD tier's file: a fast local SSD (a regular NVMe drive reads it back at several GB/s). Required with `--ssd-context-gib` | none |
 | `--ssd-context-gib-per-hour N\|unlimited` | the SSD tier's write budget: `N` GiB written an hour on average, the one setting that trades cache hits for SSD wear. It is a bucket of an hour's bytes that refills continuously at `N` GiB an hour, so from a full bucket up to `2N` GiB can be written within one hour, and a snapshot larger than `N` GiB is written only from a full bucket, which it empties; over a longer span the writes stay within `N` GiB an hour plus one bucket, apart from the excess of those oversized snapshots (each written whole). Its level is kept in `--ssd-context-dir` (saved every minute and at exit, so a crash can forget up to a minute's writes), so restarting the server or switching models does not refill it. One running server's budget owns that directory: a second server with a write budget on the same `--ssd-context-dir` fails to start, naming it, until the first exits (give each server its own directory). When the Host tier gives up more than the budget can write, only the snapshots most likely to save the most prefill are written (by the cache's value of each snapshot and how often snapshots of its kind were read back so far), at a pace the budget sustains; under lighter use everything is written. On the Qwen3.8-Flash-Next agentic replay, whose candidates add up to about 28 GB in 13 minutes, 8 GiB an hour kept 90.4-90.5 % of prompt tokens served from cache against 90.4-90.8 % with no budget, writing about a third as much (10 GB against 26-29 GB). `unlimited` writes everything the Host tier gives up. The `throughput` record reports the budget, its level and the snapshots it passed over. Needs `--ssd-context-gib` | `8` |

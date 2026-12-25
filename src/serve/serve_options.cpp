@@ -92,6 +92,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--media-cache-mib"},
     ServeOptionArity{"--media-live-mib"},
     ServeOptionArity{"--media-preprocess-threads"},
+    ServeOptionArity{"--remote-media"},
     ServeOptionArity{"--device-snapshot-slots"},
     ServeOptionArity{"--cache-taps-per-request"},
     ServeOptionArity{"--cache-tap-ladder"},
@@ -862,6 +863,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             (default auto: on with offloaded experts, else\n"
            "                             off); on requires --vision\n"
            "  --vision-max-merged N      bound merged vision tokens, 64-32768 (default 32768)\n"
+           "  --remote-media on|off      whether a request may name a picture, video or PDF by a\n"
+           "                             public http(s) URL for this machine to fetch (default on;\n"
+           "                             private addresses are never fetched)\n"
            "  --media-cache-mib N        retained decoded-media cache\n"
            "                             (default 1024; 0 disables)\n"
            "  --media-live-mib N         cap on live processed-media payloads (default 2048)\n"
@@ -1025,6 +1029,24 @@ bool is_loopback_host(std::string_view host) noexcept {
     return parts == 4;
 }
 
+std::filesystem::path requested_plan_path(int argc, char** argv) noexcept {
+    try {
+        std::vector<std::string> arguments;
+        try {
+            arguments = product::read_program_arguments(argc, argv, serve_config_program()).arguments;
+        } catch (const std::exception&) { arguments.assign(argv + (argc > 0 ? 1 : 0), argv + argc); }
+        std::filesystem::path plan;
+        for (std::size_t i = 0; i < arguments.size(); ++i) {
+            // An option's value is never read as an option (`--model-id --plan` names a model id).
+            const ServeOptionArity* const option = find_option(arguments[i]);
+            if (option == nullptr || !option->takes_value || i + 1 == arguments.size()) { continue; }
+            ++i;
+            if (option->name == "--plan") { plan = arguments[i]; }
+        }
+        return plan;
+    } catch (const std::exception&) { return {}; }
+}
+
 ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchitectureReader reader) {
     ServeOptions options;
     infernix::product::DynamicLoraOptions conditional;
@@ -1117,6 +1139,12 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
         }
         if (arg == "--loop-prompt-split") {
             options.loop_prompt_split = true;
+            continue;
+        }
+        if (arg == "--remote-media") {
+            const std::string mode = require_value("--remote-media");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--remote-media must be on or off"); }
+            options.remote_media = mode == "on";
             continue;
         }
         if (arg == "--tool-loop-guard") {

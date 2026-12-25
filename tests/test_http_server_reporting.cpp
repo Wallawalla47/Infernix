@@ -268,6 +268,23 @@ int repeated_query_parameters() {
                       "a repeated limit was answered from its first value");
     failures += check(status("/v1/responses/" + id + "?stream=false&stream=true") == 400,
                       "a repeated stream flag was answered from its first value");
+
+    // IC-D183: the official SDKs write a list as `include[]=`, one key an entry.
+    const std::string items = "/v1/responses/" + id + "/input_items?";
+    const std::string url   = "message.input_image.image_url";
+    failures += check(status(items + "include[]=" + url) == 200, "include[] was refused on input_items");
+    failures += check(status(items + "include%5B%5D=" + url) == 200, "an encoded include[] was refused");
+    failures += check(status(items + "include[]=" + url + "&include[]=" + url) == 200, "a list of includes was refused");
+    failures += check(status(items + "include[]=" + url + "&include[]=nope") == 400,
+                      "an unknown entry of an include list was accepted");
+    failures += check(status(items + "include=" + url + "&include[]=" + url) == 400,
+                      "both spellings of include in one request were accepted");
+    // (cpp-httplib drops a repeat of the very same key and value.)
+    failures += check(status(items + "include=" + url + "&include=nope") == 400, "a repeated include was accepted");
+    const httplib::Result retrieve = server.client().Get("/v1/responses/" + id + "?include[]=reasoning.encrypted_content");
+    failures += check(retrieve && retrieve->status == 400 &&
+                          retrieve->body.find("include_not_supported") != std::string::npos,
+                      "include[] on retrieve was not read as include");
     return failures;
 }
 

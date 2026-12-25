@@ -282,16 +282,13 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         const GenerationOutcome totals = state->totals();
         lifecycle->done(state->settled_totals());
         if (totals.finish_reason == infernix::FinishReason::Cancelled) {
-            // A message cannot carry a cancelled generation (the client left, or the server is stopping): the
-            // cancellation error the server gives elsewhere, not a render failure counted as internal. A cancellation
-            // while the server is stopping is the server's (DR-071): a 503, and no client transport failure.
-            const bool client_left = !stop_requested_.load();
+            // A message cannot carry a cancelled generation (the client left): the cancellation error the server
+            // gives elsewhere, not a render failure counted as internal.
             ApiError error;
-            error.status  = client_left ? 499 : 503;
-            error.type    = client_left ? "request_cancelled" : "api_error";
-            error.code    = client_left ? "client_disconnected" : "server_stopping";
-            error.message = client_left ? "the request was cancelled before it finished"
-                                        : "the server stopped before the request finished";
+            error.status  = 499;
+            error.type    = "request_cancelled";
+            error.code    = "client_disconnected";
+            error.message = "the request was cancelled before it finished";
             write_anthropic_error(res, error, request_id);
             return;
         }
@@ -401,14 +398,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 }
 
                 const GenerationOutcome totals = state->totals();
-                if (!record_stream_generation(*lifecycle, state->settled_totals(), stream->cancelled,
-                                              stop_requested_.load())) {
-                    // The server's own stop is owed the client as an error event (RX-732).
-                    if (cancelled_by_server_stop(state->settled_totals(), stream->cancelled, stop_requested_.load())) {
-                        return send_error(normalize_anthropic_error(server_stopping_error()));
-                    }
-                    return false;
-                }
+                if (!record_stream_generation(*lifecycle, state->settled_totals(), stream->cancelled)) { return false; }
                 std::vector<std::string> terminal;
                 try {
                     terminal = encoder->finish(state->final_segment(), totals, state->stop_reason);
