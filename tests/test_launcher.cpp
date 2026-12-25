@@ -1699,6 +1699,23 @@ void test_load_advice() {
         "bytes total (10141477120 bytes minimum Engine runtime reservation + 1073741824 bytes automatic headroom), "
         "but only 9738125312 bytes are available after weights";
     check(classify_load_failure(kv_error) == "vram", "a KV reservation shortfall is a VRAM failure");
+    // IC-D241: weights larger than the card: no launch parameter helps, so the advice says what would.
+    {
+        ScannedModel dense_27b;
+        dense_27b.family = "qwen3.8-27b";
+        const PlanFigures whole = plan_figures(Json{{"vram", {{"weights_bytes", 18ull << 30}, {"planned_bytes", 18ull << 30}}}});
+        ResourceFacts small;
+        small.vram_total = 16ull << 30;
+        const std::vector<LoadSuggestion> none =
+            suggest_load_fixes("vram", dense_27b, {"--max-context", "auto", "--max-concurrency", "2"}, whole, small);
+        check(none.size() == 1 && none[0].changes.empty() && none[0].title.find("18 GiB") != std::string::npos &&
+                  none[0].detail.find("16.0 GiB") != std::string::npos,
+              "IC-D241: weights past the card's memory are not said");
+        small.vram_total = 24ull << 30;
+        const std::vector<LoadSuggestion> some =
+            suggest_load_fixes("vram", dense_27b, {"--max-context", "auto", "--max-concurrency", "2"}, whole, small);
+        check(!some.empty() && !some[0].changes.empty(), "IC-D241: ...and are not when they fit the card");
+    }
     check(classify_load_failure("SSD tier: the OS let Infernix page-lock only 512 MiB") == "ram", "pinning is RAM");
     check(classify_load_failure("the SSD expert tier needs RAM for at least 4096 experts") == "ram", "the SSD tier is RAM");
     check(!classify_load_failure("startup failed | cannot open the artifact"), "other failures are not resource ones");

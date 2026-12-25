@@ -805,7 +805,8 @@ the restarted one. Each incident shows as a banner on the dashboard and a notifi
 the [event log](#event-log). With the watchdog off, a crash is still reported, nothing is restarted
 and nothing ends a lock-up, a stall or a load.
 
-For a load that did not fit, the banner lists changes worked out from the server's figures and the
+A model whose weights alone take more than the card's memory is reported as that, with no change to
+try. Otherwise, for a load that did not fit, the banner lists changes worked out from the server's figures and the
 model's parameters, most effective first: for VRAM, the largest context that fits by the server's
 own plan (`infernix-serve --plan`, run once the failed server's memory is free and before the next
 load starts; the suggestions show a second or so after the error, and a plan not done in 20 s leaves
