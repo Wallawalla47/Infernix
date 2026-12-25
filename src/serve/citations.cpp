@@ -356,7 +356,10 @@ std::vector<CitationId> CitationRegistry::ids_for(const CitationLocation& locati
     // after it cite the same chunk. A range over whitespace alone cites none; block indices are whole.
     for (std::size_t chunk = 0; chunk < source->chunks.size(); ++chunk) {
         const CitationChunk& item = source->chunks[chunk];
-        const auto [start, end]   = format == DocumentSource::Format::Text ? significant_range(item) : std::pair{item.start, item.end};
+        // Its significant range lies inside [start, end): a chunk the range does not reach is passed over unread, so a
+        // citation costs the cited chunks' text and not the document's (IC-D292: each read the whole of it).
+        if (item.start >= location.end || item.end <= location.start) { continue; }
+        const auto [start, end] = format == DocumentSource::Format::Text ? significant_range(item) : std::pair{item.start, item.end};
         if (start < end && start < location.end && end > location.start) {
             ids.push_back(CitationId{.source = source_position, .chunk = static_cast<std::uint32_t>(chunk)});
         }
