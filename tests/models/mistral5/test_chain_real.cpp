@@ -1,6 +1,7 @@
 // A chain is a different physical execution of the same sampled requests.
 // Compare to the public plain route, including across a page boundary.
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "core/paged_kv_storage.h"
 #include "core/weight_view.h"
 #include "models/mistral5/program/program.h"
@@ -448,7 +449,7 @@ void draft_rows(const char* path) {
     std::vector<Trial> texts;
     std::array<std::vector<TokenId>, 2> replies;
     {
-        Engine plain(options);
+        Engine plain = infernix::test::start_engine(options);
         const auto words = plain.tokenize_text("def area(width, height):\n    return width * height\n\n");
         const auto lines = plain.tokenize_text("def area(width, height):\n    return width * height\n\n"
                                                "def rim(width, height):\n    return 2 * (width + height)\n\n");
@@ -490,7 +491,7 @@ void draft_rows(const char* path) {
             options.max_concurrency = 1;
         }
         options.use_cuda_graph = mtp;
-        Engine engine(options);
+        Engine engine = infernix::test::start_engine(options);
         std::uint64_t copied = 0, accepted = 0;
         for (const auto& t : texts) {
             const auto got = engine.generate(engine.prepare_tokens(t.input), t.request);
@@ -525,7 +526,7 @@ void draft_rows(const char* path) {
     options.use_cuda_graph = true;
     models::mistral5::testing::set_long_copies(true);
     {
-        Engine engine(options);
+        Engine engine = infernix::test::start_engine(options);
         for (std::size_t i = 0; i < texts.size(); ++i) {
             const auto got = engine.generate(engine.prepare_tokens(texts[i].input), texts[i].request);
             check(equals(texts[i], got), "a long copy's reply differs from plain decoding");
@@ -553,15 +554,19 @@ void draft_rows(const char* path) {
                                                                     {KvCacheStorage::Nvfp4Group16, 1},
                                                                     {KvCacheStorage::Nvfp4Group16, 2},
                                                                     {KvCacheStorage::Fp8KeyNvfp4Value, 2}}};
-    for (const auto& [kv, lanes] : kTrees) {
+    const auto n = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+    std::array<std::vector<Trial>, kTrees.size()> plain_replies;
+    // First every start without a drafter, then every one with it: each pass loads the weights once.
+    for (std::size_t c = 0; c < kTrees.size(); ++c) {
+        const auto [kv, lanes] = kTrees[c];
         options.kv_cache = kv;
         options.max_concurrency = lanes;
         options.use_cuda_graph = lanes == 1;
         options.speculative = {};
         options.speculative.backend = SpeculativeBackend::None;
-        std::vector<Trial> forks;
+        std::vector<Trial>& forks = plain_replies[c];
         {
-            Engine plain(options);
+            Engine plain = infernix::test::start_engine(options);
             const auto first = plain.tokenize_text("total = price * count + shipping\nprint(total)\n");
             const auto second = plain.tokenize_text("total = price * count - discount\nprint(total)\n");
             for (int i = 0; i < 3; ++i) {
@@ -583,15 +588,40 @@ void draft_rows(const char* path) {
                 forks.push_back(std::move(t));
             }
         }
+        if (kv != KvCacheStorage::Int8Group64) { continue; }
+        // The same copies without MTP, whose options kept neither the tree's size nor its paths (RX-1450). The Engine above is gone
+        // first: a stopped one still holds the experts.
+        options.speculative = {};
+        options.speculative.backend = SpeculativeBackend::None;
+        options.speculative.ngram_draft_tokens = 7;
+        options.speculative.ngram_tree_nodes = 16;
+        options.speculative.ngram_min_match = 4;
+        Engine undrafted = infernix::test::start_engine(options);
+        std::uint64_t rounds = 0, won = 0;
+        for (const auto& t : forks) {
+            const auto got = undrafted.generate(undrafted.prepare_tokens(t.input), t.request);
+            check(equals(t, got), "a copy tree's reply without MTP differs from plain decoding");
+            rounds += got.speculative.ngram_tree_rounds;
+            won += got.speculative.ngram_tree_side_rounds;
+        }
+        std::printf("trees without MTP, %d lanes: %llu rounds, %llu won by a side path\n", lanes, n(rounds), n(won));
+        check(rounds, "no copy tree was verified without MTP");
+    }
+    for (std::size_t c = 0; c < kTrees.size(); ++c) {
+        const auto [kv, lanes] = kTrees[c];
+        const std::vector<Trial>& forks = plain_replies[c];
+        options.kv_cache = kv;
+        options.max_concurrency = lanes;
+        options.use_cuda_graph = lanes == 1;
+        options.speculative = {};
         options.speculative.ngram_draft_tokens = 7;
         options.speculative.ngram_tree_nodes = 16;
         options.speculative.ngram_min_match = 4;
         options.speculative.backend = SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 3;
         options.speculative.draft_tree_nodes.fill(8);
-        const auto n = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
         {
-            Engine engine(options);
+            Engine engine = infernix::test::start_engine(options);
             SpeculativeStats sum;
             for (const auto& t : forks) {
                 const auto got = engine.generate(engine.prepare_tokens(t.input), t.request);
@@ -611,24 +641,6 @@ void draft_rows(const char* path) {
             check(sum.tree_side_rounds + sum.ngram_tree_side_rounds, "no side path ever won");
             check(!engine.runtime_stats().device_main_kv_occupied_pages, "tree rounds leaked pages");
         }
-        if (kv != KvCacheStorage::Int8Group64) { continue; }
-        // The same copies without MTP, whose options kept neither the tree's size nor its paths (RX-1450). The Engine above is gone
-        // first: a stopped one still holds the experts.
-        options.speculative = {};
-        options.speculative.backend = SpeculativeBackend::None;
-        options.speculative.ngram_draft_tokens = 7;
-        options.speculative.ngram_tree_nodes = 16;
-        options.speculative.ngram_min_match = 4;
-        Engine undrafted(options);
-        std::uint64_t rounds = 0, won = 0;
-        for (const auto& t : forks) {
-            const auto got = undrafted.generate(undrafted.prepare_tokens(t.input), t.request);
-            check(equals(t, got), "a copy tree's reply without MTP differs from plain decoding");
-            rounds += got.speculative.ngram_tree_rounds;
-            won += got.speculative.ngram_tree_side_rounds;
-        }
-        std::printf("trees without MTP, %d lanes: %llu rounds, %llu won by a side path\n", lanes, n(rounds), n(won));
-        check(rounds, "no copy tree was verified without MTP");
     }
     models::mistral5::testing::set_always_trees(false);
     std::puts("PASS trees of copies and MTP drafts");
@@ -647,7 +659,7 @@ void draft_rows(const char* path) {
         grouped.fast_path_candidates = {FastPath::PrefillGroups};
         grouped.speculative.backend = SpeculativeBackend::Mtp;
         grouped.speculative.draft_tokens = 3;
-        Engine engine(grouped);
+        Engine engine = infernix::test::start_engine(grouped);
         const auto words = engine.tokenize_text("Paris is the capital of France. The capital of Italy is Rome. ");
         std::vector<std::vector<TokenId>> prompts;
         for (const int n : {9, 1, 40, 23}) {
@@ -936,7 +948,7 @@ void sampled_trial(const char* path) {
     }
 }
 
-void test(const char* path, bool indexed_test) {
+void chains(const char* path, bool indexed_test) {
     EngineOptions opts;
     opts.artifact_path = path;
     opts.max_context = 128;
@@ -1169,7 +1181,7 @@ int main(int argc, char** argv) {
             target_trial(path, Mistral5Weights::Exact);
             return 0;
         }
-        test(path, indexed);
+        chains(path, indexed);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
