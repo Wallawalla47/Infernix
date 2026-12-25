@@ -20,6 +20,7 @@ add_library(infernix_launcher STATIC
   launch_plan.cpp
   launch_script.cpp
   launcher.cpp
+  listener.cpp
   load_advice.cpp
   log_buffer.cpp
   management_routes.cpp

@@ -10,6 +10,7 @@
 #include "launcher/process.h"
 #include "launcher/proxy.h"
 #include "launcher/route_support.h"
+#include "serve/listener_socket.h"
 
 #include <algorithm>
 #include <cctype>
@@ -367,12 +368,41 @@ bool Launcher::bind(std::string& error) {
     bound_port_             = options_.port.value_or(settings.port);
     applied_cors_           = settings.cors;
     applied_remote_admin_   = settings.allow_remote_admin;
-    if (!server_.bind_to_port(bound_host_, bound_port_)) {
-        error = "cannot listen on " + bound_host_ + ":" + std::to_string(bound_port_) +
+    server_.set_socket_options(serve::configure_http_server_socket);
+    // An address this computer does not have (a router gave it another one, the network is not up yet, a typing error)
+    // does not keep the launcher from starting: it listens on 127.0.0.1, and the page where the address is set works.
+    const bool missing = !(options_.address_available ? options_.address_available(bound_host_)
+                                                      : address_of_this_computer(bound_host_));
+    const std::string host = missing ? "127.0.0.1" : bound_host_;
+    if (!server_.bind_to_port(host, bound_port_)) {
+        error = "cannot listen on " + host + ":" + std::to_string(bound_port_) +
                 " (another program, such as LM Studio, may use it; choose another with --port)";
         return false;
     }
+    address_missing_ = missing;
     return true;
+}
+
+void Launcher::watch_address() {
+    bool reported = false;
+    std::unique_lock lock(address_mutex_);
+    while (!address_cv_.wait_for(lock, options_.address_retry, [this] { return stopping_.load(); })) {
+        const bool here = options_.address_available ? options_.address_available(bound_host_)
+                                                     : address_of_this_computer(bound_host_);
+        if (!here) { continue; }
+        if (server_.add_address(bound_host_, bound_port_, serve::configure_http_server_socket)) {
+            address_missing_ = false;
+            event("info", "launcher", "listening on " + bound_host_ + ":" + std::to_string(bound_port_) + " as well now");
+            publish("hello", state_json());
+            return;
+        }
+        if (!reported) {
+            reported = true;
+            event("warn", "launcher",
+                  "cannot listen on " + bound_host_ + ":" + std::to_string(bound_port_) +
+                      " (another program may use it); trying again");
+        }
+    }
 }
 
 bool Launcher::restart_needed(const Settings& desired) const {
@@ -384,15 +414,24 @@ bool Launcher::restart_needed(const Settings& desired) const {
 std::string Launcher::event_log_file() const { return path_utf8(event_log_.events_file()); }
 
 std::string Launcher::ui_url() const {
-    const std::string host = bound_host_ == "0.0.0.0" || bound_host_ == "::" || bound_host_.empty() ? "127.0.0.1" : bound_host_;
+    const std::string host = address_missing_ || bound_host_ == "0.0.0.0" || bound_host_ == "::" || bound_host_.empty()
+                                 ? "127.0.0.1"
+                                 : bound_host_;
     return "http://" + (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" + std::to_string(bound_port_);
 }
 
 bool Launcher::serve() {
     const Settings settings = store_.settings();
     event("info", "launcher",
-          "infernix-launcher " + options_.version + " started on " + bound_host_ + ":" + std::to_string(bound_port_) +
-              " (settings " + path_utf8(store_.memory_file()) + ")");
+          "infernix-launcher " + options_.version + " started on " + (address_missing_ ? "127.0.0.1" : bound_host_) +
+              ":" + std::to_string(bound_port_) + " (settings " + path_utf8(store_.memory_file()) + ")");
+    if (address_missing_) {
+        event("warn", "launcher",
+              "this computer has no address " + bound_host_ + ": listening on 127.0.0.1 only, and on " + bound_host_ +
+                  " as well once it has it");
+        std::lock_guard lock(address_mutex_);
+        if (!stopping_) { address_watch_ = std::thread([this] { watch_address(); }); }
+    }
     if (!is_loopback(bound_host_) && settings.api_keys.empty()) {
         event("warn", "launcher",
               settings.allow_remote_admin
@@ -459,11 +498,21 @@ void Launcher::stop() {
     store_.update_settings([](Settings&) {});
     events_.close_all();
     model_events_.close_all();
+    {
+        std::lock_guard lock(address_mutex_); // the watch sees stopping_, or has added the address
+    }
+    address_cv_.notify_all();
+    if (address_watch_.joinable()) { address_watch_.join(); }
     server_.stop();
+    server_.stop_added();
     // A model still loading is abandoned (and stopped by the router's thread) instead of awaited.
     if (supervisor_) { supervisor_->shutdown(); }
     if (router_) { router_->shutdown(); }
     if (supervisor_) { supervisor_->stop(std::chrono::seconds(store_.settings().stop_timeout_s)); }
+    // Nothing more comes for the clients now. A connection still open is one whose client does not read its answer or
+    // sends its request in drips; the listener's workers, and an update that waits for this process, do not wait for it.
+    server_.end_connections(kStopGrace);
+    server_.join_added();
     if (downloads_) { downloads_->shutdown(); }
     if (model_updates_) { model_updates_->shutdown(); }
     if (infernix_update_) { infernix_update_->shutdown(); }
@@ -586,7 +635,7 @@ Json Launcher::state_json() const {
             {"memory_file", path_utf8(store_.memory_file())},
             {"logs", log_paths_json()},
             {"endpoints", {{"openai", base + "/v1"}, {"anthropic", base}}},
-            {"listen", {{"host", bound_host_}, {"port", bound_port_}}},
+            {"listen", {{"host", bound_host_}, {"port", bound_port_}, {"address_missing", address_missing_.load()}}},
             {"restart_required", restart_required_.load()},
             {"settings", settings_to_json(settings)},
             {"instance", instance_json()},
@@ -2094,5 +2143,13 @@ void Launcher::register_routes() {
     }
 }
 
+
+bool Launcher::keeps_prefix_cache() const {
+    if (!supervisor_) { return false; }
+    const InstanceSnapshot snapshot = supervisor_->snapshot();
+    // An attached server is not stopped with the launcher.
+    return !snapshot.attached && snapshot.state != InstanceState::Idle && snapshot.state != InstanceState::Failed &&
+           std::find(snapshot.argv.begin(), snapshot.argv.end(), "--prefix-cache-file") != snapshot.argv.end();
+}
 
 } // namespace infernix::launcher

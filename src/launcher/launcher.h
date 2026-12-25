@@ -12,6 +12,7 @@
 #include "launcher/downloads.h"
 #include "launcher/event_log.h"
 #include "launcher/events.h"
+#include "launcher/listener.h"
 #include "launcher/log_buffer.h"
 #include "launcher/proxy.h"
 #include "launcher/router.h"
@@ -61,6 +62,10 @@ struct LauncherOptions {
     std::string version;
     // The command-line arguments, for starting again after an update (restart_arguments).
     std::vector<std::string> restart_args;
+    // Whether the listen address is one of this computer's (empty: a socket is bound to it), and how often it is asked
+    // again while it is not. For tests, which have no address that comes and goes.
+    std::function<bool(const std::string& host)> address_available;
+    std::chrono::milliseconds address_retry = std::chrono::minutes(1);
 };
 
 // The /v1/models list body for one page of model entries: OpenAI's `object` and `data`, Anthropic's
@@ -87,6 +92,8 @@ public:
 
     [[nodiscard]] std::string ui_url() const;
     [[nodiscard]] std::string event_log_file() const;
+    // Whether the loaded model saves its prefix cache when it is stopped, which can take a while. Any thread.
+    [[nodiscard]] bool keeps_prefix_cache() const;
 
 private:
     struct ProxyRecord {
@@ -416,8 +423,13 @@ private:
     std::thread install_stopper_; // POST /infernix/install: stops the server after the answer went out
     std::thread log_flusher_;
     std::thread console_writer_;
-    httplib::Server server_;
-    std::string bound_host_;
+    Listener server_;
+    std::string bound_host_; // the listen address asked for, which the server has unless address_missing_
+    // The listen address is not one of this computer's (yet): the server is on 127.0.0.1, and address_watch_ waits.
+    std::atomic<bool> address_missing_{false};
+    std::mutex address_mutex_;
+    std::condition_variable address_cv_;
+    std::thread address_watch_;
     int bound_port_ = 0;
     // The settings the listener runs with (bind): a save differing from them asks for a restart. Remote management
     // (remote_admin_open) closes with the save that turns it off and then stays closed until the next start.

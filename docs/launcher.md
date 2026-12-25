@@ -38,10 +38,15 @@ The console prints the addresses and the browser opens the web UI:
 | `--ui-dir DIR` | serve the web UI from a folder (web UI development) |
 
 Ctrl+C stops the loaded model in order, so it saves its prefix cache and expert-cache state, pauses
-running downloads and exits. Closing the console window, signing out or shutting Windows down does
-the same, but Windows ends the launcher and the model about 5 seconds after it: a save not finished
-by then leaves the previous prefix-cache file in place (the launcher saves its own settings and usage
-first). Only the launcher's own events and server
+running downloads and exits. Closing the console window, signing out and shutting Windows down do the
+same, and on Linux so does closing the terminal (SIGHUP), unless the launcher was started to outlive it
+(`nohup`). Windows ends the launcher and the model about 5 seconds after a console window is closed: a
+save not finished by then leaves the previous prefix-cache file in place (the launcher saves its own
+settings and usage first). At a sign-out or shutdown the launcher is asked before the server, stops it,
+and while a prefix cache is saved tells Windows why to wait; Windows may still end a program that shows
+no window after about 5 seconds, or offer to shut down anyway. A connection that is still open two
+seconds after the model has stopped (a client that does not read its answer) is closed, so it holds up
+neither the exit nor an update. Only the launcher's own events and server
 errors appear in its console; the web UI shows the server's full log. A console that holds its
 output (a QuickEdit selection) or a slow log folder never holds up the server: the launcher keeps
 reading its output and writes the console and `serve-logs/` from threads of their own. On Windows
@@ -684,7 +689,9 @@ treat it as a generic OpenAI-compatible server.
 1. On the launcher computer, create an **Admin** key under **Settings → API keys** and keep it
    for sign-in. Creating the first key also means coding tools must start sending a key.
 2. Under **Settings → Launcher server**, set **Listen address** to the computer's LAN IP or
-   `0.0.0.0` (all IPv4 interfaces). Turn on **Manage from other computers** and restart the launcher.
+   `0.0.0.0` (all IPv4 interfaces). When the computer does not have the saved address (the router gave it
+   another one, the network is not up yet, a typing error), the launcher listens on `127.0.0.1`, says so in
+   its log and on the page, and tries the address again every minute. Turn on **Manage from other computers** and restart the launcher.
    Command-line `--host` and `--port` override saved values. Leave management off for API-only access.
 3. From a device on the same network, open the computer's LAN IP and port in a browser,
    for example `http://192.168.1.20:1234`, and sign in with the Admin key. Use the actual IP even
@@ -865,7 +872,7 @@ can be written.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Host, port | `127.0.0.1`, `1234` | listen address (applies after a restart) |
+| Host, port | `127.0.0.1`, `1234` | listen address (applies after a restart); the port is the launcher's alone, and an address the computer does not have falls back to `127.0.0.1` until it has it |
 | API keys | none | named keys; with any, `/v1` needs one ([API keys](#api-keys-and-remote-access)) |
 | Manage from other computers | off | the web UI from other computers; an Admin key once any key exists (turning it on applies after a restart, turning it off at once) |
 | CORS | on | browser access headers on every answer: any origin, and `infernix-serve`'s request headers (`Authorization` named, which a wildcard does not cover), `api-key` and the rest; an [attached server](#attach-to-a-running-server)'s own are not passed on. With no API key, pages of other sites can then use the models and switch the loaded one; off, they are refused ([API keys](#api-keys-and-remote-access)) (applies after a restart) |

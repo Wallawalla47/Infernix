@@ -1129,6 +1129,169 @@ void test_the_log_folder_is_a_folder() {
     check(again.post("/launcher/api/logs/open", Json::object()).status == 502, "a file is not opened as the log folder");
 }
 
+// IC-D298: the launcher's port is its own, and free again as soon as it stops.
+void test_the_port_is_the_launchers_own() {
+    const fs::path data = fresh_dir("infernix-launcher-service-port");
+    const fs::path other = fresh_dir("infernix-launcher-service-port-other");
+    int port = 0;
+    const auto second = [&](const fs::path& dir) {
+        LauncherOptions options;
+        options.data_dir         = dir;
+        options.host             = "127.0.0.1";
+        options.port             = port;
+        options.serve_executable = dir / "no-infernix-serve";
+        options.open_browser     = false;
+        options.version          = "test";
+        Launcher launcher(options);
+        std::string error;
+        const bool bound = launcher.bind(error);
+        launcher.stop();
+        return bound;
+    };
+    Service first(data, Json::object());
+    port = first.port();
+    check(!second(other), "IC-D298: a second launcher does not share the port");
+    auto kept = first.client(); // a connection still open while the launcher stops, as at an update's restart
+    kept.set_keep_alive(true);
+    check(static_cast<bool>(kept.Get("/health")), "answered");
+    first.stop();
+    check(second(other), "...and takes it at once when the first has stopped");
+}
+
+// IC-D293: a stop waits for no client that sends its request in drips or does not read its answer.
+void test_a_stop_waits_for_no_client() {
+    const fs::path data = fresh_dir("infernix-launcher-service-stop");
+    for (const bool reading : {false, true}) {
+        StandIn server;
+        Service service(data, Json::object());
+        const std::string host = "Host: 127.0.0.1:" + std::to_string(service.port()) + "\r\n";
+        if (reading) { check(attach(service, server), "attached"); }
+        Wire wire("127.0.0.1", service.port(), 4096);
+        if (reading) {
+            const std::string body = R"({"model":"outside-model","stream":true,"big":true,"messages":[]})";
+            wire.send_text("POST /v1/chat/completions HTTP/1.1\r\n" + host + "Content-Type: application/json\r\n" +
+                           "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body); // and never read
+        } else {
+            wire.send_text("POST /v1/chat/completions HTTP/1.1\r\n" + host +
+                           "Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{");
+        }
+        std::this_thread::sleep_for(500ms);
+        std::atomic<bool> stopped{false};
+        const auto began = std::chrono::steady_clock::now();
+        std::thread stopper([&] {
+            service.stop();
+            stopped = true;
+        });
+        const bool in_time = wait_until([&] { return stopped.load(); }, 10s);
+        check(in_time, std::string("IC-D293: a stop does not wait for a client that ") +
+                           (reading ? "does not read its answer" : "has sent half its request"));
+        wire.close(); // the old code ends here instead of after its ten minutes
+        stopper.join();
+        check(std::chrono::steady_clock::now() - began >= 1s || !in_time, "it gave the connection its grace first");
+    }
+}
+
+// IC-D197: a listen address this computer does not have keeps the launcher neither from starting nor from being
+// reached, and is added once the computer has it.
+void test_a_missing_address_is_served_on_loopback() {
+    {
+        // A documentation address (RFC 5737), which no computer has.
+        const fs::path data = fresh_dir("infernix-launcher-service-no-address");
+        Service service(data, Json::object(), {}, [](LauncherOptions& options) { options.host = "192.0.2.1"; });
+        const Json state = service.get("/launcher/api/state").body;
+        check(state["listen"]["address_missing"] == true && state["listen"]["host"] == "192.0.2.1" &&
+                  state["restart_required"] == false,
+              "IC-D197: the launcher serves on 127.0.0.1 and says that the address is missing");
+        check(state["endpoints"]["anthropic"] == "http://127.0.0.1:" + std::to_string(service.port()),
+              "...and gives the address that works");
+        const Json events = service.get("/launcher/api/eventlog").body;
+        check(events.dump().find("no address 192.0.2.1") != std::string::npos, "...in the log too");
+    }
+    const fs::path data = fresh_dir("infernix-launcher-service-late-address");
+    const auto here     = std::make_shared<std::atomic<bool>>(false);
+    Service service(data, Json::object(), {}, [&](LauncherOptions& options) {
+        options.host              = "127.0.0.2"; // every computer has it; the test says when
+        options.address_available = [here](const std::string&) { return here->load(); };
+        options.address_retry     = 50ms;
+    });
+    const auto reaches = [&](const char* address) {
+        Wire wire(address, service.port());
+        if (!wire.connected()) { return false; }
+        wire.send_text("GET /health HTTP/1.1\r\nHost: " + std::string(address) + "\r\n\r\n");
+        return wire.status() == 200;
+    };
+    std::this_thread::sleep_for(200ms);
+    check(!reaches("127.0.0.2") && reaches("127.0.0.1"), "until the address is there, only loopback");
+    *here = true;
+    check(wait_until([&] { return reaches("127.0.0.2"); }), "IC-D197: the address is tried again and served");
+    check(reaches("127.0.0.1") && service.get("/launcher/api/state").body["listen"]["address_missing"] == false,
+          "...beside 127.0.0.1, and the page is told");
+    {
+        // What runs on the added address ends with the launcher too, a half-sent request included.
+        Wire wire("127.0.0.2", service.port());
+        wire.send_text("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.2\r\nContent-Length: 1000\r\n\r\n{");
+        std::this_thread::sleep_for(300ms);
+        const auto began = std::chrono::steady_clock::now();
+        service.stop();
+        check(std::chrono::steady_clock::now() - began < 10s, "the stop does not wait for it");
+    }
+}
+
+// IC-D198: the launcher listening on a LAN address alone, with remote management off, answers the computer it runs on;
+// no other page reaches it by that address either (IC-D299: over plain HTTP to such an address a browser sends no
+// Sec-Fetch-Site). Listening beyond loopback makes Windows ask about the firewall, so it runs only on request:
+// INFERNIX_TEST_LAN=1.
+void test_the_lan_address_is_this_computer() {
+    const char* const wanted = std::getenv("INFERNIX_TEST_LAN");
+    if (wanted == nullptr || std::string_view(wanted) != "1") {
+        std::cout << "skipped: the LAN address (set INFERNIX_TEST_LAN=1)\n";
+        return;
+    }
+    std::string address;
+    {
+        char name[256] = {};
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        addrinfo* found = nullptr;
+        if (gethostname(name, sizeof(name) - 1) == 0 && getaddrinfo(name, nullptr, &hints, &found) == 0) {
+            for (const addrinfo* at = found; at != nullptr && address.empty(); at = at->ai_next) {
+                char text[64] = {};
+                inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in*>(at->ai_addr)->sin_addr, text, sizeof(text));
+                if (!std::string_view(text).starts_with("127.")) { address = text; }
+            }
+            freeaddrinfo(found);
+        }
+    }
+    if (address.empty()) {
+        std::cout << "skipped: this computer has no address beyond loopback\n";
+        return;
+    }
+    const fs::path data = fresh_dir("infernix-launcher-service-lan");
+    LauncherOptions options;
+    options.data_dir         = data;
+    options.host             = address;
+    options.port             = free_port();
+    options.serve_executable = data / "no-infernix-serve";
+    options.open_browser     = false;
+    options.version          = "test";
+    Launcher launcher(options);
+    std::string error;
+    check(launcher.bind(error), "the LAN address is bound: " + error);
+    std::thread thread([&] { (void)launcher.serve(); });
+    httplib::Client http(address, *options.port);
+    check(wait_until([&] { return static_cast<bool>(http.Get("/health")); }), "it answers");
+    const auto state = http.Get("/launcher/api/state");
+    check(state && state->status == 200, "IC-D198: this computer manages the launcher by its own LAN address");
+    const auto folder = http.Get("/launcher/api/fs?path=.");
+    check(folder && folder->status == 404, "IC-D299: an image of another page opens no folder there");
+    for (const char* origin : {"http://evil.example", "null"}) {
+        const auto posted = http.Post("/launcher/api/fs", {{"Origin", origin}}, "{}", "text/plain");
+        check(posted && posted->status == 403, "IC-D299: nor does its POST");
+    }
+    launcher.stop();
+    thread.join();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1162,6 +1325,10 @@ int main(int argc, char** argv) {
         {"key before body", test_the_key_is_checked_before_the_body},
         {"other pages and v1", test_other_pages_use_no_model_without_a_key},
         {"log folder", test_the_log_folder_is_a_folder},
+        {"one port", test_the_port_is_the_launchers_own},
+        {"stop", test_a_stop_waits_for_no_client},
+        {"missing address", test_a_missing_address_is_served_on_loopback},
+        {"LAN address", test_the_lan_address_is_this_computer},
     };
     for (const auto& [name, test] : tests) {
         try {
