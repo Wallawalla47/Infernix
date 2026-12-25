@@ -5,6 +5,9 @@ measured with llama.cpp's KL-divergence statistics on WikiText-2. The [README](.
 summarises the results; this page gives them in full with their intervals, defines each statistic,
 records every engine's version and settings, and describes how to repeat the measurement.
 
+Qwen4-35B-A3B has a newer test against the model maker's own release, on more kinds of text ([below](#qwen4-35b-a3b)); the rest of this page describes
+the earlier ones.
+
 Measured 2026-11-27/28 (Inkling 2 Mini 2026-11-29/30) on one RTX 5090 (32 GB, PCIe Gen5 x8), Core i9-13900K, 96 GB DDR5,
 Windows 11.
 NInfer and vLLM ran in WSL2 (Ubuntu) on the same machine; every other engine ran natively on Windows.
@@ -14,6 +17,78 @@ NInfer and vLLM ran in WSL2 (Ubuntu) on the same machine; every other engine ran
 Brackets are 95 % intervals: a bootstrap over chunks (10,000 resamples), or, for llama.cpp's rows,
 llama-perplexity's own ± (it gives no interval for the 99.9 % KLD). "× rounding" is the row's mean
 KLD divided by honest rounding's.
+
+### Qwen4-35B-A3B
+
+24 December 2026. Unlike the older sections below, the reference here is not Infernix: it is Qwen's own BF16 release computed by Hugging Face
+Transformers in FP32. An engine's distance therefore holds everything that separates it from the official model: the rounding of the
+weights, the precision of the activations, the 8-bit KV cache and its arithmetic. No engine's logits are rounded before scoring.
+
+**Text.** 283 passages of 512 tokens: 75 each of WikiText-2, chat (IFEval questions) and reasoning (MATH-500), and 58 of code (HumanEval+). The
+last three hold a question and an answer written by Qwen's FP8 release running in Infernix, in Qwen's own chat format, and only the tokens the model
+wrote count. Both paths score the second half of each passage. *Prompt path*: the passage is read in one pass. *Decode path*: its first half is the prompt, and
+the rest is forced one request at a time.
+
+Mean KL divergence from the reference, decode path, and the average prompt path:
+
+| | Prompts, mean | Replies, mean | WikiText | Chat | Code | Reasoning | Same top word |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| *8-bit weights* | | | | | | | |
+| Infernix FP8 | **0.024** | **0.024** | **0.030** | **0.054** | **0.006** | **0.005** | **95.8 %** |
+| Basalt 8-bit | 0.027¹ | 0.027 | 0.035 | 0.059 | 0.009 | **0.005** | 95.4 % |
+| SGLang FP8 | 0.039 | 0.040 | 0.048 | 0.087 | 0.013 | 0.011 | 94.4 % |
+| *4-bit weights* | | | | | | | |
+| Infernix non-Dense8 | **0.051** | **0.051** | **0.068** | **0.112** | **0.013** | **0.013** | **93.7 %** |
+| Infernix Dense8 | 0.055 | 0.053 | 0.070 | 0.114 | 0.014 | **0.013** | 93.6 % |
+| Basalt | 0.055¹ | 0.054 | 0.075 | 0.114 | 0.015 | **0.013** | 93.5 % |
+| vLLM | 0.082 | 0.083 | 0.112 | 0.175 | 0.022 | 0.022 | 92.0 % |
+| SGLang | 0.086 | 0.087 | 0.115 | 0.186 | 0.023 | 0.025 | 91.8 % |
+| NInfer | 0.092 | 0.089 | 0.114 | 0.190 | 0.026 | 0.025 | 91.6 % |
+
+¹ Basalt's prompt path gives scores at every 16th position only. The last column below compares every engine on those.
+
+| Prompts | WikiText | Chat | Code | Reasoning | Mean | On Basalt's positions |
+|---|---:|---:|---:|---:|---:|---:|
+| Infernix FP8 | 0.0312 | 0.0533 | 0.0060 | 0.0048 | 0.0238 | 0.0237 |
+| Basalt 8-bit ¹ | 0.0369 | 0.0538 | 0.0099 | 0.0065 | 0.0268 | 0.0268 |
+| SGLang FP8 | 0.0477 | 0.0865 | 0.0112 | 0.0100 | 0.0389 | 0.0377 |
+| Infernix non-Dense8 | 0.0671 | 0.1118 | 0.0139 | 0.0129 | 0.0514 | 0.0491 |
+| Basalt ¹ | 0.0768 | 0.1133 | 0.0168 | 0.0134 | 0.0550 | 0.0550 |
+| Infernix Dense8 | 0.0709 | 0.1194 | 0.0148 | 0.0138 | 0.0547 | 0.0552 |
+| vLLM | 0.1086 | 0.1769 | 0.0213 | 0.0225 | 0.0824 | 0.0815 |
+| SGLang | 0.1148 | 0.1825 | 0.0226 | 0.0259 | 0.0865 | 0.0829 |
+| NInfer | 0.1207 | 0.1951 | 0.0262 | 0.0265 | 0.0921 | 0.0879 |
+
+**Paired differences** (95 % intervals, resampling whole passages; negative = the first is closer). Mean of the four kinds:
+
+| | Prompts | Replies |
+|---|---:|---:|
+| Infernix Dense8 − Basalt NVFP4 | +0.0002 [−0.0050, +0.0051] | −0.0014 [−0.0027, −0.0001] |
+| Infernix non-Dense8 − Basalt NVFP4 | −0.0059 [−0.0103, −0.0017] | −0.0028 [−0.0042, −0.0014] |
+| Infernix FP8 − Basalt MXFP8 | −0.0030 [−0.0053, −0.0007] | −0.0030 [−0.0039, −0.0021] |
+| Infernix non-Dense8 − Infernix Dense8 | −0.0033 [−0.0042, −0.0023] | −0.0014 [−0.0023, −0.0005] |
+| Infernix Dense8 − vLLM | −0.0276 [−0.0305, −0.0250] | −0.0298 [−0.0321, −0.0276] |
+| Infernix Dense8 − SGLang NVFP4 | −0.0317 [−0.0345, −0.0292] | −0.0343 [−0.0369, −0.0319] |
+| Infernix Dense8 − NInfer | −0.0374 [−0.0402, −0.0347] | −0.0357 [−0.0386, −0.0331] |
+
+Dense8's small lead over Basalt in replies comes from WikiText alone (−0.0057 [−0.0086, −0.0031]); chat, code and reasoning are level.
+
+Infernix FP8 and Basalt MXFP8 differ in their weights as well as their arithmetic: Qwen's FP8 release keeps the dense layers in BF16, and Basalt's
+pack rounds nearly all of them to 8 bits. This test does not separate the two causes.
+
+**Longer prompts.** Basalt reads prompts of 1,024 tokens and more with 4-bit activations, which 512-token passages do not reach. On 24 WikiText passages of 4,096
+tokens, at the positions Basalt scores: Infernix FP8 0.0186, non-Dense8 0.0440, Dense8 0.0496, Basalt NVFP4 0.0613.
+Dense8 − Basalt is −0.0117 [−0.0160, −0.0074]: 19 % closer. Chat, code and reasoning, and the other engines, were not measured at this length.
+
+**What the weights allow.** NVIDIA's weights computed without rounding (`--lossless`) are at 0.0540 on prompts, so Dense8 (0.0547) and non-Dense8 (0.0514) are
+limited by the 4-bit weights, not by the engine; on the long prompts Dense8 is 6 % further than that (0.0495 against 0.0467 at every position).
+Dense8's `--a16-activations` reads 0.0519 and 0.0465.
+
+**Limits.**
+- In the decode path Infernix and NInfer draft as in the speed tests, and Basalt computes 4 tokens at a time as when it checks drafts. vLLM and SGLang
+  were scored one token at a time, though they draft in the speed tests.
+- SGLang does not give the same scores twice: two runs over the same four passages read 0.0620 and 0.0602.
+- The chat, code and reasoning texts come from one of the scored models (Qwen's FP8, in Infernix). Their replies favour that model's wording, if anyone's.
 
 ### Qwen3.8-27B NVFP4
 
