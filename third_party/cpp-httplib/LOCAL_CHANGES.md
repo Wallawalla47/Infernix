@@ -1,6 +1,16 @@
 # Local changes to cpp-httplib 0.54.1
 
-`httplib.h` is upstream 0.54.1 with two changes. Re-apply them when upgrading.
+`httplib.h` is upstream 0.54.1 with four changes. Re-apply them when upgrading.
+
+- **A stop ends the connections** (`Server::end_connections`, `Server::set_stop_grace`, members
+  `connections_`, `connections_mutex_`, `connections_ended_`, `stop_grace_`): `process_and_close_socket` records
+  the socket while it serves it and forgets it before closing it; `end_connections` waits up to the grace for the
+  list to empty and then shuts down what is left (on Windows closes it, since Winsock's shutdown wakes no wait), which returns a worker that waits for a client that does not read
+  or sends its body in drips. Without it a stop waits for each such worker's own read or write limit, or without
+  limit. `infernix-serve` sets a stop grace of 2 s, which `listen_internal` applies when it stops accepting;
+  `infernix-launcher` calls `end_connections` itself, after it has stopped the model.
+- **`process_and_close_socket` is protected** (upstream: private), so the launcher's second listener
+  (`launcher/listener.h`) serves its connections as the first does.
 
 - **Keep-alive buffer** (`Server::set_keep_alive_timeout_buffer`, member `keep_alive_timeout_buffer_sec_`): an idle
   connection stays open that many seconds past the `Keep-Alive: timeout=` value the server advertises. The header

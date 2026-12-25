@@ -565,6 +565,9 @@ void HttpServer::register_routes() {
     // A response write waits up to kWriteTimeoutSec (60 s) for a client that stops reading (cpp-httplib's own default
     // is 5 s).
     server_.set_write_timeout(static_cast<time_t>(kWriteTimeoutSec));
+    // A stop does not wait for a client that no longer reads its answer, or sends its request in drips: a connection
+    // still open two seconds after the listener stopped is shut down.
+    server_.set_stop_grace(std::chrono::seconds(2));
     server_.set_error_handler([this](const httplib::Request& request, httplib::Response& response) {
         return handle_unrendered_http_error(options_, request, response);
     });

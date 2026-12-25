@@ -14,6 +14,12 @@ namespace {
 
 using namespace infernix::serve;
 
+#ifdef MSG_NOSIGNAL
+constexpr int kNoSignal = MSG_NOSIGNAL; // a send to a closed connection fails instead of raising SIGPIPE
+#else
+constexpr int kNoSignal = 0;
+#endif
+
 class StopBackend final : public test::LoopbackBackend {
 public:
     StopBackend() : LoopbackBackend("stop-test-model") {}
@@ -98,6 +104,42 @@ int listen_failure() {
     return check(!server->listen(), "a server that never bound reported a successful listen");
 }
 
+// IC-D293: a client that sends its body in drips, one byte within each read limit, does not hold up the stop: its
+// connection is shut down two seconds after the listener stopped.
+int stop_with_a_dripping_client() {
+    StopBackend backend;
+    int port = 0;
+    const auto server = bound_server(backend, port);
+    std::thread listener([&] { (void)server->listen(); });
+    const socket_t client = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port   = htons(static_cast<std::uint16_t>(port));
+    inet_pton(AF_INET, "127.0.0.1", &to.sin_addr);
+    int failures = check(connect(client, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == 0, "the client connects");
+    const std::string head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                             "Content-Length: 1000\r\n\r\n";
+    (void)::send(client, head.data(), static_cast<int>(head.size()), 0);
+    std::atomic<bool> done{false};
+    std::thread drip([&] {
+        // For 20 s at most: the old code returns once the drips end.
+        for (int i = 0; i < 40 && !done; ++i) {
+            (void)::send(client, " ", 1, kNoSignal);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const auto began = std::chrono::steady_clock::now();
+    server->stop();
+    listener.join();
+    const auto took = std::chrono::steady_clock::now() - began;
+    done = true;
+    drip.join();
+    httplib::detail::close_socket(client);
+    failures += check(took < std::chrono::seconds(8), "the stop waited for a client that sends its body in drips");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -106,6 +148,7 @@ int main() {
         failures += stop_before_listen();
         failures += stop_while_listening();
         failures += listen_failure();
+        failures += stop_with_a_dripping_client();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;
