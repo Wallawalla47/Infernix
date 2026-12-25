@@ -24,8 +24,16 @@ bool Listener::add_address(const std::string& host, int port, const httplib::Soc
 void Listener::accept_added() {
     while (!added_stopping_.load()) {
         if (httplib::detail::select_read(added_, 0, 100000) <= 0) { continue; }
-        const socket_t socket = accept(added_, nullptr, nullptr);
-        if (socket == INVALID_SOCKET) { continue; }
+        // As the first listener accepts: infernix-serve, which the launcher starts, inherits no client's socket.
+#ifdef _WIN32
+        const socket_t socket = WSAAccept(added_, nullptr, nullptr, nullptr, 0);
+#else
+        const socket_t socket = accept4(added_, nullptr, nullptr, SOCK_CLOEXEC);
+#endif
+        if (socket == INVALID_SOCKET) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100)); // out of descriptors, say
+            continue;
+        }
         httplib::detail::set_socket_opt_time(socket, SOL_SOCKET, SO_RCVTIMEO, read_timeout_sec_, read_timeout_usec_);
         httplib::detail::set_socket_opt_time(socket, SOL_SOCKET, SO_SNDTIMEO, write_timeout_sec_, write_timeout_usec_);
         httplib::set_socket_opt(socket, IPPROTO_TCP, TCP_NODELAY, 1);

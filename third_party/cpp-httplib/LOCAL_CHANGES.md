@@ -7,8 +7,12 @@
   the socket while it serves it and forgets it before closing it; `end_connections` waits up to the grace for the
   list to empty and then shuts down what is left (on Windows closes it, since Winsock's shutdown wakes no wait), which returns a worker that waits for a client that does not read
   or sends its body in drips. Without it a stop waits for each such worker's own read or write limit, or without
-  limit. `infernix-serve` sets a stop grace of 2 s, which `listen_internal` applies when it stops accepting;
-  `infernix-launcher` calls `end_connections` itself, after it has stopped the model.
+  limit. `infernix-serve` sets a stop grace of 2 s: when `listen_internal` stops accepting, a connection that has
+  waited that long for its client (request not read, or socket not writable) is ended
+  (`end_waiting_connections`, `set_answering`); one being answered is waited for, as long as that takes.
+  `infernix-launcher` calls `end_connections` itself, after it has stopped the model, which ends all that are left.
+  On Windows a socket is closed under its worker: a descriptor handed out again in the microseconds before the
+  worker sees the error would be read by it.
 - **`process_and_close_socket` is protected** (upstream: private), so the launcher's second listener
   (`launcher/listener.h`) serves its connections as the first does.
 

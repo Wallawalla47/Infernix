@@ -173,8 +173,9 @@ disappears and serving continues. Ctrl+Break, closing the console window, signin
 ignored (`nohup`).
 
 Stopping refuses new connections, and every running and queued request ends with an HTTP 503
-`service_unavailable` error, or an error event on a stream that has already started. A connection still open two
-seconds later (a client that does not read its answer, or sends its request in drips) is closed. The Engine
+`service_unavailable` error, or an error event on a stream that has already started. A client that does not
+read its answer, or has not sent its whole request, is given two seconds and then disconnected; requests
+being answered are waited for. The Engine
 then saves the prefix cache when `--prefix-cache-file` is set, while the bottom line shows
 `Closing: saving the prefix cache | Press Ctrl+C again to exit without saving`. The `server stopped`
 line marks the end of HTTP serving. The Engine can still be finishing the save and releasing GPU
