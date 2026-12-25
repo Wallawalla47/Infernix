@@ -56,7 +56,7 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
     Json commands            = Json::array();
     const EnvLookup inherited = [](const std::string& name) { return environment_variable(name); };
     for (ScriptCommand& command : parse_launch_script(text, script_shell(text, file_name), takes,
-                                                      path_utf8(serve_executable().filename()), inherited)) {
+                                                      path_utf8(serve_executable().filename()), inherited, file_name.empty())) {
         std::vector<std::string> warnings;
         split_equals_forms(command.args, takes);
         const std::optional<std::string> alias = flag_value(command.args, "--model-id");
@@ -75,6 +75,10 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
         if (!command.inherited.empty()) {
             warnings.push_back(joined(command.inherited) + ": the script adds to the value of the computer's own variable; the "
                                "configuration keeps the whole value as it is now");
+        }
+        if (!command.unset.empty()) {
+            warnings.push_back(joined(command.unset) + ": set nowhere in the script or on this computer (the import does not "
+                               "read an if or for line), so empty here, as when the script runs without them");
         }
         // The script's relative paths start at the folder it changed to; the launcher starts the server in its data folder.
         const auto rebase = [&](std::string& path) {

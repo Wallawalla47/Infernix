@@ -376,7 +376,9 @@ its name and model id.
 (pasted, dropped or chosen): its `set`/`export` variables become the environment and the options after the
 artifact become the launch parameters (the ones the launcher sets itself are dropped, and options
 this `infernix-serve` lacks are named), and its `--model-id` the model id. A variable the script takes from the
-computer (`set PATH=%PATH%;C:\tools`, `$LD_LIBRARY_PATH`) is kept with the value it has now. Relative paths start at the
+computer (`set PATH=%PATH%;C:\tools`, `$LD_LIBRARY_PATH`) is kept with the value it has now; one set nowhere is empty,
+as when the script runs, and is named in a warning (`${NAME:-word}` gives its word), while a single pasted cmd command
+keeps such a `%NAME%` as typed. Relative paths start at the
 folder the script changes to (`cd`, `pushd`); where that is the script's own folder, which the launcher does not know,
 the paths to complete are named. The script's own arguments (`%*`, `"$@"`) are dropped, as are the options of a
 `--config` file, each with a warning. A bare `--tolerant-tool-calls` (NInfer's

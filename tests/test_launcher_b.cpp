@@ -220,8 +220,28 @@ void test_script_surroundings() {
     ScriptCommand sh = one("export LD_LIBRARY_PATH=/opt/cuda/lib64:$LD_LIBRARY_PATH\nexport B=2\ninfernix-serve m.ninfer\n", ScriptShell::Sh);
     check(env_value(sh, "LD_LIBRARY_PATH") == "/opt/cuda/lib64:/usr/lib" && sh.inherited == std::vector<std::string>{"LD_LIBRARY_PATH"},
           "...and a shell script's");
-    check(env_value(one("export X=$NOT_SET\ninfernix-serve m.ninfer\n", ScriptShell::Sh), "X") == "$NOT_SET",
-          "a variable set nowhere stays as written");
+    // IC-D242: in a script a variable set nowhere is nothing, as the shell that runs it has it, and is named.
+    sh = one("export X=$NOT_SET\ninfernix-serve m.ninfer $EXTRA\n", ScriptShell::Sh);
+    check(env_value(sh, "X") == "" && sh.args.empty() && sh.unset == std::vector<std::string>({"EXTRA", "NOT_SET"}),
+          "IC-D242: an unset shell variable is empty, and no argument where it stood unquoted");
+    sh = one("unset CTX\ninfernix-serve m.ninfer --max-context \"${CTX:-65536}\" --threads ${T-4} --kv-dtype ${K:-${D:-int8}}\n",
+             ScriptShell::Sh);
+    check(sh.args == Args({"--max-context", "65536", "--threads", "4", "--kv-dtype", "int8"}) && sh.unset.empty(),
+          "IC-D242: ${NAME:-word} and ${NAME-word} give the word for an unset name");
+    check(one("SET_=8\ninfernix-serve m.ninfer --threads \"${SET_:-4}\"\n", ScriptShell::Sh).args == Args({"--threads", "8"}),
+          "IC-D242: ...and the value of a set one");
+    sh = one("infernix-serve \"$PWD/m.ninfer\" ${1} \"$@\"\n", ScriptShell::Sh);
+    check(sh.artifact == "$PWD/m.ninfer" && sh.args.empty() && sh.dropped.size() == 2,
+          "IC-D242: the shell's own names and the script's arguments stay");
+    cmd = one("if \"%1\"==\"vision\" set EXTRA=--vision\r\ninfernix-serve.exe m.ninfer %EXTRA%\r\n", ScriptShell::Cmd);
+    check(cmd.args.empty() && cmd.unset == std::vector<std::string>{"EXTRA"},
+          "IC-D242: an unset batch variable is nothing, and is named");
+    cmd = one("cd /d %CD%\\models\r\ninfernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
+    check(cmd.folder_unknown && cmd.unset.empty(), "IC-D242: cmd's own %CD% is not an unset variable");
+    const auto typed = parse_launch_script("infernix-serve.exe m.ninfer --chat-template %NOPE%.jinja", ScriptShell::Cmd, kTakes, {},
+                                           computer, true);
+    check(typed.size() == 1 && contains(typed[0].args, {"--chat-template", "%NOPE%.jinja"}) && typed[0].unset.empty(),
+          "IC-D242: a single command typed at a prompt keeps the text, as cmd does there");
     // `set X=` removes X: kept as an empty value, CUDA_VISIBLE_DEVICES would hide every GPU.
     cmd = one("set CUDA_VISIBLE_DEVICES=0\r\nset CUDA_VISIBLE_DEVICES=\r\ninfernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
     check(!env_value(cmd, "CUDA_VISIBLE_DEVICES").has_value(), "set X= removes the variable");
@@ -264,6 +284,13 @@ void test_script_surroundings() {
     sh = one(bash, script_shell(bash, ""));
     check(sh.artifact == "D:\\m\\x.infernix" && sh.args == Args({"--max-context", "65536", "--lm-head-draft"}),
           "...and keeps its path and the options of every line");
+    // IC-D243: also when it names infernix-serve.exe, or follows a `set -e`.
+    const std::string exe = "./infernix-serve.exe \"D:\\m\\x.infernix\" \\\n  --max-context 65536\n";
+    for (const std::string& text : {exe, "set -euo pipefail\n" + bash}) {
+        check(script_shell(text, "") == ScriptShell::Sh, "IC-D243: a continued command is a shell's, with .exe or set -e");
+        sh = one(text, script_shell(text, ""));
+        check(contains(sh.args, {"--max-context", "65536"}), "IC-D243: ...and keeps the options of every line");
+    }
 }
 
 void test_script_artifact_match() {
