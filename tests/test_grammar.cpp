@@ -485,10 +485,52 @@ void check_deferred_enqueue_failure() {
         }
     }
 }
+// Four times the grammar may take little more than four times the time: a union of objects made each state's parser read every rule
+// (IC-D291), and the states of a pattern's automaton were each compared with all before them (IC-D289). The smaller size runs twice,
+// so that a busy moment does not make it the slower one.
+void check_compile_growth() {
+    std::vector<std::string> vocab;
+    for (int byte = 0; byte < 256; ++byte) { vocab.emplace_back(1, static_cast<char>(byte)); }
+    vocab.emplace_back();
+    const auto seconds = [&](const infernix::OutputConstraint& constraint) {
+        infernix::text::GrammarCompiler compiler(vocab, {256}, 256U * 1024U * 1024U);
+        const auto began = std::chrono::steady_clock::now();
+        (void)compiler.compile(constraint, {}, {});
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    };
+    const auto objects = [](int count) {
+        std::string schema = R"({"anyOf":[)";
+        for (int i = 0; i < count; ++i) {
+            schema += std::string(i == 0 ? "" : ",") + R"({"type":"object","properties":{"kind)" + std::to_string(i) +
+                      R"(":{"type":"string"},"n":{"type":"integer"}},"required":["kind)" + std::to_string(i) +
+                      R"("],"additionalProperties":false})";
+        }
+        return infernix::OutputConstraint::json_schema(schema + "]}");
+    };
+    const auto pattern = [](int length) {
+        return infernix::OutputConstraint::json_schema(R"({"type":"string","minLength":1,"pattern":"^(a|b)*a(a|b){)" +
+                                                     std::to_string(length) + R"(}$"})");
+    };
+    const auto grows = [&](const char* name, const auto& small, const auto& large, double most) {
+        const double first = std::min(seconds(small), seconds(small)), second = seconds(large);
+        std::cout << name << ": " << first << " s, four times the size " << second << " s\n";
+        if (second > std::max(1.0, most * first)) {
+            throw std::runtime_error(std::string(name) + ": " + std::to_string(second) + " s for four times the size of " + std::to_string(first) + " s");
+        }
+    };
+    grows("a union of objects", objects(300), objects(1200), 8.0);
+    grows("a pattern's automaton", pattern(12), pattern(14), 8.0);
+    bool refused = false;
+    try {
+        (void)seconds(pattern(17)); // 262,144 states
+    } catch (const std::exception&) { refused = true; }
+    require(refused, "a pattern of 262,144 states was compiled");
+}
 } // namespace
 
 int main() {
     try {
+        check_compile_growth();
         check_finite_language_masks();
         check_counted_units();
         check_compiled_grammar_lifetime();

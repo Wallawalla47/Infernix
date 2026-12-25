@@ -8,6 +8,7 @@
 #include "models/media_cache.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/speculative/ngram_listings.h"
+#include "models/output_text.h"
 #include "text/jinja.h"
 #include "text/json_input.h"
 #include "text/template_media.h"
@@ -42,10 +43,11 @@ constexpr ModelSamplingDefaults kSampling{.thinking = kPreset, .non_thinking = k
 // A cancelled or expired request stops at the next stage boundary with its own error kind, as in every frontend.
 void checkpoint(const PreparationControl& control) { check_preparation_control(control, "prompt preparation"); }
 
-Json object(std::string_view source, std::string_view context) {
+// `spelled`: numbers no int64 or double holds keep their digits (text::parse_json_numbers), for the chat template alone.
+Json object(std::string_view source, std::string_view context, bool spelled = false) {
     if (!text::json_object_text(source)) { throw std::invalid_argument(std::string(context) + " must be a JSON object"); }
     try {
-        return text::parse_json_numbers(source).value;
+        return text::parse_json_numbers(source, spelled).value;
     } catch (const Json::exception&) {
         throw std::invalid_argument(std::string(context) + " must hold no number past the range of a double; send it as a string");
     }
@@ -165,6 +167,7 @@ void register_tool(ToolDeclarations& out, const Json& entry, std::size_t index, 
     if (!out.schemas.emplace(name, schema).second) {
         throw std::invalid_argument("duplicate Muse Glimmer callable tool " + name);
     }
+    if (!schema.empty()) { out.required.emplace(name, required_properties(fn["parameters"])); }
     const bool strict = fn.contains("strict") && fn["strict"].is_boolean() && fn["strict"].get<bool>();
     out.tools.push_back({name, schema, strict, index});
 }
@@ -222,7 +225,7 @@ Json rendered_message(const ChatMessage& message, bool reasoning, const ToolCall
             // Empty arguments are a call without parameters.
             out["tool_calls"].push_back({{"id", call.id},
                 {"function", {{"name", call.name},
-                              {"arguments", call.arguments_json.empty() ? Json::object() : object(call.arguments_json, "Muse ATEM arguments")}}}});
+                              {"arguments", call.arguments_json.empty() ? Json::object() : object(call.arguments_json, "Muse ATEM arguments", /*spelled=*/true)}}}});
         }
     }
     if (message.role == ChatRole::Tool) {

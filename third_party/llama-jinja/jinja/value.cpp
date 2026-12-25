@@ -186,6 +186,26 @@ static value test_compare_fn(const func_args& args) {
     return mk_val<value_bool>(value_compare(args.get_pos(0), args.get_pos(1), op));
 }
 
+// Text written for `source` by a serialization: data, including nested keys and values.
+static string data_text(std::string text, const value& source) {
+    string result(std::move(text), 0, true);
+    if (source->origin)
+        result.tag(source->origin, false);
+    else if (is_val<value_string>(source)) {
+        const string_part* only = nullptr;
+        for (const auto& part : source->val_str.parts) {
+            if (part.collapsed_source_end) continue;
+            if (only) {
+                only = nullptr;
+                break;
+            }
+            only = &part;
+        }
+        if (only) result.tag(only->origin, false);
+    }
+    return result;
+}
+
 static value tojson(const func_args& args) {
     args.ensure_count(1, 5);
     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
@@ -203,24 +223,7 @@ static value tojson(const func_args& args) {
     std::string key_sep  = separators.size() > 1 ? separators[1]->as_string().str() : ": ";
     std::string json_str = value_to_json(args.get_pos(0), indent, item_sep, key_sep, ensure_ascii,
                                          val_sort->as_bool());
-    // Serialization produces data, including nested keys and values.
-    auto result = mk_val<value_string>(string(json_str, 0, true));
-    if (args.get_pos(0)->origin)
-        result->val_str.tag(args.get_pos(0)->origin, false);
-    else if (is_val<value_string>(args.get_pos(0))) {
-        const auto& parts = args.get_pos(0)->val_str.parts;
-        const string_part* source = nullptr;
-        for (const auto& part : parts) {
-            if (part.collapsed_source_end) continue;
-            if (source) {
-                source = nullptr;
-                break;
-            }
-            source = &part;
-        }
-        if (source) result->val_str.tag(source->origin, false);
-    }
-    return result;
+    return mk_val<value_string>(data_text(std::move(json_str), args.get_pos(0)));
 }
 
 // An attribute path as Jinja2's make_attrgetter reads it: dotted parts, digit-only parts are
@@ -702,27 +705,32 @@ static value percent_format(const func_args& args) {
             subject = positional[next++];
         }
         std::string piece;
-        string piece_parts;
-        bool parts = false;
         if (conv == 's' || conv == 'r') {
-            if (conv == 's' && is_val<value_string>(subject) && width.empty() &&
-                precision.empty()) {
-                result.append(subject->as_string());
+            // What is shown keeps its marks: control words an input holds stay text under a width, a precision and %r (IC-D321).
+            string shown = conv == 's' ? subject->as_string() : data_text(value_to_string_repr(subject), subject);
+            if (width.empty() && precision.empty()) {
+                result.append(shown);
                 continue;
             }
-            piece = conv == 's' ? subject->as_string().str() : value_to_string_repr(subject);
+            std::string bytes = shown.str();
             if (!precision.empty()) {
-                const auto chars = unicode::characters(piece);
+                const auto chars = unicode::characters(bytes);
                 const size_t keep = std::stoul(precision.substr(1).empty() ? "0" : precision.substr(1));
-                if (keep < chars.size()) piece.resize(chars[keep].begin);
+                if (keep < chars.size()) {
+                    shown = shown.cut_bytes(0, chars[keep].begin);
+                    bytes = shown.str();
+                }
             }
-            const size_t shown = unicode::length(piece);
-            const size_t w = width.empty() ? 0 : std::stoul(width);
-            if (shown < w) {
-                const std::string pad(w - shown, ' ');
-                piece = flags.find('-') != std::string::npos ? piece + pad : pad + piece;
-            }
-        } else if (conv == 'd' || conv == 'i' || conv == 'f' || conv == 'x') {
+            const size_t length = unicode::length(bytes);
+            const size_t w      = width.empty() ? 0 : std::stoul(width);
+            const std::string pad(length < w ? w - length : 0, ' ');
+            const bool left = flags.find('-') != std::string::npos;
+            if (!left) result.append_plain(pad);
+            result.append(shown);
+            if (left) result.append_plain(pad);
+            continue;
+        }
+        if (conv == 'd' || conv == 'i' || conv == 'f' || conv == 'x') {
             if (!subject->is_numeric()) throw raised_exception("format: a number is required");
             std::string spec = "%" + flags + width;
             const bool is_float_conv = conv == 'f';
@@ -751,8 +759,6 @@ static value percent_format(const func_args& args) {
         } else {
             throw not_implemented_exception(std::string("format: unsupported conversion %") + conv);
         }
-        (void)piece_parts;
-        (void)parts;
         result.append_plain(piece);
     }
     if (next < positional.size()) throw raised_exception("format: too many arguments");

@@ -192,6 +192,20 @@ void constrained_turns(const muse::Frontend& f) {
     got      = walk(f, one, turn(call("weather", city + days)), strays);
     require(got.legal && got.calls.size() == 1 && got.calls[0].name == "weather" &&
             Json::parse(got.calls[0].arguments_json) == Json({{"city", "Z\xC3\xBCrich <b>&"}, {"days", 3}}), "required strict call");
+    {
+        // Without a grammar: a call that leaves out a property its tool requires is published, and counted (IC-D327).
+        auto loose_calls = session({.constraints = ToolConstraintMode::Automatic});
+        const auto part  = walk(f, loose_calls, turn(call("note", "")));
+        require(part.calls.size() == 1 && loose_calls.tool_call_parse_diagnostics().required_arguments_missing == 0, "a tool that requires nothing");
+        PromptInput wanting = input;
+        wanting.options.tool_jsons = {R"({"type":"function","function":{"name":"note","parameters":{"type":"object","properties":)"
+                                      R"({"text":{"type":"string"}},"required":["text"]}}})"};
+        const auto wants = f.prepare(wanting);
+        auto counted     = f.make_output_session(wants, {}, {}, {}, {}, {.constraints = ToolConstraintMode::Automatic});
+        const auto bare_call = walk(f, counted, turn(call("note", "")));
+        require(bare_call.calls.size() == 1 && counted.tool_call_parse_diagnostics().required_arguments_missing == 1,
+                "a missing required argument was not counted");
+    }
     auto two = session({.mode = ToolChoiceMode::Required});
     got      = walk(f, two, turn(call("weather", city + days) + "<|eom|><|start|>assistant" +
                                  call("note", "<atem:parameter name=\"any\">[1, 2]</atem:parameter>\n")));
@@ -637,6 +651,21 @@ void listed_files(const Path& root) {
                 listed.detokenize(b.data().listings[0]) == "def f():\n    x = \"<|eot|>\"\n    return x\n" &&
                 std::ranges::count(b.data().listings[0], muse::kEos) == 0,
             "a numbered listing's source");
+}
+
+// A call the conversation holds keeps the digits of a number that no int64 or double does; one past int64 refused every later turn
+// (IC-D164).
+void history_numbers(const Path& root) {
+    const muse::Frontend f({read(root / "tokenizer.json"), read(root / "tokenizer_config.json"), read(root / "generation_config.json"),
+                            read(root / "chat_template.jinja")}, {.max_context = 4096});
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Go"}}});
+    input.messages.push_back({.role = ChatRole::Assistant,
+                              .tool_calls = {{.id = "a", .name = "read", .arguments_json = R"({"id":18446744073709551615,"n":[0.1234567890123456789012]})"}}});
+    input.messages.push_back({.role = ChatRole::Tool, .parts = {{.text = "ok"}}, .tool_call_id = "a"});
+    const std::string text = f.render(input).text;
+    require(text.find("18446744073709551615") != std::string::npos && text.find("0.1234567890123456789012") != std::string::npos,
+            "a history call's number changed");
 }
 
 // Prompts with images and videos: the official template's tokens, each marker's expansion, and the prefix cache's keys.
@@ -1541,6 +1570,7 @@ int main() {
         rejects([&] { (void)f.render(visual); }, "a text frontend rendered media");
         media_prompts(root, golden);
         listed_files(root);
+        history_numbers(root);
 
         const auto raw = golden["raw"]["text"].get<std::string>();
         const auto raw_ids = golden["raw"]["ids"].get<std::vector<TokenId>>();

@@ -1498,7 +1498,8 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::ResolveRef(
     return ResultOk(SchemaSpec::Make(AnySpec{}, "", "any"));
   }
 
-  picojson::value current = root_schema_;
+  // Infernix: followed in place. A copy of the whole schema for each reference took (nodes)^2 steps (IC-D291).
+  const picojson::value* current = &root_schema_;
   std::string new_rule_name_prefix = "ref";
   size_t begin = 2;
   while (begin <= uri.size()) {
@@ -1514,15 +1515,15 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::ResolveRef(
       } else
         part += raw[i];
     }
-    if (current.is<picojson::object>() && current.contains(part)) {
-      current = picojson::value(current.get(part));
-    } else if (current.is<picojson::array>() && !part.empty() &&
+    if (current->is<picojson::object>() && current->contains(part)) {
+      current = &current->get(part);
+    } else if (current->is<picojson::array>() && !part.empty() &&
                (part.size() == 1 || part[0] != '0') &&
                std::all_of(part.begin(), part.end(), [](char c) { return c >= '0' && c <= '9'; })) {
       try {
         const auto index = std::stoull(part);
-        if (index >= current.get<picojson::array>().size()) throw std::out_of_range("index");
-        current = picojson::value(current.get<picojson::array>()[index]);
+        if (index >= current->get<picojson::array>().size()) throw std::out_of_range("index");
+        current = &current->get<picojson::array>()[index];
       } catch (const std::exception&) {
         return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema,
                                       "Unresolved JSON Pointer: " + uri);
@@ -1535,7 +1536,7 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::ResolveRef(
     begin = end + 1;
   }
 
-  auto result = Parse(current, new_rule_name_prefix);
+  auto result = Parse(*current, new_rule_name_prefix);
   if (result.IsErr()) return ResultErr(std::move(result).UnwrapErr());
   auto resolved = std::move(result).Unwrap();
   ref_cache_[uri] = resolved;

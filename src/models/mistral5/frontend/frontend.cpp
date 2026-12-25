@@ -6,6 +6,7 @@
 #include "models/media_cache.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/speculative/ngram_listings.h"
+#include "models/output_text.h"
 #include "text/grammar.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
@@ -645,7 +646,10 @@ struct Frontend::Impl {
                 }
                 tools->names.insert(name);
                 DeclaredTool declared{.name = name, .declaration_index = declaration};
-                if (fn.contains("parameters") && !fn.at("parameters").is_null()) { declared.parameters = fn.at("parameters").dump(); }
+                if (fn.contains("parameters") && !fn.at("parameters").is_null()) {
+                    declared.parameters = fn.at("parameters").dump();
+                    tools->required.insert_or_assign(name, required_properties(fn.at("parameters")));
+                }
                 declared.strict = fn.contains("strict") && fn.at("strict").is_boolean() && fn.at("strict").get<bool>();
                 if (options.declared_parameter_names && !declared.strict && fn.contains("parameters")) {
                     const auto& params = fn.at("parameters");
@@ -923,7 +927,10 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     rules->name_max_length  = output.tool_name_max_length;
     rules->tolerant         = output.tolerant_tool_calls;
     rules->reasoning_opened = prompt.data().reasoning_opened;
-    if (tools != nullptr) { rules->names = tools->names; }
+    if (tools != nullptr) {
+        rules->names    = tools->names;
+        rules->required = tools->required;
+    }
     OutputSession::Settings settings;
     settings.tokenizer        = impl_->tokenizer;
     settings.markers          = impl_->markers;

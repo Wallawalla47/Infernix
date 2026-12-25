@@ -33,7 +33,51 @@ std::size_t MemorySize(const Grammar::Impl& impl) {
          impl.suffix_stop_infos_.size() * sizeof(Grammar::Impl::SuffixStopInfo) +
          MemorySize(impl.grammar_expr_data_) + MemorySize(impl.grammar_expr_indptr_) +
          MemorySize(impl.complete_fsm) + MemorySize(impl.per_rule_fsms) +
-         MemorySize(impl.allow_empty_rule_ids);
+         MemorySize(impl.allow_empty_rule_ids) + impl.matching.state_flags.size() +
+         impl.matching.rule_is_nullable.size();
+}
+
+void Grammar::Impl::PrepareMatching() {
+  matching = {};
+  matching.rule_is_nullable.assign(NumRules(), 0);
+  for (const int32_t rule_id : allow_empty_rule_ids) {
+    matching.rule_is_nullable[rule_id] = 1;
+  }
+  for (int32_t i = 0; i < NumRules(); ++i) {
+    const auto& rule = GetRule(i);
+    const auto* suffix_stop_info = GetSuffixStopInfo(i);
+    matching.has_budget_rules |= rule.max_tokens >= 0;
+    matching.has_char_budget_rules |= rule.max_chars >= 0;
+    matching.capture_tracking |=
+        !rule.capture_name.empty() ||
+        (suffix_stop_info != nullptr && !suffix_stop_info->stop_capture_name.empty());
+    matching.has_hidden_capture_rules |=
+        suffix_stop_info != nullptr &&
+        (suffix_stop_info->hidden_suffix_bytes > 0 || suffix_stop_info->hidden_stop_bytes > 0);
+  }
+  matching.state_flags.assign(complete_fsm.NumStates(), 0);
+  for (int state = 0; state < complete_fsm.NumStates(); ++state) {
+    uint8_t& flags = matching.state_flags[state];
+    const auto edges = complete_fsm.GetEdges(state);
+    if (edges.size() != 0) {
+      flags |= kFsmStateHasEdges;
+    }
+    for (const auto& edge : edges) {
+      if (edge.IsCharRange() || edge.IsToken() || edge.IsExcludeToken()) {
+        flags |= kFsmStateScanable;
+        if (edge.IsExcludeToken()) {
+          flags |= kFsmStateHasExcludeToken;
+        }
+      } else if (edge.IsRuleRef() || edge.IsEpsilon() || edge.IsRepeatRef()) {
+        flags |= kFsmStateNonTerminal;
+      }
+    }
+  }
+  for (const auto& fsm : per_rule_fsms) {
+    for (const int32_t end : fsm->GetFsm().GetEnds()) {
+      matching.state_flags[end] |= kFsmStateEnd;
+    }
+  }
 }
 
 /******************* Grammar *******************/
@@ -352,6 +396,9 @@ std::variant<Grammar, SerializationError> Grammar::DeserializeJSON(const std::st
   Grammar result{NullObj()};
   if (auto err = AutoDeserializeJSON(&result, json_string, true, "Grammar")) {
     return err.value();
+  }
+  if (!result.IsNull() && result->optimized) {
+    result->PrepareMatching();
   }
   return result;
 }

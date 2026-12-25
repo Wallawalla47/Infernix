@@ -1,5 +1,7 @@
 #include "value.h"
 
+#include "text/python_float.h"
+
 #include <nlohmann/json.hpp>
 
 namespace jinja {
@@ -7,7 +9,7 @@ string value_float_t::as_string() const {
     if (!spelling.empty()) return spelling;
     if (std::isnan(val_flt)) return std::string("nan");
     if (std::isinf(val_flt)) return std::string(val_flt < 0 ? "-inf" : "inf");
-    return nlohmann::ordered_json(val_flt).dump();
+    return infernix::text::python_float(val_flt);
 }
 
 namespace {
@@ -23,16 +25,8 @@ void write_json(std::ostringstream& out, const value& input, int level, int inde
     else if (is_val<value_int>(input))
         out << std::to_string(input->as_int());
     else if (is_val<value_float>(input)) {
-        const auto number     = input->as_float();
         const auto& spelling = static_cast<const value_float_t&>(*input).spelling;
-        if (!spelling.empty())
-            out << spelling;
-        else if (std::isnan(number))
-            out << "NaN";
-        else if (std::isinf(number))
-            out << (number < 0 ? "-Infinity" : "Infinity");
-        else
-            out << Json(number).dump();
+        out << (spelling.empty() ? infernix::text::python_float(input->as_float()) : spelling);
     } else if (is_val<value_string>(input)) {
         out << Json(input->as_string().str()).dump(-1, ' ', ensure_ascii);
     } else if (is_val<value_array>(input) || is_val<value_object>(input)) {

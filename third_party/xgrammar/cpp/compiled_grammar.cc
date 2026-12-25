@@ -541,6 +541,9 @@ std::optional<SerializationError> DeserializeJSONValue(
   if (impl->grammar.IsNull()) {
     return ConstructDeserializeError("Expect a non-null grammar", type_name);
   }
+  if (impl->grammar->optimized) {
+    impl->grammar->PrepareMatching();
+  }
   if (object.find("tokenizer_metadata") == object.end()) {
     return ConstructDeserializeError("Expect a 'tokenizer_metadata' field", type_name);
   }

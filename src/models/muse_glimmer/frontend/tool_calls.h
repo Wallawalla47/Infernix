@@ -39,6 +39,7 @@ struct ToolDeclarations {
     std::vector<DeclaredTool> tools; // in declaration order
     // Canonical function name -> JSON parameter schema. Empty string means no schema.
     std::unordered_map<std::string, std::string> schemas;
+    std::unordered_map<std::string, std::vector<std::string>> required; // the properties a schema requires at its root
     bool allow_undeclared = false;
 };
 

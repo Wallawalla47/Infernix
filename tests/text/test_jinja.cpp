@@ -579,6 +579,10 @@ int jinja2_language_parity() {
         {"DR-147", "{{ ['a\nb', 'c\td', 'e\\\\f', \"it's\", 'q\"r', \"it's \\\"x\\\"\"] }}", "{}", "['a\\nb', 'c\\td', 'e\\\\f', \"it's\", 'q\"r', 'it\\'s \"x\"']"},
         {"DR-856", "{{ {'k\n': 'v\n'} }}|{{ ['é', '北京', '\001'] }}|{{ 'x'|string }}|{{ ['a'] | string }}", "{}", "{'k\\n': 'v\\n'}|['é', '北京', '\\x01']|x|['a']"},
         {"DR-146", "{{ {'n': 1000000}|tojson }}", "{}", "{\"n\": 1000000}"},
+        // Python's repr of a double: the shortest digits that read back, and an exponent from 1e16 on.
+        {"IC-D228", "{{ x|tojson }}|{{ x }}|{{ [y, z, w]|tojson }}|{{ y }}|{{ w }}|{{ -0.0 }}",
+         "{\"x\": 0.37747, \"y\": 1000000000000000.0, \"z\": 1e16, \"w\": 1.5e-05}",
+         "0.37747|0.37747|[1000000000000000.0, 1e+16, 1.5e-05]|1000000000000000.0|1.5e-05|-0.0"},
         {"DR-266b", "{% macro m(x) %}{{ x is mapping }}{{ x is iterable }}{% endmacro %}{{ m({}) }}{{ m('s') }}", "{}", "TrueTrueFalseTrue"},
         // Jinja2 3.1.6 gives each expected text below.
         {"RX-737", "{{ (1, 2) + (3, 4) }}|{{ [1] + [2] }}|{{ [1] + (2, 3) }}", "{}", "(1, 2, 3, 4)|[1, 2]|[1, 2, 3]"},
@@ -856,6 +860,11 @@ int literal_content() {
          {{"data", {{"<|image_pad|>", "<|image_pad|>"}}}},
          "{\"<|image_pad|>\": \"<|image_pad|>\"}"},
         {"{{ data|string }}", {{"data", Json::array({"<|image_pad|>"})}}, "['<|image_pad|>']"},
+        {"{{ '%16s'|format(data) }}", {{"data", "<|image_pad|>"}}, "   <|image_pad|>"},
+        {"{{ '%-16s'|format(data) }}", {{"data", "<|image_pad|>"}}, "<|image_pad|>   "},
+        {"{{ '%.13s'|format(data) }}", {{"data", "<|image_pad|>, cut"}}, "<|image_pad|>"},
+        {"{{ '%r'|format(data) }}", {{"data", "<|image_pad|>"}}, "'<|image_pad|>'"},
+        {"{{ '%20s'|format(data) }}", {{"data", Json::array({"<|image_pad|>"})}}, "   ['<|image_pad|>']"},
         {"{% for k, v in data.items() %}{{ k }}{{ v }}{% endfor %}",
          {{"data", {{"<|image_pad|>", "<|image_pad|>"}}}},
          "<|image_pad|><|image_pad|>"},

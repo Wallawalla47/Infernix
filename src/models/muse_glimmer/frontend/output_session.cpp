@@ -136,7 +136,13 @@ struct OutputSession::Impl {
         auto& d = p.next.diagnostics;
         d.structured_call_count += static_cast<std::uint32_t>(calls.size());
         d.tolerant_recovered = d.tolerant_recovered || recovered;
-        for (GeneratedToolCall& call : calls) { p.calls.push_back(std::move(call)); }
+        for (GeneratedToolCall& call : calls) {
+            const auto needs = settings.declarations->required.find(call.name);
+            if (needs != settings.declarations->required.end() && omits_required(call.arguments_json, needs->second)) {
+                ++d.required_arguments_missing; // published as it is
+            }
+            p.calls.push_back(std::move(call));
+        }
     }
 
     // Whether the client can send a call of this name back.

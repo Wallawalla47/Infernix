@@ -815,7 +815,7 @@ class FSMWithStartEnd : public FSMWithStartEndBase<FSM> {
    * \brief Return a new FSM representing the complement of the language.
    * \return The complement FSM.
    */
-  Result<FSMWithStartEnd> Not(int max_result_num_states = 1e6) const;
+  Result<FSMWithStartEnd> Not(int max_result_num_states = 65536) const;  // Infernix: 1e6 upstream (IC-D289)
 
   /*!
    * \brief Intersect the FSMs.
@@ -824,7 +824,7 @@ class FSMWithStartEnd : public FSMWithStartEndBase<FSM> {
    * \return The intersection of the FSMs.
    */
   static Result<FSMWithStartEnd> Intersect(
-      const FSMWithStartEnd& lhs, const FSMWithStartEnd& rhs, int max_result_num_states = 1e6
+      const FSMWithStartEnd& lhs, const FSMWithStartEnd& rhs, int max_result_num_states = 65536
   );
 
   /*!
