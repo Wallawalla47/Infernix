@@ -1181,7 +1181,7 @@ export interface LauncherState {
     anthropic: string;
   };
   /** The address the launcher listens on (--host/--port override Settings until a restart). */
-  listen: { host: string; port: number };
+  listen: { host: string; port: number; address_missing: boolean };
   restart_required: boolean;
   settings: Settings;
   instance: InstanceInfo;

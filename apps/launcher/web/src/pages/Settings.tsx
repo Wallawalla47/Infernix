@@ -280,6 +280,17 @@ export function SettingsPage() {
         </Alert>
       ) : null}
 
+      {state?.listen.address_missing ? (
+        <Alert variant="warning">
+          <TriangleAlert />
+          <AlertTitle>This computer has no address {state.listen.host}</AlertTitle>
+          <AlertDescription>
+            The launcher answers on 127.0.0.1 only. It tries the listen address again every minute, and serves it once the
+            computer has it.
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
       <div ref={cards} className="grid gap-5 xl:grid-cols-2">
         <Card className="gap-1">
           <CardHeader>
@@ -365,7 +376,7 @@ export function SettingsPage() {
               max={65535}
               onSave={(value) => commitPatch({ port: value })}
             />
-            <FieldRow label="Browser access from other origins (CORS)" help="Lets web pages other than this one call the API. Restart to apply.">
+            <FieldRow label="Browser access from other origins (CORS)" help="Lets web pages other than this one call the API. On, with no API key, pages of other sites can then use the models and switch the loaded one; a key keeps them out. Off, they are refused. Restart to apply.">
               <div className="flex sm:justify-end">
                 <Switch checked={settings.cors} onCheckedChange={(checked) => patch({ cors: checked })} aria-label="CORS" />
               </div>
