@@ -584,7 +584,16 @@ memory (`cudaErrorMemoryAllocation`: an allocation, a kernel's first launch, whi
 lazily, or a synchronization the driver could not page the work in for), which `CUDA_CHECK` throws
 wherever the call is, so in the middle of a unit. That error is not sticky: the Engine first waits
 for the device's enqueued work (`settle_after_memory_exhausted`) and aborts if the device then reports
-any other error. And `ArenaExhausted` (`core/arena.h`): a workspace arena too small for an allocation,
+any other error. Work enqueued before the call that reports the shortage may never have run (a wait can be the
+first to say so), and an operation between the call and the last good one may have stopped half way. So
+`Program::recover_after_failure` gets the cause: after `RecoveryCause::MemoryShortage` a Program keeps nothing beside its
+weights. It releases its lanes without endpoints, empties the prefix cache, fills the expert cache again from
+its ranking (`ExpertResidency::rebuild`) and the drafter's expert pool from its first experts, and ends every frame
+loan (`forget_loans`: a holder that gives one back later only clears it). An expert-cache operation that an exception
+ended half way marks the cache (`half_changed`), and the next operation raises the shortage again, so a caller
+that had to drop the first one (a release, an idle resize) hides nothing. A shortage in an idle Engine's own
+work (a resize, the periodic save) recovers the same way and never stops the Engine, however often it
+repeats. And `ArenaExhausted` (`core/arena.h`): a workspace arena too small for an allocation,
 which is a planning defect (GitHub #115: a plan that missed a trimmed layer's allocations) and is raised
 wherever the allocation is, also in the middle of a unit. The arena refuses before anything is written past
 it, so only the unit's own lanes hold its partial work; `rethrow_with_context` keeps its kind, and the
@@ -597,7 +606,8 @@ keep waiting; an out-of-memory failure reaches its requests as `RequestErrorKind
 Qwen3.8-Flash-Next releases the lanes without publishing anything and empties a prefix cache an expert
 fault may have published into. Qwen3.5's execution paths clear a failed unit's lanes as they unwind
 (`clear_execution_failure_lanes`: pending taps dropped, no endpoint), and its recovery releases the
-others as `abort` does and keeps its cache; it refuses while a pending batch exists. The eighth such
+others as `abort` does and, after any failure but a shortage or an expert fault, keeps its cache; it refuses while a
+pending batch exists. The eighth such
 recovery with no successful unit since the first, or a Program that refuses, fails everything instead.
 An `ArenaExhausted` recovery counts toward the eight only when it failed no request: it belongs to the call
 shape of the request that met it, so a client's retries of that request fail as often as they come with no
@@ -614,7 +624,8 @@ Release and cleanup paths are `noexcept`, and a broken ownership invariant or a 
 them (a page, extent or reference that a release finds missing, a release that a destructor or abort
 cannot report) calls `std::terminate()` rather than continue with ownership it cannot trust. These
 sites are fail-fast by design and are not candidates for recovery; `grep -rn "std::terminate()" src`
-lists them.
+lists them. A shortage of GPU memory breaks no invariant: a release that meets one waits on the host where it could
+not order the streams, finishes, and hands the error to the Engine (`FinishResult::device_error`).
 
 ## 7. Physical execution and CUDA Graphs
 

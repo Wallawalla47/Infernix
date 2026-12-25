@@ -371,8 +371,11 @@ How failures end:
   driver paging the server's memory back in then finds none. Those requests end with HTTP 503
   `service_unavailable` (an error event once their stream has started) and the message `out of
   device memory (...); the request can be retried`; `infernix_device_memory_recoveries_total` and
-  `live.device_memory_recoveries` count these recoveries. The prefix cache keeps what earlier units
-  completed and nothing of the failed one.
+  `live.device_memory_recoveries` count these recoveries. The server then starts again from its weights: the
+  prefix cache is emptied, in RAM and on the SSD, because work queued before the shortage may never have run and
+  a cached conversation could hold its missing results; each conversation is read again at its next turn, and
+  offloaded experts are copied to VRAM again. The same shortage while the server is idle (a resize of the expert
+  cache, the periodic save) is recovered the same way and costs no request.
 - A unit whose workspace turns out too small for it (an engine defect: the plan that sized the
   workspace missed an allocation, as in GitHub #115) is recovered the same way. Nothing is written
   past the workspace, so only the running and paused requests and a request being bound fail, with

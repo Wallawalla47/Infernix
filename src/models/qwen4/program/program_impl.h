@@ -1183,7 +1183,7 @@ public:
     // failed round's state is unknown), the cache's transfers in flight land, and a cache the
     // failure may have published into is emptied. False when that fails (the device itself failed;
     // the Engine then fails everything).
-    bool recover_after_failure() noexcept;
+    bool recover_after_failure(runtime::RecoveryCause cause) noexcept;
 
     void release_all() noexcept;
 
@@ -1296,14 +1296,19 @@ public:
         abandon_commit_gate();
         settle_round();
     }
-    // The same for an entry point that may not throw: an update that fails is dropped, as a failed round's is.
-    void settle_deferred_or_drop() noexcept {
+    // The same for an entry point that may not throw: an update that fails is dropped, as a failed round's is. A shortage of
+    // GPU memory is returned, for the caller to hand to the Engine.
+    [[nodiscard]] std::exception_ptr settle_deferred_or_drop() noexcept {
         abandon_commit_gate();
         try {
             settle_round();
+        } catch (const DeviceMemoryExhausted&) {
+            deferred_.pending = false;
+            return std::current_exception();
         } catch (...) {
             deferred_.pending = false;
         }
+        return {};
     }
 
     // A call between two decode rounds that is no part of their cycle: a prefill chunk or group, an admission or its

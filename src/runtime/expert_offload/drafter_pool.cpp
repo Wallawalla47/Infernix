@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -112,17 +113,35 @@ DrafterExpertPool::DrafterExpertPool(const Weight& gate_up, const Weight& down, 
     CUDA_CHECK(cudaEventCreateWithFlags(&drain_done_, cudaEventDisableTiming));
     for (auto& swap : swaps_) { CUDA_CHECK(cudaEventCreateWithFlags(&swap.landed, cudaEventDisableTiming)); }
 
+    fill(stream);
+}
+
+void DrafterExpertPool::fill(cudaStream_t stream) {
     // Experts 0..slots-1 to start; the first rounds' demand moves the pool to the drafter's hot set.
-    std::vector<std::int32_t> table(static_cast<std::size_t>(experts), -1);
-    for (std::int32_t s = 0; s < slots; ++s) {
+    std::fill(expert_slot_.begin(), expert_slot_.end(), -1);
+    for (std::int32_t s = 0; s < slots_; ++s) {
         copy_in(s, s, stream);
-        table[static_cast<std::size_t>(s)]        = s;
         expert_slot_[static_cast<std::size_t>(s)] = s;
         slot_expert_[static_cast<std::size_t>(s)] = s;
     }
-    CUDA_CHECK(cudaMemcpyAsync(table_, table.data(), table.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemsetAsync(demand_, 0, sizeof(std::int32_t) * (static_cast<std::size_t>(experts) + 1), stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream)); // `table` is pageable host memory
+    CUDA_CHECK(cudaMemcpyAsync(table_, expert_slot_.data(), expert_slot_.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemsetAsync(demand_, 0, sizeof(std::int32_t) * (static_cast<std::size_t>(experts_) + 1), stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream)); // the table's source is pageable host memory
+}
+
+bool DrafterExpertPool::reset(cudaStream_t stream) noexcept {
+    for (Swap& swap : swaps_) { swap.active = false; }
+    drain_pending_ = false;
+    try {
+        for (int attempt = 0;; ++attempt) {
+            try {
+                fill(stream);
+                return true;
+            } catch (const DeviceMemoryExhausted&) {
+                if (attempt != 0 || !settle_after_memory_exhausted()) { return false; }
+            }
+        }
+    } catch (...) { return false; }
 }
 
 DrafterExpertPool::~DrafterExpertPool() {

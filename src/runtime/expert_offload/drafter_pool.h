@@ -62,6 +62,11 @@ public:
     // starts swaps and the next drain.
     void step(cudaStream_t stream);
 
+    // After a GPU memory shortage, with the device idle: the swaps under way are dropped and the slots filled again, as at
+    // the start (a refused step had moved a slot whose copy never came, IC-D312). The demand counts stay. False: the
+    // device still has no memory for it.
+    [[nodiscard]] bool reset(cudaStream_t stream) noexcept;
+
     struct Stats {
         std::uint64_t picks = 0;  // drained unrestricted top-k picks
         std::uint64_t misses = 0; // of them, experts without a slot
@@ -84,6 +89,8 @@ private:
     static constexpr std::int32_t kInFlight = -2; // expert_slot_: its copy has not been published yet
 
     void copy_in(std::int32_t expert, std::int32_t slot, cudaStream_t stream);
+    // Experts 0..slots-1 into the slots, the table and zeroed demand counts; waits for `stream`.
+    void fill(cudaStream_t stream);
 
     std::int32_t experts_ = 0, slots_ = 0;
     std::array<Segment, 4> segments_{}; // gate/up codes and scales, down codes and scales

@@ -790,6 +790,8 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
         // (publish_endpoint) has no next turn.
         try {
             if (l.options.publish_endpoint) { capture_generated(l, s.lane, pc::kBlockTokens); }
+        } catch (const DeviceMemoryExhausted&) {
+            result.device_error = std::current_exception(); // the reply is whole; the Engine recovers the device
         }
         catch (const std::exception& e) {
             expert_diagnostic(DiagnosticLevel::Warning, std::string("Mistral 5 did not cache a reply: ") + e.what());
@@ -817,15 +819,26 @@ void Program::fail_all_cleanup() noexcept {
     }
 }
 
-bool Program::recover_after_failure() noexcept {
+bool Program::recover_after_failure(runtime::RecoveryCause cause) noexcept {
+    const bool shortage = cause == runtime::RecoveryCause::MemoryShortage;
+    const bool refill   = cache_ && (shortage || cache_->half_changed());
+    if (refill) { cache_->forget_loans(); }
     const auto a = cudaStreamSynchronize(device_.stream);
     const auto b = cudaStreamSynchronize(device_.transfer_stream);
     const bool staged = stage_.drain();
     fail_all_cleanup();
+    if (shortage && prefix_) { ledger_.rebuild(*prefix_); }
     // A failed service or a missed heartbeat poisons its shared
     // channel. Do not admit another round on that instance.
-    return a == cudaSuccess && b == cudaSuccess && staged &&
-           (!expert_error_ || !*static_cast<const std::uint32_t*>(expert_error_->data()));
+    if (a != cudaSuccess || b != cudaSuccess || !staged ||
+        (expert_error_ && *static_cast<const std::uint32_t*>(expert_error_->data()))) {
+        return false;
+    }
+    if (refill) {
+        if (!cache_->rebuild(device_.stream)) { return false; }
+        if (elastic_) { elastic_->resync(); }
+    }
+    return true;
 }
 
 PhysicalUsage Program::physical_usage() const noexcept {

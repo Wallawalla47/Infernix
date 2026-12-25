@@ -90,6 +90,10 @@ void ProgramImpl::map_lane_pages(std::uint32_t lane, std::int32_t end) {
 void ProgramImpl::release_pages(std::uint32_t lane) noexcept {
     if (lane >= kv_lanes_.size()) { return; }
     LaneKv& kv = kv_lanes_[lane];
+    // Every page it holds, also those whose publication failed before `mapped` counted them (IC-D313).
+    for (std::uint32_t p = static_cast<std::uint32_t>(kv.pages.size()); p > kv.mapped; --p) {
+        if (kv.pages[p - 1U].valid()) { kv.mapped = p; }
+    }
     if (prefix_) {
         try {
             prefix_->order_page_reuse(std::span<const DeviceKVPageLease>(kv.pages).first(kv.mapped));

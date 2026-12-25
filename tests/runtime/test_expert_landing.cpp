@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/host_memory.h"
 #include "core/vram_budget.h"
+#include "expert_cache_shortage.h"
 #include "runtime/expert_offload/expert_residency.h"
 
 #include <algorithm>
@@ -104,6 +105,27 @@ void run_registered() {
               "a frame holds other bytes than its record");
     }
 }
+
+// GPU memory shortages inside the cache's operations (expert_cache_shortage.h), with every record in RAM.
+void run_shortages() {
+    DeviceContext device(0);
+    auto budget = open_vram_budget_source(0);
+    constexpr std::size_t stride = 32 * 1024;
+    constexpr std::uint32_t layers = 2, experts = 64;
+    RegisteredHostBuffer bank(layers * experts * stride);
+    const auto value = [](std::uint32_t key) { return static_cast<int>(key + 1); };
+    for (std::uint32_t key = 0; key < layers * experts; ++key) { std::memset(bank.data() + key * stride, value(key), stride); }
+    bank.pin();
+    const auto* records = reinterpret_cast<const std::uint8_t*>(bank.device_data());
+    ExpertResidency cache({.layers = layers, .experts = experts, .top_k = 4}, {records, records + experts * stride}, stride, 2, 0);
+    check(cache.resize(48, device.stream, *budget).frames == 48, "no frames for the shortages");
+    const auto calls = test::expert_shortage::sweep(
+        {.cache = cache, .tier = nullptr, .stream = device.stream, .vram = *budget, .layers = layers, .experts = experts, .top_k = 4,
+         .frames = 48, .fewer = 32, .record = stride, .matches = [&](const std::uint8_t* bytes, std::uint32_t key) {
+             return std::all_of(bytes, bytes + stride, [&](std::uint8_t b) { return b == value(key); });
+         }});
+    std::printf("shortages at %llu calls of the expert cache: rebuilt after each\n", static_cast<unsigned long long>(calls));
+}
 } // namespace
 
 int main() {
@@ -112,6 +134,7 @@ int main() {
     try {
         run();
         run_registered();
+        run_shortages();
         std::puts("PASS abandoned, rejected, shared and accepted expert landings, registered banks");
         return 0;
     } catch (const std::exception& e) {

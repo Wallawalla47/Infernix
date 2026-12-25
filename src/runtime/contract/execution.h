@@ -22,6 +22,17 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// Why a Program recovers (Program::recover_after_failure).
+enum class RecoveryCause : std::uint8_t {
+    // A unit failed for a reason of its own (an unreadable expert record, a workspace too small, no progress): what earlier
+    // units did stands.
+    Unit,
+    // The GPU ran out of memory (DeviceMemoryExhausted). Work enqueued before it may never have run, which only a wait can
+    // report, and an operation may have stopped half way. So nothing a Program holds beside its weights is trusted: the
+    // prefix cache is emptied, and the expert cache and the drafter's pool are filled again.
+    MemoryShortage,
+};
+
 // One request's own output cannot continue (its grammar refused a committed token). A commit
 // releases that row like a cancellation and fails only its request; anywhere else it is handled as
 // a RecoverableExecutionError.

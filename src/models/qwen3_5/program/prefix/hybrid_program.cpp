@@ -1247,6 +1247,8 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
     tx.adopted                   = true;
     SequenceState& state         = sequences[lane];
     state.kv                     = history;
+    // The lane's release waits for the restore that still writes its state slot and pages, whatever fails below (IC-D275).
+    hybrid_lanes_[lane].restore_ticket = ticket;
     const StateImageHandle image = *tx.reserved_state;
     tx.reserved_state.reset();
     state.state = ActiveStateBinding{.read = image, .write = image};
@@ -1880,7 +1882,14 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
         // end before its first prefill pass waits for the copies), so later Device work waits
         // for whatever of the restore is still landing.
         if (state.restore_ticket != 0) {
-            hybrid_->order_after_restore(state.restore_ticket, device.stream);
+            try {
+                hybrid_->order_after_restore(state.restore_ticket, device.stream);
+            } catch (const DeviceMemoryExhausted&) { // the host waits instead, and the Engine recovers (IC-D311)
+                hybrid_release_error_ = std::current_exception();
+                const std::span<const cudaEvent_t> layers = hybrid_->restore_layer_events(state.restore_ticket);
+                if (!layers.empty()) { (void)cudaEventSynchronize(layers.back()); }
+                (void)cudaGetLastError();
+            }
         }
         pc::PrefixCacheIndex& index = hybrid_->index();
         for (const HybridPendingTap& tap : state.pending) {
@@ -1901,7 +1910,9 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
             index.release_path(state.path);
         }
         if (state.withdraw) {
-            hybrid_withdraw(state);
+            try {
+                hybrid_withdraw(state);
+            } catch (const DeviceMemoryExhausted&) { hybrid_release_error_ = std::current_exception(); } // its recovery empties the cache
         } else if (!hybrid_withdrawal_.empty()) {
             // Entries an earlier withdrawal found pinned go once no lane pins them. The Host writes started above are in
             // flight over the blocks this lane shares with them, so they land first: else each request over that prefix

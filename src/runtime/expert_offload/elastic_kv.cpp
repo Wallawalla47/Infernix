@@ -101,7 +101,16 @@ bool ElasticKv::grow_to(DeviceKVPagePool& pool, std::uint32_t need, std::uint32_
     const std::uint32_t before        = frames.frames();
     const std::uint64_t mapped_before = mapped_bytes();
     synchronize(); // the frames given up may hold experts an in-flight call reads
-    const bool grown = frames.fund(
+    // Chunks a growth mapped and did not use, however it ended: the next shrink unmaps them.
+    struct Stray {
+        ElasticKv& owner;
+        std::uint64_t before;
+        bool grown = false;
+        ~Stray() {
+            if (!grown && owner.mapped_bytes() != before) { owner.stray_.store(true); }
+        }
+    } stray{*this, mapped_before};
+    stray.grown = frames.fund(
         added, [&] { return map_kv_chunks(range_, wanted, stream); }, [&] { return mapped_bytes(); }, stream,
         [&](const char* why, const std::string& detail, bool retry) {
             report_(std::string(retry ? "KV pool growth retried from the expert cache (" : "KV pool growth refused (") + why +
@@ -110,10 +119,7 @@ bool ElasticKv::grow_to(DeviceKVPagePool& pool, std::uint32_t need, std::uint32_
                         ", capacity " + std::to_string(pool.capacity_pages()) + "); " + detail,
                     DiagnosticLevel::Debug);
         });
-    if (!grown) {
-        if (mapped_bytes() != mapped_before) { stray_.store(true); }
-        return false;
-    }
+    if (!stray.grown) { return false; }
     pool.set_backed_pages(target);
     grown_.store(true);
     busy();

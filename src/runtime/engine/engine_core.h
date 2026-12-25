@@ -3090,7 +3090,7 @@ private:
     // other worker error.
     // `failed_requests`, when given: the requests it failed.
     bool recover_locked(const std::exception_ptr& error, bool with_binding = false,
-                        std::uint32_t* failed_requests = nullptr) noexcept {
+                        std::uint32_t* failed_requests = nullptr, RecoveryCause cause = RecoveryCause::Unit) noexcept {
         device_error_after_release_ = nullptr; // this recovery covers a failure a release reported too
         try {
             if ((materializing_ || context_owner_) && !with_binding) { return false; }
@@ -3103,7 +3103,7 @@ private:
                 ++failed;
             }
             paused_.clear();
-            if (!instance_.program->recover_after_failure()) { return false; }
+            if (!instance_.program->recover_after_failure(cause)) { return false; }
             admission_decision_.reset();
             if (materializing_) {
                 // In no list while it binds or restores: answered here, once its transaction is aborted, however its
@@ -3149,18 +3149,51 @@ private:
     // Such a failure belongs to the call shape of the request that met it, which fails as often as a client retries
     // it, with no other unit succeeding meanwhile; each one consumes a request, so they cannot repeat on their own,
     // while one that consumes none (work no request owns) still can, and the bound stops that.
-    bool recover_unit_failure_locked(const std::exception_ptr& error, bool per_request = false) noexcept {
+    bool recover_unit_failure_locked(const std::exception_ptr& error, bool per_request = false,
+                                     RecoveryCause cause = RecoveryCause::Unit) noexcept {
         if (!per_request && ++unit_recoveries_in_a_row_ >= kMaximumUnitRecoveries) {
             fail_all_locked(error);
             return false;
         }
         std::uint32_t failed = 0;
-        if (!recover_locked(error, true, &failed) ||
+        if (!recover_locked(error, true, &failed, cause) ||
             (per_request && failed == 0 && ++unit_recoveries_in_a_row_ >= kMaximumUnitRecoveries)) {
             fail_all_locked(error);
             return false;
         }
         return true;
+    }
+
+    // Every shortage of GPU memory the worker meets ends in one of these two. The error is not sticky: once the enqueued
+    // work has drained the device serves on. Any other error then means its context is lost, which only a restart
+    // recovers (as CUDA_CHECK aborts on one).
+    [[nodiscard]] std::exception_ptr settled_shortage(const DeviceMemoryExhausted& exhausted) noexcept {
+        if (!settle_after_memory_exhausted()) { std::abort(); }
+        ++memory_exhausted_recoveries_;
+        // The device's shortage does not mean the host has memory for its message: the request's error
+        // is the prepared one when the text cannot be built (candidates RX-309).
+        return error_or(device_shortage_error_, [&] {
+            return RequestError(RequestErrorKind::Unavailable, std::string(exhausted.what()) + "; the request can be retried");
+        });
+    }
+    // Of a unit, or of maintenance between rounds. False when the Engine stopped.
+    bool recover_shortage_locked(const DeviceMemoryExhausted& exhausted) noexcept {
+        return recover_unit_failure_locked(settled_shortage(exhausted), false, RecoveryCause::MemoryShortage);
+    }
+    // Of an idle Engine's own work (`what`: a resize, the periodic save). No request fails with it, so such failures in a row
+    // never stop the Engine: after kMaximumUnitRecoveries of them the log alone hears of the next, and what it left half
+    // done raises the shortage again in the next unit that needs it (ExpertResidency::half_changed).
+    bool recover_idle_shortage_locked(const DeviceMemoryExhausted& exhausted, const char* what) noexcept {
+        if (idle_shortages_in_a_row_ >= kMaximumUnitRecoveries) {
+            if (!settle_after_memory_exhausted()) { std::abort(); }
+            publish_diagnostic(diagnostics_, DiagnosticLevel::Warning, "%s failed again: %s", what, exhausted.what());
+            return true;
+        }
+        ++idle_shortages_in_a_row_;
+        const std::exception_ptr error = settled_shortage(exhausted);
+        if (recover_locked(error, true, nullptr, RecoveryCause::MemoryShortage)) { return true; }
+        fail_all_locked(error);
+        return false;
     }
 
     // The worker holds execution_mutex_ across the failing operation and this cleanup, so no
@@ -3251,6 +3284,7 @@ private:
     void save_prefix_cache_if_due() {
         if (prefix_save_interval_.count() == 0 || Clock::now() < next_prefix_save_) { return; }
         const auto started = Clock::now();
+        next_prefix_save_  = started + prefix_save_interval_; // also after a save that throws (IC-D310)
         const auto saved   = instance_.program->save_prefix_cache_now(CancellationView([this] {
             std::lock_guard lock(queue_mutex_);
             return stopping_;
@@ -3493,6 +3527,9 @@ private:
                         std::scoped_lock execution_lock(execution_mutex_);
                         try {
                             save_prefix_cache_if_due();
+                            idle_shortages_in_a_row_ = 0;
+                        } catch (const DeviceMemoryExhausted& exhausted) {
+                            if (!recover_idle_shortage_locked(exhausted, "the periodic prefix cache save")) { return; }
                         } catch (...) {
                             fail_all_locked(std::current_exception());
                             return;
@@ -3510,6 +3547,9 @@ private:
                             try {
                                 hold_queued_sources(); // a hold past its deadline keeps nothing from the resize
                                 instance_.program->maintain();
+                                idle_shortages_in_a_row_ = 0;
+                            } catch (const DeviceMemoryExhausted& exhausted) {
+                                if (!recover_idle_shortage_locked(exhausted, "VRAM or RAM resize outside rounds")) { return; }
                             } catch (const std::exception& error) {
                                 publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
                                                    "VRAM or RAM resize outside rounds failed: %s", error.what());
@@ -3544,6 +3584,8 @@ private:
             if (maintain_busy) {
                 try {
                     instance_.program->maintain_busy();
+                } catch (const DeviceMemoryExhausted& exhausted) {
+                    if (!recover_shortage_locked(exhausted)) { return; }
                 } catch (const std::exception& error) {
                     publish_diagnostic(diagnostics_, DiagnosticLevel::Warning, "RAM resize between rounds failed: %s",
                                        error.what());
@@ -3822,23 +3864,12 @@ private:
                 watch_progress(executed);
                 publish_runtime_stats();
                 raise_device_error_after_release(); // before a successful unit resets the failure count
-                if (executed) { unit_recoveries_in_a_row_ = 0; }
+                if (executed) { unit_recoveries_in_a_row_ = idle_shortages_in_a_row_ = 0; }
             } catch (const RecoverableExecutionError&) {
                 if (!recover_unit_failure_locked(std::current_exception())) { return; }
                 executed = true;
             } catch (const DeviceMemoryExhausted& exhausted) {
-                // Not sticky: once the enqueued work has drained the device serves on. Any other error then
-                // means its context is lost, which only a restart recovers (as CUDA_CHECK aborts on one).
-                if (!settle_after_memory_exhausted()) { std::abort(); }
-                ++memory_exhausted_recoveries_;
-                // The device's shortage does not mean the host has memory for its message: the request's error
-                // is the prepared one when the text cannot be built (candidates RX-309).
-                if (!recover_unit_failure_locked(error_or(device_shortage_error_, [&] {
-                        return RequestError(RequestErrorKind::Unavailable,
-                                            std::string(exhausted.what()) + "; the request can be retried");
-                    }))) {
-                    return;
-                }
+                if (!recover_shortage_locked(exhausted)) { return; }
                 executed = true;
             } catch (const ArenaExhausted& overflow) {
                 // A workspace too small for the unit (a plan that missed an allocation, GitHub #115). The arena
@@ -4008,6 +4039,7 @@ private:
     // workspace_overflow_recoveries).
     static constexpr std::uint32_t kMaximumUnitRecoveries = 8;
     std::uint32_t unit_recoveries_in_a_row_     = 0;
+    std::uint32_t idle_shortages_in_a_row_      = 0; // recover_idle_shortage_locked's, since work that succeeded
     // A device failure a Program reported after releasing a lane in place (note_device_error_after_release).
     std::exception_ptr device_error_after_release_;
     std::uint64_t memory_exhausted_recoveries_ = 0;

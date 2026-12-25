@@ -340,7 +340,8 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
     root.need = E;
     if (resumed) { root.follow = resume->follow; }
     if (lane == kNoLane) { prefix_ssd_wait_ = false; }
-    if (base.reuse && n > 1) {
+    // A cache waiting to be emptied (a withdrawal or an activation failed) serves nothing meanwhile (IC-D333).
+    if (base.reuse && n > 1 && !clear_prefix_on_release_) {
         prefix_->poll();
         pc::MatchResult match = index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
         if (prefix_->await_extended_capture(match.path, prompt.token_ids, options_.free_cache_resume)) {
@@ -1070,7 +1071,7 @@ std::uint32_t ProgramImpl::prefix_frontier(const Lane& lane, bool finishing) con
 }
 
 void ProgramImpl::prefix_publish(Lane& lane, std::uint32_t frontier) {
-    if (!prefix_ || !lane.prefix.reuse) { return; }
+    if (!prefix_ || !lane.prefix.reuse || clear_prefix_on_release_) { return; }
     // Without free cache resume only what whole prefill calls computed is published. Decode's KV differs, and so may that of
     // the prompt's shorter last call: another request that computes the same blocks in a call of another width would read
     // these pages for its own, and its reply would depend on this one. A request resumes at those boundaries alone.

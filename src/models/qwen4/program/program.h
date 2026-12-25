@@ -858,7 +858,7 @@ public:
     // After a runtime::RecoverableExecutionError from a call: releases every lane without
     // publishing, lets the prefix cache's transfers land and empties the cache when the failed
     // round may have published into it. False when that fails (the Engine fails everything).
-    [[nodiscard]] bool recover_after_failure() noexcept;
+    [[nodiscard]] bool recover_after_failure(runtime::RecoveryCause cause) noexcept;
     // Releases every lane, saves the expert cache's state and then the prefix cache's Host tier
     // when a file is attached.
     void shutdown_cleanup() noexcept;

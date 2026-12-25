@@ -256,7 +256,7 @@ public:
     FinishResult finish(SequenceHandle) noexcept;
     FinishResult abort(SequenceHandle s) noexcept { return finish(s); }
     void fail_all_cleanup() noexcept;
-    bool recover_after_failure() noexcept;
+    bool recover_after_failure(runtime::RecoveryCause cause) noexcept;
     void shutdown_cleanup() noexcept;
 
     [[nodiscard]] MemoryUsage memory_usage() const noexcept;

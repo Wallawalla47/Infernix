@@ -278,7 +278,7 @@ DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept { return i
 FinishResult Program::finish(SequenceHandle sequence) noexcept { return impl_->finish(sequence); }
 AbortResult Program::abort(SequenceHandle sequence) noexcept { return impl_->abort(sequence); }
 void Program::fail_all_cleanup() noexcept { impl_->release_all(); }
-bool Program::recover_after_failure() noexcept { return impl_->recover(); }
+bool Program::recover_after_failure(runtime::RecoveryCause cause) noexcept { return impl_->recover(cause); }
 void Program::shutdown_cleanup() noexcept {
     impl_->release_all();
     impl_->save_prefix_cache_for_shutdown();

@@ -883,8 +883,13 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
     return out;
 }
 
-bool ProgramImpl::recover_after_failure() noexcept {
+bool ProgramImpl::recover_after_failure(runtime::RecoveryCause cause) noexcept {
     abandon_commit_gate(); // a failed round's gated commit, before anything waits for the device
+    const bool shortage = cause == runtime::RecoveryCause::MemoryShortage;
+    const bool refill   = residency_ && (shortage || residency_->half_changed());
+    // What the prompt calls published before the wait that met the shortage may never have been computed.
+    clear_prefix_on_release_ = clear_prefix_on_release_ || (shortage && prefix_);
+    if (refill) { residency_->forget_loans(); } // the lanes below give back leases that end here
     try {
         for (std::uint32_t i = 0; i < options_.max_concurrency; ++i) {
             if (lanes_[i].phase != Phase::Free) { release(i); }
@@ -900,14 +905,22 @@ bool ProgramImpl::recover_after_failure() noexcept {
         clear_front_exchange();
         if (residency_) { residency_->abandon_round(); }
         if (cpu_service_ && !cpu_service_->reset()) { return false; }
-        if (prefix_) {
+        if (prefix_ && clear_prefix_on_release_) {
+            prefix_->clear();
+            prefix_withdrawal_ = {}; // its references would name the rebuilt index's entries
+            paused_captures_.clear();
+        } else if (prefix_) {
             prefix_->drain();
-            if (clear_prefix_on_release_) {
-                prefix_->clear();
-                prefix_withdrawal_ = {}; // its references would name the rebuilt index's entries
-            }
         }
         clear_prefix_on_release_ = false;
+        if (refill) {
+            // Leases no released lane held (an idle resize met the shortage).
+            stream_lease_ = stream_wide_lease_ = stream_walk_lease_ = work_lease_ = {};
+            stream_ring_bytes_ = stream_wide_bytes_ = stream_walk_bytes_ = 0;
+            if (!residency_->rebuild(device_.stream)) { return false; }
+            if (frames_) { frames_->resync(); }
+        }
+        if (shortage && drafter_pool_ && !drafter_pool_->reset(device_.stream)) { return false; }
         return true;
     } catch (...) {
         return false;

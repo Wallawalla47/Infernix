@@ -36,7 +36,7 @@ struct Program {
     bool dirty = false, recovers = true;
     int recoveries = 0;
 
-    bool recover_after_failure() noexcept {
+    bool recover_after_failure(infernix::runtime::RecoveryCause) noexcept {
         ++recoveries;
         if (recovers) { dirty = false; }
         return recovers;

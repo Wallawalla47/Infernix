@@ -552,7 +552,9 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
         Lane& l         = lane(*std::exchange(pause_, std::nullopt));
         result.request_timings     = l.timings;
         result.request_speculative = l.speculation;
-        if (result.published && captures_reply(l, 1)) { capture_reply(l, slot, true); }
+        if (result.published && captures_reply(l, 1)) {
+            if (const std::exception_ptr shortage = capture_reply(l, slot, true)) { std::rethrow_exception(shortage); }
+        }
         runtime::paged_prefix::CacheLedger::Paused published;
         release_prefix(l, result.published ? &published : nullptr);
         if (result.published) {
@@ -739,6 +741,8 @@ CommitResult Program::commit(PendingBatch&& batch, std::span<const runtime::Comm
         drafter_->commit_paths(std::span(paths).first(decisions.size()), taps(), batch.paths_.columns, device_.stream);
     } else if (drafter_ && enters) {
         drafter_->commit(std::span(columns).first(decisions.size()), taps(), batch.width_, device_.stream);
+    } else if (drafter_) {
+        drafter_->forget_projection(); // every row ended: no later round's columns are the ones projected (IC-D285)
     }
     pending_      = 0;
     batch.owner_  = nullptr;
@@ -751,6 +755,7 @@ DiscardResult Program::abort_pending(PendingBatch&& batch) noexcept {
     if (pending_ == 0 || batch.owner_ != this || batch.serial_ != pending_) { return {}; }
     pending_     = 0;
     batch.owner_ = nullptr;
+    if (drafter_) { drafter_->forget_projection(); }
     return {runtime::ConsumeStatus::Consumed, std::exchange(batch.rows_, 0)};
 }
 
@@ -764,7 +769,7 @@ FinishResult Program::end(SequenceHandle s, bool keep) noexcept {
     result.constrained_draws = std::move(l.draws);
     if (gate_) { result.ablation_gate = ablate::gate_decision(l.gate, *gate_); }
     // A block's worth of tokens pays for the snapshot's copy. A decision (publish_endpoint) has no next turn.
-    if (keep && l.options.publish_endpoint && captures_reply(l, runtime::prefix_cache::kBlockTokens)) { capture_reply(l, s.lane); }
+    if (keep && l.options.publish_endpoint && captures_reply(l, runtime::prefix_cache::kBlockTokens)) { result.device_error = capture_reply(l, s.lane); }
     l.prefix.finished = keep;
     release_prefix(l);
     result.cache_created_prompt_tokens = l.cached;
@@ -773,6 +778,7 @@ FinishResult Program::end(SequenceHandle s, bool keep) noexcept {
 }
 
 void Program::fail_all_cleanup() noexcept {
+    if (drafter_) { drafter_->forget_projection(); }
     pending_ = 0;
     clock_   = nullptr;
     binding_.reset();
@@ -783,10 +789,11 @@ void Program::fail_all_cleanup() noexcept {
     }
 }
 
-bool Program::recover_after_failure() noexcept {
+bool Program::recover_after_failure(runtime::RecoveryCause cause) noexcept {
     const bool drained = cudaStreamSynchronize(device_.stream) == cudaSuccess &&
                          cudaStreamSynchronize(device_.transfer_stream) == cudaSuccess;
     fail_all_cleanup();
+    if (cause == runtime::RecoveryCause::MemoryShortage && prefix_) { ledger_.rebuild(*prefix_); }
     return drained;
 }
 

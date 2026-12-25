@@ -189,11 +189,13 @@ bool Program::prefill_joins(std::span<const SequenceHandle> units, SequenceHandl
 PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHandle> sequences,
                                                     runtime::ExecutionTiming* failed_timing,
                                                     runtime::TokenMaskProvider* masks) {
+    impl_->raise_release_error();
     return impl_->advance_prefill_group(sequences, failed_timing, masks);
 }
 
 PrefillProgress Program::advance_prefill(SequenceHandle h, runtime::ExecutionTiming* t,
                                          runtime::TokenMaskProvider* m) {
+    impl_->raise_release_error();
     return impl_->advance_prefill(h, t, m);
 }
 
@@ -206,6 +208,7 @@ std::uint32_t Program::round_group(SequenceHandle s) const { return impl_->round
 PendingBatch Program::decode(std::span<const SequenceHandle> s,
                              std::span<const runtime::RoundBudget> b, runtime::ExecutionTiming* t,
                              runtime::TokenMaskProvider* m) {
+    impl_->raise_release_error();
     return impl_->decode(s, b, t, m);
 }
 
@@ -228,7 +231,7 @@ FinishResult Program::finish(SequenceHandle s) noexcept { return impl_->finish(s
 
 AbortResult Program::abort(SequenceHandle s) noexcept { return impl_->abort(s); }
 
-bool Program::recover_after_failure() noexcept { return impl_->recover_after_failure(); }
+bool Program::recover_after_failure(runtime::RecoveryCause cause) noexcept { return impl_->recover_after_failure(cause); }
 
 void Program::fail_all_cleanup() noexcept { impl_->fail_all_cleanup(); }
 

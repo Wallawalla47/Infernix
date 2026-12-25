@@ -166,7 +166,7 @@ public:
     [[nodiscard]] FinishResult abort(SequenceHandle s) noexcept { return end(s, false); }
     void fail_all_cleanup() noexcept;
     void shutdown_cleanup() noexcept;
-    [[nodiscard]] bool recover_after_failure() noexcept;
+    [[nodiscard]] bool recover_after_failure(runtime::RecoveryCause cause) noexcept;
 
     [[nodiscard]] ScoreResult causal_score(PreparedPrompt&&, std::uint32_t first_target, const ScoreOptions&);
 
@@ -384,7 +384,8 @@ private:
     // The state after a reply, or at a pause past the prompt, under the keys of a later prompt that holds the reply: whether it is worth
     // keeping, at least `gain` tokens past the lane's deepest snapshot, and the snapshot. A failure costs the snapshot alone.
     [[nodiscard]] bool captures_reply(const Lane& l, std::uint32_t gain) const noexcept;
-    void capture_reply(Lane& l, std::uint32_t slot, bool pausing = false) noexcept;
+    // The shortage that kept it from the cache, for the Engine; any other failure is logged.
+    std::exception_ptr capture_reply(Lane& l, std::uint32_t slot, bool pausing = false) noexcept;
     // What a request may start from: its prompt, or a reply paused past it, whose last token is pending.
     [[nodiscard]] bool resumes_reply(const RequestBasePlan& base, const ResumeState* resume) const noexcept {
         return plan_.spec.replies && resume != nullptr && resume->frontier() >= base.limits.prompt_tokens;

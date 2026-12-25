@@ -113,6 +113,7 @@ DecodeGraphExecutable& DecodeGraphFamily::install(DecodeGraphProfile& profile) {
     if (it == topologies.end()) { throw std::logic_error("CUDA Graph topology is unavailable"); }
     const auto index = static_cast<std::size_t>(&profile - profiles.data());
     if (it->installed_profile != index) {
+        it->installed_profile = std::numeric_limits<std::size_t>::max(); // a refused update leaves the executable undefined
         it->executable.update(profile.definition);
         it->installed_profile = index;
     }

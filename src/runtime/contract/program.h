@@ -3,6 +3,7 @@
 #include "infernix/types/cancellation.h"
 #include "infernix/types/generation.h"
 #include "infernix/types/memory.h"
+#include "runtime/contract/execution.h"
 
 #include <concepts>
 #include <cstdint>
@@ -28,9 +29,10 @@ concept EngineProgramContract = requires(typename Types::Program& program, const
                                          typename Types::BindingReservation& reservation,
                                          std::span<const typename Types::SequenceHandle> sequences,
                                          const typename Types::SequenceHandle& sequence) {
-    // Recovery from a RecoverableExecutionError (or a stall, YJ-02): the Program discards the failed
-    // requests' state and keeps serving; false when it could not.
-    { program.recover_after_failure() } -> std::same_as<bool>;
+    // Recovery from a RecoverableExecutionError (or a stall, YJ-02) or from a GPU memory shortage, whose work has been
+    // waited for (settle_after_memory_exhausted): the Program discards the failed requests' state, after a shortage also
+    // everything else it holds beside its weights, and keeps serving; false when it could not.
+    { program.recover_after_failure(RecoveryCause{}) } -> std::same_as<bool>;
     // The resize of resources outside rounds: the Program asks for maintenance through the waker and the
     // worker runs it under the execution lock, maintain() while idle and maintain_busy() between rounds
     // while requests run (the RAM tiers' resize, which must not wait for an idle moment).

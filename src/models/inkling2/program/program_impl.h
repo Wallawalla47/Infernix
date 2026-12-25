@@ -717,8 +717,8 @@ public:
     void ledger_keys(Lane& lane);
 
     // free-cache-resume: the state after a finished reply, at least a block past the lane's deepest snapshot, for the conversation's next
-    // turn. Before the lane's release; a failure costs the snapshot alone.
-    void keep_reply(std::uint32_t idx) noexcept;
+    // turn. Before the lane's release; a failure costs the snapshot alone. A shortage of GPU memory is returned, for the Engine.
+    [[nodiscard]] std::exception_ptr keep_reply(std::uint32_t idx) noexcept;
 
     // A pause's publication: the lane's full blocks through its frontier F (ledger_keys) and its endpoint at F when the
     // snapshot's key is private or prompt-computed (a frontier past the prompt inside the prompt's last block would be
@@ -860,10 +860,11 @@ public:
         pause_.reset();
     }
 
-    bool recover() noexcept {
+    bool recover(runtime::RecoveryCause cause) noexcept {
         try {
             release_all();
             CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+            if (cause == runtime::RecoveryCause::MemoryShortage && prefix_) { ledger_.rebuild(*prefix_); }
             return true;
         } catch (...) {
             return false;

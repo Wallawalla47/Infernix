@@ -337,6 +337,17 @@ void DeviceContext::flush() const {
     CUDA_CHECK(status);
 }
 
+namespace {
+// A shortage keeps its kind: a timer may be made while requests run (IC-D314).
+[[noreturn]] void throw_event_failed(const char* what, cudaError_t err) {
+    if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        throw DeviceMemoryExhausted(cuda_error_message(what, err));
+    }
+    throw std::runtime_error(cuda_error_message(what, err));
+}
+} // namespace
+
 CudaEventTimer::CudaEventTimer(const DeviceContext& ctx) : CudaEventTimer(ctx, ctx.stream) {}
 
 CudaEventTimer::CudaEventTimer(const DeviceContext& ctx, cudaStream_t stream) : stream_(stream) {
@@ -346,14 +357,12 @@ CudaEventTimer::CudaEventTimer(const DeviceContext& ctx, cudaStream_t stream) : 
     cudaEvent_t start = nullptr;
     cudaEvent_t stop  = nullptr;
     cudaError_t err   = cudaEventCreate(&start);
-    if (err != cudaSuccess) {
-        throw std::runtime_error(cuda_error_message("cudaEventCreate(start) failed", err));
-    }
+    if (err != cudaSuccess) { throw_event_failed("cudaEventCreate(start) failed", err); }
 
     err = cudaEventCreate(&stop);
     if (err != cudaSuccess) {
         destroy_event(start);
-        throw std::runtime_error(cuda_error_message("cudaEventCreate(stop) failed", err));
+        throw_event_failed("cudaEventCreate(stop) failed", err);
     }
 
     start_ = start;
@@ -419,9 +428,7 @@ float CudaEventTimer::stop_ms() {
 CudaCompletionEvent::CudaCompletionEvent(const DeviceContext& ctx) : device_(ctx.device) {
     ctx.bind_to_current_thread();
     const cudaError_t err = cudaEventCreateWithFlags(&event_, cudaEventDisableTiming);
-    if (err != cudaSuccess) {
-        throw std::runtime_error(cuda_error_message("cudaEventCreateWithFlags failed", err));
-    }
+    if (err != cudaSuccess) { throw_event_failed("cudaEventCreateWithFlags failed", err); }
 }
 
 CudaCompletionEvent::~CudaCompletionEvent() { destroy_event(event_); }
@@ -570,9 +577,18 @@ public:
         fill(staged);
         launch(staged);
         CUDA_CHECK(cudaGetLastError());
-        cudaEvent_t done = take_event();
-        CUDA_CHECK(cudaEventRecord(done, stream));
-        live_.push_back(Span{head_, head_ + span, done});
+        try {
+            cudaEvent_t done = take_event();
+            spare_.push_back(done); // until it stands for the span
+            CUDA_CHECK(cudaEventRecord(done, stream));
+            live_.push_back(Span{head_, head_ + span, done});
+            spare_.pop_back();
+        } catch (...) {
+            // The kernel may still read a span that nothing lists, and the next upload would write over it.
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaGetLastError();
+            throw;
+        }
         head_ += span;
         return true;
     }

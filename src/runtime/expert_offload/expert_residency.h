@@ -53,6 +53,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -202,6 +203,7 @@ public:
     struct FrameLease {
         std::uint32_t pool = 0, first = 0, count = 0;
         DeviceSpan memory; // the run's bytes (whole frames of its pool)
+        std::uint32_t generation = 0; // the cache's at the loan: after a rebuild the frames are the cache's again
         [[nodiscard]] bool valid() const noexcept { return count != 0; }
     };
     // Bytes that may be lent now as one run: the largest of the pools' runs (backed, not lent,
@@ -281,6 +283,19 @@ public:
         FrameLease lease_;
         cudaStream_t compute_ = nullptr;
     };
+
+    // ---- after a GPU memory shortage
+    // An operation that an exception ended half way leaves the policy, the tables, the loads and the loans telling
+    // different stories. It is marked, whoever drops the exception, and the next operation reports a shortage instead of
+    // computing from the wrong frames. The Program's recovery then rebuilds: forget_loans() before it releases its lanes
+    // (the leases out end: giving one back only clears it), rebuild() once none computes in a frame any more.
+    [[nodiscard]] bool half_changed() const noexcept { return half_changed_; }
+    void forget_loans() noexcept;
+    // Every expert absent; no load, demotion, reservation or loan under way; both tables written again; then a warm start
+    // from the ranking as it stood (none when memory is still short: the cache fills as after a cold start). The bytes in
+    // the frames are not trusted: work enqueued before the shortage may never have run. With an SSD tier its round is
+    // closed first (abandon_round). False: the device does not answer.
+    [[nodiscard]] bool rebuild(cudaStream_t compute) noexcept;
 
     // SSD tier mode: records come from `tier` (owned by the caller, outliving this), not the banks.
     // Before the first round and before warm_start. `exclusive`: the exclusive RAM layout's tier (RAM holds what
@@ -422,6 +437,28 @@ private:
         [[nodiscard]] std::uint8_t* base() const noexcept;
     };
 
+    // Marks the cache half changed when an exception leaves its scope.
+    class Changing {
+    public:
+        explicit Changing(ExpertResidency& owner) noexcept : owner_(owner), unwinding_(std::uncaught_exceptions()) {}
+        ~Changing() {
+            if (std::uncaught_exceptions() > unwinding_) { owner_.half_changed_ = true; }
+        }
+        Changing(const Changing&)            = delete;
+        Changing& operator=(const Changing&) = delete;
+
+    private:
+        ExpertResidency& owner_;
+        int unwinding_;
+    };
+    void require_whole() const {
+        if (half_changed_) [[unlikely]] { report_half_changed(); }
+    }
+    [[noreturn]] static void report_half_changed();
+    [[nodiscard]] std::unique_ptr<expert_cache::CacheController> make_controller(const Pool& pool) const;
+    // rebuild's first half: the state of a start, with the frames that are mapped.
+    void reset(cudaStream_t compute);
+
     [[nodiscard]] Pool& pool_of(std::uint32_t key) noexcept { return pools_[pool_of_layer_[key / experts_]]; }
     [[nodiscard]] const Pool& pool_of(std::uint32_t key) const noexcept { return pools_[pool_of_layer_[key / experts_]]; }
     // Frames per pool for `frames` average frames.
@@ -550,6 +587,8 @@ private:
     bool frozen_               = false;
     // A frame loan failed in a way the tier and the table cannot be reconciled from (run_lend_steps): no more are made.
     bool lend_broken_ = false;
+    bool half_changed_        = false; // an exception left an operation half way (Changing)
+    std::uint32_t generation_ = 0;     // of the leases: raised by forget_loans
     // VramPolicy::Adaptive (candidates §7.6 D12, the replay's TierSim._adaptive_step; the GGUF imports' default):
     // Basalt's adaptive tier decides the promotions. Every key's live route count
     // decays by DECAY each round; a non-resident key counted FLOOR or more is a candidate; the pool's free room

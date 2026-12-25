@@ -565,6 +565,7 @@ FinishResult ProgramImpl::finish(SequenceHandle handle) noexcept {
         // The prefix cache retains the finished context: its blocks and an endpoint snapshot.
         hybrid_finish_lane(sequences[lane], true, &out.cache_created_prompt_tokens);
         clear_lane(sequences[lane], request);
+        out.device_error = std::exchange(hybrid_release_error_, nullptr);
         out.status = runtime::ConsumeStatus::Consumed;
     } catch (...) {
         // The reply is whole on the host; the device failed under the work still enqueued (an out-of-memory
@@ -602,14 +603,18 @@ AbortResult ProgramImpl::abort(SequenceHandle handle) noexcept {
                            synchronized && !withdrawn && endpoint_consistent(requests[lane], sequences[lane]));
     }
     clear_lane(sequences[lane], requests[lane]);
+    if (!out.device_error) { out.device_error = std::exchange(hybrid_release_error_, nullptr); }
     out.status = runtime::ConsumeStatus::Consumed;
     return out;
 }
 
-bool ProgramImpl::recover_after_failure() noexcept {
+bool ProgramImpl::recover_after_failure(runtime::RecoveryCause cause) noexcept {
     // The Engine raises the error between units, so only a pending batch would leave a lane's
     // state undefined.
     if (pending_transaction_) { return false; }
+    const bool shortage = cause == runtime::RecoveryCause::MemoryShortage;
+    const bool refill   = offload && (shortage || offload->engine().half_changed());
+    if (refill) { offload->forget_loans(); } // the lanes below give back leases that end here
     try {
         device.synchronize();
     } catch (...) { return false; }
@@ -617,12 +622,13 @@ bool ProgramImpl::recover_after_failure() noexcept {
     // A mask's upload may be what failed: its slot is recorded as holding the new mask before the copy.
     std::fill(grammar_held.begin(), grammar_held.end(), nullptr);
     // Offloaded experts: a round that failed an expert read left undefined outputs, which prefix
-    // entries it published may hold.
-    bool failed_round = false;
+    // entries it published may hold. After a shortage any entry may: a drafted round's fold, a snapshot's image
+    // and a tap are published before anything waits for the work that writes them.
+    bool failed_round = shortage;
     if (offload) {
         offload->drop_round();
         offload->engine().abandon_round();
-        failed_round = offload->engine().take_failed_round();
+        failed_round = offload->engine().take_failed_round() || failed_round;
         if (!offload->engine().reset_cpu_service()) { return false; }
     }
     // The lanes go first: each releases references into the index (its path, its pins, its snapshots), which a
@@ -636,7 +642,8 @@ bool ProgramImpl::recover_after_failure() noexcept {
         clear_lane(sequences[lane], requests[lane]);
     }
     if (failed_round) { hybrid_reset_cache(); }
-    return true;
+    hybrid_release_error_ = nullptr;
+    return !refill || offload->refill(device.stream);
 }
 
 void ProgramImpl::fail_all_cleanup() noexcept {
