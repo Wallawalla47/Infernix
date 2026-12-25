@@ -20,6 +20,7 @@
 #include "models/conformance/turn_start.h"
 #include "models/conformance/waiting.h"
 #include "models/conformance/withdrawal.h"
+#include "models/qwen4/resident_experts.h"
 
 #include <algorithm>
 #include <chrono>
@@ -67,15 +68,18 @@ int main(int argc, char** argv) {
     const char* artifact = real_test_artifact(family->artifact_variable);
     if (artifact == nullptr) { return 77; }
 
-    int failures = 0;
+    const bool offloaded = !family->absent_offloaded.empty() && !resident_experts(start_options(*family, artifact, 2));
+    int failures         = 0;
     for (const Scenario& scenario : kScenarios) {
         if (!asked(scenario.name)) { continue; }
         const std::string name(scenario.name);
-        const auto absent = std::ranges::find(family->absent, scenario.name, &Absence::scenario);
-        if (absent != family->absent.end() && args.size() == 1) {
+        const auto absent_in = [&](std::span<const Absence> list) {
+            const auto absent = std::ranges::find(list, scenario.name, &Absence::scenario);
+            if (absent == list.end() || args.size() != 1) { return false; }
             std::printf("-- %s: absent, %s\n", name.c_str(), std::string(absent->reason).c_str());
-            continue;
-        }
+            return true;
+        };
+        if (absent_in(family->absent) || (offloaded && absent_in(family->absent_offloaded))) { continue; }
         const auto start = std::chrono::steady_clock::now();
         int failed       = 0;
         try {

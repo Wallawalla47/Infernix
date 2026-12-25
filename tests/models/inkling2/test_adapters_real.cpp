@@ -429,8 +429,11 @@ void gated_head(const std::filesystem::path& artifact, const std::filesystem::pa
         const infernix::GenerationResult r = engine.generate(reply_prompt(engine, 1), options);
         require(r.ablation_gate && !r.ablation_gate->cut && count(r) == 0, "gated head: an unselected reply holds the adapter's tokens");
     }
-    const auto held = count(beside.wait());
-    require(held == 1024, "gated head: a selected reply lost the adapter's head in " + std::to_string(1024 - held) + " of 1024 tokens beside requests with a penalty");
+    // Token for token: the stock head goes on with the marked tokens of the text before it, but not always with the one that the adapter lifts most.
+    const std::vector<infernix::TokenId> held = beside.wait().generated_token_ids, &expected = alone.generated_token_ids;
+    std::size_t lost = held.size() == expected.size() ? 0 : 1024;
+    for (std::size_t i = 0; lost != 1024 && i < held.size(); ++i) { lost += held[i] != expected[i] ? 1 : 0; }
+    require(lost == 0, "gated head: a selected reply lost the adapter's head in " + std::to_string(lost) + " of 1024 tokens beside requests with a penalty");
     std::cout << "dynamic LoRA of the head: a selected reply keeps it beside requests with a penalty\n";
 }
 

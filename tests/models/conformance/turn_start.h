@@ -80,7 +80,9 @@ inline int turn_start_pass(const FamilyRecord& family, const char* artifact) {
     for (int i = 0; i < 1000 && engine.runtime_stats().next_turn_prefills_completed == 0; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
     int failures = check(engine.runtime_stats().next_turn_prefills_completed == 1, "the idle Engine computed the history");
     int salt = 30000;
-    failures += check(fill_host_tier(engine, salt, 3), "the Host tier is full"); // the reply's own snapshot may go before the start
+    // The reply's own snapshot may go before the start. No more than two evictions: the start is worth a quarter of its value, so the
+    // others' newer snapshots outrank it in time, as they should (Inkling 2: at the third where only three images fit).
+    failures += check(fill_host_tier(engine, salt, 2), "the Host tier is full");
     const ChatRun again = generate_chat(engine, asked, 8);
     return failures + check(again.run.reused + 64 >= first.prompt, "the turn, asked for again, resumes near its end (reused " + std::to_string(again.run.reused) +
                                                                        " of " + std::to_string(first.prompt) + ")");

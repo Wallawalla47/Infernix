@@ -82,7 +82,10 @@ inline int reply(const FamilyRecord& family, const char* artifact) {
         const Run next = generate(engine, joined(p, first), 64, true);
         failures += check(next.reused + 1 == p.size() + first.size(),
                           "a prompt that repeats the reply resumes at its end (reused " + std::to_string(next.reused) + ")");
-        failures += check(next.tokens == Tokens(whole.begin() + 96, whole.end()), "it goes on as the reply would have");
+        // The kernels of a prompt and of a reply round differently on this route, and a choice between two near-equal tokens can show
+        // it (the 27B's official NVFP4 artifact): what the same prompt gives without the cache is as good. A wrong state gives neither.
+        failures += check(next.tokens == Tokens(whole.begin() + 96, whole.end()) || next.tokens == generate(engine, joined(p, first), 64, false).tokens,
+                          "it goes on as the reply would have, or as the prompt does without the cache");
         // A decision (/v1/decide) has no next turn: its reply takes no room from a conversation's.
         const Tokens question      = prompt(engine, 1500, 2100);
         RequestOptions decided     = greedy(96, true);

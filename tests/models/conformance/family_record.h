@@ -53,10 +53,15 @@ struct FamilyRecord {
     bool cancel_aborts     = false; // Program::abort issues device work when a decoding request is cancelled: a fault there must fire
     memory_exhausted::Coverage memory_coverage = {}; // what the memory scenario's sweep must reach
     std::span<const Absence> absent            = {};
+    std::span<const Absence> absent_offloaded  = {}; // on an artifact whose routed experts are offloaded, as well
 };
 
 inline constexpr Absence kQwen35Absent[] = {{"memory", "infernix_qwen3_5_memory_exhausted_real_test runs its steps"}};
 inline constexpr Absence kQwen4Absent[]  = {{"memory", "infernix_qwen4_memory_exhausted_real_test runs its steps"}};
+inline constexpr Absence kQwen4OffloadedAbsent[] = {
+    {"paused_prompt", "a long prompt runs as one walk of the layers, inside which no request is paused"},
+    {"packed_rows", "the seam for a planted row is in a prompt call of its own, and a long prompt runs as one walk of the layers"},
+    {"side_by_side", "a second prompt waits while the first walks the layers, so nothing is computed twice"}};
 
 inline constexpr Absence kInklingAbsent[] = {{"waiting", "its Program does not load a waiting request's blocks ahead of its lane"},
                                              {"packed_rows", "it reads the lanes' flags before every publication, with no seam for a planted one"}};
@@ -72,7 +77,8 @@ inline constexpr FamilyRecord kFamilies[] = {
      .kv                = KvCacheStorage::Int8Group64,
      .free_resume       = true,
      .pause_is_fast_path = true,
-     .absent            = kQwen4Absent},
+     .absent            = kQwen4Absent,
+     .absent_offloaded  = kQwen4OffloadedAbsent},
     {.name              = "inkling2",
      .artifact_variable = "INFERNIX_INKLING2_ARTIFACT",
      .kv                = KvCacheStorage::BFloat16,

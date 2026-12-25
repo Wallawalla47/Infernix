@@ -1345,6 +1345,10 @@ void test_update_rollback() {
         put(release / "a.txt", "new a");
         put(release / "z.txt", "new z");
         put(release / "sub" / "new.dll", "new file");
+        // Robocopy leaves a file as it is where the new one has the same size and time, as files written within one clock tick have.
+        for (const char* name : {"a.txt", "z.txt"}) {
+            fs::last_write_time(install / name, fs::last_write_time(release / name) - std::chrono::hours(1));
+        }
     };
     reset();
     const std::vector<std::string> added = prepare_update_rollback(release, install, dir / "backup");

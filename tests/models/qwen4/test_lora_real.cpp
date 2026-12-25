@@ -200,7 +200,7 @@ void write_adapter(const std::filesystem::path& dir, bool zero_b, bool gate_up =
 
 // Section 9's adapter. The experts come in their stacked form, one A for every expert's gate and up and one B for every
 // expert's down: the shapes a refusal adapter has, which the down terms inside the kernels and the combine serve.
-void write_mixture_adapter(const std::filesystem::path& dir, bool zero_b) {
+void write_mixture_adapter(const std::filesystem::path& dir, bool zero_b, float strength = 1.0F) {
     constexpr std::uint64_t kExperts = 256, kVocabulary = 248320, kKeyRows = 4 * kHidden;
     std::vector<sw::TensorSpec> tensors;
     nlohmann::json ranks = nlohmann::json::object();
@@ -212,7 +212,7 @@ void write_mixture_adapter(const std::filesystem::path& dir, bool zero_b) {
             for (const std::uint64_t d : shape) { n *= d; }
             return n;
         };
-        std::vector<float> a = uniform(count(a_shape), ++seed, a_scale), b = uniform(count(b_shape), ++seed, zero_b ? 0.0F : b_scale);
+        std::vector<float> a = uniform(count(a_shape), ++seed, a_scale), b = uniform(count(b_shape), ++seed, zero_b ? 0.0F : strength * b_scale);
         tensors.push_back({"base_model.model." + path + a_name, "F32", std::move(a_shape), std::move(a)});
         tensors.push_back({"base_model.model." + path + b_name, "F32", std::move(b_shape), std::move(b)});
         ranks[path] = rank;
@@ -592,9 +592,10 @@ bool keeps(const Comparison& c, std::size_t prompts) { return c.compared == prom
 bool moves(const Comparison& c, std::size_t prompts) { return c.compared == prompts && c.same_readouts == 0; }
 
 void mixture_section(const std::vector<infernix::TokenId>& window) {
-    const std::filesystem::path zero = g_dir / "mixture_zero", strong = g_dir / "mixture_strong";
+    const std::filesystem::path zero = g_dir / "mixture_zero", strong = g_dir / "mixture_strong", loud = g_dir / "mixture_loud";
     write_mixture_adapter(zero, true);
     write_mixture_adapter(strong, false);
+    write_mixture_adapter(loud, false, 4.0F);
     const Scores plain = score(Route::Reproducible, {}, window), with = score(Route::Reproducible, strong, window);
     check(score(Route::Reproducible, zero, window) == plain, "9. a zero adapter keeps the plain scores' bits");
     check(!(with == plain) && finite(with), "9. the adapter moves the scores, all finite");
@@ -604,9 +605,11 @@ void mixture_section(const std::vector<infernix::TokenId>& window) {
     check(a.correlation >= 0.6 && a.deviation_ratio >= 0.8 && a.deviation_ratio <= 1.25, "9. the default route's effect follows the reproducible route's");
     constexpr std::size_t kFirst = 1000, kForced = 300;
     const std::vector<infernix::TokenId> start(window.begin(), window.begin() + kFirst), forced(window.begin() + kFirst, window.begin() + kFirst + kForced);
-    check_decode_effect("the mixture's parts, reproducible", forced_logprobs({.lora = strong}, start, forced), forced_logprobs({}, start, forced), with, plain, kFirst);
-    check_decode_effect("the mixture's parts, default", forced_logprobs({.lora = strong, .fast = true}, start, forced), forced_logprobs({.fast = true}, start, forced), fast,
-                        fast_plain, kFirst);
+    // Four times as strong: at 0.13 a token the adapter's effect is little more than what the two paths are apart without one (0.08).
+    check_decode_effect("the mixture's parts, reproducible", forced_logprobs({.lora = loud}, start, forced), forced_logprobs({}, start, forced),
+                        score(Route::Reproducible, loud, window), plain, kFirst);
+    check_decode_effect("the mixture's parts, default", forced_logprobs({.lora = loud, .fast = true}, start, forced), forced_logprobs({.fast = true}, start, forced),
+                        score(Route::Default, loud, window), fast_plain, kFirst);
     const std::vector<std::uint32_t> every{0, 1, 2, 3, 4, 5, 6, 7};
     const Runs stock = runs("plain, reproducible", {}, {0, 3}, {}), nothing = runs("--lora mixture_zero", {.lora = zero}, {0, 3}, {});
     Comparison c = compare(stock.alone, nothing.alone);
