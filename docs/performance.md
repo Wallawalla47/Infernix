@@ -33,7 +33,8 @@ measured with that page's client-side method rather than this page's, and its ow
 [performance notes](qwen3_8-flash-next.md#performance). The same page compares the Qwen3.8-27B with
 NInfer and Ignis, and the drafters. Qwen4-35B-A3B has no row either: its figures (CLI and
 `infernix_decode_quality_gen` decode rates, plain and drafted, one to eight requests) are in its guide's
-[Drafting](qwen4-35b-a3b.md#drafting) section; this page's serving battery has not been run on it.
+[Drafting](qwen4-35b-a3b.md#drafting) section; this page's serving battery has not been run on it. Against other engines:
+[Qwen4-35B-A3B](performance/engine-comparison.md#qwen4-35b-a3b-infernix-vs-basalt-ninfer-sglang-and-vllm).
 
 Qwen3.8 and Qwen3.6-35B-A3B C=1 corpus points also supply their single-request phase tables.
 The Qwen3.6-27B NVFP4 MTP3 phase table comes from a corpus C=1 point whose full makespan is
