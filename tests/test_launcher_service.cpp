@@ -866,6 +866,46 @@ void test_answers_show_the_library_as_it_is_now() {
     fs::remove_all(data, ignored);
 }
 
+// IC-D207, IC-D246: what the launcher made for a configuration or a model goes with it: its kept prefix cache, and the
+// load-time estimates beside the artifact's expert state. Another configuration's cache and other files stay.
+void test_deleting_removes_the_launchers_own_files() {
+    const fs::path data   = fresh_dir("infernix-launcher-service-caches");
+    const fs::path caches = data / "launcher-prefix-cache";
+    const fs::path models = data / "models";
+    fs::create_directories(caches);
+    const auto put    = [](const fs::path& path) { std::ofstream(path, std::ios::binary) << "x"; };
+    const auto exists = [](const fs::path& path) { return fs::exists(path); };
+    {
+        Service service(data, Json::object());
+        const std::string model = service.model();
+        const Answer named      = service.post(model + "/configs", {{"name", "Second"}});
+        check(named.status == 200, "a named configuration is created");
+        std::string id = named.body.value("id", "");
+        const std::string path = "/launcher/api/models/" + id + "/config";
+        std::replace(id.begin(), id.end(), '@', '-');
+        const fs::path default_cache = caches / (std::string(kKey) + ".cache");
+        const fs::path named_cache   = caches / (id + ".cache");
+        const fs::path other_cache   = caches / "ffffffffffffffffffffffffffffffff.cache";
+        for (const fs::path& file : {default_cache, named_cache, other_cache}) { put(file); }
+        check(service.erase(path, Json::object()).status == 200, "the named configuration is deleted");
+        check(!exists(named_cache), "IC-D207: a deleted configuration leaves its prefix cache");
+        check(exists(default_cache) && exists(other_cache), "IC-D207: ...and takes no other one");
+
+        const std::vector<fs::path> sidecars = {models / "Service-Test.infernix.expert-state.cpu-rates",
+                                                models / "Service-Test.infernix.expert-state.cpu-rates-decode"};
+        for (const fs::path& file : sidecars) { put(file); }
+        put(models / "notes.cpu-rates");
+        const Answer gone = service.erase(model + "/files", {{"confirm", "Service-Test.infernix"}});
+        check(gone.status == 200, "the model is deleted, got " + gone.body.dump().substr(0, 300));
+        check(!exists(default_cache), "IC-D207: a deleted model leaves its prefix cache");
+        check(exists(other_cache), "IC-D207: ...and takes no other one");
+        check(!exists(sidecars[0]) && !exists(sidecars[1]), "IC-D246: a deleted model leaves its .cpu-rates files");
+        check(exists(models / "notes.cpu-rates"), "IC-D246: ...and takes no other file");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 // Routes infernix-serve does not have are not the launcher's either: a request there must not load a model for a 404.
 // And /health names no model once none is loaded.
 void test_public_routes_follow_the_server() {
@@ -953,6 +993,7 @@ int main(int argc, char** argv) {
         {"form body", test_a_long_form_body_names_the_content_type},
         {"rename", test_a_rename_keeps_model_ids_apart},
         {"library answers", test_answers_show_the_library_as_it_is_now},
+        {"deletion", test_deleting_removes_the_launchers_own_files},
         {"public routes", test_public_routes_follow_the_server},
         {"refused load", test_a_refused_load_is_reported},
         {"waiting attach", test_unload_ends_a_waiting_attach},

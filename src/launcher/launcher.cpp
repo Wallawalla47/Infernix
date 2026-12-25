@@ -890,9 +890,25 @@ std::optional<std::filesystem::path> Launcher::prefix_cache_file(const std::stri
     if (!store_.settings().persist_prefix_cache || has_flag(args, "--prefix-cache-file") || !saves_prefix_cache(args)) {
         return std::nullopt;
     }
+    return prefix_cache_path(config_id);
+}
+
+std::filesystem::path Launcher::prefix_cache_path(const std::string& config_id) const {
     std::string name = config_id;
     std::replace(name.begin(), name.end(), '@', '-');
     return options_.data_dir / kPrefixCacheFolder / (name + ".cache");
+}
+
+std::uint64_t Launcher::remove_prefix_cache(const std::string& config_id) {
+    const std::filesystem::path cache = prefix_cache_path(config_id);
+    std::error_code error;
+    const std::uint64_t size = std::filesystem::file_size(cache, error);
+    if (error) { return 0; }
+    if (!std::filesystem::remove(cache, error)) {
+        event("warn", "settings", "cannot delete the prefix cache " + path_utf8(cache) + ": " + error_text(error));
+        return 0;
+    }
+    return size;
 }
 
 Args Launcher::completed_args(const std::string& config_id, Args args) const {

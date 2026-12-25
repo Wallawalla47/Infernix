@@ -63,7 +63,8 @@ launcher is portable and its settings travel with its folder:
 Beside it are the logs ([Event log](#event-log); **Settings → Logging** can move them to another
 folder), `infernix-launcher-usage.json` ([Usage](#usage)), `chats/` (one file per chat, with its
 images), `launcher-prefix-cache/`, each model's saved prefix cache when **Keep each model's prefix
-cache** is on (several GB per model), and the scratch folders `plans/` and `updates/`.
+cache** is on (several GB per model; deleting a configuration or a model in the launcher deletes its file), and the
+scratch folders `plans/` and `updates/`.
 
 The settings belong to that copy of the launcher, wherever it is started from: unzipping a new
 release into another folder starts afresh, so copy `infernix-launcher.json` across (or start the new
@@ -771,7 +772,9 @@ checks its SHA-256; **Install and restart** stops the loaded model in order, exi
 release over the launcher's folder (adding and replacing files; `infernix-launcher.json`, logs,
 chats and anything else of yours stay; when a file there cannot be replaced, the previous version is put back, and the
 launcher that starts again says so) and starts the new launcher with the same options (a relative `--data-dir`,
-`--serve` or `--ui-dir` still names the place it named from the folder you started the launcher in). A
+`--serve` or `--ui-dir` still names the place it named from the folder you started the launcher in). An installed
+update removes the zip and the unpacked copy it used, and the launcher removes what older updates left in `updates/`
+when it starts. A
 launcher in a folder it cannot write to cannot update itself. On Linux, update from the source.
 
 ## Watchdog

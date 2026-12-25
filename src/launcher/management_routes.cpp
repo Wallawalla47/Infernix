@@ -475,6 +475,7 @@ void Launcher::register_config_routes(const std::string& api) {
                            throw std::invalid_argument(alias + " is loaded: unload it first");
                        }
                        store_.erase_model_config(id);
+                       (void)remove_prefix_cache(id);
                        event("info", "settings", "configuration " + alias + " deleted");
                        publish_library();
                        publish_model_event("*", "models_reload");
@@ -822,7 +823,9 @@ void Launcher::register_disk_routes(const std::string& api) {
                            file_name = model->file_name;
                            files     = {model->path};
                            files.insert(files.end(), model->part_files.begin(), model->part_files.end());
-                           for (const char* suffix : {".conversion.json", ".expert-state"}) {
+                           // .cpu-rates: what infernix-serve keeps beside the expert state.
+                           for (const char* suffix : {".conversion.json", ".expert-state", ".expert-state.cpu-rates",
+                                                      ".expert-state.cpu-rates-decode"}) {
                                std::filesystem::path sidecar = model->path;
                                sidecar += suffix;
                                files.push_back(sidecar);
@@ -856,8 +859,12 @@ void Launcher::register_disk_routes(const std::string& api) {
                            another_copy = another_copy || std::filesystem::exists(copy, exists);
                        }
                        if (!another_copy) {
-                           for (const auto& [id, config] : store_.named_configs(key)) { store_.erase_model_config(id); }
+                           for (const auto& [id, config] : store_.named_configs(key)) {
+                               store_.erase_model_config(id);
+                               freed += remove_prefix_cache(id);
+                           }
                            store_.erase_model_config(key);
+                           freed += remove_prefix_cache(key);
                            // The answer is the library without it, not the one of before the scan that follows.
                            std::lock_guard lock(library_mutex_);
                            std::erase_if(library_.models, [&key](const ScannedModel& model) { return model.key == key; });

@@ -260,6 +260,10 @@ private:
     // The folder of the prefix cache files it keeps, in its data folder.
     static constexpr std::string_view kPrefixCacheFolder = "launcher-prefix-cache";
     [[nodiscard]] std::optional<std::filesystem::path> prefix_cache_file(const std::string& config_id, const Args& args) const;
+    // Where the launcher keeps that configuration's prefix cache, whether or not it keeps one now.
+    [[nodiscard]] std::filesystem::path prefix_cache_path(const std::string& config_id) const;
+    // Deletes it, for a configuration that is gone; the bytes freed.
+    std::uint64_t remove_prefix_cache(const std::string& config_id);
     // A configuration's own parameters completed with what the launcher adds to them (prefix_cache_file, whose folder is
     // created): what a load, its preview, its plan and an exported script all pass. The managed flags are not among them.
     [[nodiscard]] Args completed_args(const std::string& config_id, Args args) const;

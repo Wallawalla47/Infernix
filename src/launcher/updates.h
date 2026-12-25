@@ -56,6 +56,7 @@ struct UpdateHandOver {
     std::string start_old;                // the same for the launcher a rollback restores ("" in tests)
     std::string version;                  // the release's version, letters, digits, '.' and '-' only
     std::string failed_note;              // the file a rollback leaves, holding `version` (take_failed_update; "": none)
+    std::string unpacked, zip;            // the fetched release, removed once it is installed ("": none)
     int retries      = 10;                // robocopy /R and /W for each copy
     int wait_seconds = 2;
 };
@@ -65,6 +66,11 @@ struct UpdateHandOver {
 // failure restores the backup, removes the added files, leaves the note, starts the old launcher and exits 1. It calls
 // Windows' own tools by their full paths: another `find` or `timeout` first in PATH (Git's) would end the wait early.
 [[nodiscard]] std::string update_hand_over_script(const UpdateHandOver& hand_over);
+
+// Removes what earlier updates left in the work folder: release zips (and unfinished ones) and unpacked releases, by the
+// names the launcher gives them. A rollback folder stays: after a failed copy it can be the only whole copy of the old
+// install. Does nothing while a hand-over script written in the last ten minutes may still be copying.
+void remove_update_leftovers(const std::filesystem::path& work_dir);
 
 // The note a rolled-back update left (UpdateHandOver::failed_note), read once: the version that was not installed.
 [[nodiscard]] std::optional<std::string> take_failed_update(const std::filesystem::path& note);

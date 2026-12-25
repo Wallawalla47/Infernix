@@ -208,6 +208,8 @@ std::string update_hand_over_script(const UpdateHandOver& h) {
         system + "robocopy.exe\"" + batch(" \"" + h.release + "\" \"" + h.install + "\"" + copy_options) + "\r\n"
         "if errorlevel 8 goto rollback\r\n" +
         batch("rmdir /s /q \"" + h.backup + "\" 2>nul") + "\r\n";
+    if (!h.unpacked.empty()) { script += batch("rmdir /s /q \"" + h.unpacked + "\" 2>nul") + "\r\n"; }
+    if (!h.zip.empty()) { script += batch("del /f /q \"" + h.zip + "\" 2>nul") + "\r\n"; }
     if (!h.start_new.empty()) { script += batch(h.start_new) + "\r\n"; }
     script += "exit /b 0\r\n"
               ":rollback\r\n" +
@@ -453,7 +455,28 @@ constexpr const char* kFailedNote = "update-not-installed.txt"; // in the work f
 
 } // namespace
 
+void remove_update_leftovers(const std::filesystem::path& work_dir) {
+    std::error_code error;
+    const auto written = std::filesystem::last_write_time(work_dir / "apply-update.bat", error);
+    if (!error && std::filesystem::file_time_type::clock::now() - written < std::chrono::minutes(10)) { return; }
+    std::vector<std::filesystem::path> spent;
+    for (std::filesystem::directory_iterator entry(work_dir, error), end; !error && entry != end; entry.increment(error)) {
+        std::string name = path_utf8(entry->path().filename());
+        std::error_code unreadable;
+        const std::filesystem::file_type type = entry->symlink_status(unreadable).type(); // a link is not followed
+        if (type == std::filesystem::file_type::regular) {
+            if (name.ends_with(".part")) { name.resize(name.size() - 5); }
+            if (is_windows_release_asset(name)) { spent.push_back(entry->path()); }
+        } else if (type == std::filesystem::file_type::directory && name.starts_with("infernix-") && name.size() > 9 &&
+                   name.find_first_not_of("0123456789.", 9) == std::string::npos) {
+            spent.push_back(entry->path());
+        }
+    }
+    for (const std::filesystem::path& path : spent) { std::filesystem::remove_all(path, error); }
+}
+
 InfernixUpdate::InfernixUpdate(Options options) : options_(std::move(options)) {
+    remove_update_leftovers(options_.work_dir);
     if (const std::optional<std::string> version = take_failed_update(options_.work_dir / kFailedNote)) {
         install_failure_ = "Infernix " + (version->empty() ? std::string("update") : *version) +
                            " was not installed: a file in " + path_utf8(options_.install_dir) +
@@ -796,6 +819,8 @@ void InfernixUpdate::install() {
     hand_over.start_new = "start \"\" /D \"" + target + "\" \"" + target + "\\infernix-launcher.exe\"" + arguments;
     hand_over.start_old   = hand_over.start_new; // the same file, restored
     hand_over.version     = version;
+    hand_over.unpacked    = path_utf8(unpacked);
+    hand_over.zip         = path_utf8(zip);
     hand_over.failed_note = path_utf8(options_.work_dir / kFailedNote);
     const std::string script = update_hand_over_script(hand_over);
     const std::filesystem::path script_path = options_.work_dir / "apply-update.bat";

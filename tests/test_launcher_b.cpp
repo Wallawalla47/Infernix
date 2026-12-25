@@ -1394,6 +1394,36 @@ void test_help_cache_identity() {
     fs::remove_all(dir, ignored);
 }
 
+// IC-D246: at the launcher's start, what earlier updates left in the work folder goes: their zips and unpacked copies,
+// under the names the launcher gives them and no others. A rollback folder stays (after a failed copy it can be the only
+// whole copy of the old install), and nothing goes while a hand-over may still be running.
+void test_update_leftovers() {
+    const fs::path work = fresh_dir("infernix-launcher-b-leftovers");
+    const std::vector<fs::path> spent = {work / "infernix-2026.12.21-windows-x64.zip", work / "infernix-2026.12.22-windows-x64.zip.part",
+                                         work / "infernix-2026.12.21" / "a.dll"};
+    const std::vector<fs::path> kept = {work / "rollback-2026.12.21" / "a.dll", work / "infernix-notes" / "mine.txt",
+                                        work / "my-backup.zip", work / "infernix-2026.12.21.txt",
+                                        work / "infernix-2026.12.21-windows-x64.zip.bak", work / "update-not-installed.txt"};
+    const auto reset = [&] {
+        for (const auto& list : {spent, kept}) {
+            for (const fs::path& path : list) { write_text(path, "x"); }
+        }
+    };
+    reset();
+    write_text(work / "apply-update.bat", "rem");
+    remove_update_leftovers(work);
+    check(std::all_of(spent.begin(), spent.end(), [](const fs::path& path) { return fs::exists(path); }),
+          "IC-D246: nothing is removed while a hand-over written just now may still run");
+    fs::last_write_time(work / "apply-update.bat", fs::last_write_time(work / "apply-update.bat") - 1h);
+    remove_update_leftovers(work);
+    for (const fs::path& path : spent) { check(!fs::exists(path), ("IC-D246: left behind: " + path_utf8(path.filename())).c_str()); }
+    check(!fs::exists(work / "infernix-2026.12.21"), "IC-D246: ...and the unpacked folder itself");
+    for (const fs::path& path : kept) { check(fs::exists(path), ("IC-D246: removed: " + path_utf8(path.filename())).c_str()); }
+    remove_update_leftovers(work / "no-such-folder");
+    std::error_code ignored;
+    fs::remove_all(work, ignored);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 
 // DR-002: the update's hand-over copies the release over the install folder, or, when a copy fails part-way (a file
@@ -1443,6 +1473,10 @@ void test_update_rollback() {
         hand_over.wait_seconds = 0;
         hand_over.version      = "2026.12.25";
         hand_over.failed_note  = path_utf8(dir / "100% not installed.txt");
+        hand_over.unpacked     = path_utf8(dir / "unpacked 100%");
+        hand_over.zip          = path_utf8(dir / "release.zip");
+        put(dir / "unpacked 100%" / "a.txt", "x");
+        put(dir / "release.zip", "x");
         const fs::path script  = dir / "apply-update.bat";
         std::ofstream(script, std::ios::binary) << update_hand_over_script(hand_over);
         return std::system(("cmd /d /c \"\"" + path_utf8(script) + "\"\"").c_str());
@@ -1463,6 +1497,8 @@ void test_update_rollback() {
         const std::optional<std::string> left = take_failed_update(note);
         check(left && *left == "2026.12.25",
               ("a rolled-back update leaves no note of the version: " + left.value_or("none")).c_str());
+        check(fs::exists(dir / "release.zip") && fs::exists(dir / "unpacked 100%"),
+              "IC-D246: a failed update keeps what it fetched");
         check(!fs::exists(note) && !take_failed_update(note), "the note is read once");
     }
     // Unlocked, the release replaces the old files, keeps the user's and drops the backup.
@@ -1474,6 +1510,8 @@ void test_update_rollback() {
               !fs::exists(dir / "backup"),
           "DR-002: a successful update did not install the release and drop the backup");
     check(!fs::exists(note), "an update that was installed leaves a note that it was not");
+    check(!fs::exists(dir / "release.zip") && !fs::exists(dir / "unpacked 100%"),
+          "IC-D246: an installed update leaves its zip and its unpacked copy behind");
 
     // IC-D336: a changed file with the size and the time of the old one is copied all the same, and put back.
     const auto same_times = [&] {
@@ -1545,6 +1583,7 @@ int main() {
     test_old_sidecars_b();
     test_aliases_and_advice();
     test_help_cache_identity();
+    test_update_leftovers();
     test_update_rollback();
     if (failures != 0) {
         std::cerr << failures << " launcher-b checks failed\n";
