@@ -408,7 +408,7 @@ Json grammar_document(const Json& document, const Json& root, Json object) {
 }
 
 void prepare_strict_parameters(Contract::Tool& tool) {
-    const Json document = Json::parse(text::prepare_json_schema(tool.schema_json));
+    const Json document = text::parse_ordered_json(text::prepare_json_schema(tool.schema_json));
     std::set<std::string> seen;
     const Json& root = resolve(document, document, seen);
     if (!root.is_object() || root.value("type", std::string("object")) != "object")

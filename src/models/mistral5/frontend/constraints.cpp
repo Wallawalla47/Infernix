@@ -1,5 +1,6 @@
 #include "models/mistral5/frontend/constraints.h"
 
+#include "text/json_input.h"
 #include "text/json_schema.h"
 #include "text/open_tool_name.h"
 #include "text/tokenizer.h"
@@ -158,7 +159,7 @@ xgrammar::Grammar call_arguments(const DeclaredTool& tool) {
     return tool_grammar(tool.name, tool.declaration_index, [&](const std::string& pointer) {
         Json args = Json{{"type", "object"}};
         if (tool.strict) {
-            args = Json::parse(strict_tool_schema(tool.name, tool.parameters, pointer));
+            args = text::parse_ordered_json(strict_tool_schema(tool.name, tool.parameters, pointer));
         } else if (!tool.parameter_names.empty()) {
             args["properties"] = Json::object();
             for (const auto& name : tool.parameter_names) { args["properties"][name] = Json::object(); }

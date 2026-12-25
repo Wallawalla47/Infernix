@@ -1,5 +1,6 @@
 #include "models/inkling2/frontend/constraints.h"
 
+#include "text/json_input.h"
 #include "text/json_schema.h"
 #include "text/open_tool_name.h"
 #include "text/tokenizer.h"
@@ -51,7 +52,7 @@ xgrammar::Grammar call_json(const DeclaredTool& tool) {
     return tool_grammar(tool.name, tool.declaration_index, [&](const std::string& pointer) {
         Json args = Json{{"type", "object"}};
         if (tool.strict) {
-            args = Json::parse(strict_tool_schema(tool.name, tool.parameters, pointer));
+            args = text::parse_ordered_json(strict_tool_schema(tool.name, tool.parameters, pointer));
             if (const auto declared = args.find("properties"); declared != args.end()) {
                 std::map<std::string, Json> by_name;
                 for (const auto& [name, schema] : declared->items()) { by_name.emplace(name, schema); }

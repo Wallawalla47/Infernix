@@ -50,7 +50,7 @@ Json parse_object(std::string_view json, std::string_view what, bool spelled = f
     if (json.empty()) { return Json::object(); }
     Json value;
     try {
-        value = spelled ? text::parse_json_numbers(json, true).value : Json::parse(json);
+        value = spelled ? text::parse_json_numbers(json, true).value : text::parse_ordered_json(json);
     } catch (const nlohmann::json::exception& error) {
         throw std::invalid_argument(std::string(what) + " is not valid JSON: " + error.what());
     }

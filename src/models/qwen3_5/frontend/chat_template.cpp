@@ -60,7 +60,7 @@ Json history_arguments(const ToolCall& call) {
     } catch (const Json::exception&) {
         // The SAX parse reports its error as the base exception, without the byte: the ordinary parse names it.
         try {
-            [[maybe_unused]] const auto unused = Json::parse(call.arguments_json); // GCC ignores a (void) cast here
+            [[maybe_unused]] const auto unused = text::parse_ordered_json(call.arguments_json); // GCC ignores a (void) cast here
         } catch (const Json::parse_error& error) {
             throw std::invalid_argument(subject + " are not valid JSON (byte " + std::to_string(error.byte) + ")");
         } catch (const Json::exception&) {
@@ -289,7 +289,7 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
                          std::uint8_t accepted_efforts) {
     Json context = options.chat_template_kwargs_json.empty()
                        ? Json::object()
-                       : Json::parse(options.chat_template_kwargs_json);
+                       : text::parse_ordered_json(options.chat_template_kwargs_json);
     if (!context.is_object()) throw std::invalid_argument("chat_template_kwargs must be an object");
     for (const auto& item : context.items()) {
         const auto& key = item.key();
@@ -698,7 +698,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     if (!options.tool_jsons.empty()) {
         context["tools"] = Json::array();
         for (std::size_t i = 0; i < options.tool_jsons.size(); ++i) {
-            context["tools"].push_back(Json::parse(options.tool_jsons[i]));
+            context["tools"].push_back(text::parse_ordered_json(options.tool_jsons[i]));
             tool_tags.push_back(tag("/tools/" + std::to_string(i)));
         }
     }

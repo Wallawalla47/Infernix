@@ -67,7 +67,10 @@ public:
     }
 
     // As nlohmann's DOM parser: the exception it was given, thrown.
-    bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception& error) { throw error; }
+    template <class Error>
+    bool parse_error(std::size_t, const std::string&, const Error& error) {
+        throw error;
+    }
 
 private:
     static constexpr std::size_t kScanned = 16;

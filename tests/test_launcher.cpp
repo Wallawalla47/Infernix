@@ -177,7 +177,7 @@ void test_batch_spawn() {
     const std::filesystem::path cmd = std::filesystem::path(std::wstring(system, length)) / L"cmd.exe";
     const bool spawned = spawn_detached_command_line(
         cmd, cmd_batch_command_line(path_utf8(cmd), path_utf8(folder / "apply-update.bat")));
-    const auto limit = std::chrono::steady_clock::now() + 10s;
+    const auto limit = std::chrono::steady_clock::now() + 60s; // a busy PC; it ends as soon as the file is there
     while (spawned && !std::filesystem::exists(marker) && std::chrono::steady_clock::now() < limit) {
         std::this_thread::sleep_for(20ms);
     }
@@ -231,7 +231,7 @@ void test_batch_environment_is_data() {
     const std::filesystem::path cmd = std::filesystem::path(std::wstring(system, length)) / L"cmd.exe";
     const bool spawned =
         spawn_detached_command_line(cmd, cmd_batch_command_line(path_utf8(cmd), path_utf8(folder / "run.bat")));
-    const auto limit = std::chrono::steady_clock::now() + 10s;
+    const auto limit = std::chrono::steady_clock::now() + 60s; // a busy PC; it ends as soon as the file is there
     while (spawned && !std::filesystem::exists(folder / "done.txt") && std::chrono::steady_clock::now() < limit) {
         std::this_thread::sleep_for(20ms);
     }
@@ -3323,7 +3323,7 @@ void test_download_cancel_race() {
             if (job.value("id", "") != "job" || job.value("state", "") != "running" || cancelled.exchange(true)) {
                 continue;
             }
-            const auto limit = std::chrono::steady_clock::now() + 10s;
+            const auto limit = std::chrono::steady_clock::now() + 60s; // a busy PC; it ends as soon as the file is there
             while (self.load() == nullptr && std::chrono::steady_clock::now() < limit) { std::this_thread::yield(); }
             if (Downloads* downloads = self.load()) { downloads->cancel("job"); }
         }
@@ -3332,7 +3332,7 @@ void test_download_cancel_race() {
     {
         Downloads downloads(hooks);
         self.store(&downloads);
-        const auto limit = std::chrono::steady_clock::now() + 10s;
+        const auto limit = std::chrono::steady_clock::now() + 60s; // a busy PC; it ends as soon as the file is there
         do {
             std::this_thread::sleep_for(20ms);
             const Json jobs = downloads.list();

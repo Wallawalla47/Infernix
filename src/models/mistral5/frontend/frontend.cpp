@@ -8,6 +8,7 @@
 #include "runtime/speculative/ngram_listings.h"
 #include "models/output_text.h"
 #include "text/grammar.h"
+#include "text/json_input.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
 
@@ -64,7 +65,7 @@ std::optional<ReasoningEffort> effort_named(std::string_view name) {
 Json parse_object(std::string_view json, std::string_view what) {
     Json value;
     try {
-        value = Json::parse(json);
+        value = text::parse_ordered_json(json);
     } catch (const nlohmann::json::exception& error) {
         throw std::invalid_argument(std::string(what) + " is not valid JSON: " + error.what());
     }

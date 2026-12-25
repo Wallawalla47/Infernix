@@ -2,6 +2,7 @@
 
 #include "models/bounded_text.h"
 #include "models/output_text.h"
+#include "text/json_input.h"
 #include "text/json_schema.h"
 #include "text/open_tool_name.h"
 #include "text/tokenizer.h"
@@ -53,7 +54,7 @@ using LengthBounds = std::map<std::string, TextBounds, std::less<>>;
 // Takes them from a prepared parameter object, whose grammar then reads those values as free text.
 LengthBounds take_length_bounds(std::string& schema) {
     LengthBounds out;
-    Json object      = Json::parse(schema);
+    Json object      = text::parse_ordered_json(schema);
     const auto named = object.find("properties");
     if (named == object.end() || !named->is_object()) { return out; }
     for (auto& [name, property] : named->items()) {
