@@ -710,7 +710,9 @@ one; the page then offers to load the stored chat or to keep its copy. A chat th
 is reported as an error and stays in the list. A save that is rejected (a title that is not text, say) leaves the
 stored chat as it was.
 
-- Replies stream as Markdown (tables, task lists, maths, highlighted code with a copy button); a
+- Replies stream as Markdown (tables, task lists, maths, highlighted code with a copy button). Maths is between
+  $$ signs, in LaTeX brackets, or between single dollars by Pandoc's rule (no space just inside them, no digit right
+  after the closing one), so prices and shell variables stay text. A
   model's thinking (`reasoning_content`) shows as a collapsible block. **Stop** ends the request;
   a reply can be regenerated, a message edited and sent again, and either deleted (**Undo** puts it back). A reply ends with the server's `[DONE]`: a
   connection that closes before it keeps what arrived, marked as cut short; a reply that failed (or was cut short)
