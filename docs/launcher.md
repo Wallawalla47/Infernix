@@ -626,7 +626,9 @@ of every page, copies either base URL.
   the answer carries `X-Infernix-Request-Id: <n>`.
 - A request body is sent with `Content-Type: application/json`. One sent as a web form (what `curl -d` sends without that
   header) is read up to 8 KiB; a longer one is answered `415 unsupported_content_type`, as by `infernix-serve`. The
-  launcher takes bodies of up to 512 MiB (`413 request_too_large` beyond).
+  launcher takes bodies of up to 512 MiB (`413 request_too_large` beyond). The management API takes 1 MiB
+  (chats, with their images, 512 MiB) and needs a `Content-Length` (`411 length_required`). From another computer
+  a request without the key it needs is refused before its body is read.
 - Stored Responses (`previous_response_id`, `GET /v1/responses/{id}`) live in the running server and
   end with it: after a switch, earlier response ids are unknown.
 
@@ -640,7 +642,12 @@ any key, `/v1` needs one, as `Authorization: Bearer` or `x-api-key`, except the 
 infernix-serve's `/health` does. The event log and the usage page name the key each request came
 with. Listening on another address than loopback without a key logs a warning.
 
-The web UI and its management API (`/launcher/api`) answer this computer without a key. From
+The web UI and its management API (`/launcher/api`) answer this computer without a key: a request from a
+loopback address or from the address it was sent to (a LAN **Listen address** opened on the computer itself).
+A request that carries `Forwarded`, `X-Forwarded-For`, `X-Real-IP` or `Via` counts as another computer's whatever
+its address, since a proxy or tunnel on this computer forwards anybody's. A forwarder that adds none of these
+headers (a plain TCP port forward, nginx without a `proxy_set_header` line for one) cannot be told from this
+computer: everybody who reaches it manages the launcher without a key. From
 another computer they need **Manage from other computers** on since the launcher started (turning it on takes a restart;
 turning it off closes them at once), and then follow the keys as `/v1`
 does: with no key they are open to every computer that reaches the launcher (listening beyond
@@ -649,6 +656,16 @@ Admin key, which the UI asks for once and keeps as a sign-in cookie (HttpOnly, S
 days; signing out or restarting the launcher ends it). Revoking the last key turns **Manage from other
 computers** off, so that nobody opens the launcher to the network by revoking a lost phone's key. The
 UI's own chat uses the endpoint without a key.
+
+**An Admin key can do everything you can do with the launcher at this computer, including choosing the program it
+runs and where files are written.** Treat it like your Windows password.
+
+With no key, **CORS** decides what web pages may do with `/v1` (and the llama.cpp endpoints). On (the default), pages
+of other sites that you visit can use the models, read the replies and, by naming another model, switch the loaded
+one; a key keeps them out. Off, a request that the browser says comes from another page (`Sec-Fetch-Site`
+`cross-site` or `same-site`, or an `Origin` other than the launcher's) is refused with 403, which also covers browser
+extensions and desktop apps that send an `Origin`; they then need a key. It does not stop a page that renames itself
+to this computer's address (DNS rebinding); a key does.
 
 Other web pages cannot use the management API, whatever the CORS setting. It refuses requests that the
 browser says come from another page (`Sec-Fetch-Site`, which images and links carry too), requests whose
@@ -851,7 +868,7 @@ can be written.
 | Host, port | `127.0.0.1`, `1234` | listen address (applies after a restart) |
 | API keys | none | named keys; with any, `/v1` needs one ([API keys](#api-keys-and-remote-access)) |
 | Manage from other computers | off | the web UI from other computers; an Admin key once any key exists (turning it on applies after a restart, turning it off at once) |
-| CORS | on | browser access headers on every answer: any origin, and `infernix-serve`'s request headers (`Authorization` named, which a wildcard does not cover), `api-key` and the rest; an [attached server](#attach-to-a-running-server)'s own are not passed on (applies after a restart) |
+| CORS | on | browser access headers on every answer: any origin, and `infernix-serve`'s request headers (`Authorization` named, which a wildcard does not cover), `api-key` and the rest; an [attached server](#attach-to-a-running-server)'s own are not passed on. With no API key, pages of other sites can then use the models and switch the loaded one; off, they are refused ([API keys](#api-keys-and-remote-access)) (applies after a restart) |
 | llama.cpp endpoints | off | `llama-server`'s router API for llama.cpp providers ([llama.cpp endpoints](#llamacpp-endpoints)) |
 | `infernix-serve` | beside the launcher | the server executable; its `--help` drives the option reference |
 | Server port | automatic | the loopback port of the managed server |
@@ -865,7 +882,7 @@ can be written.
 | Default model, load on start | none, off | the model for unknown names when none is loaded; load it (else the last one) at startup |
 | Keep each model's prefix cache | off | adds `--prefix-cache-file` in the data folder for every model, except a configuration that names its own file or keeps no cache to save (`--no-prefix-reuse`, `--host-context-mib 0` or `--causal-scoring`) |
 | Download connections, verify | 8, on | parallel connections per file; hash check |
-| Log folder | the launcher's folder | the event log, the request-content log and `serve-logs/` (the logs apply at once; `serve-logs/` from the next load) |
+| Log folder | the launcher's folder | the event log, the request-content log and `serve-logs/`; a folder, or a path where one can be made (the logs apply at once; `serve-logs/` from the next load) |
 | Record request and response contents | off | `infernix-launcher-requests.jsonl` ([Event log](#event-log)) |
 | Watchdog, restart automatically | on, on | [Watchdog](#watchdog) |
 | Lock-up timeout, stall timeout | 60 s, 300 s | no answer; no progress with requests running (0: no stall check) |

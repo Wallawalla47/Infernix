@@ -32,6 +32,9 @@ struct EventRecord {
 };
 
 [[nodiscard]] Json to_json(const EventRecord& record);
+// `text` fit for one line of a console or a log: every control character (C0, DEL, and C1 in its UTF-8 form, which some
+// terminals obey as an escape sequence) is a space. A request's path or model name, or a server's output, can hold them.
+[[nodiscard]] std::string one_line(std::string text);
 // "2026-10-31 07:14:56.431  ERROR  watchdog  message" (local time), without a line end.
 [[nodiscard]] std::string format_event_line(const EventRecord& record);
 

@@ -219,6 +219,44 @@ void test_http_access() {
           "the web UI's development server on this computer is allowed, one elsewhere is not");
 }
 
+// IC-D198, D303: who counts as this computer. A computer that calls its own LAN address has that address as its source;
+// what a proxy on this computer forwards comes from anywhere.
+void test_who_is_this_computer() {
+    check(from_this_computer("127.0.0.1", "127.0.0.1", false) && from_this_computer("::1", "::1", false),
+          "a loopback peer is this computer");
+    check(from_this_computer("192.168.1.20", "192.168.1.20", false),
+          "IC-D198: a peer with the address it called is this computer, calling its own LAN address");
+    check(!from_this_computer("192.168.1.30", "192.168.1.20", false), "another computer of the network is not");
+    check(!from_this_computer("", "", false), "two unknown addresses are not one");
+    check(!from_this_computer("127.0.0.1", "127.0.0.1", true) && !from_this_computer("192.168.1.20", "192.168.1.20", true),
+          "IC-D303: a forwarded request is another computer's, by either address");
+    // The half of page_refusal that /v1 uses with CORS off (IC-D305).
+    check(from_other_page("127.0.0.1:1234", "", "cross-site") && from_other_page("127.0.0.1:1234", "", "same-site") &&
+              from_other_page("127.0.0.1:1234", "http://evil.example", "") && from_other_page("127.0.0.1:1234", "null", ""),
+          "another page is one by its Sec-Fetch-Site or its Origin");
+    check(!from_other_page("192.168.1.20:1234", "http://192.168.1.20:1234", "") &&
+              !from_other_page("127.0.0.1:1234", "http://localhost:5173", "same-origin") &&
+              !from_other_page("127.0.0.1:1234", "", "none") && !from_other_page("127.0.0.1:1234", "", ""),
+          "the server's own page, the development server, a typed address and a program are none");
+    check(!page_refusal("192.168.1.20:1234", "http://192.168.1.20:1234", "", false) &&
+              page_refusal("192.168.1.20:1234", "http://evil.example", "", false).has_value(),
+          "IC-D299 by the LAN address: another page's POST names its Origin and is refused");
+}
+
+// IC-D318: what a request or a server's output holds cannot command the terminal the line is printed on.
+void test_one_line() {
+    const std::string nul("a\x00z", 3);
+    check(one_line("a\x1b[2Jb\r\nc\td\x7f" "e") == "a [2Jb  c d e" && one_line(nul) == "a z",
+          "IC-D318: C0 and DEL are spaces");
+    check(one_line("a\xc2\x9b" "31m \xc3\xa9 \xc2\xa9") == "a 31m \xc3\xa9 \xc2\xa9",
+          "IC-D318: C1 too (U+009B starts a sequence), and other letters stay");
+    EventRecord record;
+    record.level    = "warn";
+    record.category = "api";
+    record.message  = "GET /v1/models/\x1b[2J";
+    check(format_event_line(record).find('\x1b') == std::string::npos, "IC-D318: no event line carries an escape");
+}
+
 void test_records() {
     const auto info = parse_serve_record("2026-10-30 11:55:04.605  INFO  build windows-2026.10.18");
     check(info && info->level == "info" && info->message == "build windows-2026.10.18", "INFO record");
@@ -3495,6 +3533,8 @@ int main(int argc, char** argv) {
     test_json_nesting();
     test_args();
     test_http_access();
+    test_who_is_this_computer();
+    test_one_line();
     test_batch_spawn();
     test_blob_ids();
     test_chats();

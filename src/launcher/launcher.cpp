@@ -64,6 +64,23 @@ void write_console(const std::vector<std::string>& lines) {
 
 constexpr const char* kServeLogDir    = "serve-logs";
 
+// The largest body of a management request; a chat, with its images, may have kMaxRequestBytes.
+constexpr std::size_t kMaxManagementBytes = 1ull << 20;
+// How long a stop leaves the open connections to end by themselves before it shuts them down.
+constexpr auto kStopGrace = std::chrono::seconds(2);
+
+bool forwarded(const httplib::Request& request) {
+    return std::any_of(std::begin(kForwardingHeaders), std::end(kForwardingHeaders),
+                       [&](const char* header) { return request.has_header(header); });
+}
+
+bool address_of_this_computer(const std::string& host) {
+    httplib::Server probe;
+    const bool bound = probe.bind_to_any_port(host) > 0;
+    probe.stop();
+    return bound;
+}
+
 // The largest request body the launcher takes; infernix-serve holds what is forwarded to its own --max-request-mib.
 constexpr std::size_t kMaxRequestBytes = 512ull << 20;
 
@@ -192,7 +209,7 @@ Launcher::Launcher(LauncherOptions options)
                 char head[48];
                 std::snprintf(head, sizeof(head), "%s  %-5s  serve | ", local_clock(record.t).c_str(),
                               record.level.c_str());
-                print_console(head + record.text);
+                print_console(one_line(head + record.text));
             }
         }
         std::lock_guard lock(pending_logs_mutex_);
@@ -1892,12 +1909,13 @@ bool Launcher::admin_allowed(const Request& request, Response& response) {
     const Settings settings           = store_.settings();
     const std::optional<ApiKey> admin = admin_key(request);
     if (!page_checks(request, &response, admin.has_value())) { return false; }
-    if (is_loopback(request.remote_addr)) { return true; }
+    if (local_request(request)) { return true; }
     if (!remote_admin_open(settings.allow_remote_admin, applied_remote_admin_)) {
         send_error(response, 403, "forbidden",
                    settings.allow_remote_admin
                        ? "remote management was turned on after the launcher started: restart the launcher to open it"
-                       : "the launcher's management API answers this computer only (Settings, Server)");
+                       : std::string("the launcher's management API answers this computer only (Settings, Server)") +
+                             (forwarded(request) ? "; a request that a proxy forwards counts as another computer's" : ""));
         return false;
     }
     if (settings.api_keys.empty() || admin) { return true; }
@@ -1908,7 +1926,7 @@ bool Launcher::admin_allowed(const Request& request, Response& response) {
 Json Launcher::session_json(const Request& request) {
     const Settings settings           = store_.settings();
     const std::optional<ApiKey> admin = admin_key(request);
-    const bool required = !is_loopback(request.remote_addr) && !settings.api_keys.empty();
+    const bool required = !local_request(request) && !settings.api_keys.empty();
     return {{"required", required},
             {"signed_in", admin.has_value()},
             {"key_name", admin ? Json(admin->name) : Json(nullptr)},
@@ -1926,7 +1944,46 @@ bool Launcher::from_own_page(const Request& request) {
                                         iequals(origin.substr(scheme + 3), request.get_header_value("Host"));
                              }();
     if (!same_origin || !page_checks(request, nullptr, false)) { return false; }
-    return is_loopback(request.remote_addr) || admin_key(request).has_value();
+    return local_request(request) || admin_key(request).has_value();
+}
+
+bool Launcher::local_request(const Request& request) {
+    return from_this_computer(request.remote_addr, request.local_addr, forwarded(request));
+}
+
+httplib::Server::HandlerResponse Launcher::check_before_body(const Request& request, Response& response) {
+    using Result = httplib::Server::HandlerResponse;
+    const bool body_method = request.method == "POST" || request.method == "PUT" || request.method == "PATCH" ||
+                             request.method == "DELETE";
+    if (!body_method && !httplib::detail::has_framed_body(request)) { return Result::Unhandled; }
+    const bool management = request.path.starts_with("/launcher/");
+    // The routes' own checks, made here too for another computer: its body is then not held in memory. The sign-in
+    // route takes the key in its body.
+    if (!local_request(request)) {
+        if (request.path == "/launcher/api/session") {
+            if (!page_checks(request, &response, false)) { return Result::Handled; }
+        } else if (management) {
+            if (!admin_allowed(request, response)) { return Result::Handled; }
+        } else {
+            ApiCall call;
+            if (!client_authorized(request, response, request.path.find("/messages") != std::string::npos, call)) {
+                return Result::Handled;
+            }
+        }
+    }
+    if (management && !request.path.starts_with("/launcher/api/chats/")) {
+        if (httplib::detail::is_chunked_transfer_encoding(request.headers)) {
+            send_error(response, 411, "length_required", "send the request body with a Content-Length");
+            return Result::Handled;
+        }
+        if (request.get_header_value_u64("Content-Length") > kMaxManagementBytes) {
+            send_error(response, 413, "request_too_large",
+                       "the request body exceeds the management API's limit of " +
+                           std::to_string(kMaxManagementBytes >> 20) + " MiB");
+            return Result::Handled;
+        }
+    }
+    return Result::Unhandled;
 }
 
 bool Launcher::client_authorized(const Request& request, Response& response, bool anthropic, ApiCall& call) {
@@ -1940,7 +1997,22 @@ bool Launcher::client_authorized(const Request& request, Response& response, boo
         call.key_name = key->name;
         return true;
     }
-    if (store_.settings().api_keys.empty()) { return true; }
+    if (store_.settings().api_keys.empty()) {
+        // With CORS off, another page cannot read an answer, but its request would still run a model, or switch the
+        // loaded one.
+        if (applied_cors_ || !from_other_page(request.get_header_value("Host"), request.get_header_value("Origin"),
+                                              request.get_header_value("Sec-Fetch-Site"))) {
+            return true;
+        }
+        const std::string refusal = "requests from other web pages need an API key while the launcher's CORS setting "
+                                    "(browser access from other origins) is off";
+        if (anthropic) {
+            anthropic_error(response, 403, "permission_error", refusal);
+        } else {
+            openai_error(response, 403, "invalid_request_error", "forbidden", refusal);
+        }
+        return false;
+    }
     if (anthropic) {
         anthropic_error(response, 401, "authentication_error", "invalid x-api-key");
     } else {
@@ -1970,6 +2042,8 @@ void Launcher::register_routes() {
     // almost every pair of turns). An idle connection holds one of the pool's 512 workers.
     server_.set_keep_alive_timeout(std::chrono::seconds(360));
     server_.set_keep_alive_timeout_buffer(10);
+    server_.set_pre_routing_handler(
+        [this](const Request& request, Response& response) { return check_before_body(request, response); });
     if (settings.cors) {
         // infernix-serve's headers (Authorization named, "*" for the rest of a page's headers) and the launcher's own
         // api-key.

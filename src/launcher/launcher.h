@@ -249,11 +249,18 @@ private:
     // The admin key a request presents or is signed in with.
     std::optional<ApiKey> admin_key(const httplib::Request& request);
     Json session_json(const httplib::Request& request);
-    // A request may use the models: no keys exist, it sent one (named in `call`), or it comes from
-    // the launcher's own page. Otherwise the error is written.
+    // A request may use the models: it sent a key (named in `call`), it comes from the launcher's own page, or no keys
+    // exist and, with CORS off, the browser does not say it comes from another page. Otherwise the error is written.
     bool client_authorized(const httplib::Request& request, httplib::Response& response, bool anthropic, ApiCall& call);
     // The launcher's own page: same origin, and a Host the management API would accept.
     [[nodiscard]] bool from_own_page(const httplib::Request& request);
+    // Sent by this computer, not forwarded by a proxy (http_access.h).
+    [[nodiscard]] static bool local_request(const httplib::Request& request);
+    // Before a body is read: a computer that may not send the request is refused without it, and the management routes
+    // but the chats take small bodies only.
+    httplib::Server::HandlerResponse check_before_body(const httplib::Request& request, httplib::Response& response);
+    // Adds the listen address once this computer has it (serve, while it is missing).
+    void watch_address();
     // Where a request naming `name` goes: pinned model, a route, a model id, or the unknown-name
     // policy; `routed_by` says which.
     [[nodiscard]] std::optional<std::string> route_request(const std::string& name, std::string& routed_by) const;

@@ -184,6 +184,18 @@ void Launcher::register_settings_routes(const std::string& api) {
     server_.Put(api + "/settings", admin([this](const Request& q, Response& s) {
                     const Json patch           = body_json(q);
                     const Settings before      = store_.settings();
+                    // A folder before it is stored: "Open the log folder" hands it to the system, which would run a
+                    // program that stood there.
+                    if (patch.is_object() && patch.contains("log_dir") && patch["log_dir"].is_string()) {
+                        const std::string dir = trim(patch["log_dir"].get<std::string>());
+                        if (!dir.empty() && dir != before.log_dir) {
+                            std::error_code error;
+                            std::filesystem::create_directories(utf8_path(dir), error);
+                            if (!std::filesystem::is_directory(utf8_path(dir), error)) {
+                                throw std::invalid_argument("the log folder is not a folder that can be made: " + dir);
+                            }
+                        }
+                    }
                     (void)store_.patch_settings(patch);
                     const Settings after = store_.settings();
                     // A load that failed may succeed now (the server port, say): only when a setting that decides
@@ -633,11 +645,13 @@ void Launcher::register_status_routes(const std::string& api) {
                     send_json(s, event_log_.page(after, limit));
                 }));
     server_.Post(api + "/logs/open", admin([this](const Request&, Response& s) {
-                     // Only the log folder: this opens a file manager on this computer.
-                     if (!open_in_browser(path_utf8(event_log_.dir()))) {
+                     // Only the log folder: this opens a file manager on this computer. With a trailing separator the
+                     // system opens the folder, not a program of the same name beside it.
+                     const std::filesystem::path dir = event_log_.dir();
+                     std::error_code error;
+                     if (!std::filesystem::is_directory(dir, error) || !open_in_browser(path_utf8(dir / ""))) {
                          // The folder is named so the user can open it by hand.
-                         throw std::runtime_error("this computer would not open the log folder " +
-                                                  path_utf8(event_log_.dir()));
+                         throw std::runtime_error("this computer would not open the log folder " + path_utf8(dir));
                      }
                      send_json(s, {{"ok", true}});
                  }));
