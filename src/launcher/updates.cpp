@@ -190,7 +190,9 @@ std::string update_hand_over_script(const UpdateHandOver& h) {
         return out;
     };
     const std::string system = "\"%SystemRoot%\\System32\\"; // cmd expands it: not through batch()
-    const std::string copy_options = " /E /R:" + std::to_string(h.retries) + " /W:" + std::to_string(h.wait_seconds) +
+    // /IS /IT /IM: every file of the release. Robocopy leaves out one of the installed file's size and write time (its
+    // "same", "tweaked" and, by the change time alone, "modified" files), which would leave two versions mixed.
+    const std::string copy_options = " /E /IS /IT /IM /R:" + std::to_string(h.retries) + " /W:" + std::to_string(h.wait_seconds) +
                                      " /NFL /NDL /NJH /NJS /NP >nul";
     std::string script =
         "@echo off\r\n"

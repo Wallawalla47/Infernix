@@ -1427,6 +1427,26 @@ void test_update_rollback() {
           "DR-002: a successful update did not install the release and drop the backup");
     check(!fs::exists(note), "an update that was installed leaves a note that it was not");
 
+    // IC-D336: a changed file with the size and the time of the old one is copied all the same, and put back.
+    const auto same_times = [&] {
+        for (const char* name : {"a.txt", "z.txt"}) { fs::last_write_time(install / name, fs::last_write_time(release / name)); }
+        (void)prepare_update_rollback(release, install, dir / "backup");
+    };
+    reset();
+    same_times();
+    check(run(added) == 0 && text(install / "a.txt") == "new a" && text(install / "z.txt") == "new z",
+          "IC-D336: an update leaves out a changed file of the old one's size and time");
+    reset();
+    same_times();
+    {
+        const HANDLE locked = CreateFileW((install / "z.txt").wstring().c_str(), GENERIC_READ, 0, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(run(added) == 1, "IC-D336: the locked file did not fail the copy");
+        CloseHandle(locked);
+        check(text(install / "a.txt") == "old a", "IC-D336: a rollback leaves a replaced file of the new one's size and time");
+    }
+    (void)take_failed_update(note);
+
     // The script waits for the launcher to exit, whatever tools come first in PATH: here a `find` that never finds.
     {
         reset();
