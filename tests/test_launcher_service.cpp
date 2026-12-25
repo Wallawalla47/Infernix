@@ -1292,6 +1292,40 @@ void test_the_lan_address_is_this_computer() {
     thread.join();
 }
 
+// IC-D281: a server hung in the first step after an idle time still reports no request. The launcher counts the ones it
+// waits for itself, and restarts it; a causal score, which counts nothing until it answers, is not taken for a hang.
+void test_a_server_silent_about_a_request_is_restarted() {
+    const fs::path fake = g_self.parent_path() / (std::string("infernix_launcher_fake_serve") + g_self.extension().string());
+    const fs::path data = fresh_dir("infernix-launcher-service-silent");
+    Service service(data, {{"stall_timeout_s", 2}, {"restart_on_failure", false}}, fake);
+    const std::string base = service.model();
+    check(service.post(base + "/load", Json::object()).status == 200, "the load is asked for");
+    const auto instance = [&] { return service.get("/launcher/api/instance").body; };
+    check(wait_until([&] { return instance().value("state", "") == "ready"; }), "the stand-in serves");
+    const int port = instance().value("port", 0);
+    {
+        httplib::Client direct("127.0.0.1", port);
+        const auto silent = direct.Post("/fake/silent", "", "application/json");
+        check(silent && silent->status == 200, "the stand-in falls silent");
+    }
+    const auto ask = [&](const char* path) {
+        return std::thread([&service, path] {
+            auto http = service.client();
+            (void)http.Post(path, kChat, "application/json");
+        });
+    };
+    const auto stalled = [&] {
+        return service.get("/launcher/api/eventlog").body.dump().find("stopped making progress") != std::string::npos;
+    };
+    std::thread score = ask("/v1/score");
+    check(!wait_until(stalled, 6s), "a long causal score is not a hang");
+    std::thread chat = ask("/v1/chat/completions");
+    check(wait_until(stalled, 15s), "IC-D281: a request the server keeps silent about ends it");
+    service.post("/launcher/api/unload", Json::object());
+    score.join();
+    chat.join();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1329,6 +1363,7 @@ int main(int argc, char** argv) {
         {"stop", test_a_stop_waits_for_no_client},
         {"missing address", test_a_missing_address_is_served_on_loopback},
         {"LAN address", test_the_lan_address_is_this_computer},
+        {"silent server", test_a_server_silent_about_a_request_is_restarted},
     };
     for (const auto& [name, test] : tests) {
         try {

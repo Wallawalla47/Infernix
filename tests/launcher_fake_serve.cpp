@@ -9,6 +9,8 @@
 //   POST /fake/crash?code=N   exit at once with status N (default: an access violation)
 //   POST /fake/hang           stop answering anything (the process stays alive)
 //   POST /fake/stall          keep answering, but running requests stop producing tokens
+//   POST /fake/silent         as /fake/stall, and the metrics report no request: a server hung in the first step after
+//                             an idle time
 //   --fake-load-ms N          take N ms to "load" (/health answers 503 meanwhile)
 //   --fake-fail-load TEXT     fail the load with TEXT as its fatal record (exit status 1)
 //   --fake-hog-mib N          while loading, take and touch N MiB of RAM (the RAM-floor check)
@@ -146,6 +148,7 @@ struct State {
     bool ready   = false;
     bool hung    = false;
     bool stalled = false;
+    bool silent  = false; // the metrics report no running request
     bool experts = false;
     bool memory  = true; // --fake-no-memory: an older server without the memory breakdown
     bool lora    = false; // --lora: a rank-32 adapter's factors on the device
@@ -343,7 +346,7 @@ Json metrics_json() {
                         {"ablated", it->ablated},
                         {"ablation_gate", it->gate}});
     }
-    const std::uint64_t running = g_state.active.size();
+    const std::uint64_t running = g_state.silent ? 0 : g_state.active.size();
     Json snapshot = {{"schema", 1},
             {"time", unix_now()},
             {"engine",
@@ -942,6 +945,14 @@ int main(int argc, char** argv) {
     });
     // A --causal-scoring server's answer (docs/serving.md, Teacher-forced scoring), JSON whatever `stream` says.
     server.Post(R"((?:/v1)?/v1/score)", [](const httplib::Request&, httplib::Response& response) {
+        // A causal score answers once it is done, which under /fake/silent is never.
+        for (;;) {
+            {
+                std::lock_guard lock(g_state.mutex);
+                if (!g_state.silent) { break; }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
         response.set_content(R"({"object":"score","positions":[{"token_id":11,"logprob":-0.25,"top_logprobs":[]}],)"
                              R"("usage":{"prompt_tokens":7,"continuation_tokens":1}})",
                              "application/json");
@@ -990,6 +1001,13 @@ int main(int argc, char** argv) {
         response.set_content("{}", "application/json");
     });
 
+    server.Post("/fake/silent", [](const httplib::Request&, httplib::Response& response) {
+        log("WARN", "fake silence: requests stop, and the metrics report none");
+        std::lock_guard lock(g_state.mutex);
+        g_state.stalled = true;
+        g_state.silent  = true;
+        response.set_content("{}", "application/json");
+    });
     // infernix-serve's refusal when its port is held (it binds exclusively and exits before loading).
     const auto port_refused = [&host, port] {
         log("ERROR", "cannot bind " + host + ":" + std::to_string(port) +

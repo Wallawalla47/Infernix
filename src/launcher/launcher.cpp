@@ -240,7 +240,8 @@ Launcher::Launcher(LauncherOptions options)
                    .watchdog = [this] {
                        const Settings settings = store_.settings();
                        return WatchdogConfig{settings.watchdog, settings.hang_timeout_s, settings.stall_timeout_s,
-                                             router_ && router_->in_flight() > 0};
+                                             router_ && router_->in_flight() > 0,
+                                             router_ ? router_->awaiting_server() : 0};
                    },
                    .notice = [this](const std::string& message) { event("warn", "watchdog", message); },
                    .attached_card =
