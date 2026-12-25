@@ -184,6 +184,20 @@ let streamedEvents: EventRecord[] = [];
  * value stays. */
 const liveCounts = { metrics: 0, activity: 0, instance: 0 };
 
+// What the Models and Connect pages show of the loaded model is read from the launcher, not streamed: it is read again
+// when the model or its state changes, and once the server says what context it serves (an automatic one is the model's
+// native length until then).
+let servedModel = "";
+let servedContext: number | null = null;
+
+function followServed(qc: QueryClient, model: string, context: number | null): void {
+  if (model === servedModel && context === servedContext) return;
+  servedModel = model;
+  servedContext = context;
+  void qc.invalidateQueries({ queryKey: ["library"] });
+  void qc.invalidateQueries({ queryKey: ["public-models"] });
+}
+
 function appendEvents(records: readonly EventRecord[]): void {
   if (records.length === 0) return;
   if (!eventsSynced) streamedEvents = streamedEvents.concat(records);
@@ -342,10 +356,12 @@ export function startEvents(qc: QueryClient): () => void {
       liveCounts.instance += 1;
       update({ instance });
       patchState(qc, { instance });
+      followServed(qc, `${instance.model_key} ${instance.state}`, servedContext);
     });
     listen(es, "metrics", (metrics: MetricsSnapshot | null) => {
       liveCounts.metrics += 1;
       update({ metrics });
+      followServed(qc, servedModel, metrics?.engine?.max_context ?? null);
     });
     listen(es, "log", (payload) => appendLogs(payload.lines));
     listen(es, "eventlog", (payload) => appendEvents(payload.lines));

@@ -249,6 +249,27 @@ export async function run(): Promise<string[]> {
     check(qc.getQueryState(["chats"])?.isInvalidated === true, "what changed meanwhile is read again");
   }
 
+  // IC-D254: what the Models and Connect pages show follows a load, and the context the server then says it has.
+  {
+    const stale = () => [qc.getQueryState(["public-models", ""])?.isInvalidated, qc.getQueryState(["library"])?.isInvalidated];
+    const fresh = () => {
+      qc.setQueryData(["public-models", ""], []);
+      qc.setQueryData(["library"], { models: [] });
+    };
+    emit("instance", { state: "starting", model_key: "m" });
+    fresh();
+    emit("instance", { state: "starting", model_key: "m" });
+    check(stale().join() === "false,false", `the same state reads nothing again (got ${stale().join()})`);
+    emit("instance", { state: "ready", model_key: "m" });
+    check(stale().join() === "true,true", `a model becoming ready is read again (got ${stale().join()})`);
+    fresh();
+    emit("metrics", { engine: { max_context: 65536 } });
+    check(stale().join() === "true,true", `and so is its context once the server says it (got ${stale().join()})`);
+    fresh();
+    emit("metrics", { engine: { max_context: 65536 } });
+    check(stale().join() === "false,false", `but not with every sample (got ${stale().join()})`);
+  }
+
   stop();
   void requests;
   return failures;
