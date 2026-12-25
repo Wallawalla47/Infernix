@@ -64,7 +64,8 @@ Beside it are the logs ([Event log](#event-log); **Settings → Logging** can mo
 folder), `infernix-launcher-usage.json` ([Usage](#usage)), `chats/` (one file per chat, with its
 images), `launcher-prefix-cache/`, each model's saved prefix cache when **Keep each model's prefix
 cache** is on (several GB per model; deleting a configuration or a model in the launcher deletes its file), and the
-scratch folders `plans/` and `updates/`.
+scratch folders `plans/` and `updates/`. A saved prefix cache holds the text of past prompts and replies, of every client
+and API key, and deleting a chat does not remove it: delete the file, with its model unloaded, to discard it.
 
 The settings belong to that copy of the launcher, wherever it is started from: unzipping a new
 release into another folder starts afresh, so copy `infernix-launcher.json` across (or start the new
