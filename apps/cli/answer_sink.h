@@ -14,9 +14,20 @@
 #if defined(_WIN32)
 #include <fcntl.h>
 #include <io.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace infernix::cli {
+
+// Whether a standard stream is a terminal (on Windows also the null device, where dropped bytes do not matter).
+inline bool is_terminal(std::FILE* stream) {
+#if defined(_WIN32)
+    return _isatty(_fileno(stream)) != 0;
+#else
+    return isatty(fileno(stream)) != 0;
+#endif
+}
 
 // The CLI's stdout carries the answer alone. On Windows a redirected stdout is a text stream that turns every LF
 // into CRLF, so `--raw-output` switches it to binary first (a console keeps its text mode); other platforms
@@ -57,14 +68,47 @@ inline std::string tool_call_line(const infernix::GeneratedToolCall& call) {
            ",\"arguments\":" + quoted(call.arguments_json) + "}}";
 }
 
+// A stream's text for a terminal: the model's control characters are dropped, so that a reply cannot clear the screen,
+// retitle the window, write over a line or set the clipboard (IC-D318). Newlines and tabs stay; so does every other
+// character. The controls are the bytes below 0x20 and 0x7F, and U+0080 to U+009F, which some terminals obey as they
+// do ESC sequences; the latter's two UTF-8 bytes may arrive in two pieces.
+class TerminalText {
+public:
+    [[nodiscard]] std::string filter(std::string_view text) {
+        std::string out;
+        out.reserve(text.size() + 1U);
+        for (const char c : text) {
+            const auto byte = static_cast<unsigned char>(c);
+            if (held_c2_) {
+                held_c2_ = false;
+                if (byte >= 0x80U && byte <= 0x9FU) { continue; }
+                out += '\xC2';
+            }
+            if (byte == 0xC2U) {
+                held_c2_ = true;
+            } else if ((byte >= 0x20U && byte != 0x7FU) || c == '\n' || c == '\t') {
+                out += c;
+            }
+        }
+        return out;
+    }
+
+private:
+    bool held_c2_ = false; // the last piece ended in the first byte of U+0080..U+00BF
+};
+
 // Writes the answer to `answer` (stdout) and the reasoning to `reasoning` (stderr). A failed write to the answer
 // stream is a delivery failure: nothing more is written to it and delivery_failed() reports it, so the caller
 // can stop the generation and exit with an error. Completed tool calls come from the generation's result (the
 // constrained route's deltas concatenate to the same calls), so each is written once, after the content.
+// A stream that is a terminal gets the model's text without its control characters (TerminalText); a file or a pipe,
+// and anything with `--raw-output`, gets the bytes as they are.
 class AnswerSink final : public infernix::OutputSink {
 public:
-    AnswerSink(std::ostream& answer, std::ostream& reasoning, bool raw)
-        : answer_(answer), reasoning_(reasoning), raw_(raw) {}
+    AnswerSink(std::ostream& answer, std::ostream& reasoning, bool raw, bool answer_is_terminal = false,
+               bool reasoning_is_terminal = false)
+        : answer_(answer), reasoning_(reasoning), raw_(raw), answer_terminal_(answer_is_terminal && !raw),
+          reasoning_terminal_(reasoning_is_terminal && !raw) {}
 
     void start(infernix::GenerationStart) override {}
 
@@ -76,15 +120,17 @@ public:
 
     void publish(infernix::OutputDelta delta) override {
         if (delta.channel == infernix::OutputChannel::Reasoning) {
-            reasoning_ << delta.text;
+            const std::string shown = reasoning_terminal_ ? reasoning_text_.filter(delta.text) : delta.text;
+            reasoning_ << shown;
             reasoning_.flush();
-            reasoning_seen_ = reasoning_seen_ || !delta.text.empty();
-            if (!delta.text.empty()) { reasoning_ends_in_newline_ = delta.text.back() == '\n'; }
+            reasoning_seen_ = reasoning_seen_ || !shown.empty();
+            if (!shown.empty()) { reasoning_ends_in_newline_ = shown.back() == '\n'; }
             return;
         }
-        write_answer(delta.text);
-        content_seen_ = content_seen_ || !delta.text.empty();
-        if (!delta.text.empty()) { content_ends_in_newline_ = delta.text.back() == '\n'; }
+        const std::string shown = answer_terminal_ ? answer_text_.filter(delta.text) : delta.text;
+        write_answer(shown);
+        content_seen_ = content_seen_ || !shown.empty();
+        if (!shown.empty()) { content_ends_in_newline_ = shown.back() == '\n'; }
     }
 
     // Ends the streams: a terminating newline after unterminated or empty content (never with `--raw-output`,
@@ -99,7 +145,10 @@ public:
             if ((successful && !content_seen_ && tool_calls.empty()) || (content_seen_ && !content_ends_in_newline_)) {
                 write_answer("\n");
             }
-            for (const infernix::GeneratedToolCall& call : tool_calls) { write_answer(tool_call_line(call) + '\n'); }
+            for (const infernix::GeneratedToolCall& call : tool_calls) {
+                const std::string line = tool_call_line(call);
+                write_answer((answer_terminal_ ? TerminalText().filter(line) : line) + '\n');
+            }
         }
         if (!failed_) {
             answer_.flush();
@@ -121,7 +170,11 @@ private:
     std::ostream& answer_;
     std::ostream& reasoning_;
     bool raw_;
-    bool content_seen_              = false;
+    bool answer_terminal_;
+    bool reasoning_terminal_;
+    TerminalText answer_text_;
+    TerminalText reasoning_text_;
+    bool content_seen_             = false;
     bool content_ends_in_newline_   = false;
     bool reasoning_seen_            = false;
     bool reasoning_ends_in_newline_ = false;

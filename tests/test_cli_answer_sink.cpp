@@ -112,6 +112,40 @@ int main(int argc, char** argv) {
         check(run("Sure.\n", false, true, calls) == "Sure.\n" + expected, "terminated content then call lines");
     }
 
+    // IC-D318: on a terminal a model's control characters are dropped (a reply must not clear the screen, retitle the
+    // window or write over a line); newlines and tabs stay. A file or a pipe gets the bytes as they are.
+    {
+        const std::string hostile = "a\x1b[2Jb\x07\x08\x0c\x7f\r\n\tc\xC2\x9B" "31md\xC2\xA9\xE2\x80\x94" "e\n";
+        const std::string shown   = "a[2Jb\n\tc31md\xC2\xA9\xE2\x80\x94" "e\n";
+        for (const bool console : {false, true}) {
+            std::ostringstream out, err;
+            AnswerSink sink(out, err, false, console, console);
+            content(sink, hostile);
+            sink.publish({infernix::OutputChannel::Reasoning, hostile});
+            sink.finish_streams(true);
+            check(out.str() == (console ? shown : hostile), "the answer's control characters");
+            check(err.str() == (console ? shown : hostile), "the reasoning's control characters");
+        }
+        // A sequence cut between two pieces, and a C1 control cut inside its UTF-8 bytes.
+        std::ostringstream out, err;
+        AnswerSink sink(out, err, false, true, true);
+        content(sink, "x\x1b");
+        content(sink, "]0;title\x07y\xC2");
+        content(sink, "\x9Bz\xC2");
+        content(sink, "\xB5\n");
+        sink.finish_streams(true);
+        check(out.str() == "x]0;titley" "z\xC2\xB5\n", "a control character cut between pieces");
+        // A tool call's line holds the model's text too; --raw-output is the bytes alone.
+        std::ostringstream calls, raw, unused;
+        AnswerSink tools(calls, unused, false, true, true);
+        tools.finish_streams(true, {{"say", "{\"t\":\"\x7f\"}"}});
+        check(calls.str().find('\x7f') == std::string::npos, "a control character in a tool call's line");
+        AnswerSink bytes(raw, unused, true, true, true);
+        content(bytes, hostile);
+        bytes.finish_streams(true);
+        check(raw.str() == hostile, "--raw-output changed the bytes");
+    }
+
     // A rejected write is a delivery failure, whatever comes after it.
     {
         RejectingBuffer buffer;
