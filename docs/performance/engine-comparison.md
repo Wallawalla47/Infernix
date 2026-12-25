@@ -165,7 +165,8 @@ rests on few requests.
   164,864.
 - **SGLang FP8's settings are mine:** its recipe asks for a 16K context. At 160,000 tokens with its drafter, 120 resident experts left 0.09 GiB of VRAM free, and
   its log warns about kernels that load only then. Other settings may be faster; I did not search further.
-- **vLLM** 0.35.0, the latest release, does not know this checkpoint's architecture; the development build does.
+- **vLLM** 0.35.0, the latest release that day, does not know this checkpoint's architecture; the development build does. 0.36.0 came out on
+  25 December and was not run.
 - **RAM.** Each prompt cache was sized so that it and the loaded server fill the budget, so some peaks pass it a little. Peaks in the runs, in GiB: Infernix Dense8 51.7, Infernix non-Dense8 51.2, Basalt 44.7, NInfer 50.3, SGLang 49.3, vLLM 50.4, Infernix FP8 70.4, Basalt 8-bit 64.4, SGLang FP8 69.7.
 - **Repeated runs.** Three runs were repeated, and the repeat counts in each case, as decided before it ran. Basalt 8-bit seed 42 (7.8 min, then
   5.1) and Infernix non-Dense8 seed 43 (5.5, then 4.4) had other programs reading files on the PC and took about 4 % longer a decode round than their

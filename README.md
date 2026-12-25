@@ -419,7 +419,7 @@ tables, settings and methods: [engine comparisons](docs/performance/engine-compa
 ### Qwen4-35B-A3B: Infernix vs Basalt, NInfer, SGLang and vLLM
 
 *24 December 2026: Infernix `1dc8c1175`, Basalt 0.11.0, NInfer `06013e64`, SGLang 1.0.1 and a vLLM development build
-(0.36.0rc1; no vLLM release loads this checkpoint yet).*
+(0.36.0rc1; vLLM 0.36.0, the first release with this architecture, came out a day later).*
 
 **Speed.** The agentic replay with a 160,000-token context: the mean of three runs.
 
