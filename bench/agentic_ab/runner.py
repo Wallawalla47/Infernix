@@ -1033,20 +1033,29 @@ class ArmClient:
             log("actor %s crashed:\n%s" % (actor["name"], traceback.format_exc()))
 
     def _run_actor(self, actor):
+        spawned = set()
         try:
-            self._run_steps(actor)
+            self._run_steps(actor, spawned)
         finally:
-            # Whatever this actor did not send (a crash, a skipped retry) must not hold up the
-            # requests after it in the send order, and a signal it never reached must not leave the
-            # actors waiting for it blocked for ever (the run is marked failed by the crash itself).
-            for step in actor["steps"]:
-                for key in ("order", "abort_order"):
-                    if key in step:
-                        self.sequencer.release(step[key])
-                if step["op"] == "signal":
-                    self.signal(step["name"]).set()
+            self._give_up(actor, spawned)
 
-    def _run_steps(self, actor):
+    def _give_up(self, actor, spawned=()):
+        """Whatever this actor did not send (a crash, a skipped retry) must not hold up the requests after it
+        in the send order, and a signal it never reached must not leave the actors waiting for it blocked for
+        ever (the run is marked failed by the crash itself). The same goes for the subagents it never
+        started, and for theirs; a started one gives up its own."""
+        for step in actor["steps"]:
+            for key in ("order", "abort_order"):
+                if key in step:
+                    self.sequencer.release(step[key])
+            if step["op"] == "signal":
+                self.signal(step["name"]).set()
+            elif step["op"] == "spawn":
+                for name in step["actors"]:
+                    if name not in spawned:
+                        self._give_up(self.actors[name])
+
+    def _run_steps(self, actor, spawned):
         persona = self.personas[actor["persona"]]
         tools = persona["tools"]
         hist = copy.deepcopy(actor["initial"])
@@ -1062,8 +1071,9 @@ class ArmClient:
             elif op == "spawn":
                 subs = [threading.Thread(target=self.run_actor, args=(self.actors[n],), daemon=True)
                         for n in step["actors"]]
-                for t in subs:
+                for name, t in zip(step["actors"], subs):
                     t.start()
+                    spawned.add(name)
                 for t in subs:
                     t.join()
             elif op == "request":
