@@ -40,6 +40,8 @@ inline constexpr std::uint32_t kKeepAliveBufferSec = 10;
 // ended such streams, with no finish, after a 5 s pause (Flare #199). A peer that stops
 // acknowledging is still cut sooner by the TCP retransmission limit (http_transport.cpp).
 inline constexpr std::uint32_t kWriteTimeoutSec = 60;
+// And how long a request body may pause on its way (IC-D295).
+inline constexpr std::uint32_t kReadTimeoutSec = 60;
 
 // --tool-parameter-names: which parameter names a constrained non-strict tool call may write.
 enum class ToolParameterNames : std::uint8_t { Open, Declared };

@@ -1,5 +1,7 @@
 #include "http_loopback_harness.h"
 
+#include <spdlog/sinks/ostream_sink.h>
+
 #ifdef _WIN32
 #    include <winsock2.h>
 #    include <ws2tcpip.h>
@@ -19,6 +21,7 @@
 #include <functional>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -183,9 +186,69 @@ std::string dechunk(const std::string& raw) {
     }
 }
 
+// The send side of `socket` closes: the server's read of a body still short of its length ends.
+void end_sending(Socket socket) {
+#ifdef _WIN32
+    ::shutdown(socket, SD_SEND);
+#else
+    ::shutdown(socket, SHUT_WR);
+#endif
+}
+
+// IC-D295: a request body that pauses on its way for longer than cpp-httplib's 5 s default read limit is still read
+// (infernix-serve waits up to 60 s, as for writes), and a body that never arrives whole is a JSON 400 with its code
+// and a log line, not an empty one.
+int paused_and_cut_request_bodies() {
+    std::ostringstream log;
+    auto logger = std::make_shared<spdlog::logger>("paused-body",
+                                                   std::make_shared<spdlog::sinks::ostream_sink_mt>(log));
+    StallBackend backend;
+    int failures = 0;
+    {
+        const test::LoopbackServer server(backend, std::chrono::seconds(30), {}, logger);
+        const std::string body = Json{{"model", kModel},
+                                      {"messages", Json::array({Json{{"role", "user"}, {"content", "hi"}}})}}
+                                     .dump();
+        const std::string head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                 "Content-Type: application/json\r\nConnection: close\r\n"
+                                 "Content-Length: " +
+                                 std::to_string(body.size()) + "\r\n\r\n";
+        for (const bool arrives : {true, false}) {
+            const Socket socket = connect_small_window(server.port());
+            std::string raw;
+            try {
+                send_all(socket, head + body.substr(0, body.size() / 2));
+                if (arrives) {
+                    std::this_thread::sleep_for(std::chrono::seconds(6));
+                    send_all(socket, body.substr(body.size() / 2));
+                } else {
+                    end_sending(socket);
+                }
+                (void)receive(socket, raw, arrives ? std::string_view("HTTP/1.1 200").size() : std::string::npos);
+            } catch (const std::exception& error) {
+                failures += check(false, std::string("a request body: ") + error.what());
+            }
+            close_socket(socket);
+            if (arrives) {
+                failures += check(raw.starts_with("HTTP/1.1 200"),
+                                  "a body that paused for 6 s was not answered: " + raw.substr(0, 200));
+            } else {
+                failures += check(raw.starts_with("HTTP/1.1 400") &&
+                                      raw.find("request_body_incomplete") != std::string::npos,
+                                  "a cut body was not a JSON 400: " + raw.substr(0, 400));
+            }
+        }
+    }
+    logger->flush();
+    failures += check(log.str().find("request body incomplete") != std::string::npos,
+                      "a cut body left no log line: " + log.str());
+    return failures;
+}
+
 } // namespace
 
 int main() try {
+    if (paused_and_cut_request_bodies() != 0) { return 1; }
     StallBackend backend;
     const test::LoopbackServer server(backend);
 
