@@ -520,12 +520,6 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         }
         const GenerationOutcome outcome = rounds.totals();
         lifecycle->done(settled_outcome(outcome, rounds.finish));
-        // A response cut by the server's own stop is the server's 503, not a 200 whose body says cancelled (as
-        // Anthropic's); a client that left is answered as before (RX-732).
-        if (outcome.finish_reason == infernix::FinishReason::Cancelled && stop_requested_.load()) {
-            write_openai_error(res, responses_error(server_stopping_error()));
-            return;
-        }
 
         std::optional<BuiltOpenAIResponse> response;
         try {
@@ -671,13 +665,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 }
 
                 const GenerationOutcome outcome = stream->rounds.totals();
-                if (!record_stream_generation(*lifecycle, settled_outcome(outcome, stream->rounds.finish), stream->cancelled,
-                                              stop_requested_.load())) {
-                    // The server's own stop is owed the client as an error event (RX-732).
-                    if (cancelled_by_server_stop(settled_outcome(outcome, stream->rounds.finish), stream->cancelled,
-                                                 stop_requested_.load())) {
-                        return send_failed(responses_error(server_stopping_error()));
-                    }
+                if (!record_stream_generation(*lifecycle, settled_outcome(outcome, stream->rounds.finish),
+                                             stream->cancelled)) {
                     return false;
                 }
                 std::optional<OpenAIResponsesStreamFinish> finished;

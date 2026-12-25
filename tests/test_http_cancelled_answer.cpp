@@ -87,8 +87,8 @@ std::string reasoning_given_back(const test::LoopbackServer& server, CancelledBa
     return backend.history_reasoning.empty() ? std::string("<none>") : backend.history_reasoning.front();
 }
 
-// RX-732: a generation the server's own stop cuts. run() waits until the server stops its backend, then returns a
-// cancelled outcome, as the Engine does when the service stops under a running request.
+// A generation the server's own stop cuts. run() waits until the server stops its backend, then fails as the Engine
+// does under a running request: its Unavailable error, which the routes answer as `service_unavailable` (IC-D237).
 class StoppingBackend final : public test::LoopbackBackend {
 public:
     StoppingBackend() : LoopbackBackend(kModel) {}
@@ -101,12 +101,9 @@ public:
         changed_.notify_all();
         std::unique_lock lock(mutex_);
         changed_.wait_for(lock, std::chrono::seconds(10), [this] { return stopped_; });
-        GenerationOutcome outcome;
-        outcome.prompt_tokens     = prepared.prompt_tokens;
-        outcome.text              = "cut";
-        outcome.completion_tokens = 1;
-        outcome.finish_reason     = infernix::FinishReason::Cancelled;
-        return outcome;
+        (void)prepared;
+        throw ApiException(request_error_to_api_error(
+            infernix::RequestError(infernix::RequestErrorKind::Unavailable, "inference engine is shutting down")));
     }
 
     void stop() noexcept override {
@@ -174,10 +171,10 @@ int main() try {
             const Stopped stopped  = request_cut_by_stop(path.c_str(), test_case["body"]);
             if (streamed) {
                 // The stream's own error event, not a bare end of the connection.
-                failures += check(stopped.body.find("the server stopped before the request finished") != std::string::npos,
+                failures += check(stopped.body.find("inference engine is shutting down") != std::string::npos,
                                   name + ": a stop cut the stream without its error event: " + stopped.body);
             } else {
-                failures += check(stopped.status == 503 && stopped.body.find("server_stopping") != std::string::npos,
+                failures += check(stopped.status == 503 && stopped.body.find("service_unavailable") != std::string::npos,
                                   name + ": a stop answered " + std::to_string(stopped.status) + ": " + stopped.body);
             }
         }

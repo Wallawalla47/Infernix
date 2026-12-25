@@ -460,7 +460,7 @@ A non-streamed request whose client disconnected answers as far as a client stil
 Completions returns the cut answer, which is not kept for reasoning continuation; Responses returns a
 `cancelled` Response, which is not stored even with `store: true`; Anthropic Messages, which has no
 cancelled message, answers HTTP 499 with `request_cancelled`. A request the server's own stop cuts
-answers HTTP 503 (`server_stopping`) on all three routes, and a stream that has started ends with its
+answers HTTP 503 (`service_unavailable`) on all three routes, and a stream that has started ends with its
 protocol's error event carrying the same code or message, never with a normal finish.
 
 ## Models

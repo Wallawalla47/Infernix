@@ -133,17 +133,6 @@ RequestFailure make_client_disconnected_failure(RequestFailurePhase phase) {
     };
 }
 
-RequestFailure make_server_cancelled_failure(RequestFailurePhase phase) {
-    return RequestFailure{
-        .phase           = phase,
-        .classification  = RequestFailureClass::Unavailable,
-        .http_status     = 503,
-        .error_type      = "server_error",
-        .error_code      = "server_stopping",
-        .machine_message = "the server stopped before the generation finished",
-    };
-}
-
 GpuInterval gpu_interval(const ThroughputReport& report) {
     GpuInterval out;
     const auto& a = report.gpu_previous;
