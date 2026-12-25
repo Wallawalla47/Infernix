@@ -1355,6 +1355,29 @@ void test_library_part_paths() {
         check(model->part_files.size() == 1 && !kept_outside, "only the part inside the folder is a model file");
         check(outside_noted == 2, "both parts outside the folder are reported missing");
     }
+
+    // IC-D322: a file the directory names that is another artifact's is not this model's, so deleting the model leaves it.
+    // A part cut short still goes with its model, and a name with a folder in it is no part (the engine takes none).
+    std::filesystem::create_directories(models / "sub", ignored);
+    write_test_part(models / "sub" / "deeper.infernix", 4, 4096 + 100);
+    { std::ofstream(models / "Neighbour.infernix", std::ios::binary) << std::string(4096 + 100, 'x'); }
+    write_test_part(models / "Cut.infernix", 3, 4096 + 10);
+    directory["files"] = Json::array({{{"path", nullptr}, {"payload_bytes", 1000}},
+                                      {{"path", "Neighbour.infernix"}, {"payload_bytes", 100}},
+                                      {{"path", "Next-00002-of-00002.infernix"}, {"payload_bytes", 4000}},
+                                      {{"path", "Cut.infernix"}, {"payload_bytes", 2000}},
+                                      {{"path", "sub/deeper.infernix"}, {"payload_bytes", 100}}});
+    write_test_entry(models / "Next-00001-of-00002.infernix", directory);
+    const LibraryScan again = scan_library({models}, 2);
+    const auto broken = std::find_if(again.models.begin(), again.models.end(),
+                                     [](const ScannedModel& m) { return m.key == "0102030405060708090a0b0c0d0e0f10"; });
+    check(broken != again.models.end(), "IC-D322: the broken artifact is scanned");
+    if (broken != again.models.end()) {
+        std::vector<std::string> names;
+        for (const std::filesystem::path& part : broken->part_files) { names.push_back(part.filename().string()); }
+        check(names == std::vector<std::string>{"Cut.infernix"},
+              (std::string("IC-D322: only the artifact's own parts are its files, got ") + std::to_string(names.size())).c_str());
+    }
     std::filesystem::remove_all(root, ignored);
 }
 
