@@ -640,7 +640,11 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
 
 INFERNIX_OP_TEST(offloaded_moe_lora) {
     if (infernix::test::cuda_unavailable()) { return 77; }
+    // No argument: every bank. NAME: that one. `part K N`: every Nth bank from the Kth on, how CTest runs them side by side.
     const std::string only = argc > 1 ? argv[1] : "";
+    const bool parted      = only == "part" && argc == 4;
+    const unsigned part = parted ? std::stoul(argv[2]) : 0, parts = parted ? std::stoul(argv[3]) : 1;
+    if (part >= parts) { throw std::invalid_argument("offloaded_moe_lora part K N: K must be below N"); }
     const std::vector<int> widths{1, 3, 8, 40, 200};
     const std::pair<const char*, Family> families[] = {
         {"flash", {"Flash-Next W4A16", Kind::A16, moe::kFlashNextShape, 10}},       {"flash-a4", {"Flash-Next W4A4", Kind::A4, moe::kFlashNextShape, 10}},
@@ -657,11 +661,14 @@ INFERNIX_OP_TEST(offloaded_moe_lora) {
     };
     const std::vector<int> tile_widths{moe::wide::kGgmlStageDecodeMinColumns};
     const std::vector<int> split_widths{1, 3, 8, 9, 16, 32, 40, 200}; // Qwen4-35B's W4A16 bank
-    unsigned seed = 1;
+    unsigned seed = 1, ran = 0;
     for (const auto& [name, family] : families) {
-        ++seed;
-        if (only.empty() || only == name) { test_family(family, family.tiles ? tile_widths : std::string(name) == "35b" ? split_widths : widths, seed); }
+        const unsigned index = seed++ - 1; // a bank's data are the same however it is chosen
+        if (parted ? index % parts != part : !only.empty() && only != name) { continue; }
+        ++ran;
+        test_family(family, family.tiles ? tile_widths : std::string(name) == "35b" ? split_widths : widths, seed);
     }
+    check(ran != 0, "no bank is named " + only);
     std::printf("%s\n", g_failures == 0 ? "offloaded_moe_lora: passed" : "offloaded_moe_lora: FAILED");
     return g_failures == 0 ? 0 : 1;
 }

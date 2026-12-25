@@ -117,8 +117,8 @@ Every participating comparison emits one `OP_ERROR_STATS` record containing the 
 actual error, active limit, and error-to-limit ratio. The switch changes reporting only; the same
 statistics still drive the normal verdict. Passing tests remain quiet without it.
 
-An adapter on a mixture's experts has its own tests. `infernix_offloaded_moe_lora_test` runs every offloaded expert route (W4A16,
-W4A4, block FP8, MXFP4; Flash-Next's, Qwen4-35B-A3B's, the 122B's and Nano's shapes) with experts in VRAM, staged, on the CPU and
+An adapter on a mixture's experts has its own tests. `infernix_offloaded_moe_lora_0_test` to `_3_test` run every offloaded expert route (W4A16,
+W4A4, block FP8, MXFP4, GGUF; Flash-Next's, Qwen4-35B-A3B's, the 122B's and Nano's shapes) with experts in VRAM, staged, on the CPU and
 split between them, against the CPU engine's one-column result with the same factors: bit for bit where the route is exact,
 otherwise within the route's own error, with the adapter's effect along the exact one. It includes a shared expert stored
 as the call's last job, lane masks, CUDA Graph replays, a zero `B` and a check that the call writes no operand. Where a route's
