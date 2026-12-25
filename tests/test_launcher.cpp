@@ -3323,7 +3323,7 @@ void test_download_cancel_race() {
             if (job.value("id", "") != "job" || job.value("state", "") != "running" || cancelled.exchange(true)) {
                 continue;
             }
-            const auto limit = std::chrono::steady_clock::now() + 60s; // a busy PC; it ends as soon as the file is there
+            const auto limit = std::chrono::steady_clock::now() + 60s;
             while (self.load() == nullptr && std::chrono::steady_clock::now() < limit) { std::this_thread::yield(); }
             if (Downloads* downloads = self.load()) { downloads->cancel("job"); }
         }
@@ -3332,7 +3332,7 @@ void test_download_cancel_race() {
     {
         Downloads downloads(hooks);
         self.store(&downloads);
-        const auto limit = std::chrono::steady_clock::now() + 60s; // a busy PC; it ends as soon as the file is there
+        const auto limit = std::chrono::steady_clock::now() + 60s;
         do {
             std::this_thread::sleep_for(20ms);
             const Json jobs = downloads.list();
