@@ -200,7 +200,7 @@ void write_adapter(const std::filesystem::path& dir, bool zero_b, bool gate_up =
 
 // Section 9's adapter. The experts come in their stacked form, one A for every expert's gate and up and one B for every
 // expert's down: the shapes a refusal adapter has, which the down terms inside the kernels and the combine serve.
-void write_mixture_adapter(const std::filesystem::path& dir, bool zero_b, float strength = 1.0F) {
+void write_mixture_adapter(const std::filesystem::path& dir, bool zero_b, float strength = 1.0F, const std::string& only = {}) {
     constexpr std::uint64_t kExperts = 256, kVocabulary = 248320, kKeyRows = 4 * kHidden;
     std::vector<sw::TensorSpec> tensors;
     nlohmann::json ranks = nlohmann::json::object();
@@ -213,6 +213,7 @@ void write_mixture_adapter(const std::filesystem::path& dir, bool zero_b, float 
             return n;
         };
         std::vector<float> a = uniform(count(a_shape), ++seed, a_scale), b = uniform(count(b_shape), ++seed, zero_b ? 0.0F : strength * b_scale);
+        if (path.find(only) == std::string::npos) { return; } // the seeds go on, so a part alone holds the whole adapter's factors
         tensors.push_back({"base_model.model." + path + a_name, "F32", std::move(a_shape), std::move(a)});
         tensors.push_back({"base_model.model." + path + b_name, "F32", std::move(b_shape), std::move(b)});
         ranks[path] = rank;
@@ -649,6 +650,31 @@ Outcomes of_kind(const Outcomes& of, bool selected) {
     return out;
 }
 
+// One kind of module gated alone, against the outcomes without any adapter.
+void check_gated_kind(const Outcomes& stock, const std::string& name, const std::filesystem::path& dir) {
+    const auto [alone, together] = play(name, {.sidecar = g_dir / "gated.safetensors", .gated_lora = dir, .dynamic = true});
+    Comparison c = compare(of_kind(stock, false), alone);
+    check(keeps(c, 4), name + ": a request the gate leaves alone gives the outcome without an adapter" + c.differing);
+    check(moves(compare(of_kind(stock, true), alone), 4), name + ": the adapter moves a selected request's outcome");
+    c = compare(alone, together);
+    check(keeps(c, 8), name + ": eight requests of both kinds together give each one's outcome alone" + c.differing);
+}
+
+// The writers and each part of the mixture, one at a time (`lora kinds-more`, not part of the whole run).
+void more_kinds_section() {
+    const Outcomes stock = play("12. no adapter", {}).first;
+    const std::filesystem::path writers = g_dir / "kind_writers";
+    write_adapter(writers, false, true, {"out_proj", "o_proj"});
+    check_gated_kind(stock, "12. writers gated alone", writers);
+    // Four times section 9's strength, so that each part alone moves the four selected prompts' first tokens.
+    for (const auto& [kind, part] : {std::pair{"experts", "mlp.experts."}, std::pair{"router", "mlp.gate"}, std::pair{"per_layer_embeddings", ".ple."},
+                                     std::pair{"head", "lm_head"}, std::pair{"embedding", "embed_tokens"}}) {
+        const std::filesystem::path dir = g_dir / (std::string("kind_") + kind);
+        write_mixture_adapter(dir, false, 4.0F, part);
+        check_gated_kind(stock, std::string("12. ") + kind + " gated alone", dir);
+    }
+}
+
 void kinds_section() {
     const Outcomes stock = play("11. no adapter", {}).first;
     struct Kind {
@@ -663,13 +689,7 @@ void kinds_section() {
     for (const Kind& kind : kinds) {
         const std::filesystem::path dir = g_dir / (std::string("kind_") + kind.name);
         write_adapter(dir, false, true, kind.modules);
-        const std::string name       = std::string("11. ") + kind.name + " gated alone";
-        const auto [alone, together] = play(name, {.sidecar = g_dir / "gated.safetensors", .gated_lora = dir, .dynamic = true});
-        Comparison c = compare(of_kind(stock, false), alone);
-        check(keeps(c, 4), name + ": a request the gate leaves alone gives the outcome without an adapter" + c.differing);
-        check(moves(compare(of_kind(stock, true), alone), 4), name + ": the adapter moves a selected request's outcome");
-        c = compare(alone, together);
-        check(keeps(c, 8), name + ": eight requests of both kinds together give each one's outcome alone" + c.differing);
+        check_gated_kind(stock, std::string("11. ") + kind.name + " gated alone", dir);
     }
 }
 
@@ -746,6 +766,11 @@ INFERNIX_REAL_TEST(lora) {
         if (argc > 1 && std::string(argv[1]) == "pair") {
             pair_section();
             std::printf(failures == 0 ? "lora pair: ok\n" : "lora pair: %d failure(s)\n", failures);
+            return failures == 0 ? 0 : 1;
+        }
+        if (argc > 1 && std::string(argv[1]) == "kinds-more") {
+            more_kinds_section();
+            std::printf(failures == 0 ? "lora kinds-more: ok\n" : "lora kinds-more: %d failure(s)\n", failures);
             return failures == 0 ? 0 : 1;
         }
         if (argc > 1 && std::string(argv[1]) == "kinds") {
