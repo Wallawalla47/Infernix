@@ -1334,7 +1334,7 @@ speculative_tree_warp_transport(SamplingWorkspace workspace, const SpeculativeTr
     bool passes = false;
     if (lane < nodes) {
         const float eta = sampling_uniform(cfg.seed, old_length + tree.depth[lane] + 1,
-                                           kSamplePurposeSpeculativeAccept, static_cast<std::uint32_t>(lane));
+                                           kSamplePurposeSpeculativeTransport, speculative_transport_index(lane, tree.depth[lane]));
         passes          = lane == 0 || eta < threshold;
     }
     int first_pass = passes ? post : 64;
