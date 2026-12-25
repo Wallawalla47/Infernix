@@ -454,7 +454,8 @@ cannot be distinguished from a reading application; proxies must close their ups
 connection when the downstream client disappears. A client that stops reading keeps its stream:
 the generation goes on, and a write waits up to 60 seconds for the client once its socket buffers
 are full (on Linux a zero receive window held for the 15-second retransmission limit can end the
-connection sooner) before the request is cancelled as disconnected.
+connection sooner) before the request is cancelled as disconnected. A request body may pause as long, 60 seconds, on
+its way; one that never arrives whole is a 400 `request_body_incomplete`, logged.
 
 A non-streamed request whose client disconnected answers as far as a client still reads it: Chat
 Completions returns the cut answer, which is not kept for reasoning continuation; Responses returns a
