@@ -15,7 +15,7 @@ It runs, newest first: **Muse Glimmer 1.5 30B**, **Mistral 5 Nano 95B**, **Qwen4
 **Qwen3.8-Flash-Next**, **Qwen3.8-27B**, Qwen3.6 and Ornith-1.5-122B ([models and downloads](#models)).
 
 > **AI disclaimer:** everything added since the fork from NInfer, including most of this README, was
-> written with AI (mostly Claude Opus 5.5 and Qwen3.8-27B running on Infernix). It is likely to be
+> written with AI (mostly Claude Opus 5.5/5.6 and Qwen3.8-27B running on Infernix). It is likely to be
 > neither complete nor entirely accurate. This is hobby development.
 
 ## At a glance
