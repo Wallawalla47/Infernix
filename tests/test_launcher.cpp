@@ -3668,7 +3668,60 @@ void test_models_list_body() {
           "an empty models list");
 }
 
+// The stand-in infernix-serve of a controlled restart: /health, /metrics and a model card with its own context.
+int serve_card(int port) {
+    httplib::Server server;
+    server.Get("/health", [](const httplib::Request&, httplib::Response& r) { r.set_content("{}", "application/json"); });
+    server.Get("/metrics", [](const httplib::Request&, httplib::Response& r) {
+        r.set_content(R"({"live":{"requests":[]}})", "application/json");
+    });
+    server.Get("/v1/models", [](const httplib::Request&, httplib::Response& r) {
+        r.set_content(R"({"data":[{"id":"taken","object":"model","n_ctx":4096}]})", "application/json");
+    });
+    return server.listen("127.0.0.1", port) ? 0 : 1;
+}
+
+// IC-D208: a restarted server the launcher controls may run with another context than the one it was taken over with,
+// so its card is read again when it is ready.
+void test_controlled_restart_reads_the_card() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix-launcher-test-card";
+    std::filesystem::create_directories(dir);
+    int port = 0;
+    {
+        httplib::Server probe;
+        port = probe.bind_to_any_port("127.0.0.1");
+        probe.stop();
+    }
+    LogBuffer logs(dir);
+    std::mutex mutex;
+    Json seen = nullptr;
+    Supervisor::Callbacks callbacks;
+    callbacks.attached_card = [&](std::uint32_t, const Json& card) {
+        std::lock_guard lock(mutex);
+        seen = card;
+    };
+    Supervisor supervisor(logs, std::move(callbacks));
+    LaunchSpec spec;
+    spec.model_key   = "controlled:" + std::to_string(port);
+    spec.alias       = "taken";
+    spec.executable  = g_self;
+    spec.args        = {"--stand-in-card", std::to_string(port), "--log-level", "warn"};
+    spec.working_dir = dir;
+    spec.port        = port;
+    spec.controlled  = true;
+    supervisor.start(spec);
+    check(supervisor.wait_ready(std::chrono::steady_clock::now() + 30s), "IC-D208: the stand-in server became ready");
+    {
+        std::lock_guard lock(mutex);
+        check(seen.is_object() && seen.value("n_ctx", 0) == 4096, "IC-D208: a restarted controlled server's card is not read");
+    }
+    supervisor.stop(2s);
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+}
+
 int main(int argc, char** argv) {
+    if (argc > 2 && std::string(argv[1]) == "--stand-in-card") { return serve_card(std::stoi(argv[2])); }
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--plan") { return plan_stub(argc, argv); } // the stand-in server
     }
@@ -3682,6 +3735,7 @@ int main(int argc, char** argv) {
 #endif
     test_leftover_engine_stamp();
     test_gpu_order();
+    test_controlled_restart_reads_the_card();
     test_models_list_body();
     test_switch_summary();
     test_json_nesting();
