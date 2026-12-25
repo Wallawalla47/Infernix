@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstdint>
+#include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <iostream>
@@ -684,6 +685,30 @@ void test_jpeg_errors() {
 // FFmpeg's swscaler reports the yuvj420p input of every JPEG-coded video frame. With a handler
 // installed the line reaches it whole, without FFmpeg's "[name @ address]" prefix or line break,
 // instead of stderr; clearing the handler hands back the one installed.
+// IC-D300: some formats FFmpeg reads are texts that name other files or addresses, and a request's bytes are a stranger's. A
+// playlist in place of a picture opened the picture it named in the working folder. Only formats that hold their own pixels
+// are read.
+void test_media_names_no_other_file() {
+    using infernix::media::decode::ErrorKind;
+    const std::string beside = "infernix_media_decode_beside.jpg";
+    const std::vector<std::uint8_t> jpeg = decode_base64(issue_20_jpeg_base64);
+    {
+        std::ofstream file(beside, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+    }
+    struct Remove {
+        const std::string& name;
+        ~Remove() { std::remove(name.c_str()); }
+    } remove{beside};
+    if (infernix::media::decode::decode_image(jpeg, {}).width != 300) { throw std::runtime_error("the picture itself does not decode"); }
+    for (const std::string& text :
+         {"ffconcat version 1.0\nfile " + beside + "\n", "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n" + beside + "\n#EXT-X-ENDLIST\n",
+          std::string("v=0\no=- 0 0 IN IP4 127.0.0.1\ns=x\nc=IN IP4 127.0.0.1\nt=0 0\nm=video 5004 RTP/AVP 96\na=rtpmap:96 H264/90000\n")}) {
+        const std::vector<std::uint8_t> bytes(text.begin(), text.end());
+        expect_error(bytes, {}, ErrorKind::InvalidInput);
+    }
+}
+
 void test_library_log_routing() {
     namespace decode = infernix::media::decode;
 
@@ -1722,6 +1747,7 @@ int main() {
             }
         };
         attempt("library_log_fragment_metadata", test_library_log_fragment_metadata);
+        attempt("media_names_no_other_file", test_media_names_no_other_file);
         attempt("vfr_presentation_times", test_vfr_presentation_times);
         attempt("estimated_frame_count", test_estimated_frame_count);
         attempt("estimated_video_pixel_budget", test_estimated_video_pixel_budget);

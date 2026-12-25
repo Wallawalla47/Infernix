@@ -1446,7 +1446,8 @@ YCgCo, ICtCp, chroma-derived), is refused as invalid media rather than shown unr
 timestamps in the prompt are the sampled frames' presentation times from the container (a variable-rate clip keeps
 its gaps), counted from its first frame, with frame index over the nominal rate only where the container has no
 usable time. A Matroska or WebM clip that stores no frame count is sampled on the frames the decoder delivers, not
-on its duration times its nominal rate. PNG images may be interlaced (Adam7).
+on its duration times its nominal rate. PNG images may be interlaced (Adam7). Media must hold its own pixels: a
+playlist or stream description (HLS, DASH, SDP and the like), which names other files or addresses, is refused.
 
 Text and media requests use one complete-prompt context contract. After chat-template rendering and
 media-token expansion, the result must fit Engine `--max-context`. The current Vision runtime also

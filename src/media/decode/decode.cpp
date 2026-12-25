@@ -10,6 +10,7 @@ extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
@@ -388,6 +389,18 @@ void refuse_unsupported_matrix(AVColorSpace space) {
     }
 }
 
+// The formats a request's bytes may be in: those that hold their own pixels. FFmpeg also reads texts that name other files or
+// addresses (concat, hls, dash, sdp, rtsp, image2, imf and more), and would open them for whoever sent the request. A name this
+// build lacks is ignored.
+constexpr const char* kSelfContainedFormats =
+    // pictures
+    "apng,bmp_pipe,dds_pipe,exr_pipe,gif,gif_pipe,hdr_pipe,ico,j2k_pipe,jpeg_pipe,jpegls_pipe,jpegxl_anim,jpegxl_pipe,mjpeg,"
+    "pam_pipe,pbm_pipe,pcx_pipe,pfm_pipe,pgm_pipe,pgmyuv_pipe,phm_pipe,png_pipe,ppm_pipe,psd_pipe,qoi_pipe,sgi_pipe,sunrast_pipe,"
+    "tiff_pipe,webp_anim,webp_pipe,"
+    // videos (mov also reads HEIC and AVIF)
+    "asf,asf_o,av1,avi,dirac,dv,flic,flv,gxf,h261,h263,h264,hevc,ivf,live_flv,m4v,matroska,mov,mpeg,mpegts,mpegvideo,mxf,nut,obu,ogg,"
+    "rm,vc1,vvc,webm,wtv,yuv4mpegpipe";
+
 class Decoder {
 public:
     Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels,
@@ -410,8 +423,12 @@ public:
             // Probing and demuxing poll the request checkpoint too (DR-258); what it throws is kept, FFmpeg abandons the
             // call, and the exception is rethrown here, never through FFmpeg's frames.
             format_->interrupt_callback = AVIOInterruptCB{&Decoder::interrupt, this};
+            // The bytes come through io_ alone: no other format, and no protocol at all for what a format would open itself.
+            int rc = av_opt_set(format_, "format_whitelist", kSelfContainedFormats, 0);
+            if (rc >= 0) { rc = av_opt_set(format_, "protocol_whitelist", "none", 0); }
+            if (rc < 0) { throw std::runtime_error("failed to limit the media formats: " + av_error(rc)); }
             AVFormatContext* raw = format_;
-            int rc               = avformat_open_input(&raw, nullptr, nullptr, nullptr);
+            rc                   = avformat_open_input(&raw, nullptr, nullptr, nullptr);
             format_              = raw;
             throw_if_interrupted();
             if (rc < 0) { throw_invalid_media("failed to open media: " + av_error(rc)); }
