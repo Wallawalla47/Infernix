@@ -40,18 +40,20 @@ bool loopback_host(const std::string& host) {
            ((host.starts_with("127.") || host.starts_with("::ffff:127.")) && ip_literal(host));
 }
 
-std::optional<std::string> page_refusal(std::string_view host, std::string_view origin, bool has_key) {
+std::optional<std::string> page_refusal(std::string_view host, std::string_view origin, std::string_view fetch_site, bool has_key) {
     const std::string host_name = authority_host(host);
     if (!has_key && !host_name.empty() && !ip_literal(host_name) && !loopback_host(host_name)) {
         return "open the launcher by IP address or localhost (not " + host_name + "), or send an admin key";
     }
+    const bool own_page = iequals(fetch_site, "same-origin");
+    bool other_page     = !fetch_site.empty() && !own_page && !iequals(fetch_site, "none");
     if (!origin.empty()) {
         const std::size_t scheme         = origin.find("://");
         const std::string_view authority = scheme == std::string_view::npos ? std::string_view() : origin.substr(scheme + 3);
-        if (authority.empty() || (!iequals(authority, host) && !loopback_host(authority_host(authority)))) {
-            return std::string("the launcher's management API does not answer other web pages");
-        }
+        other_page = other_page || authority.empty() ||
+                     (!iequals(authority, host) && !(own_page && loopback_host(authority_host(authority))));
     }
+    if (other_page) { return std::string("the launcher's management API does not answer other web pages"); }
     return std::nullopt;
 }
 

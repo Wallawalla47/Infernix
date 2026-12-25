@@ -1130,7 +1130,7 @@ export interface FsEntry {
   size_bytes?: number;
 }
 
-/** GET fs?path=P[&files=1]: a folder's folders (and with files=1 its files too). */
+/** POST fs `{ path, files? }`: a folder's folders (and with `files` its files too). */
 export interface FsListing {
   /** "" lists the roots (drives on Windows, "/" on Linux). With files=1, a P that is no folder but sits in one (a
    * file, or one not written yet) lists that folder: `path` is the folder and `selected` P's name. */

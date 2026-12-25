@@ -1032,15 +1032,23 @@ void Launcher::register_key_routes(const std::string& api) {
                        for (const ApiKey& key : store_.settings().api_keys) {
                            if (key.id == id) { name = key.name; }
                        }
-                       if (!store_.remove_api_key(id)) { throw std::invalid_argument("no key " + id); }
+                       const std::optional<Store::KeyRemoval> removed = store_.remove_api_key(id);
+                       if (!removed) { throw std::invalid_argument("no key " + id); }
                        {
                            // Its sign-ins end with it.
                            std::lock_guard lock(sessions_mutex_);
                            std::erase_if(sessions_, [&](const auto& entry) { return entry.second == id; });
                        }
                        event("info", "settings", "API key \"" + name + "\" revoked");
+                       if (removed->closed_remote_admin) {
+                           applied_remote_admin_ = false;
+                           restart_required_     = restart_needed(store_.settings());
+                           event("warn", "settings",
+                                 "\"Manage from other computers\" was turned off with the last API key: without a key it would let "
+                                 "every computer that reaches the launcher change its settings");
+                       }
                        publish("settings", settings_to_json(store_.settings()));
-                       send_json(s, {{"ok", true}});
+                       send_json(s, {{"ok", true}, {"remote_admin_closed", removed->closed_remote_admin}});
                    }));
     // The session routes answer everyone (signing in is how a remote browser gets in), after the
     // checks against other web pages.
@@ -1138,10 +1146,13 @@ void Launcher::register_usage_routes(const std::string& api) {
 }
 
 void Launcher::register_fs_routes(const std::string& api) {
-    // Folder and file picker (files=1 lists files too).
-    server_.Get(api + "/fs", admin([](const Request& q, Response& s) {
-                    send_json(s, list_folder(q.get_param_value("path"), q.get_param_value("files") == "1"));
-                }));
+    // Folder and file picker (`files` lists files too). A POST though it changes nothing: it opens the path it is given,
+    // and for \\computer\share Windows offers the user's sign-in to that computer. A browser sends a GET for any page's image
+    // or link, without an Origin and to a LAN address without Sec-Fetch-Site; a POST always names its Origin (page_refusal).
+    server_.Post(api + "/fs", admin([](const Request& q, Response& s) {
+                     const Json body = body_json(q);
+                     send_json(s, list_folder(json_or<std::string>(body, "path", ""), json_or<bool>(body, "files", false)));
+                 }));
     server_.Post(api + "/fs/mkdir", admin([](const Request& q, Response& s) {
                      const std::string path = trim(json_or<std::string>(body_json(q), "path", ""));
                      if (path.empty()) { throw std::invalid_argument("no folder given"); }

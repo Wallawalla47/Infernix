@@ -1,4 +1,4 @@
-// The folder and file browser of the computer running the launcher (GET fs): Browse beside a path box, the model
+// The folder and file browser of the computer running the launcher (POST fs): Browse beside a path box, the model
 // folders, the download and log folders.
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";

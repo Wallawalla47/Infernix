@@ -1861,8 +1861,8 @@ void Launcher::download_finished(const std::filesystem::path& dest_dir, const st
 bool Launcher::page_checks(const Request& request, Response* response, bool has_key) const {
     // Web pages the user opens elsewhere must not drive this API (the public routes send
     // `Access-Control-Allow-Origin: *`): http_access.h's page_refusal.
-    const std::optional<std::string> refusal =
-        page_refusal(request.get_header_value("Host"), request.get_header_value("Origin"), has_key);
+    const std::optional<std::string> refusal = page_refusal(request.get_header_value("Host"), request.get_header_value("Origin"),
+                                                            request.get_header_value("Sec-Fetch-Site"), has_key);
     if (!refusal) { return true; }
     if (response) { send_error(*response, 403, "forbidden", *refusal); }
     return false;
@@ -1989,12 +1989,18 @@ void Launcher::register_routes() {
     register_public_routes();
     register_management_routes();
 
+    // The page saves a switch the moment it is clicked, so no other page may show it in a frame and have it clicked unseen.
+    // And a browser may look up the host of a link in a reply before anybody clicks it: not from this page.
+    const httplib::Headers page_headers = {{"Content-Security-Policy", "frame-ancestors 'none'"},
+                                           {"X-Frame-Options", "DENY"},
+                                           {"X-DNS-Prefetch-Control", "off"}};
     if (options_.ui_dir) {
-        if (!server_.set_mount_point("/", path_utf8(*options_.ui_dir))) {
+        if (!server_.set_mount_point("/", path_utf8(*options_.ui_dir), page_headers)) {
             throw std::runtime_error("--ui-dir " + path_utf8(*options_.ui_dir) + " is not a folder");
         }
     } else {
-        const auto ui = [](const Request&, Response& response) {
+        const auto ui = [page_headers](const Request&, Response& response) {
+            for (const auto& [name, value] : page_headers) { response.set_header(name, value); }
             response.set_header("Cache-Control", "no-cache");
             if (assets::kUiGzipSize == 0) {
                 response.set_content(

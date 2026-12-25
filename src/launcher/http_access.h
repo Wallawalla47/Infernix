@@ -22,11 +22,15 @@ namespace infernix::launcher {
 // A DNS name that only begins "127." (127.evil.com) is not one.
 [[nodiscard]] bool loopback_host(const std::string& host);
 
-// Whether a web page may drive the management API, from the request's Host and Origin headers: the message to
-// refuse it with, or nullopt. A page's requests carry its Origin, refused unless it is this page's own or a loopback
-// one; a DNS-rebinding page names its own domain in Host, refused unless Host is an IP address or localhost (or the
-// request carries an admin key, `has_key`).
-[[nodiscard]] std::optional<std::string> page_refusal(std::string_view host, std::string_view origin, bool has_key);
+// Whether a web page may drive the management API, from the request's Host, Origin and Sec-Fetch-Site headers: the
+// message to refuse it with, or nullopt. Browsers name the page a request comes from in Sec-Fetch-Site, for an image or a
+// link too, which carry no Origin: only this page's own (`same-origin`) and an address the user typed (`none`) pass. They
+// leave it out on plain HTTP to another computer's address, and programs that are no browser never send it, so its absence
+// refuses nothing. An Origin must be this page's own; a loopback one also passes where the browser says `same-origin` (the
+// web UI's development server, which forwards its requests). A DNS-rebinding page names its own domain in Host, refused
+// unless Host is an IP address or localhost (or the request carries an admin key, `has_key`).
+[[nodiscard]] std::optional<std::string> page_refusal(std::string_view host, std::string_view origin, std::string_view fetch_site,
+                                                      bool has_key);
 
 // Whether other computers may reach the management API, from "Manage from other computers" as it is saved now and as it
 // was when the launcher started. Opening it waits for a restart, whose start warns when no API key protects it; closing

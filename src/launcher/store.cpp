@@ -454,13 +454,16 @@ bool Store::add_api_key(const ApiKey& key) {
     return true;
 }
 
-bool Store::remove_api_key(const std::string& id) {
+std::optional<Store::KeyRemoval> Store::remove_api_key(const std::string& id) {
     std::unique_lock lock(mutex_);
     const auto before = settings_.api_keys.size();
     std::erase_if(settings_.api_keys, [&](const ApiKey& key) { return key.id == id; });
-    if (settings_.api_keys.size() == before) { return false; }
+    if (settings_.api_keys.size() == before) { return std::nullopt; }
+    // One save for both: no request, and no start after a crash, finds the management open without a key.
+    const KeyRemoval removed{.closed_remote_admin = settings_.api_keys.empty() && settings_.allow_remote_admin};
+    if (removed.closed_remote_admin) { settings_.allow_remote_admin = false; }
     save(lock);
-    return true;
+    return removed;
 }
 
 std::optional<ApiKey> Store::use_api_key(std::string_view secret) {

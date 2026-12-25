@@ -193,17 +193,30 @@ void test_http_access() {
           "numeric 127/8, localhost and its subdomains, ::1 and mapped 127 are loopback");
     check(authority_host("127.evil.com:8000") == "127.evil.com" && authority_host("[::1]:80") == "::1",
           "authority_host drops the port and the brackets");
-    check(page_refusal("127.evil.com:8000", "", false).has_value(), "Host 127.evil.com is refused");
-    check(page_refusal("127.0.0.1:8000", "http://127.evil.com:8000", false).has_value(),
+    check(page_refusal("127.evil.com:8000", "", "", false).has_value(), "Host 127.evil.com is refused");
+    check(page_refusal("127.0.0.1:8000", "http://127.evil.com:8000", "", false).has_value(),
           "Origin 127.evil.com is refused beside a numeric Host");
-    check(!page_refusal("127.0.0.1:8000", "http://127.0.0.1:8000", false) &&
-              !page_refusal("localhost:8000", "http://localhost:8000", false) &&
-              !page_refusal("[::1]:8000", "", false),
+    check(!page_refusal("127.0.0.1:8000", "http://127.0.0.1:8000", "", false) &&
+              !page_refusal("localhost:8000", "http://localhost:8000", "same-origin", false) &&
+              !page_refusal("[::1]:8000", "", "", false),
           "the launcher's own page by address or localhost is allowed");
-    check(!page_refusal("box.lan:8000", "", true) && page_refusal("box.lan:8000", "", false).has_value(),
+    check(!page_refusal("box.lan:8000", "", "", true) && page_refusal("box.lan:8000", "", "", false).has_value(),
           "a DNS Host needs an admin key");
-    check(page_refusal("127.0.0.1:8000", "http://evil.example", true).has_value(),
+    check(page_refusal("127.0.0.1:8000", "http://evil.example", "", true).has_value(),
           "another page's Origin is refused even with an admin key");
+    // IC-D299: an image or a link sends no Origin; the browser names where it stands.
+    check(page_refusal("127.0.0.1:8000", "", "cross-site", true).has_value() &&
+              page_refusal("127.0.0.1:8000", "", "same-site", false).has_value(),
+          "another page's image or link is refused, with an admin key too");
+    check(!page_refusal("127.0.0.1:8000", "", "none", false) && !page_refusal("192.168.1.20:8000", "", "", false),
+          "a typed address, and a browser that sends no Sec-Fetch-Site over plain HTTP, are allowed");
+    // IC-D317: a page on another local port is another page. The UI's development server forwards its own page's requests.
+    check(page_refusal("127.0.0.1:8000", "http://localhost:3000", "same-site", false).has_value() &&
+              page_refusal("127.0.0.1:8000", "http://localhost:3000", "", false).has_value(),
+          "a page on another local port is refused");
+    check(!page_refusal("127.0.0.1:8000", "http://localhost:5173", "same-origin", false) &&
+              page_refusal("127.0.0.1:8000", "http://evil.example", "same-origin", false).has_value(),
+          "the web UI's development server on this computer is allowed, one elsewhere is not");
 }
 
 void test_records() {

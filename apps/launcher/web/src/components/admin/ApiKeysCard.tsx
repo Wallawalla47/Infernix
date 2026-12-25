@@ -327,7 +327,10 @@ export function ApiKeysCard({ settings, className }: { settings: Settings; class
               <span className="text-foreground">This browser is signed in with it and will have to sign in again.</span>
             ) : null}
             {revoking && keys.length === 1 ? (
-              <span className="text-foreground">It is the last key: /v1 becomes open to anyone who can reach the launcher.</span>
+              <span className="text-foreground">
+                It is the last key: /v1 becomes open to anyone who can reach the launcher. "Manage from other computers" is
+                turned off with it, so other computers can no longer change settings.
+              </span>
             ) : null}
           </span>
         }

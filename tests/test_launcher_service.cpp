@@ -688,6 +688,81 @@ void test_remote_management_opens_with_a_restart() {
     fs::remove_all(data, ignored);
 }
 
+// IC-D299, D301: what another web page may do to the launcher on this computer. An image or a link of such a page sends a
+// GET without an Origin; browsers name its source in Sec-Fetch-Site. The folder picker opens the path it is given, a
+// network folder too, so it answers POST alone, which always carries the Origin.
+void test_other_pages_reach_no_management_route() {
+    const fs::path data = fresh_dir("infernix-launcher-service-pages");
+    {
+        Service service(data, Json::object());
+        const auto status = [&service](const char* path, const httplib::Headers& headers) {
+            auto http         = service.client();
+            const auto result = http.Get(path, headers);
+            return result ? result->status : -1;
+        };
+        const char* const state = "/launcher/api/state";
+        check(status(state, {{"Sec-Fetch-Site", "cross-site"}}) == 403, "IC-D299: another site's image or link is refused");
+        check(status(state, {{"Sec-Fetch-Site", "same-site"}}) == 403, "...and that of a page on another local port");
+        check(status(state, {{"Sec-Fetch-Site", "same-origin"}}) == 200, "the launcher's own page is answered");
+        check(status(state, {{"Sec-Fetch-Site", "none"}}) == 200, "...and an address typed into the browser");
+        check(status(state, {}) == 200, "...and a program that is no browser");
+        check(status("/launcher/api/session", {{"Sec-Fetch-Site", "cross-site"}}) == 403, "the sign-in route too refuses other sites");
+
+        const std::string folder = path_utf8(data / "models");
+        check(status(("/launcher/api/fs?path=" + httplib::encode_uri_component(folder)).c_str(), {}) == 404,
+              "IC-D299: no GET opens a folder");
+        const Answer listed = service.post("/launcher/api/fs", {{"path", folder}, {"files", true}});
+        check(listed.status == 200 && listed.body["entries"].size() == 1 && listed.body["entries"][0].value("kind", "") == "file",
+              "the folder picker lists by POST: " + std::to_string(listed.status));
+        auto http          = service.client();
+        const auto foreign = http.Post("/launcher/api/fs", {{"Origin", "http://evil.example"}}, "{}", "text/plain");
+        check(foreign && foreign->status == 403, "...and refuses another page's POST");
+
+        http.set_decompress(false);
+        const auto page = http.Get("/");
+        check(page && page->status == 200 && page->get_header_value("Content-Security-Policy") == "frame-ancestors 'none'" &&
+                  page->get_header_value("X-Frame-Options") == "DENY",
+              "IC-D301: no other page may show the launcher in a frame");
+        check(page && page->get_header_value("X-DNS-Prefetch-Control") == "off", "IC-D319: a link's host is looked up at the click only");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// IC-D302: with no key at all, "Manage from other computers" answers everybody. Revoking the last key must not open the
+// launcher that way: the setting is turned off with it.
+void test_revoking_the_last_key_closes_remote_management() {
+    const fs::path data = fresh_dir("infernix-launcher-service-last-key");
+    {
+        Service service(data, {{"allow_remote_admin", true}});
+        const auto create = [&service](const char* name, const char* scope) {
+            const Answer made = service.post("/launcher/api/keys", {{"name", name}, {"scope", scope}});
+            check(made.status == 200, "a key is created");
+            return made.body["key"].value("id", "");
+        };
+        const auto revoke = [&service](const std::string& id) {
+            auto http         = service.client();
+            const auto result = http.Delete("/launcher/api/keys/" + id);
+            Answer out;
+            if (result) { out.status = result->status, out.body = Json::parse(result->body, nullptr, false); }
+            return out;
+        };
+        const auto remote = [&service] { return service.get("/launcher/api/settings").body.value("allow_remote_admin", false); };
+        check(remote(), "remote management is on, as it was saved");
+        const std::string phone = create("Phone", "admin"), tool = create("Tool", "api");
+        const Answer first = revoke(phone);
+        check(first.status == 200 && first.body["remote_admin_closed"] == false && remote(),
+              "another key is left, so other computers still need an admin key: the setting stays");
+        const Answer last = revoke(tool);
+        check(last.status == 200 && last.body["remote_admin_closed"] == true && !remote(),
+              "IC-D302: the last key's revocation turns remote management off");
+        check(service.put("/launcher/api/settings", {{"allow_remote_admin", true}}).status == 200 && remote(),
+              "it can be turned on again without a key, which is then the owner's own choice");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 // A body sent as a web form, which `curl -d` does unless told otherwise, is read up to 8 KiB: a longer one is refused for its
 // content type, in the form the route's clients read. As JSON it reaches the route, and so does a short form.
 void test_a_long_form_body_names_the_content_type() {
@@ -873,6 +948,8 @@ int main(int argc, char** argv) {
         {"cors", test_relayed_answers_have_one_cors_origin},
         {"restore defaults", test_restore_defaults_lists_again},
         {"remote management", test_remote_management_opens_with_a_restart},
+        {"other pages", test_other_pages_reach_no_management_route},
+        {"last key", test_revoking_the_last_key_closes_remote_management},
         {"form body", test_a_long_form_body_names_the_content_type},
         {"rename", test_a_rename_keeps_model_ids_apart},
         {"library answers", test_answers_show_the_library_as_it_is_now},

@@ -304,7 +304,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         check("the state names the address in use", listen == {"host": "127.0.0.1", "port": port}, str(listen))
 
     with section("The folder and file picker"):
-        # Browse beside a path box: GET fs lists folders, with files=1 the files after them, and a file's path (one
+        # Browse beside a path box: POST fs lists folders, with files the files after them, and a file's path (one
         # not written yet too) lists its folder with the file's name as `selected`.
         picker = data / "picker"
         (picker / "sub").mkdir(parents=True, exist_ok=True)
@@ -312,8 +312,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         (picker / ".hidden.json").write_bytes(b"{}")
 
         def listing(path: Path, files: bool) -> dict:
-            query = urllib.parse.urlencode({"path": str(path), **({"files": "1"} if files else {})})
-            return call(port, "GET", f"/launcher/api/fs?{query}")[1] or {}
+            return call(port, "POST", "/launcher/api/fs", {"path": str(path), "files": files})[1] or {}
 
         def shown(found: dict) -> list:
             return [(entry["kind"], entry["name"], entry.get("size_bytes")) for entry in found.get("entries", [])]
@@ -321,7 +320,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         folders = listing(picker, False)
         check("a folder listing shows its folders only", shown(folders) == [("dir", "sub", None)], str(shown(folders)))
         both = listing(picker, True)
-        check("...and with files=1 its files after them, with their sizes (dot files left out)",
+        check("...and with files its files after them, with their sizes (dot files left out)",
               shown(both) == [("dir", "sub", None), ("file", "a.json", 3)] and both.get("selected") is None,
               str(shown(both)))
         chosen = listing(picker / "a.json", True)

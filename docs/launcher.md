@@ -646,13 +646,16 @@ turning it off closes them at once), and then follow the keys as `/v1`
 does: with no key they are open to every computer that reaches the launcher (listening beyond
 loopback with remote management on and no key is that choice); once any key exists they need an
 Admin key, which the UI asks for once and keeps as a sign-in cookie (HttpOnly, SameSite=Strict, 30
-days; signing out or restarting the launcher ends it). The UI's own chat uses the endpoint without a
-key.
+days; signing out or restarting the launcher ends it). Revoking the last key turns **Manage from other
+computers** off, so that nobody opens the launcher to the network by revoking a lost phone's key. The
+UI's own chat uses the endpoint without a key.
 
-Other web pages cannot use the management API, whatever the CORS setting: it refuses requests whose
-`Origin` is neither the launcher's own page nor a loopback one and, unless they carry an Admin key,
-requests whose `Host` is a domain name rather than an IP address or `localhost` (against DNS
-rebinding). Open the UI as `http://127.0.0.1:1234` or `http://localhost:1234` (from another computer: by its
+Other web pages cannot use the management API, whatever the CORS setting. It refuses requests that the
+browser says come from another page (`Sec-Fetch-Site`, which images and links carry too), requests whose
+`Origin` is not the launcher's own page and, unless they carry an Admin key, requests whose `Host` is a
+domain name rather than an IP address or `localhost` (against DNS rebinding). Pages of other programs
+on this computer (another `localhost` port) count as other pages. No other page can show the launcher in
+a frame. Open the UI as `http://127.0.0.1:1234` or `http://localhost:1234` (from another computer: by its
 IP address).
 
 The launcher does not answer LM Studio's or Ollama's own APIs (`/api/v1/models`, `/api/tags`), nor

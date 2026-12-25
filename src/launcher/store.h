@@ -125,7 +125,12 @@ public:
     // Named API keys (the secrets themselves are never stored).
     // False, with nothing added, when a key of that name (any case) exists.
     bool add_api_key(const ApiKey& key);
-    bool remove_api_key(const std::string& id);
+    // Nothing when no key has that id. Without any key, "Manage from other computers" lets every computer in, so the end of
+    // the last key turns that setting off in the same save.
+    struct KeyRemoval {
+        bool closed_remote_admin = false;
+    };
+    std::optional<KeyRemoval> remove_api_key(const std::string& id);
     // The key whose secret this is; records its use (saved with the next change).
     [[nodiscard]] std::optional<ApiKey> use_api_key(std::string_view secret);
 
