@@ -2,6 +2,7 @@
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
 #include "serve/citations.h"
+#include "text/json_input.h"
 
 #include <algorithm>
 #include <deque>
@@ -444,7 +445,7 @@ ToolCall parse_function_call_item(
     }
     call.arguments_json  = item.at("arguments").get<std::string>();
     require_bounded_arguments(call.arguments_json, "input");
-    const Json arguments = Json::parse(call.arguments_json, nullptr, false);
+    const Json arguments = text::parse_ordered_json(call.arguments_json, false);
     if (arguments.is_discarded() || !arguments.is_object()) {
         bad_request("function_call arguments must encode a JSON object", "input");
     }
@@ -806,7 +807,7 @@ ToolCall parse_tool_search_call_item(
     Json arguments = item.at("arguments");
     if (arguments.is_string()) {
         require_bounded_arguments(item.at("arguments").get_ref<const std::string&>(), "input");
-        arguments = Json::parse(item.at("arguments").get<std::string>(), nullptr, false);
+        arguments = text::parse_ordered_json(item.at("arguments").get_ref<const std::string&>(), false);
     }
     if (arguments.is_discarded() || !arguments.is_object()) {
         bad_request("tool_search_call arguments must be an object or encode one", "input");

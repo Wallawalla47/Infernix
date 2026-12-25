@@ -1,5 +1,6 @@
 #include "serve/translate.h"
 #include "serve/request_json.h"
+#include "text/json_input.h"
 
 #include <nlohmann/json.hpp>
 
@@ -121,10 +122,10 @@ std::string render_tool_definition(const ToolDefinition& tool) {
     if (tool.prompt_json) { return *tool.prompt_json; }
     Json function{{"name", tool.name}};
     if (!tool.description.empty()) { function["description"] = tool.description; }
-    function["parameters"] = Json::parse(tool.input_schema_json);
+    function["parameters"] = text::parse_ordered_json(tool.input_schema_json);
     if (tool.strict_given) { function["strict"] = tool.strict; }
     if (tool.input_examples_json) {
-        function["input_examples"] = Json::parse(*tool.input_examples_json);
+        function["input_examples"] = text::parse_ordered_json(*tool.input_examples_json);
     }
     return Json{{"type", "function"}, {"function", std::move(function)}}.dump();
 }
@@ -183,7 +184,7 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     using Json  = RequestJson;
     Json kwargs = request.chat_template_kwargs_json.empty()
                       ? Json::object()
-                      : Json::parse(request.chat_template_kwargs_json);
+                      : text::parse_ordered_json(request.chat_template_kwargs_json);
     if (!kwargs.is_object())
         invalid_prompt_option("chat_template_kwargs must be an object", "chat_template_kwargs",
                               "invalid_template_option");

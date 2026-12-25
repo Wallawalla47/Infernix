@@ -46,6 +46,11 @@ public:
 // of its own), for JinjaTemplate, which renders such a number as it was written.
 ParsedJsonNumbers parse_json_numbers(std::string_view source, bool spelled = false);
 
+// nlohmann::ordered_json::parse, in time linear in an object's members (IC-D289): for text that a request's body holds,
+// such as a tool's schema or a call's arguments, whose objects the request may make as large as it likes. No bound on the
+// nesting or the numbers' precision; throws what parse throws, or with `allow_exceptions` false gives a discarded value.
+nlohmann::ordered_json parse_ordered_json(std::string_view source, bool allow_exceptions = true);
+
 // The deepest array / object nesting of JSON text, outside its strings, without parsing it: the bound for a JSON
 // document carried inside a string (a tool call's `arguments`), which the body's parse never sees nested.
 std::size_t json_text_nesting(std::string_view text) noexcept;

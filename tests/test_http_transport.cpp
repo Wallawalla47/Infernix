@@ -593,10 +593,91 @@ int test_inherited_socket_liveness() {
 }
 #endif
 
+// IC-D289: the request body's parser builds objects itself, in linear time, and keeps nlohmann's ordered DOM exactly:
+// members in the order of their first appearance, each with its last value.
+std::string random_json(std::uint64_t& state, int depth) {
+    const auto below = [&](std::uint64_t n) {
+        state ^= state << 13U;
+        state ^= state >> 7U;
+        state ^= state << 17U;
+        return state % n;
+    };
+    const auto name = [&] {
+        static constexpr const char* kNames[] = {"a", "b", "c", "type", "x/y", "~", "", "\\u00e9"};
+        return std::string("\"") + (below(2) != 0 ? kNames[below(8)] : ("k" + std::to_string(below(60))).c_str()) + "\"";
+    };
+    switch (below(depth < 4 ? 7 : 5)) {
+    case 0:
+        return "null";
+    case 1:
+        return below(2) != 0 ? "true" : "false";
+    case 2:
+        return std::to_string(static_cast<std::int64_t>(below(2000)) - 1000);
+    case 3:
+        return std::to_string(below(100)) + "." + std::to_string(below(100));
+    case 4:
+        return name();
+    default: {
+        const bool object          = below(2) != 0;
+        const std::uint64_t length = below(below(8) == 0 ? 80 : 6);
+        std::string out(1, object ? '{' : '[');
+        for (std::uint64_t i = 0; i < length; ++i) {
+            if (i != 0) { out += ','; }
+            if (object) { out += name() + ":"; }
+            out += random_json(state, depth + 1);
+        }
+        return out + (object ? '}' : ']');
+    }
+    }
+}
+
+int test_json_object_members() {
+    using infernix::serve::RequestJson;
+    int failures        = 0;
+    std::uint64_t state = 0x2545F4914F6CDD1DULL;
+    for (int round = 0; round < 3000; ++round) {
+        const std::string source = "{\"root\":" + random_json(state, 0) + ",\"tail\":" + random_json(state, 1) + "}";
+        for (const bool spelled : {false, true}) {
+            const auto parsed = infernix::text::parse_json_numbers(source, spelled);
+            if (parsed.value.dump() != RequestJson::parse(source).dump()) {
+                return check(false, ("the parsed document differs from nlohmann's: " + source).c_str());
+            }
+        }
+    }
+    // A repeated member keeps its first position and its last value, in a small object and in a large one.
+    std::string repeated = "{";
+    for (int i = 0; i < 200; ++i) { repeated += "\"k" + std::to_string(i) + "\":" + std::to_string(i) + ","; }
+    repeated += "\"k3\":{\"deep\":1e400},\"k150\":[2],\"k3\":7}";
+    bool threw = false;
+    try {
+        (void)infernix::text::parse_json_numbers(repeated);
+    } catch (const std::exception&) { threw = true; }
+    failures += check(threw, "a number out of range was accepted");
+    repeated.replace(repeated.find("1e400"), 5, "0.1000000000000000000000001");
+    const auto parsed = infernix::text::parse_json_numbers(repeated);
+    failures += check(parsed.value.dump() == RequestJson::parse(repeated).dump(), "a repeated member changed the document");
+    failures += check(parsed.inexact_numbers.empty(), "a replaced number stayed recorded");
+
+    // 200,000 members (2 MB) and 200,000 repetitions of them: a linear search for each took over 20 s.
+    std::string large = "{\"m\":{";
+    for (int i = 0; i < 200000; ++i) { large += "\"k" + std::to_string(i) + "\":0,"; }
+    for (int i = 0; i < 200000; i += 2) { large += "\"k" + std::to_string(i) + "\":1,"; }
+    large += "\"end\":2}}";
+    const auto began  = std::chrono::steady_clock::now();
+    const auto members = infernix::text::parse_json_numbers(large).value;
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    std::cout << "an object of 200000 members: " << seconds * 1000.0 << " ms\n";
+    failures += check(members["m"].size() == 200001 && members["m"].begin().key() == "k0" &&
+                          members["m"]["k0"] == 1 && members["m"]["k1"] == 0,
+                      "a large object lost members or their order");
+    failures += check(seconds < 3.0, "an object of many members is not parsed in linear time");
+    return failures;
+}
+
 } // namespace
 
 int main() {
-    int failures = test_ngram_identity() + test_request_label() + test_client_header_id() + test_ngram_generation() + test_sse_transport() +
+    int failures = test_json_object_members() + test_ngram_identity() + test_request_label() + test_client_header_id() + test_ngram_generation() + test_sse_transport() +
                    test_sse_response_headers() + test_prompt_json_member_order() +
                    test_schema_number_precision() + test_json_nesting();
 #if defined(__linux__) || defined(_WIN32)
