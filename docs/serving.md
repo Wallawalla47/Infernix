@@ -1994,7 +1994,7 @@ one token after the prefill, which the response leaves out). A pre-warm cannot s
 `thinking.type:"enabled"` or `output_config.format`, or force a tool call (`tool_choice` `any` or `tool`):
 each is a 400. Put the breakpoint on the last block the sessions share (the system prompt or the
 tools), followed by a short placeholder user message. `temperature`, `top_p`, `top_k` (0 or -1 is no limit, and a
-value above the model's largest samples with that, as on Chat Completions), and `stop_sequences` enter Engine execution. A matched custom stop is returned as
+value above the model's largest samples with that, as on Chat Completions), and `stop_sequences` (at most 64) enter Engine execution. A matched custom stop is returned as
 `stop_reason:"stop_sequence"` together with the actual `stop_sequence`; context exhaustion returns
 `model_context_window_exceeded`.
 
@@ -2050,7 +2050,8 @@ enforces a single-call limit. See the common tool contract above for schema and 
 [Deferred tools and tool search](#deferred-tools-and-tool-search). Tools that exclude direct model
 calls, other Anthropic-provided/server tools, toolsets, MCP, and containers remain unsupported: a
 request that declares one is refused, except with `tool_choice` `none`, which drops toolsets and
-Anthropic-provided tools (the model calls no tool) and renders the other declarations as `auto` does.
+Anthropic-provided tools (the model calls no tool) and renders the other declarations as `auto` does. A non-empty
+`mcp_servers` (the first MCP connector beta) is refused with `mcp_servers_not_supported`, again except under `none`.
 `tool_result` preserves text/image order and marks
 `is_error:true` explicitly in the model prompt. For a visible Assistant tool-use turn, the next
 User turn must provide exactly one leading result for every declared ID; valid results are matched
@@ -2098,7 +2099,7 @@ Documents (plain text, custom content, and base64 or URL PDFs) and search result
 citations, are described in [Documents, PDFs and citations](#documents-pdfs-and-citations). Files
 API sources (`file_id`), server-tool blocks other than tool search, container uploads, and other
 execution-dependent blocks are rejected with the missing capability identified. Metadata,
-service tier, inference geography, protocol-version/beta headers, cache TTL, and unknown advisory
+service tier, inference geography, protocol-version/beta headers, cache TTL, `context_management`, and unknown advisory
 fields do not block an otherwise executable request. The request `model` is any non-empty local
 proxy label and is echoed in the response; it does not select the resident artifact.
 
