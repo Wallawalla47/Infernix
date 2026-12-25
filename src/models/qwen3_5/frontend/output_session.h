@@ -120,6 +120,8 @@ public:
                                                   std::span<const std::uint32_t*> held);
     // Whether the grammar's compile is still running (grammar_masks would wait for it).
     [[nodiscard]] bool constraint_pending() const noexcept;
+    // Whether that compile is not about to end (GrammarSession::slow()).
+    [[nodiscard]] bool constraint_slow() const noexcept;
     // The grammar compile's error once grammar_masks met it (the masks then report a dead end).
     [[nodiscard]] std::exception_ptr constraint_failure() const noexcept;
     [[nodiscard]] std::vector<GeneratedToolCall> take_tool_calls() noexcept;

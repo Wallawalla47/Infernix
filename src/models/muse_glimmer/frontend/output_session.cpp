@@ -401,6 +401,7 @@ runtime::MaskFill OutputSession::grammar_masks(std::span<const TokenId> drafts, 
     return impl_->grammar.masks(drafts, words, held);
 }
 bool OutputSession::constraint_pending() const noexcept { return impl_ && impl_->grammar.pending(); }
+bool OutputSession::constraint_slow() const noexcept { return impl_ && impl_->grammar.slow(); }
 std::exception_ptr OutputSession::constraint_failure() const noexcept {
     return impl_ ? impl_->grammar.failure() : std::exception_ptr{};
 }

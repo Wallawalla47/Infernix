@@ -186,7 +186,11 @@ is enqueued, just before the sampler (Qwen3.5 through `PrefillContext::before_fi
 zero-suffix sample too), so the compile overlaps the whole prefill. Until 2026-11-08 Qwen3.5 filled it
 before the step that reaches the prompt's end, so a short prompt (one step) overlapped nothing. A lane whose
 compile is still running yields the prefill turn while another lane has work, so the wait never holds
-another request; it then waits as it did before admission, holding its lane. A compile that fails on
+another request; it then waits as it did before admission, holding its lane. A lane alone goes on with its
+prompt. A compile about to end (within 0.25 s by the token masks made so far, `GrammarSession::slow()`) is
+waited for in the prompt's last call as above; for a slower one the lane stays off that call, so the Engine's
+thread goes on admitting, cancelling and stopping, and a request that arrives is served (until 2026-12-25 it
+waited in the call, for minutes at worst). A compile that fails on
 the worker (no request error is expected there: validation ran before) leaves every mask position dead,
 so the request fails at its first position with that compile's error.
 

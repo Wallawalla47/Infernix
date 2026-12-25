@@ -6,6 +6,7 @@
 #include <xgrammar/compiler.h>
 
 #include <algorithm>
+#include <chrono>
 #include <bitset>
 #include <cctype>
 #include <cstddef>
@@ -1048,7 +1049,7 @@ class GrammarCompilerSub {
         rule_level_cache_(rule_level_cache) {}
 
   CompiledGrammar CompileBuiltinJSONGrammar();
-  CompiledGrammar CompilePreparedGrammar(const std::function<Grammar()>& factory);
+  CompiledGrammar CompilePreparedGrammar(const std::function<Grammar()>& factory, CompileProgress* progress = nullptr);
 
   CompiledGrammar CompileJSONSchema(
       const std::string& schema,
@@ -1075,7 +1076,7 @@ class GrammarCompilerSub {
  private:
   /*! \brief The main logic. Compile the grammar with multi-threading. */
   CompiledGrammar MultiThreadCompileGrammar(Grammar grammar);
-  CompiledGrammar CompileImpl(Grammar grammar);
+  CompiledGrammar CompileImpl(Grammar grammar, CompileProgress* progress = nullptr);
   struct Permit {
     std::counting_semaphore<2>& slots;
     explicit Permit(std::counting_semaphore<2>& value) : slots(value) { slots.acquire(); }
@@ -1132,12 +1133,12 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
 }
 
 CompiledGrammar GrammarCompilerSub::CompilePreparedGrammar(
-    const std::function<Grammar()>& factory) {
+    const std::function<Grammar()>& factory, CompileProgress* progress) {
   Permit permit(compilation_slots_);
-  return CompileImpl(factory());
+  return CompileImpl(factory(), progress);
 }
 
-CompiledGrammar GrammarCompilerSub::CompileImpl(Grammar grammar_unoptimized) {
+CompiledGrammar GrammarCompilerSub::CompileImpl(Grammar grammar_unoptimized, CompileProgress* progress) {
   auto compiled_grammar_impl = std::make_shared<CompiledGrammar::Impl>();
   compiled_grammar_impl->grammar = GrammarOptimizer::Apply(grammar_unoptimized);
   compiled_grammar_impl->tokenizer_info = tokenizer_info_;
@@ -1183,6 +1184,7 @@ CompiledGrammar GrammarCompilerSub::CompileImpl(Grammar grammar_unoptimized) {
     } else {
       compiled_grammar_impl->adaptive_token_mask_cache[state] = cur_adaptive_token_mask_cache;
     }
+    if (progress != nullptr) progress->done.fetch_add(1, std::memory_order_relaxed);
   };
 
   auto add_task_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule) {
@@ -1197,6 +1199,11 @@ CompiledGrammar GrammarCompilerSub::CompileImpl(Grammar grammar_unoptimized) {
   };
 
   auto root_rule_id = compiled_grammar_impl->grammar->GetRootRuleId();
+  uint32_t masks = 0;
+  if (progress != nullptr) {
+    progress->began_ns.store(std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1),
+                             std::memory_order_relaxed);
+  }
 
   for (int32_t rule_id = 0; rule_id < static_cast<int>(compiled_grammar_impl->grammar->NumRules());
        ++rule_id) {
@@ -1213,8 +1220,10 @@ CompiledGrammar GrammarCompilerSub::CompileImpl(Grammar grammar_unoptimized) {
         continue;
       }
       add_task_adaptive_token_mask(cur_stack_element, rule_id == root_rule_id);
+      ++masks;
     }
   }
+  if (progress != nullptr) progress->total.store(masks, std::memory_order_release);
 
   if (max_threads_ > 1) {
     thread_pool->Join();
@@ -1507,11 +1516,12 @@ class GrammarCompiler::Impl {
   CompiledGrammar CompileBuiltinJSONGrammar();
   CompiledGrammar CompileCachedGrammar(const std::string& key,
                                        const std::function<Grammar()>& factory,
-                                       CompilationCacheAccess* access) {
+                                       CompilationCacheAccess* access,
+                                       CompileProgress* progress) {
     bool built = false, waited = false;
     auto build = [&] {
       built = true;
-      return no_cache_compiler_.CompilePreparedGrammar(factory);
+      return no_cache_compiler_.CompilePreparedGrammar(factory, progress);
     };
     auto result = !cache_enabled_
                       ? build()
@@ -1805,8 +1815,9 @@ int64_t GrammarCompiler::CacheLimitBytes() const { return pimpl_->CacheLimitByte
 
 CompiledGrammar GrammarCompiler::CompileCachedGrammar(const std::string& key,
                                                       const std::function<Grammar()>& factory,
-                                                      CompilationCacheAccess* access) {
-  return pimpl_->CompileCachedGrammar(key, factory, access);
+                                                      CompilationCacheAccess* access,
+                                                      CompileProgress* progress) {
+  return pimpl_->CompileCachedGrammar(key, factory, access, progress);
 }
 
 bool GrammarCompiler::HasCachedGrammar(const std::string& key) {

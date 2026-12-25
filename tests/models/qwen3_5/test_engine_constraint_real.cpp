@@ -13,14 +13,17 @@
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
+#include "text/grammar.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -186,6 +189,42 @@ INFERNIX_REAL_TEST(constraint) {
                 check(thought.thinking.applied && written.size() >= kBudget + message.size() &&
                           std::equal(message.begin(), message.end(), written.begin() + kBudget),
                       "a used-up thinking budget did not write the Engine's message");
+            }
+
+            if (backend == infernix::SpeculativeBackend::None) {
+                // IC-D269: a request alone in the Engine whose grammar compiles for long keeps nobody waiting. One that arrives
+                // meanwhile is served, a cancel takes effect, and the first request is answered once its grammar is there.
+                using Clock      = std::chrono::steady_clock;
+                const auto since = [](Clock::time_point at) { return std::chrono::duration<double>(Clock::now() - at).count(); };
+                const auto slow  = [&](const char* property) {
+                    infernix::RequestOptions options;
+                    options.constraint = infernix::OutputConstraint::json_schema(
+                        std::string(R"({"type":"object","properties":{")") + property + R"(":{"type":"integer"}},"required":[")" + property +
+                        R"("],"additionalProperties":false})");
+                    options.execution.requested_output_tokens = 32;
+                    options.execution.sampling.temperature    = 0.0F;
+                    infernix::testing::delay_next_grammar_compile(3000);
+                    return engine.submit(engine.prepare_tokens(prompt), options);
+                };
+                const auto started              = Clock::now();
+                infernix::GenerationHandle held = slow("parcels");
+                std::this_thread::sleep_for(std::chrono::milliseconds(200)); // its prompt would be running by now
+                infernix::RequestOptions plain;
+                plain.execution.requested_output_tokens = 4;
+                plain.execution.sampling.temperature    = 0.0F;
+                plain.stop.include_model_defaults       = false;
+                const infernix::GenerationResult passed = engine.generate(engine.prepare_tokens(prompt), plain);
+                check(passed.generated_token_ids.size() == 4 && since(started) < 2.0,
+                      "a request beside one whose grammar compiles waited " + std::to_string(since(started)) + " s");
+                const infernix::GenerationResult answered = held.wait();
+                check(!answered.generated_token_ids.empty() && since(started) >= 2.9, "the request whose grammar compiled was not answered after it");
+
+                const auto cancelled_at          = Clock::now();
+                infernix::GenerationHandle ended = slow("boxes");
+                const infernix::GenerationResult cancelled =
+                    ended.wait(nullptr, infernix::CancellationView([&] { return since(cancelled_at) > 0.2; }));
+                check(cancelled.finish_reason == infernix::FinishReason::Cancelled && since(cancelled_at) < 2.0,
+                      "a cancel waited for the grammar: " + std::to_string(since(cancelled_at)) + " s");
             }
 
             for (std::uint64_t seed = 1; seed <= 3; ++seed) {

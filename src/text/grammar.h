@@ -70,8 +70,9 @@ public:
     };
 
     ~GrammarPart();
-    // Whether a deferred compile is still running.
+    // Whether a deferred compile is still running, and (slow) not about to end (GrammarSession::slow()).
     [[nodiscard]] bool pending() const noexcept;
+    [[nodiscard]] bool slow() const noexcept;
     // Waits for a deferred compile; throws its error.
     void prepare();
     // A reading at the grammar's start that has read `prefix` (the grammar must admit it).
@@ -113,6 +114,8 @@ public:
     [[nodiscard]] virtual const std::uint32_t* constant() const noexcept { return nullptr; }
     // Whether the companion still waits for a deferred compile of its own (a GrammarPart).
     [[nodiscard]] virtual bool pending() const noexcept { return false; }
+    // Whether that compile is not about to end (GrammarSession::slow()).
+    [[nodiscard]] virtual bool slow() const noexcept { return false; }
     // Waits for the companion's own compiles (the session's first use, or a continuation); throws their error.
     virtual void prepare() {}
     // Whether the output may end in the companion's state (with the matcher's completion, the observation's).
@@ -157,6 +160,11 @@ public:
                               std::span<const std::uint32_t*> held);
     // Whether a deferred compile is still running (masks() would wait for it).
     [[nodiscard]] bool pending() const noexcept;
+    // Whether it runs and is not expected to end within kSoonSeconds, by the token masks it has made so far; a compile that has
+    // made none yet (queued, or preparing its grammar) counts as slow until it has. A caller whose thread others need takes up
+    // the masks of a slow one only once it has ended.
+    [[nodiscard]] bool slow() const noexcept;
+    static constexpr double kSoonSeconds = 0.25;
     // A deferred compile's error, once masks() met it; null otherwise.
     [[nodiscard]] std::exception_ptr failure() const noexcept;
     void accept(std::int32_t token);
@@ -261,4 +269,6 @@ namespace infernix::testing {
 // as a host allocation or thread creation failing under memory pressure does; each fires once, false disarms.
 void fail_next_grammar_enqueue(bool armed) noexcept;
 void fail_next_grammar_worker_launch(bool armed) noexcept;
+// The next deferred compile begins only after so many milliseconds; 0 disarms.
+void delay_next_grammar_compile(int milliseconds) noexcept;
 } // namespace infernix::testing

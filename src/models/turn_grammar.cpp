@@ -50,6 +50,7 @@ runtime::MaskFill TurnGrammar::masks(std::span<const TokenId> drafts, std::span<
 }
 
 bool TurnGrammar::pending() const noexcept { return session_ && session_->pending(); }
+bool TurnGrammar::slow() const noexcept { return session_ && session_->slow(); }
 
 std::exception_ptr TurnGrammar::failure() const noexcept { return session_ ? session_->failure() : std::exception_ptr{}; }
 

@@ -188,6 +188,7 @@ public:
     [[nodiscard]] bool pending() const noexcept override {
         return (values_ && values_->pending()) || (body_ && body_->pending());
     }
+    [[nodiscard]] bool slow() const noexcept override { return (values_ && values_->slow()) || (body_ && body_->slow()); }
     [[nodiscard]] std::vector<const text::GrammarPart*> parts() const override {
         std::vector<const text::GrammarPart*> out;
         if (values_) { out.push_back(values_.get()); }

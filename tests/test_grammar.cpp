@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <future>
 #include <iostream>
 #include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 void require(bool condition, const char* message) {
@@ -328,6 +330,15 @@ void check_deferred_compile() {
                                          Compile::Deferred);
     require(!hit->pending() && hit->observation().cache == infernix::ConstraintCacheAccess::Hit,
             "a cached grammar was compiled again");
+
+    // IC-D269: a compile that has made no token mask yet may take any time, so it counts as slow; an ended one is neither
+    // pending nor slow.
+    infernix::testing::delay_next_grammar_compile(300);
+    auto delayed = deferred_compiler.compile(infernix::OutputConstraint::grammar("root ::= \"delayed\" [0-9]{1,4}"), {}, {}, Compile::Deferred);
+    require(delayed->pending() && delayed->slow(), "a compile that has not begun is not slow");
+    for (int wait = 0; wait < 1000 && delayed->pending(); ++wait) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+    require(!delayed->pending() && !delayed->slow() && allows(mask(*delayed), 'd'), "an ended compile is still slow");
+    require(!hit->slow(), "a cached grammar is slow");
 
     // Validation and continuation errors still come from compile().
     for (const auto& constraint :

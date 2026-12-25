@@ -26,6 +26,7 @@ namespace infernix::text {
 namespace {
 std::atomic<bool> g_fail_enqueue{false};
 std::atomic<bool> g_fail_worker{false};
+std::atomic<int> g_delay_compile{0};
 
 class WorkTimer {
 public:
@@ -224,8 +225,18 @@ struct DeferredGrammar {
 // queued or running, which it shares (joined: it reports waited and no compile time of its own).
 struct Deferral {
     std::shared_future<DeferredGrammar> compile;
+    std::shared_ptr<const xgrammar::CompileProgress> progress;
     bool joined = false;
 };
+
+// Whether a running compile's masks still to make take more than GrammarSession::kSoonSeconds at the rate of those made.
+bool slow_compile(const xgrammar::CompileProgress& progress) noexcept {
+    const double total = progress.total.load(std::memory_order_acquire), done = progress.done.load(std::memory_order_relaxed);
+    if (total == 0.0 || done == 0.0) { return true; }
+    const auto now       = std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1);
+    const double elapsed = static_cast<double>(now - progress.began_ns.load(std::memory_order_relaxed)) * 1e-9;
+    return elapsed * (total - done) / done > GrammarSession::kSoonSeconds;
+}
 
 class GrammarCompiler::Impl {
 public:
@@ -259,12 +270,13 @@ public:
                                   std::optional<RequestErrorKind> error_kind) {
         {
             std::lock_guard lock(jobs_mutex);
-            if (const auto found = running.find(key); found != running.end()) { return Deferral{found->second, true}; }
+            if (const auto found = running.find(key); found != running.end()) { return Deferral{found->second.compile, found->second.progress, true}; }
             if (compiler.HasCachedGrammar(key)) { return std::nullopt; }
         }
-        auto grammar = build(); // outside the lock: an error leaves nothing behind
+        auto grammar  = build(); // outside the lock: an error leaves nothing behind
+        auto progress = std::make_shared<xgrammar::CompileProgress>();
         std::packaged_task<DeferredGrammar()> job(
-            [this, key, grammar = std::move(grammar), error_kind]() {
+            [this, key, grammar = std::move(grammar), error_kind, progress]() {
                 // Once the cache holds the result (or the compile failed), later requests of the key read the cache.
                 struct Finished {
                     Impl& impl;
@@ -274,11 +286,12 @@ public:
                         impl.running.erase(key);
                     }
                 } finished{*this, key};
+                if (const int delay = g_delay_compile.exchange(0); delay != 0) { std::this_thread::sleep_for(std::chrono::milliseconds(delay)); }
                 const auto started = std::chrono::steady_clock::now();
                 xgrammar::CompilationCacheAccess access;
                 auto compiled = [&] {
                     try {
-                        return compiler.CompileCachedGrammar(key, [&] { return grammar; }, &access);
+                        return compiler.CompileCachedGrammar(key, [&] { return grammar; }, &access, progress.get());
                     } catch (const xgrammar::LogFatalError& error) {
                         if (!error_kind) { throw; }
                         throw RequestError(*error_kind, error.what());
@@ -294,14 +307,14 @@ public:
             std::lock_guard lock(jobs_mutex);
             if (stopping) { throw std::logic_error("grammar compiler is stopping"); }
             // Another request may have taken the key while this one built its grammar.
-            if (const auto found = running.find(key); found != running.end()) { return Deferral{found->second, true}; }
+            if (const auto found = running.find(key); found != running.end()) { return Deferral{found->second.compile, found->second.progress, true}; }
             if (compiler.HasCachedGrammar(key)) { return std::nullopt; }
             // The key, the queue entry and a worker to take it are one transaction: a failure leaves no key naming a
             // compile that never runs, or a queued compile no worker will take.
             if (g_fail_enqueue.exchange(false)) { throw std::bad_alloc(); }
             jobs.push_back(std::move(job));
             try {
-                running.emplace(key, result);
+                running.emplace(key, Running{result, progress});
             } catch (...) {
                 jobs.pop_back();
                 throw;
@@ -323,7 +336,7 @@ public:
             }
         }
         jobs_ready.notify_one();
-        return Deferral{std::move(result), false};
+        return Deferral{std::move(result), std::move(progress), false};
     }
 
     // The synchronous path: `key` compiled now, waiting for the deferred compile of it another request runs if there
@@ -333,7 +346,7 @@ public:
         std::shared_future<DeferredGrammar> shared;
         {
             std::lock_guard lock(jobs_mutex);
-            if (const auto found = running.find(key); found != running.end()) { shared = found->second; }
+            if (const auto found = running.find(key); found != running.end()) { shared = found->second.compile; }
         }
         if (shared.valid()) {
             auto compiled = shared.get().grammar;
@@ -380,7 +393,11 @@ private:
     std::condition_variable jobs_ready;
     std::deque<std::packaged_task<DeferredGrammar()>> jobs;
     // The deferred compiles queued or running, by key, until the cache holds their result.
-    std::unordered_map<std::string, std::shared_future<DeferredGrammar>> running;
+    struct Running {
+        std::shared_future<DeferredGrammar> compile;
+        std::shared_ptr<const xgrammar::CompileProgress> progress;
+    };
+    std::unordered_map<std::string, Running> running;
     std::size_t idle = 0;
     bool stopping    = false;
     std::vector<std::thread> workers;
@@ -392,7 +409,8 @@ public:
         : matcher(std::in_place, grammar), vocabulary(vocab), words((vocab + 31) / 32) {}
 
     Impl(Deferral compile, int vocab)
-        : deferred(std::move(compile.compile)), joined(compile.joined), vocabulary(vocab), words((vocab + 31) / 32) {
+        : deferred(std::move(compile.compile)), progress(std::move(compile.progress)), joined(compile.joined), vocabulary(vocab),
+          words((vocab + 31) / 32) {
         observed.cache = joined ? ConstraintCacheAccess::Waited : ConstraintCacheAccess::Built;
     }
 
@@ -403,6 +421,7 @@ public:
     std::optional<xgrammar::GrammarMatcher> matcher;
     // A deferred compile until the matcher exists (or the compile failed).
     std::shared_future<DeferredGrammar> deferred;
+    std::shared_ptr<const xgrammar::CompileProgress> progress; // of that compile
     bool joined = false; // the deferred compile is another request's
     std::exception_ptr failure;
     int vocabulary;
@@ -413,11 +432,14 @@ public:
     bool prepared = false; // the companion's own compiles were waited for
     ConstraintObservation observed;
 
+    [[nodiscard]] bool compiling() const noexcept {
+        return !native && !matcher && deferred.valid() && deferred.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+    }
     [[nodiscard]] bool pending() const noexcept {
-        if (failure) { return false; }
-        const bool compiling = !native && !matcher && deferred.valid() &&
-                               deferred.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-        return compiling || (companion && !prepared && companion->pending());
+        return !failure && (compiling() || (companion && !prepared && companion->pending()));
+    }
+    [[nodiscard]] bool slow() const noexcept {
+        return !failure && ((compiling() && slow_compile(*progress)) || (companion && !prepared && companion->slow()));
     }
 
     // Whether the session reads: its matcher made from the deferred compile at first use (waiting for it), and the
@@ -493,11 +515,12 @@ class GrammarPart::Impl {
 public:
     Impl(const xgrammar::CompiledGrammar& compiled, int vocab) : grammar(compiled), vocabulary(vocab) {}
     Impl(Deferral compile, int vocab)
-        : deferred(std::move(compile.compile)), joined(compile.joined), vocabulary(vocab),
+        : deferred(std::move(compile.compile)), progress(std::move(compile.progress)), joined(compile.joined), vocabulary(vocab),
           cache(joined ? ConstraintCacheAccess::Waited : ConstraintCacheAccess::Built) {}
 
     std::optional<xgrammar::CompiledGrammar> grammar;
     std::shared_future<DeferredGrammar> deferred; // until the deferred compile is taken up
+    std::shared_ptr<const xgrammar::CompileProgress> progress;
     bool joined = false;                          // the deferred compile is another request's
     std::exception_ptr failure;
     int vocabulary;
@@ -536,6 +559,8 @@ bool GrammarPart::pending() const noexcept {
     return !impl_->grammar && !impl_->failure && impl_->deferred.valid() &&
            impl_->deferred.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
 }
+
+bool GrammarPart::slow() const noexcept { return pending() && slow_compile(*impl_->progress); }
 
 void GrammarPart::prepare() { (void)impl_->ready(); }
 
@@ -940,6 +965,8 @@ ConstraintObservation GrammarSession::observation() const {
 
 bool GrammarSession::pending() const noexcept { return impl_->pending(); }
 
+bool GrammarSession::slow() const noexcept { return impl_->slow(); }
+
 std::exception_ptr GrammarSession::failure() const noexcept { return impl_->failure; }
 
 void GrammarSession::confirm() noexcept {
@@ -959,4 +986,5 @@ void GrammarSession::discard() {
 namespace infernix::testing {
 void fail_next_grammar_enqueue(bool armed) noexcept { text::g_fail_enqueue.store(armed); }
 void fail_next_grammar_worker_launch(bool armed) noexcept { text::g_fail_worker.store(armed); }
+void delay_next_grammar_compile(int milliseconds) noexcept { text::g_delay_compile.store(milliseconds); }
 } // namespace infernix::testing
