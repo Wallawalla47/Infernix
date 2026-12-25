@@ -204,8 +204,10 @@ public:
         return finish_round(propose(history, maximum + 2U, minimum_match), maximum, neural_drafts);
     }
 
+    // `beside_drafter`: the round drafts for its other rows too, at neural_drafts, and verifies every row at one width: a
+    // copy the window cuts below that gains nothing and has no width of its own there (IC-D217).
     [[nodiscard]] static Match finish_round(Match match, std::uint32_t maximum,
-                                            std::uint32_t neural_drafts) {
+                                            std::uint32_t neural_drafts, bool beside_drafter = false) {
         if (maximum == 0) { return {}; }
         if (maximum > std::numeric_limits<std::uint32_t>::max() - 2U) {
             throw std::invalid_argument("ngram proposal lookahead overflows");
@@ -215,6 +217,7 @@ public:
         // for neural completion; source endings may need different surrounding text.
         const auto drafts = std::min(maximum, available > 2U ? available - 2U : 0U);
         if (available < maximum + 2U && drafts <= neural_drafts) { return {}; }
+        if (beside_drafter && drafts < neural_drafts) { return {}; }
         match.tokens.resize(drafts);
         return match;
     }

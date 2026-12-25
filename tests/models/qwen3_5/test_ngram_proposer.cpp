@@ -20,6 +20,16 @@ int main() {
         infernix::runtime::speculative::NgramProposer proposer(256, 1024);
         proposer.ingest(source);
         require(proposer.propose(source, 0).tokens.empty(), "zero budget cannot propose tokens");
+        // IC-D217: a window below the drafter's proposal. Alone the copy is the round; beside rows that draft, the round
+        // verifies them all at one width, which must hold the proposal, so the short copy is not taken.
+        {
+            NgramProposer::Match copy;
+            copy.tokens.assign(10, 7); // a window of 8, whole, and the two tokens behind it
+            require(NgramProposer::finish_round(copy, 8, 15).tokens.size() == 8, "a lone round lost its whole copy");
+            require(NgramProposer::finish_round(copy, 8, 15, true).tokens.empty(), "a shared round kept a copy shorter than the drafts");
+            require(NgramProposer::finish_round(copy, 8, 8, true).tokens.size() == 8 && NgramProposer::finish_round(copy, 8, 7, true).tokens.size() == 8,
+                    "a shared round lost a copy as long as the drafts");
+        }
         for (const auto [capacity, buckets] :
              {std::pair<std::size_t, std::size_t>{63, 8}, {96, 8}, {64, 0}, {64, 3}}) {
             bool rejected = false;

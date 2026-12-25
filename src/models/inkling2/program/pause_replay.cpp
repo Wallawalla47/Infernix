@@ -167,7 +167,9 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle sequence) {
     const std::uint32_t end =
         prompt ? std::min({lane.prompt_tokens, lane.processed + o_.prefill_chunk, lane.replay_target})
                : std::min(lane.replay_target,
-                          lane.processed + static_cast<std::uint32_t>(ops::inkling2::kMaxAttentionLaneColumns));
+                          lane.processed + static_cast<std::uint32_t>(
+                                               lossless_ ? std::min(ops::inkling2::kMaxAttentionLaneColumns, lossless_columns(o_))
+                                                         : ops::inkling2::kMaxAttentionLaneColumns));
     ReplayProgress out;
     out.processed_tokens = end - lane.processed;
     continue_lane(index, end);

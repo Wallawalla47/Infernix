@@ -1068,7 +1068,7 @@ public:
     [[nodiscard]] runtime::speculative::NgramProposer::Match propose_ngram_one(std::uint32_t lane,
                                                          const runtime::RoundBudget& budget,
                                                          std::uint32_t neural_drafts,
-                                                         std::uint32_t window);
+                                                         std::uint32_t window, bool beside_drafter);
     // The drafts a round of batch_rows rows would propose neurally: the drafter's window, or
     // adaptive-dflash's batch length for several rows.
     [[nodiscard]] std::uint32_t ngram_copy_floor(std::uint32_t batch_rows) const noexcept;

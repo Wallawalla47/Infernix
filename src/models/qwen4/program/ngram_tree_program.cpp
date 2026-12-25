@@ -278,6 +278,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         N > plan_.tree_nodes || N < 3) {
         throw std::logic_error("Qwen4: a tree round is outside its plan");
     }
+    grammar_dead_[0] = 0; // a constrained row verifies a chain: a mark here is an earlier round's (IC-D221)
     // The chain the round chose (drafts_[0], before the paths' drafts replace it: a copy, or the DFlash2 drafts
     // after the cut, the tree's main chain): the tree's gain is over it.
     const auto copy_drafts = static_cast<std::int32_t>(drafts_[0].size());

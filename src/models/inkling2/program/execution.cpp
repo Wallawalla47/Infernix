@@ -722,6 +722,9 @@ PendingBatch ProgramImpl::decode_lossless(std::span<const SequenceHandle> sequen
             const std::uint32_t index = rows[r];
             Lane& lane                = lanes_[index];
             if (lane.processed >= lane.tokens.size()) { throw std::logic_error("Inkling 2: a decode row has no input"); }
+            // Forced tokens past what one call holds (a small --prefill-chunk) run first, as on the other route (IC-D224).
+            const auto widest = static_cast<std::uint32_t>(lossless_columns(o_));
+            while (lane.tokens.size() - lane.processed > widest) { continue_lane(index, lane.processed + widest); }
             CallPlan call;
             call.first.assign(index + 1, 0);
             for (std::uint32_t p = lane.processed; p < lane.tokens.size(); ++p) {

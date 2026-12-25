@@ -645,7 +645,9 @@ ProgramImpl::propose_ngram(std::span<const std::uint32_t> lanes,
         if (lanes[row] >= max_concurrency) {
             throw std::invalid_argument("ngram lane is out of range");
         }
-        matches[row] = propose_ngram_one(lanes[row], budgets[row], neural_drafts, window);
+        matches[row] = propose_ngram_one(lanes[row], budgets[row], neural_drafts, window,
+                                         lanes.size() > 1 && is_masked_draft_backend(speculative_backend) &&
+                                             !execution_schedule.fixed_speculation);
     }
     return matches;
 }
@@ -697,7 +699,7 @@ void ProgramImpl::take_ngram_index(RequestControl& request, const RequestBasePla
 runtime::speculative::NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
                                                     const runtime::RoundBudget& budget,
                                                     std::uint32_t neural_drafts,
-                                                    std::uint32_t window) {
+                                                    std::uint32_t window, bool beside_drafter) {
     auto& request        = requests[lane];
     const auto& sequence = active_sequence(lane);
     const auto& ledger   = sequence.ledger;
@@ -742,7 +744,7 @@ runtime::speculative::NgramProposer::Match ProgramImpl::propose_ngram_one(std::u
         }
     }
     if (!execution_schedule.fixed_speculation && !request.copy_cooldown.admits(rested, match.matched, request.drafter_kept)) { match = {}; }
-    match = runtime::speculative::NgramProposer::finish_round(std::move(match), maximum, neural_drafts);
+    match = runtime::speculative::NgramProposer::finish_round(std::move(match), maximum, neural_drafts, beside_drafter);
     // A cursor is only a candidate. Next round rechecks it against committed ledger
     // tokens, including correction/bonus/control tokens, before skipping lookup.
     request.ngram_copy_source = !match.tokens.empty() && match.archived ? match.source : 0;
@@ -1488,7 +1490,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                 dflash_draft_handoff->tokens(),
                 dflash_draft_handoff->ready};
             state.host_confidence        = dflash_draft_handoff->confidence();
-            state.ngram                  = any_ngram;
+            state.ngram                  = any_ngram || (fixed_width && ngram_draft_window != 0);
+            state.drafter_always         = fixed_width;
             state.neural_proposal_drafts = proposal_drafts;
             state.tree                   = tree_round;
             state.tree_paths             = draft_tree_paths;

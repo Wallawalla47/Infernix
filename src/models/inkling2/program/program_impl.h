@@ -351,11 +351,12 @@ constexpr std::int32_t kRowsGraphs = 42;
 
 // Constrained rows' token masks (constrained-decoding.md §7.1): one packed vocabulary mask a position. Slot r is a plain
 // round's row r, slot i a drafting round's verify column i (a row's columns in a round of several rows), so the slots
-// cover both: a block a lane with a drafter (DSpark or DFlash2, both blocks of 8), a row a lane without; with n-gram
-// copies at least a copy round's columns (its one row's anchor and drafts).
+// cover both: a block a lane with a drafter (DSpark or DFlash2, both blocks of 8) or with n-gram copies, whose rounds of
+// several rows have as many columns (IC-D216), a row a lane without either; with copies at least a copy round's columns too
+// (its one row's anchor and drafts).
 inline std::int32_t mask_slots(const ProgramOptions& options) {
     const std::int32_t slots =
-        options.dspark || options.dflash2
+        options.dspark || options.dflash2 || options.ngram_draft_tokens != 0
             ? std::max<std::int32_t>(static_cast<std::int32_t>(options.max_concurrency), 1) * ops::inkling2::kDSparkBlock
             : kMaximumConcurrency;
     return options.ngram_draft_tokens != 0 ? std::max(slots, 1 + static_cast<std::int32_t>(options.ngram_draft_tokens))

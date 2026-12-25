@@ -601,6 +601,7 @@ void ProgramImpl::prepare_graphs() {
                                                     dflash_draft_handoff->ready};
                 state.host_confidence        = dflash_draft_handoff->confidence();
                 state.ngram                  = ngram;
+                state.drafter_always         = execution_schedule.fixed_speculation;
                 state.neural_proposal_drafts = split ? neural_draft_window : proposal_of(batch);
                 state.tree                   = tree;
                 state.tree_paths             = draft_tree_paths;
