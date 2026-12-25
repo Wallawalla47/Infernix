@@ -9,6 +9,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from tools.flash_next import reference
 from tools.flash_next.a4_reference import a4_dequantize, a4_quantize, modelopt_rule, synthetic_activations
 from tools.flash_next.inspect_checkpoint import inspect, tensor_class
 from tools.flash_next.reference import Weights
@@ -109,6 +110,20 @@ def _mxfp8_checkpoint(tmp_path, exponents):
     save_file({"a.weight": codes.view(torch.float8_e4m3fn), "a.weight_scale": exponents}, str(tmp_path / "model.safetensors"))
     (tmp_path / "config.json").write_text(json.dumps({"text_config": {}}))
     return Weights(tmp_path / "model.safetensors"), codes
+
+
+def test_reference_reads_the_other_names_of_the_attention_layer_as_attention(monkeypatch):
+    # IC-D187: an unknown name counts as linear attention, so `indexed_attention` ran the wrong mixer in the oracle.
+    class Weights:
+        def __init__(self, root):
+            self.config = {"rms_norm_eps": 1e-6, "hc_count": 4, "hidden_size": 8, "head_dim": 8, "eos_token_id": 1,
+                           "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25},
+                           "layer_types": ["full_attention", "indexed_attention", "qwen_sparse_attention",
+                                           "linear_attention"]}
+
+    monkeypatch.setattr(reference, "Weights", Weights)
+    monkeypatch.setattr(reference, "Experts", lambda *args, **kwargs: None)
+    assert reference.Reference("unused").layer_types == ["full", "full", "full", "linear"]
 
 
 def test_reference_decodes_mxfp8_matrices_exactly(tmp_path):

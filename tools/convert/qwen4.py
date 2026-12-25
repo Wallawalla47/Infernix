@@ -76,8 +76,11 @@ def video_processor_class(config: Mapping) -> str:
 # Qwen4's official layout keeps the Hugging Face tokenizer files under tokenizer-compat/ (its chat encoding protocol
 # is encoding_qwen4.py, which the frontend implements); these roles default to that folder when the root lacks them.
 QWEN4_COMPAT_RESOURCES = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
+# The attention layer goes by three names: transformers saves it as `indexed_attention`, whatever the checkpoint it
+# loaded called it, and older exports say `qwen_sparse_attention`.
 _LAYER_KINDS = {
     "full_attention": "full_attention",
+    "indexed_attention": "full_attention",
     "qwen_sparse_attention": "full_attention",
     "linear_attention": "linear_attention",
 }
@@ -228,7 +231,8 @@ def text_config(source: dict, *, mtp: bool) -> dict:
         _fixed(raw, "mtp_num_hidden_layers", 1, "text")
         _fixed(raw, "mtp_use_dedicated_embeddings", False, "text")
         mtp_raw = raw.get("mtp", {})
-        if isinstance(mtp_raw, dict) and mtp_raw.get("layer_types", ["full_attention"]) != ["full_attention"]:
+        if isinstance(mtp_raw, dict) and \
+                [_LAYER_KINDS.get(kind) for kind in mtp_raw.get("layer_types", ["full_attention"])] != ["full_attention"]:
             raise ValueError("the MTP block must be one full-attention (QSA) layer")
     return result
 
