@@ -18,7 +18,9 @@ fix that changes them raises SCORING, so the next run makes them again beside th
 artifact files it was made from: when they are not the ones LOCAL.json names now (converted again under the same path,
 say), plan, run and certificate refuse and name the items; nothing in the store is rewritten. --reuse EARLIER takes an
 earlier run's check results and single-request arms only where its plan.json recorded the same input files (path, size
-and time, every part) and, for an arm, the same generation; such an arm runs only the windows EARLIER did not score.
+and time, every part) and, for an arm, the same generation, and only those that EARLIER's own certificate accepted
+when EARLIER was last planned or run: none of a step that did not finish, or that a later plan over EARLIER (on
+another build, say) no longer stands behind. Such an arm runs only the windows EARLIER did not score.
 The main set is stored in
 layers of 32 windows (the corpus grows a layer at a time): each layer of a reference or twin is its own part, so a
 larger corpus makes only its new layers, and the arms, which measure the shipped default route, run on every window.
@@ -242,9 +244,14 @@ class Planner:
         # Each reusable result's inputs, by name (plan.json's "inputs"): an earlier run's result is reused only where
         # it recorded the same ones, so a result never stands for files it was not made from (RX-139).
         self.inputs: dict[str, dict] = {}
-        earlier = (reuse / "plan.json") if reuse else None
-        self.earlier_inputs: dict[str, dict] = (json.loads(earlier.read_text(encoding="utf-8")).get("inputs", {})
-                                                if earlier and earlier.is_file() else {})
+        steps, plan = load_plan(reuse) if reuse else ([], {})
+        self.earlier_inputs: dict[str, dict] = plan.get("inputs", {})
+        # And only what the earlier run's own certificate accepted: the outputs of the steps it holds a stamp for.
+        # A step that did not finish has none, and planning or running over that run takes those that no longer stand
+        # (drop_stale_stamps). The files are not looked at again here: the earlier build's folder may hold another
+        # build by now, and the corpus may have grown.
+        stamps = read_stamps(reuse) if reuse else {}
+        self.earlier_results = {Path(o).resolve() for s in steps if s.name in stamps for o in s.outputs}
         self.certify = exe(build, "infernix-certify")
         self.serve = exe(build, "infernix-serve")
         self.configs = [c for c in CONFIGS if c.artifact in local and (only is None or c.key in only)]
@@ -442,7 +449,9 @@ class Planner:
         self.certify_step("B", f"capture-{c.artifact}", "capture", c, list(CAPTURE), out, 30,
                           outputs=[Path(str(out) + ".json"), Path(str(out) + ".f32")])
         # Either result counts only for the capture it records having compared.
-        if (earlier := self.reused(f"shadow-{c.artifact}", self.entry_files(c.artifact)[:2])) and \
+        # The comparison is made by hand, so no step stamps it: the earlier run's capture step must be one that counts.
+        captured = Path(f"{conformance_capture(self.reuse, c.artifact)}.json") if self.reuse else None
+        if (earlier := self.reused(f"shadow-{c.artifact}", self.entry_files(c.artifact)[:2], made_by=captured)) and \
                 compared_capture(earlier, conformance_capture(self.reuse, c.artifact)):
             self.checks.append({"name": f"B {c.artifact} reference conformance (G1, from {self.reuse.name})",
                                 "result": str(earlier), "require": G1_COVERAGE,
@@ -482,7 +491,8 @@ class Planner:
             single = set_name == "main" and name in SINGLE_REQUEST_ARMS
             # Scored against the stored reference: the same scoring generation as well as the same files (RX-139/141).
             same = single and self.same_inputs(step, self.entry_files(c.artifact), scoring=True)
-            scored = scored_windows(earlier) if single and same and earlier else set()
+            usable = single and same and earlier and self.accepted(Path(f"{earlier}.json"))
+            scored = scored_windows(earlier) if usable else set()
             if scored and scored <= set(range(self.layers * LAYER)):
                 # A window two parts hold makes the arm unusable (iqs.load_arm), so only what is missing runs.
                 parts = [earlier]
@@ -619,11 +629,16 @@ class Planner:
         self.inputs[name] = identity
         return self.earlier_inputs.get(name) == identity
 
-    def reused(self, name: str, files: list[str], extra: dict | None = None) -> Path | None:
-        """The earlier run's result of a check this build leaves unchanged, made from the same files."""
+    def accepted(self, output: Path) -> bool:
+        """Whether the earlier run made this file by a step whose result counts there."""
+        return output.resolve() in self.earlier_results
+
+    def reused(self, name: str, files: list[str], extra: dict | None = None, made_by: Path | None = None) -> Path | None:
+        """The earlier run's result of a check this build leaves unchanged, made from the same files by a step that
+        counts there: the step that wrote it, or the one that wrote `made_by`."""
         found = self.reuse / "checks" / f"{name}.json" if self.reuse else None
         same = self.same_inputs(name, files, extra=extra)
-        return found if found and found.is_file() and same else None
+        return found if found and found.is_file() and same and self.accepted(made_by or found) else None
 
     def sensitivity(self) -> None:
         """The identity comparison can see a difference: some representative's default route showed one."""
@@ -800,9 +815,13 @@ def plan_command(args) -> int:
         print(f"unknown configuration key(s) in --only: {', '.join(unknown)} "
               f"(known: {', '.join(c.key for c in CONFIGS)})", file=sys.stderr)
         return 2
-    planner = Planner(local, Path(args.build).resolve(), Path(args.store).resolve(), Path(args.out).resolve(),
-                      args.mode, only, args.kv_cell, Path(args.reuse).resolve() if args.reuse else None,
-                      args.reference_windows)
+    try:
+        planner = Planner(local, Path(args.build).resolve(), Path(args.store).resolve(), Path(args.out).resolve(),
+                          args.mode, only, args.kv_cell, Path(args.reuse).resolve() if args.reuse else None,
+                          args.reference_windows)
+    except PlanError as exc:  # the run --reuse names
+        print(exc, file=sys.stderr)
+        return 2
     planner.plan()
     run = planner.run
     try:
@@ -819,6 +838,7 @@ def plan_command(args) -> int:
     (run / "logs").mkdir(parents=True, exist_ok=True)
     (run / "checks").mkdir(parents=True, exist_ok=True)
     (run / "arms").mkdir(parents=True, exist_ok=True)
+    drop_stale_stamps(planner.steps, run, planner.build)
     prov = provenance(planner.build, args.mode)
     prov["left_out"] = planner.left_out
     plan = {"provenance": prov, "decisions": planner.decisions, "disclosures": planner.disclosures,
@@ -976,6 +996,18 @@ def write_stamps(run: Path, stamps: dict[str, str]) -> None:
 
 def stamped(step: Step, run: Path, build: Path | None, stamps: dict[str, str]) -> bool:
     return not in_run(step, run) or stamps.get(step.name) == step_fingerprint(step, build)
+
+
+def drop_stale_stamps(steps: list[Step], run: Path, build: Path | None) -> None:
+    """Takes the stamp from each step of the plan in hand whose results it did not make, as the certificate judges
+    them: after a plan over the folder on another build, say, or a run of some blocks only. A stamp the run holds then
+    stands for a result its own certificate accepted when the run was last planned or run, which --reuse relies on."""
+    stamps = read_stamps(run)
+    stale = [s.name for s in steps if s.name in stamps and not stamped(s, run, build, stamps)]
+    if stale:
+        for name in stale:
+            del stamps[name]
+        write_stamps(run, stamps)
 
 
 def finished(step: Step, code: int) -> bool:
@@ -1140,6 +1172,7 @@ def run_command(args) -> int:
         print(f"[{step.block}] {step.name} exit {code} in {seconds / 60:.1f} min", flush=True)
     if args.dry_run:
         return 0
+    drop_stale_stamps(steps, run, build)  # what this run did not make again: another build's, under --blocks
     return certificate_command(args)
 
 
@@ -1169,7 +1202,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="main windows per reference and noise twin invocation (default 32, same total coverage)")
     plan.add_argument("--reuse", metavar="RUN", help="an earlier run on a build with the same serving, default and "
                       "reproducible routes: reuse its end-to-end, functional and conformance results and the earlier "
-                      "windows of its single-request default arms, each only where made from the same files")
+                      "windows of its single-request default arms, each only where made from the same files and "
+                      "accepted by that run's own certificate")
     plan.add_argument("--kv-cell", action="append", default=[], metavar="KEY:FORMAT",
                       help="a KV format measured on a non-representative configuration (the release's rotation cell)")
     run = commands.add_parser("run")

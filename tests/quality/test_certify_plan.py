@@ -47,6 +47,14 @@ def write_arm(prefix: Path, windows, positions: int = 4) -> Path:
     return prefix
 
 
+def finished(run: Path) -> None:
+    """What `run` records for the steps of RUN whose results a test wrote by hand."""
+    steps, plan_json = certify.load_plan(run)
+    build = certify.planned_build(plan_json)
+    certify.write_stamps(run, {s.name: certify.step_fingerprint(s, build) for s in steps
+                               if all(certify.complete(Path(o)) for o in s.outputs)})
+
+
 def test_every_input_is_made_before_it_is_read(tmp_path: Path) -> None:
     steps, decisions = plan(tmp_path, ("q27", "q27gw", "rc", "fp4l", "d8"), mode="release")
     made: set[str] = set()
@@ -171,6 +179,7 @@ def test_reuse_needs_the_files_the_earlier_result_was_made_from(tmp_path: Path) 
         json.dumps({"passed": True, "capture_sha256": capture_digest(capture)}), encoding="utf-8")
     (earlier / "checks" / "e2e-q27gw-identity.json").write_text('{"passed": true}', encoding="utf-8")
     write_arm(earlier / "arms" / "q27gw-main-bf16-prefill-default", range(certify.main_windows()))
+    finished(earlier)
     names, same = planned("same", "--reuse", str(earlier))
     assert "e2e-q27gw-identity" not in names and "arm-q27gw-main-bf16-prefill-default" not in names
     reused = next(c for c in same["checks"] if c["name"].startswith("B q27gw reference conformance (G1, from"))
@@ -196,6 +205,7 @@ def test_an_identity_result_against_another_golden_is_made_again(tmp_path: Path)
     earlier = tmp_path / "earlier"
     plan(tmp_path, ("q27gw",), mode="release", out="earlier")
     (earlier / "checks" / "e2e-q27gw-identity.json").write_text('{"passed": true}', encoding="utf-8")
+    finished(earlier)
     steps, _ = plan(tmp_path, ("q27gw",), mode="release", extra=("--reuse", str(earlier)), out="same")
     assert "e2e-q27gw-identity" not in {s["name"] for s in steps}, "an unchanged golden did not reuse the result"
     golden.write_text('{"tokens": [1, 2, 4]}', encoding="utf-8")
@@ -329,6 +339,7 @@ def test_reuse_takes_the_unchanged_checks_and_the_single_request_arms_earlier_wi
                  "q27gw-main-bf16-decode-default-stress"):
         write_arm(earlier / "arms" / name, range(32))  # a run from before the corpus grew
     (earlier / "checks" / "e2e-q27gw-identity.json").write_text('{"passed": true}', encoding="utf-8")
+    finished(earlier)
     steps, plan_json = plan(tmp_path, ("q27gw",), mode="release", extra=("--reuse", str(earlier)))
     by_name = {s["name"]: s for s in steps}
     decisions = {d["label"]: d for d in plan_json["decisions"]}
@@ -359,6 +370,7 @@ def test_a_reused_arm_and_its_new_parts_hold_every_window_once(tmp_path: Path, h
     repeated windows and the certificate could never pass."""
     plan(tmp_path, ("q27gw",), out="earlier")
     write_arm(tmp_path / "earlier" / "arms" / "q27gw-main-bf16-prefill-default", held)
+    finished(tmp_path / "earlier")
     steps, plan_json = plan(tmp_path, ("q27gw",), extra=("--reuse", str(tmp_path / "earlier")))
     parts = next(d for d in plan_json["decisions"] if d["label"] == "q27gw main bf16 prefill-default")["arm"]
     planned = [s["argv"] for s in steps if s["name"].startswith("arm-q27gw-main-bf16-prefill-default")]
@@ -372,13 +384,85 @@ def test_a_reused_arm_and_its_new_parts_hold_every_window_once(tmp_path: Path, h
 def test_an_earlier_arm_that_does_not_say_its_windows_is_measured_again(tmp_path: Path) -> None:
     plan(tmp_path, ("q27gw",), out="earlier")
     arm = write_arm(tmp_path / "earlier" / "arms" / "q27gw-main-bf16-prefill-default", range(64))
+    finished(tmp_path / "earlier")
     Path(str(arm) + ".positions.csv").unlink()  # an interrupted arm: metadata alone is no measurement either
     steps, _ = plan(tmp_path, ("q27gw",), extra=("--reuse", str(tmp_path / "earlier")))
     argv = next(s["argv"] for s in steps if s["name"] == "arm-q27gw-main-bf16-prefill-default")
     assert "--windows" not in argv
 
 
-def planned_steps(tmp_path: Path, build: str = "build", out: str = "run", mode: str = "full"):
+def measured_on_build_a(tmp_path: Path) -> tuple[Path, list[str]]:
+    """A release run that build A finished, as far as the next plan reads it, and the steps it can take from there."""
+    planned_steps(tmp_path, out="earlier", mode="release")
+    earlier = tmp_path / "earlier"
+    write_arm(earlier / "arms" / "q27gw-main-bf16-prefill-default", range(certify.main_windows()))
+    capture = write_capture(earlier / "conformance" / "q27gw")
+    (earlier / "checks" / "shadow-q27gw.json").write_text(
+        json.dumps({"passed": True, "capture_sha256": capture_digest(capture)}), encoding="utf-8")
+    (earlier / "checks" / "e2e-q27gw-identity.json").write_text('{"passed": true}', encoding="utf-8")
+    finished(earlier)
+    return earlier, ["arm-q27gw-main-bf16-prefill-default", "e2e-q27gw-identity"]
+
+
+def taken(tmp_path: Path, out: str, names: list[str]) -> list[bool]:
+    """Whether a plan of build C with --reuse takes each of the earlier run's results, the G1 comparison last."""
+    steps = {s.name for s in planned_steps(tmp_path, "build-c", out, "release",
+                                           ("--reuse", str(tmp_path / "earlier")))}
+    checks = certify.load_plan((tmp_path / out).resolve())[1]["checks"]
+    return [n not in steps for n in names] + [any(c["name"].startswith("B q27gw reference conformance (G1, from")
+                                                  for c in checks)]
+
+
+def test_reuse_takes_nothing_the_earlier_runs_own_certificate_would_refuse(tmp_path: Path) -> None:
+    """IC-D189: the run that --reuse names was planned again on another build and not run; its plan then named build B
+    and its results were build A's."""
+    _, names = measured_on_build_a(tmp_path)
+    assert taken(tmp_path, "next", names) == [True, True, True]
+    planned_steps(tmp_path, "build-b", "earlier", "release")
+    assert taken(tmp_path, "after-b", names) == [False, False, False]
+
+
+def test_reuse_takes_nothing_of_a_step_that_failed_after_it_wrote(tmp_path: Path, monkeypatch) -> None:
+    """IC-D189: the arm was run again and ended with an error beside whole rows."""
+    earlier, names = measured_on_build_a(tmp_path)
+    (earlier / "stamps.json").unlink()  # nothing counts as done, so `run` takes the arm up again
+
+    def failing(step, folder):
+        if step.name == names[0]:
+            write_arm(earlier / "arms" / "q27gw-main-bf16-prefill-default", range(certify.main_windows()))
+        return 1, 1.0
+
+    monkeypatch.setattr(certify, "run_step", failing)
+    certify.main(["run", str(earlier), "--blocks", "D"])
+    assert taken(tmp_path, "next", names)[0] is False
+
+
+def test_reuse_takes_the_earlier_results_after_a_rebuild_and_a_larger_corpus(tmp_path: Path, monkeypatch) -> None:
+    """What --reuse is for: the earlier build's folder now holds another build, and the corpus grew a layer."""
+    corpus = tmp_path / "manifest.json"
+    manifest = json.loads(certify.CORPUS.read_text(encoding="utf-8"))
+    corpus.write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(certify, "CORPUS", corpus)
+    old_windows = certify.main_windows()
+    earlier, names = measured_on_build_a(tmp_path)
+    (tmp_path / "build" / "apps" / "Release" / "infernix-certify.exe").write_bytes(b"build C, in place of A")
+    documents = manifest["sets"]["main"]["documents"]
+    documents += [dict(document) for document in documents[:certify.LAYER]]
+    corpus.write_text(json.dumps(manifest), encoding="utf-8")
+    steps = planned_steps(tmp_path, out="next", mode="release", extra=("--reuse", str(earlier)))
+    by_name = {s.name: s for s in steps}
+    assert names[0] not in by_name and names[1] not in by_name
+    assert min(windows_of(by_name[f"{names[0]}-L{old_windows // certify.LAYER}"].argv)) == old_windows
+
+
+def test_reuse_refuses_a_folder_that_holds_no_plan(tmp_path: Path, capsys) -> None:
+    (tmp_path / "earlier").mkdir()
+    assert planned_steps(tmp_path, extra=("--reuse", str(tmp_path / "earlier"))) == 2
+    assert "the plan is unreadable" in capsys.readouterr().err
+
+
+def planned_steps(tmp_path: Path, build: str = "build", out: str = "run", mode: str = "full",
+                  extra: tuple[str, ...] = ()):
     """A plan over a q27gw artifact and a build that exist as (small) files, or the exit code of a refused one."""
     model = tmp_path / "models" / "q27gw.infernix"
     model.parent.mkdir(exist_ok=True)
@@ -390,7 +474,7 @@ def planned_steps(tmp_path: Path, build: str = "build", out: str = "run", mode: 
         exe.write_bytes(build.encode())
     (tmp_path / "local.json").write_text(json.dumps({"q27gw": {"path": str(model)}}), encoding="utf-8")
     code = certify.main(["plan", "--artifacts", str(tmp_path / "local.json"), "--build", str(tmp_path / build), "--store",
-                         str(tmp_path / "store"), "--out", str(tmp_path / out), "--mode", mode])
+                         str(tmp_path / "store"), "--out", str(tmp_path / out), "--mode", mode, *extra])
     return code or certify.load_plan((tmp_path / out).resolve())[0]
 
 
@@ -851,6 +935,7 @@ def test_the_certificate_refuses_results_the_plans_build_did_not_make(tmp_path: 
     # Only some blocks made again: the others' results are still the earlier build's.
     assert run.run("--blocks", "F") == 2 and run.ran == ["check"]
     assert [item["label"] for item in run.certificate()["unusable"]] == ["arm"]
+    assert set(certify.read_stamps(run.folder)) == {"check"}, "--reuse would take the arm the certificate refuses"
     assert run.run() == 0 and run.ran == ["check", "arm"]
     assert run.certificate()["unusable"] == []
 
