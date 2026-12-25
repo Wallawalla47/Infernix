@@ -759,6 +759,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     init_ablation(allocated);
     constraint_host_.assign(static_cast<std::size_t>(lanes * max_width_), -1);
     publish_pinned_word(gate_ready(), 0); // pinned memory starts undefined; 0 is never a round's word
+    publish_pinned_word(prompt_gate_ready(), 0);
     publish_pinned_word(commit_gate_ready(), 0);
 
     execution::ForwardState state;

@@ -1616,6 +1616,9 @@ private:
     void report_ngram(const Lane& lane) noexcept;
 
     std::uint32_t* gate_ready() const { return static_cast<std::uint32_t*>(gate_host_.data()); }
+    // The ready word of a prompt call's rows (run_rows_behind), apart from the rounds': with resident experts such a call may
+    // still wait on the device when the next decode round publishes its own word, and the gate waits for equality.
+    std::uint32_t* prompt_gate_ready() const { return gate_ready() + 16; }
 
     // The n-gram gate of a decode or verification graph: the pinned rows behind the round's word.
     execution::NgramRowGate row_gate() const {
@@ -4428,7 +4431,7 @@ private:
     std::array<std::vector<std::int32_t>, kMaximumConcurrency> drafts_;
     // The n-gram gate of verification rounds (design §12.3): the pinned ready word, its last
     // published value (strictly increasing, never 0) and per-lane device wait statistics.
-    PinnedHostBuffer gate_host_{64};
+    PinnedHostBuffer gate_host_{128}; // the rounds' word, and in the second cache line a prompt call's (prompt_gate_ready)
     std::uint32_t gate_sequence_ = 0;
     DeviceBuffer gate_stats_;
     // A prompt call's rows read behind the gate without the expert stream (run_rows_behind), and the event recorded
