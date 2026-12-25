@@ -2143,6 +2143,17 @@ int main() {
                           std::string::npos,
                       "serve help omits --claude-code-prompt");
 
+    // --remote-media (IC-D325): requests may name public addresses by default; off refuses them.
+    failures += check(defaults.remote_media && parse({"infernix-serve", "model.ninfer"}).remote_media &&
+                          parse({"infernix-serve", "model.ninfer", "--remote-media", "on"}).remote_media &&
+                          !parse({"infernix-serve", "model.ninfer", "--remote-media", "off"}).remote_media,
+                      "--remote-media on|off was not kept (on by default)");
+    failures += check(!parse_error({"infernix-serve", "model.ninfer", "--remote-media", "no"}).empty() &&
+                          !parse_error({"infernix-serve", "model.ninfer", "--remote-media"}).empty(),
+                      "--remote-media took another value");
+    failures += check(serve_usage_text("infernix-serve").find("--remote-media on|off") != std::string::npos,
+                      "serve help omits --remote-media");
+
     // --claude-code-usage-compat: an explicit opt-in for the affected Claude Code streaming usage
     // merge. It never turns on through --claude-code-prompt or any other Claude Code option.
     failures += check(!defaults.claude_code_usage_compat &&

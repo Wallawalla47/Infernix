@@ -253,6 +253,8 @@ struct ServeOptions {
     // context warnings or rate limits then sees the prompt's uncached tokens only once the stream
     // ends.
     bool claude_code_usage_compat = false;
+    // --remote-media: whether a request may name a picture, video or PDF by a public URL for this machine to fetch.
+    bool remote_media = true;
     // Process-level explicit overrides layered between registered model/mode defaults and request
     // fields. An omitted seed is replaced per request with a fresh random seed.
     SamplingOverrides sampling_overrides;

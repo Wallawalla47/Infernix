@@ -2724,6 +2724,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--expert-pin-mib N\|auto` | Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B, Mistral 5 Nano): at most N MiB of the experts' RAM page-locked for the GPU; the rest stays in RAM unpinned and the CPU serves it ([Page-locking limit](qwen3_8-flash-next.md#page-locking-limit)) | `auto` (what Windows lets the GPU page-lock) |
 | `--context-cost-presets FILE` | optional runtime context-cost preset registry for the Qwen3.5 models; the Qwen4 family (Qwen3.8-Flash-Next, Qwen4-35B-A3B) and Inkling 2 refuse it (their prefix caches weigh a read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate); refused with `--no-prefix-reuse`, which leaves nothing for them to price | generic + compiled defaults |
 | `--max-request-mib N` | body-size limit before JSON parsing | `384` |
+| `--remote-media on\|off` | whether a request may name a picture, video (with `--vision`) or PDF by a public `http(s)` URL, which this machine then fetches (up to 3 redirects, 60 s, 256 MiB); private, loopback and link-local addresses are never fetched. `off`: such a request is a 400 `invalid_media`; inline (`data:`) content is read either way | `on` |
 | `--media-cache-mib N` | LRU-retained prepared media payloads; `0` disables retention | `1024` |
 | `--media-live-mib N` | all live prepared media payloads | `2048` |
 | `--media-preprocess-threads N` | bounded media preprocessing workers; `0` selects at most 16 from host concurrency | `0` |

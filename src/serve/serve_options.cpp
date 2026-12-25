@@ -92,6 +92,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--media-cache-mib"},
     ServeOptionArity{"--media-live-mib"},
     ServeOptionArity{"--media-preprocess-threads"},
+    ServeOptionArity{"--remote-media"},
     ServeOptionArity{"--device-snapshot-slots"},
     ServeOptionArity{"--cache-taps-per-request"},
     ServeOptionArity{"--cache-tap-ladder"},
@@ -862,6 +863,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             (default auto: on with offloaded experts, else\n"
            "                             off); on requires --vision\n"
            "  --vision-max-merged N      bound merged vision tokens, 64-32768 (default 32768)\n"
+           "  --remote-media on|off      whether a request may name a picture, video or PDF by a\n"
+           "                             public http(s) URL for this machine to fetch (default on;\n"
+           "                             private addresses are never fetched)\n"
            "  --media-cache-mib N        retained decoded-media cache\n"
            "                             (default 1024; 0 disables)\n"
            "  --media-live-mib N         cap on live processed-media payloads (default 2048)\n"
@@ -1135,6 +1139,12 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
         }
         if (arg == "--loop-prompt-split") {
             options.loop_prompt_split = true;
+            continue;
+        }
+        if (arg == "--remote-media") {
+            const std::string mode = require_value("--remote-media");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--remote-media must be on or off"); }
+            options.remote_media = mode == "on";
             continue;
         }
         if (arg == "--tool-loop-guard") {
