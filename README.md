@@ -365,7 +365,7 @@ the pairing and save. Load the configuration from **Models**.
 
 ```bat
 hf download PhalaCloud/Qwen3.8-27B-Uncensored-LoRA adapter_config.json adapter_model.safetensors --local-dir adapters/phala
-infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix.infernix --dynamic-lora adapters/phala --ablation-gate gate.safetensors
+infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix --dynamic-lora adapters/phala --ablation-gate gate.safetensors
 ```
 
 Use a [supported LoRA](docs/lora.md#dynamic-lora) for your exact base and a gate fitted
@@ -381,8 +381,8 @@ If you lack a compatible adapter, [dynamic direction cuts](docs/ablate.md#dynami
 #### Loop adapters
 
 Download the adapter into a folder of its own (it must hold one `ckpt_*.safetensors` with its `.json`) and name that
-folder with `--loop-adapter`. The three Qwen4-35B-A3B repositories and the Flash-Next NVIDIA NVFP4, Dense8, IQ3_S, FP8
-and FP4-Local repositories carry a copy in `loop-adapter/`:
+folder with `--loop-adapter`. These repositories carry a copy in `loop-adapter/`: Qwen4-35B-A3B NVFP4,
+NVFP4-Dense8 and FP8 (not the two NVIDIA ones), and Flash-Next NVIDIA NVFP4, Dense8, IQ3_S, FP8 and FP4-Local:
 
 ```bat
 hf download wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix --include "loop-adapter/*" --local-dir .

@@ -124,7 +124,7 @@ safetensors repository instead. Only these two files are needed; an adapter repo
 copies are not read (the artifact's own are used).
 
 ```
-infernix-serve Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix.infernix --lora C:\adapters\my-adapter --model-id my-adapter
+infernix-serve Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix --lora C:\adapters\my-adapter --model-id my-adapter
 ```
 
 `--model-id` names the adapted model in `/v1/models` and the responses; without it the server reports the
