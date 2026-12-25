@@ -135,6 +135,9 @@ per-layer embeddings, the head and the embedding: a zero one keeps the outcome, 
 alone, drafting gives plain decoding's, and the decode path's effect follows the prefill path's. `lora pair` runs `--lora`
 beside `--dynamic-lora`, each adapting what the other leaves alone, with selected and other requests together. `lora kinds`
 gates one kind of module at a time: a request that the gate leaves alone gives the outcome without an adapter.
+Three further runs are not part of the release suite: `lora kinds-more` (the writers and each part of the mixture),
+`infernix_mistral5_ablate_real_test --kinds` (Nano's embedding, head, router and experts, on the full checkpoint) and
+`infernix_inkling2_adapters_real_test kinds` (Inkling 2's experts, router and embedding).
 
 The `lora` family covers `--lora` ([LoRA adapters](../docs/lora.md)). `infernix_lora_mma_position_test`
 checks the hardware assumption the canonical term rests on: a BF16 tensor-core MMA element's result does not depend

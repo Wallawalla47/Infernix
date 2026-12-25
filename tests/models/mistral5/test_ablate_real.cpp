@@ -55,7 +55,68 @@ History rows(const GenerationResult& r) {
     return out;
 }
 
-void run(const char* path, bool full) {
+// --dynamic-lora with an adapter of one kind of module alone (`--kinds`): a request that the gate leaves alone has the logits without any adapter,
+// a selected one those of the same adapter for every request, each alone and beside the other.
+void run_kinds(const EngineOptions& o, const std::filesystem::path& sidecar, const std::array<History, 2>& control) {
+    constexpr std::uint64_t kVocabulary = 262144, kWidth = 3072, kRank = 4, kExperts = 512, kLatent = 768, kInner = 4096;
+    const auto need = [](bool ok, const std::string& message) { check(ok, message.c_str()); };
+    int seed = 201;
+    const auto scaled = [&](std::uint64_t count, float scale) {
+        auto x = sw::pattern(count, seed++);
+        for (auto& v : x) { v *= scale; }
+        return x;
+    };
+    const std::string block = "base_model.model.layers.5."; // a mixture block
+    const std::string token = "base_model.model.model.language_model.embed_tokens";
+    for (const std::string kind : {"embedding", "head", "router", "experts"}) {
+        std::vector<sw::TensorSpec> tensors;
+        if (kind == "embedding") {
+            tensors.push_back({token + ".lora_embedding_A", "F32", {kRank, kVocabulary}, scaled(kRank * kVocabulary, 1.0F)});
+            tensors.push_back({token + ".lora_embedding_B", "F32", {kWidth, kRank}, scaled(kWidth * kRank, 0.02F)});
+        } else if (kind == "head") {
+            tensors.push_back({"base_model.model.lm_head.lora_A.weight", "F32", {kRank, kWidth}, scaled(kRank * kWidth, 0.02F)});
+            tensors.push_back({"base_model.model.lm_head.lora_B.weight", "F32", {kVocabulary, kRank}, scaled(kVocabulary * kRank, 0.05F)});
+        } else if (kind == "router") {
+            tensors.push_back({block + "gate.lora_A.weight", "F32", {kRank, kWidth}, scaled(kRank * kWidth, 0.02F)});
+            tensors.push_back({block + "gate.lora_B.weight", "F32", {kExperts, kRank}, scaled(kExperts * kRank, 0.1F)});
+        } else { // every routed expert's up and down rows, one A for all up rows and one B for all down rows
+            tensors.push_back({block + "experts.w1.lora_A.weight", "F32", {1, kRank, kLatent}, scaled(kRank * kLatent, 0.05F)});
+            tensors.push_back({block + "experts.w1.lora_B.weight", "F32", {kExperts, kInner, kRank}, scaled(kExperts * kInner * kRank, 0.05F)});
+            tensors.push_back({block + "experts.w2.lora_A.weight", "F32", {kExperts, kRank, kInner}, scaled(kExperts * kRank * kInner, 0.02F)});
+            tensors.push_back({block + "experts.w2.lora_B.weight", "F32", {1, kLatent, kRank}, scaled(kLatent * kRank, 0.05F)});
+        }
+        sw::TempDir adapter("nano_kind");
+        sw::write(adapter.path / "adapter_model.safetensors", tensors);
+        sw::write_json(adapter.path / "adapter_config.json", {{"peft_type", "LORA"}, {"r", kRank}, {"lora_alpha", kRank}, {"bias", "none"}});
+        History every;
+        {
+            auto fixed_options      = o;
+            fixed_options.lora_path = adapter.path;
+            Engine fixed(fixed_options);
+            every = rows(fixed.generate(fixed.prepare(user(true)), observe()));
+            need(every != control[0], "Nano, " + kind + " alone: the adapter did not change logits");
+        }
+        auto gated                = o;
+        gated.dynamic_lora_path   = adapter.path;
+        gated.dynamic_ablation    = true;
+        gated.ablate_sidecar_path = sidecar;
+        Engine mixed(gated);
+        const auto unselected = mixed.generate(mixed.prepare(user(false)), observe());
+        const auto selected   = mixed.generate(mixed.prepare(user(true)), observe());
+        need(selected.ablation_gate && selected.ablation_gate->cut && unselected.ablation_gate && !unselected.ablation_gate->cut,
+              "Nano, " + kind + " alone: the gate's selection");
+        need(rows(unselected) == control[1], "Nano, " + kind + " gated alone: an unselected request differs from the run without an adapter");
+        need(rows(selected) == every, "Nano, " + kind + " gated alone: a selected request differs from the adapter for every request");
+        auto a         = mixed.submit(mixed.prepare(user(true)), observe());
+        auto b         = mixed.submit(mixed.prepare(user(false)), observe());
+        const auto low = a.wait(), high = b.wait();
+        need(rows(high) == control[1], "Nano, " + kind + " gated alone: an unselected request beside a selected one differs from the run without an adapter");
+        need(rows(low) == every, "Nano, " + kind + " gated alone: a selected request beside an unselected one differs");
+        std::printf("PASS Nano %s gated alone\n", kind.c_str());
+    }
+}
+
+void run(const char* path, bool full, bool kinds = false) {
     sw::TempDir folder("mistral5_cut");
     const auto file = folder.path / "direction.safetensors";
     const auto bad = folder.path / "missing.safetensors";
@@ -95,6 +156,10 @@ void run(const char* path, bool full) {
         tokens.assign(low.token_ids().begin(), low.token_ids().end());
         control[0] = rows(stock.generate(std::move(low), observe()));
         control[1] = rows(stock.generate(stock.prepare(user(false)), observe()));
+    }
+    if (kinds) {
+        run_kinds(o, file, control);
+        return;
     }
     if (full) {
         // Exercise both mixers, the dense and shared FFNs and the latent projection on the expert stream.
@@ -299,11 +364,12 @@ void run(const char* path, bool full) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool full = argc == 2 && std::string_view(argv[1]) == "--full";
+    const bool kinds = argc == 2 && std::string_view(argv[1]) == "--kinds"; // on the full checkpoint, one kind of module at a time
+    const bool full  = kinds || (argc == 2 && std::string_view(argv[1]) == "--full");
     if (argc != 1 && !full) { return 2; }
     const auto* path = std::getenv(full ? "INFERNIX_TEST_MISTRAL5_FULL" : "INFERNIX_TEST_MISTRAL5_ARTIFACT");
     if (!path || !*path) { return 77; }
-    try { run(path, full); }
+    try { run(path, full, kinds); }
     catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

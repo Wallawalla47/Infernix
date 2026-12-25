@@ -1,3 +1,4 @@
+#include "ops/hashed_inputs.h"
 #include "ops/op_family.h"
 #include "core/weight.h"
 #include "infernix/ops/linear_add.h"
@@ -67,34 +68,14 @@ std::vector<std::int32_t> spread_indices(std::int32_t extent, std::int32_t count
     return result;
 }
 
-std::vector<std::uint16_t> make_activation(std::int32_t rows, std::int32_t tokens,
-                                           std::uint32_t seed) {
-    std::vector<std::uint16_t> result(static_cast<std::size_t>(rows) * tokens);
-    for (std::int32_t token = 0; token < tokens; ++token) {
-        for (std::int32_t row = 0; row < rows; ++row) {
-            std::uint32_t value = seed ^ (static_cast<std::uint32_t>(row) * 0x9e3779b9U) ^
-                                  (static_cast<std::uint32_t>(token) * 0x85ebca6bU);
-            value ^= value >> 16;
-            value *= 0x7feb352dU;
-            value ^= value >> 15;
-            const float represented =
-                static_cast<float>(static_cast<int>(value & 0xffU) - 128) * (1.0F / 256.0F);
-            result[static_cast<std::size_t>(token) * rows + row] = f32_to_bf16(represented);
-        }
-    }
-    return result;
-}
 
 std::vector<std::uint16_t> make_residual(std::int32_t rows, std::int32_t tokens,
                                          std::uint32_t seed) {
     std::vector<std::uint16_t> result(static_cast<std::size_t>(rows) * tokens);
     for (std::int32_t token = 0; token < tokens; ++token) {
         for (std::int32_t row = 0; row < rows; ++row) {
-            const std::uint32_t coordinate = static_cast<std::uint32_t>(row) * 23U +
-                                             static_cast<std::uint32_t>(token) * 41U + seed * 7U;
-            const float represented =
-                static_cast<float>(static_cast<int>(coordinate & 0xffU) - 128) * (1.0F / 128.0F);
-            result[static_cast<std::size_t>(token) * rows + row] = f32_to_bf16(represented);
+            result[static_cast<std::size_t>(token) * rows + row] =
+                f32_to_bf16(static_cast<float>(hashed_inputs::byte(seed, row, token) - 128) * (1.0F / 128.0F));
         }
     }
     return result;
@@ -201,12 +182,12 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
     options.input_scale_divisor  = 3.5F;
     quantized_weight::PackedWeight host_weight =
         quantized_weight::make_patterned_weight(QType::NVFP4, n, k, seed, options);
-    const std::vector<std::int32_t> rows = sampled_indices(n);
+    const std::vector<std::int32_t> rows = hashed_inputs::spread_rows(n);
     const std::vector<float> materialized_weight =
         quantized_weight::materialize_rows_fp32(host_weight, rows);
     const std::vector<std::int32_t> a4_rows = spread_indices(n, kA4SampleRows);
     const std::vector<float> a4_weight      = quantized_weight::materialize_rows_fp32(host_weight, a4_rows);
-    const std::vector<std::uint16_t> activation = make_activation(k, kMaximumTokens, seed + 1U);
+    const std::vector<std::uint16_t> activation = hashed_inputs::activation_bits(k, kMaximumTokens, seed + 1U);
     const std::vector<std::uint16_t> initial_residual = make_residual(n, kMaximumTokens, seed + 2U);
 
     GuardedDeviceBuffer device_activation(activation.size() * sizeof(std::uint16_t));

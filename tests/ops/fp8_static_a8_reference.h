@@ -56,12 +56,14 @@ inline std::vector<float> activations(int k, int tokens, std::uint32_t seed, flo
     float negative_zero;
     const std::uint32_t sign = 0x80000000U;
     std::memcpy(&negative_zero, &sign, 4);
-    for (auto& v : x) {
-        const int pick = kind(rng);
-        v = pick == 0 ? 600.0F * scale * (rng() & 1 ? 1.0F : -1.0F)          // saturates
-            : pick == 1 ? std::ldexp(scale, -8) * static_cast<float>(rng() % 7) // E4M3 subnormal
-            : pick == 2 ? negative_zero
-                        : n(rng);
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        // A power of two a column, upwards, so that a per-token scale differs from its neighbours'.
+        const float gain = std::ldexp(1.0F, static_cast<int>((i / static_cast<std::size_t>(k)) % 3U));
+        const int pick   = kind(rng);
+        x[i] = pick == 0 ? 600.0F * gain * scale * (rng() & 1 ? 1.0F : -1.0F)      // saturates
+               : pick == 1 ? std::ldexp(scale, -8) * static_cast<float>(rng() % 7) // E4M3 subnormal
+               : pick == 2 ? negative_zero
+                           : n(rng) * gain;
     }
     round_to_bf16(x);
     return x;

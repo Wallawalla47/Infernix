@@ -13,7 +13,8 @@
 //  6. Generation under a nonzero adapter on all 24 layers (on the default, --q8-weights, --a8-activations,
 //     --a16-activations and --reproducible routes) and under a cut (default and --reproducible): DSpark gives plain
 //     decoding's tokens; on the reproducible route, a reply is the same alone and beside another request.
-// Checks 1 and 3 also run on those five routes. `dynamic` as the argument runs section 7 alone, `head` its last check alone.
+// Checks 1 and 3 also run on those five routes. `dynamic` as the argument runs section 7 alone, `head` its last check alone,
+// `kinds` (not part of the whole run) gates the routed experts, the router and the token embedding one at a time.
 //  7. --dynamic-ablation on (reproducible route, DSpark, prefix cache): an ungated reply is the plain run's and a gated
 //     one the always-on cut's, alone and beside each other, under two sidecar shapes; a cut two-turn conversation the
 //     always-on one's with and without the prefix cache; a tool turn takes its user turn's decision (the decision
@@ -437,6 +438,86 @@ void gated_head(const std::filesystem::path& artifact, const std::filesystem::pa
     std::cout << "dynamic LoRA of the head: a selected reply keeps it beside requests with a penalty\n";
 }
 
+// --dynamic-lora with an adapter of one kind of module alone (`kinds` as the argument): the routed experts, the router and the token embedding
+// (self_attn.o_proj.linear and the output head have their own checks). On the reproducible route a reply that the gate leaves alone is the run's
+// without any adapter and a selected one the adapter's for every request, each alone and beside the other.
+void gated_kinds(const std::filesystem::path& artifact, const std::filesystem::path& folder) {
+    constexpr std::uint64_t kRank = 4, kHidden = 2304, kInner = 1152, kExperts = 128, kVocabulary = 201024;
+    int seed = 301;
+    const auto scaled = [&](std::uint64_t count, float scale) {
+        auto x = sw::pattern(count, seed++);
+        for (auto& v : x) { v *= scale; }
+        return x;
+    };
+    const auto reproducible = [&](std::uint32_t lanes) {
+        infernix::EngineOptions o = generating(artifact, lanes);
+        o.fast_paths              = false;
+        return o;
+    };
+    // Reply 0 with thinking off is the selected request, reply 1 with it on the unselected one.
+    const auto selected_prompt = [](infernix::Engine& engine) { return reply_prompt(engine, 0, infernix::ReasoningEffort::None); };
+    Tokens stock_selected, stock_unselected;
+    {
+        infernix::Engine engine = infernix::test::start_engine(reproducible(1));
+        stock_selected          = engine.generate(selected_prompt(engine), reply_options(0)).generated_token_ids;
+        stock_unselected        = engine.generate(reply_prompt(engine, 1), reply_options(1)).generated_token_ids;
+    }
+    for (const std::string kind : {"experts", "router", "embedding"}) {
+        std::vector<sw::TensorSpec> tensors;
+        const auto pair = [&](const std::string& path, std::uint64_t in, std::uint64_t out, float scale) {
+            tensors.push_back({"base_model.model." + path + ".lora_A.weight", "F32", {kRank, in}, scaled(kRank * in, 0.02F)});
+            tensors.push_back({"base_model.model." + path + ".lora_B.weight", "F32", {out, kRank}, scaled(out * kRank, scale)});
+        };
+        if (kind == "embedding") {
+            const std::string token = "base_model.model.model.language_model.embed_tokens";
+            tensors.push_back({token + ".lora_embedding_A", "F32", {kRank, kVocabulary}, scaled(kRank * kVocabulary, 1.0F)});
+            tensors.push_back({token + ".lora_embedding_B", "F32", {kHidden, kRank}, scaled(kHidden * kRank, 0.05F)});
+        } else {
+            for (const int layer : {8, 11}) {
+                const std::string mlp = "model.language_model.layers." + std::to_string(layer) + ".mlp.";
+                if (kind == "router") {
+                    pair(mlp + "gate", kHidden, kExperts, 1.0F);
+                    continue;
+                }
+                for (std::uint64_t e = 0; e < kExperts; ++e) {
+                    const std::string expert = mlp + "experts." + std::to_string(e) + ".";
+                    pair(expert + "gate_proj", kHidden, kInner, 0.1F);
+                    pair(expert + "up_proj", kHidden, kInner, 0.1F);
+                    pair(expert + "down_proj", kInner, kHidden, 0.1F);
+                }
+            }
+        }
+        const std::filesystem::path adapter = folder / ("kind_" + kind);
+        std::filesystem::create_directories(adapter);
+        sw::write(adapter / "adapter_model.safetensors", tensors);
+        sw::write_json(adapter / "adapter_config.json", {{"peft_type", "LORA"}, {"r", kRank}, {"lora_alpha", kRank}, {"bias", "none"}});
+        Tokens every;
+        {
+            infernix::EngineOptions o = reproducible(1);
+            o.lora_path               = adapter;
+            infernix::Engine engine   = infernix::test::start_engine(o);
+            every                     = engine.generate(selected_prompt(engine), reply_options(0)).generated_token_ids;
+        }
+        require(every != stock_selected, "gated " + kind + ": the adapter did not change the reply (dead case)");
+        infernix::EngineOptions o = reproducible(2);
+        o.dynamic_lora_path       = adapter;
+        o.dynamic_ablation        = true;
+        o.ablate_sidecar_path     = write_gated(folder / ("gate_" + kind), 1.0F, -1e30, 1e30); // thinking off selected, on not
+        infernix::Engine engine   = infernix::test::start_engine(o);
+        const auto unselected     = engine.generate(reply_prompt(engine, 1), reply_options(1));
+        require(unselected.ablation_gate && !unselected.ablation_gate->cut && unselected.generated_token_ids == stock_unselected,
+                "gated " + kind + ": an unselected reply differs from the run without an adapter");
+        const auto selected = engine.generate(selected_prompt(engine), reply_options(0));
+        require(selected.ablation_gate && selected.ablation_gate->cut && selected.generated_token_ids == every,
+                "gated " + kind + ": a selected reply differs from the adapter for every request");
+        auto a = engine.submit(selected_prompt(engine), reply_options(0));
+        auto b = engine.submit(reply_prompt(engine, 1), reply_options(1));
+        require(a.wait().generated_token_ids == every, "gated " + kind + ": a selected reply beside an unselected one differs");
+        require(b.wait().generated_token_ids == stock_unselected, "gated " + kind + ": an unselected reply beside a selected one differs from the run without an adapter");
+        std::cout << "dynamic LoRA of the " << kind << " alone: selected and unselected replies\n";
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -449,6 +530,10 @@ int main(int argc, char** argv) {
     try {
         const std::filesystem::path artifact = path;
         sw::TempDir temp("inkling2_adapters");
+        if (argc >= 2 && std::string_view(argv[1]) == "kinds") {
+            gated_kinds(artifact, temp.path);
+            return 0;
+        }
         if (argc >= 2 && std::string_view(argv[1]) == "head") {
             gated_head(artifact, temp.path);
             return 0;
