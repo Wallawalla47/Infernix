@@ -1004,6 +1004,35 @@ void test_model_updates_b() {
               "IC-D50: a deleted model is not offered, and its repository not asked");
         fs::remove_all(dir, ignored);
     }
+    // IC-D247: a check that cannot reach the Hub keeps what an earlier one found.
+    {
+        const Json jobs = Json::array({update_job("j1", "C:/models/org", 1, 1, Json::array({record("a.bin", 10, "s1", nullptr)}))});
+        std::atomic<bool> offline{false};
+        ModelUpdates::Hooks hooks;
+        hooks.jobs       = [&] { return jobs; };
+        hooks.on_disk    = [](const fs::path&) { return true; };
+        hooks.list_files = [&](const std::string&, const std::atomic<bool>*) {
+            if (offline) { throw std::runtime_error("cannot reach huggingface.co"); }
+            return listing("r2", {remote_file("a.bin", 10, "s2")});
+        };
+        ModelUpdates updates(hooks);
+        const auto checked = [&](const auto& done) {
+            updates.check();
+            const auto until = std::chrono::steady_clock::now() + 10s;
+            Json state;
+            do {
+                std::this_thread::sleep_for(10ms);
+                state = updates.state();
+            } while (!done(state) && std::chrono::steady_clock::now() < until);
+            return state;
+        };
+        check(checked([](const Json& s) { return !s["updates"].empty(); })["updates"].size() == 1, "IC-D247: an update is found");
+        offline          = true;
+        const Json state = checked([](const Json& s) { return !s["error"].is_null(); });
+        check(state["updates"].size() == 1 && !state["error"].is_null(),
+              "IC-D247: a check without a network drops the update found before");
+        updates.shutdown();
+    }
     // DR-551: an object that is no release does not replace the last answer.
     check(!parse_release("{}") && !parse_release(R"({"tag_name":"","assets":[]})") && parse_release(R"({"tag_name":"windows-2026.12.16"})"),
           "DR-551: a release needs a tag");

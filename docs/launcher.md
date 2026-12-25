@@ -751,7 +751,8 @@ came through the launcher count, not those it served before or answers directly.
 **Settings → Updates**.
 
 **Models**: for every model downloaded through the launcher, the launcher compares each installed file
-with the repository on Hugging Face (two minutes after starting, then every 6 hours, or **Check now**) and
+with the repository on Hugging Face (two minutes after starting, then every 6 hours, or **Check now**; a check
+that reaches nothing keeps what was found and is tried again after ten minutes, as is the check for Infernix) and
 lists the changed files with their size. A file's installed copy is its newest finished download, over all the
 downloads of that repository into the folder, so an update of some files does not stop the others being checked;
 files are compared by LFS SHA-256, git blob id (a configuration file edited to the same length is seen) and size;

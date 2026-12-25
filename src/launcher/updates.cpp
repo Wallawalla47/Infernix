@@ -35,6 +35,7 @@ namespace {
 constexpr const char* kReleaseApi = "https://api.github.com/repos/Wallawalla47/Infernix/releases/latest";
 constexpr auto kModelCheckEvery   = std::chrono::hours(6);
 constexpr auto kReleaseCheckEvery = std::chrono::hours(6);
+constexpr auto kFailedCheckEvery  = std::chrono::minutes(10); // a check that reached nothing: the network may be late
 
 std::vector<std::uint64_t> version_parts(std::string_view version) {
     std::vector<std::uint64_t> parts;
@@ -341,17 +342,17 @@ void ModelUpdates::run() {
         checking_        = true;
         lock.unlock();
         if (hooks_.changed) { hooks_.changed(state()); }
-        check_now();
+        const bool reached = check_now();
         lock.lock();
         checking_ = false;
-        next      = std::chrono::steady_clock::now() + kModelCheckEvery;
+        next      = std::chrono::steady_clock::now() + (reached ? std::chrono::minutes(kModelCheckEvery) : kFailedCheckEvery);
         lock.unlock();
         if (hooks_.changed) { hooks_.changed(state()); }
         lock.lock();
     }
 }
 
-void ModelUpdates::check_now() {
+bool ModelUpdates::check_now() {
     const Json jobs = hooks_.jobs ? hooks_.jobs() : Json::array();
     // What is installed in each repository's folder: for each file path, the newest finished download of it (a later
     // download of some of a repository's files leaves the others to the earlier one), and the newest finished job,
@@ -396,13 +397,20 @@ void ModelUpdates::check_now() {
         place = place->second.installed.empty() ? places.erase(place) : std::next(place);
     }
     Json updates = Json::array();
+    Json previous;
+    {
+        std::lock_guard lock(mutex_);
+        previous = updates_;
+    }
     std::optional<std::string> error;
+    bool answered = places.empty();
     const std::string token = hooks_.token ? hooks_.token() : std::string();
     for (const auto& [key, place] : places) {
-        if (cancel_) { return; } // the launcher is stopping: the result would not be shown
+        if (cancel_) { return true; } // the launcher is stopping: the result would not be shown
         try {
             const HfListing listing = hooks_.list_files ? hooks_.list_files(key.first, &cancel_)
                                                         : hf_list_files(key.first, token, &cancel_);
+            answered = true;
             Json files          = Json::array();
             Json missing        = Json::array(); // installed files the revision no longer lists (moved, renamed or removed)
             std::uint64_t bytes = 0;
@@ -439,12 +447,21 @@ void ModelUpdates::check_now() {
                                {"files", files},
                                {"missing_upstream", missing},
                                {"bytes", bytes}});
-        } catch (const std::exception& failure) { error = failure.what(); }
+        } catch (const std::exception& failure) {
+            // A repository that could not be asked keeps what was found for the same download.
+            error = failure.what();
+            for (const Json& update : previous) {
+                if (update.value("repo", "") == key.first && update.value("job_id", "") == place.newest_job.value("id", "")) {
+                    updates.push_back(update);
+                }
+            }
+        }
     }
     std::lock_guard lock(mutex_);
     updates_    = updates;
     error_      = error;
     checked_at_ = now_ms();
+    return answered;
 }
 
 // --- Infernix --------------------------------------------------------------------------------
@@ -601,7 +618,7 @@ void InfernixUpdate::run() {
             lock.unlock();
             check_now();
             lock.lock();
-            next = std::chrono::steady_clock::now() + kReleaseCheckEvery;
+            next = std::chrono::steady_clock::now() + (error_ ? kFailedCheckEvery : std::chrono::minutes(kReleaseCheckEvery));
         } catch (const std::exception& failure) {
             if (!lock.owns_lock()) { lock.lock(); }
             phase_ = "failed";

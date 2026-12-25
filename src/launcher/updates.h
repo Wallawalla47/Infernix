@@ -108,7 +108,7 @@ public:
 
 private:
     void run();
-    void check_now();
+    bool check_now(); // false: no repository answered
 
     Hooks hooks_;
     mutable std::mutex mutex_;
