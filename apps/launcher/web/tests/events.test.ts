@@ -18,24 +18,40 @@ export async function run(): Promise<string[]> {
 
   const g = globalThis as unknown as Record<string, unknown>;
   g.window = {
-    setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
+    // The 5 s a hidden tab keeps its stream pass in 10 ms here.
+    setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms === 5000 ? 10 : ms),
     clearTimeout: (id: number) => clearTimeout(id),
     addEventListener: () => undefined,
     removeEventListener: () => undefined,
   };
-  g.document = { visibilityState: "visible", addEventListener: () => undefined, removeEventListener: () => undefined };
+  const shown = new Set<() => void>();
+  const page = {
+    visibilityState: "visible",
+    addEventListener: (name: string, handler: () => void) => void (name === "visibilitychange" && shown.add(handler)),
+    removeEventListener: (_name: string, handler: () => void) => void shown.delete(handler),
+  };
+  g.document = page;
+  const show = (state: "visible" | "hidden") => {
+    page.visibilityState = state;
+    for (const handler of shown) handler();
+  };
 
   // The event stream.
   const handlers = new Map<string, Handler[]>();
+  const streams = { opened: 0, open: 0 };
   class FakeEventSource {
     onerror: (() => void) | null = null;
     constructor() {
       handlers.clear();
+      streams.opened += 1;
+      streams.open += 1;
     }
     addEventListener(name: string, handler: Handler) {
       handlers.set(name, [...(handlers.get(name) ?? []), handler]);
     }
-    close() {}
+    close() {
+      streams.open -= 1;
+    }
   }
   g.EventSource = FakeEventSource;
   const emit = (name: string, data: unknown) => {
@@ -211,6 +227,26 @@ export async function run(): Promise<string[]> {
     check(getLive().system?.t === 4_000_000, `a live sample after a clock change is the current one (got ${getLive().system?.t})`);
     emit("system", sample(4_001_000));
     check(getLive().system?.t === 4_001_000 && getLive().history.at(-1)?.t === 4_001_000, "...and the ones after it follow");
+  }
+
+  // IC-D250: a hidden tab gives its connection back and takes it again when shown, reading everything afresh.
+  {
+    const before = streams.opened;
+    show("hidden");
+    show("visible");
+    await settle();
+    check(streams.open === 1 && streams.opened === before, "a glance away keeps the stream");
+    show("hidden");
+    await settle();
+    check(streams.open === 0, `a hidden tab closes its stream (open: ${streams.open})`);
+    check(getLive().connected, "and does not call the launcher offline");
+    qc.setQueryData(["chats"], []);
+    show("visible");
+    await settle();
+    check(streams.open === 1, `a shown tab opens it again (open: ${streams.open})`);
+    emit("hello", hello("run-new"));
+    await settle();
+    check(qc.getQueryState(["chats"])?.isInvalidated === true, "what changed meanwhile is read again");
   }
 
   stop();

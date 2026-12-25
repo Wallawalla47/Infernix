@@ -29,6 +29,8 @@ import type {
 
 export const HISTORY_MS = 10 * 60 * 1000;
 export const LOG_LIMIT = 10_000;
+/** A tab hidden this long closes its event stream (startEvents). */
+const HIDDEN_CLOSE_MS = 5000;
 /** Event-log records kept in the page (the launcher's own ring holds as many). */
 export const EVENT_LIMIT = 5000;
 
@@ -279,15 +281,21 @@ export function signedIn(qc: QueryClient): void {
   resumeStream?.();
 }
 
-/** Opens the event stream; reconnects with backoff. Returns the function that stops it. */
+/** Opens the event stream; reconnects with backoff. A hidden tab closes it and opens it again when shown: the browser
+ * allows six connections to the launcher over all its tabs, and each stream holds one. Returns the function that stops
+ * it. */
 export function startEvents(qc: QueryClient): () => void {
   let stopped = false;
   let source: EventSource | null = null;
   let timer: number | undefined;
   let attempt = 0;
+  // The stream is closed because the tab is hidden; what was missed is read when the next one says hello.
+  let parked = false;
+  let missed = false;
+  let parkTimer: number | undefined;
 
   const schedule = (): void => {
-    if (stopped || state.signInRequired || timer !== undefined) return;
+    if (stopped || parked || state.signInRequired || timer !== undefined) return;
     const delay = Math.min(10_000, 500 * 2 ** attempt);
     attempt += 1;
     timer = window.setTimeout(() => {
@@ -297,7 +305,7 @@ export function startEvents(qc: QueryClient): () => void {
   };
 
   const connect = (): void => {
-    if (stopped || state.signInRequired) return;
+    if (stopped || parked || state.signInRequired) return;
     const es = new EventSource(`/launcher/api/events`);
     source = es;
 
@@ -324,6 +332,10 @@ export function startEvents(qc: QueryClient): () => void {
       eventsSynced = false;
       streamedEvents = [];
       void seed(qc, helloCount, restarted);
+      if (missed) {
+        missed = false;
+        void qc.invalidateQueries();
+      }
     });
     listen(es, "system", (sample: SystemSample) => appendLiveSample(sample));
     listen(es, "instance", (instance: InstanceInfo) => {
@@ -434,11 +446,14 @@ export function startEvents(qc: QueryClient): () => void {
     };
   };
 
-  suspendStream = () => {
+  const closeStream = (): void => {
     if (timer !== undefined) window.clearTimeout(timer);
     timer = undefined;
     source?.close();
     source = null;
+  };
+  suspendStream = () => {
+    closeStream();
     if (state.connected) update({ connected: false, disconnectedAt: Date.now() });
   };
   resumeStream = () => {
@@ -469,13 +484,36 @@ export function startEvents(qc: QueryClient): () => void {
   document.addEventListener("visibilitychange", recheckSignIn);
   window.addEventListener("focus", recheckSignIn);
 
+  // The stream of a hidden tab. Not a lost launcher: `connected` stays, so no offline banner greets the return.
+  const followVisibility = (): void => {
+    if (document.visibilityState === "hidden") {
+      if (parkTimer !== undefined || parked) return;
+      parkTimer = window.setTimeout(() => {
+        parkTimer = undefined;
+        parked = true;
+        closeStream();
+      }, HIDDEN_CLOSE_MS);
+      return;
+    }
+    if (parkTimer !== undefined) window.clearTimeout(parkTimer);
+    parkTimer = undefined;
+    if (!parked) return;
+    parked = false;
+    missed = true;
+    attempt = 0;
+    connect();
+  };
+  document.addEventListener("visibilitychange", followVisibility);
+
   connect();
+  followVisibility(); // a tab opened in the background
   return () => {
     stopped = true;
     document.removeEventListener("visibilitychange", recheckSignIn);
+    document.removeEventListener("visibilitychange", followVisibility);
     window.removeEventListener("focus", recheckSignIn);
-    if (timer !== undefined) window.clearTimeout(timer);
-    source?.close();
+    if (parkTimer !== undefined) window.clearTimeout(parkTimer);
+    closeStream();
     unsubscribeQueries();
     unsubscribeMutations();
     suspendStream = null;

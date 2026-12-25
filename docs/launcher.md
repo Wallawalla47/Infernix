@@ -79,6 +79,10 @@ pick up a drafter or n-gram volume added later; once changed, the saved paramete
 
 ## Dashboard
 
+Every page follows the launcher over an event stream. A tab hidden for five seconds closes its stream, since a browser
+allows only six connections to one address over all its tabs, and on being shown opens it again and reads everything
+afresh. A reply that is streaming keeps its connection, in a hidden tab too.
+
 One page, top to bottom:
 
 - **Status**: the loaded model, its state (idle, starting with the latest startup line, ready,
