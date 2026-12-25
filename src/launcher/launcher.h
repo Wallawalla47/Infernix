@@ -119,6 +119,8 @@ private:
     };
     void request_scan();
     void scan_loop();
+    // The autoloader's thread: asks for the model to load at start once a scan finds it.
+    void autoload();
     [[nodiscard]] Json library_json() const;
     [[nodiscard]] std::optional<ConfigRef> find_config_locked(const std::string& config_id) const;
     [[nodiscard]] std::vector<std::string> config_ids(const ScannedModel& model) const;
@@ -406,7 +408,8 @@ private:
     std::mutex stop_mutex_;
     bool stopped_ = false;
     std::thread scanner_;
-    std::thread autoloader_; // settings.autoload: loads the model once the first scan has found it
+    std::thread autoloader_; // settings.autoload: loads the model once a scan has found it (autoload)
+    bool said_waiting_ = false; // autoloader_'s alone: its wait is in the event log
     std::mutex publish_instance_mutex_; // publish_instance (taken with no other launcher lock held)
     std::mutex publish_library_mutex_;  // publish_library (likewise)
     std::mutex install_stopper_mutex_;

@@ -906,6 +906,59 @@ void test_deleting_removes_the_launchers_own_files() {
     fs::remove_all(data, ignored);
 }
 
+// IC-D201: load at start waits for a model whose folder comes late (an external or network drive), and meanwhile
+// does not load another one in its place.
+void test_load_at_start_waits_for_a_late_folder() {
+    const fs::path data = fresh_dir("infernix-launcher-service-late");
+    const fs::path late = data / "late";
+    const auto memory   = [&](const Json& extra, const std::vector<fs::path>& folders) {
+        Json dirs = Json::array();
+        for (const fs::path& folder : folders) { dirs.push_back(path_utf8(folder)); }
+        Json settings = {{"model_dirs", dirs}, {"open_browser", false}, {"autoload", true}, {"default_model", kKey}};
+        Json file     = {{"schema", 1}, {"settings", settings}};
+        file.update(extra);
+        std::ofstream(data / "infernix-launcher.json", std::ios::binary | std::ios::trunc) << file.dump();
+    };
+    const auto tried = [](const Service& service) {
+        const Answer log = service.get("/launcher/api/eventlog?limit=100");
+        for (const Json& record : log.body["lines"]) {
+            if (record["message"].get<std::string>().find("Service-Test was not loaded") == 0) { return true; }
+        }
+        return false;
+    };
+    const auto scanned = [](const Service& service) {
+        return wait_until([&] { return !service.get("/launcher/api/library").body.value("scanned_at", Json()).is_null(); });
+    };
+    memory(Json::object(), {late});
+    {
+        Service service(data, Json::object());
+        check(scanned(service), "the first scan runs without the folder");
+        std::this_thread::sleep_for(500ms);
+        write_artifact(late / "Service-Test.infernix");
+        check(service.post("/launcher/api/library/rescan", Json::object()).status == 200, "the folder is scanned again");
+        check(wait_until([&] { return tried(service); }, 10s), "IC-D201: the model that came late is not loaded at start");
+    }
+    // The default model is still missing: the last one, which is there, is not loaded in its place while the wait lasts.
+    memory({{"last_model", kKey}}, {data / "models", late});
+    fs::remove_all(late);
+    {
+        std::string text;
+        {
+            std::ifstream in(data / "infernix-launcher.json", std::ios::binary);
+            text.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        Json file                        = Json::parse(text);
+        file["settings"]["default_model"] = "ffffffffffffffffffffffffffffffff";
+        std::ofstream(data / "infernix-launcher.json", std::ios::binary | std::ios::trunc) << file.dump();
+        Service service(data, Json::object());
+        check(scanned(service), "the library is scanned");
+        std::this_thread::sleep_for(2s);
+        check(!tried(service), "IC-D201: another model is loaded while the default model's folder is awaited");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 // Routes infernix-serve does not have are not the launcher's either: a request there must not load a model for a 404.
 // And /health names no model once none is loaded.
 void test_public_routes_follow_the_server() {
@@ -994,6 +1047,7 @@ int main(int argc, char** argv) {
         {"rename", test_a_rename_keeps_model_ids_apart},
         {"library answers", test_answers_show_the_library_as_it_is_now},
         {"deletion", test_deleting_removes_the_launchers_own_files},
+        {"late folder", test_load_at_start_waits_for_a_late_folder},
         {"public routes", test_public_routes_follow_the_server},
         {"refused load", test_a_refused_load_is_reported},
         {"waiting attach", test_unload_ends_a_waiting_attach},

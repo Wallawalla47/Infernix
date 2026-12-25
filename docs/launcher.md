@@ -868,7 +868,7 @@ can be written.
 | Pin the loaded model | off | every request goes to the loaded model ([routing](#connect-coding-tools)) |
 | Model routes | none | requested-name patterns to configurations |
 | Unknown model names | use the loaded model | or reject them |
-| Default model, load on start | none, off | the model for unknown names when none is loaded; load it (else the last one) at startup |
+| Default model, load on start | none, off | the model for unknown names when none is loaded; load it (else the last one) at startup, waiting up to ten minutes for a model whose folder is not there yet (an external or network drive) |
 | Keep each model's prefix cache | off | adds `--prefix-cache-file` in the data folder for every model, except a configuration that names its own file or keeps no cache to save (`--no-prefix-reuse`, `--host-context-mib 0` or `--causal-scoring`) |
 | Download connections, verify | 8, on | parallel connections per file; hash check |
 | Log folder | the launcher's folder | the event log, the request-content log and `serve-logs/` (the logs apply at once; `serve-logs/` from the next load) |
