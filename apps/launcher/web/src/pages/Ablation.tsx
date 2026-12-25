@@ -9,11 +9,11 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import type { Library, ModelArtifact, ModelConfig } from "@/lib/api-types";
-import { dynamicLoraPair, getFlagString, hasFlag, setFlag } from "@/lib/args";
+import { dynamicLoraPair, getFlagString, hasFlag } from "@/lib/args";
 import { liveInstance } from "@/lib/configs";
 import { useLive } from "@/lib/events";
 import { parseRepo } from "@/lib/utils";
-import { choicesFor, detectorFor } from "@/lib/dynamic-lora";
+import { choicesFor, detectorFor, dynamicLoraArgs } from "@/lib/dynamic-lora";
 import { useLibrary, useServeOptions, useTakesValue } from "@/lib/hooks";
 import { adapterFolderName, allConfigs } from "@/lib/library";
 import { DownloadDialog } from "./discover/DownloadDialog";
@@ -44,28 +44,30 @@ function Setup({ model, config, library }: { model: ModelArtifact; config: Model
   const [custom, setCustom] = useState("");
   const [dialog, setDialog] = useState("");
   const [pending, setPending] = useState("");
-  const [path, setPath] = useState(current.adapter);
+  // What was chosen on this page; until then each follows the configuration, which another tab may change.
+  const [path, setPath] = useState<string>();
   const [detector, setDetector] = useState<string>();
-  const [always, setAlways] = useState(getFlagString(config.args, "--lora", takes));
+  const [chosenAlways, setAlways] = useState<string>();
+  const always = chosenAlways ?? getFlagString(config.args, "--lora", takes);
   const gate = detector ?? (current.gate || (!customTemplate && fitted.length === 1 ? fitted[0].path : ""));
   const installed = (repo: string) => library.adapters.find(a =>
     a.name.toLowerCase() === adapterFolderName(repo).toLowerCase());
-  const adapter = pending ? installed(pending)?.path ?? "" : path;
+  const adapter = pending ? installed(pending)?.path ?? "" : path ?? current.adapter;
   const choose = (next: string) => { setPending(""); setPath(next); };
   const refresh = () => qc.invalidateQueries({ queryKey: ["library"] });
   const scan = useMutation({ mutationFn: api.rescan, onSuccess: refresh, onError: e => toast.error(e.message) });
   const save = useMutation({
     mutationFn: (clear: boolean) => {
-      let args = config.args;
-      if (!clear) for (const { flag } of conflicts) args = setFlag(args, flag, null, takes);
-      args = setFlag(args, "--dynamic-lora", clear ? null : adapter.trim(), takes);
-      args = setFlag(args, "--ablation-gate", clear ? null : gate.trim(), takes);
-      if (!clear) args = setFlag(args, "--lora", always || null, takes);
-      return api.saveModelConfig(config.id, { args });
+      const choice = clear ? null : { adapter, gate, always: chosenAlways };
+      return api.saveModelConfig(config.id, { args: dynamicLoraArgs(config.args, choice, conflicts.map(({ flag }) => flag), takes) });
     },
     onSuccess: async (_, clear) => {
       await refresh();
-      if (clear) { choose(""); setDetector(""); }
+      // What is saved now is the configuration's: follow it again.
+      setPending("");
+      setPath(undefined);
+      setAlways(undefined);
+      setDetector(clear ? "" : undefined);
       if (running) {
         toast.success("Saved. This configuration is running with its earlier settings.", {
           action: { label: "Restart it", onClick: () => restart.restart(config.id) },
