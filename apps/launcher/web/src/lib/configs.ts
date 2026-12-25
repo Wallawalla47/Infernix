@@ -7,6 +7,7 @@ import { toast } from "sonner";
 
 import { api } from "./api";
 import type { EnvVar, InstanceInfo, Library, ModelArtifact, ModelConfig, ModelConfigPatch } from "./api-types";
+import { argsToText, tokenize, type TakesValue, type TokenizeResult } from "./args";
 import { allConfigs, artifactKeyOf } from "./library";
 import { downloadText } from "./utils";
 
@@ -15,14 +16,27 @@ export function configPath(configId: string): string {
   return `/models/${configId}`;
 }
 
-/** The newest of several copies of one configuration (the query cache, the library). */
+/** The newest of several copies of one configuration (the query cache, then the library). Of copies saved at the same
+ * time the last wins: a default that was never saved carries no time, and the library's copy follows the drafters and
+ * tables that arrive while the query's stays as it was read. Every save writes both. */
 export function freshestConfig(...candidates: (ModelConfig | null | undefined)[]): ModelConfig | null {
   let best: ModelConfig | null = null;
   for (const candidate of candidates) {
     if (!candidate) continue;
-    if (best === null || (candidate.updated_at ?? 0) > (best.updated_at ?? 0)) best = candidate;
+    if (best === null || (candidate.updated_at ?? 0) >= (best.updated_at ?? 0)) best = candidate;
   }
   return best;
+}
+
+/** The Launch parameters box. `typed` is its text once something was typed into it, else null: only typed text is an
+ * edit, so a box that was merely clicked into shows the draft's parameters, those another tab saved since included, and
+ * writes none of them back when it is left. */
+export function parameterBox(
+  typed: string | null,
+  args: readonly string[],
+  takesValue: TakesValue,
+): { text: string; parsed: TokenizeResult | null } {
+  return { text: typed ?? argsToText(args, takesValue), parsed: typed === null ? null : tokenize(typed) };
 }
 
 /** Writes a configuration the launcher answered into the cache: its own query and its artifact's
