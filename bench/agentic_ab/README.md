@@ -229,8 +229,9 @@ prompt 24K tokens under `--max-context`.
 - **TTFT** is the first streamed token (content, thinking or a tool call) less the send, on the
   client's clock. It includes queueing behind other requests.
 - **Brackets on the TTFT and cache rows** are 95 % block-bootstrap intervals over stretches of
-  10 consecutive requests, each resample holding exactly as many requests as the run: how much
-  the number moves with which stretches of the run it contains. They cannot show how differently
+  10 consecutive requests (a stretch that reaches the last request goes on with the first, so that
+  every request is drawn as often as the others), each resample holding exactly as many requests as
+  the run: how much the number moves with which stretches of the run it contains. They cannot show how differently
   another run would interleave; the combined report over several seeds shows that, as the mean
   with the min-max over seeds, and each arm's change against the control computed per seed.
 - **Continuing-session turns** are tool-loop turns, retries, the post-idle turn, the

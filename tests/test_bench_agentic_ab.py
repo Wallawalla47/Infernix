@@ -181,6 +181,21 @@ def test_clustered_requests_are_resampled_at_the_observed_count(n):
     assert intervals["computed_tokens"] == (1000 * n, 1000 * n)    # a fixed total over exactly n requests
 
 
+@pytest.mark.parametrize("heavy", [0, 30, 58], ids=["first", "middle", "last"])
+def test_every_request_is_drawn_as_often_as_the_others(monkeypatch, heavy):  # IC-D188
+    # Ten requests hold nearly all the computed tokens, as a run's first, cold prompts do: over the resamples the
+    # total must come out at the run's own wherever the ten lie.
+    rows = interval_rows(68)
+    for i, r in enumerate(rows):
+        r.update(prompt=10000, computed=10000 if heavy <= i < heavy + 10 else 100)
+        r["hit"] = r["prompt"] - r["computed"]
+    total = sum(r["computed"] for r in rows)
+    monkeypatch.setattr(analyze, "pct", lambda values, q: sum(values) / len(values))  # the resamples' mean
+    means = analyze.request_intervals(rows)
+    assert means["computed_tokens"][0] == pytest.approx(total, rel=0.04)
+    assert means["hit_rate"][0] == pytest.approx(1 - total / (10000 * len(rows)), abs=0.01)
+
+
 def test_too_few_blocks_of_requests_give_no_interval():
     assert analyze.request_intervals(interval_rows(40)) == {}
     assert analyze.request_intervals(interval_rows(41))
