@@ -3503,6 +3503,18 @@ void test_gpu_order() {
     check(gpu_listing_order({gpu(0, "NVIDIA GeForce RTX 5090", 32), gpu(1, "NVIDIA GeForce RTX 5090", 32)}) ==
               std::vector<std::size_t>{0, 1},
           "equal GPUs keep NVML's order");
+    // IC-D240: an older card with more memory is not the one infernix-serve can compute on.
+    const auto capable = [&](std::uint32_t index, const char* name, std::uint64_t gib, int capability) {
+        GpuReading reading         = gpu(index, name, gib);
+        reading.compute_capability = capability;
+        return reading;
+    };
+    check(gpu_listing_order({capable(0, "NVIDIA GeForce RTX 3090", 24, 86), capable(1, "NVIDIA GeForce RTX 5080", 16, 120)}) ==
+              std::vector<std::size_t>{1, 0},
+          "IC-D240: the card of compute capability 12.0 is the inference GPU");
+    check(gpu_listing_order({capable(0, "NVIDIA GeForce RTX 5070 Ti", 16, 120), capable(1, "NVIDIA GeForce RTX 5090", 32, 120),
+                             capable(2, "NVIDIA RTX A6000", 48, 86)}) == std::vector<std::size_t>{1, 0, 2},
+          "IC-D240: ...of those, the one with the most memory");
     check(gpu_listing_order({}).empty() && gpu_listing_order({gpu(0, "NVIDIA GeForce RTX 5090", 32)}) ==
                                                std::vector<std::size_t>{0},
           "no GPU or one GPU");

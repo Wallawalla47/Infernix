@@ -105,10 +105,11 @@ One page, top to bottom:
   report one that holds a fixed firmware value (such as 27.85 °C) whatever the load, which is not shown. A
   PC that exposes neither shows no temperature. Linux reads the kernel's
   hwmon sensors (coretemp, k10temp). With more than one NVIDIA GPU the gauges show the inference GPU,
-  taken to be the one with the most VRAM (the first of equals in the driver's order): CUDA numbers the
-  fastest device first, so on a PC with a smaller second card `infernix-serve`'s default `--device 0`
-  is that one. The same GPU sizes the default launch parameters and the advice for a load that does
-  not fit.
+  taken to be the one of compute capability 12.0 (the only kind `infernix-serve` runs on) with the most VRAM
+  (the first of equals in the driver's order): CUDA numbers the fastest device first, so on a PC with a smaller
+  or older second card `infernix-serve`'s default `--device 0` is that one. The same GPU sizes the default launch
+  parameters and the advice for a load that does not fit. When NVML has given no GPU's figures for a minute (after
+  a driver update, say), the launcher opens it again.
 
   A dial is one arc in the accent colour, a needle and the reading. The dials with a limit turn
   amber and say **High** at the first limit, red and **Critical** at the second: CPU temperature at
