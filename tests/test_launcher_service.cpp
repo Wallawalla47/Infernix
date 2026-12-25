@@ -131,7 +131,8 @@ int plan_stand_in(const std::vector<std::string>& arguments) {
 // `server`: the executable it plans with; empty: none, as nothing here starts a server.
 class Service {
 public:
-    Service(const fs::path& data, Json settings, const fs::path& server = {}) {
+    Service(const fs::path& data, Json settings, const fs::path& server = {},
+            const std::function<void(LauncherOptions&)>& adjust = {}) {
         write_artifact(data / "models" / "Service-Test.infernix");
         const fs::path memory = data / "infernix-launcher.json";
         if (!fs::exists(memory)) {
@@ -145,6 +146,7 @@ public:
         options.serve_executable = server.empty() ? data / "no-infernix-serve" : server;
         options.open_browser     = false;
         options.version          = "test";
+        if (adjust) { adjust(options); }
         std::string error;
         for (int attempt = 0; attempt < 5; ++attempt) { // another program may take the port in between
             port_        = free_port();
@@ -172,6 +174,7 @@ public:
         launcher_.reset();
     }
 
+    [[nodiscard]] int port() const { return port_; }
     [[nodiscard]] httplib::Client client() const {
         httplib::Client http("127.0.0.1", port_);
         http.set_read_timeout(30, 0);
@@ -253,6 +256,19 @@ public:
             const std::string id = request.get_header_value("X-Infernix-Proxy-Id");
             add_row(id.empty() ? Json(nullptr) : Json(id));
             response.set_header("X-Request-Id", "stand-in-1");
+            if (request.body.find("\"big\":true") != std::string::npos) {
+                // Far more than any socket holds: whoever does not read it, blocks the one that writes.
+                response.set_chunked_content_provider(
+                    "text/event-stream", [sent = std::make_shared<int>(0)](std::size_t, httplib::DataSink& sink) {
+                        const std::string event = "data: " + std::string(1u << 16, 'x') + "\n\n";
+                        if (++*sent > 512) {
+                            sink.done();
+                            return true;
+                        }
+                        return sink.write(event.data(), event.size());
+                    });
+                return;
+            }
             if (request.body.find("\"stream\":true") != std::string::npos) {
                 response.set_content("data: {}\n\ndata: [DONE]\n\n", "text/event-stream");
             } else {
@@ -1063,6 +1079,389 @@ void test_a_refused_load_is_reported() {
     fs::remove_all(data, ignored);
 }
 
+// A connection of its own, to send a request as far as its headers and read what comes back.
+class Wire {
+public:
+    Wire(const std::string& address, int port, int receive_buffer = 0) {
+        socket_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (receive_buffer > 0) {
+            (void)setsockopt(socket_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&receive_buffer),
+                             sizeof(receive_buffer));
+        }
+        sockaddr_in to{};
+        to.sin_family = AF_INET;
+        to.sin_port   = htons(static_cast<std::uint16_t>(port));
+        inet_pton(AF_INET, address.c_str(), &to.sin_addr);
+        connected_ = connect(socket_, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == 0;
+    }
+    ~Wire() { close(); }
+    Wire(const Wire&)            = delete;
+    Wire& operator=(const Wire&) = delete;
+
+    [[nodiscard]] bool connected() const { return connected_; }
+    void send_text(const std::string& text) const { (void)::send(socket_, text.data(), static_cast<int>(text.size()), 0); }
+    // The status of the answer that arrives within `limit`; 0: none.
+    [[nodiscard]] int status(std::chrono::milliseconds limit = 5s) const {
+        std::string head;
+        const auto end = std::chrono::steady_clock::now() + limit;
+        while (head.size() < 12 && std::chrono::steady_clock::now() < end) {
+            if (httplib::detail::select_read(socket_, 0, 50000) <= 0) { continue; }
+            char buffer[256];
+            const auto got = ::recv(socket_, buffer, sizeof(buffer), 0);
+            if (got <= 0) { break; }
+            head.append(buffer, static_cast<std::size_t>(got));
+        }
+        return head.size() >= 12 && head.starts_with("HTTP/1.1 ") ? std::atoi(head.c_str() + 9) : 0;
+    }
+    void close() {
+        if (socket_ != INVALID_SOCKET) { httplib::detail::close_socket(socket_); }
+        socket_ = INVALID_SOCKET;
+    }
+
+private:
+    socket_t socket_ = INVALID_SOCKET;
+    bool connected_  = false;
+};
+
+int status_of(const Service& service, const std::string& method, const std::string& path, const httplib::Headers& headers,
+              const std::string& body = "{}") {
+    auto http = service.client();
+    const auto result = method == "GET"   ? http.Get(path.c_str(), headers)
+                        : method == "PUT" ? http.Put(path, headers, body, "application/json")
+                                          : http.Post(path, headers, body, "text/plain");
+    return result ? result->status : -1;
+}
+
+std::string new_key(const Service& service, const char* scope) {
+    const Answer made = service.post("/launcher/api/keys", {{"name", scope}, {"scope", scope}});
+    check(made.status == 200, "a key is created");
+    return made.body.value("secret", "");
+}
+
+const std::string kChat = R"({"model":"no-such-model","messages":[{"role":"user","content":"hi"}]})";
+
+// IC-D303: a request that a proxy or tunnel on this computer forwards arrives from a loopback address and can come from
+// anywhere. It is taken as another computer's: the management API then follows "Manage from other computers" and the
+// keys, and the page's exemption from the keys of /v1 does not hold.
+void test_a_forwarded_request_is_another_computers() {
+    for (const bool remote : {false, true}) {
+        const fs::path data = fresh_dir(remote ? "infernix-launcher-service-forwarded-on" : "infernix-launcher-service-forwarded");
+        Service service(data, {{"allow_remote_admin", remote}});
+        const char* const state = "/launcher/api/state";
+        check(status_of(service, "GET", state, {{"X-Forwarded-For", "203.0.113.7"}}) == (remote ? 200 : 403),
+              "without a key, a forwarded request follows Manage from other computers");
+        const std::string key = new_key(service, "admin");
+        for (const char* header : {"Forwarded", "X-Forwarded-For", "X-Real-IP", "Via"}) {
+            check(status_of(service, "GET", state, {{header, "203.0.113.7"}}) == (remote ? 401 : 403),
+                  std::string("IC-D303: a loopback request with ") + header + " is not this computer's");
+        }
+        check(status_of(service, "GET", state, {}) == 200, "this computer's own request is");
+        check(status_of(service, "GET", state, {{"Sec-Fetch-Site", "same-origin"}, {"Origin", "http://localhost:5173"}}) == 200,
+              "the web UI's development server, which adds no forwarding header, keeps working");
+        if (!remote) { continue; }
+        check(status_of(service, "GET", state, {{"Via", "1.1 proxy"}, {"Authorization", "Bearer " + key}}) == 200,
+              "a forwarded request with an admin key manages");
+        check(service.get("/launcher/api/session").body.value("required", true) == false, "no sign-in on this computer");
+        auto http          = service.client();
+        const auto session = http.Get("/launcher/api/session", httplib::Headers{{"X-Forwarded-For", "203.0.113.7"}});
+        check(session && Json::parse(session->body).value("required", false), "IC-D303: the forwarded page asks for one");
+        check(status_of(service, "POST", "/v1/chat/completions",
+                        {{"X-Forwarded-For", "203.0.113.7"}, {"Sec-Fetch-Site", "same-origin"}}, kChat) == 401,
+              "IC-D303: the page's use of /v1 without a key is this computer's alone");
+    }
+}
+
+// IC-D304: another computer without a key is answered before its body is read, and the management routes but the chats
+// take small bodies.
+void test_the_key_is_checked_before_the_body() {
+    const fs::path data = fresh_dir("infernix-launcher-service-body");
+    Service service(data, {{"allow_remote_admin", true}});
+    const std::string key = new_key(service, "admin");
+    const std::string host = "Host: 127.0.0.1:" + std::to_string(service.port()) + "\r\n";
+    const auto head = [&](const std::string& line, const std::string& more, std::size_t length) {
+        return line + " HTTP/1.1\r\n" + host + more + "Content-Type: application/json\r\nContent-Length: " +
+               std::to_string(length) + "\r\n\r\n";
+    };
+    const std::string remote = "X-Forwarded-For: 203.0.113.7\r\n";
+    for (const char* line : {"POST /v1/chat/completions", "POST /v1/messages", "PUT /launcher/api/settings",
+                             "PUT /launcher/api/chats/a", "DELETE /launcher/api/dirs"}) {
+        Wire wire("127.0.0.1", service.port());
+        wire.send_text(head(line, remote, 100000000));
+        check(wire.status() == 401, std::string("IC-D304: refused before its body: ") + line);
+    }
+    {
+        Wire wire("127.0.0.1", service.port());
+        wire.send_text(head("PUT /launcher/api/settings", "", 2u << 20));
+        check(wire.status() == 413, "IC-D304: a management body over 1 MiB is refused before it is read");
+        Wire chunked("127.0.0.1", service.port());
+        chunked.send_text("PUT /launcher/api/settings HTTP/1.1\r\n" + host + "Transfer-Encoding: chunked\r\n\r\n");
+        check(chunked.status() == 411, "...and one that does not say its length");
+    }
+    const std::string images(3u << 20, 'x');
+    check(service.put("/launcher/api/chats/big", {{"title", "t"}, {"messages", Json::array({images})}}).status == 200,
+          "a chat with its images may be large");
+    check(status_of(service, "POST", "/launcher/api/session", {{"X-Forwarded-For", "203.0.113.7"}},
+                    Json{{"key", key}}.dump()) == 200,
+          "another computer still signs in");
+    check(status_of(service, "POST", "/launcher/api/library/rescan",
+                    {{"X-Forwarded-For", "203.0.113.7"}, {"x-api-key", key}}) == 200,
+          "and with its key is heard");
+}
+
+// IC-D305: with no key and CORS off, another page's request must not run a model or switch the loaded one. With CORS on,
+// and with a key, nothing changes.
+void test_other_pages_use_no_model_without_a_key() {
+    const httplib::Headers foreign = {{"Origin", "http://evil.example"}};
+    {
+        const fs::path data = fresh_dir("infernix-launcher-service-cors-on");
+        Service service(data, Json::object());
+        check(status_of(service, "GET", "/v1/models", foreign) == 200, "with CORS on another page reads the models");
+    }
+    const fs::path data = fresh_dir("infernix-launcher-service-cors-off");
+    Service service(data, {{"cors", false}});
+    const std::string own = "http://127.0.0.1:" + std::to_string(service.port());
+    check(status_of(service, "POST", "/v1/chat/completions", foreign, kChat) == 403,
+          "IC-D305: another page's plain-text POST is refused");
+    for (const char* site : {"cross-site", "same-site"}) {
+        check(status_of(service, "GET", "/v1/models", {{"Sec-Fetch-Site", site}}) == 403,
+              std::string("IC-D305: ...and what the browser calls ") + site);
+    }
+    {
+        auto http          = service.client();
+        const auto refused = http.Post("/v1/messages", foreign, kChat, "text/plain");
+        check(refused && refused->status == 403 && Json::parse(refused->body)["error"]["type"] == "permission_error",
+              "in the client's dialect");
+    }
+    check(status_of(service, "GET", "/v1/models", {}) == 200, "a program that is no browser is answered");
+    check(status_of(service, "GET", "/v1/models", {{"Sec-Fetch-Site", "none"}}) == 200, "...and a typed address");
+    check(status_of(service, "GET", "/v1/models", {{"Origin", own}}) == 200,
+          "...and the launcher's own page, which over a LAN address sends no Sec-Fetch-Site");
+    check(status_of(service, "GET", "/v1/models", {{"Origin", "http://localhost:5173"}, {"Sec-Fetch-Site", "same-origin"}}) == 200,
+          "...and the development server's");
+    const std::string key = new_key(service, "api");
+    check(status_of(service, "GET", "/v1/models", {{"Origin", "http://evil.example"}, {"Authorization", "Bearer " + key}}) == 200,
+          "a key lets another page in");
+    check(status_of(service, "GET", "/v1/models", foreign) == 401, "without one it is asked for");
+}
+
+// IC-D323: the log folder is a folder before it is stored, so "Open the log folder" runs no program.
+void test_the_log_folder_is_a_folder() {
+    const fs::path data = fresh_dir("infernix-launcher-service-log-dir");
+    Service service(data, Json::object());
+    const fs::path program = data / "program.bin";
+    std::ofstream(program) << "x";
+    const Answer refused = service.put("/launcher/api/settings", {{"log_dir", path_utf8(program)}});
+    check(refused.status == 400, "IC-D323: a file is not taken as the log folder");
+    check(service.get("/launcher/api/settings").body.value("log_dir", "?").empty(), "...and not stored");
+    check(service.put("/launcher/api/settings", {{"log_dir", path_utf8(data / "logs")}}).status == 200 &&
+              fs::is_directory(data / "logs"),
+          "a folder that can be made is");
+    if (refused.status != 400) { return; }
+    // A folder that has since become a file: nothing is handed to the system (which would open or run it).
+    service.stop();
+    std::ofstream(data / "infernix-launcher.json", std::ios::binary | std::ios::trunc)
+        << Json{{"schema", 1}, {"settings", {{"log_dir", path_utf8(program)}, {"open_browser", false}}}}.dump();
+    Service again(data, Json::object());
+    check(again.post("/launcher/api/logs/open", Json::object()).status == 502, "a file is not opened as the log folder");
+}
+
+// IC-D298: the launcher's port is its own, and free again as soon as it stops.
+void test_the_port_is_the_launchers_own() {
+    const fs::path data = fresh_dir("infernix-launcher-service-port");
+    const fs::path other = fresh_dir("infernix-launcher-service-port-other");
+    int port = 0;
+    const auto second = [&](const fs::path& dir) {
+        LauncherOptions options;
+        options.data_dir         = dir;
+        options.host             = "127.0.0.1";
+        options.port             = port;
+        options.serve_executable = dir / "no-infernix-serve";
+        options.open_browser     = false;
+        options.version          = "test";
+        Launcher launcher(options);
+        std::string error;
+        const bool bound = launcher.bind(error);
+        launcher.stop();
+        return bound;
+    };
+    Service first(data, Json::object());
+    port = first.port();
+    check(!second(other), "IC-D298: a second launcher does not share the port");
+    auto kept = first.client(); // a connection still open while the launcher stops, as at an update's restart
+    kept.set_keep_alive(true);
+    check(static_cast<bool>(kept.Get("/health")), "answered");
+    first.stop();
+    check(second(other), "...and takes it at once when the first has stopped");
+}
+
+// IC-D293: a stop waits for no client that sends its request in drips or does not read its answer.
+void test_a_stop_waits_for_no_client() {
+    const fs::path data = fresh_dir("infernix-launcher-service-stop");
+    for (const bool reading : {false, true}) {
+        StandIn server;
+        Service service(data, Json::object());
+        const std::string host = "Host: 127.0.0.1:" + std::to_string(service.port()) + "\r\n";
+        if (reading) { check(attach(service, server), "attached"); }
+        Wire wire("127.0.0.1", service.port(), 4096);
+        if (reading) {
+            const std::string body = R"({"model":"outside-model","stream":true,"big":true,"messages":[]})";
+            wire.send_text("POST /v1/chat/completions HTTP/1.1\r\n" + host + "Content-Type: application/json\r\n" +
+                           "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body); // and never read
+        } else {
+            wire.send_text("POST /v1/chat/completions HTTP/1.1\r\n" + host +
+                           "Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{");
+        }
+        std::this_thread::sleep_for(500ms);
+        std::atomic<bool> stopped{false};
+        const auto began = std::chrono::steady_clock::now();
+        std::thread stopper([&] {
+            service.stop();
+            stopped = true;
+        });
+        const bool in_time = wait_until([&] { return stopped.load(); }, 10s);
+        check(in_time, std::string("IC-D293: a stop does not wait for a client that ") +
+                           (reading ? "does not read its answer" : "has sent half its request"));
+        wire.close(); // the old code ends here instead of after its ten minutes
+        stopper.join();
+        check(std::chrono::steady_clock::now() - began >= 1s || !in_time, "it gave the connection its grace first");
+    }
+}
+
+// IC-D197: a listen address this computer does not have keeps the launcher neither from starting nor from being
+// reached, and is added once the computer has it.
+void test_a_missing_address_is_served_on_loopback() {
+    {
+        // A documentation address (RFC 5737), which no computer has.
+        const fs::path data = fresh_dir("infernix-launcher-service-no-address");
+        Service service(data, Json::object(), {}, [](LauncherOptions& options) { options.host = "192.0.2.1"; });
+        const Json state = service.get("/launcher/api/state").body;
+        check(state["listen"]["address_missing"] == true && state["listen"]["host"] == "192.0.2.1" &&
+                  state["restart_required"] == false,
+              "IC-D197: the launcher serves on 127.0.0.1 and says that the address is missing");
+        check(state["endpoints"]["anthropic"] == "http://127.0.0.1:" + std::to_string(service.port()),
+              "...and gives the address that works");
+        const Json events = service.get("/launcher/api/eventlog").body;
+        check(events.dump().find("no address 192.0.2.1") != std::string::npos, "...in the log too");
+    }
+    const fs::path data = fresh_dir("infernix-launcher-service-late-address");
+    const auto here     = std::make_shared<std::atomic<bool>>(false);
+    Service service(data, Json::object(), {}, [&](LauncherOptions& options) {
+        options.host              = "127.0.0.2"; // every computer has it; the test says when
+        options.address_available = [here](const std::string&) { return here->load(); };
+        options.address_retry     = 50ms;
+    });
+    const auto reaches = [&](const char* address) {
+        Wire wire(address, service.port());
+        if (!wire.connected()) { return false; }
+        wire.send_text("GET /health HTTP/1.1\r\nHost: " + std::string(address) + "\r\n\r\n");
+        return wire.status() == 200;
+    };
+    std::this_thread::sleep_for(200ms);
+    check(!reaches("127.0.0.2") && reaches("127.0.0.1"), "until the address is there, only loopback");
+    *here = true;
+    check(wait_until([&] { return reaches("127.0.0.2"); }), "IC-D197: the address is tried again and served");
+    check(reaches("127.0.0.1") && service.get("/launcher/api/state").body["listen"]["address_missing"] == false,
+          "...beside 127.0.0.1, and the page is told");
+    {
+        // What runs on the added address ends with the launcher too, a half-sent request included.
+        Wire wire("127.0.0.2", service.port());
+        wire.send_text("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.2\r\nContent-Length: 1000\r\n\r\n{");
+        std::this_thread::sleep_for(300ms);
+        const auto began = std::chrono::steady_clock::now();
+        service.stop();
+        check(std::chrono::steady_clock::now() - began < 10s, "the stop does not wait for it");
+    }
+}
+
+// IC-D198: the launcher listening on a LAN address alone, with remote management off, answers the computer it runs on;
+// no other page reaches it by that address either (IC-D299: over plain HTTP to such an address a browser sends no
+// Sec-Fetch-Site). Listening beyond loopback makes Windows ask about the firewall, so it runs only on request:
+// INFERNIX_TEST_LAN=1.
+void test_the_lan_address_is_this_computer() {
+    const char* const wanted = std::getenv("INFERNIX_TEST_LAN");
+    if (wanted == nullptr || std::string_view(wanted) != "1") {
+        std::cout << "skipped: the LAN address (set INFERNIX_TEST_LAN=1)\n";
+        return;
+    }
+    std::string address;
+    {
+        char name[256] = {};
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        addrinfo* found = nullptr;
+        if (gethostname(name, sizeof(name) - 1) == 0 && getaddrinfo(name, nullptr, &hints, &found) == 0) {
+            for (const addrinfo* at = found; at != nullptr && address.empty(); at = at->ai_next) {
+                char text[64] = {};
+                inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in*>(at->ai_addr)->sin_addr, text, sizeof(text));
+                if (!std::string_view(text).starts_with("127.")) { address = text; }
+            }
+            freeaddrinfo(found);
+        }
+    }
+    if (address.empty()) {
+        std::cout << "skipped: this computer has no address beyond loopback\n";
+        return;
+    }
+    const fs::path data = fresh_dir("infernix-launcher-service-lan");
+    LauncherOptions options;
+    options.data_dir         = data;
+    options.host             = address;
+    options.port             = free_port();
+    options.serve_executable = data / "no-infernix-serve";
+    options.open_browser     = false;
+    options.version          = "test";
+    Launcher launcher(options);
+    std::string error;
+    check(launcher.bind(error), "the LAN address is bound: " + error);
+    std::thread thread([&] { (void)launcher.serve(); });
+    httplib::Client http(address, *options.port);
+    check(wait_until([&] { return static_cast<bool>(http.Get("/health")); }), "it answers");
+    const auto state = http.Get("/launcher/api/state");
+    check(state && state->status == 200, "IC-D198: this computer manages the launcher by its own LAN address");
+    const auto folder = http.Get("/launcher/api/fs?path=.");
+    check(folder && folder->status == 404, "IC-D299: an image of another page opens no folder there");
+    for (const char* origin : {"http://evil.example", "null"}) {
+        const auto posted = http.Post("/launcher/api/fs", {{"Origin", origin}}, "{}", "text/plain");
+        check(posted && posted->status == 403, "IC-D299: nor does its POST");
+    }
+    launcher.stop();
+    thread.join();
+}
+
+// IC-D281: a server hung in the first step after an idle time still reports no request. The launcher counts the ones it
+// waits for itself, and restarts it; a causal score, which counts nothing until it answers, is not taken for a hang.
+void test_a_server_silent_about_a_request_is_restarted() {
+    const fs::path fake = g_self.parent_path() / (std::string("infernix_launcher_fake_serve") + g_self.extension().string());
+    const fs::path data = fresh_dir("infernix-launcher-service-silent");
+    Service service(data, {{"stall_timeout_s", 2}, {"restart_on_failure", false}}, fake);
+    const std::string base = service.model();
+    check(service.post(base + "/load", Json::object()).status == 200, "the load is asked for");
+    const auto instance = [&] { return service.get("/launcher/api/instance").body; };
+    check(wait_until([&] { return instance().value("state", "") == "ready"; }), "the stand-in serves");
+    const int port = instance().value("port", 0);
+    {
+        httplib::Client direct("127.0.0.1", port);
+        const auto silent = direct.Post("/fake/silent", "", "application/json");
+        check(silent && silent->status == 200, "the stand-in falls silent");
+    }
+    const auto ask = [&](const char* path) {
+        return std::thread([&service, path] {
+            auto http = service.client();
+            (void)http.Post(path, kChat, "application/json");
+        });
+    };
+    const auto stalled = [&] {
+        return service.get("/launcher/api/eventlog").body.dump().find("stopped making progress") != std::string::npos;
+    };
+    std::thread score = ask("/v1/score");
+    check(!wait_until(stalled, 6s), "a long causal score is not a hang");
+    std::thread chat = ask("/v1/chat/completions");
+    check(wait_until(stalled, 15s), "IC-D281: a request the server keeps silent about ends it");
+    service.post("/launcher/api/unload", Json::object());
+    score.join();
+    chat.join();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1095,6 +1494,15 @@ int main(int argc, char** argv) {
         {"public routes", test_public_routes_follow_the_server},
         {"refused load", test_a_refused_load_is_reported},
         {"waiting attach", test_unload_ends_a_waiting_attach},
+        {"forwarded", test_a_forwarded_request_is_another_computers},
+        {"key before body", test_the_key_is_checked_before_the_body},
+        {"other pages and v1", test_other_pages_use_no_model_without_a_key},
+        {"log folder", test_the_log_folder_is_a_folder},
+        {"one port", test_the_port_is_the_launchers_own},
+        {"stop", test_a_stop_waits_for_no_client},
+        {"missing address", test_a_missing_address_is_served_on_loopback},
+        {"LAN address", test_the_lan_address_is_this_computer},
+        {"silent server", test_a_server_silent_about_a_request_is_restarted},
     };
     for (const auto& [name, test] : tests) {
         try {

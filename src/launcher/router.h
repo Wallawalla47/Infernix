@@ -6,6 +6,7 @@
 // requests finish (or are cancelled after the drain timeout), and the next model is loaded. A
 // request for the model already loaded with nothing queued is admitted at once.
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -80,7 +81,15 @@ public:
         Lease(Router& router, int port, std::uint32_t instance) : router_(router), port_(port), instance_(instance) {}
         Lease(const Lease&)            = delete;
         Lease& operator=(const Lease&) = delete;
-        ~Lease() { router_.release(instance_); }
+        ~Lease() {
+            server_done();
+            router_.release(instance_);
+        }
+        // The server owes this request nothing more (its answer is whole, or never to be waited for): a client that
+        // is still reading it does not make the server look busy.
+        void server_done() {
+            if (!done_.exchange(true)) { router_.server_done(instance_); }
+        }
         [[nodiscard]] int port() const noexcept { return port_; }
         [[nodiscard]] std::uint32_t instance() const noexcept { return instance_; }
 
@@ -88,6 +97,7 @@ public:
         Router& router_;
         int port_;
         std::uint32_t instance_;
+        std::atomic<bool> done_{false};
     };
 
     struct Refusal {
@@ -148,6 +158,8 @@ public:
     void instance_ended(std::uint32_t instance);
 
     [[nodiscard]] int in_flight() const;
+    // Of those, the requests whose answer the server still owes (Lease::server_done).
+    [[nodiscard]] int awaiting_server() const;
     [[nodiscard]] int waiting() const;
     // The next model to load, the one loading now included: what an attach or a deletion must not come beside.
     [[nodiscard]] std::optional<std::string> pending_model() const;
@@ -182,6 +194,7 @@ private:
 
     // A lease of server instance `instance` ended; counts only toward that instance.
     void release(std::uint32_t instance);
+    void server_done(std::uint32_t instance);
     // A lease on the ready instance (mutex_ held), and that instance's running leases: a lease still held on a stopped
     // instance (a forced switch) must not keep the next one from draining, switching or unloading.
     std::shared_ptr<Lease> grant_locked();
@@ -212,6 +225,7 @@ private:
     bool load_cancelled_         = false; // set while loading_key_ is: the load should end
     bool unload_during_load_     = false; // an unload was asked for since the load in progress began
     std::map<std::uint32_t, int> leases_; // running requests per server instance
+    std::map<std::uint32_t, int> awaiting_; // of those, the ones the server has not finished answering
     bool unload_requested_       = false;
     bool stopping_               = false;
     // When the front epoch drain_epoch_ began draining the running requests: a drain belongs to its epoch, so an

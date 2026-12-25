@@ -29,19 +29,6 @@ bool has_ngram_generation(const NgramArchiveStats& stats) noexcept {
     return stats.enabled && stats.bound && stats.published && stats.generation != 0;
 }
 
-#if defined(__linux__) || defined(_WIN32)
-constexpr int kKeepAliveIdleSeconds                = 10;
-constexpr int kKeepAliveIntervalSeconds            = 3;
-constexpr int kKeepAliveProbeCount                 = 3;
-constexpr unsigned int kTcpUserTimeoutMilliseconds = 15000;
-
-template <class T>
-void set_socket_option(socket_t socket, int level, int option, const T& value) noexcept {
-    (void)::setsockopt(socket, level, option, reinterpret_cast<const char*>(&value),
-                       static_cast<int>(sizeof(value)));
-}
-#endif
-
 } // namespace
 
 void set_ngram_generation_header(httplib::Response& response, const NgramArchiveStats& stats) {
@@ -227,43 +214,6 @@ bool SseTransport::poll(Clock::time_point now) {
     if (!sink_.write(heartbeat.data(), heartbeat.size())) { return mark_cancelled(); }
     last_write_ = now;
     return false;
-}
-
-// The listener's port is its own: no second server binds beside it (candidates SR-09). cpp-httplib's
-// default options would allow that (SO_REUSEPORT on Linux; SO_REUSEADDR on Windows, where any socket
-// may then bind an address in use), and the kernel would split or misroute the connections: an old
-// build answering a timed A/B, or every local client reaching another program.
-void configure_http_server_socket(socket_t socket) noexcept {
-#if defined(__linux__)
-    const int enabled = 1;
-    // SO_REUSEADDR alone binds over the TIME_WAIT remnants of an earlier server's connections,
-    // as servers that set just SO_REUSEADDR (llama.cpp, vLLM, uvicorn) do (upstream #341), but
-    // never beside a listener. SO_REUSEPORT would let a second listener share the port.
-    set_socket_option(socket, SOL_SOCKET, SO_REUSEADDR, enabled);
-    set_socket_option(socket, SOL_SOCKET, SO_KEEPALIVE, enabled);
-    set_socket_option(socket, IPPROTO_TCP, TCP_KEEPIDLE, kKeepAliveIdleSeconds);
-    set_socket_option(socket, IPPROTO_TCP, TCP_KEEPINTVL, kKeepAliveIntervalSeconds);
-    set_socket_option(socket, IPPROTO_TCP, TCP_KEEPCNT, kKeepAliveProbeCount);
-    set_socket_option(socket, IPPROTO_TCP, TCP_USER_TIMEOUT, kTcpUserTimeoutMilliseconds);
-#elif defined(_WIN32)
-    // Only SO_EXCLUSIVEADDRUSE refuses a bind beside another listener on Windows, including a
-    // wildcard bind beside another program's 127.0.0.1 listener (Strata #4255: local clients then
-    // reached that program while the server reported ready). The same liveness as on Linux:
-    // keepalive probes find a silently dead peer, and TCP_MAXRTMS (Windows' TCP_USER_TIMEOUT)
-    // bounds how long unacknowledged stream writes are retried, so the SSE liveness gate sees a
-    // failed write instead of the retransmission window.
-    const DWORD enabled = 1;
-    set_socket_option(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, enabled);
-    set_socket_option(socket, SOL_SOCKET, SO_KEEPALIVE, enabled);
-    set_socket_option(socket, IPPROTO_TCP, TCP_KEEPIDLE, static_cast<DWORD>(kKeepAliveIdleSeconds));
-    set_socket_option(socket, IPPROTO_TCP, TCP_KEEPINTVL,
-                      static_cast<DWORD>(kKeepAliveIntervalSeconds));
-    set_socket_option(socket, IPPROTO_TCP, TCP_KEEPCNT, static_cast<DWORD>(kKeepAliveProbeCount));
-    set_socket_option(socket, IPPROTO_TCP, TCP_MAXRTMS,
-                      static_cast<DWORD>(kTcpUserTimeoutMilliseconds));
-#else
-    httplib::set_socket_opt(socket, SOL_SOCKET, SO_REUSEADDR, 1);
-#endif
 }
 
 int probe_bind_error(const std::string& host, int port) {

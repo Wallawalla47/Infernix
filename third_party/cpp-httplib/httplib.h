@@ -2228,6 +2228,15 @@ public:
 
   Server &set_payload_max_length(size_t length);
 
+  // Infernix local change (third_party/cpp-httplib/LOCAL_CHANGES.md): a stop
+  // does not wait for a client that does not read its answer or sends its body
+  // in drips. end_connections() waits up to `grace` for the open connections to
+  // end by themselves and then shuts down those left, so their workers return.
+  // With a stop grace set, the listening thread does that itself once it stops
+  // accepting.
+  void end_connections(std::chrono::milliseconds grace) noexcept;
+  Server &set_stop_grace(std::chrono::milliseconds grace);
+
   Server &set_static_file_compression(bool on);
   Server &set_static_file_compression_min_length(size_t length);
   Server &set_static_file_compression_max_length(size_t length);
@@ -2312,6 +2321,10 @@ protected:
       CPPHTTPLIB_WEBSOCKET_PING_INTERVAL_SECOND;
   int websocket_max_missed_pongs_ = CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS;
 
+  // Infernix local change: protected (upstream: private), so a second listener
+  // of a derived server can serve its connections as this one serves its own.
+  virtual bool process_and_close_socket(socket_t sock);
+
 private:
   using Handlers =
       std::vector<std::pair<std::unique_ptr<detail::MatcherBase>, Handler>>;
@@ -2391,8 +2404,6 @@ private:
                          FormDataHeader multipart_header,
                          ContentReceiver multipart_receiver) const;
 
-  virtual bool process_and_close_socket(socket_t sock);
-
   void output_log(const Request &req, const Response &res) const;
   void output_pre_compression_log(const Request &req,
                                   const Response &res) const;
@@ -2457,6 +2468,13 @@ private:
   Headers default_headers_;
   std::function<ssize_t(Stream &, Headers &)> header_writer_ =
       detail::write_headers;
+
+  // Infernix local change: the accepted connections whose sockets are open, for
+  // end_connections().
+  std::mutex connections_mutex_;
+  std::condition_variable connections_ended_;
+  std::set<socket_t> connections_;
+  std::chrono::milliseconds stop_grace_{0};
 };
 
 class Result {
@@ -13771,6 +13789,8 @@ inline bool Server::listen_internal() {
       }
     }
 
+    // Infernix local change: see set_stop_grace().
+    if (stop_grace_.count() > 0) { end_connections(stop_grace_); }
     task_queue->shutdown();
     queue_shut = true;
   }
@@ -14492,6 +14512,11 @@ inline bool Server::process_and_close_socket(socket_t sock) {
 
   bool websocket_upgraded = false;
   auto ret = serve_guarded([&]() {
+    // Infernix local change: known to end_connections() while it is served.
+    {
+      std::lock_guard<std::mutex> guard(connections_mutex_);
+      connections_.insert(sock);
+    }
     return detail::process_server_socket(
         svr_sock_, sock, keep_alive_max_count_,
         keep_alive_timeout_sec_ + keep_alive_timeout_buffer_sec_,
@@ -14505,8 +14530,39 @@ inline bool Server::process_and_close_socket(socket_t sock) {
         });
   });
 
-  detail::drain_and_close_socket(sock);
+  // Forgotten before it is closed: the descriptor may be handed out again. One
+  // that is not listed any more was closed by end_connections().
+  bool open = false;
+  {
+    std::lock_guard<std::mutex> guard(connections_mutex_);
+    open = connections_.erase(sock) != 0;
+  }
+  connections_ended_.notify_all();
+  if (open) { detail::drain_and_close_socket(sock); }
   return ret;
+}
+
+// Infernix local change.
+inline void Server::end_connections(std::chrono::milliseconds grace) noexcept {
+  std::unique_lock<std::mutex> lock(connections_mutex_);
+  connections_ended_.wait_for(lock, grace,
+                              [this] { return connections_.empty(); });
+#ifdef _WIN32
+  // Winsock's shutdown() wakes no wait (WSAPoll, recv, send); closing does.
+  for (auto sock : connections_) {
+    detail::close_socket(sock);
+  }
+  connections_.clear();
+#else
+  for (auto sock : connections_) {
+    detail::shutdown_socket(sock);
+  }
+#endif
+}
+
+inline Server &Server::set_stop_grace(std::chrono::milliseconds grace) {
+  stop_grace_ = grace;
+  return *this;
 }
 
 inline void Server::output_log(const Request &req, const Response &res) const {

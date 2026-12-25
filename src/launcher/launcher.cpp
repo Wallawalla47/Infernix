@@ -10,6 +10,7 @@
 #include "launcher/process.h"
 #include "launcher/proxy.h"
 #include "launcher/route_support.h"
+#include "serve/listener_socket.h"
 
 #include <algorithm>
 #include <cctype>
@@ -63,6 +64,23 @@ void write_console(const std::vector<std::string>& lines) {
 }
 
 constexpr const char* kServeLogDir    = "serve-logs";
+
+// The largest body of a management request; a chat, with its images, may have kMaxRequestBytes.
+constexpr std::size_t kMaxManagementBytes = 1ull << 20;
+// How long a stop leaves the open connections to end by themselves before it shuts them down.
+constexpr auto kStopGrace = std::chrono::seconds(2);
+
+bool forwarded(const httplib::Request& request) {
+    return std::any_of(std::begin(kForwardingHeaders), std::end(kForwardingHeaders),
+                       [&](const char* header) { return request.has_header(header); });
+}
+
+bool address_of_this_computer(const std::string& host) {
+    httplib::Server probe;
+    const bool bound = probe.bind_to_any_port(host) > 0;
+    probe.stop();
+    return bound;
+}
 
 // The largest request body the launcher takes; infernix-serve holds what is forwarded to its own --max-request-mib.
 constexpr std::size_t kMaxRequestBytes = 512ull << 20;
@@ -192,7 +210,7 @@ Launcher::Launcher(LauncherOptions options)
                 char head[48];
                 std::snprintf(head, sizeof(head), "%s  %-5s  serve | ", local_clock(record.t).c_str(),
                               record.level.c_str());
-                print_console(head + record.text);
+                print_console(one_line(head + record.text));
             }
         }
         std::lock_guard lock(pending_logs_mutex_);
@@ -222,7 +240,8 @@ Launcher::Launcher(LauncherOptions options)
                    .watchdog = [this] {
                        const Settings settings = store_.settings();
                        return WatchdogConfig{settings.watchdog, settings.hang_timeout_s, settings.stall_timeout_s,
-                                             router_ && router_->in_flight() > 0};
+                                             router_ && router_->in_flight() > 0,
+                                             router_ ? router_->awaiting_server() : 0};
                    },
                    .notice = [this](const std::string& message) { event("warn", "watchdog", message); },
                    .attached_card =
@@ -350,12 +369,41 @@ bool Launcher::bind(std::string& error) {
     bound_port_             = options_.port.value_or(settings.port);
     applied_cors_           = settings.cors;
     applied_remote_admin_   = settings.allow_remote_admin;
-    if (!server_.bind_to_port(bound_host_, bound_port_)) {
-        error = "cannot listen on " + bound_host_ + ":" + std::to_string(bound_port_) +
+    server_.set_socket_options(serve::configure_http_server_socket);
+    // An address this computer does not have (a router gave it another one, the network is not up yet, a typing error)
+    // does not keep the launcher from starting: it listens on 127.0.0.1, and the page where the address is set works.
+    const bool missing = !(options_.address_available ? options_.address_available(bound_host_)
+                                                      : address_of_this_computer(bound_host_));
+    const std::string host = missing ? "127.0.0.1" : bound_host_;
+    if (!server_.bind_to_port(host, bound_port_)) {
+        error = "cannot listen on " + host + ":" + std::to_string(bound_port_) +
                 " (another program, such as LM Studio, may use it; choose another with --port)";
         return false;
     }
+    address_missing_ = missing;
     return true;
+}
+
+void Launcher::watch_address() {
+    bool reported = false;
+    std::unique_lock lock(address_mutex_);
+    while (!address_cv_.wait_for(lock, options_.address_retry, [this] { return stopping_.load(); })) {
+        const bool here = options_.address_available ? options_.address_available(bound_host_)
+                                                     : address_of_this_computer(bound_host_);
+        if (!here) { continue; }
+        if (server_.add_address(bound_host_, bound_port_, serve::configure_http_server_socket)) {
+            address_missing_ = false;
+            event("info", "launcher", "listening on " + bound_host_ + ":" + std::to_string(bound_port_) + " as well now");
+            publish("hello", state_json());
+            return;
+        }
+        if (!reported) {
+            reported = true;
+            event("warn", "launcher",
+                  "cannot listen on " + bound_host_ + ":" + std::to_string(bound_port_) +
+                      " (another program may use it); trying again");
+        }
+    }
 }
 
 bool Launcher::restart_needed(const Settings& desired) const {
@@ -367,15 +415,24 @@ bool Launcher::restart_needed(const Settings& desired) const {
 std::string Launcher::event_log_file() const { return path_utf8(event_log_.events_file()); }
 
 std::string Launcher::ui_url() const {
-    const std::string host = bound_host_ == "0.0.0.0" || bound_host_ == "::" || bound_host_.empty() ? "127.0.0.1" : bound_host_;
+    const std::string host = address_missing_ || bound_host_ == "0.0.0.0" || bound_host_ == "::" || bound_host_.empty()
+                                 ? "127.0.0.1"
+                                 : bound_host_;
     return "http://" + (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" + std::to_string(bound_port_);
 }
 
 bool Launcher::serve() {
     const Settings settings = store_.settings();
     event("info", "launcher",
-          "infernix-launcher " + options_.version + " started on " + bound_host_ + ":" + std::to_string(bound_port_) +
-              " (settings " + path_utf8(store_.memory_file()) + ")");
+          "infernix-launcher " + options_.version + " started on " + (address_missing_ ? "127.0.0.1" : bound_host_) +
+              ":" + std::to_string(bound_port_) + " (settings " + path_utf8(store_.memory_file()) + ")");
+    if (address_missing_) {
+        event("warn", "launcher",
+              "this computer has no address " + bound_host_ + ": listening on 127.0.0.1 only, and on " + bound_host_ +
+                  " as well once it has it");
+        std::lock_guard lock(address_mutex_);
+        if (!stopping_) { address_watch_ = std::thread([this] { watch_address(); }); }
+    }
     if (!is_loopback(bound_host_) && settings.api_keys.empty()) {
         event("warn", "launcher",
               settings.allow_remote_admin
@@ -418,11 +475,21 @@ void Launcher::stop() {
     store_.update_settings([](Settings&) {});
     events_.close_all();
     model_events_.close_all();
+    {
+        std::lock_guard lock(address_mutex_); // the watch sees stopping_, or has added the address
+    }
+    address_cv_.notify_all();
+    if (address_watch_.joinable()) { address_watch_.join(); }
     server_.stop();
+    server_.stop_added();
     // A model still loading is abandoned (and stopped by the router's thread) instead of awaited.
     if (supervisor_) { supervisor_->shutdown(); }
     if (router_) { router_->shutdown(); }
     if (supervisor_) { supervisor_->stop(std::chrono::seconds(store_.settings().stop_timeout_s)); }
+    // Nothing more comes for the clients now. A connection still open is one whose client does not read its answer or
+    // sends its request in drips; the listener's workers, and an update that waits for this process, do not wait for it.
+    server_.end_connections(kStopGrace);
+    server_.join_added();
     if (downloads_) { downloads_->shutdown(); }
     if (model_updates_) { model_updates_->shutdown(); }
     if (infernix_update_) { infernix_update_->shutdown(); }
@@ -548,7 +615,7 @@ Json Launcher::state_json() const {
             {"memory_file", path_utf8(store_.memory_file())},
             {"logs", log_paths_json()},
             {"endpoints", {{"openai", base + "/v1"}, {"anthropic", base}}},
-            {"listen", {{"host", bound_host_}, {"port", bound_port_}}},
+            {"listen", {{"host", bound_host_}, {"port", bound_port_}, {"address_missing", address_missing_.load()}}},
             {"restart_required", restart_required_.load()},
             {"settings", settings_to_json(settings)},
             {"instance", instance_json()},
@@ -1963,12 +2030,13 @@ bool Launcher::admin_allowed(const Request& request, Response& response) {
     const Settings settings           = store_.settings();
     const std::optional<ApiKey> admin = admin_key(request);
     if (!page_checks(request, &response, admin.has_value())) { return false; }
-    if (is_loopback(request.remote_addr)) { return true; }
+    if (local_request(request)) { return true; }
     if (!remote_admin_open(settings.allow_remote_admin, applied_remote_admin_)) {
         send_error(response, 403, "forbidden",
                    settings.allow_remote_admin
                        ? "remote management was turned on after the launcher started: restart the launcher to open it"
-                       : "the launcher's management API answers this computer only (Settings, Server)");
+                       : std::string("the launcher's management API answers this computer only (Settings, Server)") +
+                             (forwarded(request) ? "; a request that a proxy forwards counts as another computer's" : ""));
         return false;
     }
     if (settings.api_keys.empty() || admin) { return true; }
@@ -1979,7 +2047,7 @@ bool Launcher::admin_allowed(const Request& request, Response& response) {
 Json Launcher::session_json(const Request& request) {
     const Settings settings           = store_.settings();
     const std::optional<ApiKey> admin = admin_key(request);
-    const bool required = !is_loopback(request.remote_addr) && !settings.api_keys.empty();
+    const bool required = !local_request(request) && !settings.api_keys.empty();
     return {{"required", required},
             {"signed_in", admin.has_value()},
             {"key_name", admin ? Json(admin->name) : Json(nullptr)},
@@ -1997,7 +2065,46 @@ bool Launcher::from_own_page(const Request& request) {
                                         iequals(origin.substr(scheme + 3), request.get_header_value("Host"));
                              }();
     if (!same_origin || !page_checks(request, nullptr, false)) { return false; }
-    return is_loopback(request.remote_addr) || admin_key(request).has_value();
+    return local_request(request) || admin_key(request).has_value();
+}
+
+bool Launcher::local_request(const Request& request) {
+    return from_this_computer(request.remote_addr, request.local_addr, forwarded(request));
+}
+
+httplib::Server::HandlerResponse Launcher::check_before_body(const Request& request, Response& response) {
+    using Result = httplib::Server::HandlerResponse;
+    const bool body_method = request.method == "POST" || request.method == "PUT" || request.method == "PATCH" ||
+                             request.method == "DELETE";
+    if (!body_method && !httplib::detail::has_framed_body(request)) { return Result::Unhandled; }
+    const bool management = request.path.starts_with("/launcher/");
+    // The routes' own checks, made here too for another computer: its body is then not held in memory. The sign-in
+    // route takes the key in its body.
+    if (!local_request(request)) {
+        if (request.path == "/launcher/api/session") {
+            if (!page_checks(request, &response, false)) { return Result::Handled; }
+        } else if (management) {
+            if (!admin_allowed(request, response)) { return Result::Handled; }
+        } else {
+            ApiCall call;
+            if (!client_authorized(request, response, request.path.find("/messages") != std::string::npos, call)) {
+                return Result::Handled;
+            }
+        }
+    }
+    if (management && !request.path.starts_with("/launcher/api/chats/")) {
+        if (httplib::detail::is_chunked_transfer_encoding(request.headers)) {
+            send_error(response, 411, "length_required", "send the request body with a Content-Length");
+            return Result::Handled;
+        }
+        if (request.get_header_value_u64("Content-Length") > kMaxManagementBytes) {
+            send_error(response, 413, "request_too_large",
+                       "the request body exceeds the management API's limit of " +
+                           std::to_string(kMaxManagementBytes >> 20) + " MiB");
+            return Result::Handled;
+        }
+    }
+    return Result::Unhandled;
 }
 
 bool Launcher::client_authorized(const Request& request, Response& response, bool anthropic, ApiCall& call) {
@@ -2011,7 +2118,22 @@ bool Launcher::client_authorized(const Request& request, Response& response, boo
         call.key_name = key->name;
         return true;
     }
-    if (store_.settings().api_keys.empty()) { return true; }
+    if (store_.settings().api_keys.empty()) {
+        // With CORS off, another page cannot read an answer, but its request would still run a model, or switch the
+        // loaded one.
+        if (applied_cors_ || !from_other_page(request.get_header_value("Host"), request.get_header_value("Origin"),
+                                              request.get_header_value("Sec-Fetch-Site"))) {
+            return true;
+        }
+        const std::string refusal = "requests from other web pages need an API key while the launcher's CORS setting "
+                                    "(browser access from other origins) is off";
+        if (anthropic) {
+            anthropic_error(response, 403, "permission_error", refusal);
+        } else {
+            openai_error(response, 403, "invalid_request_error", "forbidden", refusal);
+        }
+        return false;
+    }
     if (anthropic) {
         anthropic_error(response, 401, "authentication_error", "invalid x-api-key");
     } else {
@@ -2041,6 +2163,8 @@ void Launcher::register_routes() {
     // almost every pair of turns). An idle connection holds one of the pool's 512 workers.
     server_.set_keep_alive_timeout(std::chrono::seconds(360));
     server_.set_keep_alive_timeout_buffer(10);
+    server_.set_pre_routing_handler(
+        [this](const Request& request, Response& response) { return check_before_body(request, response); });
     if (settings.cors) {
         // infernix-serve's headers (Authorization named, "*" for the rest of a page's headers) and the launcher's own
         // api-key.
@@ -2091,5 +2215,13 @@ void Launcher::register_routes() {
     }
 }
 
+
+bool Launcher::keeps_prefix_cache() const {
+    if (!supervisor_) { return false; }
+    const InstanceSnapshot snapshot = supervisor_->snapshot();
+    // An attached server is not stopped with the launcher.
+    return !snapshot.attached && snapshot.state != InstanceState::Idle && snapshot.state != InstanceState::Failed &&
+           std::find(snapshot.argv.begin(), snapshot.argv.end(), "--prefix-cache-file") != snapshot.argv.end();
+}
 
 } // namespace infernix::launcher

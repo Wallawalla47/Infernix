@@ -882,7 +882,11 @@ void Supervisor::monitor(std::uint32_t instance, const std::filesystem::path& lo
                     // A stall: requests in the server, yet nothing processed for the stall timeout. An
                     // idle server (nothing running or waiting) never stalls.
                     const Json live         = snapshot.value("live", Json::object());
-                    const auto busy         = json_or<std::uint64_t>(live, "running", 0) + json_or<std::uint64_t>(live, "waiting", 0);
+                    // The launcher's own count too: a server hung in the first step after an idle time has not yet
+                    // published the request it took.
+                    const auto busy         = std::max<std::uint64_t>(
+                        json_or<std::uint64_t>(live, "running", 0) + json_or<std::uint64_t>(live, "waiting", 0),
+                        static_cast<std::uint64_t>(std::max(watch.awaiting, 0)));
                     server_busy             = busy > 0;
                     const auto counter      = progress_counter(snapshot);
                     if (busy == 0 || !counter || !progress || *counter != *progress) {

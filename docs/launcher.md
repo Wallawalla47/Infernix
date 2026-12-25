@@ -38,10 +38,15 @@ The console prints the addresses and the browser opens the web UI:
 | `--ui-dir DIR` | serve the web UI from a folder (web UI development) |
 
 Ctrl+C stops the loaded model in order, so it saves its prefix cache and expert-cache state, pauses
-running downloads and exits. Closing the console window, signing out or shutting Windows down does
-the same, but Windows ends the launcher and the model about 5 seconds after it: a save not finished
-by then leaves the previous prefix-cache file in place (the launcher saves its own settings and usage
-first). Only the launcher's own events and server
+running downloads and exits. Closing the console window, signing out and shutting Windows down do the
+same, and on Linux so does closing the terminal (SIGHUP), unless the launcher was started to outlive it
+(`nohup`). Windows ends the launcher and the model about 5 seconds after a console window is closed: a
+save not finished by then leaves the previous prefix-cache file in place (the launcher saves its own
+settings and usage first). At a sign-out or shutdown the launcher is asked before the server, stops it,
+and while a prefix cache is saved tells Windows why to wait; Windows may still end a program that shows
+no window after about 5 seconds, or offer to shut down anyway. A connection that is still open two
+seconds after the model has stopped (a client that does not read its answer) is closed, so it holds up
+neither the exit nor an update. Only the launcher's own events and server
 errors appear in its console; the web UI shows the server's full log. A console that holds its
 output (a QuickEdit selection) or a slow log folder never holds up the server: the launcher keeps
 reading its output and writes the console and `serve-logs/` from threads of their own. On Windows
@@ -641,7 +646,9 @@ of every page, copies either base URL.
   the answer carries `X-Infernix-Request-Id: <n>`.
 - A request body is sent with `Content-Type: application/json`. One sent as a web form (what `curl -d` sends without that
   header) is read up to 8 KiB; a longer one is answered `415 unsupported_content_type`, as by `infernix-serve`. The
-  launcher takes bodies of up to 512 MiB (`413 request_too_large` beyond).
+  launcher takes bodies of up to 512 MiB (`413 request_too_large` beyond). The management API takes 1 MiB
+  (chats, with their images, 512 MiB) and needs a `Content-Length` (`411 length_required`). From another computer
+  a request without the key it needs is refused before its body is read.
 - Stored Responses (`previous_response_id`, `GET /v1/responses/{id}`) live in the running server and
   end with it: after a switch, earlier response ids are unknown.
 
@@ -655,7 +662,12 @@ any key, `/v1` needs one, as `Authorization: Bearer` or `x-api-key`, except the 
 infernix-serve's `/health` does. The event log and the usage page name the key each request came
 with. Listening on another address than loopback without a key logs a warning.
 
-The web UI and its management API (`/launcher/api`) answer this computer without a key. From
+The web UI and its management API (`/launcher/api`) answer this computer without a key: a request from a
+loopback address or from the address it was sent to (a LAN **Listen address** opened on the computer itself).
+A request that carries `Forwarded`, `X-Forwarded-For`, `X-Real-IP` or `Via` counts as another computer's whatever
+its address, since a proxy or tunnel on this computer forwards anybody's. A forwarder that adds none of these
+headers (a plain TCP port forward, nginx without a `proxy_set_header` line for one) cannot be told from this
+computer: everybody who reaches it manages the launcher without a key. From
 another computer they need **Manage from other computers** on since the launcher started (turning it on takes a restart;
 turning it off closes them at once), and then follow the keys as `/v1`
 does: with no key they are open to every computer that reaches the launcher (listening beyond
@@ -664,6 +676,16 @@ Admin key, which the UI asks for once and keeps as a sign-in cookie (HttpOnly, S
 days; signing out or restarting the launcher ends it). Revoking the last key turns **Manage from other
 computers** off, so that nobody opens the launcher to the network by revoking a lost phone's key. The
 UI's own chat uses the endpoint without a key.
+
+**An Admin key can do everything you can do with the launcher at this computer, including choosing the program it
+runs and where files are written.** Treat it like your Windows password.
+
+With no key, **CORS** decides what web pages may do with `/v1` (and the llama.cpp endpoints). On (the default), pages
+of other sites that you visit can use the models, read the replies and, by naming another model, switch the loaded
+one; a key keeps them out. Off, a request that the browser says comes from another page (`Sec-Fetch-Site`
+`cross-site` or `same-site`, or an `Origin` other than the launcher's) is refused with 403, which also covers browser
+extensions and desktop apps that send an `Origin`; they then need a key. It does not stop a page that renames itself
+to this computer's address (DNS rebinding); a key does.
 
 Other web pages cannot use the management API, whatever the CORS setting. It refuses requests that the
 browser says come from another page (`Sec-Fetch-Site`, which images and links carry too), requests whose
@@ -682,7 +704,9 @@ treat it as a generic OpenAI-compatible server.
 1. On the launcher computer, create an **Admin** key under **Settings → API keys** and keep it
    for sign-in. Creating the first key also means coding tools must start sending a key.
 2. Under **Settings → Launcher server**, set **Listen address** to the computer's LAN IP or
-   `0.0.0.0` (all IPv4 interfaces). Turn on **Manage from other computers** and restart the launcher.
+   `0.0.0.0` (all IPv4 interfaces). When the computer does not have the saved address (the router gave it
+   another one, the network is not up yet, a typing error), the launcher listens on `127.0.0.1`, says so in
+   its log and on the page, and tries the address again every minute. Turn on **Manage from other computers** and restart the launcher.
    Command-line `--host` and `--port` override saved values. Leave management off for API-only access.
 3. From a device on the same network, open the computer's LAN IP and port in a browser,
    for example `http://192.168.1.20:1234`, and sign in with the Admin key. Use the actual IP even
@@ -806,7 +830,7 @@ While a model serves, the launcher watches its `infernix-serve` (**Settings → 
 | a crash | the server exits without being asked (the exit status is named: access violation, out of memory, killed by the system...; on Linux a SIGKILL names both memory-pressure killers, the kernel's (`journalctl -k`) and systemd-oomd (`journalctl -u systemd-oomd`), which leaves no kernel log line) | restarts the model |
 | a missing DLL | Windows cannot start `infernix-serve`: a DLL it needs is missing, from another version, damaged or failed to initialize (status 0xC0000135, 0xC0000139, 0xC000007B or 0xC0000142) | reports it with the release to take the DLLs from (`https://github.com/Wallawalla47/Infernix/releases/latest`; every DLL in its zip belongs beside `infernix-serve.exe`, and the Visual C++ Redistributable supplies the rest) |
 | a lock-up | requests are in the server or waiting on it, and it answers nothing for the lock-up timeout (60 s; at least three checks a second apart) | asks it to stop, ends it after 15 s, restarts the model |
-| a stall | requests are in the server, yet no prompt or output token is processed for the stall timeout (300 s; the progress counters move with every prompt chunk and token, so long prompts do not count) | the same |
+| a stall | requests are in the server, or the launcher still waits for its answer to one (a causal score not counted), yet no prompt or output token is processed for the stall timeout (300 s; the progress counters move with every prompt chunk and token, so long prompts do not count) | the same |
 | a load that does not fit | the server's own sizing error (the KV cache beside the weights, a GPU allocation, pinning RAM), or the computer's free RAM below the RAM floor (2 GiB) for three seconds while it loads (the computer would otherwise page heavily) | ends or reports the load, names the shortfall, and suggests changes |
 | a port in use | `infernix-serve` binds its port exclusively and exits before loading with `cannot bind HOST:PORT` when another program holds it (or Windows reserves it) | with the automatic **Server port**, starts it again on another free port (up to 3 tries, noted in the event log only: another program can take a port in the moment between the launcher picking it and the server binding it); with a fixed port, or after 3 tries, reports it with advice: the automatic port, the program holding the port, Windows' reserved ranges |
 
@@ -874,10 +898,10 @@ can be written.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Host, port | `127.0.0.1`, `1234` | listen address (applies after a restart) |
+| Host, port | `127.0.0.1`, `1234` | listen address (applies after a restart); the port is the launcher's alone, and an address the computer does not have falls back to `127.0.0.1` until it has it |
 | API keys | none | named keys; with any, `/v1` needs one ([API keys](#api-keys-and-remote-access)) |
 | Manage from other computers | off | the web UI from other computers; an Admin key once any key exists (turning it on applies after a restart, turning it off at once) |
-| CORS | on | browser access headers on every answer: any origin, and `infernix-serve`'s request headers (`Authorization` named, which a wildcard does not cover), `api-key` and the rest; an [attached server](#attach-to-a-running-server)'s own are not passed on (applies after a restart) |
+| CORS | on | browser access headers on every answer: any origin, and `infernix-serve`'s request headers (`Authorization` named, which a wildcard does not cover), `api-key` and the rest; an [attached server](#attach-to-a-running-server)'s own are not passed on. With no API key, pages of other sites can then use the models and switch the loaded one; off, they are refused ([API keys](#api-keys-and-remote-access)) (applies after a restart) |
 | llama.cpp endpoints | off | `llama-server`'s router API for llama.cpp providers ([llama.cpp endpoints](#llamacpp-endpoints)) |
 | `infernix-serve` | beside the launcher | the server executable; its `--help` drives the option reference |
 | Server port | automatic | the loopback port of the managed server |
@@ -891,7 +915,7 @@ can be written.
 | Default model, load on start | none, off | the model for unknown names when none is loaded; load it (else the last one) at startup, waiting up to ten minutes for a model whose folder is not there yet (an external or network drive) |
 | Keep each model's prefix cache | off | adds `--prefix-cache-file` in the data folder for every model, except a configuration that names its own file or keeps no cache to save (`--no-prefix-reuse`, `--host-context-mib 0` or `--causal-scoring`) |
 | Download connections, verify | 8, on | parallel connections per file; hash check |
-| Log folder | the launcher's folder | the event log, the request-content log and `serve-logs/` (the logs apply at once; `serve-logs/` from the next load) |
+| Log folder | the launcher's folder | the event log, the request-content log and `serve-logs/`; a folder, or a path where one can be made (the logs apply at once; `serve-logs/` from the next load) |
 | Record request and response contents | off | `infernix-launcher-requests.jsonl` ([Event log](#event-log)) |
 | Watchdog, restart automatically | on, on | [Watchdog](#watchdog) |
 | Lock-up timeout, stall timeout | 60 s, 300 s | no answer; no progress with requests running (0: no stall check) |

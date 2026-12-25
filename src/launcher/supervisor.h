@@ -95,6 +95,7 @@ struct WatchdogConfig {
     int hang_timeout_s  = 60;
     int stall_timeout_s = 300; // 0: off
     bool busy           = false; // requests are on their way to the server (the launcher's view)
+    int awaiting        = 0;     // of those, the ones whose answer the server still owes
 };
 
 // "access violation (0xC0000005)", "killed by SIGSEGV": what an exit status means, for a server that

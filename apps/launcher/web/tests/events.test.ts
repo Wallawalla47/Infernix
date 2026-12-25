@@ -103,7 +103,7 @@ export async function run(): Promise<string[]> {
     memory_file: "",
     logs: {},
     endpoints: { openai: "", anthropic: "" },
-    listen: { host: "127.0.0.1", port: 1 },
+    listen: { host: "127.0.0.1", port: 1, address_missing: false },
     restart_required: false,
     settings: {},
     instance: { state: "idle", model_key: null },

@@ -20,6 +20,7 @@
 #include "launcher/process.h"
 #include "launcher/proxy.h"
 #include "launcher/router.h"
+#include "serve/session_end.h"
 #include "launcher/routing.h"
 #include "launcher/serve_help.h"
 #include "launcher/sha256.h"
@@ -288,6 +289,96 @@ void test_http_access() {
     check(!page_refusal("127.0.0.1:8000", "http://localhost:5173", "same-origin", false) &&
               page_refusal("127.0.0.1:8000", "http://evil.example", "same-origin", false).has_value(),
           "the web UI's development server on this computer is allowed, one elsewhere is not");
+}
+
+// IC-D198, D303: who counts as this computer. A computer that calls its own LAN address has that address as its source;
+// what a proxy on this computer forwards comes from anywhere.
+void test_who_is_this_computer() {
+    check(from_this_computer("127.0.0.1", "127.0.0.1", false) && from_this_computer("::1", "::1", false),
+          "a loopback peer is this computer");
+    check(from_this_computer("192.168.1.20", "192.168.1.20", false),
+          "IC-D198: a peer with the address it called is this computer, calling its own LAN address");
+    check(!from_this_computer("192.168.1.30", "192.168.1.20", false), "another computer of the network is not");
+    check(!from_this_computer("", "", false), "two unknown addresses are not one");
+    check(!from_this_computer("127.0.0.1", "127.0.0.1", true) && !from_this_computer("192.168.1.20", "192.168.1.20", true),
+          "IC-D303: a forwarded request is another computer's, by either address");
+    // The half of page_refusal that /v1 uses with CORS off (IC-D305).
+    check(from_other_page("127.0.0.1:1234", "", "cross-site") && from_other_page("127.0.0.1:1234", "", "same-site") &&
+              from_other_page("127.0.0.1:1234", "http://evil.example", "") && from_other_page("127.0.0.1:1234", "null", ""),
+          "another page is one by its Sec-Fetch-Site or its Origin");
+    check(!from_other_page("192.168.1.20:1234", "http://192.168.1.20:1234", "") &&
+              !from_other_page("127.0.0.1:1234", "http://localhost:5173", "same-origin") &&
+              !from_other_page("127.0.0.1:1234", "", "none") && !from_other_page("127.0.0.1:1234", "", ""),
+          "the server's own page, the development server, a typed address and a program are none");
+    check(!page_refusal("192.168.1.20:1234", "http://192.168.1.20:1234", "", false) &&
+              page_refusal("192.168.1.20:1234", "http://evil.example", "", false).has_value(),
+          "IC-D299 by the LAN address: another page's POST names its Origin and is refused");
+}
+
+// IC-D318: what a request or a server's output holds cannot command the terminal the line is printed on.
+void test_one_line() {
+    const std::string nul("a\x00z", 3);
+    check(one_line("a\x1b[2Jb\r\nc\td\x7f" "e") == "a [2Jb  c d e" && one_line(nul) == "a z",
+          "IC-D318: C0 and DEL are spaces");
+    check(one_line("a\xc2\x9b" "31m \xc3\xa9 \xc2\xa9") == "a 31m \xc3\xa9 \xc2\xa9",
+          "IC-D318: C1 too (U+009B starts a sequence), and other letters stay");
+    EventRecord record;
+    record.level    = "warn";
+    record.category = "api";
+    record.message  = "GET /v1/models/\x1b[2J";
+    check(format_event_line(record).find('\x1b') == std::string::npos, "IC-D318: no event line carries an escape");
+}
+
+// IC-D196: the window a sign-out or a shutdown is told to, driven by the messages Windows sends (no session ends).
+void test_session_end_window() {
+#ifdef _WIN32
+    using infernix::serve::SessionEndWindow;
+    std::atomic<int> stops{0};
+    std::atomic<bool> saving{false};
+    const auto reason = [](HWND window) {
+        wchar_t text[256] = {};
+        DWORD length      = 256;
+        return ShutdownBlockReasonQuery(window, text, &length) != FALSE ? std::wstring(text) : std::wstring();
+    };
+    std::wstring while_stopping;
+    HWND window = nullptr;
+    {
+        const SessionEndWindow session(
+            [&] {
+                std::this_thread::sleep_for(100ms);
+                while_stopping = reason(window);
+                ++stops;
+            },
+            [&] { return saving.load(); }, {.title = L"Infernix test"});
+        window = session.window();
+        check(window != nullptr && IsWindowVisible(window) == FALSE, "the window exists and is never shown");
+        // A message-only window would get no broadcast: this one is among the desktop's top-level windows.
+        bool top_level = false;
+        for (HWND other = nullptr; (other = FindWindowExW(nullptr, other, L"InfernixSessionEnd", nullptr)) != nullptr;) {
+            top_level = top_level || other == window;
+        }
+        check(top_level, "the window is a top-level one");
+
+        check(SendMessageW(window, WM_QUERYENDSESSION, 0, 0) == TRUE, "a shutdown is never refused");
+        check(reason(window).empty(), "with nothing to save, Windows is asked for no time");
+        SendMessageW(window, WM_ENDSESSION, FALSE, 0);
+        check(stops == 0, "a cancelled shutdown stops nothing");
+
+        saving = true;
+        check(SendMessageW(window, WM_QUERYENDSESSION, 0, 0) == TRUE, "nor while a cache is saved");
+        check(!reason(window).empty(), "while a prefix cache is to be saved, Windows is told why to wait");
+        SendMessageW(window, WM_ENDSESSION, FALSE, 0);
+        check(reason(window).empty() && stops == 0, "a cancelled shutdown takes the reason back");
+
+        check(SendMessageW(window, WM_QUERYENDSESSION, 0, 0) == TRUE, "");
+        SendMessageW(window, WM_ENDSESSION, TRUE, ENDSESSION_LOGOFF);
+        check(stops == 1, "the stop has run when the message returns: Windows may end the process then");
+        check(!while_stopping.empty() && reason(window).empty(), "the reason holds while it stops, and no longer");
+        SendMessageW(window, WM_ENDSESSION, TRUE, 0);
+        check(stops == 1, "the program is stopped once");
+    }
+    check(IsWindow(window) == FALSE, "the window ends with its owner");
+#endif
 }
 
 void test_records() {
@@ -3787,6 +3878,9 @@ int main(int argc, char** argv) {
     test_json_nesting();
     test_args();
     test_http_access();
+    test_who_is_this_computer();
+    test_one_line();
+    test_session_end_window();
     test_batch_spawn();
     test_batch_environment_is_data();
     test_blob_ids();

@@ -730,6 +730,9 @@ std::function<void(const ProxyOutcome&)> Launcher::exchange_finished(const Reque
 void Launcher::proxy(const Request& request, Response& response, std::shared_ptr<Router::Lease> lease, ApiCall& call,
                      std::function<void(const ProxyOutcome&)> finished) {
     const int port = lease->port();
+    // Causal scoring reports no running request and counts no tokens until it answers: the stall watchdog must not take
+    // a long one for a hung server.
+    if (request.path.ends_with("/score")) { lease->server_done(); }
     if (call.id != 0) { response.set_header("X-Infernix-Request-Id", std::to_string(call.id)); }
     const std::size_t capture = store_.settings().log_bodies ? kBodyCaptureLimit : 0;
     forward_request(request, response, port, std::move(lease), exchange_finished(request, call, std::move(finished)),

@@ -11,6 +11,7 @@
 #include "serve/launcher_handoff.h"
 #include "serve/plan_report.h"
 #include "serve/serve_options.h"
+#include "serve/session_end.h"
 #include "infernix/option_table.h"
 #include "serve/stop_control.h"
 
@@ -165,14 +166,46 @@ BOOL WINAPI handle_console_event(DWORD event) {
 }
 
 void install_stop_handlers() { SetConsoleCtrlHandler(handle_console_event, TRUE); }
+
+// A sign-out or a shutdown stops the server as Ctrl+Break does (this program has loaded user32.dll, so its console
+// handler is not told of them). Windows may end the process as soon as the window's message has returned, so it
+// returns only when main is done: declare this before the server and its Engine, whose end saves the prefix cache.
+class SessionEndStop {
+public:
+    explicit SessionEndStop(bool saves_prefix_cache)
+        : window_(
+              [this] {
+                  if (!StopEvents::dispatch(StopEvent::Terminate)) { return; } // nothing served yet, or any more
+                  std::unique_lock lock(mutex_);
+                  ended_cv_.wait(lock, [this] { return ended_; });
+              },
+              [saves_prefix_cache] { return saves_prefix_cache; }, {.title = L"infernix-serve"}) {}
+    ~SessionEndStop() {
+        {
+            std::lock_guard lock(mutex_);
+            ended_ = true;
+        }
+        ended_cv_.notify_all();
+    } // then window_, once its message has returned
+
+private:
+    std::mutex mutex_;
+    std::condition_variable ended_cv_;
+    bool ended_ = false;
+    infernix::serve::SessionEndWindow window_; // last: destroyed first
+};
 #else
-// SIGINT and SIGTERM are blocked before any other thread starts, so every thread inherits the
-// mask and only this thread receives them, outside signal-handler context.
+// SIGINT, SIGTERM and SIGHUP are blocked before any other thread starts, so every thread inherits the
+// mask and only this thread receives them, outside signal-handler context. A closed terminal (SIGHUP) stops the
+// server as SIGTERM does, unless the server was started to outlive it (nohup): an ignored signal is left alone, as a
+// blocked one would still reach sigwait.
 void install_stop_handlers() {
     sigset_t signals;
     sigemptyset(&signals);
     sigaddset(&signals, SIGINT);
     sigaddset(&signals, SIGTERM);
+    struct sigaction hangup {};
+    if (sigaction(SIGHUP, nullptr, &hangup) != 0 || hangup.sa_handler != SIG_IGN) { sigaddset(&signals, SIGHUP); }
     pthread_sigmask(SIG_BLOCK, &signals, nullptr);
     std::thread([signals] {
         for (;;) {
@@ -343,6 +376,10 @@ int main(int argc, char** argv) {
                  std::_Exit(130);
              }});
     const StopEvents stop_events(stop_control);
+#ifdef _WIN32
+    const SessionEndStop session_end(!options.causal_scoring &&
+                                     !options.context_cache.hybrid.persistent_file.empty());
+#endif
     bool serving = false;
 
     try {

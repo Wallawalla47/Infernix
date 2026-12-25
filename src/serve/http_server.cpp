@@ -622,6 +622,9 @@ void HttpServer::register_routes() {
     // request over a network that dropped for a moment was refused; IC-D295). An idle connection is closed by the
     // keep-alive window above, not by this limit.
     server_.set_read_timeout(static_cast<time_t>(kReadTimeoutSec));
+    // A stop does not wait for a client that no longer reads its answer, or sends its request in drips: a connection
+    // still open two seconds after the listener stopped is shut down.
+    server_.set_stop_grace(std::chrono::seconds(2));
     server_.set_error_handler([this](const httplib::Request& request, httplib::Response& response) {
         const bool cut      = request_body_incomplete(request, response);
         const auto rendered = handle_unrendered_http_error(options_, request, response);

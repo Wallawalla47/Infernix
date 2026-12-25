@@ -228,6 +228,8 @@ if(WIN32)
   target_compile_definitions(infernix_launcher_fake_serve PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(infernix_launcher_fake_serve PRIVATE ws2_32)
 endif()
+# The service test loads the stand-in for its watchdog check.
+add_dependencies(infernix_launcher_service_test infernix_launcher_fake_serve)
 
 infernix_add_test(infernix_stop_control_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_stop_control.cpp"
