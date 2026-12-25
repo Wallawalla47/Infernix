@@ -679,6 +679,7 @@ void Launcher::register_download_routes(const std::string& api) {
                      store_.update_settings([&](Settings& settings) {
                          settings.download_dir = json_or<std::string>(request, "dest_dir", settings.download_dir);
                      });
+                     publish("settings", settings_to_json(store_.settings())); // the next dialog proposes that folder
                      send_json(s, job);
                  }));
     server_.Post(api + R"(/downloads/([0-9a-f]+)/(pause|resume|cancel))", admin([this](const Request& q, Response& s) {
