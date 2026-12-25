@@ -72,6 +72,11 @@ std::vector<std::string> strip_managed_flags(Args& args, const TakesValue& takes
 // windows_quote'd, and quoted whenever it holds one of cmd's metacharacters; those the line's
 // inner quotes leave outside cmd's own quote state are caret-escaped. A batch file doubles % itself.
 [[nodiscard]] std::string batch_command_line(const std::vector<std::string>& argv);
+// cmd's SET command for one variable, as a batch line or a pasted one takes it: set "NAME=VALUE". A quotation mark in
+// either would end cmd's quotes and leave the rest to be read as commands, so such a pair is written with every mark and
+// metacharacter caret-escaped. Throws for a line break, which ends the command whatever is written around it. A batch
+// file doubles % itself.
+[[nodiscard]] std::string cmd_set_command(std::string_view name, std::string_view value);
 // A command line to paste into the host's shell (cmd on Windows, POSIX sh elsewhere): the variables set first, then the
 // program and its arguments quoted for that shell (on Windows with cmd's metacharacters escaped, not only for the
 // program's own argument parsing, so a path holding `&` stays one argument). The launcher itself starts the program

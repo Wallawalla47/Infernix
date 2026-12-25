@@ -43,6 +43,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -178,6 +179,72 @@ void test_batch_spawn() {
     }
     check(spawned && std::filesystem::exists(marker), "a batch file in a folder with ( ) & did not run");
     std::this_thread::sleep_for(200ms); // cmd has closed the file
+    std::error_code ignored;
+    std::filesystem::remove_all(folder, ignored);
+#endif
+}
+
+// IC-D244: an environment value of an exported batch file is data. A quotation mark in it ended cmd's quotes, and what
+// stood after the next & | < > was run as a command. The export's own SET lines and the line shown for pasting are run
+// by cmd here, and the export is read back.
+void test_batch_environment_is_data() {
+    const std::vector<std::string> values = {"a\"&echo hit>pwned.txt&rem \"", "$HOME\"&{;", "x\" | echo hit>pwned.txt", "\"a^b\" 50% (c)",
+                                             "plain R&D <x> a^b"};
+    EnvVars env;
+    for (std::size_t i = 0; i < values.size(); ++i) { env.emplace_back("IC_D244_" + std::to_string(i), values[i]); }
+    env.emplace_back("IC_D244\"&echo>pwned.txt&rem", "1");
+    const std::string script = write_launch_script(ScriptShell::Cmd, "C:\\i\\infernix-serve.exe", "D:\\m.infernix", {}, env, "m");
+
+    const auto read = parse_launch_script(script, ScriptShell::Cmd, {});
+    check(read.size() == 1 && read[0].env == env, "IC-D244: the exported environment reads back as it was set");
+    const auto refused = [](const EnvVars& bad) {
+        try {
+            (void)write_launch_script(ScriptShell::Cmd, "C:\\i\\infernix-serve.exe", "D:\\m.infernix", {}, bad, "m");
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(refused({{"A", "1\necho hit"}}) && refused({{"A\r", "1"}}), "IC-D244: no batch file holds a value with a line break");
+#ifdef _WIN32
+    const std::filesystem::path folder =
+        std::filesystem::temp_directory_path() / ("infernix-d244-" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::remove_all(folder);
+    std::filesystem::create_directories(folder);
+    {
+        std::ofstream bat(folder / "run.bat", std::ios::binary);
+        bat << "@echo off\r\ncd /d \"%~dp0\"\r\nsetlocal\r\n";
+        std::istringstream lines(script);
+        for (std::string line; std::getline(lines, line);) {
+            if (line.starts_with("set ")) { bat << line << '\n'; }
+        }
+        bat << "set IC_D244_>exported.txt\r\nendlocal\r\n";
+        // The line shown for pasting, followed here by a command of its own that shows what was set.
+        const std::string shown = runnable_command_line({{"IC_D244_0", values[0]}}, {"rem"});
+        bat << shown.substr(0, shown.rfind("rem")) << "set IC_D244_0>pasted.txt\r\n";
+        bat << "echo done>done.txt\r\n";
+    }
+    wchar_t system[MAX_PATH] = {};
+    const UINT length        = GetSystemDirectoryW(system, MAX_PATH);
+    const std::filesystem::path cmd = std::filesystem::path(std::wstring(system, length)) / L"cmd.exe";
+    const bool spawned =
+        spawn_detached_command_line(cmd, cmd_batch_command_line(path_utf8(cmd), path_utf8(folder / "run.bat")));
+    const auto limit = std::chrono::steady_clock::now() + 10s;
+    while (spawned && !std::filesystem::exists(folder / "done.txt") && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(20ms);
+    }
+    std::this_thread::sleep_for(200ms); // cmd has closed the files
+    const auto text = [&](const char* name) {
+        std::ifstream in(folder / name, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    check(spawned && std::filesystem::exists(folder / "done.txt"), "IC-D244: the batch file ran");
+    check(!std::filesystem::exists(folder / "pwned.txt"), "IC-D244: a value's text ran as a command");
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const std::string expected = "IC_D244_" + std::to_string(i) + "=" + values[i] + "\r\n";
+        check(text("exported.txt").find(expected) != std::string::npos,
+              ("IC-D244: cmd set the exported value as written: " + values[i]).c_str());
+    }
+    check(text("pasted.txt").find("IC_D244_0=" + values[0]) != std::string::npos,
+          "IC-D244: cmd set the pasted line's value as written");
     std::error_code ignored;
     std::filesystem::remove_all(folder, ignored);
 #endif
@@ -3496,6 +3563,7 @@ int main(int argc, char** argv) {
     test_args();
     test_http_access();
     test_batch_spawn();
+    test_batch_environment_is_data();
     test_blob_ids();
     test_chats();
     test_store_durability();

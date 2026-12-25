@@ -236,24 +236,35 @@ bool cmd_continues(std::string_view line) {
     return false;
 }
 
+// A batch line without the carets cmd takes out: each ^ outside its quotes, which every " toggles, leaves the character
+// after it as it is. `escaped`, when given, says which characters of the result a caret stood before.
+std::string unescape_cmd(std::string_view batch_line, std::vector<bool>* escaped = nullptr) {
+    std::string line;
+    bool quoted = false;
+    for (std::size_t i = 0; i < batch_line.size(); ++i) {
+        const char c = batch_line[i];
+        const bool caret = !quoted && c == '^' && i + 1 < batch_line.size();
+        if (caret) { ++i; }
+        if (!caret && c == '"') { quoted = !quoted; }
+        line.push_back(batch_line[i]);
+        if (escaped != nullptr) { escaped->push_back(caret); }
+    }
+    return line;
+}
+
 // cmd's pass first: a ^ outside cmd's quotes, which every " toggles, escapes the next character, and
 // an unquoted, unescaped & | < > is an operator; then CommandLineToArgvW's rules on what the program
 // receives. Operators split words without spaces (`model.ninfer&pause`) and stay marked as such.
 std::vector<Token> tokenize_cmd(std::string_view batch_line) {
-    std::string line;
-    std::vector<bool> meta; // line[i] is an unquoted, unescaped operator character
+    std::vector<bool> escaped;
+    const std::string line = unescape_cmd(batch_line, &escaped);
+    std::vector<bool> meta(line.size(), false); // line[i] is an unquoted, unescaped operator character
     bool cmd_quoted = false;
-    for (std::size_t i = 0; i < batch_line.size(); ++i) {
-        const char c = batch_line[i];
-        if (c == '"') {
-            cmd_quoted = !cmd_quoted;
-        } else if (!cmd_quoted && c == '^' && i + 1 < batch_line.size()) {
-            line.push_back(batch_line[++i]);
-            meta.push_back(false);
-            continue;
-        }
-        line.push_back(c);
-        meta.push_back(!cmd_quoted && (c == '&' || c == '|' || c == '<' || c == '>'));
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (escaped[i]) { continue; }
+        if (c == '"') { cmd_quoted = !cmd_quoted; }
+        meta[i] = !cmd_quoted && (c == '&' || c == '|' || c == '<' || c == '>');
     }
     std::vector<Token> tokens;
     std::string token;
@@ -753,7 +764,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
                 const std::string segment_lowered = lower(segment);
                 bool relative = false, outside = false;
                 if (segment_lowered.starts_with("set ") && !segment_lowered.starts_with("set /")) {
-                    std::string body = trim(std::string_view(segment).substr(4));
+                    std::string body = trim(unescape_cmd(std::string_view(segment).substr(4)));
                     if (body.size() >= 2 && body.front() == '"' && body.back() == '"') { body = body.substr(1, body.size() - 2); }
                     const std::size_t equals = body.find('=');
                     if (equals != std::string::npos && equals > 0) {
@@ -867,7 +878,7 @@ std::string write_launch_script(ScriptShell shell, const std::string& executable
         out = "@echo off\r\nchcp 65001>nul\r\nrem " + model_id + ": written by infernix-launcher\r\n";
         // The folder the launcher starts the server in: a relative option (a chat template) means the same file here.
         if (!working_dir.empty()) { out += batch("cd /d \"" + working_dir + "\"") + "\r\n"; }
-        for (const auto& [name, value] : env) { out += batch("set \"" + name + "=" + value + "\"") + "\r\n"; }
+        for (const auto& [name, value] : env) { out += batch(cmd_set_command(name, value)) + "\r\n"; }
         argv.insert(argv.begin(), executable);
         out += batch(batch_command_line(argv)) + "\r\npause\r\n";
         return out;

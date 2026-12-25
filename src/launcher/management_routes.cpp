@@ -296,7 +296,11 @@ void Launcher::register_config_routes(const std::string& api) {
             if (name.empty() || name.find('=') != std::string::npos || name.find_first_of(" \t\r\n") != std::string::npos) {
                 throw std::invalid_argument("not an environment variable name: \"" + name + "\"");
             }
-            env.emplace_back(name, json_or<std::string>(variable, "value", ""));
+            std::string setting = json_or<std::string>(variable, "value", "");
+            if (setting.find_first_of("\r\n") != std::string::npos) {
+                throw std::invalid_argument("the value of " + name + " holds a line break");
+            }
+            env.emplace_back(name, std::move(setting));
         }
         return env;
     };
