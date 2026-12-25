@@ -1025,6 +1025,24 @@ bool is_loopback_host(std::string_view host) noexcept {
     return parts == 4;
 }
 
+std::filesystem::path requested_plan_path(int argc, char** argv) noexcept {
+    try {
+        std::vector<std::string> arguments;
+        try {
+            arguments = product::read_program_arguments(argc, argv, serve_config_program()).arguments;
+        } catch (const std::exception&) { arguments.assign(argv + (argc > 0 ? 1 : 0), argv + argc); }
+        std::filesystem::path plan;
+        for (std::size_t i = 0; i < arguments.size(); ++i) {
+            // An option's value is never read as an option (`--model-id --plan` names a model id).
+            const ServeOptionArity* const option = find_option(arguments[i]);
+            if (option == nullptr || !option->takes_value || i + 1 == arguments.size()) { continue; }
+            ++i;
+            if (option->name == "--plan") { plan = arguments[i]; }
+        }
+        return plan;
+    } catch (const std::exception&) { return {}; }
+}
+
 ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchitectureReader reader) {
     ServeOptions options;
     infernix::product::DynamicLoraOptions conditional;

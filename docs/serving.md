@@ -210,7 +210,7 @@ one JSON object to `FILE` and exits:
 |---:|---|
 | `0` | a start with these options fits now |
 | `3` | it does not: `fits` is `false` and `error` is the message the start would refuse with |
-| `1` | no plan could be made (invalid options, an unreadable artifact); `FILE` then holds `{"schema": 1, "error": "..."}` when it can be written |
+| `1` | no plan could be made (invalid options, an unreadable artifact); `FILE` then holds `{"schema": 1, "error": "..."}` when it can be written. A command line or artifact refused before the plan starts writes it only where nothing can be lost: standard output, a pipe, no file yet, an empty one or an earlier report |
 
 Free memory is read live, so another process's VRAM and RAM count as used: with another server on the
 GPU, `gpu.free_bytes` is far below `gpu.total_bytes`.

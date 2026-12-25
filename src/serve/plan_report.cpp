@@ -2,6 +2,14 @@
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <system_error>
+
 namespace infernix::serve {
 namespace {
 
@@ -106,6 +114,67 @@ std::string render_plan_json(const infernix::EnginePlan& plan) {
 
 std::string render_plan_error_json(std::string_view message) {
     return dump(Json{{"schema", kPlanSchema}, {"error", std::string(message)}});
+}
+
+bool write_plan_report(const std::filesystem::path& path, std::string_view body) {
+    // Standard output by name ("-", or /dev/stdout, which a shell redirection would otherwise resolve to the regular
+    // file behind it) is written as the stream it is (RX-1174).
+    if (path == "-" || path == "/dev/stdout") {
+        std::cout << body << std::flush;
+        return static_cast<bool>(std::cout);
+    }
+    // A regular file (or one not yet there) is written whole beside the report and renamed over it, so a failed write
+    // leaves the previous report in place; a pipe or device is written directly. The staging name is this run's own:
+    // two plans of one file never write, publish or remove each other's (RX-1163).
+    std::error_code status_error;
+    const std::filesystem::file_status target = std::filesystem::status(path, status_error);
+    const bool replace_file = std::filesystem::is_regular_file(target) || std::filesystem::status_known(target) == false ||
+                              target.type() == std::filesystem::file_type::not_found;
+    std::filesystem::path staging = path;
+    if (replace_file) {
+        std::random_device entropy;
+        const std::uint64_t unique = (static_cast<std::uint64_t>(entropy()) << 32U) ^ entropy() ^
+                                     static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        char suffix[32];
+        std::snprintf(suffix, sizeof(suffix), ".%016llx.tmp", static_cast<unsigned long long>(unique));
+        staging += suffix;
+    }
+    bool written = false;
+    {
+        std::ofstream file(replace_file ? staging : path, std::ios::binary | std::ios::trunc);
+        file << body;
+        file.flush();
+        file.close();
+        written = static_cast<bool>(file) && !file.fail();
+    }
+    std::error_code rename_error;
+    if (written && replace_file) { std::filesystem::rename(staging, path, rename_error); }
+    if (!written || rename_error) {
+        if (replace_file) {
+            std::error_code ignored;
+            std::filesystem::remove(staging, ignored);
+        }
+        return false;
+    }
+    return true;
+}
+
+void write_refused_plan(const std::filesystem::path& path, std::string_view message) noexcept {
+    try {
+        std::error_code error;
+        if (std::filesystem::is_regular_file(path, error) && std::filesystem::file_size(path, error) != 0) {
+            // An earlier report is a small JSON object with its schema number.
+            if (std::filesystem::file_size(path, error) > (1U << 20U)) { return; }
+            std::ifstream file(path, std::ios::binary);
+            const auto report = nlohmann::json::parse(file, nullptr, false);
+            if (!report.is_object() || !report.contains("schema")) { return; }
+        }
+        if (!write_plan_report(path, render_plan_error_json(message))) {
+            std::cerr << "infernix-serve: cannot write " << path.string() << '\n';
+        }
+    } catch (const std::exception& failure) {
+        std::cerr << "infernix-serve: cannot write the plan report: " << failure.what() << '\n';
+    }
 }
 
 } // namespace infernix::serve

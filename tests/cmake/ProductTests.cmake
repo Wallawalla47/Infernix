@@ -240,6 +240,13 @@ if(TARGET infernix-serve AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             $<TARGET_FILE:infernix-serve>)
   set_tests_properties(infernix_serve_stop_while_loading_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 LABELS cpu)
 endif()
+# --plan FILE when the command line or the artifact is refused: FILE holds the error (no model, no GPU).
+if(TARGET infernix-serve)
+  add_test(NAME infernix_serve_plan_refused_test
+    COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_serve_plan_refused.py"
+            $<TARGET_FILE:infernix-serve>)
+  set_tests_properties(infernix_serve_plan_refused_test PROPERTIES TIMEOUT 120 LABELS cpu)
+endif()
 # The whole server stopped (Ctrl+Break, SIGTERM) while a client streams: the stream ends with an error event,
 # the prefix cache file is saved and the process exits 0 (INFERNIX_TEST_ARTIFACT: any Qwen3.5 artifact).
 if(TARGET infernix-serve)
