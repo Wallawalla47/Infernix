@@ -590,7 +590,7 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
                             split += call.was_split;
                             if (route.narrow == moe::NarrowA16::kBf16 && ranks.down > 0) {
                                 const Halves again = call.run(route, place, &device, lanes ? ops::LoraLaneMask{don.p, dslots.p, 1} : ops::LoraLaneMask{}, service.get(), captured, true);
-                                check(call.took_inside == (columns <= moe::kMaxColumns), at + ": the down pass takes its terms in calls of at most eight columns");
+                                check(call.took_inside == (columns <= moe::kMaxColumns || call.was_split), at + ": the down pass takes its terms in calls of at most eight columns, or split into jobs of eight");
                                 check(again == got, at + ": the down pass's own terms differ from the separate step" + difference(again, got));
                                 inside += call.took_inside;
                             }
