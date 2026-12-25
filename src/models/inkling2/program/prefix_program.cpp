@@ -36,7 +36,12 @@ void ProgramImpl::hold_queue(std::span<const RequestBasePlan* const> queue, std:
         pc::MatchResult match = index.match(tokens, r != nullptr ? r->lane.prefix.hashes : b.block_hashes,
                                             r != nullptr ? r->lane.prefix.extras : b.block_extras, n);
         const auto spans = image_spans(r != nullptr ? r->lane.images : b.images);
-        std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) { return excluded(spans, c.frontier); });
+        // The admission's rules for a request under --dynamic-ablation: no other state would be taken (IC-D332).
+        const std::optional<std::uint32_t> gate_limit = r != nullptr ? undecided_gate(r->lane) : undecided_gate(b);
+        const bool cut = r != nullptr ? r->lane.gate == Lane::Gate::Cut : b.gate_cut;
+        std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
+            return excluded(spans, c.frontier) || (gate_limit && c.frontier > *gate_limit) || (cut && c.path_blocks == 0);
+        });
         if (match.candidates.empty()) { continue; }
         if (r != nullptr) {
             const auto deepest = std::max_element(match.candidates.begin(), match.candidates.end(),

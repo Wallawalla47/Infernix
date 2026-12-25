@@ -1175,6 +1175,14 @@ inline int fallback_warps(int key_capacity) {
     return std::max(8, fit / 8 * 8);
 }
 
+// The rows' bytes for any call of at most `key_capacity` keys. The warps come in whole blocks, so their rows' bytes rise and
+// fall with the keys: sized by the capacity's own warps, a workspace was too small for a shorter call of more of them (160 rows
+// at 100,000 keys, 168 at 99,072; IC-D278). This bound never falls as the keys grow.
+inline std::size_t fallback_bytes(int key_capacity) {
+    const std::size_t row = std::max<std::size_t>(static_cast<std::size_t>(key_capacity) * sizeof(float), 1);
+    return std::min(kFallbackMaxWarps * row, std::max(kFallbackBytes, 8 * row));
+}
+
 template <int W>
 __device__ __forceinline__ int top_bit(const std::uint32_t (&m)[W]) {
 #pragma unroll
@@ -1944,7 +1952,7 @@ std::size_t call_bytes(int heads, int kv_heads, int width, int sequences, int ke
         align256(static_cast<std::size_t>(sequences) * key_capacity * kv_heads * sizeof(std::int16_t)) +
         2 * align256(static_cast<std::size_t>(sequences) * kv_heads * kDim * sizeof(int)) +
         align256((columns * heads + 31) / 32 * 4) +
-        align256(static_cast<std::size_t>(fallback_warps(key_capacity)) * key_capacity * sizeof(float));
+        align256(fallback_bytes(key_capacity));
     // Pass A's partial maxima (one range per row without the split route), and the split route's sums.
     bytes += align256(splits * columns * heads * sizeof(PartialMax));
     if (split_route(ctas)) { bytes += align256(splits * columns * heads * sizeof(PartialSum)); }

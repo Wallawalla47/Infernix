@@ -674,7 +674,9 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
             !base->impl_->allow_prefix_reuse || !base->impl_->prompt->identity.reusable) {
             continue;
         }
-        const PreparedPromptData& prompt = *base->impl_->prompt;
+        // Keyed as its admission will be (a gate may have cut it since): a source of the other keys is none it may start from (IC-D332).
+        const std::shared_ptr<const RequestBasePlanImpl> keyed = keyed_base(base->impl_, resume);
+        const PreparedPromptData& prompt = *keyed->prompt;
         if (prompt.token_ids.empty() || prompt.block_hashes.size() != prompt.token_ids.size() / kBlock) { continue; }
         const std::vector<VisionTokenRange> ranges =
             prompt.vision_items.empty() ? std::vector<VisionTokenRange>{} : vision_ranges(prompt);
@@ -749,6 +751,9 @@ std::uint64_t ProgramImpl::hybrid_cache_epoch() const noexcept {
 }
 
 bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::uint32_t reuse) {
+    // The prices the Engine has corrected by its own prompts, as the index has them (IC-D266): by the fitted set alone, three times too
+    // dear on some artifacts, two cold requests of one beginning computed it twice.
+    const pc::CacheCostModel cost = hybrid_prefill_scale_.apply(hybrid_cost_);
     if (hybrid_coalesce_wait_seconds_ <= 0.0) {
         return false;
     }
@@ -813,8 +818,8 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
                 continue;
             }
             if (planned.position >= aligned ||
-                hybrid_cost_.prefill_seconds(planned.position, aligned - planned.position) <=
-                    hybrid_cost_.chunk_seconds) {
+                cost.prefill_seconds(planned.position, aligned - planned.position) <=
+                    cost.chunk_seconds) {
                 wait = Wait{.lane = lane, .target = planned.position, .plan_tap = false};
             }
         }
@@ -824,10 +829,10 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
             // sibling one split. The sibling's remaining prefill to the snapshot is the wait,
             // doubled because decode rounds of other lanes interleave with it.
             // On the grid the tap splits nothing: the sibling's prefill ends a chunk there anyway.
-            const double saved = hybrid_cost_.prefill_seconds(reuse, wait->target - reuse);
+            const double saved = cost.prefill_seconds(reuse, wait->target - reuse);
             const double predicted =
-                2.0 * hybrid_cost_.prefill_seconds(prefill.cursor, wait->target - prefill.cursor);
-            if (saved > (wait->plan_tap && !grid ? hybrid_cost_.chunk_seconds : 0.0) &&
+                2.0 * cost.prefill_seconds(prefill.cursor, wait->target - prefill.cursor);
+            if (saved > (wait->plan_tap && !grid ? cost.chunk_seconds : 0.0) &&
                 predicted <= hybrid_coalesce_wait_seconds_) {
                 consider(*wait);
                 continue;

@@ -1029,7 +1029,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         // A layer walk's step calls ceil(layers / n) layers once per chunk of its n-chunk span (one
         // tier round per step): at most layers + n - 1 layer calls, with the narrowest chunk the KV
         // pool's growth cuts the default route's to.
-        tier.layer_calls = store->layers() + kWalkMaxTokens / static_cast<std::uint32_t>(std::max(smallest_chunk_, 1)) + 1U;
+        // A looping adapter visits its core layers once a pass, and each visit asks for its missing experts again (IC-D262).
+        const auto visits = static_cast<std::uint32_t>(std::max<std::size_t>(store->layers(), c_.loops() ? c_.loop->visits.size() : 0U));
+        tier.layer_calls  = visits + kWalkMaxTokens / static_cast<std::uint32_t>(std::max(smallest_chunk_, 1)) + 1U;
         // An expert stripe on a second drive: each record's tail is read from it while its head
         // is read from the artifact, at the same depth per drive.
         const ExpertStore* records = &*store;

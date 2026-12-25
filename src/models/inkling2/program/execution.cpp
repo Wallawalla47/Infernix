@@ -513,6 +513,7 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending, std::span<const runtime
         }
         if (d.cancelled || d.failed) {
             lane.constraint_round.clear();
+            speculative_of(lane, out.rows[row]); // what it drafted so far: left at zero, the server's totals went down (IC-D286)
             out.rows[row].disposition = d.failed ? runtime::CommitDisposition::FailedReleased
                                                  : runtime::CommitDisposition::CancelledReleased;
             continue;

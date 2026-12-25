@@ -240,6 +240,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
                                     : !o.prefill_groups        ? "--prefill-groups off"
                                     : o.dynamic_ablation       ? "a gate (--dynamic-ablation, --dynamic-lora)"
                                     : o.expert_a4_activations  ? "--expert-a4-activations"
+                                    : o.a8_activations         ? "--a8-activations"
                                                                : nullptr;
         if (blocker != nullptr) { throw std::invalid_argument(std::string("Mistral 5 --fast-path prefill-groups has no groups with ") + blocker); }
     }
@@ -883,8 +884,12 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         name_adapters(o, always, lora, summary);
         report_adapters(o, always, lora, plan.lora_bytes());
     }
-    // With one lane the request's own options alone select the screen.
-    summary.request_invariant = !o.expert_a4_activations && o.expert_tail_skip == 0 &&
+    // The prompt paths and 8-bit activations go by a call's width, and bf16-prompt-mma and q8-dual-int8 by where it starts, modulo
+    // 16 tokens: a cached beginning or a smaller loan moves both (IC-D231). With one lane the request's own options alone select
+    // the screen.
+    const bool by_call = o.a8_activations || candidate(o, FastPath::Mxfp4Bf16Prompt) || candidate(o, FastPath::Bf16PromptMma) ||
+                         candidate(o, FastPath::Q8DualInt8);
+    summary.request_invariant = !by_call && !o.expert_a4_activations && o.expert_tail_skip == 0 &&
                                 (!plan.target_screen || o.max_concurrency == 1);
     if (!o.lossless) {
         summary.fast_paths_applicable.emplace_back("bf16-prompt-mma");
@@ -917,7 +922,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (o.context_cache.enabled && !o.lossless) { summary.fast_paths_applicable.emplace_back("free-cache-resume"); }
     // The same bits as alone. Off by default, since four 30-token
     // prompts waited 23 % longer on average (design §16.2).
-    if (o.max_concurrency > 1 && !o.lossless && !o.dynamic_ablation && !o.expert_a4_activations &&
+    if (o.max_concurrency > 1 && !o.lossless && !o.dynamic_ablation && !o.expert_a4_activations && !o.a8_activations &&
         o.purpose == EnginePurpose::Generation) {
         summary.fast_paths_applicable.emplace_back("prefill-groups");
         if (candidate(o, FastPath::PrefillGroups)) { summary.fast_paths.emplace_back("prefill-groups"); }

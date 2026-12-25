@@ -947,8 +947,9 @@ void Program::license(PendingBatch& batch, std::span<const SequenceHandle> rows,
                 batch.failures_[r] = runtime::PendingRowFailure::UnpackableKv;
             }
             if (batch.failures_[r] != runtime::PendingRowFailure::None) {
-                // Non-finite state may lie in what the request published: its release takes that back.
-                l.prefix.withdraw = batch.failures_[r] == runtime::PendingRowFailure::NonFiniteLogits;
+                // Non-finite state may lie in what the request published: its release takes that back, also where the column is a
+                // dead end of the grammar as well and that is what the request hears (IC-D331).
+                l.prefix.withdraw = l.prefix.withdraw || back.errors[base + c] != 0;
                 break;
             }
             const auto token = static_cast<TokenId>(back.tokens[base + c]);

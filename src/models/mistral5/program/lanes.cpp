@@ -288,12 +288,16 @@ bool Program::start_pause(SequenceHandle s, runtime::ExecutionTiming*) {
     return true;
 }
 
+// Whether the experts' 8-bit activations are summed one way in calls of up to kCpuSharedColumns and another in wider ones.
+static bool narrow_a8(const TextTrunk& model) noexcept { return !model.lossless && model.layers.front().mxfp8_experts; }
+
 bool Program::prompt_route() const noexcept {
-    return plan_.prompt_experts != PromptExperts::A16 || plan_.bf16_prompt_mma || model_.prompt_tiles;
+    return plan_.prompt_experts != PromptExperts::A16 || plan_.bf16_prompt_mma || model_.prompt_tiles || narrow_a8(model_);
 }
 
 int Program::generated_limit() const noexcept {
-    return prompt_route() ? std::min(prompt_limit(), kResidentPromptColumns) : prompt_limit();
+    // Replayed tokens take the sums they were decoded with (IC-D229).
+    return prompt_route() ? std::min(prompt_limit(), narrow_a8(model_) ? kCpuSharedColumns : kResidentPromptColumns) : prompt_limit();
 }
 
 ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTiming*) {

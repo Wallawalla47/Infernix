@@ -685,6 +685,11 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                                                          shelf_lease.memory());
     CreditedVramSource& credit             = *credited;
     std::unique_ptr<VramBudgetSource> vram = std::move(credited);
+    if (options.lossless && options.max_context > std::uint64_t{65536} * plan.config().text.qsa.compress_ratio) {
+        // ops::lossless_qsa_select holds that many blocks; a longer request stopped the Engine when it got there (IC-D263).
+        throw std::invalid_argument("--lossless holds " + std::to_string(std::uint64_t{65536} * plan.config().text.qsa.compress_ratio) +
+                                    " tokens of context on this model: lower --max-context");
+    }
     // Engine::plan: the readings a start plans against, before anything is planned, and the dense weights
     // (which a refusal below still reports).
     if (plan_only) {
