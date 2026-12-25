@@ -182,6 +182,10 @@ bool capture_lane(PrefixCache& cache, LaneUse& use, const CaptureAt& at, std::sp
     c.keeps_source = use.resume && cache.index().valid(*use.resume) &&
                      (at.background || (at.kind == pc::SnapshotKind::Endpoint && at.frontier >= at.prompt &&
                                         cache.index().snapshot(*use.resume).frontier < at.prompt));
+    if (use.resume && !c.keeps_source && cache.index().valid(*use.resume)) {
+        const std::uint32_t from = cache.index().snapshot(*use.resume).frontier;
+        if (from < at.frontier) { c.continuation.assign(tokens.begin() + from, tokens.begin() + at.frontier); }
+    }
     if (!cache.capture(at.lane, std::move(c), std::span<const pc::NodeRef>(use.path).first(blocks), stream)) { return false; }
     use.captured = at.frontier;
     if (!at.background) { use.resume.reset(); } // the idle pass's latest snapshot, where the next turn resumes, keeps the source

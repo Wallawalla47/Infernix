@@ -1333,7 +1333,10 @@ public:
     void set_maintenance_waker(std::function<void()> waker) {
         if (ram_) { ram_->set_waker(waker); }
         if (frames_) { frames_->set_waker(waker); }
-        if (prefix_ && prefix_->ssd() != nullptr) { prefix_->ssd()->set_waker(waker); }
+        if (prefix_ && prefix_->ssd() != nullptr) {
+            prefix_->ssd()->set_waker(waker);
+            prefix_->ssd()->set_report([this](DiagnosticLevel level, const std::string& line) { diagnostic(line, level); });
+        }
         waker_ = std::move(waker);
     }
     // The SSD tier's transfers land while the Engine is idle: applied, and its write-back continued.

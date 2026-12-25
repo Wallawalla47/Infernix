@@ -256,7 +256,10 @@ void Program::maintain() {
 void Program::maintain_busy() { impl_->maintain_ram(false); }
 
 void Program::set_maintenance_waker(std::function<void()> waker) {
-    if (impl_->hybrid_ && impl_->hybrid_->ssd() != nullptr) { impl_->hybrid_->ssd()->set_waker(waker); }
+    if (impl_->hybrid_ && impl_->hybrid_->ssd() != nullptr) {
+        impl_->hybrid_->ssd()->set_waker(waker);
+        impl_->hybrid_->ssd()->set_report([impl = impl_.get()](DiagnosticLevel level, const std::string& line) { impl->diagnostic(line, level); });
+    }
     if (impl_->ram_) { impl_->ram_->set_waker(waker); }
     if (impl_->offload) { impl_->offload->engine().set_maintenance_waker(std::move(waker)); }
 }

@@ -212,7 +212,12 @@ public:
     }
     void set_maintenance_waker(std::function<void()> wake) {
         if (pressure_) { pressure_->set_waker(wake); }
-        if (prefix_ && prefix_->ssd()) { prefix_->ssd()->set_waker(std::move(wake)); }
+        if (prefix_ && prefix_->ssd()) {
+            prefix_->ssd()->set_waker(std::move(wake));
+            prefix_->ssd()->set_report([this](DiagnosticLevel level, const std::string& line) {
+                if (diagnostics_.callback) { diagnostics_.callback(Diagnostic{.level = level, .message = line}); }
+            });
+        }
     }
     [[nodiscard]] std::uint64_t engine_thread_cpus() const noexcept { return 0; }
 

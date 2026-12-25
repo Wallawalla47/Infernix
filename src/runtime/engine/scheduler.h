@@ -511,6 +511,7 @@ public:
         });
         if (next != service_order_.end()) {
             std::rotate(service_order_.begin(), next, service_order_.end());
+            contended_ = false; // the ended turn's shortage: whoever is still short says so in this cycle (IC-D163)
             return true;
         }
         pressure_ = false;

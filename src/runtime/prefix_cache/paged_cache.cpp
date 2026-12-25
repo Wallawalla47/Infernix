@@ -507,7 +507,7 @@ void PrefixCache::poll() {
                 const pc::SnapshotRef start = c.capture.kind == pc::SnapshotKind::Endpoint
                                                   ? index_->kept_source(*c.capture.supersedes)
                                                   : pc::SnapshotRef{};
-                if (index_->supersede(*c.capture.supersedes)) { result.superseded = c.capture.supersedes; }
+                if (index_->supersede(*c.capture.supersedes, c.capture.continuation)) { result.superseded = c.capture.supersedes; }
                 if (start.valid()) { index_->keep_behind(result.snapshot, start); }
             }
         }

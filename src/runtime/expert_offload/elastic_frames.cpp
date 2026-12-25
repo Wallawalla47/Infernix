@@ -114,7 +114,12 @@ bool ElasticFrames::fund(std::uint64_t bytes, const std::function<bool()>& map,
     const std::uint32_t spare =
         control_ ? std::max<std::uint32_t>(control_->target(vram_.query(), pool_now_), frames) - frames : 0;
     const std::uint64_t phantom     = testing::take_phantom_spare();
-    const std::uint64_t spare_bytes = static_cast<std::uint64_t>(spare) * stride + phantom;
+    std::uint64_t spare_bytes       = static_cast<std::uint64_t>(spare) * stride + phantom;
+    if (frames + spare >= residency_.frame_limit()) {
+        // Every expert has its frame: memory the sizing leaves beyond them is as free (IC-D181, a card that holds them all).
+        const std::int64_t room = growth_room(vram_.query(), growth_limit());
+        if (room > 0) { spare_bytes = std::max(spare_bytes, static_cast<std::uint64_t>(room) + phantom); }
+    }
     const std::uint64_t before      = mapped();
     std::uint64_t freed             = 0; // what the frames unmapped for this growth, over both passes
     const auto refuse = [&](const char* why, std::uint64_t want, const std::string& detail, bool retry = false) {

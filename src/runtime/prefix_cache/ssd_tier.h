@@ -1,5 +1,6 @@
 #pragma once
 
+#include "infernix/types/diagnostics.h"
 #include "core/direct_scratch_file.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/ssd_stats.h"
@@ -48,6 +49,17 @@ class SsdTier;
 // the slabs it keeps with those hashes, and a restart reopens the file. A slab named by the previous
 // run (expect) is checked against its hash the first time a promotion reads it: one a crashed process
 // overwrote after the save fails the promotion like a failed read, so it is never used.
+// The read rate the tier is priced with after a read at `sample` bytes per second. `measured`: the estimate so far (0: none),
+// `assumed`: the cost model's rate until then. A first read faster than assumed is taken as it is; else a quarter of each new
+// one, so that one slow read (a drive that had to wake up, a backup beside it) moves it little: a tier priced too slow is
+// never chosen, and nothing would measure it again. Slower than kSsdFloorBytesPerSecond counts as that, for the same reason.
+inline constexpr double kSsdFloorBytesPerSecond = 0.2e9;
+[[nodiscard]] inline double blend_ssd_rate(double measured, double assumed, double sample) noexcept {
+    const double rate = sample > kSsdFloorBytesPerSecond ? sample : kSsdFloorBytesPerSecond;
+    if (!(measured > 0.0) && rate >= assumed) { return rate; }
+    return 0.75 * (measured > 0.0 ? measured : assumed) + 0.25 * rate;
+}
+
 class SsdTier {
 public:
     struct Counters {
@@ -65,7 +77,7 @@ public:
         std::uint64_t policy_nanoseconds = 0; // spent choosing write-backs (start_write_backs)
         std::uint64_t kept_slab_mismatches = 0; // slabs of the previous run whose bytes no longer matched
         std::uint64_t promotions_waiting_for_room = 0; // promotions told to wait for a write-back to land
-        double read_bytes_per_second     = 0.0; // the last promotion's measured rate
+        double read_bytes_per_second     = 0.0; // the promotions' measured rate (blend_ssd_rate)
         double write_bytes_per_second    = 0.0; // the last write-back's
     };
 
@@ -123,6 +135,9 @@ public:
     // Called on an I/O or codec thread after each finished transfer batch or codec job (the Engine's
     // maintenance waker).
     void set_waker(std::function<void()> waker);
+    // Hears when the drive refuses the write-backs and when it takes them again.
+    using Report = std::function<void(DiagnosticLevel, const std::string&)>;
+    void set_report(Report report) { report_ = std::move(report); }
 
     // Applies every landed transfer to `index`, then starts write-backs while the Host tier's
     // lossless room is below its target. Returns whether a promotion landed (or failed) since the
@@ -251,10 +266,13 @@ private:
     Counters counters_;
     // Failed writes since the last one that landed: the stop rule's count (DR-864); counters_ keeps the total.
     std::uint64_t consecutive_write_failures_ = 0;
-    void write_failed() noexcept {
-        ++counters_.write_failures;
-        ++consecutive_write_failures_;
-    }
+    // Past the stop rule's count nothing is written until this time; then the drive is tried again.
+    std::chrono::steady_clock::time_point writes_resume_at_{};
+    bool pause_reported_ = false;
+    Report report_;
+    [[nodiscard]] bool writes_paused() const noexcept;
+    void write_failed() noexcept;
+    void write_landed() noexcept;
     std::string last_error_;
     // Records a failure's text in last_error_ without throwing (a failed copy leaves it empty): every failure path
     // settles its job whatever memory is left.
@@ -282,6 +300,8 @@ namespace testing {
 // The next `count` posts to any SSD tier's codec workers throw std::bad_alloc, as a full heap would: an encode not
 // posted writes the image raw, a zeroing not posted leaves the landing to fill the slabs.
 void refuse_ssd_codec_posts(std::uint32_t count) noexcept;
+// The pause of a tier whose writes fail, in milliseconds (0: the tier's own).
+void set_ssd_write_pause(std::uint32_t milliseconds) noexcept;
 // The next `refused` SSD write submissions of any tier throw (as a file that refuses the transfer), and the next
 // `failed` write completions report a failed I/O.
 void fail_ssd_writes(std::uint32_t refused, std::uint32_t failed) noexcept;

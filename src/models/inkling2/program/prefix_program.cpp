@@ -160,6 +160,10 @@ void ProgramImpl::capture_tap(std::uint32_t idx, std::uint32_t F, runtime::prefi
         c.keeps_source = prefix_->index().valid(*p.resume) &&
                          (lane.options.background || (kind == pc::SnapshotKind::Endpoint && F >= lane.prompt_tokens &&
                                                       prefix_->index().snapshot(*p.resume).frontier < lane.prompt_tokens));
+        if (!c.keeps_source && prefix_->index().valid(*p.resume)) {
+            const std::uint32_t from = prefix_->index().snapshot(*p.resume).frontier;
+            if (from < F) { c.continuation.assign(lane.tokens.begin() + from, lane.tokens.begin() + F); }
+        }
     }
     const std::uint64_t id = c.id;
     // The path's Device-only blocks go to the Host tier behind the image (the lane's next call waits only for the

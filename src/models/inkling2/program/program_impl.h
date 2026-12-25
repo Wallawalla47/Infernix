@@ -1178,6 +1178,9 @@ public:
     void set_maintenance_waker(std::function<void()> waker) {
         const std::lock_guard<std::mutex> lock(waker_mutex_);
         if (ram_) { ram_->set_waker(waker); }
+        if (prefix_ && prefix_->ssd() != nullptr) {
+            prefix_->ssd()->set_report([this](DiagnosticLevel level, const std::string& line) { report(level, line.c_str()); });
+        }
         waker_ = std::move(waker);
     }
 
