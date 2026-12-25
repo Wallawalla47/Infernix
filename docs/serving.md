@@ -2645,6 +2645,13 @@ curl http://127.0.0.1:8080/v1/models \
 
 `--cors` adds permissive browser CORS headers. It is disabled by default.
 
+Without `--api-key` and `--cors`, a request from a web page (it carries an `Origin` header, or `Sec-Fetch-Site` other
+than `none`) is answered only when its `Host` is an IP address or `localhost`: a page that renames itself to this
+machine's address (DNS rebinding) is refused with 403 `foreign_host`. Programs, proxies and containers send neither
+header and may use any name. A page that reaches the server by machine name, or a desktop client built on a browser that
+does, needs `--api-key` or `--cors`, or the IP address. Over plain HTTP a browser marks neither header on a page's own
+`GET`, so this does not keep such a page from reading `/metrics`, `/monitor` or `/slots`; `--api-key` does.
+
 ## Server options
 
 The table lists executable defaults. The startup example selects a long-context FP8/MTP3 profile.

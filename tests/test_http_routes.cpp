@@ -295,6 +295,64 @@ int main() {
                           "--cors did not expose Retry-After to a page");
     }
 
+    // IC-D316: a web page that renames itself to this machine's address (DNS rebinding) sends its own name as Host. A
+    // request from a page (it carries Origin or Sec-Fetch-Site) under a name other than localhost is refused; programs,
+    // proxies and Docker's host names send neither and are served, as is a page opened by address.
+    {
+        struct HostBackend : infernix::serve::test::LoopbackBackend {
+            using LoopbackBackend::LoopbackBackend;
+            infernix::serve::GenerationOutcome run(infernix::serve::PreparedRequest&, const infernix::serve::StreamSink*,
+                                                   std::function<bool()>) override {
+                infernix::serve::GenerationOutcome outcome;
+                outcome.finish_reason = infernix::FinishReason::StopToken;
+                return outcome;
+            }
+        } backend("host-model");
+        const auto status = [](const infernix::serve::test::LoopbackServer& server, const httplib::Headers& headers,
+                               bool post) {
+            httplib::Client client("127.0.0.1", server.port());
+            const auto answer = post ? client.Post("/v1/messages/count_tokens", headers,
+                                                   R"({"model":"host-model","messages":[{"role":"user","content":"hi"}]})",
+                                                   "application/json")
+                                     : client.Get("/v1/models", headers);
+            return answer ? answer->status : -1;
+        };
+        const infernix::serve::test::LoopbackServer server(backend);
+        for (const bool post : {false, true}) {
+            for (const char* host : {"evil.example", "evil.example:8080", "host.docker.internal:8080", "127.example.com",
+                                     "mypc"}) {
+                failures += check(status(server, {{"Host", host}, {"Origin", std::string("http://") + host}}, post) == 403,
+                                  "a page under a foreign name was answered");
+                failures += check(status(server, {{"Host", host}, {"Sec-Fetch-Site", "same-origin"}}, post) == 403,
+                                  "a page under a foreign name, known by Sec-Fetch-Site, was answered");
+                // Programs, a browser's own navigation to the address, and proxies that keep the client's Host.
+                failures += check(status(server, {{"Host", host}}, post) == 200, "a program was refused by its Host");
+                failures += check(status(server, {{"Host", host}, {"Sec-Fetch-Site", "none"}}, post) == 200,
+                                  "an address typed into a browser was refused");
+            }
+            for (const char* host : {"127.0.0.1", "127.0.0.1:8080", "localhost:8080", "app.localhost", "[::1]:8080",
+                                     "192.168.1.5:8080"}) {
+                failures += check(status(server, {{"Host", host}, {"Origin", "http://other.example"},
+                                                  {"Sec-Fetch-Site", "cross-site"}}, post) == 200,
+                                  "a page reaching the server by address or localhost was refused");
+            }
+        }
+        const httplib::Result refused = httplib::Client("127.0.0.1", server.port())
+                                            .Get("/v1/models", httplib::Headers{{"Host", "evil.example"},
+                                                                                {"Origin", "http://evil.example"}});
+        failures += check(refused && refused->body.find("foreign_host") != std::string::npos,
+                          "the refusal has no code");
+        // With an API key the key is the guard; with --cors every page is admitted by choice.
+        const infernix::serve::test::LoopbackServer keyed(
+            backend, std::chrono::seconds(30), [](infernix::serve::ServeOptions& serve) { serve.api_key = "secret"; });
+        failures += check(status(keyed, {{"Host", "mypc"}, {"Origin", "http://mypc"}, {"x-api-key", "secret"}}, false) == 200,
+                          "a page with the API key was refused by its Host");
+        const infernix::serve::test::LoopbackServer cors(
+            backend, std::chrono::seconds(30), [](infernix::serve::ServeOptions& serve) { serve.enable_cors = true; });
+        failures += check(status(cors, {{"Host", "mypc:8080"}, {"Origin", "http://ui.example"}}, false) == 200,
+                          "--cors did not admit a page that reaches the server by name");
+    }
+
     // A body over cpp-httplib's 8 KiB for a web form, within the server's limit: as JSON it reaches the parser, as a form (what
     // curl -d sends) it is refused for its content type. A short form still reaches the parser.
     {

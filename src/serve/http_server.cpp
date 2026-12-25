@@ -104,6 +104,39 @@ bool request_body_incomplete(const httplib::Request& request, const httplib::Res
     return chunked ? declared == 0 : declared > request.body.size();
 }
 
+// The host of a `Host` header, lower-cased, without its port and an IPv6 address's brackets.
+std::string host_name(std::string_view authority) {
+    const bool bracketed  = authority.starts_with('[');
+    std::string_view host = bracketed ? authority.substr(1, authority.find(']') - 1) : authority.substr(0, authority.find(':'));
+    std::string name(host);
+    for (char& c : name) { c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
+    return name;
+}
+
+// A web page whose name is changed to this machine's address (DNS rebinding) is the same site to its browser, which then
+// lets it read every answer; its requests give themselves away by the name they send as Host (IC-D316). True for a
+// request from a page (it carries Origin, or Sec-Fetch-Site other than "none", which is an address the user typed)
+// under a host that is neither an IP address nor localhost: the launcher's rule (launcher/http_access.h). Programs,
+// proxies and containers send neither header, whatever name they use.
+bool page_under_foreign_host(const httplib::Request& request) {
+    const std::string site = request.get_header_value("Sec-Fetch-Site");
+    if (!request.has_header("Origin") && (site.empty() || site == "none")) { return false; }
+    const std::string name = host_name(request.get_header_value("Host"));
+    if (name.empty() || name == "localhost" || name.ends_with(".localhost") || name.find(':') != std::string::npos) {
+        return false;
+    }
+    // An IPv4 address: four runs of digits.
+    int dots = 0;
+    for (const char c : name) {
+        if (c == '.') {
+            ++dots;
+        } else if (c < '0' || c > '9') {
+            return true;
+        }
+    }
+    return dots != 3;
+}
+
 void ensure_http_request_id(const httplib::Request& request, httplib::Response& response) {
     if (is_anthropic_path(request.path) && !response.has_header("request-id")) {
         response.set_header("request-id", new_anthropic_request_id());
@@ -616,6 +649,21 @@ void HttpServer::register_routes() {
 
     server_.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         ensure_http_request_id(req, res);
+        // With a key the key is the guard; with --cors every page is admitted by choice.
+        if (options_.api_key.empty() && !options_.enable_cors && page_under_foreign_host(req)) {
+            ApiError error;
+            error.status  = 403;
+            error.type    = "invalid_request_error";
+            error.code    = "foreign_host";
+            error.message = "a web page reaches this server by IP address or localhost, not by another name (start it "
+                            "with --api-key or --cors to allow that)";
+            if (is_anthropic_path(req.path)) {
+                write_anthropic_error(res, error, res.get_header_value("request-id"));
+            } else {
+                write_openai_error(res, error);
+            }
+            return httplib::Server::HandlerResponse::Handled;
+        }
         if (options_.api_key.empty() || req.path == "/health" || req.method == "OPTIONS") {
             return httplib::Server::HandlerResponse::Unhandled;
         }
