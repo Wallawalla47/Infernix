@@ -10,6 +10,7 @@
 
 #include "launcher/util.h"
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -72,7 +73,7 @@ private:
         std::uint64_t bytes     = 0;
         std::uint64_t rotate_at = 0; // after a failed rotation, the size of the next try
         bool failed             = false; // not opened or not written: tried again at retry_at
-        std::int64_t retry_at   = 0;     // Unix ms
+        std::chrono::steady_clock::time_point retry_at{};
     };
     // Written; NotWritten (nothing reached the file: it is kept and retried); Failed (the write began and failed).
     enum class Write { Written, NotWritten, Failed };

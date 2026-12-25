@@ -7,6 +7,7 @@
 
 #include "launcher/util.h"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -71,12 +72,13 @@ private:
 
     void load();
     void save_locked();
+    [[nodiscard]] bool due_locked(std::int64_t interval_ms) const;
 
     std::filesystem::path file_;
     mutable std::mutex mutex_;
     std::map<Key, Totals> rows_;
     bool dirty_                = false;
-    std::int64_t last_save_ms_ = 0;
+    std::optional<std::chrono::steady_clock::time_point> last_save_; // none yet: the next change is written
     std::optional<std::string> save_failure_;
 };
 

@@ -131,7 +131,7 @@ void UsageBook::add(const UsageSample& sample) {
     totals.prefill_s += sample.prefill_s;
     totals.decode_s += sample.decode_s;
     dirty_ = true;
-    if (now_ms() - last_save_ms_ >= 30000) { save_locked(); }
+    if (due_locked(30000)) { save_locked(); }
 }
 
 Json UsageBook::rows(const std::string& from, const std::string& to) const {
@@ -164,11 +164,16 @@ void UsageBook::flush() {
 
 void UsageBook::flush_if_due(const std::int64_t interval_ms) {
     std::lock_guard lock(mutex_);
-    if (dirty_ && now_ms() - last_save_ms_ >= interval_ms) { save_locked(); }
+    if (dirty_ && due_locked(interval_ms)) { save_locked(); }
+}
+
+// By the steady clock: a wall clock set back would hold the saves off for as long as the step.
+bool UsageBook::due_locked(const std::int64_t interval_ms) const {
+    return !last_save_ || std::chrono::steady_clock::now() - *last_save_ >= std::chrono::milliseconds(interval_ms);
 }
 
 void UsageBook::save_locked() {
-    last_save_ms_ = now_ms();
+    last_save_ = std::chrono::steady_clock::now();
     Json rows = Json::array();
     for (const auto& [key, totals] : rows_) {
         const auto& [day, config_id, client] = key;
