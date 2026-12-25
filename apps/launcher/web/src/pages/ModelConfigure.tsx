@@ -70,7 +70,7 @@ import type {
   ModelConfigPatch,
   ServeOption,
 } from "@/lib/api-types";
-import { argsToCommandLine, argsToText, getFlagString, hasFlag, sameArgs, setConditionalAdapter, setFlag, tokenize } from "@/lib/args";
+import { argsToCommandLine, argsToText, getFlagString, hasFlag, sameArgs, setConditionalAdapter, setFlag } from "@/lib/args";
 import {
   cleanEnv,
   configPath,
@@ -79,6 +79,7 @@ import {
   envRowProblem,
   freshestConfig,
   liveInstance,
+  parameterBox,
   rebaseDraft,
   sameEnv,
   samePath,
@@ -91,7 +92,7 @@ import { getLive, useLive } from "@/lib/events";
 import { NGRAM_FORMAT_LABELS, formatBytes, formatContext, formatInt, quantizationLabel } from "@/lib/format";
 import { useDebounced, useLibrary, useOptionMap, useServeOptions, useSettings, useTakesValue } from "@/lib/hooks";
 import { findConfig, findModel } from "@/lib/library";
-import { chooseSpec, lacksDrafter, setDrafter, type SpecContext } from "@/lib/speculation";
+import { chooseSpec, lacksDrafter, setDrafter, settleChange, type SpecContext } from "@/lib/speculation";
 import { baseName, cn, copyText, readStorage, writeStorage } from "@/lib/utils";
 import { EnvEditor } from "@/pages/configure/EnvEditor";
 import { FitCard } from "@/pages/configure/FitPanel";
@@ -984,10 +985,10 @@ export function ModelConfigurePage() {
   const dirtyRef = useRef(false);
   // The saved copy the draft was taken from: what a save compares with, so it sends only what this page changed.
   const baselineRef = useRef<ModelConfig | null>(null);
-  const [textEditing, setTextEditing] = useState(false);
+  // What was typed into the parameters box since it was last read, or null (parameterBox).
+  const [text, setText] = useState<string | null>(null);
   const textEditingRef = useRef(false);
-  textEditingRef.current = textEditing;
-  const [text, setText] = useState("");
+  textEditingRef.current = text !== null;
   const [helpOpen, setHelpOpen] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -998,7 +999,7 @@ export function ModelConfigurePage() {
   useEffect(() => {
     setDraft(null);
     baselineRef.current = null;
-    setTextEditing(false);
+    setText(null);
     setTextError(null);
   }, [id]);
 
@@ -1011,7 +1012,8 @@ export function ModelConfigurePage() {
 
   // Edits are what differs from the copy the draft was taken from, not from one that has just arrived. Text still being
   // typed in the parameters box is an edit before the box is left.
-  const typed = textEditing ? tokenize(text) : null;
+  const box = parameterBox(text, draft?.args ?? [], takesValue);
+  const typed = box.parsed;
   const textDirty = typed !== null && (typed.error !== null || !sameArgs(typed.args, draft?.args ?? []));
   const dirty = draft !== null && config !== null && (textDirty || draftDiffers(draft, baselineRef.current ?? config));
   dirtyRef.current = dirty;
@@ -1023,7 +1025,9 @@ export function ModelConfigurePage() {
 
   const args = draft?.args ?? [];
   const setArgs = (next: string[]) => setDraft((old) => (old ? { ...old, args: next } : old));
-  const form: FormContext = { args, setArgs, takesValue, defaultArgs: config?.default_args ?? [] };
+  // A control's change takes what depends on the drafting fields with it (the menus settle their own).
+  const setControlArgs = (next: string[]) => setArgs(model ? settleChange(args, next, { model, takesValue }) : next);
+  const form: FormContext = { args, setArgs: setControlArgs, takesValue, defaultArgs: config?.default_args ?? [] };
   const available = (flag: string) => optionMap === null || optionMap.has(flag);
 
   const { goTo, dialog: leaveDialog } = useLeaveGuard(
@@ -1063,7 +1067,7 @@ export function ModelConfigurePage() {
     dirtyRef.current = false;
     baselineRef.current = saved;
     setDraft(fromConfig(saved));
-    setTextEditing(false);
+    setText(null);
   };
 
   if (!library && libraryLoading) {
@@ -1129,7 +1133,7 @@ export function ModelConfigurePage() {
     .filter((entry) => entry.controls.length + entry.fields.length > 0);
   const sectionIds = ["serving", ...formSections.map((entry) => entry.section.id), "environment"];
   const envCount = (draft?.env ?? []).filter((row) => row.name.trim().length > 0).length;
-  const textValue = textEditing ? text : argsToText(args, takesValue);
+  const textValue = box.text;
   // The box holds text that cannot be read: the draft behind it still has the earlier parameters, so checks wait.
   const textProblem = typed?.error ?? null;
 
@@ -1138,8 +1142,8 @@ export function ModelConfigurePage() {
     // What the box shows is what is saved and started: text still being edited is read now, and one that cannot be
     // read stops the action (the draft behind it holds the earlier parameters).
     let submitted = draft;
-    if (textEditing) {
-      const parsed = tokenize(text);
+    if (typed !== null) {
+      const parsed = typed;
       if (parsed.error !== null) {
         setTextError(parsed.error);
         toast.error(`Launch parameters: ${parsed.error}`);
@@ -1147,7 +1151,7 @@ export function ModelConfigurePage() {
       }
       if (!sameArgs(parsed.args, submitted.args)) submitted = { ...submitted, args: parsed.args };
       setDraft(submitted);
-      setTextEditing(false);
+      setText(null);
     }
     const problem = envProblem(submitted.env, envCaseless);
     if (problem) {
@@ -1213,7 +1217,6 @@ export function ModelConfigurePage() {
     const base = argsToText(args, takesValue);
     const next = `${base}${base.length > 0 ? "\n" : ""}${option.flag} `;
     setText(next);
-    setTextEditing(true);
     setHelpOpen(false);
     window.setTimeout(() => {
       const area = textRef.current;
@@ -1451,25 +1454,20 @@ export function ModelConfigurePage() {
                     spellCheck={false}
                     rows={Math.min(22, Math.max(8, textValue.split("\n").length + 1))}
                     className="font-mono text-xs leading-5"
-                    onFocus={() => {
-                      if (!textEditing) {
-                        setText(argsToText(args, takesValue));
-                        setTextEditing(true);
-                      }
-                    }}
                     onChange={(event) => {
                       setText(event.target.value);
                       setTextError(null);
                     }}
                     onBlur={() => {
+                      if (typed === null) return; // nothing was typed: nothing to write
                       // A quote left open would swallow the lines after it: the text stays for the user to fix.
-                      const parsed = tokenize(text);
+                      const parsed = typed;
                       if (parsed.error !== null) {
                         setTextError(parsed.error);
                         return;
                       }
                       setArgs(parsed.args);
-                      setTextEditing(false);
+                      setText(null);
                     }}
                     aria-invalid={textError !== null}
                     aria-label="Launch parameters"
@@ -1487,7 +1485,7 @@ export function ModelConfigurePage() {
                 blocked={textProblem}
                 onSetArgs={(next) => {
                   setArgs(next);
-                  setTextEditing(false);
+                  setText(null);
                 }}
               />
 
@@ -1573,7 +1571,7 @@ export function ModelConfigurePage() {
                 dirtyRef.current = false;
                 baselineRef.current = config;
                 setDraft(fromConfig(config));
-                setTextEditing(false);
+                setText(null);
               }}
             >
               Discard
@@ -1692,7 +1690,7 @@ export function ModelConfigurePage() {
           // The script's parameters and environment replace the page's; its other unsaved edits stay.
           const fresh = fromConfig(saved);
           baselineRef.current = saved;
-          setTextEditing(false);
+          setText(null);
           setDraft((old) => (old ? { ...old, args: fresh.args, env: fresh.env } : fresh));
         }}
       />

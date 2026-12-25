@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Hint } from "@/components/ui/tooltip";
 import { IMAGE_ACCEPT, readImages, type ImageSupport } from "@/lib/chat";
+import { composerDrafts, imageReads } from "@/lib/composer-drafts";
 import { cn } from "@/lib/utils";
 
 export interface ComposerHandle {
@@ -12,22 +13,17 @@ export interface ComposerHandle {
   addFiles: (files: File[]) => void;
 }
 
-/** Unsent text and images per chat, kept while the page shows another chat. */
-const drafts = new Map<string, { text: string; images: string[] }>();
-
-/** The composer showing a chat (while mounted), and the image reads still running for a chat: a read belongs to the
- * chat it was started in, whichever chat the page shows when it ends. */
+/** The composer showing a chat (while mounted). */
 interface Showing {
   add: (images: string[]) => void;
   reading: (count: number) => void;
 }
 const showing = new Map<string, Showing>();
-const reads = new Map<string, number>();
 
 function changeReads(chatId: string, delta: number): void {
-  const count = Math.max(0, (reads.get(chatId) ?? 0) + delta);
-  if (count === 0) reads.delete(chatId);
-  else reads.set(chatId, count);
+  const count = Math.max(0, (imageReads.get(chatId) ?? 0) + delta);
+  if (count === 0) imageReads.delete(chatId);
+  else imageReads.set(chatId, count);
   showing.get(chatId)?.reading(count);
 }
 
@@ -38,8 +34,8 @@ function attach(chatId: string, images: string[]): void {
     open.add(images);
     return;
   }
-  const draft = drafts.get(chatId);
-  drafts.set(chatId, { text: draft?.text ?? "", images: [...(draft?.images ?? []), ...images] });
+  const draft = composerDrafts.get(chatId);
+  composerDrafts.set(chatId, { text: draft?.text ?? "", images: [...(draft?.images ?? []), ...images] });
 }
 
 /** The highest the prompt box grows before it scrolls. */
@@ -64,10 +60,10 @@ export function Composer({
   onStop: () => void;
   ref?: Ref<ComposerHandle>;
 }) {
-  const [text, setText] = useState(() => drafts.get(chatId)?.text ?? "");
-  const [images, setImages] = useState<string[]>(() => drafts.get(chatId)?.images ?? []);
+  const [text, setText] = useState(() => composerDrafts.get(chatId)?.text ?? "");
+  const [images, setImages] = useState<string[]>(() => composerDrafts.get(chatId)?.images ?? []);
   // Images of this chat still being read: a turn is sent after them, not before (they would join the next one).
-  const [reading, setReading] = useState(() => reads.get(chatId) ?? 0);
+  const [reading, setReading] = useState(() => imageReads.get(chatId) ?? 0);
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -80,8 +76,8 @@ export function Composer({
   }, [chatId]);
 
   useEffect(() => {
-    if (text.length > 0 || images.length > 0) drafts.set(chatId, { text, images });
-    else drafts.delete(chatId);
+    if (text.length > 0 || images.length > 0) composerDrafts.set(chatId, { text, images });
+    else composerDrafts.delete(chatId);
   }, [chatId, text, images]);
 
   useLayoutEffect(() => {

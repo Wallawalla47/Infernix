@@ -2,17 +2,15 @@ import { memo, useDeferredValue, useMemo, type ReactNode } from "react";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
 
 import { CopyButton } from "@/components/CopyButton";
+import { normalizeMath, REMARK_PLUGINS } from "@/lib/markdown";
 import { cn } from "@/lib/utils";
 import { installKatexStyle } from "./katex-style";
 import "./chat.css";
 
 installKatexStyle();
 
-const REMARK_PLUGINS: Options["remarkPlugins"] = [remarkGfm, remarkMath];
 // KaTeX first: it replaces the `language-math` code blocks highlight.js would otherwise take.
 const REHYPE_PLUGINS: Options["rehypePlugins"] = [[rehypeKatex, { strict: "ignore" }], rehypeHighlight];
 
@@ -82,25 +80,6 @@ const COMPONENTS: Components = {
     </div>
   ),
 };
-
-// Code spans and fences (an unterminated fence runs to the end, as while it streams).
-const CODE_SPANS = /(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]+`)/g;
-
-/** Models also write LaTeX as \[...\] and \(...\), which remark-math does not read: rewrite them
- * as $$...$$ and $...$ outside code. */
-export function normalizeMath(text: string): string {
-  if (!text.includes("\\[") && !text.includes("\\(")) return text;
-  return text
-    .split(CODE_SPANS)
-    .map((part, index) =>
-      index % 2 === 1
-        ? part
-        : part
-            .replace(/\\\[([\s\S]+?)\\\]/g, (_match: string, math: string) => `\n$$\n${math.trim()}\n$$\n`)
-            .replace(/\\\(([\s\S]+?)\\\)/g, (_match: string, math: string) => `$${math}$`),
-    )
-    .join("");
-}
 
 /** Markdown with GFM (tables, task lists), LaTeX and highlighted code. While text streams in,
  * rendering runs at a lower priority than input and skips versions it cannot keep up with. */

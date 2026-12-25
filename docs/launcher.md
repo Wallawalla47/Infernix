@@ -79,6 +79,10 @@ pick up a drafter or n-gram volume added later; once changed, the saved paramete
 
 ## Dashboard
 
+Every page follows the launcher over an event stream. A tab hidden for five seconds closes its stream, since a browser
+allows only six connections to one address over all its tabs, and on being shown opens it again and reads everything
+afresh. A reply that is streaming keeps its connection, in a hidden tab too.
+
 One page, top to bottom:
 
 - **Status**: the loaded model, its state (idle, starting with the latest startup line, ready,
@@ -415,6 +419,11 @@ it takes: one that reads no artifact removes `--draft-model`, and one that needs
 library that fits (it cannot be chosen when there is none). Auto takes the default configuration's companion again.
 **Draft tokens** takes a number only beside a named drafter, which needs a number or `auto`; Auto chooses the length
 itself. Naming a DFlash2 companion while another drafter or Off is chosen returns to Auto, which reads it.
+A change of **Draft tokens** or **N-gram copy drafts** takes what depends on it too: without copies their other settings
+go (N-gram trees need the option itself, under Auto too), a fixed length removes a minimum probability set beside
+`auto` and a tree table too small for it, and on Muse Glimmer 1.5 a fixed length removes copies and trees while setting
+copies sets the length to `auto`. A choice of drafter also removes a tree table where Auto will draft without trees,
+and on Inkling 2 the tree paths once no tree option is left.
 
 **Idle unload.** Minutes without requests after which this configuration's server is stopped (the
 next request loads it again); **Settings → Idle unload** is the default for configurations that do
@@ -710,7 +719,9 @@ one; the page then offers to load the stored chat or to keep its copy. A chat th
 is reported as an error and stays in the list. A save that is rejected (a title that is not text, say) leaves the
 stored chat as it was.
 
-- Replies stream as Markdown (tables, task lists, maths, highlighted code with a copy button); a
+- Replies stream as Markdown (tables, task lists, maths, highlighted code with a copy button). Maths is between
+  $$ signs, in LaTeX brackets, or between single dollars by Pandoc's rule (no space just inside them, no digit right
+  after the closing one), so prices and shell variables stay text. A
   model's thinking (`reasoning_content`) shows as a collapsible block. **Stop** ends the request;
   a reply can be regenerated, a message edited and sent again, and either deleted (**Undo** puts it back). A reply ends with the server's `[DONE]`: a
   connection that closes before it keeps what arrived, marked as cut short; a reply that failed (or was cut short)
@@ -718,8 +729,13 @@ stored chat as it was.
 - Images (PNG, JPEG, WebP, GIF, up to 20 MB each) are attached, pasted or dropped onto the chat and
   sent as `image_url` parts. A configuration takes images only when its parameters include
   `--vision` (and the artifact has a vision tower); otherwise the chat says so before sending.
-- **Options**: system prompt, temperature, maximum tokens and thinking
-  (`chat_template_kwargs.enable_thinking`).
+- **Options**: system prompt, temperature, maximum tokens and **Thinking**: **Default** (the start) sends nothing, so the
+  configuration's setting decides; **On** and **Off** send `chat_template_kwargs.enable_thinking`. Mistral 5 Nano cannot
+  turn reasoning off, so **Off** sends it `reasoning_effort` `low` instead.
+- A new chat that holds typed text, attached images or a changed setting stays when another chat is opened, at the top
+  of the list, and **New chat** returns to it.
+- A reply is signed with the model id of the configuration that answered; where none has it (an attached server, a
+  configuration deleted since), with the model id the server answered as.
 - Under the prompt box, the last reply's figures, live while it streams: time to first token (as
   the page saw it, a model load included), prefill tok/s, decode tok/s and the prefix-cache hit
   rate (cached tokens of the prompt), from the server's `timings`, then its usage, then its prompt

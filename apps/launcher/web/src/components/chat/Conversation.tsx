@@ -36,6 +36,8 @@ export function Conversation({ entry, className }: { entry: ChatEntry; className
   const { chat, reply } = entry;
   const messages = chat.messages;
   const answering = useLive((live) => pinnedConfig(chat.model, live.instance));
+  // An attached server's model is in no configuration: its own name for it is shown.
+  const answeringAlias = useLive((live) => (live.instance?.model_key === answering ? live.instance.alias : null));
   const busy = reply !== null;
 
   const toEnd = useCallback((smooth = false) => {
@@ -100,7 +102,10 @@ export function Conversation({ entry, className }: { entry: ChatEntry; className
               <div className="max-w-md">
                 <div className="font-medium">Start a conversation</div>
                 <div className="mt-1 text-sm text-muted-foreground">
-                  Messages go to {answering === null ? "the loaded model" : modelName(library, answering)}
+                  Messages go to{" "}
+                  {answering === null
+                    ? "the loaded model"
+                    : modelName(library, answering, answeringAlias)}
                   {answering !== chat.model ? ", which is pinned," : ""} through the launcher's OpenAI endpoint, like any
                   client's. A model that is not loaded loads with the first message.
                 </div>
@@ -112,7 +117,7 @@ export function Conversation({ entry, className }: { entry: ChatEntry; className
                 key={message.id}
                 chatId={chat.id}
                 message={message}
-                modelLabel={modelName(library, message.model)}
+                modelLabel={modelName(library, message.model, message.answered_as)}
                 live={reply?.message_id === message.id ? reply.live : null}
                 busy={busy}
                 last={message.id === lastId}

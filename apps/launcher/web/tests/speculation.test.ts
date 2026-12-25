@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { getFlagString, hasFlag, makeTakesValue, setFlag } from "@/lib/args";
-import { chooseSpec, draftTokensRule, lacksDrafter, setDrafter, typedValue, type SpecContext, type SpecDrafter } from "@/lib/speculation";
+import { chooseSpec, draftTokensRule, lacksDrafter, setDrafter, settleChange, typedValue, type SpecContext, type SpecDrafter } from "@/lib/speculation";
 
 interface Step {
   spec?: string;
@@ -99,7 +99,7 @@ export function run(): string[] {
   check(text(ended) === "--draft-model d.infernix --spec auto --draft-tokens auto", `a DFlash2 companion ends --spec dspine: ${text(ended)}`);
   check(text(setDrafter(ended, "s.infernix", true, flash)) === text(spine), "and back");
   check(text(setDrafter(spine, null, false, flash)) === "--spec auto --draft-tokens auto", "clearing it returns to Auto");
-  check(text(setDrafter(["--spec", "mtp"], null, false, flash)) === "--spec mtp", "another --spec stays");
+  check(text(setDrafter(["--spec", "mtp"], null, false, flash)) === "--spec mtp --draft-tokens auto", "another --spec stays, settled");
   check(text(setDrafter(["--spec", "off"], "d.infernix", false, flash)) === "--spec auto --draft-model d.infernix", "naming a companion drafts with it");
 
   // Drafter artifacts.
@@ -120,5 +120,56 @@ export function run(): string[] {
   }
   check(typedValue(rule(["--spec", "mtp"]), "", false) === "auto" && typedValue(rule(["--spec", "mtp"]), "3", true) === "3", "a named drafter keeps a length");
   check(typedValue(undefined, "", false) === null && typedValue(undefined, "512", true) === "512", "a control without a rule takes both");
+  // IC-D209, IC-D245: what depends on a setting goes with it, whichever control changed it.
+  {
+    const inklingSpark: SpecContext = {
+      ...inkling,
+      model: { ...inkling.model, has_dspark: true },
+      drafters: [drafter("c.infernix", "dflash2")],
+    };
+    const companion = ["--spec", "dflash2", "--draft-model", "c.infernix", "--draft-tokens", "auto", "--draft-tree-nodes", "16"];
+    const gone = text(chooseSpec(companion, "auto", inklingSpark));
+    check(gone === "--spec auto --draft-tokens auto", `Inkling 2 back on Auto (DSpark) keeps no trees: ${gone}`);
+    for (const spec of ["dspark", "off"]) {
+      const got = chooseSpec([...companion, "--draft-tree-paths", "2"], spec, inklingSpark);
+      check(
+        !hasFlag(got, "--draft-tree-paths", takesValue) && !hasFlag(got, "--draft-tree-nodes", takesValue),
+        `Inkling 2 ${spec}: no tree setting stays: ${text(got)}`,
+      );
+    }
+    const underAuto = ["--draft-model", "c.infernix", "--draft-tokens", "auto", "--draft-tree-nodes", "16"];
+    const cleared = setDrafter(underAuto, null, false, inklingSpark);
+    check(!hasFlag(cleared, "--draft-tree-nodes", takesValue), `clearing the companion under Auto settles too: ${text(cleared)}`);
+    const flashAlone = setDrafter(["--draft-model", "d.infernix", "--draft-tree-nodes", "16"], null, false, contextOf("qwen4_exp_text", false, []));
+    check(!hasFlag(flashAlone, "--draft-tree-nodes", takesValue), `Flash-Next's Auto without a companion keeps no tree table: ${text(flashAlone)}`);
+    const beside: SpecContext = { ...flash, defaultArgs: ["--draft-model", "d.infernix"] };
+    const flashBeside = chooseSpec(["--spec", "dflash2", "--draft-model", "d.infernix", "--draft-tree-nodes", "16"], "auto", beside);
+    check(hasFlag(flashBeside, "--draft-tree-nodes", takesValue), `...and keeps it with one: ${text(flashBeside)}`);
+
+    const change = (before: string[], flag: string, value: string | null, context: SpecContext) =>
+      text(settleChange(before, setFlag(before, flag, value, takesValue), context));
+    const full = ["--spec", "mtp", "--draft-tokens", "auto", "--ngram-draft-tokens", "7", "--ngram-tree-nodes", "16", "--ngram-archive-mib", "512"];
+    const copiesOff = change([...full, "--ngram-min-match", "24"], "--ngram-draft-tokens", "0", qwen35);
+    check(copiesOff === "--spec mtp --draft-tokens auto --ngram-draft-tokens 0", `copies turned off take their settings: ${copiesOff}`);
+    const unset = change(["--ngram-draft-tokens", "7", "--ngram-tree-nodes", "16"], "--ngram-draft-tokens", null, qwen35);
+    check(unset === "", `N-gram trees need a copy window, under Auto too: ${unset}`);
+    const muse = contextOf("muse_glimmer_text", true, []);
+    const tuned = ["--spec", "dflash2", "--draft-tokens", "auto", "--ngram-draft-tokens", "63", "--ngram-min-match", "8", "--draft-tree-nodes", "16"];
+    const fixed = change(tuned, "--draft-tokens", "5", muse);
+    check(fixed === "--spec dflash2 --draft-tokens 5", `a number beside Muse's copies and trees drops them: ${fixed}`);
+    const copied = change(["--spec", "dflash2", "--draft-tokens", "5"], "--ngram-draft-tokens", "63", muse);
+    check(copied === "--spec dflash2 --draft-tokens auto --ngram-draft-tokens 63", `copies on Muse set the length to auto: ${copied}`);
+    const chosen = text(chooseSpec(["--draft-tokens", "auto", "--ngram-draft-tokens", "63"], "dflash2", muse));
+    check(chosen === "--draft-tokens auto --ngram-draft-tokens 63 --spec dflash2", `choosing a drafter keeps copies and auto: ${chosen}`);
+    const cut = change(["--spec", "mtp", "--draft-tokens", "4", "--spec-min-p", "0.4"], "--draft-tokens", "auto", flash);
+    check(cut === "--spec mtp --draft-tokens auto", `auto takes no cut on the Qwen4 MTP: ${cut}`);
+    const small = change(["--spec", "mtp", "--draft-tokens", "2", "--draft-tree-nodes", "5,5"], "--draft-tokens", "4", qwen35);
+    check(small === "--spec mtp --draft-tokens 4", `a tree smaller than the length + 2 goes: ${small}`);
+    const large = change(["--spec", "mtp", "--draft-tokens", "2", "--draft-tree-nodes", "8,8,0"], "--draft-tokens", "4", qwen35);
+    check(large === "--spec mtp --draft-tokens 4 --draft-tree-nodes 8,8,0", `a large enough one stays: ${large}`);
+    const other = ["--spec", "mtp", "--ngram-min-match", "24"];
+    check(settleChange(other, [...other, "--vision"], qwen35).join() === [...other, "--vision"].join(), "another field changes nothing");
+  }
+
   return failures;
 }

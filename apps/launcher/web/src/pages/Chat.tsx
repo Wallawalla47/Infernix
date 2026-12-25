@@ -18,6 +18,7 @@ import {
   createDraft,
   discardDraft,
   imageSupport,
+  keptDraft,
   lastOpenChat,
   latestStats,
   openChat,
@@ -83,6 +84,12 @@ export function ChatPage() {
   };
 
   const newChat = () => {
+    // A new chat left with something in it is the new chat.
+    const kept = keptDraft();
+    if (kept !== null && kept !== id) {
+      select(kept);
+      return;
+    }
     if (entry && !entry.saved && entry.chat.messages.length === 0) {
       setListOpen(false);
       return;
@@ -96,7 +103,8 @@ export function ChatPage() {
     setParams({ id: next ? next.id : createDraft(entry ? { model: entry.chat.model, options: entry.chat.options } : null) }, { replace: true });
   };
 
-  const draft = entry && !entry.saved ? entry : null;
+  const keptEntry = useChatEntry(keptDraft());
+  const draft = entry && !entry.saved ? entry : keptEntry;
   const listButton = wide ? null : (
     <Button variant="ghost" size="icon-sm" aria-label="Chats" onClick={() => setListOpen(true)}>
       <PanelLeft />

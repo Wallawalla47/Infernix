@@ -8,7 +8,7 @@ import type { DrafterArtifact, ModelArtifact } from "./api-types";
 import { getFlagString, setFlag, type TakesValue } from "./args";
 
 /** What the choices read of a model and of the library's drafter artifacts. */
-export type SpecModel = Pick<ModelArtifact, "key" | "model_type" | "has_dflash2">;
+export type SpecModel = Pick<ModelArtifact, "key" | "model_type" | "has_dflash2"> & Partial<Pick<ModelArtifact, "has_dspark">>;
 export type SpecDrafter = Pick<DrafterArtifact, "path" | "kind" | "compatible_models" | "modified">;
 
 export interface SpecContext {
@@ -32,6 +32,12 @@ interface FamilyRules {
   drafters: Record<string, DrafterRules>;
   /** N-gram copies run only beside a drafter. */
   copiesNeedDrafter?: boolean;
+  /** Each round chooses between a copy and the drafter: copies and draft trees take no fixed --draft-tokens. */
+  copiesNeedAuto?: boolean;
+  /** Which DFlash2 drafter Auto drafts with, when it is not every drafter that verifies trees: none without one. */
+  autoTrees?: (model: SpecModel) => boolean;
+  /** --draft-tree-paths is refused where no tree option is left. */
+  pathsNeedTrees?: boolean;
 }
 
 const QWEN35: FamilyRules = {
@@ -44,6 +50,8 @@ const QWEN35: FamilyRules = {
   copiesNeedDrafter: true,
 };
 const QWEN4: FamilyRules = {
+  // Without a DFlash2 drafter Auto takes MTP, which verifies no trees.
+  autoTrees: (model) => model.has_dflash2,
   drafters: {
     mtp: { most: 7, minP: "fixed" },
     dflash2: { most: 7, minP: true, trees: true },
@@ -55,9 +63,14 @@ const FAMILIES: Record<string, FamilyRules> = {
   qwen3_5_moe_text: QWEN35,
   qwen4_exp_text: QWEN4,
   qwen4_moe_text: QWEN4,
-  inkling2_loop_text: { drafters: { dspark: { most: 7 }, dflash2: { most: 7, trees: true } } },
+  inkling2_loop_text: {
+    drafters: { dspark: { most: 7 }, dflash2: { most: 7, trees: true } },
+    // Auto takes the bundled DSpark drafter, which verifies chains, before a DFlash2 one.
+    autoTrees: (model) => !model.has_dspark && model.has_dflash2,
+    pathsNeedTrees: true,
+  },
   mistral_large5: { drafters: { mtp: { most: 7, minP: true, trees: true } } },
-  muse_glimmer_text: { drafters: { dflash2: { most: 15, trees: true } } },
+  muse_glimmer_text: { drafters: { dflash2: { most: 15, trees: true } }, copiesNeedAuto: true },
 };
 /** A model this page does not know: the server says what it refuses. */
 const UNKNOWN_DRAFTER: DrafterRules = { most: 15, minP: true, trees: true };
@@ -120,12 +133,53 @@ function settle(args: readonly string[], spec: string, model: SpecModel, takesVa
     // The 27B's DSpine refuses the proposal head, and the 35B's DSpine2 decoded faster from the full head.
     if (spec === "dspine") drop("--lm-head-draft");
   }
+  return prune(next, spec, model, takesValue, "length");
+}
+
+/** `args` without the settings that depend on one that is not there. `keep`: which of the two stays where they cannot
+ * both (copies beside a fixed --draft-tokens on a family whose copies need auto): the one the user has just set. */
+function prune(args: readonly string[], spec: string, model: SpecModel, takesValue: TakesValue, keep: "length" | "copies"): string[] {
+  let next = [...args];
+  const value = (flag: string) => getFlagString(next, flag, takesValue);
+  const drop = (...flags: string[]) => {
+    for (const flag of flags) next = setFlag(next, flag, null, takesValue);
+  };
+  const family = FAMILIES[model.model_type];
+  const drafter = family?.drafters[spec] ?? UNKNOWN_DRAFTER;
+  const fixed = () => /^[1-9]\d*$/.test(value("--draft-tokens"));
+  if (family?.copiesNeedAuto && spec !== "off" && fixed() && value("--ngram-draft-tokens") !== "" && value("--ngram-draft-tokens") !== "0") {
+    if (keep === "copies") next = setFlag(next, "--draft-tokens", "auto", takesValue);
+    else drop("--ngram-draft-tokens");
+  }
+  if (spec !== "off" && spec !== "auto" && drafter.minP === "fixed" && !fixed()) drop("--spec-min-p");
+  // A tree table: sizes, each 0 or at least the fixed length + 2.
+  const table = () => value("--draft-tree-nodes").split(",").map(Number).filter((size) => size > 0);
+  const tooSmall = fixed() && table().some((size) => size < Number(value("--draft-tokens")) + 2);
+  const autoChains = spec === "auto" && family?.autoTrees !== undefined && value("--draft-model") === "" && !family.autoTrees(model);
+  if (tooSmall || (table().length > 0 && (autoChains || (family?.copiesNeedAuto && fixed())))) drop("--draft-tree-nodes");
   // The copies' own settings, where the choice leaves no copies (without the option only Auto copies).
-  const copies = getFlagString(next, "--ngram-draft-tokens", takesValue);
+  const copies = value("--ngram-draft-tokens");
   if (copies === "0" || (copies === "" && spec !== "auto")) {
     drop("--ngram-min-match", "--ngram-tree-nodes", "--ngram-archive-mib", "--ngram-session-mib", "--ngram-native-sessions");
   }
+  // N-gram trees need the option itself, under Auto too.
+  if (copies === "") drop("--ngram-tree-nodes");
+  if (family?.pathsNeedTrees && value("--draft-tree-nodes") === "" && value("--ngram-tree-nodes") === "") drop("--draft-tree-paths");
   return next;
+}
+
+/** `after` (`before` with one control changed) with what depends on --draft-tokens or --ngram-draft-tokens settled when
+ * one of them is what changed; what the user has just set stays. */
+export function settleChange(
+  before: readonly string[],
+  after: readonly string[],
+  { model, takesValue }: Pick<SpecContext, "model" | "takesValue">,
+): string[] {
+  const changed = (flag: string) => getFlagString(before, flag, takesValue) !== getFlagString(after, flag, takesValue);
+  const length = changed("--draft-tokens");
+  const copies = changed("--ngram-draft-tokens");
+  if (!length && !copies) return [...after];
+  return prune(after, specOf(after, takesValue), model, takesValue, copies && !length ? "copies" : "length");
 }
 
 /** Chooses a drafter (`spec`: off, auto or a drafter's name). `offIsExplicit`: the server lists `off`, so it is
@@ -156,8 +210,8 @@ export function setDrafter(
   const named = setFlag(args, "--draft-model", path, takesValue);
   const reads = path === null ? before !== "dspine" && (before !== "dflash2" || model.has_dflash2) : before === "auto" || before === "dflash2";
   const spec = path !== null && spine ? "dspine" : reads ? before : "auto";
-  if (spec === before && spec !== "dspine") return named;
-  return settle(setFlag(named, "--spec", spec, takesValue), spec, model, takesValue);
+  const chosen = spec === before && spec !== "dspine" ? named : setFlag(named, "--spec", spec, takesValue);
+  return settle(chosen, spec, model, takesValue);
 }
 
 /** What a control for "auto" or a number may hold beside the other parameters. */

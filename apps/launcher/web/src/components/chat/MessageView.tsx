@@ -36,12 +36,15 @@ interface MessageViewProps {
 function EditBox({
   initial,
   allowEmpty,
+  busy,
   onCancel,
   onSend,
 }: {
   initial: string;
   /** The message has images, so it may go without text. */
   allowEmpty: boolean;
+  /** A reply is streaming: the edit waits, and the box stays. */
+  busy: boolean;
   onCancel: () => void;
   onSend: (text: string) => void;
 }) {
@@ -53,7 +56,7 @@ function EditBox({
     area.focus();
     area.setSelectionRange(area.value.length, area.value.length);
   }, []);
-  const ready = text.trim().length > 0 || allowEmpty;
+  const ready = !busy && (text.trim().length > 0 || allowEmpty);
   const send = () => {
     if (ready) onSend(text.trim());
   };
@@ -126,10 +129,10 @@ function UserMessage({ chatId, message, busy, last, onOpenImage }: MessageViewPr
         <EditBox
           initial={message.content}
           allowEmpty={message.images.length > 0}
+          busy={busy}
           onCancel={() => setEditing(false)}
           onSend={(text) => {
-            setEditing(false);
-            editAndResend(qc, chatId, message.id, text);
+            if (editAndResend(qc, chatId, message.id, text)) setEditing(false);
           }}
         />
       ) : message.content.length > 0 ? (
