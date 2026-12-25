@@ -68,7 +68,7 @@ int run_target_projection_case(DevicePackedWeight& parent, DevicePackedWeight* g
                                int tokens, ops::LinearPolicy policy, bool replay = false) {
     constexpr int hidden = 5120, qrows = 6144, kvrows = 1024;
     const bool dual      = gate_value != nullptr;
-    auto activation      = make_bf16_activation(hidden, tokens, 101U + tokens);
+    auto activation      = make_gained_activation(hidden, tokens, 101U + tokens);
     auto activation_bits = bf16_bits(activation);
     DeviceBuffer input   = to_device(activation_bits);
     GuardedBf16Tensor query(qrows, tokens), gate(qrows, tokens), key(kvrows, tokens),
@@ -276,7 +276,7 @@ int run_bf16_target_case(DeviceWeight& parent, std::int32_t tokens, bool replay 
     constexpr std::int32_t kQRows      = 6144;
     constexpr std::int32_t kKvRows     = 1024;
     constexpr std::int32_t kParentRows = 14336;
-    std::vector<float> activation      = make_bf16_activation(kHidden, tokens, 317U + tokens);
+    std::vector<float> activation      = make_gained_activation(kHidden, tokens, 317U + tokens);
     std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
     DeviceBuffer device_activation             = to_device(activation_bits);
 
@@ -377,7 +377,7 @@ int run_nvfp4_target_case(DevicePackedWeight& parent, std::int32_t tokens,
     constexpr std::int32_t kQRows  = 6144;
     constexpr std::int32_t kKvRows = 1024;
     const std::vector<float> activation =
-        make_bf16_activation(kHidden, tokens, 337U + static_cast<std::uint32_t>(tokens));
+        make_gained_activation(kHidden, tokens, 337U + static_cast<std::uint32_t>(tokens));
     const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
     DeviceBuffer device_activation                   = to_device(activation_bits);
 
@@ -552,7 +552,7 @@ int run_q8_target_case(DevicePackedWeight& parent, std::int32_t tokens,
     const std::int32_t kHidden          = geometry.hidden;
     const std::int32_t kQRows           = geometry.q_rows;
     constexpr std::int32_t kKvRows      = 512;
-    const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 201U + tokens);
+    const std::vector<float> activation = make_gained_activation(kHidden, tokens, 201U + tokens);
     const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
     DeviceBuffer device_activation                   = to_device(activation_bits);
 
@@ -615,7 +615,7 @@ int run_q8_target() {
 int run_q8_qkv_case(DevicePackedWeight& parent, std::int32_t hidden, const char* profile,
                     std::int32_t tokens, bool graph_replay = false, int sample_rows = 7, int kQRows = 4096,
                     int kKvRows = 1024) {
-    std::vector<float> activation  = make_bf16_activation(hidden, tokens, 301U + tokens);
+    std::vector<float> activation  = make_gained_activation(hidden, tokens, 301U + tokens);
     auto activation_bits           = bf16_bits(activation);
     DeviceBuffer device_activation = to_device(activation_bits);
     GuardedBf16Tensor query(kQRows, tokens), key(kKvRows, tokens), value(kKvRows, tokens);

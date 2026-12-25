@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/weight.h"
+#include "ops/hashed_inputs.h"
 #include "ops/host_parallel.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
@@ -24,20 +25,12 @@ namespace infernix::test::input_projection {
 inline constexpr ReductionCriterion kAttnInputProjA4Tolerance{0.16, 1.0 / 256.0, 0.16};
 inline constexpr std::int32_t kA4SampleRows = 31;
 
+// At least 32 rows, whatever a caller asks for: hashed_inputs::spread_rows.
 inline std::vector<std::int32_t> sampled_rows(std::int32_t rows, std::int32_t sample_count = 7) {
     if (rows <= 0 || sample_count <= 0) {
         throw std::invalid_argument("sampled_rows requires positive extents");
     }
-    std::vector<std::int32_t> result;
-    const std::int32_t selected = std::min(rows, sample_count);
-    for (std::int32_t sample = 0; sample < selected; ++sample) {
-        const std::int32_t row =
-            selected == 1 ? 0
-                          : static_cast<std::int32_t>(
-                                (static_cast<std::int64_t>(rows - 1) * sample) / (selected - 1));
-        if (std::find(result.begin(), result.end(), row) == result.end()) { result.push_back(row); }
-    }
-    return result;
+    return hashed_inputs::spread_rows(rows, std::max(sample_count, 32));
 }
 
 inline std::vector<float> make_bf16_activation(std::int32_t rows, std::int32_t tokens,
@@ -45,6 +38,17 @@ inline std::vector<float> make_bf16_activation(std::int32_t rows, std::int32_t t
     std::vector<float> values(static_cast<std::size_t>(rows) * tokens);
     fill_uniform(values, seed, -0.01F, 0.01F);
     round_to_bf16(values);
+    return values;
+}
+
+// The same as an Op's activation: each 16-row group and each column times its own power of two, upwards,
+// since 4-bit scales of values this small would otherwise round to zero.
+inline std::vector<float> make_gained_activation(std::int32_t rows, std::int32_t tokens, std::uint32_t seed) {
+    std::vector<float> values = make_bf16_activation(rows, tokens, seed);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        values[i] = std::ldexp(values[i], hashed_inputs::gain_exponent(seed, static_cast<std::int64_t>(i % rows),
+                                                                       static_cast<std::int64_t>(i / rows)));
+    }
     return values;
 }
 

@@ -84,7 +84,7 @@ std::vector<double> offset_rmsnorm_fp64(const std::vector<float>& residual,
 
 int run_case(const Weight& weight, const quantized_weight::PackedWeight& host, int tokens,
              bool measure) {
-    const auto values            = make_bf16_activation(kHidden, tokens, 871U + tokens);
+    const auto values            = make_gained_activation(kHidden, tokens, 871U + tokens);
     auto gains                   = make_bf16_activation(kHidden, 1, 119U);
     const auto value_bits        = bf16_bits(values);
     const auto gain_bits         = bf16_bits(gains);
@@ -256,7 +256,7 @@ int run_lora_case(const Weight& weight, int tokens, bool zero_b = false, int ran
     site.addend.segment[2] = {2 * kQRows + kKvRows, 0, 2.0F};
     site.addend.segment[3] = {kParentRows, kRank, 1.5F};
 
-    const auto value_bits        = bf16_bits(make_bf16_activation(kHidden, tokens, 913U + tokens));
+    const auto value_bits        = bf16_bits(make_gained_activation(kHidden, tokens, 913U + tokens));
     const auto gain_bits         = bf16_bits(make_bf16_activation(kHidden, 1, 121U));
     DeviceBuffer residual_buffer = to_device(value_bits);
     DeviceBuffer gain_buffer     = to_device(gain_bits);

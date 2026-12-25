@@ -166,6 +166,10 @@ infernix_add_family_op_test(infernix_fp8_row_f32_test FAMILY projection
 infernix_add_test(infernix_linear_route_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear/test_linear_route.cpp"
   LIBRARIES infernix_ops)
+# The dense tests' own data: packed weights without equal rows, hashed inputs with gains, row samples (host-only).
+infernix_add_test(infernix_op_fixtures_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fixtures.cpp"
+  LIBRARIES infernix_ops)
 
 # Low-rank terms on a mixture's routed experts: the Ops at every family's expert shape against the reference sequence and an FP64 oracle.
 infernix_add_family_op_test(infernix_expert_lora_test FAMILY projection

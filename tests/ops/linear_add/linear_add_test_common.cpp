@@ -4,6 +4,7 @@
 
 #include "infernix/ops/linear_add.h"
 #include "ops/direct_bf16_weight.h"
+#include "ops/hashed_inputs.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -106,14 +107,10 @@ std::vector<std::uint16_t> make_activation(std::int32_t k, std::int32_t t, std::
     std::vector<std::uint16_t> result(checked_elements(k, t, "activation"));
     for (std::int32_t token = 0; token < t; ++token) {
         for (std::int32_t column = 0; column < k; ++column) {
-            const std::uint64_t token_block = static_cast<std::uint64_t>(token / 256);
-            const std::uint64_t coordinate =
-                static_cast<std::uint64_t>(column) * 17U + static_cast<std::uint64_t>(token) * 31U +
-                static_cast<std::uint64_t>(seed) * 13U +
-                token_block * (static_cast<std::uint64_t>(column / 256) * 13U + 47U);
-            const int raw = 32 + static_cast<int>(coordinate & 0x5fU);
-            result[static_cast<std::size_t>(token) * k + column] =
-                test::f32_to_bf16(static_cast<float>(raw) * (1.0F / 256.0F));
+            // Positive, as these sums' criteria expect, and divided by the hashed gain.
+            const int raw = 32 + (test::hashed_inputs::byte(seed, column, token) & 0x5f);
+            result[static_cast<std::size_t>(token) * k + column] = test::f32_to_bf16(std::ldexp(
+                static_cast<float>(raw) * (1.0F / 256.0F), -test::hashed_inputs::gain_exponent(seed, column, token)));
         }
     }
     return result;
@@ -123,14 +120,8 @@ std::vector<std::uint16_t> make_residual(std::int32_t n, std::int32_t t, std::ui
     std::vector<std::uint16_t> result(checked_elements(n, t, "residual"));
     for (std::int32_t token = 0; token < t; ++token) {
         for (std::int32_t row = 0; row < n; ++row) {
-            const std::uint64_t token_block = static_cast<std::uint64_t>(token / 256);
-            const std::uint64_t coordinate =
-                static_cast<std::uint64_t>(row) * 23U + static_cast<std::uint64_t>(token) * 41U +
-                static_cast<std::uint64_t>(seed) * 7U +
-                token_block * (static_cast<std::uint64_t>(row / 256) * 17U + 29U);
-            const int raw = static_cast<int>(coordinate & 0xffU);
-            result[static_cast<std::size_t>(token) * n + row] =
-                test::f32_to_bf16(static_cast<float>(raw - 128) * (1.0F / 128.0F));
+            result[static_cast<std::size_t>(token) * n + row] = test::f32_to_bf16(
+                static_cast<float>(test::hashed_inputs::byte(seed, row, token) - 128) * (1.0F / 128.0F));
         }
     }
     return result;
@@ -311,7 +302,7 @@ int run_shape(std::string_view label, WeightFormat format, const ShapeCase& shap
     const std::int32_t maximum_t = tokens.back();
 
     const std::vector<std::int32_t> oracle_rows =
-        shape.full_output ? all_indices(shape.n) : sampled_indices(shape.n);
+        shape.full_output ? all_indices(shape.n) : test::hashed_inputs::spread_rows(shape.n);
     const QType qtype                      = qtype_for(format);
     const HostWeight host_weight           = make_weight(format, shape);
     const std::vector<float> oracle_weight = materialize_weight_rows(host_weight, oracle_rows);
