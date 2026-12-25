@@ -167,10 +167,13 @@ Press Ctrl+C twice to stop the server. The first press only shows a prompt on th
 line, beneath the statistics panel: `Press Ctrl+C again within 5 s to save the prefix cache and
 close` (`… to close` without `--prefix-cache-file`). Without an interactive console, the prompt is
 logged as a warning. A second press within those 5 seconds stops the server; otherwise the prompt
-disappears and serving continues. Ctrl+Break, closing the console window and `SIGTERM` stop at once.
+disappears and serving continues. Ctrl+Break, closing the console window, signing out or shutting Windows down and
+`SIGTERM` stop at once, and on Linux so does `SIGHUP` (a closed terminal) unless the server was started with it
+ignored (`nohup`).
 
 Stopping refuses new connections, and every running and queued request ends with an HTTP 503
-`service_unavailable` error, or an error event on a stream that has already started. The Engine
+`service_unavailable` error, or an error event on a stream that has already started. A connection still open two
+seconds later (a client that does not read its answer, or sends its request in drips) is closed. The Engine
 then saves the prefix cache when `--prefix-cache-file` is set, while the bottom line shows
 `Closing: saving the prefix cache | Press Ctrl+C again to exit without saving`. The `server stopped`
 line marks the end of HTTP serving. The Engine can still be finishing the save and releasing GPU
@@ -181,7 +184,8 @@ One more Ctrl+C during the stop exits at once
 without saving: an unfinished save stops, its temporary file is deleted, and the previous file is
 kept. Ctrl+C with console text selected only copies the text. Windows ends the
 process about 5 seconds after its console window is closed, so stop with Ctrl+C when a large Host
-tier must be saved. Before the server is ready, one Ctrl+C ends startup at once.
+tier must be saved. At a sign-out or shutdown the server asks Windows to wait while it saves, which Windows may not
+grant a program that shows no window. Before the server is ready, one Ctrl+C ends startup at once.
 
 A ready standalone server can also hand control to the [Infernix Launcher](launcher.md#attach-to-a-running-server).
 The launcher's orderly stop uses the same termination handling as Ctrl+Break or SIGTERM. The handoff
