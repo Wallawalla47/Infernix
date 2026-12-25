@@ -91,7 +91,7 @@ import { getLive, useLive } from "@/lib/events";
 import { NGRAM_FORMAT_LABELS, formatBytes, formatContext, formatInt, quantizationLabel } from "@/lib/format";
 import { useDebounced, useLibrary, useOptionMap, useServeOptions, useSettings, useTakesValue } from "@/lib/hooks";
 import { findConfig, findModel } from "@/lib/library";
-import { chooseSpec, lacksDrafter, setDrafter, type SpecContext } from "@/lib/speculation";
+import { chooseSpec, lacksDrafter, setDrafter, settleChange, type SpecContext } from "@/lib/speculation";
 import { baseName, cn, copyText, readStorage, writeStorage } from "@/lib/utils";
 import { EnvEditor } from "@/pages/configure/EnvEditor";
 import { FitCard } from "@/pages/configure/FitPanel";
@@ -1023,7 +1023,9 @@ export function ModelConfigurePage() {
 
   const args = draft?.args ?? [];
   const setArgs = (next: string[]) => setDraft((old) => (old ? { ...old, args: next } : old));
-  const form: FormContext = { args, setArgs, takesValue, defaultArgs: config?.default_args ?? [] };
+  // A control's change takes what depends on the drafting fields with it (the menus settle their own).
+  const setControlArgs = (next: string[]) => setArgs(model ? settleChange(args, next, { model, takesValue }) : next);
+  const form: FormContext = { args, setArgs: setControlArgs, takesValue, defaultArgs: config?.default_args ?? [] };
   const available = (flag: string) => optionMap === null || optionMap.has(flag);
 
   const { goTo, dialog: leaveDialog } = useLeaveGuard(

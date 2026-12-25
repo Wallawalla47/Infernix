@@ -415,6 +415,11 @@ it takes: one that reads no artifact removes `--draft-model`, and one that needs
 library that fits (it cannot be chosen when there is none). Auto takes the default configuration's companion again.
 **Draft tokens** takes a number only beside a named drafter, which needs a number or `auto`; Auto chooses the length
 itself. Naming a DFlash2 companion while another drafter or Off is chosen returns to Auto, which reads it.
+A change of **Draft tokens** or **N-gram copy drafts** takes what depends on it too: without copies their other settings
+go (N-gram trees need the option itself, under Auto too), a fixed length removes a minimum probability set beside
+`auto` and a tree table too small for it, and on Muse Glimmer 1.5 a fixed length removes copies and trees while setting
+copies sets the length to `auto`. A choice of drafter also removes a tree table where Auto will draft without trees,
+and on Inkling 2 the tree paths once no tree option is left.
 
 **Idle unload.** Minutes without requests after which this configuration's server is stopped (the
 next request loads it again); **Settings → Idle unload** is the default for configurations that do
