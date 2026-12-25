@@ -654,6 +654,12 @@ public:
         // (vision_seconds_of) without waiting, and waited for when the request ends or pauses
         // (settled_vision_seconds).
         std::optional<VisionEncodeTimes> vision_timer;
+        // The tower runs from the request's admission on, and its first prompt unit waits for what is left of it then.
+        struct TowerWait {
+            std::optional<Clock::time_point> started; // until that unit begins
+            std::optional<double> ahead;              // the seconds the tower had by then
+        };
+        TowerWait tower_wait;
         ops::SamplingConfig sampling;
         // /v1/decide: the tokens the prompt's readout names, the constraint, the draws of the pending
         // round's tokens (one per licensed token) and the committed trace they move into.
@@ -1736,12 +1742,26 @@ private:
     GenerationTimings final_timings(const Lane& lane) const {
         GenerationTimings out = timings(lane);
         out.vision_seconds    = settled_vision_seconds(lane);
+        out.prefill_seconds   = prompt_seconds(lane, out.vision_seconds);
         return out;
+    }
+
+    static void begin_prompt_unit(Lane& lane) {
+        if (!lane.tower_wait.started) { return; }
+        lane.tower_wait.ahead = static_cast<double>(elapsed_ns(*lane.tower_wait.started)) * 1e-9;
+        lane.tower_wait.started.reset();
+    }
+    // The prompt units' time without the part of the tower's `vision_seconds` that the first of them waited for: it counted as image
+    // time and as prompt time (IC-D239). Where other requests' rounds waited for the tower, it was in no prompt unit.
+    static double prompt_seconds(const Lane& lane, double vision_seconds) {
+        const double units  = static_cast<double>(lane.prefill_ns) * 1e-9;
+        const double waited = lane.tower_wait.ahead ? std::max(0.0, vision_seconds - *lane.tower_wait.ahead) : 0.0;
+        return std::max(0.0, units - waited);
     }
 
     GenerationTimings timings(const Lane& lane) const {
         GenerationTimings out;
-        out.prefill_seconds      = static_cast<double>(lane.prefill_ns) * 1e-9;
+        out.prefill_seconds      = prompt_seconds(lane, vision_seconds_of(lane));
         out.decode_seconds       = static_cast<double>(lane.decode_ns) * 1e-9;
         out.decode_share_seconds = static_cast<double>(lane.decode_share_ns) * 1e-9;
         out.vision_seconds       = vision_seconds_of(lane);

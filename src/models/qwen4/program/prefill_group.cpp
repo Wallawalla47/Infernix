@@ -180,6 +180,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
         const Lane& lane = lanes_[m.index];
         const auto unit  = group_unit(lane);
         if (!unit) { throw std::logic_error("Qwen4: a prefill group's lane does not end its prompt in one unit"); }
+        begin_prompt_unit(lanes_[m.index]);
         m.unit   = *unit;
         m.begin  = static_cast<std::int32_t>(lane.state_tokens);
         m.column = T;

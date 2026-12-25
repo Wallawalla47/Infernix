@@ -155,6 +155,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     lane.state_tokens   = 0;
     lane.vision_seconds = 0;
     lane.vision_timer.reset();
+    lane.tower_wait     = {};
     lane.speculative    = {};
     lane.mtp_cells      = 0;
     lane.mtp_live       = mtp_;

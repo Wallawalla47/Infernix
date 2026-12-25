@@ -13,6 +13,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
     const auto index  = lane_of(sequence);
     Lane& lane        = lanes_[index];
     if (lane.phase != Phase::Prefill) { throw std::logic_error("Qwen4: prefill on a lane that is not prefilling"); }
+    begin_prompt_unit(lane);
     if (walk_.active) {
         if (walk_.lane != index) { throw std::logic_error("Qwen4: another lane's prefill holds the layer walk"); }
         return walk_step(lane, index, start);
