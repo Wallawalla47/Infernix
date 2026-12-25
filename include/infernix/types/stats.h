@@ -110,6 +110,9 @@ struct RuntimeStats {
     // idle). A Warning names the scheduler state once that passes 30 s.
     std::uint64_t progress_owner_request_id = 0;
     double no_progress_seconds              = 0.0;
+    // How long the unit now running (a prompt call, a round, a restore) has run; 0 between units. Read beside the worker, so
+    // it goes on counting when a unit never returns (a wait in the driver): no_progress_seconds then follows it.
+    double running_unit_seconds = 0.0;
     // Stalls the Engine healed after two minutes by failing the running and paused requests (cumulative).
     std::uint64_t no_progress_recoveries = 0;
     // Units that ran out of device memory, recovered by failing the running and paused requests while the

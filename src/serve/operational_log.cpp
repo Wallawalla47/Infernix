@@ -795,6 +795,18 @@ void OperationalLog::server_failure(bool serving, std::string_view detail) const
                       product::format_pretty_text(detail));
 }
 
+void OperationalLog::unit_overdue(double seconds) const {
+    logger_->warn("one step of the Engine has run for {:.0f} s and has not returned; every request waits for it", seconds);
+    logger_->flush();
+}
+
+void OperationalLog::unit_lost(double seconds, int status) const {
+    logger_->critical("one step of the Engine has not returned for {:.0f} s and the GPU has been idle meanwhile: it waits in the "
+                      "GPU driver for something that will not come. The process ends, exit status {} (restart to serve again)",
+                      seconds, status);
+    logger_->flush();
+}
+
 void OperationalLog::engine_failure_exit(int status) const {
     logger_->critical("inference engine failed; server stopped, exit status {} (restart to serve again)",
                       status);

@@ -424,6 +424,14 @@ How failures end:
   `infernix_no_progress_recoveries_total` and `live.no_progress_recoveries` count these. A state
   the recovery does not handle now (a binding in flight) is left as it is, with an Error line, and
   the heal is tried again two minutes after each attempt while the requests are still held.
+- A step of the Engine that never returns (the GPU driver waits for a completion that does not come) stops
+  the Engine's own thread, so nothing above can run. The server watches from another thread: a step older
+  than 10 seconds counts in `infernix_no_progress_seconds`, after 30 seconds one Warning says `one step of the
+  Engine has run for N s and has not returned`, and after two minutes, if the GPU has also done nothing for the
+  last 20 seconds, the server logs `one step of the Engine has not returned for N s and the GPU has been idle
+  meanwhile` and the process ends with status 2, like after a failed Engine: no request is answered any more,
+  and only a new process can use the GPU again. While the GPU works, or without NVIDIA's NVML to say so, only the
+  Warning comes: long work is not a lost step.
 
 The listener's port is its own: a second server cannot bind it beside a running one (Windows sets
 `SO_EXCLUSIVEADDRUSE`, which also refuses a wildcard bind beside another program's `127.0.0.1`

@@ -808,8 +808,10 @@ FinishResult ProgramImpl::finish_lane(SequenceHandle sequence, bool release_lane
                                                 .decode_routed = s.decode_routed - a.decode_routed,
                                                 .decode_hits   = s.decode_hits - a.decode_hits};
         }
-        report_cache(lanes_[index]);
-        report_ngram(lanes_[index]);
+        if (shows_debug()) { // report_ngram waits for the device, behind another request's prompt call (IC-D280)
+            report_cache(lanes_[index]);
+            report_ngram(lanes_[index]);
+        }
         prefix_finish(lanes_[index], index);
         prefix_note_finished(lanes_[index]);
         // The prompt tokens past the reused prefix that this request's accepted captures made

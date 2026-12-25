@@ -73,6 +73,9 @@ public:
     void server_failure(bool serving, std::string_view detail) const;
     // The Engine failed while serving; the server stops and exits with kEngineFailureExitStatus.
     void engine_failure_exit(int status) const;
+    // A unit the Engine's thread has not come back from (UnitWatch): still running, and given up.
+    void unit_overdue(double seconds) const;
+    void unit_lost(double seconds, int status) const;
     // Writes a record rendered elsewhere, such as the stop policy's (serve/stop_control.h).
     void write(OperationalRecord record) const;
 

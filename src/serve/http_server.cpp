@@ -7,6 +7,7 @@
 #include "serve/http_transport.h"
 #include "serve/openai_common.h"
 #include "serve/request_log.h"
+#include "serve/unit_watch.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/logger.h>
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -869,6 +871,13 @@ bool HttpServer::listen() {
 }
 
 void HttpServer::run_engine_watch() {
+    // Made now: once the driver hangs, a CUDA call of this thread would hang too.
+    GpuSampler gpu;
+    try {
+        gpu = make_gpu_sampler(options_.device, [](int device) { return std::make_shared<const infernix::GpuTelemetry>(device); });
+    } catch (...) {} // without readings a lost unit is reported, and the process stays
+    UnitWatch units;
+    std::uint32_t looks = 0;
     for (;;) {
         {
             std::unique_lock lock(watch_mutex_);
@@ -883,6 +892,23 @@ void HttpServer::run_engine_watch() {
             server_.stop();
             return;
         }
+        if (++looks % 4 != 0) { continue; } // a unit's age once a second
+        try {
+            const double seconds = service_->runtime_stats().running_unit_seconds;
+            std::optional<std::uint32_t> busy;
+            if (seconds >= UnitWatch::kWarnSeconds && gpu) {
+                if (const auto sample = gpu(); sample.has_utilization) { busy = sample.utilization; }
+            }
+            switch (units.observe(seconds, busy, UnitWatch::Clock::now())) {
+            case UnitWatch::Verdict::None: break;
+            case UnitWatch::Verdict::Warn: operational_log_.unit_overdue(seconds); break;
+            case UnitWatch::Verdict::Lost:
+                // The Engine's thread holds what every orderly end waits for.
+                operational_log_.unit_lost(seconds, kEngineFailureExitStatus);
+                std::fflush(nullptr);
+                std::_Exit(kEngineFailureExitStatus);
+            }
+        } catch (...) {} // a reading or a log line that failed: the next second looks again
     }
 }
 

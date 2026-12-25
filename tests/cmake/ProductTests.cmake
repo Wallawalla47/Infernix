@@ -320,6 +320,11 @@ infernix_add_test(infernix_http_stream_lone_token_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_stream_lone_token.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
+# IC-D272: a unit of the Engine that never returns is reported, and given up only while the GPU rests.
+infernix_add_test(infernix_unit_watch_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_unit_watch.cpp"
+  LIBRARIES infernix_serve)
+
 # YH-01: a client that stops reading a stream for 7 s (past cpp-httplib's 5 s default write timeout)
 # keeps it: every delta, the finish and [DONE] arrive once it reads again (one 7 s pause).
 infernix_add_test(infernix_http_stream_stall_test CPU

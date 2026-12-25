@@ -1644,6 +1644,14 @@ private:
         }
     };
 
+    // Whether anyone reads a Debug line: a report that asks the device for its figures is not made otherwise.
+    [[nodiscard]] bool shows_debug() const noexcept {
+        const auto& observer = options_.diagnostics;
+        try {
+            return observer.callback && (!observer.enabled || observer.enabled(DiagnosticLevel::Debug));
+        } catch (...) { return true; }
+    }
+
     // A diagnostic (Info unless stated) for the Engine's observer, or stderr without one.
     void diagnostic(const std::string& text, DiagnosticLevel level = DiagnosticLevel::Info) const noexcept {
         try {

@@ -422,13 +422,20 @@ public:
     }
 
     [[nodiscard]] RuntimeStats runtime_stats() const {
+        const double unit = running_unit_seconds();
         std::lock_guard lock(stats_mutex_);
-        return published_stats_;
+        RuntimeStats stats         = published_stats_;
+        stats.running_unit_seconds = unit;
+        stats.no_progress_seconds  = without_progress(stats.no_progress_seconds, unit);
+        return stats;
     }
 
     [[nodiscard]] RequestMonitor request_monitor() const {
+        const double unit = running_unit_seconds();
         std::lock_guard lock(stats_mutex_);
-        return published_monitor_;
+        RequestMonitor monitor      = published_monitor_;
+        monitor.no_progress_seconds = without_progress(monitor.no_progress_seconds, unit);
+        return monitor;
     }
 
     [[nodiscard]] bool is_available() const {
@@ -564,10 +571,28 @@ private:
         bool active_ = true;
     };
 
+    // The worker publishes its figures between units, so a unit that never returns (IC-D272: a wait in the driver) froze
+    // them all. The start of the unit it is in is stored apart, and read by whoever asks.
+    [[nodiscard]] double running_unit_seconds() const noexcept {
+        const std::int64_t began = unit_began_ns_.load(std::memory_order_relaxed);
+        if (began == 0) { return 0.0; }
+        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+        return static_cast<double>(std::max<std::int64_t>(now - began, 0)) * 1e-9;
+    }
+    // A unit longer than any ordinary one counts as no progress while it runs.
+    static constexpr double kOrdinaryUnitSeconds = 10.0;
+    [[nodiscard]] static double without_progress(double published, double unit) noexcept {
+        return unit > kOrdinaryUnitSeconds ? std::max(published, unit) : published;
+    }
+
     class ProgramCallScope {
     public:
         explicit ProgramCallScope(EngineCore& owner)
-            : owner_(owner), measurement_(owner.begin_host_phase()) {}
+            : owner_(owner), measurement_(owner.begin_host_phase()) {
+            owner_.unit_began_ns_.store(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(measurement_.started.time_since_epoch()).count(),
+                std::memory_order_relaxed);
+        }
 
         ~ProgramCallScope() noexcept { finish(failed_timing_); }
 
@@ -578,6 +603,7 @@ private:
 
         void finish(runtime::ExecutionTiming timing) noexcept {
             if (!active_) { return; }
+            owner_.unit_began_ns_.store(0, std::memory_order_relaxed);
             owner_.finish_program_call(measurement_, timing);
             active_ = false;
         }
@@ -3750,6 +3776,16 @@ private:
                     charge_service(mark);
                     executed = true;
                 }
+                // A reply this round ended is completed before the other requests' prompt call, not after it: its client has the
+                // finish reason, the usage and the end of the stream up to a second earlier (IC-D279). An open context
+                // transaction keeps the order it needs.
+                if (!instance_.program->has_context_transaction() &&
+                    std::any_of(slots_.begin(), slots_.end(), [](const auto& r) { return r && r->terminal_reason; })) {
+                    set_host_work_class(HostWorkClass::Control);
+                    auto finish_boundary = begin_host_phase();
+                    (void)settle_terminal_requests(finish_boundary);
+                    finish_engine_phase(finish_boundary, EngineHostPhase::Boundary);
+                }
                 if (instance_.program->has_context_transaction()) {
                     set_host_work_class(HostWorkClass::Control);
                     auto progress_boundary = begin_host_phase();
@@ -4039,6 +4075,7 @@ private:
     // workspace_overflow_recoveries).
     static constexpr std::uint32_t kMaximumUnitRecoveries = 8;
     std::uint32_t unit_recoveries_in_a_row_     = 0;
+    std::atomic<std::int64_t> unit_began_ns_{0};     // ProgramCallScope's: the steady clock at the running unit's start, else 0
     std::uint32_t idle_shortages_in_a_row_      = 0; // recover_idle_shortage_locked's, since work that succeeded
     // A device failure a Program reported after releasing a lane in place (note_device_error_after_release).
     std::exception_ptr device_error_after_release_;
