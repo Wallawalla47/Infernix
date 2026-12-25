@@ -511,6 +511,35 @@ void test_serve_log_files() {
     }
     check(count == 3 && files.size() == 2 && read_file(files[1]).value_or("") == "second output\nmore\n",
           "a restart of the same model keeps the previous run's log");
+#ifdef _WIN32
+    // IC-D200: a write that fails (a full disk; here another program's lock on the file) does not end the log for the
+    // rest of the run: the file is opened again.
+    std::filesystem::remove_all(dir, ignored);
+    logs.begin_instance(4, "locked");
+    logs.append_output(4, "before\n");
+    logs.write_files();
+    std::filesystem::path locked;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ignored)) { locked = entry.path(); }
+    const HANDLE handle = CreateFileW(locked.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    OVERLAPPED range{};
+    check(handle != INVALID_HANDLE_VALUE && LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, 0, &range),
+          "IC-D200: the test could not lock the log");
+    logs.append_output(4, "lost\n");
+    logs.write_files();
+    CloseHandle(handle);
+    std::this_thread::sleep_for(5200ms);
+    logs.append_output(4, "after\n");
+    logs.write_files();
+    logs.end_instance();
+    logs.write_files();
+    check(read_file(locked).value_or("") == "before\nafter\n", "IC-D200: a log stays silent after one failed write");
+    const Json lines = logs.page(0, 100)["lines"];
+    check(std::count_if(lines.begin(), lines.end(), [](const Json& line) {
+              return line.value("level", "") == "warn" && line.value("text", "").find("server log") != std::string::npos;
+          }) == 1,
+          "IC-D200: the failed write is said once");
+#endif
     std::filesystem::remove_all(dir, ignored);
 }
 
