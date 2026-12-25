@@ -213,6 +213,25 @@ def test_an_identity_result_against_another_golden_is_made_again(tmp_path: Path)
     assert "e2e-q27gw-identity" in {s["name"] for s in steps}, "a result against another golden was reused"
 
 
+def test_specdist_samples_reach_the_step_and_a_smaller_result_is_not_reused_for_them(tmp_path: Path) -> None:
+    # IC-D191: how large an error specdist notices is set by its samples a prompt.
+    earlier = tmp_path / "earlier"
+    steps, _ = plan(tmp_path, ("q35",), out="earlier")
+    default = next(s for s in steps if s["name"] == "e2e-q35-specdist")
+    assert "--samples" not in default["argv"] and default["minutes"] == 60
+    (earlier / "checks" / "e2e-q35-specdist.json").write_text('{"passed": true}', encoding="utf-8")
+    finished(earlier)
+    steps, _ = plan(tmp_path, ("q35",), extra=("--reuse", str(earlier)), out="same")
+    assert "e2e-q35-specdist" not in {s["name"] for s in steps}
+    steps, _ = plan(tmp_path, ("q35",), extra=("--reuse", str(earlier), "--specdist-samples", "16000"), out="more")
+    larger = next(s for s in steps if s["name"] == "e2e-q35-specdist")
+    assert larger["argv"][larger["argv"].index("--samples") + 1] == "16000"
+    assert larger["minutes"] == 800, "the watchdog grows with the requests"
+    for refused in ("0", "500000"):  # the check would only find out hours into the run
+        with pytest.raises(SystemExit):
+            plan(tmp_path, ("q35",), extra=("--specdist-samples", refused), out="refused")
+
+
 def test_a_reference_of_an_earlier_scoring_generation_is_made_again(tmp_path: Path) -> None:
     """RX-141: the stored references carry their scoring generation. One made before RX-109's log-sum (the old name) is
     neither read nor overwritten; the run makes the current generation's beside it."""

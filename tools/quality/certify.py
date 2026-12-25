@@ -236,8 +236,10 @@ def ctest_exe() -> str:
 
 class Planner:
     def __init__(self, local: dict, build: Path, store: Path, run: Path, mode: str, only: set[str] | None,
-                 kv_cells: list[str] = (), reuse: Path | None = None, reference_windows: int = LAYER):
+                 kv_cells: list[str] = (), reuse: Path | None = None, reference_windows: int = LAYER,
+                 specdist_samples: int | None = None):
         self.local, self.build, self.store, self.run, self.mode = local, build, store, run, mode
+        self.specdist_samples = specdist_samples  # samples a prompt; None: iqs_e2e's own default
         # An earlier run on a build whose serving, default and reproducible routes this build leaves unchanged:
         # its end-to-end, functional and conformance results and its single-request default arms are reused.
         self.reuse = reuse
@@ -681,6 +683,13 @@ class Planner:
                 extra["reasoning_profile"] = "mistral5"
             if check == "identity":
                 extra["golden"] = content_digest(golden)
+            if check == "specdist" and self.specdist_samples is not None:
+                # What the check can notice depends on its samples: a smaller result does not stand for it. The
+                # watchdog grows with the requests (eight a sample): three minutes per 60 samples, some ten times
+                # what the NVFP4 27B needs, since a killed check only starts over.
+                extra["samples"] = self.specdist_samples
+                args = [*args, "--samples", str(self.specdist_samples)]
+                minutes = max(minutes, self.specdist_samples // 20)
             if earlier := self.reused(f"e2e-{c.key}-{check}", self.entry_files(c.artifact), extra):
                 self.checks.append({"name": f"F {c.key} {check} (from {self.reuse.name})", "result": str(earlier)})
                 continue
@@ -815,10 +824,13 @@ def plan_command(args) -> int:
         print(f"unknown configuration key(s) in --only: {', '.join(unknown)} "
               f"(known: {', '.join(c.key for c in CONFIGS)})", file=sys.stderr)
         return 2
+    if args.specdist_samples is not None and not 0 < args.specdist_samples < 500_000:
+        # iqs_e2e's own bounds, refused here: its check runs hours into the plan
+        raise SystemExit(f"--specdist-samples must be 1 to 499,999, got {args.specdist_samples}")
     try:
         planner = Planner(local, Path(args.build).resolve(), Path(args.store).resolve(), Path(args.out).resolve(),
                           args.mode, only, args.kv_cell, Path(args.reuse).resolve() if args.reuse else None,
-                          args.reference_windows)
+                          args.reference_windows, args.specdist_samples)
     except PlanError as exc:  # the run --reuse names
         print(exc, file=sys.stderr)
         return 2
@@ -1200,6 +1212,9 @@ def main(argv: list[str] | None = None) -> int:
     plan.add_argument("--only", help="comma-separated configuration keys")
     plan.add_argument("--reference-windows", type=int, choices=(1, 2, 4, 8, 16, 32), default=LAYER,
                       help="main windows per reference and noise twin invocation (default 32, same total coverage)")
+    plan.add_argument("--specdist-samples", type=int, metavar="N",
+                      help="samples a prompt of the specdist checks (iqs_e2e's --samples; default 400, which notices "
+                           "only large errors: docs/maintainer/model-quality.md, section 6)")
     plan.add_argument("--reuse", metavar="RUN", help="an earlier run on a build with the same serving, default and "
                       "reproducible routes: reuse its end-to-end, functional and conformance results and the earlier "
                       "windows of its single-request default arms, each only where made from the same files and "
