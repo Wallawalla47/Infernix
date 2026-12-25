@@ -35,6 +35,7 @@ namespace {
 constexpr const char* kReleaseApi = "https://api.github.com/repos/Wallawalla47/Infernix/releases/latest";
 constexpr auto kModelCheckEvery   = std::chrono::hours(6);
 constexpr auto kReleaseCheckEvery = std::chrono::hours(6);
+constexpr auto kFailedCheckEvery  = std::chrono::minutes(10); // a check that reached nothing: the network may be late
 
 std::vector<std::uint64_t> version_parts(std::string_view version) {
     std::vector<std::uint64_t> parts;
@@ -190,7 +191,9 @@ std::string update_hand_over_script(const UpdateHandOver& h) {
         return out;
     };
     const std::string system = "\"%SystemRoot%\\System32\\"; // cmd expands it: not through batch()
-    const std::string copy_options = " /E /R:" + std::to_string(h.retries) + " /W:" + std::to_string(h.wait_seconds) +
+    // /IS /IT /IM: every file of the release. Robocopy leaves out one of the installed file's size and write time (its
+    // "same", "tweaked" and, by the change time alone, "modified" files), which would leave two versions mixed.
+    const std::string copy_options = " /E /IS /IT /IM /R:" + std::to_string(h.retries) + " /W:" + std::to_string(h.wait_seconds) +
                                      " /NFL /NDL /NJH /NJS /NP >nul";
     std::string script =
         "@echo off\r\n"
@@ -206,6 +209,8 @@ std::string update_hand_over_script(const UpdateHandOver& h) {
         system + "robocopy.exe\"" + batch(" \"" + h.release + "\" \"" + h.install + "\"" + copy_options) + "\r\n"
         "if errorlevel 8 goto rollback\r\n" +
         batch("rmdir /s /q \"" + h.backup + "\" 2>nul") + "\r\n";
+    if (!h.unpacked.empty()) { script += batch("rmdir /s /q \"" + h.unpacked + "\" 2>nul") + "\r\n"; }
+    if (!h.zip.empty()) { script += batch("del /f /q \"" + h.zip + "\" 2>nul") + "\r\n"; }
     if (!h.start_new.empty()) { script += batch(h.start_new) + "\r\n"; }
     script += "exit /b 0\r\n"
               ":rollback\r\n" +
@@ -337,17 +342,17 @@ void ModelUpdates::run() {
         checking_        = true;
         lock.unlock();
         if (hooks_.changed) { hooks_.changed(state()); }
-        check_now();
+        const bool reached = check_now();
         lock.lock();
         checking_ = false;
-        next      = std::chrono::steady_clock::now() + kModelCheckEvery;
+        next      = std::chrono::steady_clock::now() + (reached ? std::chrono::minutes(kModelCheckEvery) : kFailedCheckEvery);
         lock.unlock();
         if (hooks_.changed) { hooks_.changed(state()); }
         lock.lock();
     }
 }
 
-void ModelUpdates::check_now() {
+bool ModelUpdates::check_now() {
     const Json jobs = hooks_.jobs ? hooks_.jobs() : Json::array();
     // What is installed in each repository's folder: for each file path, the newest finished download of it (a later
     // download of some of a repository's files leaves the others to the earlier one), and the newest finished job,
@@ -392,13 +397,20 @@ void ModelUpdates::check_now() {
         place = place->second.installed.empty() ? places.erase(place) : std::next(place);
     }
     Json updates = Json::array();
+    Json previous;
+    {
+        std::lock_guard lock(mutex_);
+        previous = updates_;
+    }
     std::optional<std::string> error;
+    bool answered = places.empty();
     const std::string token = hooks_.token ? hooks_.token() : std::string();
     for (const auto& [key, place] : places) {
-        if (cancel_) { return; } // the launcher is stopping: the result would not be shown
+        if (cancel_) { return true; } // the launcher is stopping: the result would not be shown
         try {
             const HfListing listing = hooks_.list_files ? hooks_.list_files(key.first, &cancel_)
                                                         : hf_list_files(key.first, token, &cancel_);
+            answered = true;
             Json files          = Json::array();
             Json missing        = Json::array(); // installed files the revision no longer lists (moved, renamed or removed)
             std::uint64_t bytes = 0;
@@ -435,12 +447,21 @@ void ModelUpdates::check_now() {
                                {"files", files},
                                {"missing_upstream", missing},
                                {"bytes", bytes}});
-        } catch (const std::exception& failure) { error = failure.what(); }
+        } catch (const std::exception& failure) {
+            // A repository that could not be asked keeps what was found for the same download.
+            error = failure.what();
+            for (const Json& update : previous) {
+                if (update.value("repo", "") == key.first && update.value("job_id", "") == place.newest_job.value("id", "")) {
+                    updates.push_back(update);
+                }
+            }
+        }
     }
     std::lock_guard lock(mutex_);
     updates_    = updates;
     error_      = error;
     checked_at_ = now_ms();
+    return answered;
 }
 
 // --- Infernix --------------------------------------------------------------------------------
@@ -451,7 +472,28 @@ constexpr const char* kFailedNote = "update-not-installed.txt"; // in the work f
 
 } // namespace
 
+void remove_update_leftovers(const std::filesystem::path& work_dir) {
+    std::error_code error;
+    const auto written = std::filesystem::last_write_time(work_dir / "apply-update.bat", error);
+    if (!error && std::filesystem::file_time_type::clock::now() - written < std::chrono::minutes(10)) { return; }
+    std::vector<std::filesystem::path> spent;
+    for (std::filesystem::directory_iterator entry(work_dir, error), end; !error && entry != end; entry.increment(error)) {
+        std::string name = path_utf8(entry->path().filename());
+        std::error_code unreadable;
+        const std::filesystem::file_type type = entry->symlink_status(unreadable).type(); // a link is not followed
+        if (type == std::filesystem::file_type::regular) {
+            if (name.ends_with(".part")) { name.resize(name.size() - 5); }
+            if (is_windows_release_asset(name)) { spent.push_back(entry->path()); }
+        } else if (type == std::filesystem::file_type::directory && name.starts_with("infernix-") && name.size() > 9 &&
+                   name.find_first_not_of("0123456789.", 9) == std::string::npos) {
+            spent.push_back(entry->path());
+        }
+    }
+    for (const std::filesystem::path& path : spent) { std::filesystem::remove_all(path, error); }
+}
+
 InfernixUpdate::InfernixUpdate(Options options) : options_(std::move(options)) {
+    remove_update_leftovers(options_.work_dir);
     if (const std::optional<std::string> version = take_failed_update(options_.work_dir / kFailedNote)) {
         install_failure_ = "Infernix " + (version->empty() ? std::string("update") : *version) +
                            " was not installed: a file in " + path_utf8(options_.install_dir) +
@@ -576,7 +618,7 @@ void InfernixUpdate::run() {
             lock.unlock();
             check_now();
             lock.lock();
-            next = std::chrono::steady_clock::now() + kReleaseCheckEvery;
+            next = std::chrono::steady_clock::now() + (error_ ? kFailedCheckEvery : std::chrono::minutes(kReleaseCheckEvery));
         } catch (const std::exception& failure) {
             if (!lock.owns_lock()) { lock.lock(); }
             phase_ = "failed";
@@ -794,6 +836,8 @@ void InfernixUpdate::install() {
     hand_over.start_new = "start \"\" /D \"" + target + "\" \"" + target + "\\infernix-launcher.exe\"" + arguments;
     hand_over.start_old   = hand_over.start_new; // the same file, restored
     hand_over.version     = version;
+    hand_over.unpacked    = path_utf8(unpacked);
+    hand_over.zip         = path_utf8(zip);
     hand_over.failed_note = path_utf8(options_.work_dir / kFailedNote);
     const std::string script = update_hand_over_script(hand_over);
     const std::filesystem::path script_path = options_.work_dir / "apply-update.bat";

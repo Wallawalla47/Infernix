@@ -220,8 +220,28 @@ void test_script_surroundings() {
     ScriptCommand sh = one("export LD_LIBRARY_PATH=/opt/cuda/lib64:$LD_LIBRARY_PATH\nexport B=2\ninfernix-serve m.ninfer\n", ScriptShell::Sh);
     check(env_value(sh, "LD_LIBRARY_PATH") == "/opt/cuda/lib64:/usr/lib" && sh.inherited == std::vector<std::string>{"LD_LIBRARY_PATH"},
           "...and a shell script's");
-    check(env_value(one("export X=$NOT_SET\ninfernix-serve m.ninfer\n", ScriptShell::Sh), "X") == "$NOT_SET",
-          "a variable set nowhere stays as written");
+    // IC-D242: in a script a variable set nowhere is nothing, as the shell that runs it has it, and is named.
+    sh = one("export X=$NOT_SET\ninfernix-serve m.ninfer $EXTRA\n", ScriptShell::Sh);
+    check(env_value(sh, "X") == "" && sh.args.empty() && sh.unset == std::vector<std::string>({"EXTRA", "NOT_SET"}),
+          "IC-D242: an unset shell variable is empty, and no argument where it stood unquoted");
+    sh = one("unset CTX\ninfernix-serve m.ninfer --max-context \"${CTX:-65536}\" --threads ${T-4} --kv-dtype ${K:-${D:-int8}}\n",
+             ScriptShell::Sh);
+    check(sh.args == Args({"--max-context", "65536", "--threads", "4", "--kv-dtype", "int8"}) && sh.unset.empty(),
+          "IC-D242: ${NAME:-word} and ${NAME-word} give the word for an unset name");
+    check(one("SET_=8\ninfernix-serve m.ninfer --threads \"${SET_:-4}\"\n", ScriptShell::Sh).args == Args({"--threads", "8"}),
+          "IC-D242: ...and the value of a set one");
+    sh = one("infernix-serve \"$PWD/m.ninfer\" ${1} \"$@\"\n", ScriptShell::Sh);
+    check(sh.artifact == "$PWD/m.ninfer" && sh.args.empty() && sh.dropped.size() == 2,
+          "IC-D242: the shell's own names and the script's arguments stay");
+    cmd = one("if \"%1\"==\"vision\" set EXTRA=--vision\r\ninfernix-serve.exe m.ninfer %EXTRA%\r\n", ScriptShell::Cmd);
+    check(cmd.args.empty() && cmd.unset == std::vector<std::string>{"EXTRA"},
+          "IC-D242: an unset batch variable is nothing, and is named");
+    cmd = one("cd /d %CD%\\models\r\ninfernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
+    check(cmd.folder_unknown && cmd.unset.empty(), "IC-D242: cmd's own %CD% is not an unset variable");
+    const auto typed = parse_launch_script("infernix-serve.exe m.ninfer --chat-template %NOPE%.jinja", ScriptShell::Cmd, kTakes, {},
+                                           computer, true);
+    check(typed.size() == 1 && contains(typed[0].args, {"--chat-template", "%NOPE%.jinja"}) && typed[0].unset.empty(),
+          "IC-D242: a single command typed at a prompt keeps the text, as cmd does there");
     // `set X=` removes X: kept as an empty value, CUDA_VISIBLE_DEVICES would hide every GPU.
     cmd = one("set CUDA_VISIBLE_DEVICES=0\r\nset CUDA_VISIBLE_DEVICES=\r\ninfernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
     check(!env_value(cmd, "CUDA_VISIBLE_DEVICES").has_value(), "set X= removes the variable");
@@ -264,6 +284,13 @@ void test_script_surroundings() {
     sh = one(bash, script_shell(bash, ""));
     check(sh.artifact == "D:\\m\\x.infernix" && sh.args == Args({"--max-context", "65536", "--lm-head-draft"}),
           "...and keeps its path and the options of every line");
+    // IC-D243: also when it names infernix-serve.exe, or follows a `set -e`.
+    const std::string exe = "./infernix-serve.exe \"D:\\m\\x.infernix\" \\\n  --max-context 65536\n";
+    for (const std::string& text : {exe, "set -euo pipefail\n" + bash}) {
+        check(script_shell(text, "") == ScriptShell::Sh, "IC-D243: a continued command is a shell's, with .exe or set -e");
+        sh = one(text, script_shell(text, ""));
+        check(contains(sh.args, {"--max-context", "65536"}), "IC-D243: ...and keeps the options of every line");
+    }
 }
 
 void test_script_artifact_match() {
@@ -578,6 +605,54 @@ void test_download_resume_and_commit() {
               "an update installs a changed file anew");
         downloads.shutdown();
     }
+
+#ifdef _WIN32
+    // IC-D203, IC-D248: a file another program holds for a moment cannot be read, which says nothing of its bytes. It is
+    // kept, the job says so, and once it can be read a resume checks it and goes on. The holder here shares deletion and
+    // nothing else, so that what would delete the file can.
+    {
+        const std::string text = "12345678";
+        struct Case {
+            const char* name;
+            const char* state;
+            bool replace;
+            const char* held;
+        };
+        for (const Case& one : {Case{"staged", "staged", true, "a.bin.part"}, Case{"finished-update", "done", true, "a.bin"},
+                                Case{"present", "queued", false, "a.bin"}}) {
+            const fs::path target = dir / (std::string("unreadable-") + one.name);
+            write_text(target / one.held, text);
+            if (std::string(one.name) == "finished-update") { // so that a job that fetched it again needs no transfer
+                write_text(target / "a.bin.part", text);
+                write_text(target / "a.bin.part.json",
+                           Json{{"size", 8}, {"chunk", 64ull << 20}, {"revision", "main"}, {"done", Json::array({0})}}.dump());
+            }
+            Downloads::Hooks hooks;
+            hooks.load_state = [&] {
+                return Json::array({job_json("job", target,
+                                             Json::array({Json{{"path", "a.bin"}, {"bytes", 8}, {"done", 8}, {"state", one.state},
+                                                               {"sha256", sha256_hex(text)}}}),
+                                             one.replace)});
+            };
+            Downloads downloads(hooks);
+            const HANDLE held = CreateFileW((target / one.held).wstring().c_str(), GENERIC_READ, FILE_SHARE_DELETE, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(held != INVALID_HANDLE_VALUE, "IC-D203: the test could not hold a file");
+            downloads.resume("job");
+            const bool failed = wait_state(downloads, "job", "failed");
+            CloseHandle(held);
+            check(failed, "IC-D248: a job whose file cannot be read does not stop");
+            const std::string error = downloads.list().at(0).value("error", Json("")).dump();
+            check(error.find("cannot read") != std::string::npos,
+                  (std::string("IC-D248: an unreadable file is not reported as one: ") + one.name + " " + error).c_str());
+            check(slurp(target / one.held) == text, (std::string("IC-D203: an unreadable file is deleted: ") + one.name).c_str());
+            downloads.resume("job");
+            check(wait_state(downloads, "job", "done") && slurp(target / "a.bin") == text,
+                  (std::string("IC-D203: the resumed job does not finish: ") + one.name).c_str());
+            downloads.shutdown();
+        }
+    }
+#endif
 
     // A pause during that check stops the job; resumed, it checks again and finishes.
     {
@@ -928,6 +1003,35 @@ void test_model_updates_b() {
         check(state["updates"].empty() && state["error"].is_null() && listed == 0,
               "IC-D50: a deleted model is not offered, and its repository not asked");
         fs::remove_all(dir, ignored);
+    }
+    // IC-D247: a check that cannot reach the Hub keeps what an earlier one found.
+    {
+        const Json jobs = Json::array({update_job("j1", "C:/models/org", 1, 1, Json::array({record("a.bin", 10, "s1", nullptr)}))});
+        std::atomic<bool> offline{false};
+        ModelUpdates::Hooks hooks;
+        hooks.jobs       = [&] { return jobs; };
+        hooks.on_disk    = [](const fs::path&) { return true; };
+        hooks.list_files = [&](const std::string&, const std::atomic<bool>*) {
+            if (offline) { throw std::runtime_error("cannot reach huggingface.co"); }
+            return listing("r2", {remote_file("a.bin", 10, "s2")});
+        };
+        ModelUpdates updates(hooks);
+        const auto checked = [&](const auto& done) {
+            updates.check();
+            const auto until = std::chrono::steady_clock::now() + 10s;
+            Json state;
+            do {
+                std::this_thread::sleep_for(10ms);
+                state = updates.state();
+            } while (!done(state) && std::chrono::steady_clock::now() < until);
+            return state;
+        };
+        check(checked([](const Json& s) { return !s["updates"].empty(); })["updates"].size() == 1, "IC-D247: an update is found");
+        offline          = true;
+        const Json state = checked([](const Json& s) { return !s["error"].is_null(); });
+        check(state["updates"].size() == 1 && !state["error"].is_null(),
+              "IC-D247: a check without a network drops the update found before");
+        updates.shutdown();
     }
     // DR-551: an object that is no release does not replace the last answer.
     check(!parse_release("{}") && !parse_release(R"({"tag_name":"","assets":[]})") && parse_release(R"({"tag_name":"windows-2026.12.16"})"),
@@ -1319,6 +1423,36 @@ void test_help_cache_identity() {
     fs::remove_all(dir, ignored);
 }
 
+// IC-D246: at the launcher's start, what earlier updates left in the work folder goes: their zips and unpacked copies,
+// under the names the launcher gives them and no others. A rollback folder stays (after a failed copy it can be the only
+// whole copy of the old install), and nothing goes while a hand-over may still be running.
+void test_update_leftovers() {
+    const fs::path work = fresh_dir("infernix-launcher-b-leftovers");
+    const std::vector<fs::path> spent = {work / "infernix-2026.12.21-windows-x64.zip", work / "infernix-2026.12.22-windows-x64.zip.part",
+                                         work / "infernix-2026.12.21" / "a.dll"};
+    const std::vector<fs::path> kept = {work / "rollback-2026.12.21" / "a.dll", work / "infernix-notes" / "mine.txt",
+                                        work / "my-backup.zip", work / "infernix-2026.12.21.txt",
+                                        work / "infernix-2026.12.21-windows-x64.zip.bak", work / "update-not-installed.txt"};
+    const auto reset = [&] {
+        for (const auto& list : {spent, kept}) {
+            for (const fs::path& path : list) { write_text(path, "x"); }
+        }
+    };
+    reset();
+    write_text(work / "apply-update.bat", "rem");
+    remove_update_leftovers(work);
+    check(std::all_of(spent.begin(), spent.end(), [](const fs::path& path) { return fs::exists(path); }),
+          "IC-D246: nothing is removed while a hand-over written just now may still run");
+    fs::last_write_time(work / "apply-update.bat", fs::last_write_time(work / "apply-update.bat") - 1h);
+    remove_update_leftovers(work);
+    for (const fs::path& path : spent) { check(!fs::exists(path), ("IC-D246: left behind: " + path_utf8(path.filename())).c_str()); }
+    check(!fs::exists(work / "infernix-2026.12.21"), "IC-D246: ...and the unpacked folder itself");
+    for (const fs::path& path : kept) { check(fs::exists(path), ("IC-D246: removed: " + path_utf8(path.filename())).c_str()); }
+    remove_update_leftovers(work / "no-such-folder");
+    std::error_code ignored;
+    fs::remove_all(work, ignored);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 
 // DR-002: the update's hand-over copies the release over the install folder, or, when a copy fails part-way (a file
@@ -1368,6 +1502,10 @@ void test_update_rollback() {
         hand_over.wait_seconds = 0;
         hand_over.version      = "2026.12.25";
         hand_over.failed_note  = path_utf8(dir / "100% not installed.txt");
+        hand_over.unpacked     = path_utf8(dir / "unpacked 100%");
+        hand_over.zip          = path_utf8(dir / "release.zip");
+        put(dir / "unpacked 100%" / "a.txt", "x");
+        put(dir / "release.zip", "x");
         const fs::path script  = dir / "apply-update.bat";
         std::ofstream(script, std::ios::binary) << update_hand_over_script(hand_over);
         return std::system(("cmd /d /c \"\"" + path_utf8(script) + "\"\"").c_str());
@@ -1388,6 +1526,8 @@ void test_update_rollback() {
         const std::optional<std::string> left = take_failed_update(note);
         check(left && *left == "2026.12.25",
               ("a rolled-back update leaves no note of the version: " + left.value_or("none")).c_str());
+        check(fs::exists(dir / "release.zip") && fs::exists(dir / "unpacked 100%"),
+              "IC-D246: a failed update keeps what it fetched");
         check(!fs::exists(note) && !take_failed_update(note), "the note is read once");
     }
     // Unlocked, the release replaces the old files, keeps the user's and drops the backup.
@@ -1399,6 +1539,28 @@ void test_update_rollback() {
               !fs::exists(dir / "backup"),
           "DR-002: a successful update did not install the release and drop the backup");
     check(!fs::exists(note), "an update that was installed leaves a note that it was not");
+    check(!fs::exists(dir / "release.zip") && !fs::exists(dir / "unpacked 100%"),
+          "IC-D246: an installed update leaves its zip and its unpacked copy behind");
+
+    // IC-D336: a changed file with the size and the time of the old one is copied all the same, and put back.
+    const auto same_times = [&] {
+        for (const char* name : {"a.txt", "z.txt"}) { fs::last_write_time(install / name, fs::last_write_time(release / name)); }
+        (void)prepare_update_rollback(release, install, dir / "backup");
+    };
+    reset();
+    same_times();
+    check(run(added) == 0 && text(install / "a.txt") == "new a" && text(install / "z.txt") == "new z",
+          "IC-D336: an update leaves out a changed file of the old one's size and time");
+    reset();
+    same_times();
+    {
+        const HANDLE locked = CreateFileW((install / "z.txt").wstring().c_str(), GENERIC_READ, 0, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(run(added) == 1, "IC-D336: the locked file did not fail the copy");
+        CloseHandle(locked);
+        check(text(install / "a.txt") == "old a", "IC-D336: a rollback leaves a replaced file of the new one's size and time");
+    }
+    (void)take_failed_update(note);
 
     // The script waits for the launcher to exit, whatever tools come first in PATH: here a `find` that never finds.
     {
@@ -1450,6 +1612,7 @@ int main() {
     test_old_sidecars_b();
     test_aliases_and_advice();
     test_help_cache_identity();
+    test_update_leftovers();
     test_update_rollback();
     if (failures != 0) {
         std::cerr << failures << " launcher-b checks failed\n";

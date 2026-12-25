@@ -194,7 +194,7 @@ EventLog::Write EventLog::write_locked(File& file, const std::filesystem::path& 
     // lines wait in memory meanwhile, and the file resumes by itself once the folder is back.
     constexpr std::int64_t kRetryMs = 5000;
     if (file.failed) {
-        if (now_ms() < file.retry_at) { return Write::NotWritten; }
+        if (std::chrono::steady_clock::now() < file.retry_at) { return Write::NotWritten; }
         file.failed = false;
     }
     if (!file.stream.is_open()) {
@@ -206,7 +206,7 @@ EventLog::Write EventLog::write_locked(File& file, const std::filesystem::path& 
         if (!file.stream) {
             file.stream.close();
             file.failed   = true;
-            file.retry_at = now_ms() + kRetryMs;
+            file.retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRetryMs);
             return Write::NotWritten;
         }
     }
@@ -224,7 +224,7 @@ EventLog::Write EventLog::write_locked(File& file, const std::filesystem::path& 
         if (!file.stream) {
             file.stream.close();
             file.failed   = true;
-            file.retry_at = now_ms() + kRetryMs;
+            file.retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRetryMs);
             return Write::NotWritten;
         }
     }
@@ -236,7 +236,7 @@ EventLog::Write EventLog::write_locked(File& file, const std::filesystem::path& 
         file.stream.close();
         file.stream.clear();
         file.failed   = true;
-        file.retry_at = now_ms() + kRetryMs;
+        file.retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRetryMs);
         return Write::Failed; // possibly partly written: not repeated
     }
     file.bytes += line.size() + 1;

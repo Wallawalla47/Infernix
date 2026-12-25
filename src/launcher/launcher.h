@@ -119,6 +119,10 @@ private:
     };
     void request_scan();
     void scan_loop();
+    // Moves the settings of a model whose file at a known path got a new id (Store::follow_artifacts).
+    void follow_new_artifact_ids(const LibraryScan& scan);
+    // The autoloader's thread: asks for the model to load at start once a scan finds it.
+    void autoload();
     [[nodiscard]] Json library_json() const;
     [[nodiscard]] std::optional<ConfigRef> find_config_locked(const std::string& config_id) const;
     [[nodiscard]] std::vector<std::string> config_ids(const ScannedModel& model) const;
@@ -260,6 +264,10 @@ private:
     // The folder of the prefix cache files it keeps, in its data folder.
     static constexpr std::string_view kPrefixCacheFolder = "launcher-prefix-cache";
     [[nodiscard]] std::optional<std::filesystem::path> prefix_cache_file(const std::string& config_id, const Args& args) const;
+    // Where the launcher keeps that configuration's prefix cache, whether or not it keeps one now.
+    [[nodiscard]] std::filesystem::path prefix_cache_path(const std::string& config_id) const;
+    // Deletes it, for a configuration that is gone; the bytes freed.
+    std::uint64_t remove_prefix_cache(const std::string& config_id);
     // A configuration's own parameters completed with what the launcher adds to them (prefix_cache_file, whose folder is
     // created): what a load, its preview, its plan and an exported script all pass. The managed flags are not among them.
     [[nodiscard]] Args completed_args(const std::string& config_id, Args args) const;
@@ -402,7 +410,8 @@ private:
     std::mutex stop_mutex_;
     bool stopped_ = false;
     std::thread scanner_;
-    std::thread autoloader_; // settings.autoload: loads the model once the first scan has found it
+    std::thread autoloader_; // settings.autoload: loads the model once a scan has found it (autoload)
+    bool said_waiting_ = false; // autoloader_'s alone: its wait is in the event log
     std::mutex publish_instance_mutex_; // publish_instance (taken with no other launcher lock held)
     std::mutex publish_library_mutex_;  // publish_library (likewise)
     std::mutex install_stopper_mutex_;

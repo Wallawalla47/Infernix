@@ -56,14 +56,17 @@ launcher is portable and its settings travel with its folder:
 | In `infernix-launcher.json` | |
 |---|---|
 | `settings` | launcher settings, model folders, model routes, API keys (their SHA-256, never the keys) and the Hugging Face token |
-| `models` | each configuration's model id, listing, launch parameters, environment and idle unload, keyed by the artifact's id (so moving or renaming the files keeps them; a named configuration is `<artifact id>@<8 hex>`) |
+| `models` | each configuration's model id, listing, launch parameters, environment and idle unload, keyed by the artifact's id (so moving or renaming the files keeps them; when an update or a new conversion gives the model at a path a new id, they move to it, with the default and last model and the routes; a named configuration is `<artifact id>@<8 hex>`) |
+| `artifacts` | where each model was last found, and its family: how a new id is told |
 | `last_model` | the last configuration loaded |
 | `downloads` | download jobs, resumed after a restart, with the revision and file hashes they fetched |
 
 Beside it are the logs ([Event log](#event-log); **Settings → Logging** can move them to another
 folder), `infernix-launcher-usage.json` ([Usage](#usage)), `chats/` (one file per chat, with its
 images), `launcher-prefix-cache/`, each model's saved prefix cache when **Keep each model's prefix
-cache** is on (several GB per model), and the scratch folders `plans/` and `updates/`.
+cache** is on (several GB per model; deleting a configuration or a model in the launcher deletes its file), and the
+scratch folders `plans/` and `updates/`. A saved prefix cache holds the text of past prompts and replies, of every client
+and API key, and deleting a chat does not remove it: delete the file, with its model unloaded, to discard it.
 
 The settings belong to that copy of the launcher, wherever it is started from: unzipping a new
 release into another folder starts afresh, so copy `infernix-launcher.json` across (or start the new
@@ -108,10 +111,11 @@ One page, top to bottom:
   report one that holds a fixed firmware value (such as 27.85 °C) whatever the load, which is not shown. A
   PC that exposes neither shows no temperature. Linux reads the kernel's
   hwmon sensors (coretemp, k10temp). With more than one NVIDIA GPU the gauges show the inference GPU,
-  taken to be the one with the most VRAM (the first of equals in the driver's order): CUDA numbers the
-  fastest device first, so on a PC with a smaller second card `infernix-serve`'s default `--device 0`
-  is that one. The same GPU sizes the default launch parameters and the advice for a load that does
-  not fit.
+  taken to be the one of compute capability 12.0 (the only kind `infernix-serve` runs on) with the most VRAM
+  (the first of equals in the driver's order): CUDA numbers the fastest device first, so on a PC with a smaller
+  or older second card `infernix-serve`'s default `--device 0` is that one. The same GPU sizes the default launch
+  parameters and the advice for a load that does not fit. When NVML has given no GPU's figures for a minute (after
+  a driver update, say), the launcher opens it again.
 
   A dial is one arc in the accent colour, a needle and the reading. The dials with a limit turn
   amber and say **High** at the first limit, red and **Critical** at the second: CPU temperature at
@@ -380,7 +384,9 @@ its name and model id.
 (pasted, dropped or chosen): its `set`/`export` variables become the environment and the options after the
 artifact become the launch parameters (the ones the launcher sets itself are dropped, and options
 this `infernix-serve` lacks are named), and its `--model-id` the model id. A variable the script takes from the
-computer (`set PATH=%PATH%;C:\tools`, `$LD_LIBRARY_PATH`) is kept with the value it has now. Relative paths start at the
+computer (`set PATH=%PATH%;C:\tools`, `$LD_LIBRARY_PATH`) is kept with the value it has now; one set nowhere is empty,
+as when the script runs, and is named in a warning (`${NAME:-word}` gives its word), while a single pasted cmd command
+keeps such a `%NAME%` as typed. Relative paths start at the
 folder the script changes to (`cd`, `pushd`); where that is the script's own folder, which the launcher does not know,
 the paths to complete are named. The script's own arguments (`%*`, `"$@"`) are dropped, as are the options of a
 `--config` file, each with a warning. A bare `--tolerant-tool-calls` (NInfer's
@@ -764,7 +770,8 @@ came through the launcher count, not those it served before or answers directly.
 **Settings → Updates**.
 
 **Models**: for every model downloaded through the launcher, the launcher compares each installed file
-with the repository on Hugging Face (two minutes after starting, then every 6 hours, or **Check now**) and
+with the repository on Hugging Face (two minutes after starting, then every 6 hours, or **Check now**; a check
+that reaches nothing keeps what was found and is tried again after ten minutes, as is the check for Infernix) and
 lists the changed files with their size. A file's installed copy is its newest finished download, over all the
 downloads of that repository into the folder, so an update of some files does not stop the others being checked;
 files are compared by LFS SHA-256, git blob id (a configuration file edited to the same length is seen) and size;
@@ -785,7 +792,9 @@ checks its SHA-256; **Install and restart** stops the loaded model in order, exi
 release over the launcher's folder (adding and replacing files; `infernix-launcher.json`, logs,
 chats and anything else of yours stay; when a file there cannot be replaced, the previous version is put back, and the
 launcher that starts again says so) and starts the new launcher with the same options (a relative `--data-dir`,
-`--serve` or `--ui-dir` still names the place it named from the folder you started the launcher in). A
+`--serve` or `--ui-dir` still names the place it named from the folder you started the launcher in). An installed
+update removes the zip and the unpacked copy it used, and the launcher removes what older updates left in `updates/`
+when it starts. A
 launcher in a folder it cannot write to cannot update itself. On Linux, update from the source.
 
 ## Watchdog
@@ -814,7 +823,8 @@ the restarted one. Each incident shows as a banner on the dashboard and a notifi
 the [event log](#event-log). With the watchdog off, a crash is still reported, nothing is restarted
 and nothing ends a lock-up, a stall or a load.
 
-For a load that did not fit, the banner lists changes worked out from the server's figures and the
+A model whose weights alone take more than the card's memory is reported as that, with no change to
+try. Otherwise, for a load that did not fit, the banner lists changes worked out from the server's figures and the
 model's parameters, most effective first: for VRAM, the largest context that fits by the server's
 own plan (`infernix-serve --plan`, run once the failed server's memory is free and before the next
 load starts; the suggestions show a second or so after the error, and a plan not done in 20 s leaves
@@ -878,7 +888,7 @@ can be written.
 | Pin the loaded model | off | every request goes to the loaded model ([routing](#connect-coding-tools)) |
 | Model routes | none | requested-name patterns to configurations |
 | Unknown model names | use the loaded model | or reject them |
-| Default model, load on start | none, off | the model for unknown names when none is loaded; load it (else the last one) at startup |
+| Default model, load on start | none, off | the model for unknown names when none is loaded; load it (else the last one) at startup, waiting up to ten minutes for a model whose folder is not there yet (an external or network drive) |
 | Keep each model's prefix cache | off | adds `--prefix-cache-file` in the data folder for every model, except a configuration that names its own file or keeps no cache to save (`--no-prefix-reuse`, `--host-context-mib 0` or `--causal-scoring`) |
 | Download connections, verify | 8, on | parallel connections per file; hash check |
 | Log folder | the launcher's folder | the event log, the request-content log and `serve-logs/` (the logs apply at once; `serve-logs/` from the next load) |

@@ -96,6 +96,13 @@ struct StoredModelConfig {
     std::optional<std::int64_t> updated_at;
 };
 
+// A model as a scan found it: its artifact's key, where it is (the preferred path first) and its family.
+struct ArtifactSeen {
+    std::string key;
+    std::vector<std::string> paths;
+    std::string family;
+};
+
 class Store {
 public:
     static constexpr const char* kMemoryFile = "infernix-launcher.json";
@@ -121,6 +128,12 @@ public:
     [[nodiscard]] std::map<std::string, std::string> explicit_aliases() const;
     // The named configurations of an artifact, oldest first.
     [[nodiscard]] std::vector<std::pair<std::string, StoredModelConfig>> named_configs(const std::string& artifact_key) const;
+
+    // After a scan: an update or a new conversion gives the model at a path a new artifact id. When what the settings
+    // name is in no folder any more and a model of its family, with no settings of its own, is where it was, the
+    // configurations, the default and last model and the routes move to the new id. Returns the (old, new) artifact
+    // keys moved.
+    std::vector<std::pair<std::string, std::string>> follow_artifacts(const std::vector<ArtifactSeen>& scanned);
 
     // Named API keys (the secrets themselves are never stored).
     // False, with nothing added, when a key of that name (any case) exists.
@@ -159,6 +172,7 @@ private:
     Settings settings_;
     std::map<std::string, StoredModelConfig> models_;
     std::optional<std::string> last_model_;
+    std::map<std::string, std::pair<std::string, std::string>> artifacts_; // key -> where it was last seen, family
     Json downloads_ = Json::array();
     mutable std::optional<std::string> save_failure_;
     mutable std::uint64_t generation_ = 0;         // snapshots taken (mutex_)

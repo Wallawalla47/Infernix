@@ -296,7 +296,11 @@ void Launcher::register_config_routes(const std::string& api) {
             if (name.empty() || name.find('=') != std::string::npos || name.find_first_of(" \t\r\n") != std::string::npos) {
                 throw std::invalid_argument("not an environment variable name: \"" + name + "\"");
             }
-            env.emplace_back(name, json_or<std::string>(variable, "value", ""));
+            std::string setting = json_or<std::string>(variable, "value", "");
+            if (setting.find_first_of("\r\n") != std::string::npos) {
+                throw std::invalid_argument("the value of " + name + " holds a line break");
+            }
+            env.emplace_back(name, std::move(setting));
         }
         return env;
     };
@@ -471,6 +475,7 @@ void Launcher::register_config_routes(const std::string& api) {
                            throw std::invalid_argument(alias + " is loaded: unload it first");
                        }
                        store_.erase_model_config(id);
+                       (void)remove_prefix_cache(id);
                        event("info", "settings", "configuration " + alias + " deleted");
                        publish_library();
                        publish_model_event("*", "models_reload");
@@ -674,6 +679,7 @@ void Launcher::register_download_routes(const std::string& api) {
                      store_.update_settings([&](Settings& settings) {
                          settings.download_dir = json_or<std::string>(request, "dest_dir", settings.download_dir);
                      });
+                     publish("settings", settings_to_json(store_.settings())); // the next dialog proposes that folder
                      send_json(s, job);
                  }));
     server_.Post(api + R"(/downloads/([0-9a-f]+)/(pause|resume|cancel))", admin([this](const Request& q, Response& s) {
@@ -818,7 +824,9 @@ void Launcher::register_disk_routes(const std::string& api) {
                            file_name = model->file_name;
                            files     = {model->path};
                            files.insert(files.end(), model->part_files.begin(), model->part_files.end());
-                           for (const char* suffix : {".conversion.json", ".expert-state"}) {
+                           // .cpu-rates: what infernix-serve keeps beside the expert state.
+                           for (const char* suffix : {".conversion.json", ".expert-state", ".expert-state.cpu-rates",
+                                                      ".expert-state.cpu-rates-decode"}) {
                                std::filesystem::path sidecar = model->path;
                                sidecar += suffix;
                                files.push_back(sidecar);
@@ -852,8 +860,12 @@ void Launcher::register_disk_routes(const std::string& api) {
                            another_copy = another_copy || std::filesystem::exists(copy, exists);
                        }
                        if (!another_copy) {
-                           for (const auto& [id, config] : store_.named_configs(key)) { store_.erase_model_config(id); }
+                           for (const auto& [id, config] : store_.named_configs(key)) {
+                               store_.erase_model_config(id);
+                               freed += remove_prefix_cache(id);
+                           }
                            store_.erase_model_config(key);
+                           freed += remove_prefix_cache(key);
                            // The answer is the library without it, not the one of before the scan that follows.
                            std::lock_guard lock(library_mutex_);
                            std::erase_if(library_.models, [&key](const ScannedModel& model) { return model.key == key; });

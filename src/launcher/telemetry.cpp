@@ -94,6 +94,7 @@ struct Nvml {
     int (*link_width)(NvmlDevice, unsigned int*)          = nullptr;
     int (*display_active)(NvmlDevice, int*)               = nullptr; // nvmlEnableState_t: 1 a display
     int (*driver_version)(char*, unsigned int)            = nullptr;
+    int (*compute_capability)(NvmlDevice, int*, int*)     = nullptr;
     // The devices in gpu_listing_order once Telemetry has read them, with each one's NVML index.
     std::vector<NvmlDevice> devices;
     std::vector<std::uint32_t> indices;
@@ -140,6 +141,7 @@ struct Nvml {
         bind(link_width, "nvmlDeviceGetCurrPcieLinkWidth");
         bind(display_active, "nvmlDeviceGetDisplayActive");
         bind(driver_version, "nvmlSystemGetDriverVersion");
+        bind(compute_capability, "nvmlDeviceGetCudaComputeCapability");
         if (init == nullptr || count == nullptr || handle == nullptr || init() != kNvmlSuccess) { return; }
         initialized = true; // from here the destructor shuts NVML down, whatever the enumeration finds
         unsigned int n = 0;
@@ -516,7 +518,7 @@ std::optional<double> hwmon_cpu_temperature() {
 // ---- Sources ---------------------------------------------------------------------------------
 
 struct Telemetry::Sources {
-    Nvml nvml;
+    std::unique_ptr<Nvml> nvml; // Telemetry::open_nvml's
 #ifdef _WIN32
     Hwinfo hwinfo;
     CoreTemp core_temp;
@@ -659,9 +661,11 @@ std::vector<std::size_t> gpu_listing_order(const std::vector<GpuReading>& gpus) 
     std::vector<std::size_t> order(gpus.size());
     for (std::size_t i = 0; i < order.size(); ++i) { order[i] = i; }
     if (order.empty()) { return order; }
+    // infernix-serve computes on compute capability 12.0 alone; among such cards, and when there is none, the most memory.
+    const auto rank = [&gpus](std::size_t i) { return std::pair(gpus[i].compute_capability == 120, gpus[i].vram_total); };
     std::size_t inference = 0;
     for (std::size_t i = 1; i < gpus.size(); ++i) {
-        if (gpus[i].vram_total > gpus[inference].vram_total) { inference = i; }
+        if (rank(i) > rank(inference)) { inference = i; }
     }
     std::rotate(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(inference),
                 order.begin() + static_cast<std::ptrdiff_t>(inference) + 1);
@@ -847,33 +851,54 @@ SystemFacts read_facts() {
 Telemetry::Telemetry(ServerProbe server, Listener listener)
     : server_(std::move(server)), listener_(std::move(listener)), sources_(std::make_unique<Sources>()) {
     facts_ = read_facts();
-    Nvml& nvml = sources_->nvml;
+    open_nvml();
+    std::uint64_t total = 0, available = 0;
+    (void)sources_->memory(total, available);
+    facts_.ram_total = total;
+    worker_          = std::thread([this] { run(); });
+}
+
+// NVML, its devices in the listing order and the facts they give: at the start, and again after a minute without a GPU's
+// figures (run), which a driver update leaves.
+void Telemetry::open_nvml() {
+    sources_->nvml  = std::make_unique<Nvml>();
+    Nvml& nvml      = *sources_->nvml;
     nvml.open();
     std::vector<GpuReading> found;
-    for (std::size_t i = 0; i < nvml.devices.size(); ++i) { found.push_back(nvml.read(nvml.indices[i], nvml.devices[i])); }
+    for (std::size_t i = 0; i < nvml.devices.size(); ++i) {
+        found.push_back(nvml.read(nvml.indices[i], nvml.devices[i]));
+        int major = 0, minor = 0;
+        if (nvml.compute_capability != nullptr && nvml.compute_capability(nvml.devices[i], &major, &minor) == kNvmlSuccess) {
+            found.back().compute_capability = major * 10 + minor;
+        }
+    }
+    std::vector<std::pair<std::uint32_t, std::pair<std::string, std::uint64_t>>> gpus;
     // From here on every reading lists the inference GPU first.
     std::vector<NvmlDevice> devices;
     std::vector<std::uint32_t> indices;
     for (const std::size_t i : gpu_listing_order(found)) {
         devices.push_back(nvml.devices[i]);
         indices.push_back(nvml.indices[i]);
-        facts_.gpus.push_back({found[i].index, {found[i].name, found[i].vram_total}});
+        gpus.push_back({found[i].index, {found[i].name, found[i].vram_total}});
     }
     nvml.devices = std::move(devices);
     nvml.indices = std::move(indices);
-    int active   = -1;
+    std::optional<bool> display;
+    int active = -1;
     if (!nvml.devices.empty() && nvml.display_active != nullptr &&
         nvml.display_active(nvml.devices.front(), &active) == kNvmlSuccess && active >= 0) {
-        facts_.inference_gpu_display = active != 0;
+        display = active != 0;
     }
-    if (sources_->nvml.driver_version != nullptr) {
+    std::optional<std::string> driver;
+    if (nvml.driver_version != nullptr) {
         char version[96] = {};
-        if (sources_->nvml.driver_version(version, sizeof(version)) == kNvmlSuccess) { facts_.driver_version = version; }
+        if (nvml.driver_version(version, sizeof(version)) == kNvmlSuccess) { driver = version; }
     }
-    std::uint64_t total = 0, available = 0;
-    (void)sources_->memory(total, available);
-    facts_.ram_total = total;
-    worker_          = std::thread([this] { run(); });
+    std::lock_guard lock(mutex_);
+    if (nvml.devices.empty()) { return; } // a driver being replaced: what is known stays
+    facts_.gpus                  = std::move(gpus);
+    facts_.inference_gpu_display = display;
+    facts_.driver_version        = std::move(driver);
 }
 
 Telemetry::~Telemetry() { stop(); }
@@ -907,6 +932,7 @@ std::optional<SystemReading> Telemetry::latest() const {
 
 void Telemetry::run() {
     auto next = std::chrono::steady_clock::now();
+    int blind = 0; // readings in a row without any GPU's memory
     for (;;) {
         {
             std::lock_guard lock(mutex_);
@@ -923,9 +949,13 @@ void Telemetry::run() {
             reading.cpu_temp_c      = temperature.celsius;
             reading.cpu_temp_source = std::move(temperature.source);
             reading.cpu_temp_note   = std::move(temperature.note);
-            for (std::size_t i = 0; i < sources_->nvml.devices.size(); ++i) {
-                reading.gpus.push_back(sources_->nvml.read(sources_->nvml.indices[i], sources_->nvml.devices[i]));
+            const Nvml& nvml = *sources_->nvml;
+            for (std::size_t i = 0; i < nvml.devices.size(); ++i) {
+                reading.gpus.push_back(nvml.read(nvml.indices[i], nvml.devices[i]));
             }
+            const bool seen = std::any_of(reading.gpus.begin(), reading.gpus.end(),
+                                          [](const GpuReading& gpu) { return gpu.vram_total != 0; });
+            blind           = seen ? 0 : blind + 1;
             if (server_) {
                 if (const auto probe = server_()) {
                     ServerReading server = probe->first;
@@ -957,6 +987,12 @@ void Telemetry::run() {
                 while (history_.size() > kHistory) { history_.pop_front(); }
             }
             if (listener_) { listener_(reading); }
+            // NVML opened before a driver update answers nothing for good: a minute without figures opens it again.
+            if (blind >= 60) {
+                blind = 0;
+                sources_->nvml.reset(); // unloads the library, so that the new driver's is loaded
+                open_nvml();
+            }
         } catch (const std::exception&) {}
         next += std::chrono::seconds(1);
         const auto now = std::chrono::steady_clock::now();

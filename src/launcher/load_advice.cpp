@@ -57,6 +57,16 @@ std::uint64_t fitting_context(std::uint64_t context, double reservation, double 
 
 void vram_suggestions(const ScannedModel& model, const Args& args, const PlanFigures& figures,
                       const ResourceFacts& facts, std::vector<LoadSuggestion>& out) {
+    // Weights past the card's memory: no launch parameter changes that. (Qwen4-35B-A3B's resident experts can be
+    // offloaded.)
+    if (facts.vram_total > 0 && figures.weights_bytes >= facts.vram_total && model.family != "qwen4-35b-a3b") {
+        const std::uint64_t needed = (figures.weights_bytes + kGiB - 1) / kGiB;
+        out.push_back({"This model needs a GPU with more than " + std::to_string(needed) + " GiB",
+                       "Its weights alone take " + gib(static_cast<double>(figures.weights_bytes)) + " of GPU memory and this "
+                       "card has " + gib(static_cast<double>(facts.vram_total)) + ": no launch parameter changes that.",
+                       {}});
+        return;
+    }
     const std::uint64_t context     = context_length(args);
     const std::uint64_t lanes       = number_flag(args, "--max-concurrency").value_or(1);
     const std::optional<KvShortfall> kv = kv_shortfall(figures);
@@ -183,6 +193,7 @@ PlanFigures plan_figures(const Json& report) {
     PlanFigures figures;
     if (!report.is_object()) { return figures; }
     const Json vram = report.value("vram", Json::object());
+    if (vram.is_object()) { figures.weights_bytes = json_or<std::uint64_t>(vram, "weights_bytes", 0); }
     if (const Json shortfall = vram.is_object() ? vram.value("shortfall", Json(nullptr)) : Json(nullptr); shortfall.is_object()) {
         figures.kv_required_bytes  = json_or<std::uint64_t>(shortfall, "required_bytes", 0);
         figures.kv_headroom_bytes  = json_or<std::uint64_t>(shortfall, "headroom_bytes", 0);

@@ -397,31 +397,7 @@ bool Launcher::serve() {
         }
     } else if (settings.autoload) {
         if (settings.default_model || store_.last_model()) {
-            autoloader_ = std::thread([this] {
-                // The first scan (after `infernix-serve --help`, however long both take) makes the model
-                // known; a load requested before it would fail and hold the model off for two minutes.
-                std::optional<std::string> key;
-                {
-                    std::unique_lock lock(library_mutex_);
-                    scan_cv_.wait(lock, [this] { return library_.scanned_at != 0 || stopping_; });
-                    if (stopping_) { return; }
-                    // What the settings say now, not at startup: autoload may have been turned off, or the default
-                    // model changed, while the first scan ran.
-                    const Settings current = store_.settings();
-                    if (!current.autoload) { return; }
-                    // The default model, when it still exists (its configuration may have been deleted); else the
-                    // last one that served.
-                    for (const std::optional<std::string>& candidate : {current.default_model, store_.last_model()}) {
-                        if (candidate && find_config_locked(*candidate)) {
-                            key = candidate;
-                            break;
-                        }
-                    }
-                }
-                // Only while nothing was asked for since startup: a model a caller loaded in the meantime is not
-                // switched away from.
-                if (key && store_.settings().autoload) { (void)router_->request_load_if_idle(*key); }
-            });
+            autoloader_ = std::thread([this] { autoload(); });
         }
     }
     if (options_.open_browser && settings.open_browser) { open_in_browser(ui_url()); }
@@ -509,6 +485,9 @@ void Launcher::flush_logs_loop() {
                                         "unless a later save succeeds: " + *failure);
             toast("error", "Settings could not be saved: " + *failure);
         }
+        if (const std::optional<std::string> failure = usage_.take_save_failure()) {
+            event("warn", "settings", "the usage totals could not be saved; they are kept and saved again later: " + *failure);
+        }
         std::vector<LogRecord> batch;
         std::vector<EventRecord> events;
         {
@@ -587,6 +566,79 @@ void Launcher::request_scan() {
     scan_cv_.notify_all();
 }
 
+void Launcher::autoload() {
+    // How long a model that is not in the folders is waited for: an external or network drive can be ready some time
+    // after a sign-in.
+    constexpr auto kWait = std::chrono::minutes(10);
+    std::optional<std::chrono::steady_clock::time_point> until;
+    std::int64_t seen = 0; // the scan last looked at
+    for (;;) {
+        std::optional<std::string> key;
+        bool waits = false;
+        {
+            std::unique_lock lock(library_mutex_);
+            const auto news = [this, &seen] { return (library_.scanned_at != 0 && library_.scanned_at != seen) || stopping_; };
+            // The first scan (after `infernix-serve --help`, however long both take) makes the model known; a load
+            // requested before it would fail and hold the model off for two minutes.
+            if (until) {
+                (void)scan_cv_.wait_until(lock, *until, news);
+            } else {
+                scan_cv_.wait(lock, news);
+            }
+            if (stopping_) { return; }
+            seen = library_.scanned_at;
+            if (!until) { until = std::chrono::steady_clock::now() + kWait; }
+            // What the settings say now, not at startup: autoload may have been turned off, or the default model
+            // changed, while the scans ran.
+            const Settings current = store_.settings();
+            if (!current.autoload) { return; }
+            // The default model, else the last one that served. A wanted model whose artifact is in no folder yet is
+            // waited for; one whose configuration was deleted is not.
+            const std::optional<std::string> wanted = current.default_model ? current.default_model : store_.last_model();
+            if (!wanted) { return; }
+            if (find_config_locked(*wanted)) {
+                key = wanted;
+            } else if (library_.model(artifact_key_of(*wanted)) == nullptr && std::chrono::steady_clock::now() < *until) {
+                waits = true;
+            } else if (const std::optional<std::string> last = store_.last_model(); last && find_config_locked(*last)) {
+                key = last;
+            }
+        }
+        // Only while nothing was asked for since startup: a model a caller loaded in the meantime (and perhaps unloaded
+        // again) is not switched away from.
+        if (supervisor_->snapshot().instance != 0) { return; }
+        if (!waits) {
+            if (key && store_.settings().autoload) { (void)router_->request_load_if_idle(*key); }
+            return;
+        }
+        if (!std::exchange(said_waiting_, true)) {
+            event("info", "launcher", "load at start: the model is not in the model folders yet; looking again after each "
+                                      "scan for ten minutes");
+        }
+    }
+}
+
+void Launcher::follow_new_artifact_ids(const LibraryScan& scan) {
+    std::vector<ArtifactSeen> seen;
+    for (const ScannedModel& model : scan.models) {
+        ArtifactSeen one{model.key, {path_utf8(model.path)}, model.family};
+        for (const std::filesystem::path& location : model.locations) { one.paths.push_back(path_utf8(location)); }
+        seen.push_back(std::move(one));
+    }
+    // The configurations as they were: their prefix caches are of weights that are gone.
+    for (const auto& [old_key, new_key] : store_.follow_artifacts(seen)) {
+        (void)remove_prefix_cache(old_key);
+        for (const auto& [id, config] : store_.named_configs(new_key)) {
+            (void)remove_prefix_cache(old_key + id.substr(new_key.size()));
+        }
+        const auto model = std::find_if(scan.models.begin(), scan.models.end(),
+                                        [&](const ScannedModel& one) { return one.key == new_key; });
+        event("info", "settings", model->name + " at " + path_utf8(model->path) +
+                                      " has a new artifact id (updated or converted again): its settings moved with it");
+        publish("settings", settings_to_json(store_.settings()));
+    }
+}
+
 void Launcher::scan_loop() {
     // Runs `infernix-serve --help` and `--option-table` now, so the first API calls find them cached.
     refresh_option_table();
@@ -629,6 +681,9 @@ void Launcher::scan_loop() {
             scan_requested_ = true;
             continue;
         }
+        lock.unlock();
+        follow_new_artifact_ids(scan); // before the library shows it, and before anything looks a model up there
+        lock.lock();
         library_  = std::move(scan);
         scanning_ = false;
         lock.unlock();
@@ -890,9 +945,25 @@ std::optional<std::filesystem::path> Launcher::prefix_cache_file(const std::stri
     if (!store_.settings().persist_prefix_cache || has_flag(args, "--prefix-cache-file") || !saves_prefix_cache(args)) {
         return std::nullopt;
     }
+    return prefix_cache_path(config_id);
+}
+
+std::filesystem::path Launcher::prefix_cache_path(const std::string& config_id) const {
     std::string name = config_id;
     std::replace(name.begin(), name.end(), '@', '-');
     return options_.data_dir / kPrefixCacheFolder / (name + ".cache");
+}
+
+std::uint64_t Launcher::remove_prefix_cache(const std::string& config_id) {
+    const std::filesystem::path cache = prefix_cache_path(config_id);
+    std::error_code error;
+    const std::uint64_t size = std::filesystem::file_size(cache, error);
+    if (error) { return 0; }
+    if (!std::filesystem::remove(cache, error)) {
+        event("warn", "settings", "cannot delete the prefix cache " + path_utf8(cache) + ": " + error_text(error));
+        return 0;
+    }
+    return size;
 }
 
 Args Launcher::completed_args(const std::string& config_id, Args args) const {

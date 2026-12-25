@@ -809,6 +809,24 @@ void Supervisor::monitor(std::uint32_t instance, const std::filesystem::path& lo
                         continue;
                     }
                 }
+                // A controlled server's restart may resolve another context (--max-context auto, an edited --config): its
+                // card is read before the instance shows as ready. (A read-only attachment is re-read by attach_monitor.)
+                bool controlled = false;
+                {
+                    std::lock_guard lock(mutex_);
+                    controlled = state_.controlled;
+                }
+                if (controlled && callbacks_.attached_card) {
+                    try {
+                        if (const auto models = client.Get("/v1/models"); models && models->status == 200) {
+                            const Json list = Json::parse(models->body);
+                            if (list.contains("data") && list.at("data").is_array() && !list.at("data").empty() &&
+                                list.at("data").front().is_object()) {
+                                callbacks_.attached_card(instance, list.at("data").front());
+                            }
+                        }
+                    } catch (const std::exception&) {}
+                }
                 {
                     std::lock_guard lock(mutex_);
                     // A cancel that arrived during the health request is read again at the top of the loop (it ends

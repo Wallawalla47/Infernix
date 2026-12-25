@@ -69,7 +69,8 @@ int free_port() {
 // The library's one artifact: its id is the bytes 1 to 16, so its key is kKey.
 constexpr const char* kKey = "0102030405060708090a0b0c0d0e0f10";
 
-void write_artifact(const fs::path& path) {
+// `first`: the artifact id's first byte; each further byte is one more.
+void write_artifact(const fs::path& path, int first = 1) {
     const Json directory = {
         {"components",
          {{"text",
@@ -89,7 +90,7 @@ void write_artifact(const fs::path& path) {
     std::string entry(32, '\0');
     std::memcpy(entry.data(), "NINFER\0\x03", 8);
     for (int i = 0; i < 8; ++i) { entry[8 + i] = static_cast<char>((text.size() >> (8 * i)) & 0xFF); }
-    for (int i = 0; i < 16; ++i) { entry[16 + i] = static_cast<char>(1 + i); }
+    for (int i = 0; i < 16; ++i) { entry[16 + i] = static_cast<char>(first + i); }
     entry += text;
     entry.resize((entry.size() + 4095) / 4096 * 4096 + 1000, '\0');
     fs::create_directories(path.parent_path());
@@ -866,6 +867,141 @@ void test_answers_show_the_library_as_it_is_now() {
     fs::remove_all(data, ignored);
 }
 
+// IC-D207, IC-D246: what the launcher made for a configuration or a model goes with it: its kept prefix cache, and the
+// load-time estimates beside the artifact's expert state. Another configuration's cache and other files stay.
+void test_deleting_removes_the_launchers_own_files() {
+    const fs::path data   = fresh_dir("infernix-launcher-service-caches");
+    const fs::path caches = data / "launcher-prefix-cache";
+    const fs::path models = data / "models";
+    fs::create_directories(caches);
+    const auto put    = [](const fs::path& path) { std::ofstream(path, std::ios::binary) << "x"; };
+    const auto exists = [](const fs::path& path) { return fs::exists(path); };
+    {
+        Service service(data, Json::object());
+        const std::string model = service.model();
+        const Answer named      = service.post(model + "/configs", {{"name", "Second"}});
+        check(named.status == 200, "a named configuration is created");
+        std::string id = named.body.value("id", "");
+        const std::string path = "/launcher/api/models/" + id + "/config";
+        std::replace(id.begin(), id.end(), '@', '-');
+        const fs::path default_cache = caches / (std::string(kKey) + ".cache");
+        const fs::path named_cache   = caches / (id + ".cache");
+        const fs::path other_cache   = caches / "ffffffffffffffffffffffffffffffff.cache";
+        for (const fs::path& file : {default_cache, named_cache, other_cache}) { put(file); }
+        check(service.erase(path, Json::object()).status == 200, "the named configuration is deleted");
+        check(!exists(named_cache), "IC-D207: a deleted configuration leaves its prefix cache");
+        check(exists(default_cache) && exists(other_cache), "IC-D207: ...and takes no other one");
+
+        const std::vector<fs::path> sidecars = {models / "Service-Test.infernix.expert-state.cpu-rates",
+                                                models / "Service-Test.infernix.expert-state.cpu-rates-decode"};
+        for (const fs::path& file : sidecars) { put(file); }
+        put(models / "notes.cpu-rates");
+        const Answer gone = service.erase(model + "/files", {{"confirm", "Service-Test.infernix"}});
+        check(gone.status == 200, "the model is deleted, got " + gone.body.dump().substr(0, 300));
+        check(!exists(default_cache), "IC-D207: a deleted model leaves its prefix cache");
+        check(exists(other_cache), "IC-D207: ...and takes no other one");
+        check(!exists(sidecars[0]) && !exists(sidecars[1]), "IC-D246: a deleted model leaves its .cpu-rates files");
+        check(exists(models / "notes.cpu-rates"), "IC-D246: ...and takes no other file");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// IC-D201: load at start waits for a model whose folder comes late (an external or network drive), and meanwhile
+// does not load another one in its place.
+void test_load_at_start_waits_for_a_late_folder() {
+    const fs::path data = fresh_dir("infernix-launcher-service-late");
+    const fs::path late = data / "late";
+    const auto memory   = [&](const Json& extra, const std::vector<fs::path>& folders) {
+        Json dirs = Json::array();
+        for (const fs::path& folder : folders) { dirs.push_back(path_utf8(folder)); }
+        Json settings = {{"model_dirs", dirs}, {"open_browser", false}, {"autoload", true}, {"default_model", kKey}};
+        Json file     = {{"schema", 1}, {"settings", settings}};
+        file.update(extra);
+        std::ofstream(data / "infernix-launcher.json", std::ios::binary | std::ios::trunc) << file.dump();
+    };
+    const auto tried = [](const Service& service) {
+        const Answer log = service.get("/launcher/api/eventlog?limit=100");
+        for (const Json& record : log.body["lines"]) {
+            if (record["message"].get<std::string>().find("Service-Test was not loaded") == 0) { return true; }
+        }
+        return false;
+    };
+    const auto scanned = [](const Service& service) {
+        return wait_until([&] { return !service.get("/launcher/api/library").body.value("scanned_at", Json()).is_null(); });
+    };
+    memory(Json::object(), {late});
+    {
+        Service service(data, Json::object());
+        check(scanned(service), "the first scan runs without the folder");
+        std::this_thread::sleep_for(500ms);
+        write_artifact(late / "Service-Test.infernix");
+        check(service.post("/launcher/api/library/rescan", Json::object()).status == 200, "the folder is scanned again");
+        check(wait_until([&] { return tried(service); }, 10s), "IC-D201: the model that came late is not loaded at start");
+    }
+    // The default model is still missing: the last one, which is there, is not loaded in its place while the wait lasts.
+    memory({{"last_model", kKey}}, {data / "models", late});
+    fs::remove_all(late);
+    {
+        std::string text;
+        {
+            std::ifstream in(data / "infernix-launcher.json", std::ios::binary);
+            text.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        Json file                        = Json::parse(text);
+        file["settings"]["default_model"] = "ffffffffffffffffffffffffffffffff";
+        std::ofstream(data / "infernix-launcher.json", std::ios::binary | std::ios::trunc) << file.dump();
+        Service service(data, Json::object());
+        check(scanned(service), "the library is scanned");
+        std::this_thread::sleep_for(2s);
+        check(!tried(service), "IC-D201: another model is loaded while the default model's folder is awaited");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// IC-D206: an update or a new conversion gives the model at a path a new id; its settings, autoload and routes move there.
+void test_settings_follow_a_new_artifact_id() {
+    const fs::path data = fresh_dir("infernix-launcher-service-new-id");
+    const fs::path file = data / "own" / "Service-Test.infernix";
+    write_artifact(file);
+    std::ofstream(data / "infernix-launcher.json", std::ios::binary)
+        << Json{{"schema", 1}, {"settings", {{"model_dirs", Json::array({path_utf8(data / "own")})}, {"open_browser", false}}}}.dump();
+    const std::string next = "303132333435363738393a3b3c3d3e3f";
+    const Json args        = Json::array({"--max-context", "4096"});
+    {
+        Service service(data, Json::object());
+        const std::string model = service.model();
+        check(service.put(model + "/config", {{"args", args}, {"alias", "mine"}}).status == 200, "settings are saved");
+        const Answer named = service.post(model + "/configs", {{"name", "Second"}});
+        check(named.status == 200, "a named configuration is made");
+        const std::string id = named.body.value("id", "");
+        check(service.put("/launcher/api/settings",
+                          {{"default_model", kKey}, {"model_routes", Json::array({{{"pattern", "gpt-*"}, {"target", id}}})}})
+                      .status == 200,
+              "the default model and a route name it");
+    }
+    // Replaced while the launcher was not running.
+    write_artifact(file, 0x30);
+    {
+        Service service(data, Json::object());
+        const std::string moved = "/launcher/api/models/" + next;
+        check(wait_until([&] { return service.get(moved + "/config").status == 200; }, 10s), "the new artifact is scanned");
+        const Json config = service.get(moved + "/config").body;
+        check(config["args"] == args && config["alias"] == "mine", "IC-D206: a new id loses the settings, got " + config.dump());
+        const Json settings = service.get("/launcher/api/settings").body;
+        check(settings["default_model"] == next, "IC-D206: ...and the default model, got " + settings["default_model"].dump());
+        check(settings["model_routes"].size() == 1 &&
+                  settings["model_routes"][0]["target"].get<std::string>().starts_with(next + "@"),
+              "IC-D206: ...and the routes, got " + settings["model_routes"].dump());
+        const Json library = service.get("/launcher/api/library").body;
+        check(library["models"].size() == 1 && library["models"][0]["configs"].size() == 2,
+              "IC-D206: ...and the named configurations, got " + library.dump().substr(0, 600));
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 // Routes infernix-serve does not have are not the launcher's either: a request there must not load a model for a 404.
 // And /health names no model once none is loaded.
 void test_public_routes_follow_the_server() {
@@ -953,6 +1089,9 @@ int main(int argc, char** argv) {
         {"form body", test_a_long_form_body_names_the_content_type},
         {"rename", test_a_rename_keeps_model_ids_apart},
         {"library answers", test_answers_show_the_library_as_it_is_now},
+        {"deletion", test_deleting_removes_the_launchers_own_files},
+        {"late folder", test_load_at_start_waits_for_a_late_folder},
+        {"new artifact id", test_settings_follow_a_new_artifact_id},
         {"public routes", test_public_routes_follow_the_server},
         {"refused load", test_a_refused_load_is_reported},
         {"waiting attach", test_unload_ends_a_waiting_attach},

@@ -30,6 +30,7 @@ struct GpuReading {
     std::optional<double> mem_usage;
     std::uint64_t vram_total = 0;
     std::uint64_t vram_used  = 0;
+    int compute_capability   = 0; // CUDA's, 120 for 12.0; 0: NVML cannot tell (read for the listing order)
     std::optional<double> temp_c;
     std::optional<double> power_w;
     std::optional<double> power_limit_w;
@@ -83,8 +84,9 @@ struct ProcStatCpu {
 
 // The order the launcher lists GPUs in (readings, facts, the dashboard's gauges, default launch
 // parameters, load advice): the inference GPU first, then the others in NVML order. infernix-serve
-// names its device on no endpoint the launcher reads, so the inference GPU is the NVIDIA device with
-// the most VRAM, the first of equals in NVML order: CUDA numbers the fastest device first while NVML
+// names its device on no endpoint the launcher reads, so the inference GPU is the NVIDIA device of
+// compute capability 12.0 (the one infernix-serve runs on) with the most VRAM, else the one with the
+// most, the first of equals in NVML order: CUDA numbers the fastest device first while NVML
 // orders by PCI bus, so on a PC with a smaller second card that is infernix-serve's default
 // --device 0. Returns positions in `gpus`.
 [[nodiscard]] std::vector<std::size_t> gpu_listing_order(const std::vector<GpuReading>& gpus);
@@ -147,6 +149,7 @@ public:
 private:
     struct Sources;
     void run();
+    void open_nvml();
 
     ServerProbe server_;
     Listener listener_;

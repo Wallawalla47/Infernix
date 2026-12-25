@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <ctime>
+#include <utility>
 
 namespace infernix::launcher {
 namespace {
@@ -150,6 +151,9 @@ void LogBuffer::open_file(std::filesystem::path path, std::uint32_t instance) {
     }
     file_.clear();
     file_.open(path, std::ios::binary | std::ios::trunc);
+    retry_.reset();
+    said_failed_ = false;
+    file_path_   = file_.is_open() ? path : std::filesystem::path();
     if (!file_.is_open()) {
         // The folder or the file cannot be written: the console still shows the output, so say that the file does not.
         add(instance, "warn", "launcher", "cannot write the server log file " + path_utf8(path));
@@ -177,12 +181,33 @@ void LogBuffer::write_files() {
     if (writes.empty()) { return; }
     for (const FileWrite& write : writes) {
         if (!write.open.empty()) { open_file(write.open, write.instance); }
-        if (!write.data.empty() && file_.is_open()) {
-            file_.write(write.data.data(), static_cast<std::streamsize>(write.data.size()));
+        if (!write.data.empty()) { write_data(write.data); }
+        if (write.close) {
+            if (file_.is_open()) { file_.close(); }
+            file_path_.clear();
+            retry_.reset();
         }
-        if (write.close && file_.is_open()) { file_.close(); }
     }
-    if (file_.is_open()) { file_.flush(); }
+}
+
+// A failed write (a full disk) leaves the stream failed even after space returns: it is closed, and the file is opened
+// again, at most every five seconds. What could not be written is not repeated.
+void LogBuffer::write_data(const std::string& data) {
+    if (retry_ && std::chrono::steady_clock::now() >= *retry_) {
+        retry_.reset();
+        file_.open(file_path_, std::ios::binary | std::ios::app);
+        if (!file_.is_open()) { retry_ = std::chrono::steady_clock::now() + std::chrono::seconds(5); }
+    }
+    if (!file_.is_open()) { return; }
+    file_.write(data.data(), static_cast<std::streamsize>(data.size()));
+    file_.flush();
+    if (file_) { return; }
+    file_.close();
+    file_.clear();
+    retry_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    if (!std::exchange(said_failed_, true)) {
+        add(0, "warn", "launcher", "cannot write the server log file " + path_utf8(file_path_) + ": trying again");
+    }
 }
 
 namespace {
