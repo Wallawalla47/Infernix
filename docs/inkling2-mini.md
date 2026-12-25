@@ -114,9 +114,9 @@ See [Sizing a start without loading](serving.md#sizing-a-start-without-loading).
 ## Not supported yet
 
 Each of these fails with a clear error instead of running differently, except where the table says
-otherwise. The engine refuses an option before the model loads. The options only `infernix-serve` or `infernix` reads
-(the tool options, `--reasoning-loop`, `--expert-state FILE`, `--kv-capacity` without the cache) are refused
-once the model has loaded; `--plan` reports them without loading.
+otherwise. An option is refused before the model loads, the options only `infernix-serve` or `infernix` reads
+(the tool options, `--reasoning-loop`, `--expert-state FILE`, `--kv-capacity` without the cache) included;
+`--plan` reports them without loading.
 
 | Feature | On Inkling 2 Mini |
 |---|---|
@@ -129,7 +129,7 @@ once the model has loaded; `--plan` reports them without loading.
 | The MTP and DFlash backends | `--spec mtp` and `dflash` are refused: the model drafts with DSpark or a [DFlash2 companion](#dflash2-drafting). `--spec dflash2` without `--draft-model` is refused, and so is `--draft-model` with `--spec dspark` or `off`. So is `--spec-min-p`; a `--draft-tree-nodes` size is refused with DSpark, whose drafts verify as a chain ([trees](#trees) need the DFlash2 companion; `auto` verifies chains there) |
 | `--lm-head-draft` when no drafter runs | refused: no DSpark in the artifact and no DFlash2 companion, `--spec off` or `--lossless` |
 | Offloaded-expert options: `--expert-state`, `--expert-ram-mib`, `--expert-ram-layout`, `--expert-pin-mib`, `--expert-csf`, `--expert-stripe`, `--expert-tail-skip`, `--route-trace` | refused: the experts stay in VRAM |
-| Qwen kernel, fast-path and media options: `--use-original-int8-prefill-kernel`, `--use-original-nvfp4-prefill-kernel`, `--prefill-split-workspace-mib`, `--no-fast-path` and `--fast-path` with a name other than `screened-lm-head`, `prompt-int8-scores`, `prompt-pv16` and `expert-a4-residual-3`, `--media-cache-mib`, `--media-live-mib`, `--media-preprocess-threads`, `--context-cost-presets` | refused: Inkling has its own prompt route and image path, registers fast paths of its own (`screened-lm-head`, `prompt-int8-scores` with `--kv-dtype int8`, `expert-a4-residual-3` with `--a16-activations`; `prompt-pv16` is an opt-in, [below](#routes-and-precision)), and its prefix cache weighs a read against a re-prefill with a fixed fit of its own rates, which presets do not calibrate |
+| Qwen kernel, fast-path and media options: `--use-original-int8-prefill-kernel`, `--use-original-nvfp4-prefill-kernel`, `--prefill-split-workspace-mib`, `--no-fast-path` and `--fast-path` with a name other than `screened-lm-head`, `free-cache-resume`, `prompt-int8-scores`, `prompt-pv16` and `expert-a4-residual-3`, `--media-cache-mib`, `--media-live-mib`, `--media-preprocess-threads`, `--context-cost-presets` | refused: Inkling has its own prompt route and image path, registers fast paths of its own (`screened-lm-head`, `free-cache-resume` with the prefix cache, `prompt-int8-scores` with `--kv-dtype int8`, `expert-a4-residual-3` with `--a16-activations`; `prompt-pv16` is an opt-in, [below](#routes-and-precision)), and its prefix cache weighs a read against a re-prefill with a fixed fit of its own rates, which presets do not calibrate |
 | Sizing options that a start would not use: `--vram-headroom-mib` and `--vram-past-budget` without `--max-context auto` or `--kv-capacity auto`; `--ram-free-mib` without the automatic Host tier and without `--ram-resize auto`; `--vision-max-merged` without `--vision` | refused |
 | `--kv-capacity N` below `--max-context` | refused: the pool holds at least one request's whole context |
 | Generation options on a `--causal-scoring` start (`--prefix-cache-file`, `--host-context-mib`, `--ssd-context-gib`, `--lm-head-draft`, the sizing options) | not refused: scoring runs without them, and the start lists them as unused in its log, as the other models do |

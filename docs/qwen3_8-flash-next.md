@@ -122,7 +122,7 @@ opens part 1. `--resource` stores the maintained Qwen3.8 template, as for Qwen3.
 
 Recipe `qwen3_8_flash_next_gsq_rco_iq3s` imports
 [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
-`IQ3_S` bit-exactly into one artifact, `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-Infernix` (not published):
+`IQ3_S` bit-exactly into one artifact, `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-Infernix`:
 
 - Every quantized GGUF tensor is stored as its own GGUF blocks, byte for byte. That covers the
   imatrix mix of `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS` and `IQ4_NL` gate/up experts, `IQ4_NL` and
@@ -242,7 +242,7 @@ cache in tg512) is not attributed.
 
 Recipe `qwen3_8_flash_next_fp8` imports
 [Qwen/Qwen3.8-Flash-Next-FP8](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8) bit-exactly into
-one artifact, `Qwen3.8-Flash-Next-FP8-Infernix` (not published):
+one artifact, `Qwen3.8-Flash-Next-FP8-Infernix`:
 
 - Each routed expert's E4M3FN codes and BF16 128×128 tile scales are stored unchanged
   (`fp8_e4m3fn_b128`, a 4.69 MiB record). They are computed with BF16 activations in exact integer
@@ -305,8 +305,9 @@ NVIDIA's quantization-aware distillation of the model, bit-exactly
   and their activation scales. By default they run with BF16 activations (W4A16), as NVIDIA serves
   the checkpoint (its serving command sets `VLLM_B12X_MOE_FP4_FORCE_A16=1`);
   `--expert-a4-activations` runs them with 4-bit NVFP4 activations (W4A4) at the activation scales
-  NVIDIA calibrated, which changes the output. Only this artifact offers the choice: the other
-  Flash-Next artifacts' experts have one fixed arithmetic, and they refuse the option.
+  NVIDIA calibrated, which changes the output. Only this artifact takes the option: the other
+  Flash-Next artifacts refuse it (NVIDIA's W4A4 artifacts choose their precision with
+  [`--a16-activations`](#a16-activations) and [`--a8-activations`](#a8-activations)).
 - The GDN, attention (indexer included) and shared-expert projections keep their MXFP8 words (E4M3
   codes, one power-of-two scale per 32 weights) and run with BF16 activations (W8A16) on one
   tensor-core route at every width, so the exact route stays request-invariant; the GDN a/b
@@ -585,8 +586,9 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
       padded to the other's draft. Such a round has at most 6 columns, where concurrent requests
       give the same greedy output as each alone (design §19.3.5). Measured on an RTX 5090 with
       sampled AIME answers: 164.9 tok/s for the pair against 143.8 without drafts (+14.7 %);
-    - three or more: one token per request per round without drafts (one draft each measured
-      slower at four requests).
+    - three or more: by default they draft too (the fast path `mtp-rows`, under its qualified
+      fast paths above); without it, as with `--reproducible`, one token per request per round
+      without drafts.
   - Each lane takes VRAM from the expert cache: its KV extent (14.6 KB per token of
     `--max-context` with INT8 KV, unless `--kv-capacity` fixes one pool for all lanes) and its
     recurrent state (113 MB), records and workspace. At startup the engine prints the cost per
@@ -616,8 +618,8 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
   Either way the team leaves four of the process's logical CPUs to the engine, the CUDA runtime
   and the OS: a 16-vCPU host runs 12 workers. With 16 workers on 16 logical CPUs the spinning
   threads starved each other and the IQ3_S decoded 61-87 tok/s, against 189-217 with 8 (the
-  startup log notes a reduced team). In a container a CPU limit (`docker run --cpus`) counts
-  where it is lower: `--cpus 8` runs four workers.
+  startup log notes a reduced team). In a container a CPU limit (`docker run --cpus`, with cgroup v2)
+  counts where it is lower: `--cpus 8` runs four workers.
 - On Windows the engine opts its process out of power throttling. Windows otherwise slows a
   process it considers in the background (a server whose console is not in front, a job without a
   window) and moves its threads to efficiency cores; a hidden run decoded 37.6 tok/s at 8K throttled
@@ -876,7 +878,7 @@ used with a gate ([dynamic LoRA](../README.md#dynamic-ablation)).
 ## Prefix cache
 
 `infernix-serve` reuses prompt prefixes with the hybrid prefix cache (its default;
-[spec](maintainer/hybrid-prefix-cache-spec.md#17-qwen4exp-binding-qwen38-flash-next)). A
+[spec](maintainer/hybrid-prefix-cache-spec.md#17-qwen4-binding-qwen38-flash-next)). A
 conversation's next turn resumes from a snapshot of the model state and prefills only the new
 tokens; KV blocks are shared across requests. `infernix` (one request) runs without it.
 
