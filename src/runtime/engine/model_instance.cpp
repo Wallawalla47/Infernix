@@ -934,6 +934,16 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     }
     // The option table's refusals for this family (infernix/option_table.h): Inkling 2's own options.
     refuse_inapplicable_options(options, option_models_of(architecture, offloaded_experts), "");
+    for (const std::string& unused : options_without_effect(options, option_models_of(architecture, offloaded_experts))) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning, "%s", unused.c_str());
+    }
+    if (qwen4) {
+        // Qwen3.5's prompt kernels, which a saved prefix cache is matched by (hybrid_cache_fingerprint): one that does nothing here must
+        // not have a good cache thrown away (IC-D265).
+        options.original_int8_prefill_kernel  = false;
+        options.original_nvfp4_prefill_kernel = false;
+        options.prefill_split_workspace_mib   = kDefaultPrefillSplitWorkspaceMiB;
+    }
     // An automatic draft length chooses up to the model's most drafts unless given a ceiling: MTP on
     // Qwen3.8-Flash-Next verifies 8 columns column-invariantly, the Qwen3.5 planner captures 5. The
     // block drafters propose their whole block: Qwen3.8-Flash-Next's DFlash2 7; the Qwen3.5 planner

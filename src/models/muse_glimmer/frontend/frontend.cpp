@@ -1171,6 +1171,11 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
             [](const StopString& s) { return s.channel == OutputChannel::Reasoning; })) {
         unsupported("reasoning stop strings in raw output");
     }
+    for (const TokenId id : caller.token_ids) {
+        if (!impl_->tokenizer->is_valid_token(id)) {
+            throw std::invalid_argument("stop token id is outside the checkpoint vocabulary: " + std::to_string(id));
+        }
+    }
     auto stop = caller;
     if (stop.include_model_defaults) {
         for (const auto id : impl_->defaults.token_ids) {

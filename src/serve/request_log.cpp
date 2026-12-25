@@ -1105,26 +1105,8 @@ JsonlRequestLog::JsonlRequestLog(const std::string& path,
             }
         }
     }
-    output_.open(path_, std::ios::out | std::ios::app);
-    if (!output_) {
-        throw std::runtime_error("failed to open request JSONL log for append: " + path_);
-    }
+    if (!open_locked()) { throw std::runtime_error("failed to open request JSONL log for append: " + path_); }
     enabled_ = true;
-    std::error_code error;
-    const std::uintmax_t existing = std::filesystem::file_size(path_, error);
-    written_bytes_                = error ? 0 : static_cast<std::uint64_t>(existing);
-    // A last line a crash cut short has no terminator: the first record appended here would join it. The
-    // boundary is restored; the torn line itself is kept.
-    if (written_bytes_ != 0) {
-        std::ifstream tail(path_, std::ios::binary);
-        tail.seekg(-1, std::ios::end);
-        char last = '\n';
-        if (tail.get(last) && last != '\n') {
-            output_ << '\n';
-            output_.flush();
-            written_bytes_ += kLineTerminatorBytes;
-        }
-    }
     // An existing file already at the limit is rotated before this server writes to it.
     if (rotation_.max_bytes != 0 && written_bytes_ >= rotation_.max_bytes) {
         const std::string warning = rotate_locked();
@@ -1191,17 +1173,53 @@ void JsonlRequestLog::write_throughput(const ThroughputReport& report) {
     append(format_throughput_json(server_instance_id_, unix_time_ms(), report));
 }
 
+bool JsonlRequestLog::open_locked() {
+    output_.close();
+    output_.clear();
+    output_.open(path_, std::ios::out | std::ios::app);
+    if (!output_) { return false; }
+    std::error_code error;
+    const std::uintmax_t existing = std::filesystem::file_size(path_, error);
+    written_bytes_                = error ? 0 : static_cast<std::uint64_t>(existing);
+    // A last line that a crash or a full disk cut short has no terminator: the next record would join it. The boundary is
+    // restored; the torn line itself is kept.
+    if (written_bytes_ != 0) {
+        std::ifstream tail(path_, std::ios::binary);
+        tail.seekg(-1, std::ios::end);
+        char last = '\n';
+        if (tail.get(last) && last != '\n') {
+            output_ << '\n';
+            output_.flush();
+            written_bytes_ += kLineTerminatorBytes;
+        }
+    }
+    return static_cast<bool>(output_);
+}
+
 void JsonlRequestLog::append(std::string record) {
+    constexpr std::chrono::seconds kRetry{5};
     bool report_failure = false;
+    std::uint64_t lost  = 0;
     std::string rotation_warning;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (failed_) { return; }
+        // One failed write (a full disk) ended the log for as long as the server ran (IC-D200).
+        if (failed_) {
+            if (std::chrono::steady_clock::now() < retry_at_ || !open_locked()) {
+                if (std::chrono::steady_clock::now() >= retry_at_) { retry_at_ = std::chrono::steady_clock::now() + kRetry; }
+                ++lost_;
+                return;
+            }
+            failed_ = false;
+            lost    = std::exchange(lost_, 0);
+        }
         output_ << record << '\n';
         output_.flush();
         if (!output_) {
-            failed_        = true;
-            report_failure = true;
+            failed_ = true;
+            lost_   = lost + 1; // still down: the records of before stay counted, and nothing is said again
+            if (lost == 0) { report_failure = true; }
+            lost = 0;
         } else {
             written_bytes_ += record.size() + kLineTerminatorBytes;
             if (rotation_.max_bytes != 0 && written_bytes_ >= rotation_.max_bytes) {
@@ -1209,10 +1227,14 @@ void JsonlRequestLog::append(std::string record) {
                 report_failure   = failed_;
             }
         }
+        if (failed_) { retry_at_ = std::chrono::steady_clock::now() + kRetry; }
+    }
+    if (lost != 0 && logger_ != nullptr) {
+        logger_->warn("request log written again | {} records lost | {}", lost, product::format_pretty_text(path_));
     }
     if (!rotation_warning.empty() && logger_ != nullptr) { logger_->warn("{}", rotation_warning); }
     if (report_failure && logger_ != nullptr) {
-        logger_->error("request log disabled | write failed | {}",
+        logger_->error("request log stopped | write failed, trying again every 5 s | {}",
                        product::format_pretty_text(path_));
     }
 }

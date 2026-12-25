@@ -75,6 +75,19 @@ private:
     int device_ = -1;
 };
 
+// What a refusal says of the PC's other cards: the first that Infernix runs on.
+std::string usable_device() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) { return {}; }
+    for (int id = 0; id < count; ++id) {
+        cudaDeviceProp props{};
+        if (cudaGetDeviceProperties(&props, id) == cudaSuccess && props.major == 12 && props.minor == 0) {
+            return std::string("; use --device ") + std::to_string(id) + " (" + props.name + ")";
+        }
+    }
+    return {};
+}
+
 // A start reads the kernel images beside its weight read, after its RAM plan (ops::KernelImagesLoad).
 DeviceContext initialize_device(const EngineOptions& options) {
     StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
@@ -85,7 +98,7 @@ DeviceContext initialize_device(const EngineOptions& options) {
         throw std::runtime_error("Infernix needs an NVIDIA GPU of compute capability 12.0 (sm_120a: GeForce RTX 50 "
                                  "series, RTX PRO Blackwell); device " + std::to_string(options.device) + ", " +
                                  device.props.name + ", is compute capability " + std::to_string(device.props.major) +
-                                 "." + std::to_string(device.props.minor));
+                                 "." + std::to_string(device.props.minor) + usable_device());
     }
     const std::size_t stack = options.lossless ? kLosslessStackBytes : kStackBytes;
     device.bind_to_current_thread();

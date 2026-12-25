@@ -9,6 +9,7 @@ namespace infernix::models::qwen4::detail {
 PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::TokenMaskProvider* masks) {
     const GrammarScope grammar(*this, masks);
     const auto start  = Clock::now();
+    wait_ns_          = 0;
     const auto index  = lane_of(sequence);
     Lane& lane        = lanes_[index];
     if (lane.phase != Phase::Prefill) { throw std::logic_error("Qwen4: prefill on a lane that is not prefilling"); }
@@ -131,13 +132,13 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
     const bool overlap_next = residency_->resident() && !trace_ && !kv_shrink_busy_;
     if (!last && overlap_next) {
         const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
-        prompt_call_done_.synchronize(); // the previous call (a no-op once it has run, or before any call)
+        wait_event(prompt_call_done_); // the previous call (a no-op once it has run, or before any call)
         prompt_call_done_.record(device_.stream);
     }
     if (!last && !overlap_next) {
         {
             const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
-            device_.synchronize();
+            wait_device();
         }
         check_device_error();
         const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
@@ -214,7 +215,7 @@ PrefillProgress ProgramImpl::prefill_progress(Lane& lane, std::uint32_t index, s
         build_proposer(lane); // while the device runs the replay's last call
         {
             const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
-            device_.synchronize();
+            wait_device();
         }
         // The replay's calls reported a read or row failure in the mapped error word: the lane is not restored, and
         // its routes and residency effects below are not applied (RX-1345; the other prefill and decode paths check
@@ -227,8 +228,8 @@ PrefillProgress ProgramImpl::prefill_progress(Lane& lane, std::uint32_t index, s
         apply_vram_target(false);
         lane.replay = false;
         lane.phase  = Phase::Decode;
-        out.timing.submit_host_ns = elapsed_ns(start);
-        lane.prefill_ns += out.timing.submit_host_ns;
+        out.timing = timing_since(start);
+        lane.prefill_ns += out.timing.elapsed_ns();
         return out;
     }
     // The Engine counts the prompt past the frontier it was told of: a lane resumed below it
@@ -250,7 +251,7 @@ PrefillProgress ProgramImpl::prefill_progress(Lane& lane, std::uint32_t index, s
         if (headless) {
             {
                 const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
-                device_.synchronize();
+                wait_device();
             }
             check_device_error();
         } else {
@@ -274,8 +275,8 @@ PrefillProgress ProgramImpl::prefill_progress(Lane& lane, std::uint32_t index, s
             apply_vram_target(false);
         }
         const SequenceHandle rows[] = {handle(index)};
-        out.timing.submit_host_ns = elapsed_ns(start);
-        lane.prefill_ns += out.timing.submit_host_ns;
+        out.timing = timing_since(start);
+        lane.prefill_ns += out.timing.elapsed_ns();
         if (!headless) { // a scored prompt leaves no pending transaction: its lane is released by abort
             out.pending.emplace(ContractAccess::make_pending(this, ++next_transaction_, rows,
                                                              {pending_tokens_.data(), 1}, out.timing));
@@ -284,8 +285,8 @@ PrefillProgress ProgramImpl::prefill_progress(Lane& lane, std::uint32_t index, s
             pending_transaction_ = next_transaction_;
         }
     } else {
-        out.timing.submit_host_ns = elapsed_ns(start);
-        lane.prefill_ns += out.timing.submit_host_ns;
+        out.timing = timing_since(start);
+        lane.prefill_ns += out.timing.elapsed_ns();
     }
     return out;
 }
@@ -294,6 +295,7 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
                         runtime::TokenMaskProvider* masks) {
     const GrammarScope grammar(*this, masks);
     const auto start = Clock::now();
+    wait_ns_         = 0;
     const auto batch = static_cast<std::int32_t>(sequences.size());
     if (batch <= 0 || batch > static_cast<std::int32_t>(options_.max_concurrency)) {
         throw std::logic_error("Qwen4: decode batch is empty or too large");
@@ -565,10 +567,10 @@ PendingBatch ProgramImpl::decode_plain(std::span<const SequenceHandle> sequences
     sample(lanes, positions);
     defer_round(batch, 1, false, 1, lanes);
     runtime::ExecutionTiming timing;
-    timing.submit_host_ns = elapsed_ns(start);
+    timing = timing_since(start);
     for (std::int32_t b = 0; b < batch; ++b) {
-        lanes_[lanes[b]].decode_ns += timing.submit_host_ns;
-        lanes_[lanes[b]].decode_share_ns += timing.submit_host_ns / static_cast<std::uint64_t>(batch);
+        lanes_[lanes[b]].decode_ns += timing.elapsed_ns();
+        lanes_[lanes[b]].decode_share_ns += timing.elapsed_ns() / static_cast<std::uint64_t>(batch);
     }
     pending_transaction_  = ++next_transaction_;
     auto pending = ContractAccess::make_pending(this, pending_transaction_, sequences,

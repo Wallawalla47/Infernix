@@ -217,7 +217,7 @@ bool ProgramImpl::ablation_read(Lane& lane, std::size_t n) {
                                device_.stream));
     {
         const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
-        device_.synchronize();
+        wait_device();
     }
     // A stalled or faulted call left wrong output: no decision is read from it.
     check_device_error();

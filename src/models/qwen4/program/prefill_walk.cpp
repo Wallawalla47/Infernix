@@ -710,7 +710,7 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
         // A step boundary, before the step's calls: a decode or verification round of another lane
         // since the last step closed the tier's round when it settled, and the tier answers fetch
         // requests only while one is open (walk_begin's before_round opened the first step's).
-        device_.synchronize(); // the boundary needs an idle device: that round's commit may still run
+        wait_device(); // the boundary needs an idle device: that round's commit may still run
         residency_->tier_step(device_.stream);
         if (cpu_service_) { cpu_service_->wake(); }
     }
@@ -734,7 +734,7 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
         }
         {
             const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
-            device_.synchronize();
+            wait_device();
         }
         check_device_error();
         PrefillProgress out;
@@ -742,8 +742,8 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
         out.processed_prompt_tokens = 0;
         out.complete                = false;
         out.snapshot_published      = prefix_publications_observed(); // a tap of the span before this one landed
-        out.timing.submit_host_ns   = elapsed_ns(start);
-        lane.prefill_ns += out.timing.submit_host_ns;
+        out.timing = timing_since(start);
+        lane.prefill_ns += out.timing.elapsed_ns();
         return out;
     }
     // The span is enqueued: the lane's state is at its end in every layer.
@@ -781,7 +781,7 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
     if (!last) {
         {
             const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
-            device_.synchronize();
+            wait_device();
         }
         check_device_error();
         const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
@@ -938,7 +938,7 @@ PrefillProgress ProgramImpl::pair_step(Lane& lane, std::uint32_t index, Clock::t
         if (dflash2_) {
             // The tail's positions: the ring's update stages its positions in one pinned image, so the head's
             // has run first; the tap's copy of the ring lands before these columns overwrite its oldest.
-            device_.synchronize();
+            wait_device();
             if (walk_.taps[0].staged != 0) {
                 if (const auto events = prefix_->staged_events(walk_.taps[0].staged); !events.empty()) {
                     CUDA_CHECK(cudaStreamWaitEvent(s, events.back(), 0));
@@ -984,7 +984,7 @@ void ProgramImpl::walk_abandon() noexcept {
         return;
     }
     try {
-        device_.synchronize();
+        wait_device();
     } catch (...) {}
     // The walk's copies of layers it never reached are still landing in the ring: the ring goes back after them.
     expert_stream_->end(device_.stream);

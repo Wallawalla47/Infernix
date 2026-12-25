@@ -149,7 +149,7 @@ runtime::speculative::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, s
         PinnedResult{host_words + io.drafts, tree_word(io.drafts), 4ULL * static_cast<std::size_t>(N - 1)},
         PinnedResult{host_words + io.row, tree_word(io.row), sizeof(ops::SpeculativeTreeRow)}};
     store_pinned_group(tree_words, s);
-    device_.synchronize();
+    wait_device();
     check_device_error();
     runtime::speculative::NgramTree tree;
     std::memcpy(&tree.row, host_words + io.row, sizeof(ops::SpeculativeTreeRow));
@@ -245,7 +245,7 @@ void ProgramImpl::dflash2_propose(std::span<const std::uint32_t> lanes, const st
         device_.flush();
         while_drafting();
     }
-    device_.synchronize();
+    wait_device();
     const auto* confidence = reinterpret_cast<const float*>(dflash_host(dflash_io_.confidence));
     for (std::int32_t b = 0; b < batch; ++b) {
         // A gated tail left NaN after the drafts it made; the words past it are an earlier round's.

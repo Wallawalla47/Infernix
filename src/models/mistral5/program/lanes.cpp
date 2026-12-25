@@ -413,6 +413,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     } else if (!l.prefix.taps.empty()) {
         n = std::min(n, l.prefix.taps.front().position - l.processed);
     }
+    const double encoded = l.timings.vision_seconds; // before this call: what it adds is no prompt time (IC-D239)
     PrefillProgress result;
     result.summary.prompt_tokens = l.prompt;
     result.summary.reused_prompt_tokens = l.reused;
@@ -438,7 +439,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
         if (!result.complete && !l.gate.undecided()) { capture_prefix(l, s.lane); }
     }
     result.timing = elapsed(start, wait_ns_);
-    l.timings.prefill_seconds += result.timing.elapsed_ns() * 1e-9;
+    l.timings.prefill_seconds += std::max(0.0, result.timing.elapsed_ns() * 1e-9 - (l.timings.vision_seconds - encoded));
     return result;
 }
 

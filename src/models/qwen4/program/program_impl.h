@@ -3422,6 +3422,28 @@ private:
     // the prompt (or a root start) with its lane's byte on, and it prefills its prompt again from there. Returns the
     // prompt positions the Engine was told of that the cut pass starts below (PrefillProgress::rewound_prompt_tokens).
     std::uint32_t ablation_restart(Lane& lane, std::uint32_t index);
+    // The device waits of the running unit (advance_prefill, a group's or a decode round's start clears them), for timing_since.
+    std::uint64_t wait_ns_ = 0;
+    void wait_device() {
+        const auto began = Clock::now();
+        device_.synchronize();
+        wait_ns_ += elapsed_ns(began);
+    }
+    void wait_event(CudaCompletionEvent& event) {
+        const auto began = Clock::now();
+        event.synchronize();
+        wait_ns_ += elapsed_ns(began);
+    }
+    // The unit's time since `start`: the waits it made for the device, and the rest as host time. All of it counted as host time until
+    // 2026-12-25, so the console said the host was busy while the GPU was (IC-D212).
+    [[nodiscard]] runtime::ExecutionTiming timing_since(Clock::time_point start) {
+        runtime::ExecutionTiming timing;
+        const std::uint64_t total = elapsed_ns(start);
+        timing.device_wait_ns     = std::min(std::exchange(wait_ns_, 0), total);
+        timing.submit_host_ns     = total - timing.device_wait_ns;
+        return timing;
+    }
+
     // The progress of the prompt unit whose probe cut the request: no position the Engine counts, those it was told of
     // that the cut pass starts below taken back (ablation_restart), and the time the unit took.
     PrefillProgress ablation_restarted(Lane& lane, std::uint32_t index, Clock::time_point start) {
@@ -3430,8 +3452,8 @@ private:
         out.rewound_prompt_tokens = ablation_restart(lane, index);
         out.capacity_released     = leases_returnable();
         out.snapshot_published    = prefix_publications_observed();
-        out.timing.submit_host_ns = elapsed_ns(start);
-        lane.prefill_ns += out.timing.submit_host_ns;
+        out.timing = timing_since(start);
+        lane.prefill_ns += out.timing.elapsed_ns();
         return out;
     }
     // A prompt unit over [begin, begin + width) of a cut pass: its positions below the prompt frontier the request was

@@ -2003,7 +2003,10 @@ void Forward::head_logits(const Tensor& residuals, Tensor& logits) {
         lossless_head(residuals, logits);
         return;
     }
+    // Scored positions are a prompt's: its final mixer route too, not the last call's, which one of a single column changed (IC-D232).
+    const bool last_call = std::exchange(eager_chunk_, true);
     const Tensor final_x = mix(parameters_.final_mixer, residuals, nullptr);
+    eager_chunk_         = last_call;
     text_head_logits(parameters_, final_x, logits, work_, device_.stream);
     // Scoring's alone, and scoring runs every window without the gated adapter: chosen by the option, not by what the last call
     // happened to be (a last call of one column left the gated head in every row, IC-D172).

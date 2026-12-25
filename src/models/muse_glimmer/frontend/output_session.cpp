@@ -87,6 +87,9 @@ struct OutputSession::Impl {
         if (settings.output.raw && settings.thinking.budget) {
             throw std::invalid_argument("Muse Glimmer 1.5: a thinking budget needs split output; raw output does not count thinking");
         }
+        if (settings.output.raw && settings.thinking.loop != ReasoningLoopAction::Off) {
+            throw std::invalid_argument("Muse Glimmer 1.5: the reasoning loop guard needs split output; raw output does not follow thinking");
+        }
         if (plain() || settings.answer_opened) { state.phase = Phase::User; state.header.clear(); }
     }
 

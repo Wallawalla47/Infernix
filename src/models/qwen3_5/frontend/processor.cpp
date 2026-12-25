@@ -474,7 +474,7 @@ void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& o
     const std::uint64_t area =
         checked_mul(std::max(aligned_h, 0), std::max(aligned_w, 0), "image area");
     if (area > options.image_max_pixels) {
-        throw ProcessorError(ProcessorErrorKind::InvalidMedia,
+        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
                              "image exceeds the native Vision geometry and oversized_image is "
                              "set to 'error'");
     }

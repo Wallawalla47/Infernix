@@ -20,9 +20,16 @@ namespace infernix::models::qwen3_5::execution {
 // One vision item's merged embeddings, parked in pinned host memory by an overlay window and
 // re-uploaded into the request transient when prefill consumes the item.
 struct PinnedVisionResult {
-    std::unique_ptr<PinnedHostBuffer> buffer = nullptr;  // null for prefix-reused items
+    std::unique_ptr<PinnedHostBuffer> buffer = nullptr;  // null for prefix-reused items, and where `pageable` holds the rows
+    // The rows where Windows lets the process page-lock no more: the Host tier takes nearly all of that room, and a request of a few
+    // large photos stopped the Engine (IC-D218). Copied through the driver's staging, a little slower.
+    std::unique_ptr<std::byte[]> pageable    = nullptr;
     std::size_t bytes                        = 0;
+
+    [[nodiscard]] void* data() const noexcept { return buffer != nullptr ? buffer->data() : pageable.get(); }
 };
+// Room for one item's rows, page-locked where the process may still lock it.
+[[nodiscard]] PinnedVisionResult vision_result(std::size_t bytes);
 
 struct VisionOverlayWindowStats {
     double window_seconds  = 0.0;

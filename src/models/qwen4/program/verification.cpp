@@ -261,7 +261,7 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
             commit_graph(round).executable.launch(s);
             if (testing::fail_commit_wait.exchange(false)) { infernix::testing::arm_memory_exhausted_here(1); }
             device_.flush(); // submitted while the verification still runs
-            results_ready_.synchronize();
+            wait_event(results_ready_);
         } catch (...) {
             // The Engine's recovery from a shortage first waits for the device (settle_after_memory_exhausted), which would wait for this gate until
             // its bound: only this thread opens it.
@@ -269,7 +269,7 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
             throw;
         }
     } else {
-        device_.synchronize();
+        wait_device();
     }
     check_device_error();
 
@@ -357,10 +357,10 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     round_width_   = W;
     round_columns_ = round;
     runtime::ExecutionTiming timing;
-    timing.submit_host_ns = elapsed_ns(start);
+    timing = timing_since(start);
     for (std::int32_t b = 0; b < batch; ++b) {
-        lanes_[lanes[b]].decode_ns += timing.submit_host_ns;
-        lanes_[lanes[b]].decode_share_ns += timing.submit_host_ns / static_cast<std::uint64_t>(batch);
+        lanes_[lanes[b]].decode_ns += timing.elapsed_ns();
+        lanes_[lanes[b]].decode_share_ns += timing.elapsed_ns() / static_cast<std::uint64_t>(batch);
     }
     pending_transaction_ = ++next_transaction_;
     auto pending = ContractAccess::make_pending(this, pending_transaction_, sequences,

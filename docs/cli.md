@@ -602,7 +602,7 @@ precise-coding profile use explicit sampling overrides.
 Repeat `--stop-token-id`, `--stop`, or `--reasoning-stop` to add stop conditions. Use
 `--raw-output` to expose the frontend's raw output stream (stdout carries exactly its bytes: no added
 terminating newline or tool-call line, and on Windows a redirected stdout is binary, so LF is not turned into CRLF; a
-console keeps its text mode) and `--print-token-ids` to include
+console keeps its text mode; on the Qwen models it ends with the stop token's text) and `--print-token-ids` to include
 generated token IDs in diagnostics.
 
 Run `./build/apps/infernix --help` for the exact option contract.

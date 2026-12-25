@@ -1,5 +1,6 @@
 #include "models/qwen3_5/execution/vision_overlay.h"
 
+#include "core/page_lock_limit.h"
 #include "core/device.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/execution/vision.h"
@@ -146,9 +147,8 @@ encode_items_overlay(DeviceContext& device, const Parameters& parameters,
                            window_plan, &stream);
 
             const std::size_t embedding_bytes = output.bytes();
-            results.push_back(PinnedVisionResult{
-                std::make_unique<PinnedHostBuffer>(embedding_bytes), embedding_bytes});
-            CUDA_CHECK(cudaMemcpyAsync(results.back().buffer->data(), output.data, embedding_bytes,
+            results.push_back(vision_result(embedding_bytes));
+            CUDA_CHECK(cudaMemcpyAsync(results.back().data(), output.data, embedding_bytes,
                                        cudaMemcpyDeviceToHost, device.stream));
         }
         stream.finish(device.stream);
@@ -167,6 +167,18 @@ encode_items_overlay(DeviceContext& device, const Parameters& parameters,
         stats->staged_bytes    = staged_bytes;
     }
     return results;
+}
+
+PinnedVisionResult vision_result(std::size_t bytes) {
+    PinnedVisionResult result{.bytes = bytes};
+    try {
+        // Asked for by itself: a buffer below kPageLockCheckedBytes is otherwise locked unchecked, and a request may hold many.
+        const PageLockHold room = reserve_page_lock(std::max<std::uint64_t>(bytes, kPageLockCheckedBytes), "page-locking a picture's embeddings");
+        result.buffer           = std::make_unique<PinnedHostBuffer>(bytes);
+    } catch (const PageLockRefused&) {
+        result.pageable = std::make_unique_for_overwrite<std::byte[]>(bytes);
+    }
+    return result;
 }
 
 void encode_overlay_suffix(DeviceContext& device, const Parameters& parameters,
