@@ -69,7 +69,8 @@ int free_port() {
 // The library's one artifact: its id is the bytes 1 to 16, so its key is kKey.
 constexpr const char* kKey = "0102030405060708090a0b0c0d0e0f10";
 
-void write_artifact(const fs::path& path) {
+// `first`: the artifact id's first byte; each further byte is one more.
+void write_artifact(const fs::path& path, int first = 1) {
     const Json directory = {
         {"components",
          {{"text",
@@ -89,7 +90,7 @@ void write_artifact(const fs::path& path) {
     std::string entry(32, '\0');
     std::memcpy(entry.data(), "NINFER\0\x03", 8);
     for (int i = 0; i < 8; ++i) { entry[8 + i] = static_cast<char>((text.size() >> (8 * i)) & 0xFF); }
-    for (int i = 0; i < 16; ++i) { entry[16 + i] = static_cast<char>(1 + i); }
+    for (int i = 0; i < 16; ++i) { entry[16 + i] = static_cast<char>(first + i); }
     entry += text;
     entry.resize((entry.size() + 4095) / 4096 * 4096 + 1000, '\0');
     fs::create_directories(path.parent_path());
@@ -959,6 +960,48 @@ void test_load_at_start_waits_for_a_late_folder() {
     fs::remove_all(data, ignored);
 }
 
+// IC-D206: an update or a new conversion gives the model at a path a new id; its settings, autoload and routes move there.
+void test_settings_follow_a_new_artifact_id() {
+    const fs::path data = fresh_dir("infernix-launcher-service-new-id");
+    const fs::path file = data / "own" / "Service-Test.infernix";
+    write_artifact(file);
+    std::ofstream(data / "infernix-launcher.json", std::ios::binary)
+        << Json{{"schema", 1}, {"settings", {{"model_dirs", Json::array({path_utf8(data / "own")})}, {"open_browser", false}}}}.dump();
+    const std::string next = "303132333435363738393a3b3c3d3e3f";
+    const Json args        = Json::array({"--max-context", "4096"});
+    {
+        Service service(data, Json::object());
+        const std::string model = service.model();
+        check(service.put(model + "/config", {{"args", args}, {"alias", "mine"}}).status == 200, "settings are saved");
+        const Answer named = service.post(model + "/configs", {{"name", "Second"}});
+        check(named.status == 200, "a named configuration is made");
+        const std::string id = named.body.value("id", "");
+        check(service.put("/launcher/api/settings",
+                          {{"default_model", kKey}, {"model_routes", Json::array({{{"pattern", "gpt-*"}, {"target", id}}})}})
+                      .status == 200,
+              "the default model and a route name it");
+    }
+    // Replaced while the launcher was not running.
+    write_artifact(file, 0x30);
+    {
+        Service service(data, Json::object());
+        const std::string moved = "/launcher/api/models/" + next;
+        check(wait_until([&] { return service.get(moved + "/config").status == 200; }, 10s), "the new artifact is scanned");
+        const Json config = service.get(moved + "/config").body;
+        check(config["args"] == args && config["alias"] == "mine", "IC-D206: a new id loses the settings, got " + config.dump());
+        const Json settings = service.get("/launcher/api/settings").body;
+        check(settings["default_model"] == next, "IC-D206: ...and the default model, got " + settings["default_model"].dump());
+        check(settings["model_routes"].size() == 1 &&
+                  settings["model_routes"][0]["target"].get<std::string>().starts_with(next + "@"),
+              "IC-D206: ...and the routes, got " + settings["model_routes"].dump());
+        const Json library = service.get("/launcher/api/library").body;
+        check(library["models"].size() == 1 && library["models"][0]["configs"].size() == 2,
+              "IC-D206: ...and the named configurations, got " + library.dump().substr(0, 600));
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 // Routes infernix-serve does not have are not the launcher's either: a request there must not load a model for a 404.
 // And /health names no model once none is loaded.
 void test_public_routes_follow_the_server() {
@@ -1048,6 +1091,7 @@ int main(int argc, char** argv) {
         {"library answers", test_answers_show_the_library_as_it_is_now},
         {"deletion", test_deleting_removes_the_launchers_own_files},
         {"late folder", test_load_at_start_waits_for_a_late_folder},
+        {"new artifact id", test_settings_follow_a_new_artifact_id},
         {"public routes", test_public_routes_follow_the_server},
         {"refused load", test_a_refused_load_is_reported},
         {"waiting attach", test_unload_ends_a_waiting_attach},

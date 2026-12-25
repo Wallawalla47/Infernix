@@ -3425,6 +3425,35 @@ void test_failed_saves_hold_no_lock() {
 #endif
 }
 
+// IC-D206: what moves to a new id, and what does not.
+void test_store_follows_artifacts() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix-launcher-test-follow";
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    const std::string old_key(32, 'a'), new_key(32, 'b'), other(32, 'c');
+    StoredModelConfig config;
+    config.args = Args{"--max-context", "4096"};
+    {
+        Store store(dir);
+        store.put_model_config(old_key, config);
+        store.set_last_model(old_key);
+        check(store.follow_artifacts({{old_key, {"m/a.infernix"}, "qwen3.8-27b"}}).empty(), "IC-D206: the first scan moves nothing");
+    }
+    Store store(dir);
+    check(store.follow_artifacts({}).empty() && store.follow_artifacts({{other, {"m/b.infernix"}, "qwen3.8-27b"}}).empty(),
+          "IC-D206: a missing model, a drive not there yet, moves nothing");
+    check(store.follow_artifacts({{new_key, {"m/a.infernix"}, "muse-glimmer"}}).empty(),
+          "IC-D206: another family's model at the path takes nothing");
+    check(store.follow_artifacts({{new_key, {"m/a.infernix"}, "qwen3.8-27b"}, {old_key, {"n/a.infernix"}, "qwen3.8-27b"}}).empty(),
+          "IC-D206: a model that moved elsewhere keeps its settings");
+    (void)store.follow_artifacts({{old_key, {"m/a.infernix"}, "qwen3.8-27b"}});
+    const auto moved = store.follow_artifacts({{new_key, {"m/a.infernix"}, "qwen3.8-27b"}});
+    check(moved == std::vector<std::pair<std::string, std::string>>{{old_key, new_key}} && store.model_config(new_key) &&
+              store.model_config(new_key)->args == config.args && !store.model_config(old_key) && store.last_model() == new_key,
+          "IC-D206: the settings move to the new id at their path");
+    std::filesystem::remove_all(dir, ignored);
+}
+
 void test_store_durability() {
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix-launcher-test-store";
     std::error_code ignored;
@@ -3763,6 +3792,7 @@ int main(int argc, char** argv) {
     test_blob_ids();
     test_chats();
     test_store_durability();
+    test_store_follows_artifacts();
     test_failed_saves_hold_no_lock();
     test_store_invalid_utf8();
     test_download_cancel_race();

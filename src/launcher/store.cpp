@@ -3,6 +3,7 @@
 #include "launcher/sha256.h"
 
 #include <algorithm>
+#include <set>
 #include <random>
 #include <cstdlib>
 #include <cstdio>
@@ -352,6 +353,13 @@ void Store::load() {
     if (memory.contains("last_model") && memory["last_model"].is_string()) {
         last_model_ = memory["last_model"].get<std::string>();
     }
+    if (const Json artifacts = memory.value("artifacts", Json::object()); artifacts.is_object()) {
+        for (const auto& [key, value] : artifacts.items()) {
+            if (value.is_object()) {
+                artifacts_[key] = {json_or<std::string>(value, "path", ""), json_or<std::string>(value, "family", "")};
+            }
+        }
+    }
     downloads_ = memory.value("downloads", Json::array());
     if (!downloads_.is_array()) { downloads_ = Json::array(); }
     // First run: write the file so the user can find and back it up.
@@ -441,6 +449,58 @@ std::vector<std::pair<std::string, StoredModelConfig>> Store::named_configs(cons
         return a.second.updated_at.value_or(0) < b.second.updated_at.value_or(0);
     });
     return out;
+}
+
+std::vector<std::pair<std::string, std::string>> Store::follow_artifacts(const std::vector<ArtifactSeen>& scanned) {
+    std::unique_lock lock(mutex_);
+    // The artifact keys the settings name.
+    std::set<std::string> named;
+    for (const auto& [id, config] : models_) { named.insert(artifact_key_of(id)); }
+    const auto names = [&named](const std::optional<std::string>& id) {
+        if (id && *id != "loaded") { named.insert(artifact_key_of(*id)); }
+    };
+    names(settings_.default_model);
+    names(last_model_);
+    for (const ModelRoute& route : settings_.model_routes) { names(route.target); }
+    std::set<std::string> present;
+    for (const ArtifactSeen& model : scanned) { present.insert(model.key); }
+
+    std::vector<std::pair<std::string, std::string>> moved;
+    for (const std::string& old_key : named) {
+        const auto was = artifacts_.find(old_key);
+        if (present.contains(old_key) || was == artifacts_.end()) { continue; }
+        const auto now = std::find_if(scanned.begin(), scanned.end(), [&](const ArtifactSeen& model) {
+            return model.family == was->second.second && !named.contains(model.key) &&
+                   std::find(model.paths.begin(), model.paths.end(), was->second.first) != model.paths.end();
+        });
+        if (now != scanned.end()) { moved.emplace_back(old_key, now->key); }
+    }
+    for (const auto& [old_key, new_key] : moved) {
+        const auto renamed = [&](const std::string& id) {
+            return artifact_key_of(id) == old_key ? new_key + id.substr(old_key.size()) : id;
+        };
+        std::map<std::string, StoredModelConfig> models;
+        for (auto& [id, config] : models_) { models.emplace(renamed(id), std::move(config)); }
+        models_ = std::move(models);
+        if (settings_.default_model) { settings_.default_model = renamed(*settings_.default_model); }
+        if (last_model_) { last_model_ = renamed(*last_model_); }
+        for (ModelRoute& route : settings_.model_routes) { route.target = renamed(route.target); }
+        named.erase(old_key);
+        named.insert(new_key);
+    }
+    // Where everything found is, and where what the settings name was last.
+    std::map<std::string, std::pair<std::string, std::string>> artifacts;
+    for (const std::string& key : named) {
+        if (const auto was = artifacts_.find(key); was != artifacts_.end()) { artifacts.insert(*was); }
+    }
+    for (const ArtifactSeen& model : scanned) {
+        if (!model.paths.empty()) { artifacts.insert_or_assign(model.key, std::pair(model.paths.front(), model.family)); }
+    }
+    if (!moved.empty() || artifacts != artifacts_) {
+        artifacts_ = std::move(artifacts);
+        save(lock);
+    }
+    return moved;
 }
 
 bool Store::add_api_key(const ApiKey& key) {
@@ -561,9 +621,12 @@ void Store::save(std::unique_lock<std::mutex>& lock) const {
         if (config.updated_at) { value["updated_at"] = *config.updated_at; }
         models[key] = std::move(value);
     }
+    Json artifacts = Json::object();
+    for (const auto& [key, seen] : artifacts_) { artifacts[key] = {{"path", seen.first}, {"family", seen.second}}; }
     const Json memory = {{"schema", kSchema},
                          {"settings", settings_file_json(settings_)},
                          {"models", models},
+                         {"artifacts", artifacts},
                          {"last_model", last_model_ ? Json(*last_model_) : Json(nullptr)},
                          {"downloads", downloads_}};
     // The change stays in memory when it cannot be saved (and is saved again by the next change); the launcher's

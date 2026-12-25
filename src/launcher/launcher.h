@@ -119,6 +119,8 @@ private:
     };
     void request_scan();
     void scan_loop();
+    // Moves the settings of a model whose file at a known path got a new id (Store::follow_artifacts).
+    void follow_new_artifact_ids(const LibraryScan& scan);
     // The autoloader's thread: asks for the model to load at start once a scan finds it.
     void autoload();
     [[nodiscard]] Json library_json() const;

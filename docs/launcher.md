@@ -56,7 +56,8 @@ launcher is portable and its settings travel with its folder:
 | In `infernix-launcher.json` | |
 |---|---|
 | `settings` | launcher settings, model folders, model routes, API keys (their SHA-256, never the keys) and the Hugging Face token |
-| `models` | each configuration's model id, listing, launch parameters, environment and idle unload, keyed by the artifact's id (so moving or renaming the files keeps them; a named configuration is `<artifact id>@<8 hex>`) |
+| `models` | each configuration's model id, listing, launch parameters, environment and idle unload, keyed by the artifact's id (so moving or renaming the files keeps them; when an update or a new conversion gives the model at a path a new id, they move to it, with the default and last model and the routes; a named configuration is `<artifact id>@<8 hex>`) |
+| `artifacts` | where each model was last found, and its family: how a new id is told |
 | `last_model` | the last configuration loaded |
 | `downloads` | download jobs, resumed after a restart, with the revision and file hashes they fetched |
 

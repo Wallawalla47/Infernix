@@ -618,6 +618,27 @@ void Launcher::autoload() {
     }
 }
 
+void Launcher::follow_new_artifact_ids(const LibraryScan& scan) {
+    std::vector<ArtifactSeen> seen;
+    for (const ScannedModel& model : scan.models) {
+        ArtifactSeen one{model.key, {path_utf8(model.path)}, model.family};
+        for (const std::filesystem::path& location : model.locations) { one.paths.push_back(path_utf8(location)); }
+        seen.push_back(std::move(one));
+    }
+    // The configurations as they were: their prefix caches are of weights that are gone.
+    for (const auto& [old_key, new_key] : store_.follow_artifacts(seen)) {
+        (void)remove_prefix_cache(old_key);
+        for (const auto& [id, config] : store_.named_configs(new_key)) {
+            (void)remove_prefix_cache(old_key + id.substr(new_key.size()));
+        }
+        const auto model = std::find_if(scan.models.begin(), scan.models.end(),
+                                        [&](const ScannedModel& one) { return one.key == new_key; });
+        event("info", "settings", model->name + " at " + path_utf8(model->path) +
+                                      " has a new artifact id (updated or converted again): its settings moved with it");
+        publish("settings", settings_to_json(store_.settings()));
+    }
+}
+
 void Launcher::scan_loop() {
     // Runs `infernix-serve --help` and `--option-table` now, so the first API calls find them cached.
     refresh_option_table();
@@ -660,6 +681,9 @@ void Launcher::scan_loop() {
             scan_requested_ = true;
             continue;
         }
+        lock.unlock();
+        follow_new_artifact_ids(scan); // before the library shows it, and before anything looks a model up there
+        lock.lock();
         library_  = std::move(scan);
         scanning_ = false;
         lock.unlock();
