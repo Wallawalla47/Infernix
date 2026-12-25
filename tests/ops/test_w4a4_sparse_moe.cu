@@ -1248,11 +1248,18 @@ void single_case(bool a8) {
 #include "ops/test_w4a4_b16.inl"
 #include "ops/test_w4a4_b16_narrow.inl"
 #include "ops/test_w4a4_terms.inl"
+#include "ops/test_w4a4_lora.inl"
 #include "ops/test_w4a4_swiglu.inl"
 #include "ops/test_w4a4_quant.inl"
 #include "ops/test_canon_fast.inl"
 
 INFERNIX_OP_TEST(w4a4_sparse_moe) {
+    if (argc > 1 && std::strcmp(argv[1], "lora") == 0) { // the expert adapters' terms alone (test_w4a4_lora.inl)
+        lora_cases();
+        std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
+        return g_failures == 0 ? 0 : 1;
+    }
+    lora_cases();
     router_case();
     for (const int T : {128, 129, 1000, 1024, 1025, 2048, 4096, 4097, 8191}) { dispatch_wide_case(T); }
     single_case(false);

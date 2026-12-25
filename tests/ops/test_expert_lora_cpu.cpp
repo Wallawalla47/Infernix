@@ -3,11 +3,14 @@
 // The arithmetic: both forms, scalar and AVX2, give the bits of the reference sequence (expert_lora_math.h) at every family's expert shape. The worker team: an
 // adapted column of a W4A4 or a W4A16 job has the output of the contract written out here from the exact row sums (g' = bf16(g + term), u' likewise, h = act, the
 // down rows on h, then their term), on every ISA and worker count, beside columns and jobs the adapter leaves alone, which keep expert_forward's bits. Where the
-// first ranks are an always-on adapter's, a column left out has the output of those ranks alone.
+// first ranks are an always-on adapter's, a column left out has the output of those ranks alone. The same contract for GGUF, block-FP8 and MXFP4 banks, whose unadapted rows come from
+// each format's own exact scalar oracle (ggml_expert_records.h, mxfp4_expert_fixtures.h).
 
 #include "ops/common/canonical_math.h"
 #include "ops/expert_lora/cpu_expert_lora.h"
 #include "ops/expert_lora/expert_lora_math.h"
+#include "ops/ggml_expert_records.h"
+#include "ops/mxfp4_expert_fixtures.h"
 #include "ops/offloaded_moe_fixtures.h"
 #include "ops/offloaded_sparse_moe/cpu/expert_team.h"
 #include "ops/op_family.h"
@@ -25,6 +28,9 @@ namespace el       = infernix::ops::expert_lora;
 namespace moe      = infernix::ops::offloaded_moe;
 namespace canon    = infernix::ops::canon;
 namespace fixtures = infernix::test::offloaded_moe;
+namespace mxfp4    = infernix::test::mxfp4_fixtures;
+namespace records  = infernix::test::ggml_expert;
+using infernix::QType;
 using infernix::ops::ExpertLoraFactors;
 using Halves = std::vector<std::uint16_t>;
 
@@ -208,45 +214,37 @@ Halves adapted_output(const moe::ExpertShape& shape, const fixtures::Expert& exp
     return y;
 }
 
-void test_team(const char* name, const moe::ExpertShape& shape, bool a4, int gate, int up, int down, bool always = false) {
-    std::mt19937 rng(static_cast<unsigned>(17 + shape.hidden + gate + down));
-    Factors t(rng, shape.hidden, shape.intermediate, gate, up, down, true, false);
-    if (always) { t.f.gate.always = gate / 2, t.f.up.always = up / 2, t.f.down_always = (down + 1) / 2; }
-    const Factors kept = t.always_on();
-    std::vector<fixtures::Expert> pool;
-    for (int i = 0; i < kExperts; ++i) { pool.push_back(a4 ? fixtures::random_expert(rng, i == 1) : fixtures::random_a16_expert(rng, shape)); }
-    const auto hidden = static_cast<std::size_t>(shape.hidden);
-    struct Job {
-        int expert, ncols;
-        unsigned adapted;
-        Halves x, want;
-    };
+struct Job {
+    int expert, ncols;
+    unsigned adapted;
+    Halves x, want;
+};
+
+// Jobs of one, three, eight and two columns with all, some and none of them adapted; `want(expert, taken, x)` is a
+// column's output, `taken` the factors it takes (null: none).
+template <class Want>
+std::vector<Job> make_jobs(std::mt19937& rng, int hidden, const Factors& t, const Factors* left_out, const Want& want) {
     std::vector<Job> jobs;
     for (const auto& [ncols, adapted] : {std::pair{1, 1U}, std::pair{3, 5U}, std::pair{8, 0xFFU}, std::pair{2, 0U}}) {
-        Job j{static_cast<int>(rng() % kExperts), ncols, adapted, fixtures::random_activations(rng, ncols, shape.hidden), {}};
-        j.want.resize(static_cast<std::size_t>(ncols) * hidden);
-        const fixtures::Expert& e = pool[static_cast<std::size_t>(j.expert)];
+        Job j{static_cast<int>(rng() % kExperts), ncols, adapted, fixtures::random_activations(rng, ncols, hidden), {}};
+        j.want.reserve(static_cast<std::size_t>(ncols) * hidden);
         for (int c = 0; c < ncols; ++c) {
-            const std::uint16_t* x[1] = {&j.x[static_cast<std::size_t>(c) * hidden]};
-            std::uint16_t* y[1]       = {&j.want[static_cast<std::size_t>(c) * hidden]};
-            if ((adapted >> c & 1U) != 0) {
-                std::copy_n(adapted_output(shape, e, a4, t, j.expert, x[0]).begin(), hidden, y[0]);
-            } else if (always) {
-                std::copy_n(adapted_output(shape, e, a4, kept, j.expert, x[0]).begin(), hidden, y[0]);
-            } else if (a4) {
-                moe::expert_forward(moe::CpuIsa::kScalar, {e.record.data(), nullptr}, e.scales, 1, x, y);
-            } else {
-                moe::expert_forward_a16(moe::CpuIsa::kScalar, shape, {e.record.data(), nullptr}, e.scales, 1, x, y);
-            }
+            const Halves out = want(j.expert, (adapted >> c & 1U) != 0 ? &t : left_out, &j.x[static_cast<std::size_t>(c) * hidden]);
+            j.want.insert(j.want.end(), out.begin(), out.end());
         }
         jobs.push_back(std::move(j));
     }
+    return jobs;
+}
+
+// The team's rounds over the jobs at every ISA and worker count. `options` is the bank's, `fill(job, expert)` its record.
+template <class Fill>
+void run_rounds(const char* name, moe::CpuExpertTeam::Options options, const Factors& t, const std::vector<Job>& jobs, const Fill& fill) {
+    const auto hidden = static_cast<std::size_t>(options.shape.hidden);
     for (const auto isa : {moe::CpuIsa::kScalar, moe::CpuIsa::kAvx2, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx512Vnni}) {
         if (!moe::cpu_isa_supported(isa)) { continue; }
         for (const int workers : {1, 5, 16}) {
-            moe::CpuExpertTeam::Options options;
-            options.workers = workers, options.isa = isa, options.spin_iterations = 256, options.lora = true, options.shape = shape;
-            options.activation = a4 ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16;
+            options.workers = workers, options.isa = isa, options.spin_iterations = 256, options.lora = true;
             moe::CpuExpertTeam team(options);
             for (int round = 0; round < 3; ++round) { // the middle one without an adapter: a team keeps nothing from a round
                 std::vector<Halves> y;
@@ -254,8 +252,7 @@ void test_team(const char* name, const moe::ExpertShape& shape, bool a4, int gat
                 for (const Job& j : jobs) { y.emplace_back(static_cast<std::size_t>(j.ncols) * hidden, 0xFFFF); }
                 for (std::size_t k = 0; k < jobs.size(); ++k) {
                     moe::CpuExpertJob job;
-                    job.record = pool[static_cast<std::size_t>(jobs[k].expert)].record.data();
-                    job.scales = pool[static_cast<std::size_t>(jobs[k].expert)].scales;
+                    fill(job, jobs[k].expert);
                     job.lora = &t.f, job.expert = jobs[k].expert, job.ncols = jobs[k].ncols;
                     job.adapted = round == 1 ? 0 : jobs[k].adapted;
                     for (int c = 0; c < job.ncols; ++c) {
@@ -269,7 +266,7 @@ void test_team(const char* name, const moe::ExpertShape& shape, bool a4, int gat
                 for (std::size_t k = 0; k < jobs.size(); ++k) {
                     for (int c = 0; c < jobs[k].ncols; ++c) {
                         const auto at     = static_cast<std::ptrdiff_t>(static_cast<std::size_t>(c) * hidden);
-                        const bool equal  = std::equal(y[k].begin() + at, y[k].begin() + at + shape.hidden, jobs[k].want.begin() + at);
+                        const bool equal  = std::equal(y[k].begin() + at, y[k].begin() + at + static_cast<std::ptrdiff_t>(hidden), jobs[k].want.begin() + at);
                         const bool wanted = round != 1 || (jobs[k].adapted >> c & 1U) == 0;
                         wrong += wanted && !equal;
                         same += !wanted && equal;
@@ -280,6 +277,112 @@ void test_team(const char* name, const moe::ExpertShape& shape, bool a4, int gat
             }
         }
     }
+}
+
+void test_team(const char* name, const moe::ExpertShape& shape, bool a4, int gate, int up, int down, bool always = false) {
+    std::mt19937 rng(static_cast<unsigned>(17 + shape.hidden + gate + down));
+    Factors t(rng, shape.hidden, shape.intermediate, gate, up, down, true, false);
+    if (always) { t.f.gate.always = gate / 2, t.f.up.always = up / 2, t.f.down_always = (down + 1) / 2; }
+    const Factors kept = t.always_on();
+    std::vector<fixtures::Expert> pool;
+    for (int i = 0; i < kExperts; ++i) { pool.push_back(a4 ? fixtures::random_expert(rng, i == 1) : fixtures::random_a16_expert(rng, shape)); }
+    const auto jobs = make_jobs(rng, shape.hidden, t, always ? &kept : nullptr, [&](int id, const Factors* taken, const std::uint16_t* x) {
+        const fixtures::Expert& e = pool[static_cast<std::size_t>(id)];
+        if (taken != nullptr) { return adapted_output(shape, e, a4, *taken, id, x); }
+        Halves out(static_cast<std::size_t>(shape.hidden));
+        const std::uint16_t* xs[1] = {x};
+        std::uint16_t* ys[1]       = {out.data()};
+        if (a4) {
+            moe::expert_forward(moe::CpuIsa::kScalar, {e.record.data(), nullptr}, e.scales, 1, xs, ys);
+        } else {
+            moe::expert_forward_a16(moe::CpuIsa::kScalar, shape, {e.record.data(), nullptr}, e.scales, 1, xs, ys);
+        }
+        return out;
+    });
+    moe::CpuExpertTeam::Options options;
+    options.shape      = shape;
+    options.activation = a4 ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16;
+    run_rounds(name, options, t, jobs, [&](moe::CpuExpertJob& job, int id) {
+        job.record = pool[static_cast<std::size_t>(id)].record.data();
+        job.scales = pool[static_cast<std::size_t>(id)].scales;
+    });
+}
+
+// A GGUF or block-FP8 bank: gate, up and down terms on the exact rows.
+void test_team_ggml(const char* name, const moe::ExpertShape& shape, QType gate_up, QType down_type, bool shared, int gate, int up, int down) {
+    std::mt19937 rng(static_cast<unsigned>(31 + shape.hidden + gate + static_cast<int>(gate_up)));
+    const int hidden = shape.hidden, inter = shape.intermediate;
+    const Factors t(rng, hidden, inter, gate, up, down, true, shared);
+    const moe::GgmlExpertFormat format = records::format_of(gate_up, down_type, shape);
+    const bool fp8                     = gate_up == QType::FP8_E4M3FN_B128;
+    std::vector<std::vector<std::uint8_t>> pool;
+    for (int i = 0; i < kExperts; ++i) {
+        std::vector<std::uint8_t> record(2ULL * inter * format.gate_row_bytes + static_cast<std::size_t>(hidden) * format.down_row_bytes +
+                                         (fp8 ? 3ULL * records::fp8_gate_tiles(shape) * 2 : 0));
+        if (fp8) {
+            records::random_fp8_record(shape, rng, record.data());
+        } else {
+            records::random_rows(gate_up, 2 * inter, hidden, rng, record.data());
+            records::random_rows(down_type, hidden, inter, rng, record.data() + 2ULL * inter * format.gate_row_bytes);
+        }
+        pool.push_back(std::move(record));
+    }
+    int unchanged = 0; // adapted columns that the terms left as they were: then the case would prove nothing
+    const auto jobs = make_jobs(rng, hidden, t, nullptr, [&](int id, const Factors* taken, const std::uint16_t* x) {
+        const auto* record = pool[static_cast<std::size_t>(id)].data();
+        if (taken == nullptr) { return records::oracle(shape, record, format, x); }
+        const Halves terms = taken->terms(id, x);
+        Halves h;
+        Halves y = records::oracle(shape, record, format, x, terms.data(), &h);
+        taken->add_down(id, h.data(), y.data());
+        unchanged += y == records::oracle(shape, record, format, x);
+        return y;
+    });
+    check(unchanged == 0, std::string(name) + ": " + std::to_string(unchanged) + " adapted columns equal the unadapted ones");
+    moe::CpuExpertTeam::Options options;
+    options.shape      = shape;
+    options.activation = moe::ExpertActivation::kA16;
+    options.ggml       = true;
+    run_rounds(name, options, t, jobs, [&](moe::CpuExpertJob& job, int id) {
+        job.record = pool[static_cast<std::size_t>(id)].data();
+        job.ggml   = format;
+    });
+}
+
+// An MXFP4 bank (Mistral 5 Nano): an up matrix and a down matrix, the up term before the clamped ReLU².
+void test_team_mxfp4(const char* name, int up, int down) {
+    const moe::ExpertShape& shape = moe::kMistral5Shape;
+    std::mt19937 rng(static_cast<unsigned>(47 + up + down));
+    const int hidden = shape.hidden, inter = shape.intermediate;
+    const Factors t(rng, hidden, inter, 0, up, down, false, false);
+    Halves relu2(65536);
+    moe::mxfp4_relu2_table(16.0F, relu2.data());
+    std::vector<mxfp4::Plain> ups, downs;
+    std::vector<std::vector<std::uint8_t>> pool;
+    for (int i = 0; i < kExperts; ++i) {
+        ups.push_back(mxfp4::random_matrix(inter, hidden, 4, rng));
+        downs.push_back(mxfp4::random_matrix(hidden, inter, 4, rng));
+        pool.push_back(mxfp4::pack_record(shape, ups.back(), downs.back()));
+    }
+    int unchanged = 0;
+    const auto jobs = make_jobs(rng, hidden, t, nullptr, [&](int id, const Factors* taken, const std::uint16_t* x) {
+        const auto e = static_cast<std::size_t>(id);
+        const Halves column(x, x + hidden);
+        if (taken == nullptr) { return mxfp4::exact_expert(ups[e], downs[e], column, relu2); }
+        const Halves terms = taken->terms(id, x);
+        Halves h           = mxfp4::exact_rows(ups[e], column);
+        for (std::size_t i = 0; i < h.size(); ++i) { h[i] = relu2[el::adapted(h[i], terms[i])]; }
+        Halves y = mxfp4::exact_rows(downs[e], h);
+        taken->add_down(id, h.data(), y.data());
+        unchanged += y == mxfp4::exact_expert(ups[e], downs[e], column, relu2);
+        return y;
+    });
+    check(unchanged == 0, std::string(name) + ": " + std::to_string(unchanged) + " adapted columns equal the unadapted ones");
+    moe::CpuExpertTeam::Options options;
+    options.shape      = shape;
+    options.activation = moe::ExpertActivation::kA16;
+    options.mxfp4      = true;
+    run_rounds(name, options, t, jobs, [&](moe::CpuExpertJob& job, int id) { job.record = pool[static_cast<std::size_t>(id)].data(); });
 }
 
 } // namespace
@@ -299,6 +402,9 @@ INFERNIX_OP_TEST(expert_lora_cpu) {
     test_team("W4A16 team, Flash-Next", moe::kFlashNextShape, false, 1, 1, 1);
     test_team("W4A16 team, down alone", moe::kFlashNextShape, false, 0, 0, 1);
     test_team("W4A16 team, Qwen4-35B, no down part", moe::kQwen4_35BShape, false, 0, 16, 0);
+    test_team_ggml("GGUF IQ3_S team, Flash-Next", moe::kFlashNextShape, QType::GGML_IQ3_S, QType::GGML_IQ4_NL, false, 3, 5, 2);
+    test_team_ggml("block-FP8 team, Qwen4-35B", moe::kQwen4_35BShape, QType::FP8_E4M3FN_B128, QType::FP8_E4M3FN_B128, true, 5, 8, 3);
+    test_team_mxfp4("MXFP4 team, Mistral 5 Nano", 8, 4);
     std::printf("%s\n", g_failures == 0 ? "expert_lora_cpu: passed" : "expert_lora_cpu: FAILED");
     return g_failures == 0 ? 0 : 1;
 }
