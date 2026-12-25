@@ -269,6 +269,15 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "invalid archive contract admitted");
     }
+    // IC-D234: --spec auto (the default) copies by itself, so it takes an archive without --ngram-draft-tokens; with
+    // copies off, or a named drafter and none, there is nothing to archive.
+    failures += check(parse_error({"infernix-serve", "model.ninfer", "--ngram-archive-mib", "512",
+                                   "--ngram-session-mib", "128"}).empty(),
+                      "the archive beside the default --spec auto was refused");
+    failures += check(!parse_error({"infernix-serve", "model.ninfer", "--ngram-archive-mib", "512",
+                                    "--ngram-draft-tokens", "0"}).empty() &&
+                          !parse_error({"infernix-serve", "model.ninfer", "--spec", "off", "--ngram-archive-mib", "512"}).empty(),
+                      "an archive without copies was accepted");
     const auto ngram = parse({"infernix-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens",
                               "5", "--ngram-draft-tokens", "15", "--ngram-min-match", "12"});
     failures +=
