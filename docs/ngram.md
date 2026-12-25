@@ -29,9 +29,9 @@ This example is not a memory-sizing recommendation.
 
 | Selected backend | Neural draft tokens | Ngram draft tokens (C=1) | Ngram draft tokens (C>1) |
 |---|---:|---:|---:|
-| MTP | 1..7 (Qwen3.5/3.6 1..5) | 1..63 | 1..15 |
-| DFlash | 1..15 | 1..63 | 1..15 |
-| DFlash2 | 1..15 | 1..63 | 1..15 |
+| MTP | 1..7 (Qwen3.5/3.6 1..5) | 1..63 | 1..63 |
+| DFlash | 1..15 | 1..63 | 1..63 |
+| DFlash2 | 1..15 | 1..63 | 1..63 |
 | none (Qwen3.8-Flash-Next, Qwen4-35B-A3B) | — | 1..15 | 1..15 |
 | Inkling 2: DSpark, DFlash2 companion or none | 1..7 | 1..15 | 1..15 (a request's copy at most 7) |
 | Muse Glimmer 1.5: DFlash2 companion or none | 1..15 | 1..63 | 1..63 |
@@ -305,8 +305,9 @@ For a local single-owner server, opt in to a RAM-only archive:
 --ngram-archive-mib 512 --ngram-session-mib 128
 ```
 
-`--ngram-session-mib` (default 128) caps one conversation's share of the archive; without
-`--ngram-archive-mib` there is no archive and it has no effect.
+`--ngram-session-mib` (default 128) caps one conversation's share of the archive. Without
+`--ngram-archive-mib` there is no archive: the Qwen models ignore the option and Muse Glimmer 1.5 refuses the start.
+Inkling 2 and Mistral 5 Nano have no archive and refuse it.
 
 Requests identify a conversation with `X-Infernix-Draft-Session`. Without an identity,
 drafting remains request-local. Add `--ngram-native-sessions` to recognize Kilo's

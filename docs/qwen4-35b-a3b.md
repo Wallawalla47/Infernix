@@ -634,8 +634,8 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   E2M1 mantissa under its 16-value block's E4M3 scale, and the scales are static and shared by all 256 experts of a
   layer, so an input element above 2,688 times the layer's scale is clipped (about 4.4 to 22 for x across the layers,
   12 to 208 for h). The shared expert stays 16-bit (it is a dense projection). It needs the experts resident in VRAM
-  (the default; the offload options refuse it), is not combined with `--lossless --reference`, and has no effect under
-  `--lossless`. Its quality has not been measured on this model yet; the arithmetic is qualified kernel by kernel
+  (the default; the offload options refuse it), and is refused with `--lossless` and `--reference`.
+  Its quality has not been measured on this model yet; the arithmetic is qualified kernel by kernel
   against an FP64 oracle. Every expert of a prompt call takes one arithmetic at every width (the block-scaled FP4
   tensor cores' FP32 sums), and the option runs the default's fast paths. On Dense8 its prompt calls also run the wide
   Q8 dense projections and the hyper-connection mixers on `--a8-activations`' 8-bit routes (one int8 code per value,
@@ -737,7 +737,7 @@ reference parser (`qwen4_detector.py`) is listed in [serving](serving.md#openai-
 inside the hyper-connection injects, and `--dynamic-ablation on` applies a sidecar's cut only to the requests its gate
 sends to it, read at the end of each user message ([Ablation sidecars](ablate.md#dynamic-ablation)). `tools/ablate`
 fits both for this model ([Fitting an ablation sidecar](ablate-fitting.md)). A refusal-cut sidecar with its gate
-(gate layers 20-25), fitted on Dense8, is in each of the three Qwen4-35B-A3B repositories
+(gate layers 20-25), fitted on Dense8, is in the NVFP4, NVFP4-Dense8, FP8 and Swift FP8 repositories
 (`ablation/refusal-cut-v1-qwen4-35b-a3b/`; its fitting and measured refusals are on the model cards). Both also run
 with the [loop adapter](#loop-adapter): a sidecar names the 40 stored layers, a single alpha cuts every pass of a
 looped layer and a list gives one alpha a pass, and the gate reads its layers' last pass
@@ -755,8 +755,9 @@ one prompt call.
 offloaded: the Gated DeltaNet and attention projections (the QSA indexer's `index_qk_proj` included), the shared and the
 routed experts, the router, the hyper-connections, the per-layer embeddings' projections, the output head and the token
 embedding, up to rank 128. It runs on every route (`--lossless` computes it as
-PEFT does, for the attention, Gated DeltaNet and shared expert's projections), with drafting, `--ablate`, `--dynamic-ablation` and the [loop adapter](#loop-adapter), at any
-`--concurrency`. The modules, the arithmetic and the memory are in [LoRA adapters](lora.md#qwen4-35b-a3b).
+PEFT does, for the attention, Gated DeltaNet and shared expert's projections). All routes but `--lossless`
+combine it with drafting, `--ablate`, `--dynamic-ablation` and the [loop adapter](#loop-adapter), and every route takes any
+`--max-concurrency`. The modules, the arithmetic and the memory are in [LoRA adapters](lora.md#qwen4-35b-a3b).
 
 ## Loop adapter
 

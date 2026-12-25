@@ -74,8 +74,9 @@ Keep these ownership boundaries visible when selecting a design:
 - The launcher (`infernix-launcher`, `src/launcher`, web UI in `apps/launcher/web`) runs no
   inference: it supervises one `infernix-serve` process per loaded model, proxies its HTTP
   endpoints, switches models on request, downloads artifacts and keeps per-model launch parameters.
-  It can instead attach read-only to an `infernix-serve` it did not start (stats, log and routing; it
-  never stops or restarts that server and loads no other model while attached).
+  It can instead attach to an `infernix-serve` it did not start: read-only (stats, log and routing; it
+  never stops or restarts that server and loads no other model while attached), or, when asked to take
+  control of it (`--take-over`), stopping and restarting it like one it started.
   It links neither the Engine nor CUDA; what it shows of a server comes from the server's own HTTP
   endpoints and log. Its Ablation page sets up a model's dynamic LoRA (`--dynamic-lora` with
   `--ablation-gate`); it runs nothing itself.

@@ -12,7 +12,7 @@ Run the commands below from the repository root.
 ## Upgrade an existing v2 artifact
 
 The offline upgrade tool supports the official Qwen3.6/3.8-27B groupwise-int and NVFP4 artifacts,
-and Qwen3.6-35B-A3B groupwise-int. Update your checkout to the current `master` and
+and Qwen3.6-35B-A3B groupwise-int. Update your checkout to the current `main` and
 [rebuild Infernix](../README.md#build-from-source), then run with Python 3.11:
 
 ```bash
@@ -29,7 +29,7 @@ downloaded files.
 ## Start with an official recipe
 
 Source-weight conversion requires a Python 3.11 environment with PyTorch and NumPy. It uses CUDA
-by default; `--device cpu` selects CPU conversion, and `--workers N` converts up to N weight objects
+by default (the CPU for Muse Glimmer); `--device cpu` selects CPU conversion, and `--workers N` converts up to N weight objects
 at once on the CPU (written in order; each in-flight object, at most 2N, is held whole in RAM, and
 `--max-buffered-bytes`, default 8 GiB, bounds their total; a larger object converts alone). The
 input paths below are placeholders for your local checkpoint directories. A Safetensors checkpoint
@@ -53,7 +53,7 @@ Keep the entry file and its part together. The full artifact tested on
 this branch occupies about 62.4 GB. The verifier checks the MXFP4
 expert codes and scales and reconstructs the lossy draft payloads
 independently. The [public text route](cli.md#mistral-5-nano-text-generation)
-uses the text component. The additional components are for development.
+uses the text component, the bundled MTP drafter (the default drafter) and, with `--vision`, the vision component.
 The artifact keeps the published dense matrices. The Engine converts the
 large ones to 8 bits while loading, and `--weights mixed8` or `exact`
 keeps some or all of them in 16 bits.
@@ -392,10 +392,13 @@ The converter currently writes these formats:
 | Format | Built-in method for floating-point input | Import of already encoded input |
 |---|---|---|
 | `bf16`, `fp32`, `int32` | `cast_direct`, `cast_exact` | Direct words through the source reader |
-| `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16` | `grouped_absmax` | Supply a custom method/source if needed |
+| `q2_g64_fp16`, `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16`, `q8_g128_fp16` | `grouped_absmax` (`grouped_mse` for some drafters) | Supply a custom method/source if needed |
 | `fp8_e4m3fn_row_bf16` | `fp8_row_maxabs` | `import_encoded` |
 | `fp8_e4m3fn_g32_e8m0` (MXFP8) | None | `import_encoded` (ModelOpt MXFP8 sources) |
 | `nvfp4` | `nvfp4_absmax`, `nvfp4_mse` | `import_encoded` |
+| `nvfp4_mul`, `fp8_e4m3fn_row_f32` | None | Exact imports of NVIDIA's words and FP32 scales |
+| `mxfp4_e2m1_g32_e8m0`, `fp8_e4m3fn_b128` | None | Exact expert-bank imports |
+| `ggml_*` blocks | None | GGUF blocks stored as they are |
 
 `grouped_absmax` stores one FP16 scale per group and signed integer codes. `fp8_row_maxabs` first
 rounds input values to BF16, then produces E4M3FN codes and one BF16 multiplier per row.

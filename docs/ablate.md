@@ -2,11 +2,13 @@
 
 `--ablate FILE` removes one direction from a model's residual writes at runtime (directional ablation, the technique
 behind "abliterated" models), on every architecture Infernix runs: Qwen3.5 and Qwen3.6/3.8 dense (the 27Bs), Qwen3.5-MoE
-(the 35B-A3B, the 122B-A10B), Qwen3.8-Flash-Next, Inkling 2 Mini and Muse Glimmer 1.5. The artifact is unchanged: the engine reads a small sidecar at
+(the 35B-A3B, the 122B-A10B), Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini, Mistral 5 Nano and Muse Glimmer 1.5. The
+artifact is unchanged: the engine reads a small sidecar at
 startup, and without the flag nothing loads and nothing is hooked. A sidecar fitted to the refusal direction removes
 the model's refusals while the rest of its behaviour stays close to the original; [examples/ablate](../examples/ablate)
-holds an example for Qwen3.8-Flash-Next NVIDIA NVFP4 QAD Dense8, fitted by a contributor, with its measurements. No
-sidecar has been fitted for a Qwen3.5-family model yet.
+holds an example for Qwen3.8-Flash-Next NVIDIA NVFP4 QAD Dense8, fitted by a contributor, with its measurements. The
+[dynamic ablation downloads](../README.md#dynamic-ablation) link fitted sidecars for other models, Qwen3.8-27B QAD among
+them.
 
 ```
 infernix-serve Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8-Infernix-00001-of-00003.infernix \
@@ -74,7 +76,7 @@ kernels, and without `--ablate` nothing loads and every kernel is the one that r
   the 27B and Flash-Next were not measured.
 
 Cutting a direction out of a projection's output is a rank-1 low-rank term in principle, but `--lora`'s kernels do not
-serve it: on Qwen3.8-Flash-Next its term is in none of the projections the model runs, the MoE lanes of every MoE
+serve it: the MoE lanes of every MoE
 model are a sum over experts rather than one projection, and on Qwen3.5 a cut term could not share a projection with a
 loaded `--lora` adapter (one term a row segment) and would round its coefficient to BF16 twice. `--ablate` follows
 `--lora`'s layout instead: the sidecar is read at load as Model data (`models/ablate/binding`), its direction is the
@@ -223,7 +225,8 @@ these differences:
 
 - A user message ends at the `<|eot|>` that closes a `<|start|>user` message. Tool results are the template's own `tool`
   messages, so they are never read. Gate layer `l` reads row `l` of the 52 rows of 6,656 that `/v1/score` returns at
-  `"hidden_states_position": "last_user_end"`; the default layers are 19-45. No gate has been fitted for this model yet.
+  `"hidden_states_position": "last_user_end"`; the default layers are 19-45. The gate in both Muse repositories
+  (`ablation/gate-v1/gate.safetensors`) is a standalone one, for [dynamic LoRA](lora.md#dynamic-lora).
 - The model always reasons, so a chat of any effort is compared with the `on` threshold; `off` is for prompts that end inside
   the answer (`/v1/decide`). `tools/ablate` sets `on` to the lower of the lowest and the default effort's thresholds.
 - A prompt call's size changes none of its bits here, so a call with more than 64 unread ends just stops after the 64th. The
@@ -270,8 +273,9 @@ these differences:
   publishes stock state as any request does. A saved cache (`--prefix-cache-file`) belongs to the mode: one saved
   without `--dynamic-ablation`, or with the sidecar always on, is not reused.
 - On the default route a column's bits can depend on what else shares its calls, so a prompt that scores within
-  rounding of the threshold may be decided differently on two runs; the reproducible route's decision depends on the
-  request alone.
+  rounding of the threshold may be decided differently on two runs. A turn's score is read once and kept, so on the
+  reproducible route the Qwen models' decision for such a prompt can still depend on whether the server first read that
+  turn in a shorter prompt of the conversation; on the other models it depends on the request alone.
 - The request log's `request_done` record carries `ablation_gate` (`score`, the highest of its turns', `threshold`,
   `cut`, `cut_prefill_tokens`, `stock_prefill_tokens` and `turn`, the first user turn that reached the threshold,
   counted from 0, null when no one is known; the record is null without the option or for a prompt the gate does not
@@ -327,20 +331,21 @@ states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harm
 
 ## Where it applies
 
-- Every architecture: Qwen3.5 dense, Qwen3.5-MoE (resident and offloaded experts), Qwen3.8-Flash-Next, Muse Glimmer 1.5 and
-  Inkling 2 Mini (the default, `--q8-weights`, `--a8-activations`, `--a16-activations` and `--reproducible` routes).
+- Every architecture: Qwen3.5 dense, Qwen3.5-MoE (resident and offloaded experts), Qwen3.8-Flash-Next, Qwen4-35B-A3B,
+  Mistral 5 Nano, Muse Glimmer 1.5 and Inkling 2 Mini (the default, `--q8-weights`, `--a8-activations`,
+  `--a16-activations` and `--reproducible` routes).
 - Every product command takes it: `infernix-serve`, `infernix` (the CLI), `infernix-perplexity` (which scores the cut
-  model) and `infernix-bench`, and the launcher's configure page has an **Ablation sidecar** field. What a run applied
+  model) and `infernix_bench`, and the launcher's configure page has an **Ablation sidecar** field. What a run applied
   is recorded beside the startup log line: `server_start.artifact.ablate_sidecar` in the request log,
   `execution.ablate_sidecar` in `infernix-perplexity`'s `report.json`, and `config.ablate` and `load.ablate_sidecar`
-  in an `infernix-bench` report.
+  in an `infernix_bench` report.
 - Not with `--lossless` (refused).
 - `--dynamic-ablation on` (Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Muse Glimmer 1.5): only the requests the sidecar's
   gate sends to it are cut
   ([Dynamic ablation](#dynamic-ablation)).
 - The drafters (MTP, DFlash, DFlash2, Inkling 2's DSpark, n-gram) are not cut: they propose and the cut model verifies,
   so the output is the cut model's. A cut that moves the model's choices lowers the acceptance rate.
-- With `--lora` (the Qwen3.5 dense models, Qwen4-35B-A3B, Inkling 2, Mistral 5 Nano and Muse Glimmer 1.5) both apply: the adapter's term is part of each lane's write
+- With `--lora` (every model family takes it) both apply: the adapter's term is part of each lane's write
   the cut acts on.
 - The saved prefix cache (`--prefix-cache-file`) belongs to the artifact and the sidecar: a cache saved without the
   sidecar, or with another (or a changed one), is not reused.
@@ -381,7 +386,7 @@ acceptance rate.
 Measured on Qwen3.5 (2026-11-23, RTX 5090, `infernix_bench` on the default route, INT8 KV, one lane, plain decode
 without a drafter; four fresh processes an arm in A B C C B A blocks, each the mean of three repetitions), with a cut
 of both lanes of every layer at alpha 1e-30: the most a sidecar can cut, at a strength too small to move the output
-(on the reproducible route it keeps the plain run's bits). No Qwen3.5 sidecar has been fitted, so a real one's cost
+(on the reproducible route it keeps the plain run's bits). A fitted sidecar's cost
 (fewer lanes, and a changed text) is not measured.
 
 | | pp1280 prefill | pp4096 prefill | tg256 decode |
@@ -399,7 +404,7 @@ residual; the direction is 9 KiB of VRAM shared, 216 KiB per layer). A synthetic
 layers cost -0.21 / -0.07 % (prefill of 2,048 tokens / plain decode of 128) on the default route, -0.15 / -0.09 % with
 `--q8-weights` and -0.31 / -0.29 % with `--a8-activations` (RTX 5090, BF16 KV, one run of three repetitions each,
 2026-11-24). With DSpark the cut changes the text and so the acceptance: decode moved -2.9, -0.7 and +4.2 % on the chat,
-structured and prose fixtures (two runs each; the chat row spread ±6 %). No sidecar has been fitted for this model yet.
+structured and prose fixtures (two runs each; the chat row spread ±6 %).
 
 ## Making a sidecar
 

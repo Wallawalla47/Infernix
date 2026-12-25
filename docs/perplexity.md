@@ -10,7 +10,8 @@ Only Text weights and resources are loaded; Vision and speculative components ar
 The text scoring Engine reads the Tekken tokenizer and the trunk of a
 `MistralLarge5ForCausalLM` artifact. Ordinary runs use
 `--weights dense8`, all large dense matrices in 8 bits. `mixed8`, which
-`--reference` selects if you choose none, keeps the recurrent and expert
+`--reference` and `--a8-activations` select if you choose none,
+keeps the recurrent and expert
 in/out projections and the head in BF16. `exact`
 uses the stored BF16 matrices. The full routed MXFP4 banks and BF16
 embedding use 49.53 GB of pinned RAM plus staging and reserve. With
@@ -34,8 +35,10 @@ the pinned Mistral fork's SM120 arithmetic. The report includes the
 resolved `reference_experts` choice for this route.
 The report's `weights` field records the selection. The offline Engine
 accepts one text window at a time, with a prefill chunk of up to 4,096.
-That is the default with INT8 or BF16 KV when the context is at least
-that long and the workspace fits, else 128 or a shorter context. A window
+That is the default with every KV format but `fp8-blocked` when the context
+is at least that long and the workspace fits; where it does not fit,
+2,048, 1,024 or 512 is taken, and otherwise (also with `fp8-blocked`,
+`--lossless` or a context below 4,096) 128 or a shorter context. A window
 whose first 1,024 tokens or more repeat the previous window's keeps their
 state from the second such window on, with the same scores. It uses the full
 vocabulary and does not need a proposal head. Outside lossless mode, with `prompt_hidden_states`
@@ -80,7 +83,8 @@ configuration's declared lossy steps applied exactly (the activation quantizatio
 FP4-Local's 4-bit experts with `--expert-a4-activations`, and the `--kv-dtype` codec: `bf16` stores V as
 FP16, every other format its production codes, read exactly); it implies `--lossless`, and `report.json` records it as
 `execution.reference` ([definition](maintainer/lossless-route.md#3b-the-design-reference---reference)).
-`--lossless` (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, Inkling 2 and Muse Glimmer 1.5) runs the lossless route, the quality
+`--lossless` (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano, Inkling 2 and Muse Glimmer 1.5)
+runs the lossless route, the quality
 reference's: every operation of the model's Hugging Face forward pass correctly rounded (Inkling 2's routed experts in
 their declared four-over-six NVFP4 and MXFP8 arithmetic), so a score depends on the window's tokens alone; one pass
 per window (give `--prefill-chunk` the context; Inkling 2 always scores a window in one pass), BF16 KV, no fast path,
@@ -93,8 +97,9 @@ has the method and the recorded results. Qwen3.8-Flash-Next reads its n-gram vol
 `--expert-stripe FILE` as there too). Its windows
 prefill through the generation path, the SSD expert tier included, keeping each position's final
 residual; the LM head then runs over them in tiles of 64 positions with FP32 logits. The available Main
-KV representations are `bf16`, `int8`, `fp8`, `nvfp4`, `k8v4` and `k4v2`; unlike `infernix` and
-`infernix-serve`, which default to `bf16`, `infernix-perplexity` defaults to `fp8`. `int8` scores with the fast
+KV representations are `bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `k4v2` and, on Mistral 5 Nano, `fp8-blocked`;
+unlike `infernix` and `infernix-serve`, which default to `bf16` (Muse Glimmer 1.5: `int8`), `infernix-perplexity`
+defaults to `fp8`. `int8` scores with the fast
 prompt-attention kernel, and `nvfp4` with its fast kernel over more than 768 visible keys, as
 `infernix-serve` prefills them by default; `--use-original-int8-prefill-kernel` and
 `--use-original-nvfp4-prefill-kernel` score them with the original kernels and require the matching
@@ -163,9 +168,10 @@ evaluator refuses a reference recorded for a different corpus, mode, context or 
 windows hold different tokens, or that has any byte after its end marker (an appended or concatenated
 file; `infernix-certify` refuses the same, candidates RX-362). It reads `--kl-reference` before it creates `--save-top-tokens`, and
 refuses, before the model loads, an output (`--save-top-tokens`, `--save-tokens`) that is the same file
-as an input or as the other output (another spelling of the path or a link included), as a document of
-the corpus, or as the report's own files in a named `--output` directory, so such a command leaves
-the reference as it was. `--save-top-tokens` is written beside its name and put in place when the run
+as an input or as the other output (another spelling of the path or a link included), or as the report's
+own files in a named `--output` directory; after the load it also refuses one that is a document of
+the corpus. Such a command leaves the reference and the corpus as they were.
+`--save-top-tokens` is written beside its name and put in place when the run
 finishes, so a run that fails or stops leaves an earlier file of that name unchanged; the reference
 is checked as it is written and read (a row no distribution gives, a repeated token, a stored target
 log-probability that disagrees with the row's top tokens is refused). One document of the corpus
@@ -201,7 +207,8 @@ sliding windows in that format, as in `infernix-serve` (`auto`, the default, fol
 default `fp8`), recorded as `kv_window_dtype`. `--lora PATH` scores the model with a LoRA adapter applied
 ([LoRA adapters](lora.md)); `report.json` names it in `execution.lora_adapter` (`null` without one). `--loop-adapter
 PATH` with `--loop-passes N`, `--loop-default-passes D` and `--loop-cd-omega X` scores the model with a loop
-adapter (Looped Qwen3.8-27B, or Looped Qwen4-35B-A3B at its fixed depth: [Looped Qwen](looped-qwen.md)); `report.json` names it in `execution.loop_adapter`
+adapter (Looped Qwen3.8-27B, or Looped Qwen4-35B-A3B or Qwen3.8-Flash-Next at the adapter's fixed depth:
+[Looped Qwen](looped-qwen.md)); `report.json` names it in `execution.loop_adapter`
 (`null` without one). `--ablate FILE`
 scores the model with an ablation sidecar applied ([Ablation sidecars](ablate.md)); `report.json` names it in
 `execution.ablate_sidecar` (`null` without one). The
