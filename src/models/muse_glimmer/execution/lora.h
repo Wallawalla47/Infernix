@@ -122,6 +122,7 @@ public:
     void add(std::uint32_t layer, std::size_t at, const Tensor& x, Tensor& y, WorkspaceArena& workspace, cudaStream_t stream) const;
     [[nodiscard]] static std::size_t workspace_bytes(std::uint32_t rank, std::int32_t columns);
     [[nodiscard]] std::uint32_t rank() const noexcept { return rank_; } // the largest, padded
+    [[nodiscard]] std::size_t allocated_bytes() const noexcept { return memory_.bytes; }
 
 private:
     struct Term {

@@ -811,6 +811,7 @@ PhysicalUsage Program::physical_usage() const noexcept {
 MemoryUsage Program::memory_usage() const noexcept {
     MemoryUsage usage;
     usage.device.weights     = weight_bytes_;
+    usage.device.adapter     = trunk_.adapter_bytes();
     usage.device.drafter     = draft_weight_bytes_;
     usage.device.kv          = plan_.state.pool.payload_bytes() + plan_.state.tables.region.bytes;
     usage.device.kv_used     = static_cast<std::uint64_t>(pool_->allocated_pages()) * page_group_bytes(plan_.spec.kv);

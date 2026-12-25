@@ -742,6 +742,35 @@ const LoopAdapter* LoadPlan::loop() const { return impl_->loop ? &*impl_->loop :
 const LoraBinding* LoadPlan::lora() const { return impl_->lora ? &*impl_->lora : nullptr; }
 const LoraBinding* LoadPlan::always_lora() const { return impl_->always_lora ? &*impl_->always_lora : nullptr; }
 
+std::uint64_t LoadPlan::merged_lora_bytes() const {
+    const LoraBinding* const binding = always_lora() != nullptr ? always_lora() : lora(); // a gated adapter has none of them
+    if (binding == nullptr || !binding->rewrites()) { return 0; }
+    const artifact::Reader& reader = *impl_->materialization.source;
+    const auto aligned             = [](std::uint64_t bytes) { return (bytes + 255) / 256 * 256; };
+    std::uint64_t total            = 0;
+    // A mix's matrices keep one format between them, so an adapted one is copied whole: 8-bit stays 8-bit, 16-bit is BF16.
+    const auto mix = [&](const HyperConnectionWeights& hc, const LoraMix& adapted) {
+        if (!adapted.any()) { return; }
+        for (const WeightId id : {hc.down, hc.up, hc.inject}) {
+            if (!id.valid()) { continue; }
+            const auto& reference = impl_->pending.at(id.index).reference;
+            const QType stored    = artifact::parse_format(reader.directory().tensor(reference.binding.parts.front().object).format);
+            const auto n = static_cast<std::int32_t>(reference.shape.at(0)), k = static_cast<std::int32_t>(reference.shape.at(1));
+            total += aligned(stored == QType::Q8_G32_FP16 ? ops::q8_g32_bytes(n, k) : std::uint64_t{2} * static_cast<std::uint64_t>(n) * static_cast<std::uint64_t>(k));
+        }
+    };
+    mix(impl_->weights.final_mixer, binding->final_mixer);
+    const TextConfig& text      = impl_->config.text;
+    const std::uint64_t routers = aligned((std::uint64_t{text.moe.experts} + 1U) * text.hidden_size * sizeof(std::uint16_t));
+    for (std::size_t layer = 0; layer < binding->layers.size() && layer < impl_->weights.layers.size(); ++layer) {
+        const LoraLayer& adapted = binding->layers[layer];
+        mix(impl_->weights.layers[layer].attn_hc, adapted.attn_hc);
+        mix(impl_->weights.layers[layer].mlp_hc, adapted.mlp_hc);
+        if (adapted.whole_router || adapted.whole_score) { total += routers; }
+    }
+    return total;
+}
+
 std::optional<qwen3_5::execution::VisionPassGeometry> LoadPlan::vision_pass_geometry() const {
     if (!impl_->weights.vision || !impl_->config.vision) { return std::nullopt; }
     const artifact::Reader& reader = *impl_->materialization.source;

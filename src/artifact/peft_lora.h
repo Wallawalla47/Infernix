@@ -93,6 +93,8 @@ public:
     [[nodiscard]] const std::vector<PeftFactorPair>& expert_pairs() const noexcept { return expert_pairs_; }
     [[nodiscard]] const std::optional<PeftEmbedding>& embedding() const noexcept { return embedding_; }
     [[nodiscard]] const std::vector<PeftWholeWeight>& whole_weights() const noexcept { return whole_; }
+    // Modules whose untouched base weight the file also holds (PEFT's save_embedding_layers): left out.
+    [[nodiscard]] const std::vector<std::string>& base_copies() const noexcept { return base_copies_; }
     // The configured alpha of the module at `path` and its scale at `rank`: alpha / rank, or alpha / sqrt(rank) with rsLoRA. Refuses a rank that the
     // configuration contradicts, and a scale FP32 cannot hold.
     [[nodiscard]] std::pair<double, float> scaling(const std::string& path, std::uint64_t rank) const;
@@ -120,6 +122,7 @@ private:
     std::vector<PeftFactorPair> expert_pairs_;
     std::optional<PeftEmbedding> embedding_;
     std::vector<PeftWholeWeight> whole_;
+    std::vector<std::string> base_copies_;
     // rank_pattern's and alpha_pattern's keys in file order, and the defaults.
     std::vector<std::pair<std::string, std::uint64_t>> rank_pattern_;
     std::vector<std::pair<std::string, double>> alpha_pattern_;
