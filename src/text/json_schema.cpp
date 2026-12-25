@@ -69,6 +69,66 @@ void check_literal(const Json& value, const std::string& path) {
         for (const auto& [key, item] : value.items()) check_literal(item, child(path, key));
 }
 
+// The vendor converter goes one call deeper for each character of a property name (IC-D271). No real name is near this.
+constexpr std::size_t kMaxPropertyName = 1024;
+// ...and for each group of a pattern inside another.
+constexpr std::size_t kMaxPatternGroups = 200;
+// Every subschema's place is kept as a full pointer: their sum is bounded, not only the body (IC-D277).
+constexpr std::size_t kMaxLocationBytes = std::size_t{64} << 20U;
+
+std::size_t group_nesting(std::string_view pattern) {
+    std::size_t depth = 0, deepest = 0;
+    bool in_class = false;
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '\\') {
+            ++i;
+        } else if (in_class) {
+            in_class = c != ']';
+        } else if (c == '[') {
+            in_class = true;
+        } else if (c == '(') {
+            deepest = std::max(deepest, ++depth);
+        } else if (c == ')' && depth > 0) {
+            --depth;
+        }
+    }
+    return deepest;
+}
+
+// kMaxSchemaLevels of a schema whose references are checked: the walk enters each reference's target once, in document order, as
+// the converter does, so a recursive type is as deep as its definitions are.
+class Levels {
+public:
+    explicit Levels(const Json& root) : root_(root) {}
+
+    void check(const Json& node) {
+        if (!node.is_object()) return;
+        if (++open_ > kMaxSchemaLevels)
+            fail(Kind::UnsupportedJsonSchema, {},
+                 "schema nests types and references deeper than " + std::to_string(kMaxSchemaLevels) + " levels");
+        if (node.contains("$ref")) {
+            const auto pointer = decode_reference_pointer(std::string_view(node["$ref"].get_ref<const std::string&>()).substr(1));
+            if (pointer && entered_.insert(*pointer).second) check(root_.at(Json::json_pointer(*pointer)));
+        }
+        if (node.contains("properties"))
+            for (const auto& [name, value] : node["properties"].items()) check(value);
+        for (const char* key : {"additionalProperties", "prefixItems", "items", "additionalItems", "anyOf", "oneOf", "allOf"}) {
+            if (!node.contains(key)) continue;
+            if (node[key].is_array())
+                for (const auto& value : node[key]) check(value);
+            else
+                check(node[key]);
+        }
+        --open_;
+    }
+
+private:
+    const Json& root_;
+    std::unordered_set<std::string> entered_;
+    std::size_t open_ = 0;
+};
+
 class Schema {
 public:
     bool source_validation = false;
@@ -76,8 +136,11 @@ public:
     Json root;
     std::vector<std::pair<std::string, std::string>> references;
     std::unordered_set<std::string> locations;
+    std::size_t location_bytes = 0;
 
     void check(Json& node, const std::string& path) {
+        location_bytes += path.size();
+        if (location_bytes > kMaxLocationBytes) fail(Kind::UnsupportedJsonSchema, {}, "schema is too large");
         locations.insert(path);
         if (node.is_boolean()) return;
         if (!node.is_object())
@@ -305,6 +368,9 @@ public:
         if (node.contains("pattern")) {
             if (!node["pattern"].is_string())
                 fail(Kind::InvalidJsonSchema, child(path, "pattern"), "pattern must be a string");
+            if (group_nesting(node["pattern"].get_ref<const std::string&>()) > kMaxPatternGroups)
+                fail(Kind::UnsupportedJsonSchema, child(path, "pattern"),
+                     "pattern nests more than " + std::to_string(kMaxPatternGroups) + " groups");
         }
         if (node.contains("pattern") && (source_validation || types.contains("string"))) {
             try {
@@ -317,8 +383,12 @@ public:
             if (!node["properties"].is_object())
                 fail(Kind::InvalidJsonSchema, child(path, "properties"),
                      "properties must be an object");
-            for (auto& [key, value] : node["properties"].items())
+            for (auto& [key, value] : node["properties"].items()) {
+                if (key.size() > kMaxPropertyName)
+                    fail(Kind::UnsupportedJsonSchema, child(path, "properties"),
+                         "a property name is longer than " + std::to_string(kMaxPropertyName) + " bytes");
                 check(value, child(child(path, "properties"), key));
+            }
         }
         if (node.contains("required")) {
             if (!node["required"].is_array())
@@ -328,6 +398,9 @@ public:
                 if (!item.is_string() || !names.insert(item.get<std::string>()).second)
                     fail(Kind::InvalidJsonSchema, child(path, "required"),
                          "required must contain distinct property names");
+                if (item.get_ref<const std::string&>().size() > kMaxPropertyName)
+                    fail(Kind::UnsupportedJsonSchema, child(path, "required"),
+                         "a property name is longer than " + std::to_string(kMaxPropertyName) + " bytes");
                 if (!source_validation && (!node.contains("properties") ||
                                            !node["properties"].contains(item.get<std::string>())))
                     fail(Kind::UnsupportedJsonSchema, child(path, "required"),
@@ -400,6 +473,7 @@ std::string prepare_json_schema(std::string_view source) {
                            pointer);
     }
     schema.root = std::move(prepared.root);
+    Levels(schema.root).check(schema.root);
     if (schema.root.is_boolean() && !schema.root.get<bool>())
         fail(Kind::UnsatisfiableJsonSchema, {}, "schema cannot accept any value");
     return schema.root.dump();

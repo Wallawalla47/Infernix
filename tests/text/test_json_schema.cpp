@@ -1,4 +1,5 @@
 #include "text/grammar.h"
+#include "text/json_input.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <chrono>
@@ -35,7 +36,7 @@ bool accepts(infernix::text::GrammarCompiler& compiler, const Constraint& constr
     return allows(256);
 }
 
-void check(bool condition, const char* message) {
+void check(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
@@ -277,6 +278,94 @@ void contracts(infernix::text::GrammarCompiler& compiler) {
     } catch (const infernix::RequestError&) { refused = true; }
     check(refused, "a reference reached from its own target was not refused as a cycle");
 }
+
+// IC-D271: the compiler goes one call deeper for each character of a property name, each reference that leads to another and each
+// group of a pattern, on an HTTP thread. A small request overflowed its stack, which ends the server for everybody. Such a schema
+// is refused by its error; one at the limits still compiles.
+void deep_schemas(infernix::text::GrammarCompiler& compiler) {
+    const auto refusal = [&](const Json& schema) -> std::string {
+        try {
+            (void)accepts(compiler, Constraint::json_schema(schema.dump()), "1");
+        } catch (const infernix::RequestError& error) { return error.what(); }
+        return {};
+    };
+    const auto named = [](std::size_t length) {
+        return Json{{"type", "object"}, {"properties", {{std::string(length, 'p'), {{"type", "string"}}}}}};
+    };
+    check(refusal(named(1024)).empty(), "a property name of 1,024 bytes was refused");
+    for (const std::size_t length : {std::size_t{1025}, std::size_t{4000}, std::size_t{100000}})
+        check(refusal(named(length)).find("property name") != std::string::npos,
+              "IC-D271: a property name of " + std::to_string(length) + " bytes was not refused");
+
+    // d0 -> d1 -> ... -> dn, by reference alone, through allOf, and as types that hold one another.
+    const auto chain = [](int length, const auto& link) {
+        Json defs = Json::object();
+        for (int i = 0; i < length; ++i) defs["d" + std::to_string(i)] = link(Json{{"$ref", "#/$defs/d" + std::to_string(i + 1)}});
+        defs["d" + std::to_string(length)] = {{"type", "string"}};
+        return Json{{"$defs", defs}, {"$ref", "#/$defs/d0"}};
+    };
+    const auto plain = [](const Json& next) { return next; };
+    const auto all   = [](const Json& next) { return Json{{"allOf", Json::array({next})}}; };
+    const auto held  = [](const Json& next) { return Json{{"type", "object"}, {"properties", {{"n", next}}}, {"required", {"n"}}}; };
+    // Two assertions on one value: the conjunction is reduced type by type before the compiler sees it.
+    const auto joined = [](const Json& next) {
+        return Json{{"allOf", Json::array({Json{{"type", "object"}, {"properties", {{"n", next}}}}, Json{{"required", {"n"}}}})}};
+    };
+    check(refusal(chain(100, plain)).empty() && refusal(chain(100, all)).empty() && refusal(chain(100, held)).empty() &&
+              refusal(chain(60, joined)).empty(),
+          "a schema of 100 linked definitions was refused");
+    for (const int length : {300, 1500, 5000}) {
+        const std::string how = " of " + std::to_string(length) + " definitions was not refused";
+        check(refusal(chain(length, plain)).find("deeper than") != std::string::npos, "IC-D271: a chain" + how);
+        check(refusal(chain(length, all)).find("deeper than") != std::string::npos, "IC-D271: a chain through allOf" + how);
+        check(refusal(chain(length, held)).find("deeper than") != std::string::npos, "IC-D271: a chain of nested types" + how);
+        check(refusal(chain(length, joined)).find("deeper than") != std::string::npos, "IC-D271: a chain of joined types" + how);
+    }
+    // A recursive type is not deep: each definition is compiled once.
+    const Json tree = {{"$defs", {{"node", {{"type", "object"}, {"properties", {{"left", {{"$ref", "#/$defs/node"}}}, {"value", {{"type", "integer"}}}}}}}}},
+                       {"$ref", "#/$defs/node"}};
+    check(refusal(tree).empty(), "a recursive type was refused");
+
+    const auto groups = [](int depth) {
+        std::string pattern = "a";
+        for (int i = 0; i < depth; ++i) pattern = "(" + pattern + "){1,1}";
+        return Json{{"type", "string"}, {"pattern", "^" + pattern + "$"}};
+    };
+    check(refusal(groups(50)).empty(), "a pattern of 50 nested groups was refused");
+    for (const int depth : {300, 900, 5000})
+        check(refusal(groups(depth)).find("group") != std::string::npos,
+              "IC-D271: a pattern of " + std::to_string(depth) + " nested groups was not refused");
+}
+
+// IC-D277: the place of every number that a double cannot hold, and of every subschema, was kept as a full path: a long name above
+// many small items took gigabytes from a body of one megabyte.
+void long_paths(infernix::text::GrammarCompiler& compiler) {
+    std::string body = "{\"" + std::string(500000, 'k') + "\":[1e-400";
+    for (int i = 1; i < 20000; ++i) body += ",1e-400";
+    body += "]}"; // 0.7 MB; 10 GB of paths
+    const auto started = std::chrono::steady_clock::now();
+    bool refused       = false;
+    try {
+        (void)infernix::text::parse_json_numbers(body);
+    } catch (const infernix::text::JsonPathError&) { refused = true; }
+    check(refused, "IC-D277: 20,000 numbers below a name of 500,000 characters were not refused");
+    check(std::chrono::steady_clock::now() - started < std::chrono::seconds(5), "...at once");
+
+    std::string ordinary = "{\"rows\":[1e-400";
+    for (int i = 1; i < 100000; ++i) ordinary += ",1e-400";
+    ordinary += "]}";
+    check(infernix::text::parse_json_numbers(ordinary).inexact_numbers.size() == 100000, "100,000 such numbers under a short name were refused");
+
+    // 60 nested names of 1,000 characters above 4,000 small members: 250 MB of paths from 150 KB.
+    Json schema = {{"type", "object"}, {"properties", Json::object()}};
+    for (int i = 0; i < 4000; ++i) schema["properties"]["m" + std::to_string(i)] = true;
+    for (int i = 0; i < 60; ++i) schema = Json{{"type", "object"}, {"properties", {{std::string(1000, 'n'), schema}}}};
+    bool said = false;
+    try {
+        (void)accepts(compiler, Constraint::json_schema(schema.dump()), "1");
+    } catch (const infernix::RequestError& error) { said = std::string(error.what()).find("too large") != std::string::npos; }
+    check(said, "IC-D277: a schema whose paths take 250 MB was not refused");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -313,6 +402,8 @@ int main(int argc, char** argv) {
             reference_bound_and_oneof_fixes(compiler);
             no_dead_ends(compiler);
             dense_length_masks();
+            deep_schemas(compiler);
+            long_paths(compiler);
             std::cout << "JSON/schema CPU contracts passed\n";
         }
         return 0;

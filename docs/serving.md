@@ -617,8 +617,10 @@ content in the prompt; the schema is not inserted into it. Only one output const
 Schemas support positional arrays (`prefixItems` plus tail `items`) and inclusive/exclusive
 `number` ranges. Bounded numbers use exact int64 integers or finite binary64-compatible decimal
 and scientific notation with up to 17 significant digits. Bounds must retain their value when the
-schema is parsed; numbers requiring greater precision receive `unsupported_json_schema`.
-These capabilities also apply to strict tool parameters.
+schema is parsed; numbers requiring greater precision receive `unsupported_json_schema`. A schema may nest
+types and references 256 levels deep (a recursive type counts once), a property name may have 1,024 bytes and a
+`pattern` 200 groups inside one another; beyond that it receives `unsupported_json_schema` too.
+These capabilities and limits also apply to strict tool parameters.
 
 GBNF, choice and regex are available through the Infernix extension `structured_outputs`
 on Chat Completions, Responses and Anthropic Messages. Supply exactly one member:

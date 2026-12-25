@@ -106,10 +106,12 @@ private:
         return dom_.binary(bytes);
     }
 
-    std::string pointer() const {
+    std::string pointer() {
         std::string path;
         for (const auto& frame : stack_)
             path += '/' + (frame.array ? std::to_string(frame.index) : escape(frame.key));
+        pointer_bytes_ += path.size();
+        if (pointer_bytes_ > kMaxJsonPointerBytes) { throw JsonPathError(); }
         return path;
     }
 
@@ -144,6 +146,7 @@ private:
         decltype(nlohmann::detail::input_adapter(std::declval<std::string_view>()));
     nlohmann::detail::json_sax_dom_parser<Json, InputAdapter> dom_;
     std::vector<Frame> stack_;
+    std::size_t pointer_bytes_ = 0;
     bool spelled_;
 };
 

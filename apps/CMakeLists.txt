@@ -49,6 +49,15 @@ target_link_libraries(infernix-serve PRIVATE infernix_serve infernix_product_con
 infernix_stage_runtime_dlls(infernix-serve)
 infernix_utf8_manifest(infernix-serve)
 
+# A thread's stack on Windows is the program's own, 1 MiB unless the linker is told otherwise; on Linux it is 8 MiB. A
+# request's schema, grammar and template are walked by recursion on the HTTP threads and the compile workers. Their depth is
+# limited (kMaxSchemaLevels, kMaxJsonNesting); this leaves the same room above the limits on both. Reserved, not committed.
+if(WIN32)
+  foreach(program infernix infernix-serve)
+    target_link_options(${program} PRIVATE "LINKER:/STACK:8388608")
+  endforeach()
+endif()
+
 # The launcher: web UI and model-switching endpoint in front of infernix-serve (docs/launcher.md).
 add_executable(infernix-launcher launcher/main.cpp)
 add_dependencies(infernix-launcher infernix_build_id_stamp)

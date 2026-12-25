@@ -6,6 +6,10 @@
 
 namespace infernix::text {
 
+// The deepest a schema may nest, counting each subschema and each reference on the way to it once. The composition and the
+// vendor converter call themselves at every such step, up to 2.5 KB of stack each, on a thread that may have 1 MiB (IC-D271).
+constexpr std::size_t kMaxSchemaLevels = 256;
+
 // The JSON Pointer of a local "$ref" fragment ("#/a%20b" gives "/a b"): the URI fragment's UTF-8 percent-encoding
 // (RFC 6901 section 6) decoded once, before the pointer's own "~0" and "~1" escapes are read. Empty when an escape is
 // malformed ("%" not followed by two hexadecimal digits).

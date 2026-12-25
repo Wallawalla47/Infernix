@@ -166,6 +166,10 @@ private:
                            message + " at " + (path.empty() ? "/" : path), path);
     }
 
+    [[noreturn]] void fail_depth(const std::string& path) const {
+        fail(path, "schema nests types and references deeper than " + std::to_string(kMaxSchemaLevels) + " levels");
+    }
+
     // `refs`: the references on this path (a cycle); `expanded`: every reference this conjunction expanded. A
     // reference's parts do not depend on where it is reached, and join drops repeated parts, so each is expanded
     // once: a schema whose allOf branches share references expands linearly, not once per path (2^depth).
@@ -182,6 +186,7 @@ private:
             const auto ref = own["$ref"].get<std::string>();
             if (refs.contains(ref))
                 fail(part.path, "reference cycle does not descend into a value");
+            if (refs.size() >= kMaxSchemaLevels) fail_depth(part.path);
             if (expanded.insert(ref).second) {
                 std::set<std::string> target_refs = refs;
                 target_refs.insert(ref);
@@ -337,6 +342,12 @@ private:
         if (++operations_ > 16384)
             fail(incoming.empty() ? "" : incoming[0].path,
                  "schema conjunction exceeds compilation limit");
+        const struct Level {
+            std::size_t& open;
+            explicit Level(std::size_t& levels) : open(levels) { ++open; }
+            ~Level() { --open; }
+        } level(join_levels_);
+        if (join_levels_ > kMaxSchemaLevels) fail_depth(incoming.empty() ? "" : incoming[0].path);
         std::vector<Part> parts;
         std::set<std::string> expanded;
         for (const auto& part : incoming) expand(part, parts, expanded);
@@ -357,6 +368,10 @@ private:
             ++it;
         }
         if (parts.empty()) return true;
+        // Each conjunction keeps the text of its parts: the sum is bounded, not only the number of them (IC-D277).
+        joined_bytes_ += key.size();
+        if (joined_bytes_ > kMaxJoinedBytes)
+            fail(parts.front().path, "schema conjunction exceeds compilation limit");
         if (auto found = memo_.find(key); found != memo_.end())
             return Json{{"$ref", "#/$defs/" + found->second}};
         const auto name    = "s" + std::to_string(memo_.size());
@@ -565,6 +580,8 @@ private:
     std::map<std::string, xgrammar::FSMWithStartEnd> patterns_;
     std::vector<std::pair<std::string, std::string>> origins_;
     unsigned operations_ = 0;
+    static constexpr std::size_t kMaxJoinedBytes = std::size_t{256} << 20U;
+    std::size_t join_levels_ = 0, joined_bytes_ = 0;
 };
 } // namespace
 

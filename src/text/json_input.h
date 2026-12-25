@@ -28,9 +28,20 @@ public:
                                 std::to_string(kMaxJsonNesting) + " levels") {}
 };
 
+// The most bytes of JSON pointers that one parse builds for the numbers a double cannot hold, and for the values after the
+// first of them. A number keeps its whole pointer, so a long name above many of them would take memory by the name's length
+// times their count (IC-D277).
+constexpr std::size_t kMaxJsonPointerBytes = std::size_t{256} << 20U;
+
+// A document past kMaxJsonPointerBytes.
+class JsonPathError : public std::invalid_argument {
+public:
+    JsonPathError() : std::invalid_argument("JSON holds too many numbers beyond double precision below long member names") {}
+};
+
 // Build the ordinary ordered DOM in one pass, retaining locations whose numeric spelling
 // would change value. Consumers apply the precision contract only to active schemas. Throws
-// JsonNestingError past kMaxJsonNesting levels.
+// JsonNestingError past kMaxJsonNesting levels and JsonPathError past kMaxJsonPointerBytes.
 // `spelled`: a number that the DOM would change, and a whole number past int64, is a binary value that holds its text (JSON has none
 // of its own), for JinjaTemplate, which renders such a number as it was written.
 ParsedJsonNumbers parse_json_numbers(std::string_view source, bool spelled = false);

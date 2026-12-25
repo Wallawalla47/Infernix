@@ -399,7 +399,10 @@ Unicode characters may be written directly.
 
 Composition compilation has explicit limits: at most 16384 intersection merges per reduction, finite
 value recursion depth at most 256, explicit string-automaton intersection length bounds at most 8192
-Unicode characters and at most 65536 states per intersection result. Beyond them the schema is
+Unicode characters and at most 65536 states per intersection result, 256 MiB of text kept for its
+conjunctions. Since composition and conversion recurse, every schema is limited as well: 256 types and
+references inside one another (`kMaxSchemaLevels`; a definition counts where it is first entered), property
+names of 1024 bytes, 200 nested groups in a pattern, 64 MiB of schema locations. Beyond them the schema is
 unsupported. Finite enumerations filter directly and plain length constraints keep their own paths
 without building string intersection automata.
 
