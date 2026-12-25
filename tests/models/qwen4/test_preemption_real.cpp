@@ -419,7 +419,10 @@ int run_pause_keeps_start(const char* artifact, const char* ngram) {
     options.max_concurrency      = 2;
     options.max_pending_requests = 4;
     options.fast_paths           = true;
-    options.context_cache.host_capacity_bytes = 560ULL << 20; // six state images, their blocks and little more
+    // Six state images, their blocks and little more. Qwen3.8-Flash-Next's take 1.7 times Qwen4-35B-A3B's: a saved cache of 88 blocks and
+    // six snapshots has 739 MiB against 436.
+    const bool flash_next = infernix::Engine::plan(options).architecture == "Qwen4ExpForCausalLM";
+    options.context_cache.host_capacity_bytes = (flash_next ? 950ULL : 560ULL) << 20;
     infernix::Engine engine(options, infernix::test::engine_host());
     const auto ask = [&](const std::vector<infernix::TokenId>& prompt, std::uint32_t outputs) {
         infernix::RequestOptions request          = greedy(true);

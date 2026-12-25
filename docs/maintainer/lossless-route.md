@@ -519,7 +519,12 @@ tool's arguments come in the order in which the next prompt shows them, and a st
 gets their grammar. On the Qwen4 family a thinking-budget message longer than the prefill chunk runs in several calls. Every
 other request keeps its bits. **Request invariance on the Qwen4 family's reproducible route, the same day:** a prompt no
 longer leaves the blocks of its shorter last call in the prefix cache, whose bits could reach another request's reply, and
-a round copies at most seven tokens, as a longer one's bits depend on its length, which follows from timing.
+a round copies at most seven tokens, as a longer one's bits depend on its length, which follows from timing. **Dynamic LoRA
+fixes, 2026-12-25 (reproducible route; IC-D165):** on the Qwen4 family a request that the gate leaves alone no longer
+decodes with the adapter's terms on the shared expert's `gate_proj` and `up_proj` (an adapter of the router or of the
+shared expert's score as well was right). On Mistral 5 Nano (IC-D166) `--lora`'s token embedding term stays in the decode
+rounds of a request that `--ablate`'s gate leaves alone. On Qwen3.8-27B with a loop adapter (IC-D168) the gate no longer takes
+a turn's score from a request that ran another `loop_passes`: a request's decision is that of its own depth.
 
 Attention's key ranges: a call with few CTAs (decode) splits each query's keys into ranges over more
 CTAs, a pass of partial maxima, a pass of partial int128 sums from the overall maximum, and a combine

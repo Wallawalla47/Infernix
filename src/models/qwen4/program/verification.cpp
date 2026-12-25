@@ -1,9 +1,19 @@
 // Speculative verification: ProgramImpl's members declared in program_impl.h.
 
+#include "models/qwen4/program/commit_wait_testing.h"
 #include "models/qwen4/program/program_impl.h"
 #include "core/pinned_upload.h"
 
 #include <array>
+#include <atomic>
+
+namespace infernix::models::qwen4::testing {
+
+static std::atomic<bool> fail_commit_wait{false};
+
+void fail_next_commit_wait() noexcept { fail_commit_wait.store(true); }
+
+} // namespace infernix::models::qwen4::testing
 
 namespace infernix::models::qwen4::detail {
 
@@ -246,10 +256,18 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     if (commit_early) {
         // The commit waits behind its gate (CommitGate); the host waits for the results only.
         results_ready_.record(s);
-        commit_graph(round).executable.launch(s);
         commit_gate_.pending = true;
-        device_.flush(); // submitted while the verification still runs
-        results_ready_.synchronize();
+        try {
+            commit_graph(round).executable.launch(s);
+            if (testing::fail_commit_wait.exchange(false)) { infernix::testing::arm_memory_exhausted_here(1); }
+            device_.flush(); // submitted while the verification still runs
+            results_ready_.synchronize();
+        } catch (...) {
+            // The Engine's recovery from a shortage first waits for the device (settle_after_memory_exhausted), which would wait for this gate until
+            // its bound: only this thread opens it.
+            abandon_commit_gate();
+            throw;
+        }
     } else {
         device_.synchronize();
     }

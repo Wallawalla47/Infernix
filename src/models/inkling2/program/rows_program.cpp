@@ -1,4 +1,5 @@
 #include "models/inkling2/program/program_impl.h"
+#include "models/inkling2/program/row_padding.h"
 
 namespace infernix::models::inkling2::detail {
 
@@ -335,26 +336,25 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
         if (K == 0) { return std::nullopt; }
         inkling2::testing::count_dealing(std::span<const std::int32_t>(own.data(), n), steps);
         // Each row's columns: its input and its drafts, and, where the rows' drafts fall short of n x K (a probe or the
-        // test's deal past a copy's length), padding to the round's n (K + 1) columns, at most a group of kDSparkBlock a
-        // row: the row's last token again, at positions past its drafts (written as a rejected draft's, never verified).
+        // test's deal past a copy's length), padding to the round's n (K + 1) columns, at most the positions a row's lane has
+        // reserved (round_positions; pad_rows): the row's last token again, at positions past its drafts (written as a
+        // rejected draft's, never verified).
         std::array<std::int32_t, kMaximumConcurrency> width{};
-        std::int32_t short_by = static_cast<std::int32_t>(n) * (K + 1);
+        std::array<bool, kMaximumConcurrency> rides{};
         for (std::size_t b = 0; b < n; ++b) {
             width[b] = own[b] + 1;
-            short_by -= width[b];
+            rides[b] = lanes_[index[order[b]]].penalties; // every column it has is sampled and counted
         }
-        for (std::size_t b = 0; b < n && short_by > 0; ++b) {
-            if (lanes_[index[order[b]]].penalties) { continue; } // a rider: every column it has is sampled and counted
-            const std::int32_t pad = std::min(short_by, ik::kDSparkBlock - width[b]);
-            for (std::int32_t i = own[b]; i < own[b] + pad; ++i) {
+        if (pad_rows({width.data(), n}, {rides.data(), n}, static_cast<std::int32_t>(n) * (K + 1), drafted ? ik::kDSparkBlock : 1 + steps) != 0) {
+            throw std::logic_error("Inkling 2: a round of several rows has more columns than drafts");
+        }
+        for (std::size_t b = 0; b < n; ++b) {
+            for (std::int32_t i = own[b]; i + 1 < width[b]; ++i) {
                 drafts[b][static_cast<std::size_t>(i)] =
                     i == 0 ? lanes_[index[order[b]]].tokens[lanes_[index[order[b]]].processed]
                            : drafts[b][static_cast<std::size_t>(i - 1)];
             }
-            width[b] += pad;
-            short_by -= pad;
         }
-        if (short_by != 0) { throw std::logic_error("Inkling 2: a round of several rows has more columns than drafts"); }
         // The verify call: each row's pending input and its drafts at F .. F + own (and padding), in lane order, n (K + 1)
         // columns.
         CallPlan call;

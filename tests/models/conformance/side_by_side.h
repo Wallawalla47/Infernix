@@ -22,8 +22,8 @@
 
 namespace infernix::test::conformance {
 
-// `timeout_ms`: a request waits for a neighbour's snapshot for a quarter of this, and for its lane for all of it. Nothing where the
-// second request got no lane in that time: a prompt call of offloaded experts may take longer.
+// `timeout_ms`: a request waits for a neighbour's snapshot for a quarter of this, and for its lane for all of it. Nothing where that shows
+// nothing about shared blocks: the second request got no lane in that time, or the first was done before the second began.
 inline std::optional<int> side_by_side_within(const FamilyRecord& family, const char* artifact, std::uint32_t timeout_ms) {
     EngineOptions options      = default_options(family, artifact);
     options.max_context        = 4096;
@@ -43,19 +43,18 @@ inline std::optional<int> side_by_side_within(const FamilyRecord& family, const 
     } catch (const std::exception& failure) { error = failure.what(); }
     if (error.find("expired while waiting for admission") != std::string::npos) { return std::nullopt; }
     const std::uint64_t doubled = engine.runtime_stats().hybrid_blocks_duplicate - before;
-    // At the longer wait the first request may be done before the second begins: then there is nothing to share.
-    const bool waited = timeout_ms > 200 && doubled == 0;
-    int failures      = check(doubled >= 8 || waited, "both computed the common beginning (" + std::to_string(doubled) + " blocks twice" +
-                                                          (waited ? ", the second waited for the first)" : ")"));
-    return failures + check(tokens + q.size() == 4096, "the longer request reaches its context limit (" + std::to_string(tokens) + " tokens" +
-                                                           (error.empty() ? "" : "; " + error) + ")");
+    const bool whole            = tokens + q.size() == 4096;
+    if (doubled < 8 && whole) { return std::nullopt; }
+    return check(doubled >= 8, "both computed the common beginning (" + std::to_string(doubled) + " blocks twice, at " + std::to_string(timeout_ms) + " ms)") +
+           check(whole, "the longer request reaches its context limit (" + std::to_string(tokens) + " tokens" + (error.empty() ? "" : "; " + error) + ")");
 }
 
 inline int side_by_side(const FamilyRecord& family, const char* artifact) {
-    for (const std::uint32_t timeout_ms : {200U, 2000U}) {
+    // The short waits first: Qwen4-35B-A3B computes the common beginning in about the 50 ms that a wait at 200 ms takes.
+    for (const std::uint32_t timeout_ms : {40U, 80U, 200U, 2000U}) {
         if (const std::optional<int> failures = side_by_side_within(family, artifact, timeout_ms)) { return *failures; }
     }
-    return check(false, "the second request got a lane beside the first");
+    return check(false, "the second request computed the common beginning beside the first");
 }
 
 inline int free_lane(const FamilyRecord& family, const char* artifact) {

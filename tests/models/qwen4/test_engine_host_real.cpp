@@ -140,8 +140,6 @@ void scale_lora_alpha(const std::filesystem::path& config, double factor) {
 void lora_alpha_case(const char* artifact, infernix::EngineHost& host, const Tokens& prompt, const char* adapter) {
     namespace fs = std::filesystem;
     const fs::path copy = fs::temp_directory_path() / "infernix_engine_host_lora";
-    fs::remove_all(copy);
-    fs::copy(adapter, copy, fs::copy_options::recursive);
     const auto greedy = [&](infernix::EngineOptions options, infernix::EngineHost* on, bool* reused) {
         const auto start = [&](infernix::Engine& engine) {
             if (reused != nullptr) { *reused = engine.load_summary().weights_reused; }
@@ -156,6 +154,8 @@ void lora_alpha_case(const char* artifact, infernix::EngineHost& host, const Tok
     };
     const fs::path forms[] = {copy, copy / "adapter_model.safetensors"};
     for (const fs::path& form : forms) {
+        fs::remove_all(copy); // each form starts from the adapter as it came
+        fs::copy(adapter, copy, fs::copy_options::recursive);
         const std::string name = form == copy ? "folder" : "weights-file";
         infernix::EngineOptions options = base_options(artifact);
         options.lora_path               = form;
@@ -168,14 +168,15 @@ void lora_alpha_case(const char* artifact, infernix::EngineHost& host, const Tok
         (void)greedy(options, &host, &reused);
         check(reused, "a file beside the " + name + " adapter's own leaves the kept model in use");
         fs::remove(unrelated);
-        scale_lora_alpha(copy / "adapter_config.json", 2.0);
+        // Four times: a rank-1 adapter at twice its alpha can leave 24 greedy tokens as they are.
+        scale_lora_alpha(copy / "adapter_config.json", 4.0);
         const Tokens edited = greedy(options, &host, &reused);
         check(!reused, "a changed lora_alpha (" + name + " form) does not take the kept model");
         host.release(); // the host keeps the edited start's model: a fresh Engine beside it would not fit
         const Tokens fresh = greedy(options, nullptr, nullptr);
         check(edited == fresh, "the " + name + " form's tokens after the alpha edit equal a fresh Engine's (" +
                                    first_difference(edited, fresh) + ")");
-        check(edited != first, "doubling lora_alpha changes the adapted tokens (the case discriminates)");
+        check(edited != first, "four times lora_alpha changes the adapted tokens (the case discriminates)");
     }
     fs::remove_all(copy);
 }

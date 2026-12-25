@@ -148,8 +148,10 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
     };
     if constexpr (run) {
         if (!call.embedded.data) {
-            const ops::LoraLaneMask lanes = call.cut_switch ? ops::LoraLaneMask{call.cut_switch, static_cast<const int*>(call.sparse.batch.table_rows.data),
-                                                                                call.sparse.batch.width} : ops::LoraLaneMask{};
+            // Only the gated adapter goes by lane: beside --ablate's gate, --lora's embedding term is every request's, as the layers' and the head's are.
+            const ops::LoraLaneMask lanes = trunk.dynamic_lora && call.cut_switch
+                ? ops::LoraLaneMask{call.cut_switch, static_cast<const int*>(call.sparse.batch.table_rows.data), call.sparse.batch.width}
+                : ops::LoraLaneMask{};
             embed_tokens(trunk, ids, update, work, stream, trunk.dynamic_lora && call.stock ? nullptr : &lanes, call.fault);
         }
         expand_streams(call.embedded.data ? call.embedded : update, streams, reads(0), stream, trunk.lossless);

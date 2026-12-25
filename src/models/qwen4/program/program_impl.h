@@ -1656,8 +1656,15 @@ private:
     // PRO or an Optane P5800X that is about a second and prefill ran at the same speed on both, while
     // one thread's ~213K reads/s left 5.9 s exposed and prefill 19 % slower (F7). Below 200K reads/s a
     // 100K-token prompt waits 5 s or more. It never changes placement; the table stays where the
-    // ledger put it.
-    void probe_ngram_volume() const noexcept;
+    // ledger put it. The rate decides which prompt calls read their rows behind the gate (rows_fit_gate).
+    void probe_ngram_volume() noexcept;
+
+    // Whether a prompt call of `width` tokens may read its n-gram rows behind the gate (run_rows_behind): on new
+    // text, at the probed rate, its reads take at most half of what the GPU waits (kRowGateTimeoutNs), or an eighth
+    // where the SSD tier's expert reads may share the drive. A call past the wait fails every running request, and
+    // a drive that is merely slow would do that on each long prompt; such a call reads its rows before the launch
+    // (the same bits). A table in RAM always fits.
+    [[nodiscard]] bool rows_fit_gate(std::int32_t width) const noexcept;
 
     // The io bytes a decode or verification round of `columns` columns reads: everything before
     // the n-gram rows (ids, positions, slots, table rows, logit columns) and its columns' rows.
@@ -2850,6 +2857,7 @@ private:
     const TextConfig& c_;
     ProgramOptions options_;
     NgramVolume volume_;
+    double ngram_reads_per_second_ = 0.0; // the start's probe (probe_ngram_volume); 0: none, or the table is in RAM
     NgramHash hash_;
     DeviceLayout plan_;
     // The one device block every allocate() call carves from (ProgramDevicePlan::block), and how much of it is carved;

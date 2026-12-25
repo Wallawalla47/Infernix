@@ -952,7 +952,8 @@ void test_stripe(const ExpertStore& base) {
             opened = true;
         } catch (const std::exception&) {}
         check(!opened, "stripe: a stripe replaced after its check is refused at open");
-        HostExpertTier again(with_stripe(base, read_expert_stripe(path), id), options());
+        const ExpertStore current = with_stripe(base, read_expert_stripe(path), id); // the tier keeps a reference
+        HostExpertTier again(current, options());
     }
     infernix::artifact::ArtifactId other = id;
     other[0] = std::byte{0x7F};

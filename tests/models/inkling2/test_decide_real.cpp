@@ -57,6 +57,7 @@ int main() {
         const std::string tokenizer_json = read_file(root / "tokenizer.json");
         const std::string config         = read_file(root / "tokenizer_config.json");
         const std::string generation     = read_file(root / "generation_config.json");
+        const std::string chat_template  = read_file(source / "tools" / "chat_templates" / "inkling2.jinja"); // the resources borrow it
         auto tokenizer = std::make_shared<const infernix::text::Tokenizer>(infernix::text::TokenizerResources{
             .tokenizer_json         = tokenizer_json,
             .tokenizer_config_json  = config,
@@ -65,7 +66,7 @@ int main() {
         const ink::FrontendResources resources{
             .tokenizer_json         = tokenizer_json,
             .tokenizer_config_json  = config,
-            .chat_template_jinja    = read_file(source / "tools" / "chat_templates" / "inkling2.jinja"),
+            .chat_template_jinja    = chat_template,
             .generation_config_json = generation,
             .tokenizer              = tokenizer};
         const ink::Frontend frontend(resources, {.max_context = 8192, .grammar_cache_bytes = 16ULL << 20});

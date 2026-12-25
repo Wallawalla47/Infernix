@@ -177,6 +177,42 @@ void run(const char* path, bool full) {
             check(rows(mixed.generate(mixed.prepare(user(true)), observe())) == rows(low), "Nano: a selected request alone and beside another");
             std::puts("PASS Nano both adapters: unselected and selected logits");
         }
+        // An adapter for every request beside a gated direction. Its token embedding reaches the requests that the gate leaves alone in their
+        // decode rounds too (IC-D166: the round masked it by the direction's lanes).
+        sw::TempDir embedded("nano_embedding");
+        tensors.clear();
+        writer("0.attention.wo", 1536);
+        auto embedding_b = sw::pattern(4 * 3072, 91);
+        for (auto& x : embedding_b) { x *= 0.02F; }
+        const std::string token_embedding = "base_model.model.model.language_model.embed_tokens";
+        tensors.push_back({token_embedding + ".lora_embedding_A", "F32", {4, 262144}, sw::pattern(4 * 262144, 90)});
+        tensors.push_back({token_embedding + ".lora_embedding_B", "F32", {3072, 4}, std::move(embedding_b)});
+        sw::write(embedded.path / "adapter_model.safetensors", tensors);
+        sw::write_json(embedded.path / "adapter_config.json", {{"peft_type", "LORA"}, {"r", 4}, {"lora_alpha", 4}, {"bias", "none"}});
+        auto beside      = o;
+        beside.lora_path = embedded.path;
+        History with_embedding, with_cut;
+        {
+            Engine fixed(beside);
+            with_embedding = rows(fixed.generate(fixed.prepare(user(false)), observe()));
+            for (std::size_t i = 0; i < with_embedding.size(); ++i) { check(with_embedding[i] != control[1][i], "Nano's adapted embedding did not change every row"); }
+        }
+        beside.ablate_sidecar_path = file;
+        {
+            Engine fixed(beside);
+            with_cut = rows(fixed.generate(fixed.prepare(user(true)), observe()));
+        }
+        beside.dynamic_ablation = true;
+        {
+            Engine mixed(beside);
+            auto a         = mixed.submit(mixed.prepare(user(true)), observe());
+            auto b         = mixed.submit(mixed.prepare(user(false)), observe());
+            const auto low = a.wait(), high = b.wait();
+            check(low.ablation_gate && low.ablation_gate->cut && high.ablation_gate && !high.ablation_gate->cut, "Nano: gated direction beside an adapter");
+            check(rows(high) == with_embedding, "Nano: an uncut lane differs from --lora alone");
+            check(rows(low) == with_cut, "Nano: a cut lane differs from the same direction for every request");
+            std::puts("PASS Nano adapter beside a gated direction: cut and uncut logits");
+        }
     }
     o.ablate_sidecar_path = bad;
     bool refused = false;

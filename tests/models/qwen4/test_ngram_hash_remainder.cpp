@@ -64,7 +64,8 @@ int main() {
         for (std::uint32_t layer = 0; layer < 4; ++layer) {
             NgramConfig c{.vocab_size = 248320, .eos_token_id = 151645, .ngram_size = 3, .heads_per_ngram = 8,
                           .ngram_vocab_size_base = 20'000'000, .make_ngram_vocab_size_divisible_by = 128, .seed = 1234};
-            for (const auto p : NgramHash(c, layer).sizes()) { primes.push_back(p); }
+            const NgramHash hash(c, layer); // sizes() refers into it
+            for (const auto p : hash.sizes()) { primes.push_back(p); }
         }
         for (const std::uint64_t d : primes) {
             const std::uint64_t m = d == 2 ? 0 : max / d;

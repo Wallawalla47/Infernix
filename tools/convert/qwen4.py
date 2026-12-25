@@ -64,6 +64,15 @@ def is_qwen4_artifact(config: Mapping) -> bool:
 def official_qwen4(config: Mapping) -> bool:
     """A converted text config of Qwen4's official MoE (its vision and MTP records take the same family name)."""
     return config.get("architectures") == ["Qwen4MoeForCausalLM"]
+
+
+def video_processor_class(config: Mapping) -> str:
+    """The processor_class a converted text config's checkpoint names in video_preprocessor_config.json. The frontend
+    selects the video wrapper from it: Qwen4's own processor keeps the template's vision pair around a video's frames,
+    Qwen3.8-Flash-Next's (the Qwen3-VL one) replaces it."""
+    return "Qwen4VLProcessor" if official_qwen4(config) else "Qwen3VLProcessor"
+
+
 # Qwen4's official layout keeps the Hugging Face tokenizer files under tokenizer-compat/ (its chat encoding protocol
 # is encoding_qwen4.py, which the frontend implements); these roles default to that folder when the root lacks them.
 QWEN4_COMPAT_RESOURCES = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
@@ -794,7 +803,7 @@ def build_model(
         base.root,
         vocab_size=config["vocab_size"],
         vision_config=records["vision"]["config"] if "vision" in selected else None,
-        video_processor_class="Qwen4VLProcessor",
+        video_processor_class=video_processor_class(config),
         overrides=qwen4_resource_overrides(base.root, resource_overrides),
     )
     for component, resource_refs in refs.items():

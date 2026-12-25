@@ -259,6 +259,9 @@ infernix_add_real_case(infernix_qwen4_memory_exhausted_real_test
 # The same steps for a workspace overflow (GitHub #115): an injected ArenaExhausted at a sweep of DeviceArena
 # allocation counts fails the requests in flight with the internal error and the Engine keeps serving.
 infernix_add_real_case(infernix_qwen4_workspace_overflow_real_test FAMILY qwen4 MEMBER memory_exhausted ARGS workspace SOLO)
+# A shortage while a DFlash2 round's results are awaited, its commit graph behind its gate (INFERNIX_QWEN4_DFLASH2): the
+# Engine recovers at once, not at the gate's bound of 120 s.
+infernix_add_real_case(infernix_qwen4_commit_wait_real_test FAMILY qwen4 MEMBER memory_exhausted ARGS commit_wait SOLO)
 
 # The Vision encode window's placement and visual columns (host only).
 infernix_add_test(infernix_qwen4_vision_window_test CPU

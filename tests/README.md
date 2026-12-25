@@ -133,7 +133,8 @@ own down pass adds the down terms, it must give the separate step's bits.
 On a real Qwen4-35B-A3B, `infernix_qwen4_real_cases lora mixture` runs an adapter of every layer's experts, the router, the
 per-layer embeddings, the head and the embedding: a zero one keeps the outcome, eight prompts together give each one's
 alone, drafting gives plain decoding's, and the decode path's effect follows the prefill path's. `lora pair` runs `--lora`
-beside `--dynamic-lora`, each adapting what the other leaves alone, with selected and other requests together.
+beside `--dynamic-lora`, each adapting what the other leaves alone, with selected and other requests together. `lora kinds`
+gates one kind of module at a time: a request that the gate leaves alone gives the outcome without an adapter.
 
 The `lora` family covers `--lora` ([LoRA adapters](../docs/lora.md)). `infernix_lora_mma_position_test`
 checks the hardware assumption the canonical term rests on: a BF16 tensor-core MMA element's result does not depend
@@ -448,7 +449,9 @@ artifacts of Qwen4-35B-A3B, whose experts all stay in VRAM.
 On Windows `infernix_qwen4_expert_fault_real_test` also runs plain decode with the n-gram table on
 the volume. It delays publication of one round's rows by 155 ms to check the warning, then by 900 ms
 on a different request to check the GPU timeout. The next request must reuse no prefix and return
-the cold baseline's token IDs on the same Engine.
+the cold baseline's token IDs on the same Engine. It then holds back a gated prompt call's rows by
+900 ms: the call fails, and with an assumed drive of 20,000 reads per second the same delay is never
+taken, because the call reads its rows before the launch, and the token IDs are those of the gated call.
 
 `infernix_qwen4_vision_lend_real_test` (an artifact with the vision tower) uses a test hook that limits the
 expert frames a Vision window may be lent (the image request waits or is refused alone with

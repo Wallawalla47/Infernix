@@ -214,3 +214,9 @@ infernix_add_test(infernix_inkling2_constraints_schema_test CPU
 infernix_add_test(infernix_inkling2_draft_buckets_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_draft_buckets.cpp"
   LIBRARIES infernix_model_loading)
+
+# The padding of a round of several rows, over every deal of n-gram copies without a drafter: within each lane's reserved
+# KV positions (IC-D160; host only).
+infernix_add_test(infernix_inkling2_row_padding_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_row_padding.cpp"
+  LIBRARIES infernix_model_loading)

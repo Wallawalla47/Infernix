@@ -670,6 +670,11 @@ Windows or 120 s elsewhere. The host still waits for the read to return. A GPU t
 The Engine can serve subsequent requests. If this recurs, try `--ngram-residency ram` when the table
 fits alongside the experts. A CUDA error after a driver reset alone cannot identify a slow read.
 
+A long prompt on a drive that is merely slow should not lead there: a prompt call whose reads would take
+more than half of that wait at the rate probed at startup (an eighth with part of the experts on the SSD)
+reads its rows before the GPU starts it. On Windows that is a 16,384-token call below about 655,000 reads per second
+and a 4,096-token call below about 164,000. Such a prompt runs a little slower; its output is the same.
+
 ## N-gram table in RAM
 
 `--ngram-residency auto|ram|volume` chooses where the PLE n-gram table lives:
@@ -703,7 +708,8 @@ speed. Below 200,000 reads per second, where a 100K-token prompt spends 5 s or m
 line becomes a warning with that estimate; `--ngram-residency ram` (when the experts fit beside the
 table) or a faster drive fixes it. Reads one at a time measure the drive's latency, which the engine
 never waits on alone: they put a 990 PRO at 12,000-17,000 a second, which is why earlier builds warned
-about healthy drives. The probe only reports; it never changes where the table lives.
+about healthy drives. The probe never changes where the table lives; its rate also decides which prompt
+calls read their rows while the GPU already runs ([diagnosing slow n-gram reads](#diagnosing-slow-n-gram-reads)).
 
 ## N-gram table formats
 

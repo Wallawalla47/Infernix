@@ -6,9 +6,21 @@
 namespace infernix::models::qwen4::testing {
 
 static std::atomic<std::chrono::milliseconds::rep> publication_delay_ms{0};
+static std::atomic<std::chrono::milliseconds::rep> prompt_rows_delay_ms{0};
+static std::atomic<double> assumed_read_rate{0.0};
 
 void delay_next_ngram_publication(std::chrono::milliseconds delay) noexcept {
     publication_delay_ms.store(delay.count(), std::memory_order_relaxed);
+}
+
+void delay_next_gated_prompt_rows(std::chrono::milliseconds delay) noexcept {
+    prompt_rows_delay_ms.store(delay.count(), std::memory_order_relaxed);
+}
+
+bool gated_prompt_rows_delay_armed() noexcept { return prompt_rows_delay_ms.load(std::memory_order_relaxed) > 0; }
+
+void assume_ngram_read_rate(double reads_per_second) noexcept {
+    assumed_read_rate.store(reads_per_second, std::memory_order_relaxed);
 }
 
 } // namespace infernix::models::qwen4::testing
@@ -88,6 +100,14 @@ bool ProgramImpl::gather_beside(const std::vector<std::int32_t>& history, std::i
     return true;
 }
 
+bool ProgramImpl::rows_fit_gate(std::int32_t width) const noexcept {
+    if (volume_.resident()) { return true; }
+    const double assumed = testing::assumed_read_rate.load(std::memory_order_relaxed);
+    const double rate    = assumed > 0.0 ? assumed : ngram_reads_per_second_;
+    const double limit   = static_cast<double>(execution::kRowGateTimeoutNs) * 1e-9 / (tier_ ? 8.0 : 2.0);
+    return NgramVolume::prompt_read_seconds(static_cast<double>(width), rate) <= limit;
+}
+
 void ProgramImpl::run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t width, std::int32_t logit_columns,
                          const execution::MtpChunk* chunk, const execution::VisionInput* vision, bool streamed, std::byte* rows,
                          CudaCompletionEvent* done) {
@@ -103,6 +123,9 @@ void ProgramImpl::run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t w
                                                static_cast<std::uint64_t>(width));
             ngram_window(lane.history, begin, width);
             read_ngram_to(lane, width, rows);
+            if (testing::gated_prompt_rows_delay_armed()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(testing::prompt_rows_delay_ms.exchange(0)));
+            }
         } catch (...) {
             failed = std::current_exception();
             std::memset(rows, 0, io_prefix(width) - io_layout_.ngram);

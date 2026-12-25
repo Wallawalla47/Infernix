@@ -1880,6 +1880,9 @@ private:
     // The sample behind a decode or verify call whose head ran whole (`screened`: through the screen for every row): a row that draws over the
     // screen beside rows of its own kind does so here too, so what the other rows ask for changes none of its tokens.
     void sample_behind(bool screened, std::size_t rows, std::span<const std::int32_t> logit_rows) {
+        // Which adapter the head's helpers go by follows run_forward's last eager call or capture. This round may have replayed a graph since: a
+        // selected lane's logits then hold the gated adapter's head, which a screen of the stock one would write over.
+        if (gate_ != nullptr) { forward_.set_cut_call(call_cut_); }
         for (std::size_t row = 0; row < rows && o_.screened_lm_head && !screened;) {
             std::size_t end = row;
             while (end < rows && row_screened_[end] && logit_rows[end] == logit_rows[row] + static_cast<std::int32_t>(end - row)) { ++end; }

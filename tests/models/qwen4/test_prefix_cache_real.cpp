@@ -386,6 +386,7 @@ int run_persistence(const char* artifact, const char* ngram) {
     const std::string context        = user_context();
     const std::vector<infernix::ChatMessage> turn1{system, message(infernix::ChatRole::User, context + "Which shelf takes colour 2?")};
     int failures = 0;
+    const bool resident = infernix::test::resident_experts(options()); // planned before an Engine holds the VRAM
     std::vector<infernix::ChatMessage> turn2 = turn1;
     infernix::GenerationResult before;
     std::filesystem::file_time_type periodic_write{};
@@ -451,7 +452,6 @@ int run_persistence(const char* artifact, const char* ngram) {
         // Turn 2 again: Engine 1 left a snapshot at its own generation opener, so the restarted
         // Engine resumes there and repeats Engine 1's computation of turn 2. With resident experts turn 2, whose client
         // sent reply 1 back, left none (run_echo_turns): it resumes where it did in Engine 1, at that reply's end.
-        const bool resident = infernix::test::resident_experts(options());
         const infernix::GenerationResult after = chat_on(engine, turn2, 32);
         failures += check(resident ? before.reused_prompt_tokens > 0 && after.reused_prompt_tokens == before.reused_prompt_tokens
                                    : after.reused_prompt_tokens + 16U >= before.prompt.prompt_tokens,
@@ -1393,6 +1393,12 @@ INFERNIX_REAL_TEST(prefix_cache) {
     try {
         int failures = 0;
         if (growth) { failures += run_capture_growth(artifact, ngram); }
+        // Written for Qwen4-35B-A3B's sizes. On Qwen3.8-Flash-Next more than eight tokens follow the marker, which is no CPU-served
+        // call, so a turn's end is not cut off for a snapshot (plan_calls), and few of its images fit the full Host tier.
+        if (echo && infernix::Engine::plan(base_options(artifact, ngram)).architecture != "Qwen4MoeForCausalLM") {
+            std::printf("== a chat's turns with the API's marker: left out, they are Qwen4-35B-A3B's\n");
+            echo = false;
+        }
         if (echo) { failures += run_echo_turns(artifact, ngram, false) + run_echo_turns(artifact, ngram, true) + run_echo_full_tier(artifact, ngram); }
         if (small_tier) { failures += run_small_host_tier(artifact, ngram); }
         if (ssd) { failures += run_ssd_tier(artifact, ngram); }

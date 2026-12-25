@@ -60,7 +60,7 @@ std::vector<ablate::GateTurn> ProgramImpl::gate_turns(const PreparedPromptData& 
     for (const ablate::UserTurnEnd& turn :
          ablate::user_turn_ends(std::span<const TokenId>(prompt.token_ids), gate_tokens_, media,
                                 [](std::uint64_t cumulative, std::uint64_t key) { return accumulate_vision(cumulative, key); })) {
-        out.push_back({turn.position, turn.key});
+        out.push_back({turn.position, prompt_loop_key(prompt, turn.key)}); // the probe reads the request's own depth (loop_passes)
     }
     return out;
 }

@@ -868,17 +868,19 @@ const LoraSite* Forward::lora_site_of(std::span<const LowRankTarget> targets) {
     return site;
 }
 
+ops::LoraShrinkWeight Forward::lora_call_weight(const LoraSite& site) const {
+    auto weight = site.a;
+    if (parameters_.model.options().dynamic_lora && cut_call_ == CutCall::Switched) { weight.lanes = lora_lanes_; }
+    return weight;
+}
+
 template <class A>
 Tensor Forward::lora_shrink_site(A& a, const Tensor& x, const LoraSite& site, cudaStream_t s) {
     // U over the call's every column: lora_shrink's bits for a column do not depend on the call's width or the column's
     // place in it (no slices).
     Tensor u = a.alloc(DType::BF16, {site.a.rows, x.ne[1]});
     if constexpr (kRuns<A>) {
-        auto weight = site.a;
-        if (parameters_.model.options().dynamic_lora && cut_call_ == CutCall::Switched) {
-            weight.lanes = lora_lanes_;
-        }
-        ops::lora_shrink(x, weight, u, s);
+        ops::lora_shrink(x, lora_call_weight(site), u, s);
     } else {
         (void)s;
     }
@@ -3184,7 +3186,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     // Each call of the dense shared expert as that call alone runs it: every gate/up projection, then every down.
     const auto run_shared = [&](cudaStream_t stream) {
         if (lora_sx_in_shared) {
-            if constexpr (kRuns<A>) { ops::lora_shrink(sx, lora_sx_site->a, lora_sx_u, stream); }
+            if constexpr (kRuns<A>) { ops::lora_shrink(sx, lora_call_weight(*lora_sx_site), lora_sx_u, stream); }
         }
         if (shared_encoded) {
             for (const auto [from, n] : shared_chunks) {

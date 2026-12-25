@@ -281,8 +281,10 @@ execution state; the blocks and snapshots the lane already published stay in the
 
 The resume binds like an admission, from the deepest cached state on the request's committed
 history (often its own prefix), then recomputes to the pause frontier and resumes the original phase.
-Replay splits prefill at every split the ledger recorded, so its GDN decomposition and therefore its
-state match the original execution exactly. A pause also publishes the lane's state at its frontier
+Replay splits prefill at every split the ledger recorded, so its GDN decomposition matches the original
+execution. The reply's tokens are computed as a prompt: where a prompt's kernels round differently from
+decode's (the 27B's official NVFP4 file, 2026-12-25), the state is that of the same tokens as a prompt,
+not bit for bit the paused one, which is why the exact route leaves the `preemption` fast path out. A pause also publishes the lane's state at its frontier
 to the cache (both families; on Qwen3.5 since 2026-11-14), so its resume normally finds a snapshot at
 the paused frontier itself and continues without recomputation (counted as a snapshot restore). That
 capture is the paused request's resume point, not a cache tap: it is taken however close the frontier

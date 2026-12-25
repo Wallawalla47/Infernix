@@ -2255,6 +2255,14 @@ the host finishes the read. This neither cancels I/O nor guarantees that WDDM ca
 The reset in #125 followed a stall of unknown origin. The Windows `expert_fault` Engine test delays
 one plain decode publication by 900 ms and checks the timeout, prefix eviction and next cold result.
 
+A gated prompt call can need the whole bound for its ordinary reads: about ten blocks a token, 163,840
+for 16,384 tokens, which a drive below 328K reads/s does not read in 500 ms. So `rows_fit_gate` gates
+a prompt call only where those reads take at most half of the bound at the start's probed rate (an
+eighth with an SSD tier, whose expert reads may share the drive); another call reads its rows before
+the launch, with the same bits. At the bound of 500 ms a 16,384-token call is gated from 655K reads/s
+and a 4,096-token call from 164K; at 120 s, from 2.7K and 0.7K. The same Engine test holds back a gated
+prompt call, then repeats it as on a drive of 20,000 reads/s.
+
 ### 12.4 Exposure and its acceptance
 
 - **Inputs.** ~4.3-4.8 µs per random 4 KiB read, one issuer (measured, §19.2); QD-1 latency

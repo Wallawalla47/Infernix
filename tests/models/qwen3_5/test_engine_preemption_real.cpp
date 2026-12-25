@@ -843,9 +843,9 @@ void exercise(const std::filesystem::path& artifact, infernix::SpeculativeBacken
 // pressure); the cancelled cohort settles with no membership or physical state left.
 constexpr std::uint32_t kFairnessCapacity = 2048;
 
-// The tokens a request gives after it was paused and replayed from its ledger. On the exact route a Replay takes the
-// original run's calls again (resource-scheduling-and-context-cache.md section 5.3), so both requests equal their runs
-// alone, token for token, whichever was paused. The prompts are text: a constant prompt's reply survives a wrong state.
+// The tokens a request gives after it was paused and replayed from its ledger: those of its run alone, or, where a prompt's
+// kernels round differently from decode's, those its committed tokens give as a prompt (resource-scheduling-and-context-cache.md
+// section 5.3). The prompts are text: a constant prompt's reply survives a wrong state.
 void replay_tokens(const std::filesystem::path& artifact, infernix::SpeculativeBackend selected) {
     infernix::EngineOptions options = engine_options(artifact, selected);
     options.fast_paths              = false; // with the preemption candidate of engine_options
@@ -876,7 +876,20 @@ void replay_tokens(const std::filesystem::path& artifact, infernix::SpeculativeB
         replays += together[i].scheduling.replay_restores;
         std::cout << "replay-tokens: request " << i << " paused " << together[i].scheduling.preemptions << " times, replayed "
                   << together[i].scheduling.replayed_tokens << " tokens, equals its run alone for " << at << " of " << alone[i].size() << '\n';
-        require(got == alone[i], "a request replayed after its pause differs from its run alone");
+        if (got == alone[i]) { continue; }
+        // On some artifacts the kernels of a prompt round differently from decode's (the 27B's official NVFP4 file), and a Replay
+        // computes the reply's tokens as a prompt: the reason why the exact route leaves the preemption fast path out. The state is
+        // then that of the same tokens given as a prompt, and with it every later token.
+        const std::size_t kept = together[i].scheduling.replayed_tokens - kPromptTokens;
+        require(together[i].scheduling.preemptions == 1 && kept < got.size() && static_cast<std::size_t>(at) >= kept,
+                "a request replayed after its pause lost tokens it had committed");
+        std::vector<infernix::TokenId> ids = prompts[i];
+        ids.insert(ids.end(), got.begin(), got.begin() + static_cast<std::ptrdiff_t>(kept));
+        const auto cold = engine.generate(engine.prepare_tokens(ids), request(static_cast<std::uint32_t>(got.size() - kept))).generated_token_ids;
+        std::cout << "replay-tokens: request " << i << " goes on as its first " << ids.size() << " tokens do as a prompt: "
+                  << (std::equal(cold.begin(), cold.end(), got.begin() + static_cast<std::ptrdiff_t>(kept), got.end()) ? "yes" : "no") << '\n';
+        require(std::equal(cold.begin(), cold.end(), got.begin() + static_cast<std::ptrdiff_t>(kept), got.end()),
+                "a request replayed after its pause differs from its run alone and from its tokens as a prompt");
     }
     require(replays > 0, "no request was paused and replayed: the case tests nothing");
 }

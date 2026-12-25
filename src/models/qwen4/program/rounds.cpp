@@ -56,11 +56,14 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
     // the gate into gate_rows_host_, so the GPU embeds and runs the layers before ple.layer meanwhile: it otherwise
     // waited for the whole read (Qwen4-35B-A3B, 4,096-token calls from an n-gram volume: 2.7-6.8 ms before the
     // first kernel, nsys 2026-12-06). A later call's rows are read while the call before it runs.
-    const bool rows_gated = !expert_stream_ && io_prefix(width) > io_layout_.ngram &&
+    // Either only where the drive reads the call's rows well within the GPU's bounded wait (rows_fit_gate).
+    const bool rows_fit   = rows_fit_gate(width);
+    const bool rows_gated = rows_fit && !expert_stream_ && io_prefix(width) > io_layout_.ngram &&
                             gate_rows_host_.size() >= io_prefix(width) - io_layout_.ngram &&
                             width >= kStreamMinColumns && !walk_.active && prompt_call_done_.ready() &&
                             gate_rows_done_.ready();
-    const bool rows_behind = (expert_stream_ && width >= stream_min_columns() && !walk_.active) || rows_gated;
+    const bool rows_behind =
+        (rows_fit && expert_stream_ && width >= stream_min_columns() && !walk_.active) || rows_gated;
     // Before the host reads the call's n-gram rows, so the gather has that time beside the running call too.
     const bool gathered = !rows_behind && gather_beside(lane.history, begin, width);
     {

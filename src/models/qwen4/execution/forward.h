@@ -676,6 +676,9 @@ private:
     void lora_terms(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s);
     // The --lora site of the targets' fast-route modules (LowRankUpdate::site), or null where none is one.
     [[nodiscard]] static const LoraSite* lora_site_of(std::span<const LowRankTarget> targets);
+    // The site's A as the current call reads it: every ops::lora_shrink of a call takes it from here. A call that may
+    // hold selected and unselected lanes (--dynamic-lora, CutCall::Switched) masks the gated ranks of the unselected ones.
+    [[nodiscard]] ops::LoraShrinkWeight lora_call_weight(const LoraSite& site) const;
     // A --lora site's U = A x (ops::lora_shrink over all of x's columns, BF16 [site rows, T]) in `a`'s current scope.
     template <class A>
     Tensor lora_shrink_site(A& a, const Tensor& x, const LoraSite& site, cudaStream_t s);

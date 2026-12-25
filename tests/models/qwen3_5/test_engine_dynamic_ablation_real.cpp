@@ -644,6 +644,17 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
                 chosen = run(engine, conversation(false), kPairDecode);
             }
             check(left.readout != plain["conv on"].readout, at + "positive control: the always-on adapter changes first-token scores");
+            // A request names its own depth, and the gate reads the row of that depth: its score alone, before the Engine below has seen the messages.
+            const auto shallow = [] {
+                infernix::PromptInput input = single(true);
+                input.options.loop_passes   = 1;
+                return input;
+            };
+            Outcome own;
+            if (!loop.empty()) {
+                infernix::Engine engine(start(1, always_on.own, true), infernix::test::engine_host());
+                own = run(engine, shallow());
+            }
             infernix::Engine engine(start(2, always_on.own, true), infernix::test::engine_host());
             const Pair pair = run_pair(engine);
             check(pair.shared > 0 && pair.off.gate && pair.off.gate->cut && pair.on.gate && !pair.on.gate->cut, at + "a selected and an unselected request share decode rounds");
@@ -651,6 +662,11 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             if (const char* named = std::getenv("INFERNIX_DYNAMIC_LORA"); named == nullptr || *named == 0) {
                 check(same(pair.off, chosen), at + "a selected request has the bits of both adapters written as one");
             }
+            if (loop.empty()) { continue; }
+            // The same messages at the full depth first: their score is no other depth's (IC-D168: the table held one for all depths, the first read).
+            const Outcome deep = run(engine, single(true)), after = run(engine, shallow());
+            check(own.gate && deep.gate && after.gate && own.gate->score != deep.gate->score, at + "positive control: the depth changes the gate's score");
+            check(own.gate && after.gate && after.gate->score == own.gate->score, at + "a request is judged by the score of its own depth");
         }
 
         Outcome stock_single;
