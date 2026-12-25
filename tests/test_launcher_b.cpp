@@ -606,6 +606,54 @@ void test_download_resume_and_commit() {
         downloads.shutdown();
     }
 
+#ifdef _WIN32
+    // IC-D203, IC-D248: a file another program holds for a moment cannot be read, which says nothing of its bytes. It is
+    // kept, the job says so, and once it can be read a resume checks it and goes on. The holder here shares deletion and
+    // nothing else, so that what would delete the file can.
+    {
+        const std::string text = "12345678";
+        struct Case {
+            const char* name;
+            const char* state;
+            bool replace;
+            const char* held;
+        };
+        for (const Case& one : {Case{"staged", "staged", true, "a.bin.part"}, Case{"finished-update", "done", true, "a.bin"},
+                                Case{"present", "queued", false, "a.bin"}}) {
+            const fs::path target = dir / (std::string("unreadable-") + one.name);
+            write_text(target / one.held, text);
+            if (std::string(one.name) == "finished-update") { // so that a job that fetched it again needs no transfer
+                write_text(target / "a.bin.part", text);
+                write_text(target / "a.bin.part.json",
+                           Json{{"size", 8}, {"chunk", 64ull << 20}, {"revision", "main"}, {"done", Json::array({0})}}.dump());
+            }
+            Downloads::Hooks hooks;
+            hooks.load_state = [&] {
+                return Json::array({job_json("job", target,
+                                             Json::array({Json{{"path", "a.bin"}, {"bytes", 8}, {"done", 8}, {"state", one.state},
+                                                               {"sha256", sha256_hex(text)}}}),
+                                             one.replace)});
+            };
+            Downloads downloads(hooks);
+            const HANDLE held = CreateFileW((target / one.held).wstring().c_str(), GENERIC_READ, FILE_SHARE_DELETE, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(held != INVALID_HANDLE_VALUE, "IC-D203: the test could not hold a file");
+            downloads.resume("job");
+            const bool failed = wait_state(downloads, "job", "failed");
+            CloseHandle(held);
+            check(failed, "IC-D248: a job whose file cannot be read does not stop");
+            const std::string error = downloads.list().at(0).value("error", Json("")).dump();
+            check(error.find("cannot read") != std::string::npos,
+                  (std::string("IC-D248: an unreadable file is not reported as one: ") + one.name + " " + error).c_str());
+            check(slurp(target / one.held) == text, (std::string("IC-D203: an unreadable file is deleted: ") + one.name).c_str());
+            downloads.resume("job");
+            check(wait_state(downloads, "job", "done") && slurp(target / "a.bin") == text,
+                  (std::string("IC-D203: the resumed job does not finish: ") + one.name).c_str());
+            downloads.shutdown();
+        }
+    }
+#endif
+
     // A pause during that check stops the job; resumed, it checks again and finishes.
     {
         const fs::path target = dir / "recheck-pause";
