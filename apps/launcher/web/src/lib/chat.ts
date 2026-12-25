@@ -9,7 +9,8 @@ import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
 import { ApiFailure, api, errorMessage } from "./api";
-import type { Chat, ChatMessage, ChatOptions, ChatStats, ChatSummary, InstanceInfo, Library } from "./api-types";
+import type { Chat, ChatMessage, ChatOptions, ChatStats, ChatSummary, InstanceInfo, Library, Settings } from "./api-types";
+import { composerDrafts, imageReads } from "./composer-drafts";
 import { getLive } from "./events";
 import { allConfigs, findConfig } from "./library";
 import { readStorage, writeStorage } from "./utils";
@@ -30,7 +31,7 @@ const SAVE_DELAY_MS = 800;
 /** The model and options a new chat starts with: those of the last chat used. */
 const DEFAULTS_KEY = "infernix.chat.defaults";
 
-const DEFAULT_OPTIONS: ChatOptions = { temperature: null, max_tokens: null, thinking: true };
+const DEFAULT_OPTIONS: ChatOptions = { temperature: null, max_tokens: null, thinking: null };
 
 function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -469,11 +470,15 @@ export function autoTitle(text: string, images: number): string {
   return `${(space > TITLE_CHARS / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
-/** How the page names a configuration: its model id, or "Loaded model". */
-export function modelName(library: Library | null | undefined, configId: string | null): string {
+/** How the page names a configuration: its model id. Where no configuration has this id (an attached server's model,
+ * one deleted since), the model id the server answered as, when known; else "Loaded model" for no configuration. */
+export function modelName(library: Library | null | undefined, configId: string | null, answeredAs?: string | null): string {
+  if (configId !== null) {
+    const found = findConfig(library, configId);
+    if (found) return found.config.alias;
+  }
+  if (answeredAs) return answeredAs;
   if (configId === null) return "Loaded model";
-  const found = findConfig(library, configId);
-  if (found) return found.config.alias;
   return library ? "Unavailable model" : configId;
 }
 
@@ -542,7 +547,8 @@ function normalizeOptions(raw: unknown): ChatOptions {
   return {
     temperature: num(value.temperature),
     max_tokens: num(value.max_tokens),
-    thinking: typeof value.thinking === "boolean" ? value.thinking : DEFAULT_OPTIONS.thinking,
+    // A chat stored by an earlier launcher held true or false: true was every chat's start, chosen or not.
+    thinking: value.thinking === "on" || value.thinking === "off" ? value.thinking : value.thinking === false ? "off" : null,
   };
 }
 
@@ -559,6 +565,7 @@ function normalizeMessage(raw: unknown): ChatMessage | null {
     reasoning: typeof value.reasoning === "string" && value.reasoning.length > 0 ? value.reasoning : null,
     stats: typeof value.stats === "object" && value.stats !== null ? (value.stats as ChatStats) : null,
     model: typeof value.model === "string" && value.model.length > 0 ? value.model : null,
+    ...(typeof value.answered_as === "string" && value.answered_as.length > 0 ? { answered_as: value.answered_as } : {}),
     error: typeof value.error === "string" && value.error.length > 0 ? value.error : null,
     finish_reason: typeof value.finish_reason === "string" && value.finish_reason.length > 0 ? value.finish_reason : null,
     t: num(value.t) ?? 0,
@@ -648,10 +655,22 @@ export function createDraft(from?: ChatDefaults | null): string {
   return chat.id;
 }
 
-/** Drops a new chat nothing was sent in (the page moved to another). */
+const unsent = (entry: ChatEntry): boolean => !entry.saved && entry.chat.messages.length === 0 && entry.reply === null;
+
+/** Whether a new chat holds something of the user's: typed or attached and not sent, or a setting they changed. */
+function holdsInput(id: string): boolean {
+  return composerDrafts.has(id) || imageReads.has(id) || editGeneration.has(id);
+}
+
+/** Drops a new chat nothing was sent in or typed into (the page moved to another). */
 export function discardDraft(id: string): void {
   const entry = store.entries[id];
-  if (entry && !entry.saved && entry.chat.messages.length === 0 && entry.reply === null) dropEntry(id);
+  if (entry && unsent(entry) && !holdsInput(id)) dropEntry(id);
+}
+
+/** A new chat left with something in it, for New chat and the chat list to return to; null when there is none. */
+export function keptDraft(): string | null {
+  return Object.values(store.entries).find((entry) => unsent(entry) && holdsInput(entry.chat.id))?.chat.id ?? null;
 }
 
 /** The chat the page showed last (this visit). */
@@ -914,6 +933,13 @@ export function renameChat(qc: QueryClient, id: string, title: string): Promise<
   return run;
 }
 
+/** A renamed chat keeps its name when an edited message gets no reply and the chat goes back to what it was. */
+function retitleSuperseded(id: string, title: string): void {
+  patchEntry(id, (entry) =>
+    entry.reply?.superseded ? { ...entry, reply: { ...entry.reply, superseded: { ...entry.reply.superseded, title } } } : entry,
+  );
+}
+
 async function renameNow(qc: QueryClient, id: string, title: string): Promise<void> {
   const text = title.replace(/\s+/g, " ").trim();
   if (text.length === 0) return;
@@ -926,6 +952,7 @@ async function renameNow(qc: QueryClient, id: string, title: string): Promise<vo
   if (entry.chat.title === text) return;
   if (!entry.saved) {
     // Nothing of it is stored yet: an ordinary save carries the title.
+    retitleSuperseded(id, text);
     updateChat(qc, id, (chat) => ({ ...chat, title: text }), "now");
     return;
   }
@@ -940,6 +967,7 @@ async function renameNow(qc: QueryClient, id: string, title: string): Promise<vo
     const current = store.entries[id];
     if (!current) return;
     const inStep = summary.revision === current.chat.revision + 1;
+    retitleSuperseded(id, text);
     patchEntry(id, (held) => ({
       ...held,
       chat: {
@@ -1098,13 +1126,14 @@ export function regenerate(qc: QueryClient, id: string): void {
   startReply(qc, { ...entry.chat, messages }, previous);
 }
 
-/** Replaces a user message's text, drops everything after it and asks again. */
-export function editAndResend(qc: QueryClient, id: string, messageId: string, text: string): void {
+/** Replaces a user message's text, drops everything after it and asks again; false when it was not taken (a reply is
+ * running): the caller keeps the text. */
+export function editAndResend(qc: QueryClient, id: string, messageId: string, text: string): boolean {
   const entry = store.entries[id];
-  if (!entry || entry.reply) return;
+  if (!entry || entry.reply) return false;
   const { chat } = entry;
   const index = chat.messages.findIndex((message) => message.id === messageId && message.role === "user");
-  if (index < 0) return;
+  if (index < 0) return false;
   const old = chat.messages[index];
   const firstUser = chat.messages.find((message) => message.role === "user");
   const title =
@@ -1119,6 +1148,7 @@ export function editAndResend(qc: QueryClient, id: string, messageId: string, te
     chat.messages.slice(index + 1),
     { message: old, title: chat.title },
   );
+  return true;
 }
 
 type RequestContent = string | ({ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } })[];
@@ -1145,14 +1175,27 @@ function requestMessages(systemPrompt: string, history: readonly ChatMessage[]):
   return messages;
 }
 
-function requestBody(chat: Chat, history: readonly ChatMessage[], model: string | null): Record<string, unknown> {
+/** The thinking choice as the request carries it: nothing for the default. `alwaysThinks`: Mistral 5, which has no
+ * reasoning-off mode and refuses enable_thinking false; low effort is its way to think less. */
+function thinkingFields(choice: ChatOptions["thinking"], alwaysThinks: boolean): Record<string, unknown> {
+  if (choice === null) return {};
+  if (choice === "off" && alwaysThinks) return { reasoning_effort: "low" };
+  return { chat_template_kwargs: { enable_thinking: choice === "on" } };
+}
+
+function requestBody(
+  chat: Chat,
+  history: readonly ChatMessage[],
+  model: string | null,
+  alwaysThinks: boolean,
+): Record<string, unknown> {
   const body: Record<string, unknown> = {
     messages: requestMessages(chat.system_prompt, history),
     stream: true,
     stream_options: { include_usage: true },
     return_progress: true,
     timings_per_token: true,
-    chat_template_kwargs: { enable_thinking: chat.options.thinking },
+    ...thinkingFields(chat.options.thinking, alwaysThinks),
   };
   if (model !== null) body.model = model;
   if (chat.options.temperature !== null) body.temperature = chat.options.temperature;
@@ -1185,6 +1228,11 @@ function startReply(
     t: Date.now(),
   };
   const tracker = new ReplyTracker(Date.now());
+  // The model that will answer, as far as the page knows it: a pinned one, the chat's, the loaded one, the default.
+  const instance = getLive().instance;
+  const loaded = instance && (instance.state === "ready" || instance.state === "starting") ? instance.model_key : null;
+  const answering = pinnedConfig(chat.model, instance) ?? loaded ?? qc.getQueryData<Settings>(["settings"])?.default_model ?? null;
+  const alwaysThinks = answering !== null && findConfig(library, answering)?.model.model_type === "mistral_large5";
   putEntry({
     ...entry,
     chat: { ...chat, messages: [...history, assistant] },
@@ -1193,7 +1241,8 @@ function startReply(
   rememberDefaults(chat);
   // A regeneration or an edit changes nothing stored until its reply ends (the old turns stay stored meanwhile).
   if (previous.length === 0 && superseded === null) void persist(qc, chat.id);
-  void streamReply(qc, chat.id, assistant.id, tracker, requestBody(chat, history, requestModel(library, chat.model)));
+  const body = requestBody(chat, history, requestModel(library, chat.model), alwaysThinks);
+  void streamReply(qc, chat.id, assistant.id, tracker, body);
 }
 
 async function streamReply(
@@ -1301,6 +1350,7 @@ async function streamReply(
         reasoning: tracker.reasoning.length > 0 ? tracker.reasoning : null,
         stats: tracker.stats(totalMs),
         model: answeringConfig(library, chosen, tracker.model),
+        ...(tracker.model !== null ? { answered_as: tracker.model } : {}),
         error,
         // Kept with the stored reply; a stream that was cut or failed has no reliable finish reason.
         finish_reason: error === null ? tracker.finishReason : null,

@@ -729,8 +729,13 @@ stored chat as it was.
 - Images (PNG, JPEG, WebP, GIF, up to 20 MB each) are attached, pasted or dropped onto the chat and
   sent as `image_url` parts. A configuration takes images only when its parameters include
   `--vision` (and the artifact has a vision tower); otherwise the chat says so before sending.
-- **Options**: system prompt, temperature, maximum tokens and thinking
-  (`chat_template_kwargs.enable_thinking`).
+- **Options**: system prompt, temperature, maximum tokens and **Thinking**: **Default** (the start) sends nothing, so the
+  configuration's setting decides; **On** and **Off** send `chat_template_kwargs.enable_thinking`. Mistral 5 Nano cannot
+  turn reasoning off, so **Off** sends it `reasoning_effort` `low` instead.
+- A new chat that holds typed text, attached images or a changed setting stays when another chat is opened, at the top
+  of the list, and **New chat** returns to it.
+- A reply is signed with the model id of the configuration that answered; where none has it (an attached server, a
+  configuration deleted since), with the model id the server answered as.
 - Under the prompt box, the last reply's figures, live while it streams: time to first token (as
   the page saw it, a model load included), prefill tok/s, decode tok/s and the prefix-cache hit
   rate (cached tokens of the prompt), from the server's `timings`, then its usage, then its prompt

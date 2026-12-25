@@ -185,13 +185,21 @@ export function ChatList({
       <div className="min-h-0 flex-1 overflow-y-auto p-2">
         <div className="flex flex-col gap-0.5">
           {draft ? (
-            <div className="rounded-md bg-accent px-2.5 py-2 text-accent-foreground" aria-current="page">
+            <button
+              type="button"
+              className={cn(
+                "w-full rounded-md px-2.5 py-2 text-left outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
+                draft.chat.id === selectedId ? "bg-accent text-accent-foreground" : "hover:bg-accent/60",
+              )}
+              aria-current={draft.chat.id === selectedId ? "page" : undefined}
+              onClick={() => onSelect(draft.chat.id)}
+            >
               <div className="flex items-center gap-1.5">
                 <span className="truncate text-sm font-medium">{chatTitle(draft.chat)}</span>
                 {draft.reply ? <LoaderCircle className="size-3 shrink-0 animate-spin text-primary" aria-label="Replying" /> : null}
               </div>
               <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{modelName(library, draft.chat.model)}</div>
-            </div>
+            </button>
           ) : null}
           {summaries.isPending ? (
             Array.from({ length: 4 }, (_, index) => <Skeleton key={index} className="h-12 w-full rounded-md" />)
