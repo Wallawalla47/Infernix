@@ -573,7 +573,10 @@ The endpoint supports:
   streaming `return_progress` observations;
 - function tools with optional `strict:true` argument schemas, and free-form `custom` tools, the
   latter served to the model as a single-string-input function under the caller's own tool name so
-  callers that dispatch by name keep working;
+  callers that dispatch by name keep working. A custom tool's `format` is `text` or a `grammar` object with `syntax`
+  `lark` or `regex` and its `definition`, described in that parameter and not enforced; another shape is refused. Two
+  tools of one name (a function and a custom tool share the namespace) are refused with 400
+  `invalid_tool_constraint`;
 - `tool_choice` `auto`/`none`/`required`, named function or `custom` selection, `allowed_tools`, and
   `parallel_tool_calls`; assistant tool-call history, tool-result messages, and legacy
   function-call history (the run of tool results after an assistant turn of several calls must be a

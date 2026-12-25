@@ -1116,9 +1116,8 @@ parse_custom_tool(const Json& item, std::optional<std::string> wire_namespace,
         parsed.definition.deferred = item.at("defer_loading").get<bool>();
     }
 
-    Json format = Json{{"type", "text"}};
-    std::string input_description =
-        "The tool's complete free-form input, passed to it exactly as written (not JSON).";
+    Json format        = Json{{"type", "text"}};
+    const Json* grammar = nullptr;
     if (item.contains("format") && !item.at("format").is_null()) {
         const Json& wire = item.at("format");
         if (!wire.is_object() || !wire.contains("type") || !wire.at("type").is_string()) {
@@ -1129,19 +1128,7 @@ parse_custom_tool(const Json& item, std::optional<std::string> wire_namespace,
             static const std::unordered_set<std::string> grammar_members = {"type", "syntax",
                                                                             "definition"};
             reject_nonnull_unknown_members(wire, grammar_members, "tools");
-            if (!wire.contains("syntax") || !wire.at("syntax").is_string() ||
-                (wire.at("syntax").get<std::string>() != "lark" &&
-                 wire.at("syntax").get<std::string>() != "regex")) {
-                bad_request("custom tool grammar syntax must be lark or regex", "tools");
-            }
-            if (!wire.contains("definition") || !wire.at("definition").is_string()) {
-                bad_request("custom tool grammar must contain a string definition", "tools");
-            }
-            format = Json{{"type", "grammar"},
-                          {"syntax", wire.at("syntax")},
-                          {"definition", wire.at("definition")}};
-            input_description += " It must match this " + wire.at("syntax").get<std::string>() +
-                                 " grammar:\n" + wire.at("definition").get<std::string>();
+            grammar = &wire;
         } else if (type == "text") {
             static const std::unordered_set<std::string> text_members = {"type"};
             reject_nonnull_unknown_members(wire, text_members, "tools");
@@ -1149,13 +1136,10 @@ parse_custom_tool(const Json& item, std::optional<std::string> wire_namespace,
             bad_request("custom tool format type must be text or grammar", "tools");
         }
     }
-    parsed.definition.input_schema_json =
-        Json{{"type", "object"},
-             {"properties", Json{{kCustomToolInputParameter,
-                                  Json{{"type", "string"}, {"description", std::move(input_description)}}}}},
-             {"required", Json::array({kCustomToolInputParameter})},
-             {"additionalProperties", false}}
-            .dump();
+    parsed.definition.input_schema_json = openai_custom_tool_input_schema(grammar, "tools");
+    if (grammar != nullptr) {
+        format = Json{{"type", "grammar"}, {"syntax", grammar->at("syntax")}, {"definition", grammar->at("definition")}};
+    }
     parsed.canonical = {{"type", "custom"}, {"name", identity.name}, {"format", std::move(format)}};
     if (!tool_description.empty()) { parsed.canonical["description"] = std::move(tool_description); }
     if (item.contains("defer_loading") && !item.at("defer_loading").is_null()) {

@@ -32,6 +32,11 @@ struct OpenAIPromptCachePolicy {
 // `file_data` (a base64 PDF, as a data URL or bare) or, with `allow_url`, `file_url`; `filename` titles it.
 // `file_id` needs a Files API and is refused, as is a file that is not a PDF.
 [[nodiscard]] ContentPart parse_openai_file_input(const RequestJson& file, std::string_view param, bool allow_url);
+// The input schema of a free-form `custom` tool (Chat Completions and Responses), which the model sees as a function with
+// one string parameter, `input`. `grammar` is the object that holds a grammar format's `syntax` and `definition`
+// (Responses' `format` itself, Chat's `format.grammar`), null for free text: the parameter's description states them, the
+// Engine does not enforce them. One that cannot be read is refused at `param`, not dropped.
+[[nodiscard]] std::string openai_custom_tool_input_schema(const RequestJson* grammar, std::string_view param);
 [[nodiscard]] OpenAIPromptCachePolicy parse_openai_prompt_cache_policy(const RequestJson& body);
 void apply_openai_prompt_cache_policy(GenerationRequest& request, OpenAIPromptCachePolicy policy);
 

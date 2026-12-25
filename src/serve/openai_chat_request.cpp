@@ -9,6 +9,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -625,26 +626,28 @@ void parse_messages(const Json& body, GenerationRequest& output) {
 
 // Custom tools carry no declared JSON Schema: their input is free-form text. Infernix serves them as
 // a single-string-input function under the same name, so callers that dispatch by tool name (for
-// example the GitHub Copilot CLI and MCP clients) keep working. A declared `format` is carried as
-// descriptive prompt metadata only, because the engine has no constrained decoding for it.
-std::string custom_tool_input_schema(const Json& custom) {
-    std::string description = "The complete custom tool input.";
-    if (custom.contains("format") && custom.at("format").is_object()) {
+// example the GitHub Copilot CLI and MCP clients) keep working. A declared `format` is stated in that
+// parameter's description, as on Responses, because the engine has no constrained decoding for it.
+std::string custom_tool_input_schema(const Json& custom, const std::string& prefix) {
+    const Json* grammar = nullptr;
+    if (custom.contains("format") && !custom.at("format").is_null()) {
         const Json& format = custom.at("format");
-        if (format.contains("type") && format.at("type").is_string()) {
-            description += " Declared format: " + format.at("type").get<std::string>() + ".";
-            if (format.contains("grammar") && format.at("grammar").is_string()) {
-                description += " Grammar: " + format.at("grammar").get<std::string>();
+        const std::string param = prefix + ".format";
+        if (!format.is_object() || !format.contains("type") || !format.at("type").is_string()) {
+            bad_request("custom tool format must be an object with a string type", param);
+        }
+        const std::string type = format.at("type").get<std::string>();
+        if (type == "grammar") {
+            // Chat nests the grammar in an object of its own; Responses' format holds `syntax` and `definition`.
+            if (!format.contains("grammar")) {
+                bad_request("custom tool format of type grammar must contain a grammar object", param + ".grammar");
             }
+            grammar = &format.at("grammar");
+        } else if (type != "text") {
+            bad_request("custom tool format type must be text or grammar", param);
         }
     }
-    return Json{{"type", "object"},
-                {"properties",
-                 Json{{"input",
-                       Json{{"type", "string"}, {"description", std::move(description)}}}}},
-                {"required", Json::array({"input"})},
-                {"additionalProperties", false}}
-        .dump();
+    return openai_custom_tool_input_schema(grammar, prefix + ".format.grammar");
 }
 
 void parse_tools(const Json& body, GenerationRequest& output) {
@@ -652,6 +655,15 @@ void parse_tools(const Json& body, GenerationRequest& output) {
     const Json& tools = body.at("tools");
     if (!tools.is_array()) { bad_request("tools must be an array", "tools"); }
     output.tools.reserve(tools.size());
+    // Function and custom tools share one namespace: a call names a tool, not its kind. The status, code and param are
+    // those the Qwen frontend gave; the other families' frontends took both declarations.
+    std::unordered_set<std::string> names;
+    const auto declare = [&](const std::string& name, std::size_t index) {
+        if (!names.insert(name).second) {
+            bad_request("tool names must be nonempty and unique", "tools/" + std::to_string(index),
+                        "invalid_tool_constraint");
+        }
+    };
     for (std::size_t index = 0; index < tools.size(); ++index) {
         const std::string prefix = "tools[" + std::to_string(index) + "]";
         const Json& item         = tools.at(index);
@@ -666,6 +678,7 @@ void parse_tools(const Json& body, GenerationRequest& output) {
             const Json& custom = item.at("custom");
             ToolDefinition tool;
             tool.name = require_function_name(custom, prefix + ".custom.name");
+            declare(tool.name, index);
             if (custom.contains("description") && !custom.at("description").is_null()) {
                 if (!custom.at("description").is_string()) {
                     bad_request("custom tool description must be a string",
@@ -673,7 +686,7 @@ void parse_tools(const Json& body, GenerationRequest& output) {
                 }
                 tool.description = custom.at("description").get<std::string>();
             }
-            tool.input_schema_json = custom_tool_input_schema(custom);
+            tool.input_schema_json = custom_tool_input_schema(custom, prefix + ".custom");
             output.tools.push_back(std::move(tool));
             continue;
         }
@@ -690,6 +703,7 @@ void parse_tools(const Json& body, GenerationRequest& output) {
         ToolDefinition tool;
         tool.schema_param = "tools/" + std::to_string(index) + "/function/parameters";
         tool.name = require_function_name(function, prefix + ".function.name");
+        declare(tool.name, index);
         if (function.contains("description") && !function.at("description").is_null()) {
             if (!function.at("description").is_string()) {
                 bad_request("function description must be a string",
