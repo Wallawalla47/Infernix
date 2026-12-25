@@ -249,8 +249,8 @@ Document context(const PromptInput& input, bool add_generation, std::vector<cons
             throw std::invalid_argument("a continued assistant message must be the last one and hold answer text alone");
         }
     }
-    if (opts.loop_passes || opts.add_vision_id || opts.declared_parameter_names) {
-        unsupported("loop passes, media ids or declared tool parameter names");
+    if (opts.add_vision_id || opts.declared_parameter_names) { // loop_passes: ignored without a loop adapter, as on every model
+        unsupported("media ids or declared tool parameter names");
     }
     Document doc;
     Json variables = opts.chat_template_kwargs_json.empty() ? Json::object() :

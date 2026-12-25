@@ -87,6 +87,9 @@ struct ConstructedQwen4 {
                                                       const std::shared_ptr<ModelShelf>& shelf = nullptr,
                                                       bool resident_allowed = true);
 
+// The default prefill chunk with resident experts (EngineOptions::prefill_chunk 0).
+inline constexpr std::uint32_t kResidentPrefillChunk = 4096;
+
 // The automatic resident placement chose a route the free memory does not hold (RX-1076).
 struct ResidentExpertsRefused : std::runtime_error {
     using std::runtime_error::runtime_error;

@@ -168,8 +168,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
                           o.kv_cache == KvCacheStorage::Int8Group64;
     const bool single_draft = measured && o.max_concurrency == 1;
     // Automatic drafting. Beyond four lanes the drafter's memory
-    // costs more expert hits than its drafts return.
-    const bool drafted = measured && o.max_concurrency <= 4;
+    // costs more expert hits than its drafts return. A decision lane decodes a token or two and is not one of the four.
+    const bool drafted = measured && o.max_concurrency - std::min(o.decision_lanes, o.max_concurrency) <= 4;
     const bool auto_copies = !scoring && (o.speculative.ngram_draft_tokens_auto ||
                                           (o.speculative.backend_auto && !o.speculative.ngram_draft_tokens_set));
     if (!scoring && o.speculative.backend_auto) {
@@ -234,6 +234,14 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         (!o.fast_path_candidates.empty() && (!o.fast_paths || o.lossless))) {
         throw std::invalid_argument("Mistral 5 requires distinct native candidates with fast paths enabled. "
                                     "Only bf16-prompt-mma, mxfp4-bf16-prompt and q8-dual-int8 support scoring");
+    }
+    if (groups) {
+        const char* const blocker = o.max_concurrency <= 1     ? "one lane (--max-concurrency 1)"
+                                    : !o.prefill_groups        ? "--prefill-groups off"
+                                    : o.dynamic_ablation       ? "a gate (--dynamic-ablation, --dynamic-lora)"
+                                    : o.expert_a4_activations  ? "--expert-a4-activations"
+                                                               : nullptr;
+        if (blocker != nullptr) { throw std::invalid_argument(std::string("Mistral 5 --fast-path prefill-groups has no groups with ") + blocker); }
     }
     if (prompt_experts && (o.a8_activations || o.expert_a4_activations || o.expert_a16_activations)) {
         throw std::invalid_argument("Mistral 5 mxfp4-bf16-prompt excludes the activation overrides");
@@ -784,6 +792,18 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         plan_ram_totals(*planned, ram + tables + context_bytes + tier_pins + tier_pageable);
         if (!reason.empty()) { plan_refuse(*planned, reason); }
         if (layout.device_bytes() > budget) { plan_refuse(*planned, "Mistral 5 execution exceeds available VRAM"); }
+        if (o.purpose == EnginePurpose::Generation) {
+            // The largest --max-context whose pool of one request fits, by the check above (kMaxContextAutoOffloaded sends here).
+            planned->max_context = largest_fitting_context(1048576U, o.max_context, [&](std::uint32_t context) {
+                EngineOptions trial = o;
+                trial.max_context   = context;
+                trial.prefill_chunk = std::min(o.prefill_chunk, context);
+                return m::plan_program(geometry, trial, (context + 63) / 64, chosen).device_bytes() <= budget;
+            });
+        }
+        try {
+            (void)read_chat_template(o);
+        } catch (const std::exception& unreadable) { plan_refuse(*planned, unreadable.what()); }
         planning.complete();
         return {};
     }

@@ -18,10 +18,11 @@
 namespace infernix {
 
 std::string gpu_clock_event_reason_names(std::uint64_t reasons) {
-    // nvmlClocksEventReason* bits 0x1 .. 0x100.
-    static constexpr std::array<std::string_view, 9> kNames{
+    // nvmlClocksEventReason* bits 0x1 .. 0x400.
+    static constexpr std::array<std::string_view, 11> kNames{
         "idle",        "application-clocks", "sw-power-cap", "hw-slowdown",    "sync-boost",
-        "sw-thermal",  "hw-thermal",         "power-brake",  "display-clocks",
+        "sw-thermal",  "hw-thermal",         "power-brake",  "display-clocks", "board-limit",
+        "reliability",
     };
     if (reasons == 0) { return "none"; }
     std::string out;

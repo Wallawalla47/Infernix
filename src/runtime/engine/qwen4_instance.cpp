@@ -361,6 +361,9 @@ void validate(const EngineOptions& options, const std::string& label) {
             !options.speculative.draft_model.empty()) {
             throw std::invalid_argument("the lossless route takes text without speculation or the vision tower");
         }
+        if (options.rope_yarn_factor != 1.0F) {
+            throw std::invalid_argument("--lossless has no YaRN scaling: leave out --rope-yarn-factor");
+        }
         if (options.purpose == EnginePurpose::Generation &&
             (options.kv_cache != KvCacheStorage::BFloat16 || options.expert_tail_skip != 0)) {
             throw std::invalid_argument("lossless generation takes bf16 KV and no --expert-tail-skip");
@@ -636,7 +639,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // grid instead of 16,384's. The lossless route's scoring takes each window in one call.
     if (options.prefill_chunk == 0) {
         options.prefill_chunk = options.lossless && options.purpose == EnginePurpose::CausalScoring ? options.max_context
-                                : resident_experts                                                   ? 4096U
+                                : resident_experts                                                   ? kResidentPrefillChunk
                                                                                                      : 16384U;
     }
     // A start on an EngineHost (model_shelf.h): a Model kept for these weights counts as free memory until the plan
@@ -947,7 +950,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
                                   (plan.lora() != nullptr ? plan.lora()->device_bytes() : 0) +
                                   (plan.always_lora() != nullptr ? plan.always_lora()->device_bytes() : 0) +
-                                  (plan.loop() != nullptr ? plan.loop()->device_bytes() : 0);
+                                  plan.merged_lora_bytes() + (plan.loop() != nullptr ? plan.loop()->device_bytes() : 0);
     // The same as the load and the Parameters allocate them, each apart (start_device_bytes): the weights' arena, packed
     // block and companion arena, the parent copies, the sidecar's direction, the LoRA's factors, the loop's operands and
     // its shared expert's planes.
@@ -959,6 +962,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     for (const auto* lora : {plan.always_lora(), plan.lora()}) {
         if (lora != nullptr) { beside.push_back(lora->device_bytes()); }
     }
+    if (const std::uint64_t merged = plan.merged_lora_bytes(); merged != 0) { beside.push_back(merged); }
     if (const auto* loop = plan.loop()) {
         beside.push_back(loop->device_bytes() - loop->shared_split_bytes);
         beside.push_back(loop->shared_split_bytes);
@@ -1249,6 +1253,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                 plan_refuse(*planned, kMaxContextNoFit);
                 return {};
             }
+            // The card's size chose resident experts: what other programs hold now may leave room for the offloaded route, as below.
+            if (resident_experts) { throw ResidentExpertsRefused(kMaxContextNoFit); }
             throw std::runtime_error(kMaxContextNoFit);
         }
         // A topped-up pool's floor maps whole KV chunks, so a few dozen pages past the bisection's edge may fit too.

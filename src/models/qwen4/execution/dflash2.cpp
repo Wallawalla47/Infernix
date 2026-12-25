@@ -109,11 +109,7 @@ DFlash2::DFlash2(const Parameters& parameters, const DFlash2Config& config, Prop
         require_q8(layer.output, "the attention output projection");
         require_mlp(layer.gate_up, layer.down);
     }
-    // The fused Ops' contract (context_kv_materialize: five or six local layers, eps 1e-6; the
-    // selector's 16 candidates of rank 256).
-    if (!ops::context_kv_materialize_layer_count(config_.layers) || config_.rms_norm_eps != 1e-6F ||
-        config_.selector_top_k != static_cast<std::uint32_t>(kCandidates) || config_.conv_kernel != 2 ||
-        config_.conv_group != 16) {
+    if (!dflash2_geometry_supported(config_)) {
         throw std::invalid_argument("Qwen4 DFlash2: the drafter is outside the fused Ops' registered geometry");
     }
 }

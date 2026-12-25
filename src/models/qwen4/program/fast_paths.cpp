@@ -930,8 +930,11 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
         return options.speculative.backend == SpeculativeBackend::Mtp && options.max_concurrency > 1;
     case FastPath::FreeCacheResume: return options.context_cache.enabled;
     case FastPath::Preemption: return true;
-    // Prefill groups across width-routed expert jobs: several prompts at once.
-    case FastPath::PrefillGroups: return options.max_concurrency > 1;
+    // Prefill groups across width-routed expert jobs: several prompts at once, where groups run at all
+    // (ProgramImpl::prefill_group_blocker).
+    case FastPath::PrefillGroups:
+        return options.max_concurrency > 1 && options.prefill_groups && options.speculative.backend != SpeculativeBackend::Mtp &&
+               options.loop_adapter_path.empty() && !options.lossless && options.purpose == EnginePurpose::Generation;
     case FastPath::PromptPv16:
     case FastPath::PromptInt8Scores: return false; // Inkling 2's and Muse Glimmer 1.5's prompt attention only
     // Qwen4-35B-A3B's wide Q8 dense projections (the problems ops/linear/q8/q8_dual_int8_ops.h admits).

@@ -1,7 +1,9 @@
 #include "models/qwen4/config.h"
 
 #include "artifact/schema.h"
+#include "infernix/ops/context_kv_materialize.h"
 #include "infernix/ops/dspine2.h"
+#include "infernix/ops/speculative_round.h"
 #include "core/temporary_switches.h"
 #include "models/qwen3_5/vision_config.h"
 #include "models/registry.h"
@@ -577,11 +579,17 @@ DFlash2Config dspine2_round_config(const DSpine2Config& drafter) {
     return out;
 }
 
+bool dflash2_geometry_supported(const DFlash2Config& drafter) noexcept {
+    return ops::context_kv_materialize_layer_count(drafter.layers) && drafter.rms_norm_eps == 1e-6F &&
+           drafter.selector_top_k == static_cast<std::uint32_t>(ops::kSparseSpeculativeCandidates) && drafter.conv_kernel == 2 &&
+           drafter.conv_group == 16;
+}
+
 bool dflash2_companion_fits(const artifact::Directory& companion, const artifact::Directory& target) noexcept {
     try {
         if (!companion.companion || !target.components.contains("text")) { return false; }
-        (void)parse_dflash2_config(companion, text(target.component("text").config));
-        return true;
+        // By its shape too: --spec auto took one the kernels do not run, and the start failed (IC-D326).
+        return dflash2_geometry_supported(parse_dflash2_config(companion, text(target.component("text").config)));
     } catch (...) {
         return false;
     }
