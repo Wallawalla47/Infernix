@@ -1012,6 +1012,7 @@ int main() {
         .required_arguments_missing = 1,
         .notation_calls             = 1,
         .fallback_reason            = infernix::ToolCallParseFallbackReason::None,
+        .repeated_call_text         = true,
         .tolerant_recovered         = true,
     };
     const Json normalized_tool_done =
@@ -1028,6 +1029,7 @@ int main() {
             normalized_tool_done.at("result").at("tool_call_parse").at("arguments_unwrapped") == 1 &&
             normalized_tool_done.at("result").at("tool_call_parse").at("required_arguments_missing") == 1 &&
             normalized_tool_done.at("result").at("tool_call_parse").at("notation_calls") == 1 &&
+            normalized_tool_done.at("result").at("tool_call_parse").at("repeated_call_text") == true &&
             normalized_tool_done.at("result").at("tool_call_parse").at("fallback_reason") ==
                 "none" &&
             normalized_tool_done.at("result").at("tool_call_parse").at("tolerant_recovered") ==

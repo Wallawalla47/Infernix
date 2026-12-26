@@ -6,7 +6,7 @@ infernix_internal_includes(infernix_model_loading)
 target_link_libraries(infernix_model_loading PUBLIC infernix_artifact infernix_text infernix_ops)
 
 # The DFlash2 drafter backbone (dflash2/backbone.h) is shared by the families that bind a DFlash2 companion.
-add_library(infernix_model_runtime STATIC ablate/gate.cpp ablate/request_gate.cpp bounded_text.cpp dflash2/backbone.cpp digest.cpp
+add_library(infernix_model_runtime STATIC ablate/gate.cpp ablate/request_gate.cpp bounded_text.cpp call_loop.cpp dflash2/backbone.cpp digest.cpp
   media_cache.cpp output_text.cpp published_output.cpp reasoning_loop.cpp tool_parameter_types.cpp tool_policy.cpp turn_grammar.cpp)
 infernix_internal_includes(infernix_model_runtime)
 target_link_libraries(infernix_model_runtime

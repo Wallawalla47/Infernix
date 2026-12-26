@@ -3303,6 +3303,48 @@ int test_deferred_tool_declarations() {
     return failures;
 }
 
+// A call that only repeats itself ends as at the output's limit, under the tool constraints and without them, at one token whatever the
+// rounds: the call before it stays, and no reader keeps what there is of the open one (models/call_loop.h).
+int test_repeated_call_text() {
+    const Frontend frontend = make_frontend(resources());
+    infernix::PromptInput input;
+    input.options.enable_thinking = false;
+    input.messages.push_back({.role = infernix::ChatRole::User, .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}})");
+    const auto prompt      = frontend.prepare(input);
+    const std::string open = "<tool_call>\n<function=write>\n<parameter=text>\n";
+    std::string text       = open + "a\n</parameter>\n</function>\n</tool_call>\n" + open;
+    for (int i = 0; i < 6000; ++i) { text += " }"; }
+    const std::vector<infernix::TokenId> tokens = fixture_tokenizer().encode(text);
+    int failures                                = 0;
+    for (const bool constrained : {true, false}) {
+        std::size_t alone = 0;
+        for (const std::size_t width : {1U, 7U, 200U}) {
+            infernix::ToolChoice choice;
+            if (!constrained) { choice.constraints = infernix::ToolConstraintMode::Automatic; }
+            auto session     = frontend.make_output_session(prompt, {}, infernix::OutputOptions{.tolerant_tool_calls = !constrained}, {}, {}, choice);
+            std::size_t used = 0;
+            infernix::FinishReason finish = infernix::FinishReason::None;
+            while (used < tokens.size() && finish == infernix::FinishReason::None) {
+                const auto step = session.preview_model(std::span(tokens).subspan(used, std::min(width, tokens.size() - used)), 1U << 20,
+                                                        infernix::FinishReason::OutputLimit);
+                (void)session.commit_preview();
+                used += step.accepted_tokens;
+                finish = step.finish_reason;
+            }
+            if (alone == 0) { alone = used; }
+            const auto calls = session.take_tool_calls();
+            failures += check(finish == infernix::FinishReason::OutputLimit && used == alone && used < tokens.size() && calls.size() == 1 &&
+                                  nlohmann::json::parse(calls.front().arguments_json).at("text") == "a" &&
+                                  session.tool_call_parse_diagnostics().repeated_call_text,
+                              (std::string("a repeated call's end (") + (constrained ? "constrained" : "free") + ", rounds of " + std::to_string(width) +
+                                  "): " + std::to_string(used) + " of " + std::to_string(tokens.size()) + ", " + std::to_string(calls.size()) + " calls").c_str());
+        }
+    }
+    return failures;
+}
+
 int test_reasoning_split(const Frontend& frontend) {
     infernix::ChatMessage message;
     message.role = infernix::ChatRole::User;
@@ -6147,6 +6189,7 @@ int main() try {
     failures += test_commit_without_preview_throws(frontend);
     failures += test_structured_tool_output();
     failures += test_deferred_tool_declarations();
+    failures += test_repeated_call_text();
     failures += test_constraint_warm_up();
     failures += test_tools_and_json_output();
     failures += test_tool_marker_after_quoted_marker();

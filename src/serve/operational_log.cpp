@@ -375,6 +375,7 @@ OperationalRecord render_request_done(const RequestLogContext& context,
         }
         out << "), " << (outcome.thinking.applied ? "concluded" : "stopped");
     }
+    if (outcome.tool_call_parse.repeated_call_text) { out << " | ended: a tool call only repeated its text"; }
     if (outcome.timings.vision_offload_window_seconds > 0.0) {
         out << " vision_offload_ms=" << outcome.timings.vision_offload_window_seconds * 1000.0
             << " vision_offload_evicted_mib="

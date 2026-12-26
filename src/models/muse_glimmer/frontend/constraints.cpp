@@ -72,7 +72,9 @@ LengthBounds take_length_bounds(std::string& schema) {
 // closing tag):
 // - a call names each parameter once: the reader takes one that repeats a name for text (tool_calls.h), and a grammar with free
 //   names cannot refuse it;
-// - a strict string whose schema bounds its length alone is counted (`bounds`, by tool).
+// - a strict string whose schema bounds its length alone is counted (`bounds`, by tool);
+// - after a parameter the message may end without the closing tags that are left, as the reader takes it (kCallClosing). The model
+//   often wants to: refused, it opens parameters it made up, and at times never finds its way out of one.
 // Outside a message to a tool it looks at the messages' markers alone.
 class CallCompanion final : public text::GrammarStateConstraint {
     using Words = std::vector<std::uint32_t>;
@@ -83,6 +85,8 @@ class CallCompanion final : public text::GrammarStateConstraint {
         At at = At::Header;
         std::string tail; // the header so far; else what may begin the next tag it looks for, or a name so far with its tag
         std::shared_ptr<const std::vector<std::string>> given; // the call's names, as they are spelled; null: none yet
+        std::string closing;                                   // what the call wrote since its last parameter, while that begins kCallClosing
+        bool closable = false;                                 // ...which it does
         const LengthBounds* bounds = nullptr;                  // the called tool's counted parameters; null: none
         std::optional<BoundedText> text;                       // the counted value being read (`tail` is empty then)
         bool tagged = false;                                   // ...whose tag still lacks its `>`
@@ -101,9 +105,21 @@ class CallCompanion final : public text::GrammarStateConstraint {
         return at != tail.npos;
     }
 
+    // What follows a parameter: the closing tags, or something else.
+    static void follow(Cursor& c, std::string_view bytes) {
+        c.closing += bytes;
+        c.closable = kCallClosing.starts_with(c.closing);
+    }
+    static void close_value(Cursor& c) {
+        c.at = At::Tags;
+        c.closing.clear();
+        follow(c, c.tail);
+    }
+
     // Reads a call's `bytes`; false where they end a name it has given, or leave a counted value's bounds.
     static bool read(Cursor& c, std::string_view bytes) {
         c.tail += bytes;
+        if (c.closable) { follow(c, bytes); }
         for (;;) {
             if (c.at == At::Value && c.text) {
                 if (c.tagged) { // the grammar writes nothing before it
@@ -118,12 +134,12 @@ class CallCompanion final : public text::GrammarStateConstraint {
                 if (step == BoundedText::Step::Refused) { return false; }
                 if (step == BoundedText::Step::Text) { return c.text->open(); }
                 c.text.reset();
-                c.at = At::Tags;
+                close_value(c);
             }
             if (c.at == At::Value) {
                 if (!seek(c.tail, kValueEnd)) { return true; }
                 c.tail.erase(0, kValueEnd.size());
-                c.at = At::Tags;
+                close_value(c);
             }
             if (!seek(c.tail, kName)) { return true; }
             const std::size_t end = c.tail.find('"', kName.size());
@@ -134,7 +150,8 @@ class CallCompanion final : public text::GrammarStateConstraint {
             if (std::find(given->begin(), given->end() - 1, given->back()) != given->end() - 1) { return false; }
             c.given = std::move(given);
             c.tail.erase(0, end + 1);
-            c.at = At::Value;
+            c.at       = At::Value;
+            c.closable = false;
             if (c.bounds == nullptr) { continue; }
             if (const auto counted = c.bounds->find(c.given->back()); counted != c.bounds->end()) {
                 c.text.emplace(counted->second);
@@ -236,6 +253,9 @@ public:
         }
         current_ = std::move(next);
         return true;
+    }
+    [[nodiscard]] std::string_view implied_closing() const noexcept override {
+        return current_ && current_->closable ? kCallClosing.substr(current_->closing.size()) : std::string_view();
     }
     void confirm() noexcept override { committed_ = current_; }
     void discard() noexcept override { current_ = committed_; }

@@ -1,5 +1,6 @@
 #include "models/inkling2/frontend/output_session.h"
 
+#include "models/call_loop.h"
 #include "models/output_text.h"
 #include "models/tool_parameter_types.h"
 #include "models/turn_grammar.h"
@@ -30,6 +31,7 @@ struct State {
     std::string utf8_pending;                // an incomplete code point of the open block
     StopChannels channels;
     std::string call_body;                   // the open call's bytes
+    CallLoopGuard call_loop;                 // over the turn's calls
     bool terminal                  = false;
     std::uint32_t reasoning_tokens = 0;
     // The tokens of the canonical thinking block, whatever the output shows (DR-367): raw output keeps no phase, so
@@ -674,6 +676,7 @@ public:
             }
             if (decoded.special && !preserve) { return; }
             state.call_body.append(decoded.bytes);
+            state.call_loop.read(decoded.bytes);
             return;
         }
     }
@@ -793,6 +796,11 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             state.terminal = true;
             m.preview_output = std::move(match.output);
             return complete(match.committed_tokens, FinishReason::StopString);
+        }
+        if (state.call_loop.detected()) {
+            state.diagnostics.repeated_call_text = true;
+            m.terminalize(state, m.preview_output);
+            return complete(count, FinishReason::OutputLimit);
         }
     }
     const auto count = static_cast<std::uint32_t>(tokens.size());

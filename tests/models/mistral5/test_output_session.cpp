@@ -124,6 +124,25 @@ Turn run(m5::OutputSession& session, const std::vector<TokenId>& ids, std::size_
     return turn;
 }
 
+// A call that only repeats itself ends as at the output's limit, at one token whatever the rounds: it is text, the calls before it stay.
+void test_repeated_call_text() {
+    std::vector<TokenId> ids{kCalls, kA, kArgs, kX1, kCalls, kA, kArgs, kArgsOpen};
+    ids.insert(ids.end(), 20000, kBad);
+    std::uint32_t alone = 0;
+    for (const std::size_t round : {1U, 7U, 300U}) {
+        for (const bool tolerant : {false, true}) {
+            auto session    = make_session({.calls = true, .tolerant = tolerant});
+            const Turn turn = run(session, ids, round, 100000);
+            if (alone == 0) { alone = turn.used; }
+            check(turn.finish == FinishReason::OutputLimit && turn.used == alone && alone < 3200 && turn.calls.size() == 1 &&
+                      session.tool_call_parse_diagnostics().repeated_call_text,
+                  "a call that repeats itself (round " + std::to_string(round) + "): " + std::to_string(turn.used));
+        }
+    }
+    auto answer = make_session({.calls = true});
+    check(run(answer, std::vector<TokenId>(5000, kBad), 1, 100000).finish == FinishReason::None, "an answer that repeats itself is not a call's");
+}
+
 // The reasoning-loop guard. `r` over and over is one periodic word: the tail is full after 2,048 characters, and the
 // guard reads it every 512 reasoning tokens.
 void test_loop_guard() {
@@ -234,6 +253,7 @@ void test_loop_guard() {
 int main() {
     try {
         test_loop_guard();
+        test_repeated_call_text();
         // Channels and the end token; rounds of 1, 2 and 5 tokens give one reply.
         for (const std::size_t round : {1U, 2U, 5U}) {
             auto session = make_session({});

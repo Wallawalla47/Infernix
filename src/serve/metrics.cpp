@@ -95,6 +95,7 @@ void Metrics::done(const GenerationOutcome& outcome, std::optional<double> wall_
     requests_.tool_arguments_unwrapped += outcome.tool_call_parse.arguments_unwrapped;
     requests_.tool_required_arguments_missing += outcome.tool_call_parse.required_arguments_missing;
     requests_.tool_notation_calls += outcome.tool_call_parse.notation_calls;
+    requests_.tool_repeated_call_text += outcome.tool_call_parse.repeated_call_text ? 1U : 0U;
     requests_.duration.observe(outcome.timings.total_seconds);
     if (wall_seconds) { requests_.wall.observe(*wall_seconds); }
     // A response of several generations (server-side tools) carries their summed queue wait.
@@ -401,6 +402,8 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready) const {
     counter("tool_call_required_arguments_missing_total", requests.tool_required_arguments_missing, 0U,
             "Generated tool calls whose arguments leave out a property their declared tool's schema requires "
             "(published as written; strict tools cannot).");
+    counter("tool_call_repeated_text_total", requests.tool_repeated_call_text, 0U,
+            "Requests ended inside a tool call whose text only repeated itself (finish reason: the output limit).");
     counter("tool_call_notation_total", requests.tool_notation_calls, 0U,
             "Generated tool calls read from an XML notation the model was not given (Inkling 2: a text block of "
             "<invoke name=...> calls).");

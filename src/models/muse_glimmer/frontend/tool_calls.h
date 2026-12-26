@@ -4,7 +4,9 @@
 //
 //   <atem:function_calls>\n<atem:invoke name="NAME">\n<atem:parameter name="KEY">VALUE</atem:parameter>\n</atem:invoke>\n</atem:function_calls>
 //
-// Strict: the body is one such call to the tool the message names, all of it, and anything else is text. Tolerant
+// Strict: the body is one such call to the tool the message names, all of it, and anything else is text. Where the model ends the message
+// right after a parameter it closed, or within the closing tags that are left (kCallClosing), the call is whole: Muse Glimmer 1.5 ends
+// about one call in three so. Tolerant
 // (--tolerant-tool-calls) also reads what a model meant by a body it framed badly, as the other parsers do (docs/serving.md):
 //
 //   - several invocations in one body, each a call;
@@ -50,11 +52,13 @@ struct ToolCallRead {
     bool recovered                     = false; // the strict form is text, or another call
 };
 
-[[nodiscard]] ToolCallRead read_tool_call(std::string_view recipient, std::string_view body, const ToolDeclarations& tools);
+// `ended`: the model ended the message itself.
+[[nodiscard]] ToolCallRead read_tool_call(std::string_view recipient, std::string_view body, const ToolDeclarations& tools, bool ended = true);
 // `cut`: the output's limit ended the message.
 [[nodiscard]] ToolCallRead recover_tool_calls(std::string_view addressed, std::string_view body, const ToolDeclarations& tools, bool cut);
 // The calls a reasoning ends with: from one of its wrappers on it holds nothing but whole calls to declared tools.
 [[nodiscard]] std::vector<GeneratedToolCall> calls_at_end(std::string_view reasoning, const ToolDeclarations& tools);
 inline constexpr std::string_view kCallsOpener = "<atem:function_calls>";
+inline constexpr std::string_view kCallClosing = "\n</atem:invoke>\n</atem:function_calls>"; // after a call's last parameter
 
 } // namespace infernix::models::muse_glimmer

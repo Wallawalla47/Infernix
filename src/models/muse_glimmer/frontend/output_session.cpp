@@ -1,5 +1,6 @@
 #include "models/muse_glimmer/frontend/output_session.h"
 
+#include "models/call_loop.h"
 #include "models/output_text.h"
 #include "models/reasoning_loop.h"
 #include "models/turn_grammar.h"
@@ -39,6 +40,7 @@ struct State {
     std::uint32_t controls = 0;    // applied
     std::uint32_t injected = 0;    // tokens of those
     LoopGuard loop; // over every reasoning message of the turn
+    CallLoopGuard call_loop; // over every message to a tool
     bool wrote_content = false;    // a commentary or answer message has text: the next one starts a paragraph
     bool initial_opener() const noexcept { return phase == Phase::Header && header == "assistant"; }
 };
@@ -250,6 +252,7 @@ struct OutputSession::Impl {
         }
         if (s.phase == Phase::Tool) {
             s.tool_body.append(bytes);
+            s.call_loop.read(bytes);
             if (s.tool_body.size() > (1U << 20)) { publish_call_text(p); }
             return FinishReason::None;
         }
@@ -316,6 +319,12 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     for (const auto id : tokens.first(count)) {
         ++decision.accepted_tokens;
         decision.finish_reason = i.token(p, id);
+        if (!decision.finished() && p.next.call_loop.detected()) { // its call is text, whatever a tolerant read makes of a cut one
+            if (p.next.phase == Phase::Tool) { i.publish_call_text(p); }
+            p.next.diagnostics.repeated_call_text = true;
+            decision.finish_reason                = FinishReason::OutputLimit;
+            i.end(p, decision.finish_reason);
+        }
         if (decision.finished()) { break; }
     }
     if (!decision.finished() && decision.accepted_tokens == remaining) {

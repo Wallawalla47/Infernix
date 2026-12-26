@@ -944,8 +944,9 @@ another type. Beside strings that a length limits, text that is too short or too
 parameter admits is that value. A `pattern` is not tried: beside strings one limits, that holds for all such text of a `strict` tool.
 A number past the range of a double is text. Give a `strict` tool `additionalProperties:false`: where it allows further
 parameters, an optional one that the call has passed over can still come among them with any value, and the text of a further one is read
-as JSON where it is JSON, whatever type the schema gives it. By default a message that is not one such call to the tool it
-names is text. With `--tolerant-tool-calls on` the server also reads:
+as JSON where it is JSON, whatever type the schema gives it. The model often ends a call right after its last parameter, without the
+closing `</atem:invoke>` and `</atem:function_calls>`: such a call is whole, and so is one that ends within those tags. By default
+any other message that is not one such call to the tool it names is text. With `--tolerant-tool-calls on` the server also reads:
 
 - several invocations in one message, each a call;
 - a missing wrapper, invocation opener or closing tag around complete parameters, tag names in other quotes or none, and a message that
@@ -966,7 +967,7 @@ a call that cannot be read is taken for part of its value and is not, nor is a c
 tool, stays text.
 
 Under the [tool constraints](#tool-constraints), which are on by default, a message holds one invocation that names each parameter at most
-once.
+once. They let it end where the call lacks its closing tags alone; a `strict` tool's call must hold what its schema requires by then.
 
 ### Tool constraints
 
@@ -1080,6 +1081,11 @@ For `auto` without JSON output, text can precede the first call. Required/named 
 and model EOS. Active tool constraints require model EOS and reject custom stop strings.
 For ordinary non-strict auto calls that need custom stops, select `tool_constraints:"auto"`.
 Token limits and cancellation can still stop generation: only completed calls are published.
+A constrained turn cannot end inside a call, so a model that lost its way in one could write to its output limit. The server therefore
+ends a turn, constrained or not, whose calls only repeat themselves: every 256 tokens of the calls it looks whether their last 8,192
+bytes are one text at least four times over, or their last 32,768 with every number read as the same one. That turn ends as at
+the token limit (`length`/`max_tokens`): the calls completed before it stay, and the open one is never called. The console line says so,
+and `tool_call_parse.repeated_call_text` and `infernix_tool_call_repeated_text_total` count it.
 A later call truncated by the token limit keeps `length`/`max_tokens`/Responses `incomplete` as the
 terminal status.
 
@@ -3048,6 +3054,7 @@ curl http://127.0.0.1:8080/metrics
 | `infernix_chat_reasoning_missing_total{message}`, `infernix_chat_reasoning_restored_total{message}` | Chat Completions assistant messages received without reasoning (`tool_call`: every tool-call message; `answer`: answers whose response from this server had reasoning), and those `--restore-reasoning` restored |
 | `infernix_tool_call_arguments_unwrapped_total` | Generated tool calls whose only parameter, an `arguments` their tool does not declare, held the whole argument object and was unwrapped (see the tool-parameter conversion above) |
 | `infernix_tool_call_required_arguments_missing_total` | Generated tool calls whose arguments leave out a property their declared tool's schema requires, published as written (strict tools cannot) |
+| `infernix_tool_call_repeated_text_total` | Requests ended inside a tool call that only repeated itself ([tool constraints](#tool-constraints)) |
 | `infernix_tool_call_notation_total` | Inkling 2 tool calls read from the XML notation the model drifts into (a text block of `<invoke name=...>` calls; [Inkling 2 Mini](inkling2-mini.md#constrained-output-and-tool-calls)) |
 | `infernix_time_to_first_token_seconds` | Histogram updated once at the first committed token, including preparation, queueing and binding; a `/v1/decide` question's first committed token (a readout's staged one included) counts |
 | `infernix_request_duration_seconds`, `infernix_request_queue_seconds` | Histograms for settled generation outcomes, including cancellation; exceptional failures have separate counts. A response of several generations (server-side tools) is one outcome: its queue time is the generations' waits summed, and the tool-call counters above sum over its generations; the constraint figures stay the final generation's |
@@ -3325,7 +3332,8 @@ preserved for consumer validation, `duplicate_parameters_repaired`, `arguments_u
 whose lone undeclared `arguments` object became their arguments), `required_arguments_missing`
 (calls that leave out a property their tool's schema requires, published as written),
 `notation_calls` (Inkling 2 calls read from the XML notation the model drifts into; see
-[Inkling 2 Mini](inkling2-mini.md#constrained-output-and-tool-calls)), and a stable fallback reason.
+[Inkling 2 Mini](inkling2-mini.md#constrained-output-and-tool-calls)), `repeated_call_text` (the turn was ended inside a call
+that only [repeated itself](#tool-constraints)), and a stable fallback reason.
 On the unconstrained route a parameter named more than once in one call keeps its last value, as in
 JSON object syntax, and counts once in `duplicate_parameters_repaired` for each repeat instead of
 demoting the call to text (a constrained call cannot repeat a name).

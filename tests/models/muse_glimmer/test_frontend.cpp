@@ -1129,7 +1129,7 @@ void tolerant_calls(const muse::Frontend& f) {
          "", Reason::TruncatedTail},
         {"a quoted invocation", open + "<atem:parameter name=\"city\">see " + noted + " and more</atem:parameter>\n" + close, "", Reason::TruncatedTail},
         {"ended inside a value", open + "<atem:parameter name=\"city\">Par", "", Reason::TruncatedTail},
-        {"ended after a value", open + city, "", Reason::TruncatedTail},
+        {"ended after a value", open + city + days, both},
         {"a repeated parameter", open + city + city + close, "", Reason::MalformedStructure},
         {"prose", "Paris, three days", "", Reason::MalformedStructure},
         {"a list", R"(["Paris"])", "", Reason::MalformedStructure},
@@ -1143,7 +1143,8 @@ void tolerant_calls(const muse::Frontend& f) {
         const std::string name(c.name), turn = " to=" + std::string(c.recipient) + "<|message|>" + c.body + "<|eot|>";
         auto strict     = session(false);
         const auto text = walk(f, strict, turn);
-        const bool whole = name == "a quoted parameter";
+        // Whole without a tolerant read: a model that ends a message right after a value, or within the closing tags, has written its call.
+        const bool whole = name == "a quoted parameter" || name == "no closing wrapper" || name == "ended after a value";
         require(text.finished && (whole ? joined(text.calls) == c.calls : text.calls.empty() && text.content == c.body), name + ": strict");
         auto tolerant  = session(true);
         const auto got = walk(f, tolerant, turn);
@@ -1490,6 +1491,82 @@ void open_names(const muse::Frontend& f) {
     require(legal(closed, kFree, turn("mcp__a__b", good), json) && legal(open, kFree, turn("Bash", any), json), "a JSON answer took the calls away");
 }
 
+// Muse Glimmer often ends a call right after its last parameter. The grammar admits the end there, as at any point of the closing tags, and
+// the call is whole; nowhere else.
+void unwritten_closing_tags(const muse::Frontend& f) {
+    const auto prepared = f.prepare(asked("Go", {
+        R"({"type":"function","function":{"name":"set","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"},)"
+        R"("days":{"type":"integer"}},"required":["city","days"],"additionalProperties":false}}})",
+        R"({"type":"function","function":{"name":"note","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}})"}));
+    const auto open  = [](std::string_view name) {
+        return " to=" + std::string(name) + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + std::string(name) + "\">\n";
+    };
+    const std::string text = "<atem:parameter name=\"text\">a\n</atem:parameter>", city = "<atem:parameter name=\"city\">Paris</atem:parameter>",
+                      days = "<atem:parameter name=\"days\">3</atem:parameter>";
+    const auto run = [&](const std::string& turn, const ToolChoice& choice = {}) {
+        auto session = f.make_output_session(prepared, {}, {}, {}, {}, choice);
+        auto out     = walk(f, session, std::string(kThink) + turn);
+        if (out.finished) { require(session.constraint_observation()->terminated, "the grammar did not see the turn's end"); }
+        return out;
+    };
+    for (const char* written : {"", "\n", "\n</atem:invoke>", "\n</atem:invoke>\n", "\n</atem:invoke>\n</atem:function_calls>"}) {
+        const auto got = run(open("note") + text + written + "<|eot|>");
+        require(got.legal && got.finished && got.content.empty() && got.calls.size() == 1 && got.calls[0].arguments_json == R"({"text":"a\n"})",
+                std::string("a call that ends after its parameter and '") + written + "'");
+    }
+    const std::string next = "<|eom|><|start|>assistant";
+    auto got = run(open("note") + text + next + open("set") + city + "\n" + days + "<|eot|>");
+    require(got.legal && got.calls.size() == 2 && got.calls[1].arguments_json == R"({"city":"Paris","days":3})", "a call after one without its closing tags");
+    require(!run(open("note") + text + next + open("note") + text + "<|eot|>", {.parallel = false}).legal, "parallel false took two calls");
+    require(run(open("note") + text + "<|eot|>", {.mode = ToolChoiceMode::Required}).calls.size() == 1, "a required call");
+    // A strict tool still needs what its schema requires, and no message ends inside a value, a tag or before the first parameter.
+    require(!run(open("set") + city + "<|eot|>").legal && !run(open("note") + "<|eot|>").legal && !run(open("note") + "<atem:parameter name=\"text\">a<|eot|>").legal &&
+                !run(open("note") + text + "\n<atem:parameter name=\"b<|eot|>").legal && !run(open("note") + text + "\n<atem:parameter name=\"b\">c<|eot|>").legal,
+            "a call that ends elsewhere");
+    // Drafts past such an end, and a round that is discarded, leave the grammar as they found it.
+    auto session       = f.make_output_session(prepared, {}, {}, {}, {}, ToolChoice{});
+    const auto before  = generated(f, std::string(kThink) + open("note") + text);
+    const auto after   = generated(f, next + open("note") + text + "<|eot|>");
+    (void)session.preview_model(before, 4096, FinishReason::OutputLimit);
+    (void)session.commit_preview();
+    std::vector<std::uint32_t> words(((202048 + 31) / 32) * (after.size() + 1)), again(words.size());
+    require(session.grammar_masks(after, words, {}).dead == (std::uint64_t{0}), "a legal draft met a dead end");
+    (void)session.preview_model(after, 4096, FinishReason::OutputLimit);
+    session.discard_preview();
+    (void)session.grammar_masks(after, again, {});
+    require(words == again, "a discarded round moved the grammar");
+    const auto end = session.preview_model(after, 4096, FinishReason::OutputLimit);
+    (void)session.commit_preview();
+    require(end.finish_reason == FinishReason::StopToken && session.take_tool_calls().size() == 2, "the calls of one round");
+}
+
+// A call that only repeats itself ends as at the output's limit, at one token whatever the rounds, and is never made.
+void repeated_call_text(const muse::Frontend& f) {
+    const auto prepared = f.prepare(asked("Go", {R"({"type":"function","function":{"name":"set","parameters":{"type":"object"}}})"}));
+    const std::string call = " to=set<|message|><atem:function_calls>\n<atem:invoke name=\"set\">\n<atem:parameter name=\"a\">";
+    auto ids               = generated(f, call + "1</atem:parameter><|eom|><|start|>assistant" + call);
+    const auto loop        = generated(f, "value_value_value_value_value_value_value_value_");
+    while (ids.size() < 12000) { ids.insert(ids.end(), loop.begin(), loop.end()); }
+    const auto run = [&](std::size_t width, bool tolerant) {
+        auto session = f.make_output_session(prepared, {}, {.tolerant_tool_calls = tolerant}, {}, {}, tolerant ? kFree : ToolChoice{});
+        std::size_t used = 0;
+        for (;;) {
+            require(used < ids.size(), "a call that repeats itself went on");
+            const auto step = session.preview_model(std::span(ids).subspan(used, std::min(width, ids.size() - used)), 64000, FinishReason::OutputLimit);
+            (void)session.commit_preview();
+            used += step.accepted_tokens;
+            if (!step.finished()) { continue; }
+            const auto calls = session.take_tool_calls();
+            require(step.finish_reason == FinishReason::OutputLimit && calls.size() == 1 && calls[0].arguments_json == R"({"a":1})" &&
+                        session.tool_call_parse_diagnostics().repeated_call_text,
+                    "a call that repeats itself");
+            return used;
+        }
+    };
+    const std::size_t alone = run(1, false);
+    require(alone < 8192 && run(7, false) == alone && run(500, false) == alone && run(7, true) == alone, "a round's width moved the end");
+}
+
 } // namespace
 
 int main() {
@@ -1531,6 +1608,7 @@ int main() {
             {"tolerant calls", [&] { tolerant_calls(f); }},
             {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},
+            {"unwritten closing tags", [&] { unwritten_closing_tags(f); }}, {"repeated call text", [&] { repeated_call_text(f); }},
             {"open names", [&] { open_names(f); }},         {"preparation control", [&] { preparation_control(f); }},
             {"withdrawn tools", [&] { withdrawn_tools(f); }}, {"next turns", [&] { next_turns(f); }},
             {"closed reasoning", [&] { closed_reasoning(f); }},

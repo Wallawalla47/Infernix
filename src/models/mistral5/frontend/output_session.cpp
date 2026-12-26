@@ -1,5 +1,6 @@
 #include "models/mistral5/frontend/output_session.h"
 
+#include "models/call_loop.h"
 #include "models/output_text.h"
 #include "models/reasoning_loop.h"
 #include "models/turn_grammar.h"
@@ -34,6 +35,7 @@ struct State {
     bool opened_content                 = false;
     bool opened_call                    = false;
     LoopGuard loop;
+    CallLoopGuard call_loop; // over the turn's calls
 };
 
 } // namespace
@@ -244,6 +246,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             const bool stopped = m.terminalize(state, m.preview_output, true);
             return complete(count, stopped ? FinishReason::StopString : FinishReason::StopToken);
         }
+        const bool in_call = !m.raw && (state.parser.phase() == Phase::Name || state.parser.phase() == Phase::Args);
         StopMatch match;
         m.feed_token(state, token, m.preview_output, count, &match);
         if (thinking && budget && state.parser.phase() != Phase::Reasoning && state.model_thinking_tokens >= *budget) {
@@ -252,6 +255,11 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         if (match.found) {
             m.stop_at(state, match, m.preview_output);
             return complete(match.committed_tokens, FinishReason::StopString);
+        }
+        if (in_call) { state.call_loop.read(m.s.tokenizer->decoded_token(token).bytes); }
+        if (state.call_loop.detected()) {
+            m.terminalize(state, m.preview_output, false, false);
+            return complete(count, FinishReason::OutputLimit);
         }
     }
     const auto count = static_cast<std::uint32_t>(tokens.size());
@@ -447,7 +455,10 @@ std::vector<GeneratedToolCall> OutputSession::take_tool_calls() noexcept {
 bool OutputSession::has_tool_calls() const noexcept { return impl_ != nullptr && !impl_->tool_calls.empty(); }
 
 ToolCallParseDiagnostics OutputSession::tool_call_parse_diagnostics() const noexcept {
-    return impl_ != nullptr ? impl_->committed.parser.diagnostics() : ToolCallParseDiagnostics{};
+    if (impl_ == nullptr) { return {}; }
+    ToolCallParseDiagnostics out = impl_->committed.parser.diagnostics();
+    out.repeated_call_text       = impl_->committed.call_loop.detected();
+    return out;
 }
 
 std::uint32_t OutputSession::reasoning_tokens() const noexcept {

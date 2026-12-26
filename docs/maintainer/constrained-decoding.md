@@ -463,6 +463,14 @@ Nothing compiles for it, and the grammars below take it for free text. Until 202
 too, one rule for each length and each part of the terminator: 142 s of compile at 1,000 characters, and a
 refusal above 5,000. Muse Glimmer counts such values in its calls' companion in the same way.
 
+A mask that refuses the turn's end does not make the model want to go on. Muse Glimmer ends about one call in three right after its last
+`</atem:parameter>`; held to the closing tags, it opened parameters it had made up in 17 of 113 finished calls and in 7 of 120 never left
+them (one request, NVFP4, 26 December 2026). So a companion may name closing bytes the output can leave out
+(`GrammarStateConstraint::implied_closing`): where the matcher admits them, the session's mask also holds what it admits after them, and
+accepting such a token first feeds the matcher those bytes. The reader takes the call as whole. A model can also lose its way
+where no end is right (a JSON string whose quote it takes for closed): every family's output session ends a turn whose calls only
+repeat themselves (`models/call_loop.h`), looking at fixed counts of the request's own tokens, so drafts and other requests do not move it.
+
 A strict tool's JSON values and other constrained raw values (a pattern or members) are read
 by a second compiled grammar, the values grammar (`GrammarCompiler::compile_part`, `tool_grammar.cpp`):
 `<function=T>\n` and each such tool's parameter object from the converter, with nothing required. Each

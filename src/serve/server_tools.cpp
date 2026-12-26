@@ -62,6 +62,7 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
         into.arguments_unwrapped += round.arguments_unwrapped;
         into.required_arguments_missing += round.required_arguments_missing;
         into.notation_calls += round.notation_calls;
+        into.repeated_call_text = into.repeated_call_text || round.repeated_call_text;
         into.tolerant_recovered = into.tolerant_recovered || round.tolerant_recovered;
         into.recovered_from_reasoning = into.recovered_from_reasoning || round.recovered_from_reasoning;
         if (into.fallback_reason == infernix::ToolCallParseFallbackReason::None) {

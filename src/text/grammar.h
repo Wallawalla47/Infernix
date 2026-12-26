@@ -120,6 +120,9 @@ public:
     virtual void prepare() {}
     // Whether the output may end in the companion's state (with the matcher's completion, the observation's).
     [[nodiscard]] virtual bool complete() const noexcept { return true; }
+    // The closing bytes the output may leave unwritten in the current state (empty: none): where the matcher admits them, the tokens
+    // it admits after them are admitted here too, and stand behind them. Muse Glimmer often ends a call so.
+    [[nodiscard]] virtual std::string_view implied_closing() const noexcept { return {}; }
     // The companion's own grammars: the session's observation reports their compiles with the matcher's.
     [[nodiscard]] virtual std::vector<const GrammarPart*> parts() const { return {}; }
     // Clears the bits of the tokens refused in the current state.

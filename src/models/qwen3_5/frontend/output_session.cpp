@@ -1,4 +1,5 @@
 #include "models/qwen3_5/frontend/output_session.h"
+#include "models/call_loop.h"
 #include "models/output_text.h"
 #include "models/reasoning_loop.h"
 #include "models/qwen3_5/frontend/chat_template.h"
@@ -88,6 +89,7 @@ struct DecoderState {
     std::size_t quote_skip     = 0;
     std::optional<std::string> quote_probe;
     bool opened_by_token = false; // the open call's first byte, still to read, is the token that opened it
+    CallLoopGuard call_loop;      // over the turn's calls
 };
 
 inline constexpr std::string_view kToolCallClose = "</tool_call>";
@@ -727,6 +729,11 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             return complete(count, FinishReason::StopToken);
         }
         impl_->record_tool_call(token, bytes);
+        if (in_call) { impl_->preview_state.call_loop.read(bytes); }
+        if (impl_->preview_state.call_loop.detected()) {
+            terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+            return complete(count, FinishReason::OutputLimit);
+        }
     }
 
     const auto count = static_cast<std::uint32_t>(tokens.size());
@@ -929,8 +936,12 @@ PublishedOutput OutputSession::commit_preview() {
             impl_->state.in_reasoning
                 ? fi::GeneratedText{impl_->open_reasoning, impl_->open_reasoning_tool_calls}
                 : fi::GeneratedText{};
+        // A call that only repeated itself is no call the output's limit cut: the tolerant reader would keep what there is of it.
+        const bool repeated = impl_->state.call_loop.detected();
         fi::ToolCallOutputDecoder::Terminal terminal =
-            impl_->tool_call_output.finish(impl_->preview_finish_reason, open_reasoning);
+            impl_->tool_call_output.finish(repeated && !impl_->tool_call_output.constrained() ? FinishReason::StopString
+                                                                                              : impl_->preview_finish_reason,
+                                           open_reasoning);
         // A call whose closing lines ended the output completes at the end: its last raw value
         // could have gone on until then.
         for (ToolCallDelta& delta : impl_->tool_call_output.take_call_deltas()) {
@@ -938,6 +949,7 @@ PublishedOutput OutputSession::commit_preview() {
         }
         impl_->tool_calls      = std::move(terminal.tool_calls);
         impl_->tool_call_parse = terminal.diagnostics;
+        impl_->tool_call_parse.repeated_call_text = repeated;
         if (!terminal.content.empty()) {
             OutputDelta* content = nullptr;
             for (OutputDelta& delta : output) {

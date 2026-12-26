@@ -426,7 +426,8 @@ public:
     std::exception_ptr failure;
     int vocabulary;
     std::size_t words;
-    int tentative = 0; // tokens accepted since the last confirm (the matcher's rollback)
+    int tentative = 0; // the matcher's steps since the last confirm (its rollback)
+    std::vector<std::uint32_t> closed_mask; // fill()'s: the tokens after an implied closing
     std::unique_ptr<GrammarStateConstraint> companion;
     bool native   = false; // no matcher: the companion reads the whole output
     bool prepared = false; // the companion's own compiles were waited for
@@ -483,16 +484,43 @@ public:
 
     // Advances by one token: the matcher, unless the companion takes the token as text, then the
     // companion (a native session: the companion alone). Refused (nothing advanced): nullopt; else
-    // whether a step was taken that a discard undoes.
-    std::optional<bool> advance(std::int32_t token) {
-        if (native) { return companion->accept(token) ? std::optional<bool>(true) : std::nullopt; }
+    // the matcher's steps a discard undoes (a native session's are its companion's).
+    std::optional<int> advance(std::int32_t token) {
+        if (native) { return companion->accept(token) ? std::optional<int>(1) : std::nullopt; }
         const bool literal = companion && companion->literal(token);
-        if (!literal && (matcher->IsTerminated() || !matcher->AcceptToken(token))) { return std::nullopt; }
+        int steps = 0;
+        if (!literal) {
+            if (matcher->IsTerminated()) { return std::nullopt; }
+            if (matcher->AcceptToken(token)) {
+                steps = 1;
+            } else if (accept_closing()) {
+                if (!matcher->AcceptToken(token)) {
+                    matcher->Rollback(1);
+                    return std::nullopt;
+                }
+                steps = 2;
+            } else {
+                return std::nullopt;
+            }
+        }
         if (companion && !companion->accept(token)) {
-            if (!literal) { matcher->Rollback(1); }
+            rollback(steps);
             return std::nullopt;
         }
-        return !literal;
+        return steps;
+    }
+
+    // Takes the closing bytes the output may leave out here (GrammarStateConstraint::implied_closing), one step of the matcher.
+    bool accept_closing() {
+        const std::string_view closing = companion ? companion->implied_closing() : std::string_view();
+        return !closing.empty() && matcher->AcceptString(std::string(closing));
+    }
+
+    void fill_from_matcher(std::span<std::uint32_t> target) {
+        std::int64_t shape[] = {1, static_cast<std::int64_t>(words)};
+        DLTensor tensor{target.data(), {kDLCPU, 0}, 2, {kDLInt, 32, 1}, shape, nullptr, 0};
+        matcher->FillNextTokenBitmask(&tensor);
+        if (vocabulary % 32) { target.back() &= (1u << (vocabulary % 32)) - 1u; }
     }
 
     // The mask of the tokens allowed next; false when none is.
@@ -502,11 +530,14 @@ public:
             std::fill(target.begin(), target.end(), 0);
             return false;
         }
-        std::int64_t shape[] = {1, static_cast<std::int64_t>(words)};
-        DLTensor tensor{target.data(), {kDLCPU, 0}, 2, {kDLInt, 32, 1}, shape, nullptr, 0};
-        matcher->FillNextTokenBitmask(&tensor);
-        if (vocabulary % 32) { target.back() &= (1u << (vocabulary % 32)) - 1u; }
+        fill_from_matcher(target);
         if (companion) { companion->filter(target); }
+        if (accept_closing()) {
+            closed_mask.resize(words);
+            fill_from_matcher(closed_mask);
+            matcher->Rollback(1);
+            for (std::size_t word = 0; word < words; ++word) { target[word] |= closed_mask[word]; }
+        }
         return std::any_of(target.begin(), target.end(), [](std::uint32_t word) { return word != 0; });
     }
 };
@@ -889,15 +920,15 @@ GrammarSession::Masks GrammarSession::masks(std::span<const std::int32_t> drafts
             if (position == drafts.size()) { break; }
             // Rejected proposals are expected; advance only through the allowed token set.
             const auto draft = drafts[position];
-            std::optional<bool> moved;
+            std::optional<int> moved;
             if (reachable && !impl_->terminated() && draft >= 0 && draft < impl_->vocabulary &&
                 (allowed[draft / 32] & (1u << (draft % 32))) != 0) {
                 moved = impl_->advance(draft);
             }
             if (!moved) {
                 reachable = false;
-            } else if (*moved) {
-                ++advanced;
+            } else {
+                advanced += *moved;
             }
         }
     } catch (...) {
@@ -920,9 +951,9 @@ void GrammarSession::accept(std::span<const std::int32_t> tokens) {
     }
     WorkTimer timer(impl_->observed.timings_collected, impl_->observed.matcher_seconds);
     for (const auto token : tokens) {
-        const std::optional<bool> moved = impl_->advance(token);
+        const std::optional<int> moved = impl_->advance(token);
         if (!moved) throw std::logic_error("selected token violates the request grammar");
-        if (*moved) ++impl_->tentative;
+        impl_->tentative += *moved;
     }
 }
 
