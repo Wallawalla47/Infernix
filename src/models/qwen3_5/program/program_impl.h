@@ -684,6 +684,7 @@ public:
     // An artifact with offloaded experts: the Program's experts and their engine (offload.h); null
     // otherwise.
     std::unique_ptr<ProgramOffload> offload;
+    std::unique_ptr<WeightsAhead> weights_ahead; // RoundState::weights_ahead
     qwen3_5::RoundState io;
     Tensor prefill_hidden;
     std::optional<Tensor> score_hidden;
