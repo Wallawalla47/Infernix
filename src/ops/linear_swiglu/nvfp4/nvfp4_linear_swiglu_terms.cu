@@ -24,18 +24,7 @@ struct SwiGluTermsEpilogue : SwiGluTokenMajorMmaEpilogue {
     template <class S, bool Full, class Output>
     __device__ __forceinline__ void finish_tile(Output output, unsigned char* scratch, float (&acc)[S::kMmaTokens][S::kMmaRows][4], int row_begin,
                                                 int token_begin, int rows, int token_end) const {
-        const int tid = static_cast<int>(threadIdx.x) - kProducers<S>, lane = tid & 31;
-        const auto of = [&](int token) { return Full || token < token_end ? inverse[token] : 0.F; };
-#pragma unroll
-        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
-            const int token = token_begin + (tid >> 5) / S::kWarpsRows * S::kWarpTokens + mt * 16 + (lane >> 2);
-            const float low = of(token), high = of(token + 8);
-#pragma unroll
-            for (int mr = 0; mr < S::kMmaRows; ++mr) {
-                acc[mt][mr][0] = __fmul_rn(acc[mt][mr][0], low), acc[mt][mr][1] = __fmul_rn(acc[mt][mr][1], low);
-                acc[mt][mr][2] = __fmul_rn(acc[mt][mr][2], high), acc[mt][mr][3] = __fmul_rn(acc[mt][mr][3], high);
-            }
-        }
+        undo_column_scales<S, Full>(acc, inverse, token_begin, token_end);
         SwiGluTokenMajorMmaEpilogue::finish_tile<S, Full>(output, scratch, acc, row_begin, token_begin, rows, token_end);
     }
 };

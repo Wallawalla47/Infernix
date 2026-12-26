@@ -1,6 +1,7 @@
 // Speculative verification: ProgramImpl's members declared in program_impl.h.
 
 #include "models/qwen4/program/commit_wait_testing.h"
+#include "core/gpu_steps.h"
 #include "models/qwen4/program/program_impl.h"
 #include "core/pinned_upload.h"
 
@@ -255,6 +256,7 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     store_pinned_group({&accepted_words, 1}, s); // not behind the promotions on the copy engine (IC-48)
     if (commit_early) {
         // The commit waits behind its gate (CommitGate); the host waits for the results only.
+        if (gpu_steps::enabled()) { gpu_steps::mark(s, "the round's acceptance"); }
         results_ready_.record(s);
         commit_gate_.pending = true;
         try {

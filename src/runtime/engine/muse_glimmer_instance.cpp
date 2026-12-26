@@ -1,6 +1,7 @@
 #include "runtime/engine/muse_glimmer_instance.h"
 
 #include "core/device.h"
+#include "core/gpu_steps.h"
 #include "core/host_memory.h"
 #include "core/startup.h"
 #include "models/lora_pair.h"
@@ -43,17 +44,26 @@ void refuse(bool condition, const char* what) {
     if (condition) { throw std::invalid_argument(std::string("Muse Glimmer 1.5: ") + what); }
 }
 
-// The fast paths: with the NVFP4 weights the attention projections' and the head's, of every call; two of prompt calls over an INT8 history, which need one; and
-// where one of those two or --a8-activations runs, free-cache-resume (2026-12-23, ahead of its gate; a next turn's first token 47 -> 18 ms): a cached reply then
+// The fast paths: with the NVFP4 weights the attention projections' and the head's, of every call, and the MLP's of replies; two of prompt calls over an INT8
+// history, which need one; and where one of the last three or, with 8-bit weights, --a8-activations runs, free-cache-resume (2026-12-23, ahead of its gate; a next turn's first token 47 -> 18 ms): a cached reply then
 // holds the bits of decoding, not those of a prompt that repeats it.
-constexpr std::array kPaths{FastPath::AttentionA4Residual, FastPath::HeadA4Residual3, FastPath::PromptInt8Scores, FastPath::PromptPv8,
+constexpr std::array kPaths{FastPath::AttentionA4Residual, FastPath::HeadA4Residual3, FastPath::ReplyMlpA4Residual, FastPath::PromptInt8Scores, FastPath::PromptPv8,
                             FastPath::FreeCacheResume};
 bool runs(FastPath path, const EngineOptions& o, bool eight_bit);
+// ProgramSpec::mlp_terms and reply_terms.
+std::uint32_t prompt_terms(const EngineOptions& o, bool eight_bit) {
+    return eight_bit ? 0U : o.expert_a16_activations ? 3U : o.a8_activations ? 2U : 0U;
+}
+std::uint32_t reply_terms(const EngineOptions& o, bool eight_bit) {
+    return runs(FastPath::ReplyMlpA4Residual, o, eight_bit) ? 2U : prompt_terms(o, eight_bit);
+}
 bool prompts_differ(const EngineOptions& o, bool eight_bit) {
-    return o.a8_activations || runs(FastPath::PromptInt8Scores, o, eight_bit) || runs(FastPath::PromptPv8, o, eight_bit);
+    return (o.a8_activations && eight_bit) || prompt_terms(o, eight_bit) != reply_terms(o, eight_bit) || runs(FastPath::PromptInt8Scores, o, eight_bit) || runs(FastPath::PromptPv8, o, eight_bit);
 }
 bool applies(FastPath path, const EngineOptions& o, bool eight_bit) {
     if (path == FastPath::FreeCacheResume) { return o.purpose == EnginePurpose::Generation && o.context_cache.enabled && prompts_differ(o, eight_bit); }
+    // --a8-activations and --a16-activations give prompts and replies the same.
+    if (path == FastPath::ReplyMlpA4Residual) { return !eight_bit && !o.lossless && o.purpose == EnginePurpose::Generation && prompt_terms(o, eight_bit) == 0; }
     const bool terms = path == FastPath::AttentionA4Residual || path == FastPath::HeadA4Residual3; // of 4-bit weights
     return !o.lossless && (terms ? !eight_bit : o.kv_cache == KvCacheStorage::Int8Group64);
 }
@@ -145,23 +155,27 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
                    o.speculative.ngram_draft_tokens != 0 || o.speculative.ngram_draft_tokens_auto,
                "--lossless has no speculation (no --draft-model or --ngram-draft-tokens)");
     }
-    refuse(o.expert_a4_activations || o.expert_a16_activations,
-           eight_bit ? "8-bit weights take 16-bit activations, or in prompts 8-bit ones with --a8-activations"
-                     : "the checkpoint fixes its arithmetic: 4-bit activations in the MLP, 16-bit ones in the attention and the head");
-    refuse(o.a8_activations && !eight_bit,
-           "the NVFP4 checkpoint fixes its arithmetic; --a8-activations is for the artifact with 8-bit weights");
+    // The NVFP4 release takes 4-bit inputs in the MLP; replies take two terms by default. The options give it two or three, in prompts and replies alike, and
+    // --a16-activations gives the attention projections three as well: a token keeps its bits wherever it is computed.
+    refuse(eight_bit && (o.expert_a4_activations || o.expert_a16_activations),
+           "8-bit weights take 16-bit activations, or in prompts 8-bit ones with --a8-activations");
+    refuse(o.expert_a4_activations, "the MLP takes 4-bit activations by itself; --a8-activations and --a16-activations give it more");
+    refuse(o.a8_activations && o.expert_a16_activations, "--a8-activations and --a16-activations exclude each other");
     refuse(o.a8_activations && (o.lossless || !o.fast_paths), "--a8-activations is approximate: not with --reproducible or --lossless");
+    refuse(o.expert_a16_activations && o.lossless, "the lossless route sets its own activations: it refuses --a16-activations");
     // Its rows are 2.7 GB in BF16, of which a call reads 13 KB a token.
     o.embedding_host = o.embedding_host || eight_bit;
     for (const auto* paths : {&o.fast_path_candidates, &o.fast_path_exclusions}) {
         for (const FastPath path : *paths) {
             refuse(std::ranges::find(kPaths, path) == kPaths.end(),
-                   "its fast paths are attention-a4-residual, head-a4-residual-3 and, with --kv-dtype int8, prompt-int8-scores, prompt-pv8 and "
-                   "free-cache-resume");
-            refuse(eight_bit && (path == FastPath::AttentionA4Residual || path == FastPath::HeadA4Residual3),
-                   "attention-a4-residual and head-a4-residual-3 are for the NVFP4 weights; this artifact's are 8-bit");
+                   "its fast paths are attention-a4-residual, head-a4-residual-3, reply-mlp-a4-residual and, with --kv-dtype int8, prompt-int8-scores and "
+                   "prompt-pv8, and free-cache-resume");
+            refuse(eight_bit && (path == FastPath::AttentionA4Residual || path == FastPath::HeadA4Residual3 || path == FastPath::ReplyMlpA4Residual),
+                   "attention-a4-residual, head-a4-residual-3 and reply-mlp-a4-residual are for the NVFP4 weights; this artifact's are 8-bit");
+            refuse(path == FastPath::ReplyMlpA4Residual && (o.a8_activations || o.expert_a16_activations),
+                   "reply-mlp-a4-residual is a choice only without --a8-activations and --a16-activations, which set the MLP's inputs in replies too");
             refuse(path == FastPath::FreeCacheResume && !applies(path, o, eight_bit),
-                   "free-cache-resume is a choice only beside prompt-int8-scores, prompt-pv8 or --a8-activations: without them a cached reply changes no output, and "
+                   "free-cache-resume is a choice only beside reply-mlp-a4-residual, prompt-int8-scores, prompt-pv8 or --a8-activations: without them a cached reply changes no output, and "
                    "the prefix cache always keeps it");
             refuse(!applies(path, o, eight_bit), "--fast-path and --no-fast-path take prompt-int8-scores and prompt-pv8 with --kv-dtype int8 only");
         }
@@ -379,7 +393,9 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
                          .int8_scores  = runs(FastPath::PromptInt8Scores, options, eight_bit),
                          .pv8          = runs(FastPath::PromptPv8, options, eight_bit),
                          .weights      = bindings.config.weight_precision,
-                         .a8           = options.a8_activations,
+                         .a8           = options.a8_activations && eight_bit,
+                         .mlp_terms    = prompt_terms(options, eight_bit),
+                         .reply_terms  = reply_terms(options, eight_bit),
                          .lossless     = options.lossless,
                          .kv           = options.kv_cache,
                          .lora         = lora ? lora->rank : 0,
@@ -395,7 +411,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
         return drafted ? DFlash2Drafter::device_bytes(spec.context, spec.lanes, spec.chunk, call_widths(spec).back(), options.head_screens, spec.trees()) : 0;
     };
     const auto graph_bytes = [&](const ProgramSpec& spec) -> std::uint64_t {
-        return graphs ? kFirstGraphExtra + kGraphAllowance * graph_count(spec) : 0;
+        return graphs ? kFirstGraphExtra + kGraphAllowance * graph_count(spec) * gpu_steps::graph_memory_share() : 0;
     };
     // Everything beside the weights with the smallest pool.
     const auto floor_bytes = [&](const ProgramSpec& spec) -> std::uint64_t {
@@ -539,6 +555,8 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     if (spec.int8_scores) { load.prefill_signature += "+int8-scores"; }
     if (spec.pv8) { load.prefill_signature += "+pv8"; }
     if (spec.a8) { load.prefill_signature += "+a8"; }
+    if (spec.mlp_terms != 0) { load.prefill_signature += spec.mlp_terms == 2 ? "+mlp-a4r2" : "+a4r3"; }
+    if (spec.reply_terms != spec.mlp_terms) { load.prefill_signature += "+replies-a4r2"; }
     if (spec.replies && prompts_differ(options, eight_bit)) { load.prefill_signature += "+free-cache-resume"; }
     if (options.reference) { load.prefill_signature += "+reference"; }
     if (cache.enabled) {

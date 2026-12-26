@@ -188,9 +188,13 @@ before the step that reaches the prompt's end, so a short prompt (one step) over
 compile is still running yields the prefill turn while another lane has work, so the wait never holds
 another request; it then waits as it did before admission, holding its lane. A lane alone goes on with its
 prompt. A compile about to end (within 0.25 s by the token masks made so far, `GrammarSession::slow()`) is
-waited for in the prompt's last call as above; for a slower one the lane stays off that call, so the Engine's
-thread goes on admitting, cancelling and stopping, and a request that arrives is served (until 2026-12-25 it
-waited in the call, for minutes at worst). A compile that fails on
+waited for in the prompt's last unit as above; for a slower one the lane runs its prompt up to that unit and stays
+off it, so the Engine's thread goes on admitting, cancelling and stopping, and a request that arrives is served (until
+2026-12-25 it waited in the unit, for minutes at worst). The Program says whether the lane's next unit may complete its
+prompt (`prefill_may_complete`), from what sizes the unit. A compile that outlasts the prompt therefore costs up to that
+one unit's time, less the 0.25 s, beside waiting in it; a shorter one costs nothing. On Qwen4 with offloaded experts a long
+prompt is one walk of the layers, which waits before its last step: other lanes decode meanwhile, but a prompt that
+arrives waits for the walk, and so for the compile. A compile that fails on
 the worker (no request error is expected there: validation ran before) leaves every mask position dead,
 so the request fails at its first position with that compile's error.
 

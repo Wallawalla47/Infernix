@@ -1091,6 +1091,8 @@ public:
 
     // ---------------------------------------------------------------- execution
     PrefillProgress advance_prefill(SequenceHandle sequence, runtime::TokenMaskProvider* masks);
+    // Program::prefill_may_complete (rounds.cpp).
+    [[nodiscard]] bool prefill_may_complete(SequenceHandle sequence) const;
 
     // A prefill call's routes into the residency: the lane's prompt uses (note_prompt_routes), then the
     // round's policies. TEMPORARY (INFERNIX_TMP_CONTINUING_PROMPT=<fraction>, candidates CF-01): a prompt
@@ -3732,7 +3734,7 @@ private:
     // enqueued, never a bit.
     static constexpr std::uint32_t kWalkStepTokensBesideDecode = 4096;
     [[nodiscard]] std::uint32_t walk_step_layers(std::uint32_t index) const noexcept;
-    static constexpr std::uint32_t kWalkMaxTokens = 65536; // EngineCore::kLargestPrefillUnit is no smaller
+    static constexpr std::uint32_t kWalkMaxTokens = 65536;
     // A walk's MoE calls take up to this many columns (several chunks'): at 16,384 tokens the
     // experts run 33-50 % more effective TOPS than at 4,096, and at 32,768 a further 7-14 %
     // (infernix_offloaded_moe_ggml_test --bench; IQ3_S prefill +1.4 % at 32K tokens and +2.5 % at

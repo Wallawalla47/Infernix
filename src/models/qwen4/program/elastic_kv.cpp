@@ -41,7 +41,7 @@ std::optional<KvTopUp> ProgramImpl::top_up_kv() {
     out.pages       = out.floor_pages;
     // Without a startup capture (the lossless route, scoring) every graph the plan bounds may come at its first use.
     const std::uint32_t uncaptured = graph_set_.at_startup ? graph_set_.first_use : plan_.bytes.graph_bound;
-    out.allowance = kTopUpKeptBytes + static_cast<std::uint64_t>(uncaptured) * runtime::expert_offload::kGraphExecutableBytes;
+    out.allowance = kTopUpKeptBytes + static_cast<std::uint64_t>(uncaptured) * runtime::expert_offload::graph_executable_bytes();
     const VramSnapshot now = vram_->query();
     out.headroom           = runtime::expert_offload::display_headroom(now.display, false, options_.vram_headroom);
     const std::int64_t room = runtime::expert_offload::vram_room(now, out.headroom) - static_cast<std::int64_t>(out.allowance);

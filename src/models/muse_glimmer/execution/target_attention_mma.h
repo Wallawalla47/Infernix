@@ -79,7 +79,7 @@ struct TargetAttentionCall {
     const int* nodes              = nullptr;
     const int* lasts              = nullptr;
     const std::uint8_t* ancestors = nullptr;
-    // `out` as 4-bit terms too, for the projection that reads it: the bits ops::detail::encode_nvfp4_column_terms gives it under
+    // `out` as 4-bit terms too, two or three (terms.terms), for the projection that reads it: the bits ops::detail::encode_nvfp4_column_terms gives it under
     // the fixed scale `terms_scale`. Only a call whose rows' segments are combined by a launch of their own writes them
     // (target_attention says whether); in the tiled layout the last tile's padding is left as it was, which no stored output reads.
     ops::detail::Nvfp4ColumnTerms terms;

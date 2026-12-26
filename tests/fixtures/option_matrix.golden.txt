@@ -509,7 +509,31 @@ flash-next	--a8-activations	ok
 qwen4-moe	--a8-activations	ok
 inkling2	--a8-activations	ok
 mistral5	--a8-activations	ok
-muse-glimmer	--a8-activations	refused: Muse Glimmer 1.5: the NVFP4 checkpoint fixes its arithmetic; --a8-activations is for the artifact with 8-bit weights
+muse-glimmer	--a8-activations	ok
+qwen35-dense	--a8-activations --reproducible	refused: --a8-activations is approximate; the reproducible route (--reproducible) refuses it
+qwen35-moe	--a8-activations --reproducible	refused: --a8-activations is approximate; the reproducible route (--reproducible) refuses it
+qwen35-moe-offloaded	--a8-activations --reproducible	refused: --a8-activations is approximate; the reproducible route (--reproducible) refuses it
+flash-next	--a8-activations --reproducible	refused: --a8-activations is approximate; the reproducible route (--reproducible) refuses it
+qwen4-moe	--a8-activations --reproducible	refused: --a8-activations is approximate; the reproducible route (--reproducible) refuses it
+inkling2	--a8-activations --reproducible	refused: Inkling 2: --a8-activations is approximate; the reproducible route (--reproducible) refuses it
+mistral5	--a8-activations --reproducible	refused: Mistral 5 --a8-activations excludes lossless, reproducible and other activation overrides
+muse-glimmer	--a8-activations --reproducible	refused: Muse Glimmer 1.5: --a8-activations is approximate: not with --reproducible or --lossless
+qwen35-dense	--a16-activations --reproducible	ok
+qwen35-moe	--a16-activations --reproducible	ok
+qwen35-moe-offloaded	--a16-activations --reproducible	ok
+flash-next	--a16-activations --reproducible	ok
+qwen4-moe	--a16-activations --reproducible	ok
+inkling2	--a16-activations --reproducible	ok
+mistral5	--a16-activations --reproducible	ok
+muse-glimmer	--a16-activations --reproducible	ok
+qwen35-dense	--a16-activations --a8-activations	refused: --a16-activations runs with 16-bit activations: it excludes --expert-a4-activations and --a8-activations
+qwen35-moe	--a16-activations --a8-activations	refused: --a16-activations runs with 16-bit activations: it excludes --expert-a4-activations and --a8-activations
+qwen35-moe-offloaded	--a16-activations --a8-activations	refused: --a16-activations runs with 16-bit activations: it excludes --expert-a4-activations and --a8-activations
+flash-next	--a16-activations --a8-activations	refused: --a16-activations runs with 16-bit activations: it excludes --expert-a4-activations and --a8-activations
+qwen4-moe	--a16-activations --a8-activations	refused: --a16-activations runs with 16-bit activations: it excludes --expert-a4-activations and --a8-activations
+inkling2	--a16-activations --a8-activations	refused: Inkling 2: --a16-activations runs with 16-bit activations: it excludes --a8-activations
+mistral5	--a16-activations --a8-activations	refused: Mistral 5 --a8-activations excludes lossless, reproducible and other activation overrides
+muse-glimmer	--a16-activations --a8-activations	refused: Muse Glimmer 1.5: --a8-activations and --a16-activations exclude each other
 qwen35-dense	--chat-template template.jinja	ok
 qwen35-moe	--chat-template template.jinja	ok
 qwen35-moe-offloaded	--chat-template template.jinja	ok

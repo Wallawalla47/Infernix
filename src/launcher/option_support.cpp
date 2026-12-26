@@ -53,7 +53,7 @@ bool qwen4_35b_nvfp4(const ScannedModel& model) {
 }
 
 // --a16-activations has something to change: Inkling's prompt experts (A4R3 on its NVFP4 layers, W8A16 on its MXFP8 ones), the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B,
-// Flash-Next's W4A4 experts and Qwen4-35B-A3B's NVFP4 prompt experts (other artifacts already run 16-bit: the option's
+// Flash-Next's W4A4 experts, Muse Glimmer 1.5's NVFP4 layers and Qwen4-35B-A3B's NVFP4 prompt experts (other artifacts already run 16-bit: the option's
 // help).
 bool takes_a16(const ScannedModel& model) {
     const std::string formats = recipe_of(model) + " " + lower(model.quantization.value_or(""));
@@ -63,6 +63,8 @@ bool takes_a16(const ScannedModel& model) {
         return true;
     case ModelKind::Qwen35Dense:
         return contains_text(formats, "nvfp4");
+    case ModelKind::MuseGlimmer: // its 8-bit weights take 16 bits by themselves
+        return !muse_eight_bit(model);
     case ModelKind::FlashNext: {
         // Qwen4-35B-A3B's NVFP4 artifacts run their prompt experts on three A4 terms by default (expert-a4-residual-3), which
         // the option replaces with 16-bit activations; the FP8 artifact's block-FP8 experts already take 16-bit
@@ -102,8 +104,6 @@ bool supports_option(const OptionTable& table, const ScannedModel& model, std::s
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
-    // Of Muse Glimmer 1.5's two forms the one with 8-bit weights; the NVFP4 checkpoint fixes its arithmetic.
-    if (flag == "--a8-activations" && kind == ModelKind::MuseGlimmer) { return muse_eight_bit(model); }
     // YaRN raises the context ceiling to the native length times its factor, at most the Engine's 1,048,576 positions
     // (qwen4 TextConfig::context_ceiling): a model whose native length is already that (Qwen4-35B-A3B) has nothing to
     // gain from it.

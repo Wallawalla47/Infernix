@@ -218,11 +218,18 @@ def test_specdist_samples_reach_the_step_and_a_smaller_result_is_not_reused_for_
     earlier = tmp_path / "earlier"
     steps, _ = plan(tmp_path, ("q35",), out="earlier")
     default = next(s for s in steps if s["name"] == "e2e-q35-specdist")
-    assert "--samples" not in default["argv"] and default["minutes"] == 60
+    assert default["argv"][default["argv"].index("--samples") + 1] == str(certify.SPECDIST_SAMPLES)
+    assert default["minutes"] == 80
     (earlier / "checks" / "e2e-q35-specdist.json").write_text('{"passed": true}', encoding="utf-8")
     finished(earlier)
     steps, _ = plan(tmp_path, ("q35",), extra=("--reuse", str(earlier)), out="same")
     assert "e2e-q35-specdist" not in {s["name"] for s in steps}
+    # A result from before the default grew says nothing about its samples: made again.
+    saved = json.loads((earlier / "plan.json").read_text(encoding="utf-8"))
+    assert saved["inputs"]["e2e-q35-specdist"].pop("samples") == certify.SPECDIST_SAMPLES
+    (earlier / "plan.json").write_text(json.dumps(saved), encoding="utf-8")
+    steps, _ = plan(tmp_path, ("q35",), extra=("--reuse", str(earlier)), out="before")
+    assert "e2e-q35-specdist" in {s["name"] for s in steps}
     steps, _ = plan(tmp_path, ("q35",), extra=("--reuse", str(earlier), "--specdist-samples", "16000"), out="more")
     larger = next(s for s in steps if s["name"] == "e2e-q35-specdist")
     assert larger["argv"][larger["argv"].index("--samples") + 1] == "16000"

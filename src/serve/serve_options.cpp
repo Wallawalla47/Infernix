@@ -171,6 +171,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--seed"},
     ServeOptionArity{"--greedy", false},
     ServeOptionArity{"--log-level"},
+    ServeOptionArity{"--gpu-step-trace", false},
     ServeOptionArity{"--plan"},
 };
 
@@ -417,7 +418,8 @@ std::string serve_usage_text(const char* argv0) {
            "                             the bit-exact artifact's default already);\n"
            "                             Inkling 2's prompt experts (three A4 terms on its NVFP4\n"
            "                             layers by default; its decode and verification run\n"
-           "                             16-bit by default).\n"
+           "                             16-bit by default); every NVFP4 layer of Muse Glimmer\n"
+           "                             1.5 (three A4 terms; --a8-activations: two in its MLP).\n"
            "                             Changes the output; the default is recommended\n"
            "                             (default: off; other artifacts already run 16-bit)\n"
            "  --a8-activations           8-bit activations where they measured faster: decode\n"
@@ -946,6 +948,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             error|critical|off; default info)\n"
            "  --log-file PATH            also append plain timestamped log records to PATH\n"
            "                             beside the console (each written as it is logged)\n"
+           "  --gpu-step-trace           diagnosis: when the GPU finishes nothing for a\n"
+           "                             second, log which steps stand still; costs a\n"
+           "                             little speed and some VRAM (default off)\n"
            "  --cors                     send permissive CORS headers for browser UIs\n"
            "  --usage-chunk-choice       give the streamed usage chunk a zero-delta choice so\n"
            "                             strict parsers that reject choices:[] accept it\n"
@@ -1107,6 +1112,10 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
         }
         if (arg == "--weights") {
             options.weights = product::parse_mistral5_weights(require_value("--weights"));
+            continue;
+        }
+        if (arg == "--gpu-step-trace") {
+            options.gpu_step_trace = true;
             continue;
         }
         if (arg == "--cpu-rates") {

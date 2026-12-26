@@ -54,7 +54,6 @@ bool nvfp4_linear_column_invariant_route(std::int32_t n, std::int32_t k) noexcep
 std::int32_t nvfp4_column_terms_row_major(const Weight& w) {
     const auto* shape = find_shape(w.n, w.k);
     if (shape == nullptr || shape->terms_row_major < 0) throw std::invalid_argument("nvfp4 column terms: no route at this shape");
-    if (shape->a4 != nullptr) refuse_nvfp4_static_a4_as_a16(w); // the terms are for weights whose release has no activation quantizer
     return shape->terms_row_major;
 }
 
@@ -62,7 +61,8 @@ void linear_nvfp4_column_terms(const Nvfp4ColumnTerms& x, const Weight& w, Tenso
     validate_nvfp4_weight(w, "nvfp4 column terms");
     const std::int32_t row_major = nvfp4_column_terms_row_major(w);
     const Nvfp4LinearShape& shape = *find_shape(w.n, w.k);
-    if ((y.dtype != DType::BF16 && !(shape.fp32_output && y.dtype == DType::FP32)) || !y.is_contiguous() || y.ne[0] != w.n || y.ne[1] <= 0 || x.terms != shape.term_count) {
+    if ((y.dtype != DType::BF16 && !(shape.fp32_output && y.dtype == DType::FP32)) || !y.is_contiguous() || y.ne[0] != w.n || y.ne[1] <= 0 ||
+        (x.terms != shape.term_count && !(shape.fine_terms && x.terms == kNvfp4FineTerms))) {
         throw std::invalid_argument("nvfp4 column terms: invalid output or planes");
     }
     if (y.ne[1] > row_major) return launch_nvfp4_column_terms_tma(w, x, y, stream);

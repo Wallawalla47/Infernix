@@ -298,9 +298,13 @@ enum class FastPath : std::uint8_t {
     // Muse Glimmer 1.5: the output head's activations as three NVFP4 terms under the column's own power-of-two scale, on the FP4 Tensor
     // Cores (ops::rg16_head_terms) instead of exact 16-bit sums, in every call: a token's logits do not depend on the call.
     HeadA4Residual3,
+    // Muse Glimmer 1.5, the NVFP4 weights: decoding, verification and recomputed replies take the MLP's two inputs as two NVFP4 terms
+    // (ops::detail::rounded_mlp_terms_nvfp4), prompts as the release's one. Closer to the BF16 weights at 0.5 % of a reply's speed
+    // (2026-12-26). A cached reply then holds other bits than a prompt that repeats it (free-cache-resume).
+    ReplyMlpA4Residual,
 };
 
-inline constexpr std::array<FastPath, 52> kFastPaths{
+inline constexpr std::array<FastPath, 53> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -329,7 +333,7 @@ inline constexpr std::array<FastPath, 52> kFastPaths{
     FastPath::PromptInt8Scores,    FastPath::Q8DualInt8,
     FastPath::Q8DualInt8Input,     FastPath::Bf16PromptMma,
     FastPath::Mxfp4Bf16Prompt,     FastPath::AttentionA4Residual,
-    FastPath::HeadA4Residual3};
+    FastPath::HeadA4Residual3,     FastPath::ReplyMlpA4Residual};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -385,6 +389,7 @@ inline constexpr std::array<FastPath, 52> kFastPaths{
     case FastPath::Mxfp4Bf16Prompt: return "mxfp4-bf16-prompt";
     case FastPath::AttentionA4Residual: return "attention-a4-residual";
     case FastPath::HeadA4Residual3: return "head-a4-residual-3";
+    case FastPath::ReplyMlpA4Residual: return "reply-mlp-a4-residual";
     }
     return "unknown";
 }

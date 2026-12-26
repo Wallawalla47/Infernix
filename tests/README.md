@@ -909,7 +909,8 @@ rounds and a thinking budget's forced tokens under penalties; `paused` and `paus
 (Inkling 2, Nano and Muse Glimmer; the Qwen families' own tests run the same steps); `reply` requires a next turn that repeats
 a reply to resume at its end and to go on as the reply would have, on the default route, and where replies are kept on the
 reproducible route too (Muse Glimmer) to equal an uncached run, also after a pause inside a reply; `next_turn` requires the idle prefill to
-compute the history as the next request renders it, after a text and after a tool call. A family is a record in
+compute the history as the next request renders it, after a text and after a tool call; `slow_grammar` requires a lone prompt to run
+beside its grammar's compile but for its last unit, while other requests are served. A family is a record in
 `tests/models/conformance/family_record.h`; a scenario it does not support is named there with the reason.
 `infernix_inkling2_lossless_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT`) checks the `--lossless` route's cache form
 (generation) against its window form (scoring), the exact oracle: a 1,226-token sequence's logits byte for byte over

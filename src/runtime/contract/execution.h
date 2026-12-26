@@ -118,6 +118,12 @@ inline std::atomic<std::uint64_t>& penalty_counted() noexcept {
     static std::atomic<std::uint64_t> tokens{0};
     return tokens;
 }
+// The prefill units that completed a prompt although the Program had said they would not (Program::prefill_may_complete): with a
+// slow grammar the Engine's thread would have waited in them. 0 in every test. Process-wide.
+inline std::atomic<std::uint64_t>& unforeseen_prompt_ends() noexcept {
+    static std::atomic<std::uint64_t> units{0};
+    return units;
+}
 // Pauses the next request whose prompt has run this many tokens and is not complete, once, as a prompt the ablation gate cuts
 // is paused: nothing is short, and it is restored at once. Pressure reaches that state only by timing. 0: off. Read after
 // each prompt call that leaves a prompt incomplete. Process-wide.

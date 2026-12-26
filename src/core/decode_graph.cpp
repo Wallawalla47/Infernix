@@ -1,13 +1,13 @@
 #include "core/decode_graph.h"
 
 #include "core/device.h"
+#include "core/gpu_steps.h"
+#include "core/graph_node_name.h"
 #include "core/nvtx.h"
 #include "core/temporary_switches.h"
 #ifdef INFERNIX_PDL_SKEW
 #include "core/pdl_skew.h"
 #endif
-
-#include <cuda.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -60,32 +60,11 @@ void dump_graph_edges(cudaGraph_t graph) {
     std::vector<cudaGraphNode_t> from(edge_count), to(edge_count);
     std::vector<cudaGraphEdgeData> data(edge_count);
     CUDA_CHECK(cudaGraphGetEdges(graph, from.data(), to.data(), data.data(), &edge_count));
-    const auto kernel = [](cudaGraphNode_t node) {
-        cudaGraphNodeType type{};
-        CUDA_CHECK(cudaGraphNodeGetType(node, &type));
-        return type == cudaGraphNodeTypeKernel;
-    };
-    const auto name = [&](cudaGraphNode_t node) -> std::string {
+    const auto kernel = [](cudaGraphNode_t node) { return graph_node_type(node) == cudaGraphNodeTypeKernel; };
+    const auto name   = [&](cudaGraphNode_t node) -> std::string {
         if (!kernel(node)) { return "-"; }
-        // The generic node query (CUDA 13.5 marks the per-type cudaGraphKernelNodeGetParams for deprecation).
-        cudaGraphNodeParams params{};
-        CUDA_CHECK(cudaGraphNodeGetParams(node, &params));
-        const cudaKernelNodeParamsV2& kernel_params = params.kernel;
-        const char* symbol = nullptr;
-        bool named = false;
-        switch (kernel_params.functionType) {
-        case cudaKernelFunctionTypeKernel:
-            named = cuKernelGetName(&symbol, reinterpret_cast<CUkernel>(kernel_params.kern)) == CUDA_SUCCESS;
-            break;
-        case cudaKernelFunctionTypeFunction:
-            named = cuFuncGetName(&symbol, reinterpret_cast<CUfunction>(kernel_params.cuFunc)) == CUDA_SUCCESS;
-            break;
-        default: // a device entry (a __global__ function pointer), or unspecified
-            named = cudaFuncGetName(&symbol, kernel_params.func) == cudaSuccess;
-            if (!named) { (void)cudaGetLastError(); }
-            break;
-        }
-        return named && symbol != nullptr ? std::string(symbol) : std::string("?");
+        const std::string symbol = graph_kernel_symbol(node);
+        return symbol.empty() ? "?" : symbol;
     };
     std::size_t kernels = 0;
     for (cudaGraphNode_t node : nodes) { kernels += kernel(node) ? 1 : 0; }
@@ -106,7 +85,7 @@ void dump_graph_edges(cudaGraph_t graph) {
 DecodeGraphDefinition::~DecodeGraphDefinition() { reset(); }
 
 DecodeGraphDefinition::DecodeGraphDefinition(DecodeGraphDefinition&& other) noexcept
-    : graph_(other.graph_) {
+    : graph_(other.graph_), trace_(std::move(other.trace_)) {
     other.graph_ = nullptr;
 }
 
@@ -115,6 +94,7 @@ DecodeGraphDefinition& DecodeGraphDefinition::operator=(DecodeGraphDefinition&& 
 
     reset();
     graph_ = other.graph_;
+    trace_ = std::move(other.trace_);
 
     other.graph_ = nullptr;
     return *this;
@@ -144,14 +124,15 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
         destroy_graph(graph);
         CUDA_CHECK(err);
     }
-#ifdef INFERNIX_PDL_SKEW
     try {
+#ifdef INFERNIX_PDL_SKEW
         pdl::skew_graph(graph);
+#endif
+        trace_ = gpu_steps::instrument(graph);
     } catch (...) {
         destroy_graph(graph);
         throw;
     }
-#endif
 
     graph_ = graph;
 }
@@ -238,6 +219,7 @@ void DecodeGraphDefinition::capture_gated_chain(
 #ifdef INFERNIX_PDL_SKEW
         for (cudaGraph_t graph : skewed) { pdl::skew_graph(graph, true); }
 #endif
+        trace_ = gpu_steps::instrument(chain);
     } catch (...) {
         destroy_graph(chain);
         throw;
@@ -247,12 +229,15 @@ void DecodeGraphDefinition::capture_gated_chain(
 
 bool DecodeGraphDefinition::ready() const noexcept { return graph_ != nullptr; }
 
-void DecodeGraphDefinition::reset() noexcept { destroy_graph(graph_); }
+void DecodeGraphDefinition::reset() noexcept {
+    destroy_graph(graph_);
+    trace_.reset();
+}
 
 DecodeGraphExecutable::~DecodeGraphExecutable() { reset(); }
 
 DecodeGraphExecutable::DecodeGraphExecutable(DecodeGraphExecutable&& other) noexcept
-    : exec_(other.exec_) {
+    : exec_(other.exec_), trace_(std::move(other.trace_)) {
     other.exec_ = nullptr;
 }
 
@@ -260,6 +245,7 @@ DecodeGraphExecutable& DecodeGraphExecutable::operator=(DecodeGraphExecutable&& 
     if (this == &other) { return *this; }
 
     reset();
+    trace_      = std::move(other.trace_);
     exec_       = other.exec_;
     other.exec_ = nullptr;
     return *this;
@@ -286,13 +272,19 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
         }
         CUDA_CHECK(err);
     }
-    exec_ = exec;
+    exec_  = exec;
+    trace_ = definition.trace_;
 }
 
 void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
     nvtx::ScopedRange update_range(nvtx::Name::CudaGraphUpdate, nvtx::Category::Graph);
     if (!ready() || !definition.ready()) {
         throw std::logic_error("CUDA Graph update requires a definition and executable");
+    }
+    // The notes are nodes of the graph: one definition with them and one without cannot replace each other.
+    if ((trace_ == nullptr) != (definition.trace_ == nullptr)) {
+        throw std::runtime_error("--gpu-step-trace has no room for every graph of this start (it can note about a "
+                                 "million steps): start without it, or with fewer lanes or a shorter --draft-tokens");
     }
 
     cudaGraphExecUpdateResultInfo result{};
@@ -306,6 +298,7 @@ void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
             "CUDA Graph executable update failed: " + std::string(cudaGetErrorName(err)) +
             " (update result " + std::to_string(static_cast<int>(result.result)) + ")");
     }
+    trace_ = definition.trace_; // the executable's kernels now count for this definition
 }
 
 void DecodeGraphExecutable::upload(cudaStream_t stream) {
@@ -323,11 +316,19 @@ void DecodeGraphExecutable::launch(cudaStream_t stream) {
     // This range executes for every replay; ranges in the captured body execute only at capture.
     nvtx::ScopedRange launch_range(nvtx::Name::CudaGraphLaunch, nvtx::Category::Graph);
     if (!ready()) { throw std::logic_error("cannot launch an empty CUDA Graph executable"); }
+    if (trace_) { trace_->launched(); }
     CUDA_CHECK(cudaGraphLaunch(exec_, stream));
 }
 
 bool DecodeGraphExecutable::ready() const noexcept { return exec_ != nullptr; }
 
-void DecodeGraphExecutable::reset() noexcept { destroy_graph_exec(exec_); }
+void DecodeGraphExecutable::reset() noexcept {
+    destroy_graph_exec(exec_);
+    trace_.reset();
+}
+
+void DecodeGraphExecutable::label_trace(const std::string& label) {
+    if (trace_) { trace_->set_label(label); }
+}
 
 } // namespace infernix

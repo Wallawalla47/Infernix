@@ -115,8 +115,9 @@ void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ po
                                                                                    static_cast<int>(blockIdx.x), group, h, planes.fixed);
             }
         } else {
-            constexpr auto layout = Planes == Form::Terms ? ops::detail::Nvfp4ScaleLayout::RowMajor : ops::detail::kNvfp4ColumnTermsTiled;
-            ops::detail::encode_nvfp4_column<h, ops::detail::kNvfp4ColumnTerms, layout>(
+            constexpr bool fine   = Planes == Form::FineTerms || Planes == Form::TiledFineTerms;
+            constexpr auto layout = Planes == Form::Terms || Planes == Form::FineTerms ? ops::detail::Nvfp4ScaleLayout::RowMajor : ops::detail::kNvfp4ColumnTermsTiled;
+            ops::detail::encode_nvfp4_column<h, fine ? ops::detail::kNvfp4FineTerms : ops::detail::kNvfp4ColumnTerms, layout>(
                 planes.terms, static_cast<int>(blockIdx.x), 0.F, [&](int group, std::uint32_t(&words)[8]) {
                     const uint4 low = ops::load_vec<uint4>(row + group * 16), high = ops::load_vec<uint4>(row + group * 16 + 8);
                     words[0] = low.x, words[1] = low.y, words[2] = low.z, words[3] = low.w;
@@ -133,6 +134,8 @@ auto kernel_for(Form form) {
            : form == Form::Codes ? post_residual_next<Cut, Form::Codes>
            : form == Form::Fixed16 ? post_residual_next<Cut, Form::Fixed16>
            : form == Form::Fixed8  ? post_residual_next<Cut, Form::Fixed8>
+           : form == Form::FineTerms ? post_residual_next<Cut, Form::FineTerms>
+           : form == Form::TiledFineTerms ? post_residual_next<Cut, Form::TiledFineTerms>
                                  : post_residual_next<Cut, Form::TiledTerms>;
 }
 
@@ -172,9 +175,11 @@ Receipt try_fused(const Tensor& branch, const Tensor& post_gain, Tensor& residua
         throw std::invalid_argument("Muse fused residual RMS: an invalid cut");
     }
     const bool fixed = planes.form == Form::Fixed16 || planes.form == Form::Fixed8;
+    const bool fine  = planes.form == Form::FineTerms || planes.form == Form::TiledFineTerms;
     if (fixed ? !planes.fixed.high || !planes.fixed.scales || planes.fixed.stride < rows || (planes.form == Form::Fixed16) != (planes.fixed.low != nullptr)
         : planes.form == Form::Codes ? !planes.codes.codes || !planes.codes.scales || planes.codes.terms != 1 || !(planes.divisor > 0.F)
-                                   : planes.form != Form::None && (!planes.terms.codes || !planes.terms.scales || !planes.terms.inverse)) {
+                                   : planes.form != Form::None && (!planes.terms.codes || !planes.terms.scales || !planes.terms.inverse ||
+                                                                   planes.terms.terms != (fine ? ops::detail::kNvfp4FineTerms : ops::detail::kNvfp4ColumnTerms))) {
         throw std::invalid_argument("Muse fused residual RMS: no planes for the encoded output");
     }
     const auto kernel = cut.active() ? kernel_for<true>(planes.form) : kernel_for<false>(planes.form);

@@ -108,6 +108,15 @@ set_tests_properties(infernix_decode_graph_test PROPERTIES SKIP_RETURN_CODE 77)
 infernix_add_test(infernix_decode_graph_gated_test GPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decode_graph_gated.cu"
   LIBRARIES infernix_core)
 set_tests_properties(infernix_decode_graph_gated_test PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME infernix_decode_graph_gated_traced_test COMMAND infernix_decode_graph_gated_test --gpu-step-trace)
+set_tests_properties(infernix_decode_graph_gated_traced_test PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+
+# --gpu-step-trace: what it says and when, and on the device.
+infernix_add_test(infernix_gpu_steps_report_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_gpu_steps_report.cpp"
+  LIBRARIES infernix_core)
+infernix_add_test(infernix_gpu_steps_test GPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_gpu_steps.cu"
+  LIBRARIES infernix_core)
+set_tests_properties(infernix_gpu_steps_test PROPERTIES SKIP_RETURN_CODE 77)
 
 if(INFERNIX_PDL_SKEW)
   # The PDL skew build's graph skew (core/pdl_skew.h): stale reads before the wait, none after it.

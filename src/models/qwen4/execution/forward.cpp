@@ -1,5 +1,6 @@
 #include "models/qwen4/execution/forward.h"
 
+#include "core/gpu_steps.h"
 #include "core/kv_window_rows.h"
 #include "core/layout.h"
 #include "infernix/ops/causal_conv1d_silu.h"
@@ -1365,6 +1366,7 @@ void Forward::embed_impl(A& a, const ForwardBatch* batch, Tensor& residual) {
         }
         ops::hyper_connection_expand(x0, dim(config_.hc.streams), residual, s);
         if (batch->embedded_consumed != nullptr) { batch->embedded_consumed->record(s); }
+        if (gpu_steps::enabled()) { gpu_steps::mark(s, "the embedding"); }
     } else {
         (void)batch;
         if (const EmbeddingLora& e = parameters_.embedding_lora; e.present()) { plan_scratch(a, token_lora_workspace_bytes(std::max(e.rank, e.always.rank), T)); }
@@ -1482,6 +1484,7 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
         Tensor xm = inject_mix_impl(a, y, layer, block.mlp_hc, inject, residual, batch, nullptr);
         if constexpr (kRuns<A>) {
             if (layer + 1 == config_.num_hidden_layers) { capture_hidden(*batch, layer, xm); }
+            note_step(layer, config_.layer_types[layer] == MixerKind::Gdn ? "recurrence" : "attention");
         }
         // YC-01: the last layer's MoE over the trailing columns whose final residuals are read (their logits). The
         // mix stays whole: a layer walk mixes each chunk whole too, and its MoE then takes the same columns.
@@ -1513,6 +1516,7 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
         }
         updates_ = nullptr;
         if constexpr (kRuns<A>) {
+            note_step(layer, "experts");
             if (tap != nullptr) {
                 const std::pair<std::vector<Tensor>*, const Tensor*> copies[] = {
                     {tap->mixer_inputs, &xa}, {tap->mixer_outputs, &y}, {tap->moe_inputs, &xm}, {tap->moe_outputs, &ym}};
@@ -1751,6 +1755,7 @@ void Forward::layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* ba
         (void)inject_mix_impl(a, y, layer, block.mlp_hc, inject, residual, batch, &xm);
         if constexpr (kRuns<A>) {
             if (layer + 1 == config_.num_hidden_layers) { capture_hidden(*batch, layer, xm); }
+            note_step(layer, config_.layer_types[layer] == MixerKind::Gdn ? "recurrence" : "attention");
         }
     } catch (const std::exception&) {
         runtime::rethrow_with_context("qwen4/layers/" + std::to_string(layer) + ": ");
@@ -1810,10 +1815,15 @@ void Forward::layer_moe_impl(A& a, std::uint32_t layer, const ForwardBatch* batc
                               nullptr, route_skipped, &residual, chunks, trimmed);
         if constexpr (kRuns<A>) {
             inject_lane(ym, layer, AblateParameters::Lane::Mlp, inject, residual, device_.stream, batch);
+            note_step(layer, "experts");
         }
     } catch (const std::exception&) {
         runtime::rethrow_with_context("qwen4/layers/" + std::to_string(layer) + ": ");
     }
+}
+
+void Forward::note_step(std::uint32_t layer, const char* part) const {
+    if (gpu_steps::enabled()) { gpu_steps::mark(device_.stream, "layer " + std::to_string(layer) + " " + part); }
 }
 
 std::int32_t Forward::last_layer_kept(std::int32_t columns) const noexcept {

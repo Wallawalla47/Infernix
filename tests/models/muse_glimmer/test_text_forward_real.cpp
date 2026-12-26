@@ -4,7 +4,7 @@
 //     seen: 0.31 over these cases, and 0.48 with the final norm's gain read as 1 + weight. The 8-bit weights are at 0.056;
 //   - with 16-bit activations, with attention-a4-residual's 4-bit terms and with head-a4-residual-3's beside them (the default) a call's
 //     columns have the bits of one-column calls at every width, narrow and wide, so logits do not depend on how the prefix cache cut a
-//     prompt, nor on a round's width. The same of the 8-bit weights with 16-bit activations and with --a8-activations.
+//     prompt, nor on a round's width. The same with --a8-activations and --a16-activations, and of the 8-bit weights with 16-bit activations and with --a8-activations.
 
 #include "models/muse_glimmer/execution/dflash2_drafter.h"
 #include "program_driver.h"
@@ -37,16 +37,20 @@ struct Route {
     const char* name;
     double limit;
     bool terms = false, head_terms = false, a8 = false;
+    std::uint32_t mlp_terms = 0;
 };
 std::vector<Route> routes_of(WeightPrecision weights) {
     if (weights == WeightPrecision::Q8G128) { return {{"16 bits", 0.1}, {.name = "8-bit activations", .limit = 0.2, .a8 = true}}; }
-    return {{"16 bits", 0.39}, {"4-bit terms in the attention projections", 0.39, true}, {"4-bit terms there and in the head", 0.39, true, true}};
+    return {{"16 bits", 0.39}, {"4-bit terms in the attention projections", 0.39, true}, {"4-bit terms there and in the head", 0.39, true, true},
+            {.name = "--a8-activations", .limit = 0.39, .terms = true, .head_terms = true, .mlp_terms = 2},
+            {.name = "--a16-activations", .limit = 0.39, .terms = true, .head_terms = true, .mlp_terms = 3},
+            {.name = "--a16-activations --reproducible", .limit = 0.39, .mlp_terms = 3}};
 }
 
 // The logits of positions first - 1 on (the last token is a target only), computed in calls of `width` tokens.
 std::vector<float> logits_of(const MuseGlimmerInstance& instance, DeviceContext& device, const std::vector<TokenId>& ids,
                              std::uint32_t width, std::uint32_t first, const Route& route) {
-    ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = width, .score_rows = std::min(width, 64U), .terms = route.terms, .head_terms = route.head_terms, .a8 = route.a8};
+    ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = width, .score_rows = std::min(width, 64U), .terms = route.terms, .head_terms = route.head_terms, .a8 = route.a8, .mlp_terms = route.mlp_terms, .reply_terms = route.mlp_terms};
     spec.pages = minimum_pages(spec);
     Program program(instance.trunk, plan_program(fitted(instance.trunk, spec)), device);
     ScoreOptions options;

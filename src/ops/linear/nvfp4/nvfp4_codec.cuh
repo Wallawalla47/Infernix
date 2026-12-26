@@ -173,8 +173,8 @@ __device__ __forceinline__ std::uint32_t pack_nvfp4_e2m1x4(float2 a, float2 b) {
 // elements 4q..4q+3 (`packed`: their BF16 values, two a word) and returns their two code bytes per term (bytes 2q and
 // 2q+1 of the group's eight) and every term's scale. The group's max reduces over the quad (a maximum is exact in any
 // order); each lane divides and packs its own four values, a quarter of the one-lane form's latency. `mask` names the
-// quad's lanes, which all take part. Reciprocal: one term, the codes of quantize_nvfp4_k16<true>.
-template <int Terms, bool Reciprocal = false>
+// quad's lanes, which all take part.
+template <int Terms>
 __device__ __forceinline__ void quantize_nvfp4_terms_quad(uint2 packed, float input_scale_divisor, unsigned mask,
                                                           std::uint16_t (&codes)[Terms], std::uint8_t (&scales)[Terms]) {
     const float2 first = bf16x2_bits_to_float2(packed.x), second = bf16x2_bits_to_float2(packed.y);
@@ -196,14 +196,6 @@ __device__ __forceinline__ void quantize_nvfp4_terms_quad(uint2 packed, float in
         // A zero scale encodes zero; the remainder carries on to the next term unchanged.
         if (scales[term] == 0) { continue; }
         const float scale = decode_nvfp4_e4m3(scales[term]);
-        if constexpr (Reciprocal) {
-            static_assert(Terms == 1);
-            const float gain = __fmul_rn(input_scale_divisor, __fdiv_rn(1.0F, scale));
-            codes[0] = static_cast<std::uint16_t>(
-                pack_nvfp4_e2m1x4(make_float2(__fmul_rn(first.x, gain), __fmul_rn(first.y, gain)),
-                                  make_float2(__fmul_rn(second.x, gain), __fmul_rn(second.y, gain))));
-            return;
-        }
         const std::uint32_t pair_codes =
             pack_nvfp4_e2m1x4(make_float2(__fdiv_rn(remainder[0].x, scale), __fdiv_rn(remainder[0].y, scale)),
                               make_float2(__fdiv_rn(remainder[1].x, scale), __fdiv_rn(remainder[1].y, scale)));
@@ -218,12 +210,82 @@ __device__ __forceinline__ void quantize_nvfp4_terms_quad(uint2 packed, float in
     }
 }
 
+// __nv_cvt_float_to_fp8(__fdiv_rn(max_abs, 6), saturating, E4M3) and 1 / decode_nvfp4_e4m3(scale), bit for bit, without the division's test of its
+// operands' exponents, which keeps the compiler from running several quotients side by side. test_nvfp4_group_scale.cu compares every
+// magnitude and every scale (0 gives an infinity or a NaN).
+__device__ __forceinline__ std::uint8_t nvfp4_group_scale(float max_abs) {
+    const float x = fminf(max_abs, 4096.0F); // past 6 * 448 the scale saturates
+    const float q = __fmul_rn(x, 1.0F / 6.0F);
+    return __nv_cvt_float_to_fp8(fmaf(fmaf(-6.0F, q, x), 1.0F / 6.0F, q), __NV_SATFINITE, __NV_E4M3);
+}
+__device__ __forceinline__ float nvfp4_scale_reciprocal(float scale) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(scale));
+    return fmaf(r, fmaf(-scale, r, 1.0F), r);
+}
+// The E2M1 code of __fdiv_rn(x, scale) is that of this quotient, for every x up to 4096 in magnitude and every scale but zero, whose
+// nvfp4_scale_reciprocal is `inverse`; without the division's branch either. The same test compares them all.
+__device__ __forceinline__ float nvfp4_scaled_quotient(float x, float scale, float inverse) {
+    const float q = __fmul_rn(x, inverse);
+    return copysignf(fmaf(fmaf(-scale, q, x), inverse, q), x);
+}
+
+// quantize_nvfp4_terms_quad on several groups side by side, with one reciprocal a term and group instead of a division a value: of one
+// term the bytes of quantize_nvfp4_k16<true>, of several those of quantize_nvfp4_terms_words<Terms, true>. Not Reciprocal: the bytes of
+// quantize_nvfp4_terms_quad.
+template <int Terms, bool Reciprocal = true, int Groups>
+__device__ __forceinline__ void quantize_nvfp4_terms_quads(const uint2 (&packed)[Groups], float input_scale_divisor, unsigned mask,
+                                                           std::uint16_t (&codes)[Groups][Terms], std::uint8_t (&scales)[Groups][Terms]) {
+    float2 remainder[Groups][2];
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+        // One term's codes come from the values times one gain, as quantize_nvfp4_k16<true>'s do.
+        const float gain = Terms == 1 && Reciprocal ? 1.0F : input_scale_divisor;
+        const float2 first = bf16x2_bits_to_float2(packed[g].x), second = bf16x2_bits_to_float2(packed[g].y);
+        remainder[g][0] = make_float2(__fmul_rn(first.x, gain), __fmul_rn(first.y, gain));
+        remainder[g][1] = make_float2(__fmul_rn(second.x, gain), __fmul_rn(second.y, gain));
+    }
+#pragma unroll
+    for (int term = 0; term < Terms; ++term) {
+        float top[Groups];
+#pragma unroll
+        for (int g = 0; g < Groups; ++g) {
+            top[g] = fmaxf(fmaxf(fabsf(remainder[g][0].x), fabsf(remainder[g][0].y)), fmaxf(fabsf(remainder[g][1].x), fabsf(remainder[g][1].y)));
+            if constexpr (Terms == 1 && Reciprocal) { top[g] = __fmul_rn(top[g], input_scale_divisor); }
+        }
+#pragma unroll
+        for (int step = 1; step <= 2; ++step)
+#pragma unroll
+            for (int g = 0; g < Groups; ++g) { top[g] = fmaxf(top[g], __shfl_xor_sync(mask, top[g], step)); }
+#pragma unroll
+        for (int g = 0; g < Groups; ++g) {
+            scales[g][term]     = nvfp4_group_scale(top[g]);
+            const float scale   = decode_nvfp4_e4m3(scales[g][term]);
+            float inverse       = nvfp4_scale_reciprocal(scale);
+            if constexpr (Terms == 1 && Reciprocal) { inverse = __fmul_rn(input_scale_divisor, inverse); }
+            const auto quotient      = [&](float v) { return Reciprocal ? __fmul_rn(v, inverse) : nvfp4_scaled_quotient(v, scale, inverse); };
+            const std::uint32_t four = pack_nvfp4_e2m1x4(make_float2(quotient(remainder[g][0].x), quotient(remainder[g][0].y)),
+                                                         make_float2(quotient(remainder[g][1].x), quotient(remainder[g][1].y)));
+            // A zero scale encodes zero; what remains is as small for the next term.
+            codes[g][term] = scales[g][term] == 0 ? std::uint16_t{0} : static_cast<std::uint16_t>(four);
+            if (term + 1 < Terms) {
+#pragma unroll
+                for (int pair = 0; pair < 2; ++pair) {
+                    const float2 code     = decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(codes[g][term] >> (8 * pair)));
+                    remainder[g][pair].x = __fsub_rn(remainder[g][pair].x, __fmul_rn(code.x, scale));
+                    remainder[g][pair].y = __fsub_rn(remainder[g][pair].y, __fmul_rn(code.y, scale));
+                }
+            }
+        }
+    }
+}
+
 // The same with the lane's elements at `source` (8-byte aligned).
-template <int Terms, bool Reciprocal = false>
+template <int Terms>
 __device__ __forceinline__ void quantize_nvfp4_terms_k16_quad(const __nv_bfloat16* source, float input_scale_divisor,
                                                               unsigned mask, std::uint16_t (&codes)[Terms],
                                                               std::uint8_t (&scales)[Terms]) {
-    quantize_nvfp4_terms_quad<Terms, Reciprocal>(load_vec<uint2>(source), input_scale_divisor, mask, codes, scales);
+    quantize_nvfp4_terms_quad(load_vec<uint2>(source), input_scale_divisor, mask, codes, scales);
 }
 
 // The A4 residual profile: one K16 group as a sum of NVFP4 terms. The remainder starts at the
@@ -231,8 +293,8 @@ __device__ __forceinline__ void quantize_nvfp4_terms_k16_quad(const __nv_bfloat1
 // E4M3 scale of max/6, E2M1 codes of value/scale), and the next term encodes what that term's
 // decoded code * scale left. Term 0 is therefore bit-identical to quantize_nvfp4_k16, and every term
 // shares its divisor, so the MMA sums the terms' products into one accumulator under the same alpha.
-// `represented`: the group's BF16 values, two a word.
-template <int Terms>
+// `represented`: the group's BF16 values, two a word. Reciprocal: one division a term and group instead of one a value.
+template <int Terms, bool Reciprocal = false>
 __device__ __forceinline__ void quantize_nvfp4_terms_words(const std::uint32_t (&represented)[8],
                                                            float input_scale_divisor,
                                                            Nvfp4QuantizedK16 (&terms)[Terms]) {
@@ -260,11 +322,12 @@ __device__ __forceinline__ void quantize_nvfp4_terms_words(const std::uint32_t (
         if (quantized.scale == 0) { continue; }
 
         const float scale = decode_nvfp4_e4m3(quantized.scale);
+        const float inverse = Reciprocal ? __fdiv_rn(1.0F, scale) : 0.0F;
+        const auto quotient = [&](float v) { return Reciprocal ? __fmul_rn(v, inverse) : __fdiv_rn(v, scale); };
         float2 quotients[8];
 #pragma unroll
         for (int pair = 0; pair < 8; ++pair) {
-            quotients[pair] = make_float2(__fdiv_rn(remainder[pair].x, scale),
-                                          __fdiv_rn(remainder[pair].y, scale));
+            quotients[pair] = make_float2(quotient(remainder[pair].x), quotient(remainder[pair].y));
         }
         pack_nvfp4_e2m1x16(quotients, terms[term].codes_lo, terms[term].codes_hi);
         if (term + 1 == Terms) { break; }
@@ -277,6 +340,58 @@ __device__ __forceinline__ void quantize_nvfp4_terms_words(const std::uint32_t (
                 decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(word >> (8 * (pair & 3))));
             remainder[pair].x = __fsub_rn(remainder[pair].x, __fmul_rn(code.x, scale));
             remainder[pair].y = __fsub_rn(remainder[pair].y, __fmul_rn(code.y, scale));
+        }
+    }
+}
+
+// quantize_nvfp4_terms_words on several groups side by side, the same bytes, without a division's branch: a lane that holds whole groups waits
+// for its own results, which a branch a value keeps the compiler from overlapping. Values times the divisor up to 4096 in magnitude.
+template <int Terms, bool Reciprocal, int Groups>
+__device__ __forceinline__ void quantize_nvfp4_terms_groups(const std::uint32_t (&represented)[Groups][8], float input_scale_divisor,
+                                                            Nvfp4QuantizedK16 (&terms)[Groups][Terms]) {
+    float2 remainder[Groups][8];
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+#pragma unroll
+        for (int pair = 0; pair < 8; ++pair) {
+            const float2 value = bf16x2_bits_to_float2(represented[g][pair]);
+            remainder[g][pair] = make_float2(__fmul_rn(value.x, input_scale_divisor), __fmul_rn(value.y, input_scale_divisor));
+        }
+    }
+#pragma unroll
+    for (int term = 0; term < Terms; ++term) {
+#pragma unroll
+        for (int g = 0; g < Groups; ++g) {
+            float top[8]; // a tree: three steps to wait for instead of fifteen
+#pragma unroll
+            for (int pair = 0; pair < 8; ++pair) { top[pair] = fmaxf(fabsf(remainder[g][pair].x), fabsf(remainder[g][pair].y)); }
+#pragma unroll
+            for (int half = 4; half > 0; half >>= 1) {
+#pragma unroll
+                for (int i = 0; i < half; ++i) { top[i] = fmaxf(top[i], top[i + half]); }
+            }
+            Nvfp4QuantizedK16& to = terms[g][term];
+            to.scale              = nvfp4_group_scale(top[0]);
+            const float scale     = decode_nvfp4_e4m3(to.scale);
+            const float inverse   = nvfp4_scale_reciprocal(scale);
+            const auto quotient   = [&](float v) { return Reciprocal ? __fmul_rn(v, inverse) : nvfp4_scaled_quotient(v, scale, inverse); };
+            float2 quotients[8];
+#pragma unroll
+            for (int pair = 0; pair < 8; ++pair) { quotients[pair] = make_float2(quotient(remainder[g][pair].x), quotient(remainder[g][pair].y)); }
+            std::uint32_t low, high;
+            pack_nvfp4_e2m1x16(quotients, low, high);
+            // A zero scale encodes zero; the remainder carries on to the next term unchanged.
+            to.codes_lo = to.scale == 0 ? 0U : low;
+            to.codes_hi = to.scale == 0 ? 0U : high;
+            if (term + 1 < Terms) {
+#pragma unroll
+                for (int pair = 0; pair < 8; ++pair) {
+                    const std::uint32_t word = pair < 4 ? to.codes_lo : to.codes_hi;
+                    const float2 code        = decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(word >> (8 * (pair & 3))));
+                    remainder[g][pair].x     = __fsub_rn(remainder[g][pair].x, __fmul_rn(code.x, scale));
+                    remainder[g][pair].y     = __fsub_rn(remainder[g][pair].y, __fmul_rn(code.y, scale));
+                }
+            }
         }
     }
 }

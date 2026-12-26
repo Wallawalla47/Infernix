@@ -58,6 +58,10 @@ concept EngineProgramContract = requires(typename Types::Program& program, const
     // A finished request's expert cache counters and the prompt tokens its snapshots made reusable.
     { finished.expert_cache } -> std::convertible_to<std::optional<ExpertCacheStats>>;
     { finished.cache_created_prompt_tokens } -> std::convertible_to<std::optional<std::uint32_t>>;
+    // Whether the sequence's next prefill unit may complete its prompt, and so draw its first token: the unit a grammar
+    // still compiling holds up (constrained-decoding §3.2). Answered by what sizes the unit; true where the unit may still
+    // grow. A Replay's units draw nothing.
+    { view.prefill_may_complete(sequence) } -> std::same_as<bool>;
     // Prompt calls that take several lanes' prefill units (engine-architecture "Prefill groups").
     { program.prefill_joins(sequences, sequence) } -> std::same_as<bool>;
     program.advance_prefill_group(sequences, nullptr, nullptr);

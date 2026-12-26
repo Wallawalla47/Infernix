@@ -33,7 +33,8 @@ inline std::optional<int> side_by_side_within(const FamilyRecord& family, const 
     const Tokens shared = prompt(engine, 1536, 40000); // twice in the pool while both compute it
     const Tokens p = joined(shared, prompt(engine, 60, 41000)), q = joined(shared, prompt(engine, 60, 42000));
     const std::uint64_t before = engine.runtime_stats().hybrid_blocks_duplicate;
-    GenerationHandle shorter   = engine.submit(engine.prepare_tokens(p), greedy(2, true));
+    // Still there when the longer one publishes the common blocks: a request that ends before gives its pages back first.
+    GenerationHandle shorter   = engine.submit(engine.prepare_tokens(p), greedy(32, true));
     GenerationHandle longer    = engine.submit(engine.prepare_tokens(q), greedy(4096 - static_cast<std::uint32_t>(q.size()), true));
     (void)shorter.wait();
     std::string error;

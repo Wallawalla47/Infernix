@@ -187,6 +187,7 @@ RULES: dict[str, Rule] = {
     "--log-stats-panel": Rule(DROP, _TRAFFIC),
     "--log-level": Rule(DROP, _TRAFFIC),
     "--log-file": Rule(DROP, _WRITES),
+    "--gpu-step-trace": Rule(DROP, "a diagnosis of a GPU that stands still; it slows decoding, the arithmetic stays"),
     "--cors": Rule(DROP, _TRAFFIC),
     "--usage-chunk-choice": Rule(DROP, _TRAFFIC),
     "--claude-code-usage-compat": Rule(DROP, _TRAFFIC),

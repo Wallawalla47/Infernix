@@ -239,6 +239,8 @@ public:
     std::uint32_t pause_replay_tokens(SequenceHandle s) const noexcept;
     bool start_pause(SequenceHandle, runtime::ExecutionTiming* = nullptr);
     ReplayProgress advance_replay(SequenceHandle, runtime::ExecutionTiming* = nullptr);
+    // Whether the lane's next unit may complete its prompt (runtime/contract/program.h).
+    [[nodiscard]] bool prefill_may_complete(SequenceHandle s) const noexcept;
     // Whether `companion`'s remaining prompt may join the units' last
     // prompt call, and that call (prefill_group.cpp).
     [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
@@ -359,6 +361,9 @@ private:
     int prompt_limit() const noexcept;
     // The columns of a paired prompt call of this request, 0 when it cannot make one now.
     int pair_limit(const Lane& l) const noexcept;
+    // The tokens the lane's next prompt call computes: what the expert cache lends room for now, cut behind a gate's probe or
+    // at an exact tap.
+    std::uint32_t next_prompt_call(const Lane& l) const noexcept;
     // Whether prompts have a route of their own. Generated tokens fed again then run the exact one, in a
     // workspace planned for narrow calls (plan_program), and one call holds generated_limit() of them.
     bool prompt_route() const noexcept;

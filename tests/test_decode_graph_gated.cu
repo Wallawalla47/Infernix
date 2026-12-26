@@ -6,18 +6,23 @@
 #include "core/arena.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
+#include "core/gpu_steps.h"
 #include "core/pdl.cuh"
 #include "runtime/speculative/draft_length.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <exception>
 #include <iostream>
 #include <limits>
 #include <random>
+#include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -60,7 +65,8 @@ std::vector<int> expected_trace(const std::vector<float>& script, double thresho
 
 } // namespace
 
-int main() {
+// With --gpu-step-trace the same chains run with a note behind every step (core/gpu_steps.h).
+int main(int argc, char** argv) {
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
     if (cuda_unavailable(count_err) || (count_err == cudaSuccess && count == 0)) {
@@ -72,6 +78,8 @@ int main() {
         return 1;
     }
     try {
+        const bool traced = argc > 1 && std::string_view(argv[1]) == "--gpu-step-trace";
+        if (traced) { infernix::gpu_steps::enable(); }
         infernix::DeviceContext device(0);
         const cudaStream_t s = device.stream;
         infernix::DeviceArena trace_memory(sizeof(int) * kSteps);
@@ -310,7 +318,15 @@ int main() {
             std::cerr << "the length gate's cases do not reach every stop\n";
             ++length_failures;
         }
-        return failures == 0 && limited_failures == 0 && product_failures == 0 && length_failures == 0 ? 0 : 1;
+        // Traced: every step is noted, also of the chains that stopped early (the last notes come a moment after the stream).
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!infernix::gpu_steps::unfinished().empty() && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const std::vector<std::string> open = infernix::gpu_steps::unfinished();
+        for (const std::string& line : open) { std::cerr << "never noted: " << line << '\n'; }
+        std::cout << (traced ? "traced\n" : "");
+        return failures == 0 && limited_failures == 0 && product_failures == 0 && length_failures == 0 && open.empty() ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "gated decode graph test failed: " << error.what() << '\n';
         return 1;

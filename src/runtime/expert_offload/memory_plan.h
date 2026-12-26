@@ -129,8 +129,8 @@ inline constexpr std::uint64_t kLedgerMiB = 1ULL << 20;
 // memory only, so a budget below free memory is not stacked on it.
 inline constexpr std::uint64_t kVramBudgetMarginBytes = 64 * kLedgerMiB;
 // Device memory one CUDA graph executable may take once instantiated (graphs are captured lazily,
-// after sizing).
-inline constexpr std::uint64_t kGraphExecutableBytes = 4 * kLedgerMiB;
+// after sizing): 4 MiB, more with --gpu-step-trace (gpu_steps::graph_memory_share).
+[[nodiscard]] std::uint64_t graph_executable_bytes(std::uint32_t traced = 3U) noexcept;
 
 struct VramDemand {
     // --vram-headroom-mib; empty selects it from the display state.
@@ -141,7 +141,7 @@ struct VramDemand {
     // CUDA graph executables the Program may instantiate after sizing, and what each may take: a fixed
     // pool reserves for all of them (internal_reserve); an elastic one shrinks for them instead.
     std::uint32_t graphs      = 0;
-    std::uint64_t graph_bytes = kGraphExecutableBytes;
+    std::uint64_t graph_bytes = graph_executable_bytes();
     // Device allocations still to be made besides the frames (taken from free memory and budget).
     std::uint64_t fixed = 0;
     // One expert frame, and the most frames the residency uses.

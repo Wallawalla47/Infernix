@@ -6,6 +6,21 @@
 
 namespace infernix::models::qwen4::detail {
 
+// A layer walk takes at least two units and completes the prompt in the one that reaches the last layer: a lane whose grammar
+// still compiles stops before that one, with the walk open, so other lanes decode but do not prefill until it has run
+// (context_blocks), as when it yields to a decoding lane. Ending the span earlier instead would let the compile's time choose
+// the prompt's calls, and with them its bits.
+bool ProgramImpl::prefill_may_complete(SequenceHandle sequence) const {
+    const std::uint32_t index = lane_of(sequence);
+    const Lane& lane          = lanes_[index];
+    if (lane.phase != Phase::Prefill || lane.replay) { return false; }
+    if (walk_.active) {
+        return walk_.lane == index && walk_.end_call == lane.calls.size() &&
+               walk_.next_layer + walk_step_layers(index) >= c_.num_hidden_layers;
+    }
+    return lane.next_call + 1 >= lane.calls.size() || pair_ready(lane);
+}
+
 PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::TokenMaskProvider* masks) {
     const GrammarScope grammar(*this, masks);
     const auto start  = Clock::now();

@@ -431,8 +431,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             offload_round_geometry(max_concurrency, draft_window, prefill_chunk, idle_prefill_width, speculative_backend,
                                    neural_draft_window, ngram_draft_window, device.device);
         geometry.graph_bound = static_cast<std::uint32_t>(
-            (graph_allowance_bytes + runtime::expert_offload::kGraphExecutableBytes - 1) /
-            runtime::expert_offload::kGraphExecutableBytes);
+            (graph_allowance_bytes + runtime::expert_offload::graph_executable_bytes() - 1) /
+            runtime::expert_offload::graph_executable_bytes());
         geometry.wide_pass_bytes  = std::max(workspace_plan.text_prefill_wide, workspace_plan.mtp_prefill_wide);
         geometry.wide_pass_ladder = workspace_plan.prefill_wide_ladder;
         geometry.kv_growth_bytes  = kv_elastic ? kv_elastic->reserved_bytes() - kv_elastic->mapped_bytes() : 0U;

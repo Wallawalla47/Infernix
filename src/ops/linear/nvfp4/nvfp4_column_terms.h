@@ -1,7 +1,7 @@
 #pragma once
 
 // LinearPolicy::AllowA4Residual on matrices whose release quantizes the weights only (Muse Glimmer 1.5's attention
-// projections, DFlash2 drafters' MLPs): the activations as a sum of NVFP4 terms on the 4-bit tensor cores, at every width.
+// projections, DFlash2 drafters' MLPs), and on its calibrated MLP where a call asks for more than 4 bits: the activations as a sum of NVFP4 terms on the 4-bit tensor cores, at every width.
 //
 // A column x is scaled by a power of two p, exactly, and each group of 16 values is encoded as quantize_nvfp4_terms_k16
 // does: term 0 the NVFP4 encoding, each later term the encoding of what the earlier ones left. p makes the group scales fit
@@ -57,10 +57,13 @@ Nvfp4ColumnTerms allocate_nvfp4_column_terms(Arena& arena, std::int32_t tokens, 
 }
 
 // The columns of x [K, T] BF16 as terms in `layout`, row-major or kNvfp4ColumnTermsTiled. `fixed`: every column's p, a power of
-// two that keeps their magnitudes within 6 * 448; 0: each column's own. Three terms: K = 5120 and 1536, row-major.
-void encode_nvfp4_column_terms(const Tensor& x, const Nvfp4ColumnTerms& to, Nvfp4ScaleLayout layout, float fixed, cudaStream_t stream);
+// two that keeps their magnitudes within 6 * 448; 0: each column's own. Three terms: K = 5120 and 1536, row-major, and
+// K = 4096, 6656 and 19968 in both layouts. `reciprocal`, K = 19968: codes from one division a term and group instead of one a value,
+// which differ where a value lies between two codes; the bytes a fused MLP writes for its product (nvfp4_rounded_mlp_fused.h).
+void encode_nvfp4_column_terms(const Tensor& x, const Nvfp4ColumnTerms& to, Nvfp4ScaleLayout layout, float fixed, cudaStream_t stream,
+                               bool reciprocal = false);
 
-// The GEMM over planes encoded in kNvfp4ColumnTermsTiled: the bits of the row-major tiles.
+// The GEMM over planes encoded in kNvfp4ColumnTermsTiled: the bits of the row-major tiles. Three terms: K = 4096, 6656 and 19968.
 void launch_nvfp4_column_terms_tma(const Weight& w, const Nvfp4ColumnTerms& x, Tensor& y, cudaStream_t stream);
 
 // ops::linear under AllowA4Residual over columns that are encoded already: y [N, T] BF16. Up to nvfp4_column_terms_row_major(w)

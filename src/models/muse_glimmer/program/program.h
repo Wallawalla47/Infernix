@@ -64,6 +64,9 @@ struct ProgramSpec {
     bool pv8                 = false; // prompt-pv8, the same: TrunkCall::pv8
     WeightPrecision weights  = WeightPrecision::Nvfp4ModelOpt; // the trunk's matrices
     bool a8                  = false; // --a8-activations: TrunkCall::a8 of the prompt calls, with 8-bit weights
+    std::uint32_t mlp_terms  = 0;     // TrunkCall::mlp_terms of the prompt calls, with NVFP4 ones: 2 under --a8-activations, 3 under --a16-activations
+    std::uint32_t reply_terms = 0;    // of decoding, verification and recomputed replies: 2 with reply-mlp-a4-residual, else mlp_terms
+    [[nodiscard]] std::uint32_t most_terms() const noexcept { return mlp_terms > reply_terms ? mlp_terms : reply_terms; }
     bool lossless            = false; // --lossless: the trunk's exact route, every call eager
     KvCacheStorage kv        = KvCacheStorage::BFloat16; // the global layers' (--kv-dtype): BF16 or INT8-G64
     std::uint32_t lora       = 0;     // --lora: the adapter's rank, whose terms need more workspace; 0: none
@@ -149,6 +152,8 @@ public:
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle, runtime::ExecutionTiming* = nullptr);
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle, runtime::ExecutionTiming* = nullptr,
                                                   runtime::TokenMaskProvider* = nullptr);
+    // Whether the lane's next unit may complete its prompt (runtime/contract/program.h).
+    [[nodiscard]] bool prefill_may_complete(SequenceHandle s) const noexcept;
     // Short prompts, or the short ends of prompts a cached prefix covers, in one call (prompt_group.h). Every column takes the kernels
     // a decode round does, so its bits are the ones it has alone.
     [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;

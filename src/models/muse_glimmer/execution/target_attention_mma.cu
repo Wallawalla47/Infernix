@@ -407,7 +407,7 @@ struct OutputTerms { // TargetAttentionCall::terms, or its `fixed`
     bool eight_bits; // of `fixed`
     [[nodiscard]] bool any() const { return scale != 0.F || fixed.high != nullptr; }
 };
-template <bool Rotated, bool Nodes>
+template <bool Rotated, bool Nodes, bool Fine>
 __global__ void __launch_bounds__(kCombineHeads * 32, 4) combine_kernel(Args a, OutputTerms terms) {
     static_assert(kD == 4 * 32 && kMaxSegments <= 2 * 32);
     __shared__ float2 stats[kCombineHeads][kMaxSegments]; // each segment's maximum and sum; sum 0: it lies before the row's window
@@ -475,7 +475,7 @@ __global__ void __launch_bounds__(kCombineHeads * 32, 4) combine_kernel(Args a, 
         return;
     }
     if (terms.scale == 0.F) { return; }
-    ops::detail::store_nvfp4_column_quad<kHeads * kD, ops::detail::kNvfp4ColumnTerms>(terms.to, terms.tiled, row, column, values, terms.scale);
+    ops::detail::store_nvfp4_column_quad<kHeads * kD, Fine ? ops::detail::kNvfp4FineTerms : ops::detail::kNvfp4ColumnTerms>(terms.to, terms.tiled, row, column, values, terms.scale);
     if (column == 0) { terms.to.inverse[row] = ops::detail::inverse_power_of_two(terms.scale); }
 }
 
@@ -1033,9 +1033,11 @@ Cut cut_blocks(int blocks, int round, int rows, int units, int segments) {
 
 template <bool Nodes>
 void launch_combine(const Args& args, const OutputTerms& terms, bool rotated, int rows, cudaStream_t stream) {
+    const bool fine = terms.scale != 0.F && terms.to.terms == ops::detail::kNvfp4FineTerms;
     const dim3 heads(kHeads / kCombineHeads, static_cast<unsigned>(rows));
     CUDA_CHECK(pdl::launch_consumer({heads, dim3(kCombineHeads * 32), 0, stream},
-                                    rotated ? combine_kernel<true, Nodes> : combine_kernel<false, Nodes>, args, terms));
+                                    fine ? (rotated ? combine_kernel<true, Nodes, true> : combine_kernel<false, Nodes, true>)
+                                         : (rotated ? combine_kernel<true, Nodes, false> : combine_kernel<false, Nodes, false>), args, terms));
 }
 
 } // namespace
@@ -1068,7 +1070,8 @@ bool target_attention(const TargetAttentionCall& call, void* scratch, std::size_
                                        static_cast<std::uint32_t>(call.fixed.stride) < call.batch * call.rows)) {
         throw std::invalid_argument("Muse target attention: no planes for the fixed-point output");
     }
-    if (call.terms_scale != 0.F && (!(call.terms_scale > 0.F) || !call.terms.codes || !call.terms.scales || !call.terms.inverse)) {
+    if (call.terms_scale != 0.F && (!(call.terms_scale > 0.F) || !call.terms.codes || !call.terms.scales || !call.terms.inverse ||
+                                   (call.terms.terms != ops::detail::kNvfp4ColumnTerms && call.terms.terms != ops::detail::kNvfp4FineTerms))) {
         throw std::invalid_argument("Muse target attention: no planes for the encoded output");
     }
     const int sms    = sm_count();

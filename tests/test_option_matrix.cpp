@@ -116,6 +116,9 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--dynamic-lora", "adapter", "--ablation-gate", "gate.safetensors", "--lora", "always"},
     {"--dynamic-lora", "adapter", "--ablation-gate", "gate.safetensors", "--lora", "always", "--loop-adapter", "loop.safetensors"},
     {"--a8-activations"},
+    {"--a8-activations", "--reproducible"},
+    {"--a16-activations", "--reproducible"},
+    {"--a16-activations", "--a8-activations"},
     {"--chat-template", "template.jinja"},
     {"--host-context-mib", "1024"},
     {"--host-context-mib", "0"}, // the cache on the GPU alone, which only the Qwen3.5 family's can be
@@ -213,8 +216,29 @@ std::string outcome(const Kind& kind, std::vector<std::string> arguments) {
             eight_bit("--lossless", {.lossless = true}, "");
             eight_bit("--a8-activations --lossless", {.lossless = true, .a8_activations = true}, "is approximate");
             eight_bit("--a8-activations --reproducible", {.a8_activations = true, .fast_paths = false}, "is approximate");
+            eight_bit("--a16-activations", {.expert_a16_activations = true}, "8-bit weights take 16-bit activations");
             eight_bit("--fast-path attention-a4-residual", {.fast_path_candidates = {FastPath::AttentionA4Residual}}, "are for the NVFP4 weights");
             eight_bit("--fast-path prompt-pv8", {.fast_path_candidates = {FastPath::PromptPv8}}, "");
+            eight_bit("--no-fast-path reply-mlp-a4-residual", {.fast_path_exclusions = {FastPath::ReplyMlpA4Residual}}, "are for the NVFP4 weights");
+            const auto four_bit = [&](const char* what, EngineOptions options, const char* refusal) {
+                options.artifact_path = "model.infernix";
+                std::string got;
+                try {
+                    (void)runtime::normalize_muse_glimmer_options(runtime::normalize_muse_glimmer_options(std::move(options), true, false), true, false);
+                } catch (const std::invalid_argument& e) { got = e.what(); }
+                if (*refusal == 0 ? !got.empty() : got.find(refusal) == std::string::npos) {
+                    throw std::logic_error(std::string("Muse Glimmer 1.5 with NVFP4 weights, ") + what + ": " + (got.empty() ? "accepted" : got));
+                }
+            };
+            four_bit("--no-fast-path reply-mlp-a4-residual", {.fast_path_exclusions = {FastPath::ReplyMlpA4Residual}}, "");
+            four_bit("--reproducible --fast-path reply-mlp-a4-residual", {.fast_paths = false, .fast_path_candidates = {FastPath::ReplyMlpA4Residual}}, "");
+            four_bit("--a8-activations --fast-path reply-mlp-a4-residual", {.a8_activations = true, .fast_path_candidates = {FastPath::ReplyMlpA4Residual}}, "only without --a8-activations");
+            // Beside BF16 keys and values a cached reply differs from a prompt that repeats it where replies have more bits.
+            four_bit("--kv-dtype bf16 --no-fast-path free-cache-resume",
+                     {.fast_path_exclusions = {FastPath::FreeCacheResume}, .kv_cache = KvCacheStorage::BFloat16, .kv_cache_auto = false}, "");
+            four_bit("--kv-dtype bf16 --no-fast-path reply-mlp-a4-residual --no-fast-path free-cache-resume",
+                     {.fast_path_exclusions = {FastPath::ReplyMlpA4Residual, FastPath::FreeCacheResume}, .kv_cache = KvCacheStorage::BFloat16, .kv_cache_auto = false},
+                     "is a choice only beside");
         } else {
             runtime::validate_engine_options(engine, kind.architecture, kind.offloaded);
             (void)runtime::normalize_engine_options(std::move(engine), kind.architecture, kind.offloaded, {});

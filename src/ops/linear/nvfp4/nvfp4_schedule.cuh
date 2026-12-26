@@ -148,7 +148,7 @@ struct Nvfp4A4TmaMmaSchedule {
     // Terms > 1 is the A4 residual profile: each stage holds that many activation planes, each
     // multiplied by the same weight tile into one accumulator.
     static constexpr int kTerms = Terms;
-    static_assert(Terms == 1 || Terms == 2);
+    static_assert(Terms >= 1 && Terms <= 3);
     // Each scale tile serves two consecutive K stages. Before a slot is reused,
     // the producer must have waited for the second consumer of the old pair.
     static constexpr int kScaleSlots = (Stages + 2) / 2;

@@ -400,19 +400,26 @@ bool Program::probe_gate(SequenceHandle s) {
     return true;
 }
 
+std::uint32_t Program::next_prompt_call(const Lane& l) const noexcept {
+    const auto n = std::min<std::uint32_t>(std::max(prompt_limit(), pair_limit(l)), l.prompt - l.processed);
+    if (const auto probe = l.gate.limit()) { return std::min(n, *probe + 1 - l.processed); }
+    return l.prefix.taps.empty() ? n : std::min(n, l.prefix.taps.front().position - l.processed);
+}
+
+bool Program::prefill_may_complete(SequenceHandle s) const noexcept {
+    if (!valid(s)) { return false; }
+    const auto& l = lanes_[s.lane];
+    return !l.replay_end && l.processed < l.prompt && l.processed + next_prompt_call(l) == l.prompt;
+}
+
 PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTiming*, runtime::TokenMaskProvider* masks) {
     const auto start = Clock::now();
     wait_ns_ = 0;
     auto& l = lane(s);
     if (pending_ || l.processed >= l.prompt) { throw std::logic_error("invalid Mistral 5 prefill frontier"); }
-    auto n = std::min<std::uint32_t>(std::max(prompt_limit(), pair_limit(l)), l.prompt - l.processed);
     const auto probe = l.gate.limit();
-    if (probe) {
-        if (*probe < l.processed) { throw std::logic_error("missed Mistral 5 gate probe"); }
-        n = std::min(n, *probe + 1 - l.processed);
-    } else if (!l.prefix.taps.empty()) {
-        n = std::min(n, l.prefix.taps.front().position - l.processed);
-    }
+    if (probe && *probe < l.processed) { throw std::logic_error("missed Mistral 5 gate probe"); }
+    const auto n = next_prompt_call(l);
     const double encoded = l.timings.vision_seconds; // before this call: what it adds is no prompt time (IC-D239)
     PrefillProgress result;
     result.summary.prompt_tokens = l.prompt;

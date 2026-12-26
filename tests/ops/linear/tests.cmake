@@ -70,6 +70,12 @@ infernix_add_family_op_test(infernix_linear_nvfp4_muse_test FAMILY linear
   LIBRARIES infernix_linear_test_support)
 set_tests_properties(infernix_linear_nvfp4_muse_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# The fused MLP encoder's group scale and its reciprocal without a division, over every input.
+infernix_add_family_op_test(infernix_nvfp4_group_scale_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_group_scale.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_nvfp4_group_scale_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # The DFlash2 drafters' gate/up and Q/K/V projections with their activations as two 4-bit terms.
 infernix_add_family_op_test(infernix_linear_nvfp4_drafter_terms_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_drafter_terms.cpp"

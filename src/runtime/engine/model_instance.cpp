@@ -494,8 +494,8 @@ OffloadedFrames estimate_offloaded_frames(const models::qwen3_5::Model& model, c
     demand.elastic  = offload.vram_monitor && VmmArena::supported(device.device);
     // The engine's graph bound (ProgramImpl's constructor).
     demand.graphs = static_cast<std::uint32_t>(
-        (sequence.graph_allowance_bytes() + expert_offload::kGraphExecutableBytes - 1) /
-        expert_offload::kGraphExecutableBytes);
+        (sequence.graph_allowance_bytes() + expert_offload::graph_executable_bytes() - 1) /
+        expert_offload::graph_executable_bytes());
     demand.frame_bytes = expert_offload::ExpertResidency::average_frame_bytes(out.strides);
     demand.max_frames  = expert_offload::ExpertResidency::max_frames(layout);
     demand.fixed       = not_uploaded + (reservation - sequence.graph_allowance_bytes()) + out.beside;

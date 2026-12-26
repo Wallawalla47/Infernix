@@ -1181,7 +1181,7 @@ const ROUTES: FormSection = {
       flag: "--a8-activations",
       label: "8-bit activations (approximate)",
       help: "Runs projections and experts on 8-bit activations where that measured faster (which ones depends on the model). Changes the output slightly. Refused where the artifact has no such route, and with the reproducible and lossless routes. Off by default, except on Qwen4-35B-A3B Dense8, whose default route already takes it.",
-      usage: "Mainly for GGUF imports, where it is faster. On NVIDIA's W4A4 Dense8 it decodes 5-9 % faster but reads long prompts 28 % slower; on the NVFP4 27Bs it is for precision comparisons, not speed. Qwen4-35B-A3B Dense8 reads prompts 23-28 % faster with it (its default; the 16-bit activations switch turns it off). Muse Glimmer 1.5 with 8-bit weights starts to answer a long prompt 30 % sooner.",
+      usage: "Mainly for GGUF imports, where it is faster. On NVIDIA's W4A4 Dense8 it decodes 5-9 % faster but reads long prompts 28 % slower; on the NVFP4 27Bs it is for precision comparisons, not speed. Qwen4-35B-A3B Dense8 reads prompts 23-28 % faster with it (its default; the 16-bit activations switch turns it off). Muse Glimmer 1.5 with 8-bit weights starts to answer a long prompt 30 % sooner; with NVFP4 weights the option does the opposite: replies have 8-bit-class inputs in the MLP already, and it gives them to prompts too, in place of 4-bit ones. That is a little closer to the original model, and the first token takes 1.5 times as long.",
     },
     {
       kind: "select",
@@ -1214,7 +1214,7 @@ const ROUTES: FormSection = {
       kind: "switch",
       flag: "--a16-activations",
       label: "16-bit activations",
-      help: "Runs 16-bit activations where the checkpoint specifies fewer bits: NVIDIA's W4A4 experts on Flash-Next (Dense8, recipe A, NVFP4-QAD), the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B, Inkling 2's prompt experts (three A4 terms on its NVFP4 layers by default; its decode runs 16-bit by default). On Qwen4-35B-A3B Dense8 it keeps 16-bit-class prompts in place of the default 8-bit ones: three 4-bit terms for the prompt experts, whose error matches 16-bit activations at less time (the bit-exact artifact's default already). On Mistral 5 Nano it turns off the faster prompt paths and the default output-head screen. Changes the output. Off by default.",
+      help: "Runs 16-bit activations where the checkpoint specifies fewer bits: NVIDIA's W4A4 experts on Flash-Next (Dense8, recipe A, NVFP4-QAD), the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B, Inkling 2's prompt experts (three A4 terms on its NVFP4 layers by default; its decode runs 16-bit by default). On Qwen4-35B-A3B Dense8 it keeps 16-bit-class prompts in place of the default 8-bit ones: three 4-bit terms for the prompt experts, whose error matches 16-bit activations at less time (the bit-exact artifact's default already). On Muse Glimmer 1.5 with NVFP4 weights the MLP and the attention projections take three 4-bit terms an input, in prompts and replies. On Mistral 5 Nano it turns off the faster prompt paths and the default output-head screen. Changes the output. Off by default.",
       usage: "The default follows the checkpoint and is recommended. Use this for precision comparisons: the default reads long prompts faster (Qwen3.8-Flash-Next Dense8, 128K tokens: 12.2 s against 16.7 s).",
     },
     {
@@ -1458,6 +1458,14 @@ const LOGGING: FormSection = {
       mono: true,
       path: "new-file",
       wide: true,
+      more: true,
+    },
+    {
+      kind: "switch",
+      flag: "--gpu-step-trace",
+      label: "GPU step trace",
+      help: "Diagnosis. The GPU notes every step it finishes; when nothing finishes for a second, the server log names the steps that stand still. It costs a little speed and some VRAM (over 1 GiB on Inkling 2 with several lanes) and does not change the model's arithmetic. Off by default.",
+      usage: "Turn it on only to find out where the GPU stops, for example before a driver reset. Leave it off otherwise.",
       more: true,
     },
     {

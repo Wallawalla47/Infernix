@@ -244,6 +244,8 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     call.int8_scores  = plan_.spec.int8_scores && prompt;
     call.pv8          = plan_.spec.pv8 && prompt;
     call.a8           = plan_.spec.a8 && prompt;
+    call.mlp_terms    = prompt ? plan_.spec.mlp_terms : plan_.spec.reply_terms;
+    call.fine_terms   = call.mlp_terms == 3;
     if (logit_rows != 0) { call.logits = logits(logit_rows); }
     call.hidden    = hidden;
     call.columns   = columns;
@@ -293,6 +295,8 @@ void Program::enqueue_decode(std::uint32_t batch, std::uint32_t width, bool repl
     call.nodes    = tree;
     call.terms    = plan_.spec.terms;
     call.head_terms = plan_.spec.head_terms;
+    call.mlp_terms  = plan_.spec.reply_terms;
+    call.fine_terms = call.mlp_terms == 3;
     call.cut_lanes = cut_lanes();
     call.selection = stock ? TrunkCall::Selection::Stock : TrunkCall::Selection::ByLane;
     call.begin     = begin;
@@ -423,6 +427,12 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     return result;
 }
 
+bool Program::prefill_may_complete(SequenceHandle s) const noexcept {
+    if (!valid(s)) { return false; }
+    const Lane& l = lanes_[s.lane];
+    return l.processed < l.prompt && l.replay_end <= l.processed && l.processed + next_chunk(l) == l.prompt;
+}
+
 std::uint32_t Program::groupable(SequenceHandle s) const noexcept {
     if (!valid(s) || plan_.spec.lossless) { return 0; }
     const Lane& l = lanes_[s.lane];
@@ -495,6 +505,8 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     call.int8_scores = plan_.spec.int8_scores;
     call.pv8         = plan_.spec.pv8;
     call.a8          = plan_.spec.a8;
+    call.mlp_terms   = plan_.spec.mlp_terms;
+    call.fine_terms  = call.mlp_terms == 3;
     call.words       = {static_cast<int*>(plan_.prompt_words.bind(backing_).data), columns};
     upload_pinned(call.words.base, words_.data(), CallWords::words(columns) * sizeof(int), device_.stream);
     call.tables     = static_cast<const int*>(plan_.state.tables.bind(backing_).data);

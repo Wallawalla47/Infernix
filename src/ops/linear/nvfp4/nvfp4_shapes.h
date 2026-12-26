@@ -20,6 +20,7 @@ struct Nvfp4LinearShape {
     std::int32_t terms_row_major                                                 = -1;
     std::int32_t terms_from = 1; // narrower calls run A16
     int term_count          = kNvfp4ColumnTerms;
+    bool fine_terms         = false; // linear_nvfp4_column_terms also takes kNvfp4FineTerms
 
     [[nodiscard]] bool takes_terms(LinearPolicy policy, std::int32_t tokens) const noexcept {
         return allows_a4_residual(policy) && terms_row_major >= 0 && tokens >= terms_from;
@@ -56,8 +57,8 @@ extern const Nvfp4LinearShape kNvfp4N2304K6912;
 // Qwen4-35B-A3B's DFlash2 drafter's NVFP4 MLP (gate/up, down), A16 only.
 extern const Nvfp4LinearShape kNvfp4N12288K2048;
 extern const Nvfp4LinearShape kNvfp4N2048K6144;
-// Muse Glimmer 1.5 30B: attention input parent and output (A16 only), and the statically calibrated MLP gate/up and
-// down (A4 only, every width).
+// Muse Glimmer 1.5 30B: attention input parent and output (A16, or two or three terms), and the statically calibrated MLP gate/up and
+// down (A4 at every width, or two or three terms; never A16).
 extern const Nvfp4LinearShape kNvfp4N8704K6656;
 extern const Nvfp4LinearShape kNvfp4N6656K4096;
 extern const Nvfp4LinearShape kNvfp4N39936K6656;

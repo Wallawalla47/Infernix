@@ -470,6 +470,7 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.kv_capacity              = options.kv_capacity;
     engine_options.vram_headroom_bytes      = options.vram_headroom_bytes;
     engine_options.vram_past_budget         = options.vram_past_budget;
+    engine_options.gpu_step_trace           = options.gpu_step_trace;
     engine_options.expert_tail_skip         = options.expert_tail_skip;
     engine_options.expert_a4_activations    = options.expert_a4_activations;
     engine_options.expert_a16_activations   = options.expert_a16_activations;

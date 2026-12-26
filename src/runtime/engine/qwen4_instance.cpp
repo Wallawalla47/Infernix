@@ -1607,7 +1607,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                    " to " + std::to_string(top_up->pages * kPagedKVPageSize) + " tokens (+" +
                    std::to_string(mib(top_up->added_bytes)) + " MiB) after the startup CUDA graphs took " +
                    std::to_string(mib(graphs.cuda_graph_measured_bytes)) + " MiB of their " +
-                   std::to_string(mib(expert_offload::internal_reserve(device_plan.graph_bound, expert_offload::kGraphExecutableBytes, false))) +
+                   std::to_string(mib(expert_offload::internal_reserve(device_plan.graph_bound, expert_offload::graph_executable_bytes(), false))) +
                    " MiB reserve; " + std::to_string(mib(top_up->allowance)) + " MiB stay free for the graphs not yet "
                    "captured and the driver, beside the " + std::to_string(mib(top_up->headroom)) + " MiB headroom" +
                    (top_up->refused ? " (the device refused part of the growth)" : ""));

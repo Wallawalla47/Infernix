@@ -38,10 +38,9 @@ struct SwiGluProducerThreads<S> {
     static constexpr int value = S::kProducerThreads;
 };
 
-// The staged product of a gate and an up value, before its rounding to BF16, and whether a plane's codes are encoded with the
-// reciprocal quotient (quantize_nvfp4_k16_pairs).
+// The staged product of a gate and an up value, before its rounding to BF16. One with kGroupsAtOnce rounds its two values to BF16 first
+// and its planes are encoded with the reciprocal quotient (SwiGluA4PlanesEpilogue::encode_staged_pairs).
 struct SwiGluProduct {
-    static constexpr bool kReciprocalCodes = false;
     __device__ __forceinline__ static float value(float gate, float up) { return silu(gate) * up; }
 };
 
@@ -63,6 +62,24 @@ struct SwiGluTokenMajorMmaEpilogue {
             asm volatile("bar.sync 1, %0;" ::"r"(S::kThreads - producers) : "memory");
         else
             __syncthreads();
+    }
+
+    // The columns' scales undone in a consumer thread's sums (nvfp4_column_terms.h: inverse[token] = 1 / p).
+    template <class S, bool Full>
+    __device__ __forceinline__ static void undo_column_scales(float (&acc)[S::kMmaTokens][S::kMmaRows][4], const float* inverse,
+                                                              int token_begin, int token_end) {
+        const int tid = static_cast<int>(threadIdx.x) - kProducers<S>, lane = tid & 31;
+        const auto of = [&](int token) { return Full || token < token_end ? inverse[token] : 0.F; };
+#pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+            const int token = token_begin + (tid >> 5) / S::kWarpsRows * S::kWarpTokens + mt * 16 + (lane >> 2);
+            const float low = of(token), high = of(token + 8);
+#pragma unroll
+            for (int mr = 0; mr < S::kMmaRows; ++mr) {
+                acc[mt][mr][0] = __fmul_rn(acc[mt][mr][0], low), acc[mt][mr][1] = __fmul_rn(acc[mt][mr][1], low);
+                acc[mt][mr][2] = __fmul_rn(acc[mt][mr][2], high), acc[mt][mr][3] = __fmul_rn(acc[mt][mr][3], high);
+            }
+        }
     }
 
     // Writes silu(gate) * up of the tile (Product), rounded to BF16, to `scratch` as [token][row] with a row stride of
@@ -132,6 +149,7 @@ struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
     // projection's MMA call over the remainder past its TMA route's whole tiles (ZK-09, nvfp4_tma_tail.h); their
     // offsets are then the row-major ones, which start where the whole tiles' tiled codes and scales end.
     int row_major_from = 0x7fffffff;
+    static constexpr bool kStagesPairs = requires { Product::kGroupsAtOnce; };
 
     // The offset of a group's eight code bytes: K-tile-major in a tiled plane's tiles, else row-major.
     __device__ __forceinline__ std::int64_t code_offset(int column, int group) const {
@@ -157,10 +175,98 @@ struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
         }
     }
 
+    // Of a product with kGroupsAtOnce, which rounds its gate and up values to BF16 first: those go to shared memory, and each quad then
+    // computes and encodes kGroupsAtOnce groups side by side. Muse's gate and up projection takes 2 .. 5 % less time this way than
+    // with one group at a time at 1,024 and 2,048 tokens of several terms (RTX 5090, 2026-12-25).
+    template <class S, bool Full>
+    __device__ __forceinline__ void encode_staged_pairs(unsigned char* scratch, const float (&acc)[S::kMmaTokens][S::kMmaRows][4], int row_begin,
+                                                        int token_begin, int token_end) const {
+        constexpr int rows = S::kBlockRows / 2, stride = S::kBlockRows + 8, fragments = S::kMmaRows / 2, threads = S::kThreads - kProducers<S>;
+        constexpr int kItems = S::kBlockTokens * (rows / 16) / (threads / 4); // a quad's groups
+        constexpr int kBatch = Product::kGroupsAtOnce < kItems ? Product::kGroupsAtOnce : kItems;
+        static_assert(rows % 16 == 0 && stride * 2 % 8 == 0 && threads % 32 == 0);
+        static_assert(kItems % kBatch == 0 && kItems * (threads / 4) == S::kBlockTokens * (rows / 16));
+        static_assert(Layout == Nvfp4ScaleLayout::RowMajor || S::kBlockTokens % kNvfp4ScaleTileTokens<Layout> == 0);
+        const int tid = static_cast<int>(threadIdx.x) - kProducers<S>, warp = tid >> 5, lane = tid & 31;
+        const int wt = warp / S::kWarpsRows, wr = warp % S::kWarpsRows;
+        auto* tile = reinterpret_cast<__nv_bfloat16*>(scratch); // [token][gate rows, up rows]
+        synchronize<S>();
+#pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+#pragma unroll
+            for (int mr = 0; mr < S::kMmaRows; ++mr) {
+                const int row = mr / fragments * rows + wr * (S::kWarpRows / 2) + mr % fragments * 8 + 2 * (lane & 3);
+                auto* to      = tile + (wt * S::kWarpTokens + mt * 16 + (lane >> 2)) * stride + row;
+                *reinterpret_cast<__nv_bfloat162*>(to)              = __floats2bfloat162_rn(acc[mt][mr][0], acc[mt][mr][1]);
+                *reinterpret_cast<__nv_bfloat162*>(to + 8 * stride) = __floats2bfloat162_rn(acc[mt][mr][2], acc[mt][mr][3]);
+            }
+        }
+        synchronize<S>();
+        const int groups_per_row = down_input_rows / 16;
+        // Four lanes a group: lane q encodes the group's elements 4q..4q+3.
+        const int q         = tid & 3;
+        const unsigned quad = 0xFU << (static_cast<unsigned>(threadIdx.x) & 28U);
+        // Up to where a tiled plane is padded, a column past the call encodes zeroes.
+        constexpr int kPad = Layout == Nvfp4ScaleLayout::RowMajor ? 1 : kNvfp4ScaleTileTokens<Layout>;
+        const int padded   = (token_end + kPad - 1) / kPad * kPad;
+#pragma unroll 1
+        for (int first = 0; first < kItems; first += kBatch) {
+            int column[kBatch], group[kBatch];
+            float2 gate[kBatch][2], up[kBatch][2];
+            uint2 product[kBatch];
+            bool special = false;
+#pragma unroll
+            for (int g = 0; g < kBatch; ++g) {
+                const int item = (tid >> 2) + (first + g) * (threads / 4), token = item / (rows / 16), local = item % (rows / 16) * 16;
+                column[g] = token_begin + token, group[g] = (row_begin + local) / 16;
+                const auto* from    = tile + token * stride + local + 4 * q;
+                const uint2 gates = load_vec<uint2>(from), ups = load_vec<uint2>(from + rows);
+                gate[g][0] = bf16x2_bits_to_float2(gates.x), gate[g][1] = bf16x2_bits_to_float2(gates.y);
+                up[g][0] = bf16x2_bits_to_float2(ups.x), up[g][1] = bf16x2_bits_to_float2(ups.y);
+            }
+            const auto multiply = [&](const auto& of) {
+#pragma unroll
+                for (int g = 0; g < kBatch; ++g) {
+                    const auto pair = [&](int i) {
+                        const __nv_bfloat162 v = __floats2bfloat162_rn(of(gate[g][i].x, up[g][i].x), of(gate[g][i].y, up[g][i].y));
+                        return *reinterpret_cast<const std::uint32_t*>(&v);
+                    };
+                    product[g] = make_uint2(pair(0), pair(1));
+                }
+            };
+            multiply([&](float a, float b) { return Product::of_rounded(a, b, special); });
+            if (special) { multiply([](float a, float b) { return Product::value(a, b); }); }
+            if constexpr (!Full) {
+#pragma unroll
+                for (int g = 0; g < kBatch; ++g) {
+                    if (column[g] >= token_end) { product[g] = make_uint2(0U, 0U); }
+                }
+            }
+            std::uint16_t group_codes[kBatch][Terms];
+            std::uint8_t group_scales[kBatch][Terms];
+            quantize_nvfp4_terms_quads<Terms>(product, input_scale_divisor, quad, group_codes, group_scales);
+#pragma unroll
+            for (int g = 0; g < kBatch; ++g) {
+                if (!Full && column[g] >= padded) { continue; }
+                const std::int64_t code_at  = code_offset(column[g], group[g]) + 2 * q;
+                const std::int64_t scale_at = scale_offset(column[g], group[g], groups_per_row);
+#pragma unroll
+                for (int term = 0; term < Terms; ++term) {
+                    *reinterpret_cast<std::uint16_t*>(codes + term * code_plane + code_at) = group_codes[g][term];
+                    if (q == 0) { scales[term * scale_plane + scale_at] = group_scales[g][term]; }
+                }
+            }
+        }
+    }
+
+    template <class S>
+    static constexpr int kSharedBytes = S::kBlockTokens * (kStagesPairs ? S::kBlockRows + 8 : S::kBlockRows / 2 + 8) * 2;
+
     template <class S, bool Full, class Output>
     __device__ __forceinline__ void
     finish_tile(Output, unsigned char* scratch, float (&acc)[S::kMmaTokens][S::kMmaRows][4], int row_begin,
                 int token_begin, int, int token_end) const {
+        if constexpr (kStagesPairs) { return encode_staged_pairs<S, Full>(scratch, acc, row_begin, token_begin, token_end); }
         constexpr int rows    = S::kBlockRows / 2;
         constexpr int stride  = rows + 8;
         constexpr int threads = S::kThreads - kProducers<S>;
@@ -194,7 +300,7 @@ struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
             }
             std::uint16_t group_codes[Terms];
             std::uint8_t group_scales[Terms];
-            quantize_nvfp4_terms_k16_quad<Terms, Product::kReciprocalCodes>(final_tile + token * stride + local + 4 * q, input_scale_divisor, quad,
+            quantize_nvfp4_terms_k16_quad<Terms>(final_tile + token * stride + local + 4 * q, input_scale_divisor, quad,
                                                  group_codes, group_scales);
             const std::int64_t code_at  = code_offset(column, group) + 2 * q;
             const std::int64_t scale_at = scale_offset(column, group, groups_per_row);
@@ -204,6 +310,25 @@ struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
                 if (q == 0) { scales[term * scale_plane + scale_at] = group_scales[term]; }
             }
         }
+    }
+};
+// The planes epilogue behind columns that carry scales of their own (`inverse`), whose product planes share one fixed beforehand,
+// input_scale_divisor: the blocks of the first rows write its inverse for each column (Nvfp4ColumnTerms::inverse).
+template <int Terms, Nvfp4ScaleLayout Layout, class Product>
+struct SwiGluTermsPlanesEpilogue : SwiGluA4PlanesEpilogue<Terms, Layout, Product> {
+    const float* inverse;
+    float* product_inverse;
+    float product_unit; // 1 / input_scale_divisor
+
+    template <class S, bool Full, class Output>
+    __device__ __forceinline__ void finish_tile(Output output, unsigned char* scratch, float (&acc)[S::kMmaTokens][S::kMmaRows][4], int row_begin,
+                                                int token_begin, int rows, int token_end) const {
+        using Base = SwiGluTokenMajorMmaEpilogue;
+        Base::undo_column_scales<S, Full>(acc, inverse, token_begin, token_end);
+        const int own = static_cast<int>(threadIdx.x) - Base::kProducers<S>;
+        static_assert(S::kThreads - Base::kProducers<S> >= S::kBlockTokens);
+        if (row_begin == 0 && own < S::kBlockTokens && token_begin + own < token_end) { product_inverse[token_begin + own] = product_unit; }
+        SwiGluA4PlanesEpilogue<Terms, Layout, Product>::template finish_tile<S, Full>(output, scratch, acc, row_begin, token_begin, rows, token_end);
     }
 };
 // The planes epilogue that also stores the BF16 product, the bytes SwiGluTokenMajorMmaEpilogue stores: the fused dense

@@ -10,6 +10,7 @@
 #include "models/muse_glimmer/execution/text_kernels.h"
 #include "ops/common/canonical_math.h"
 #include "ops/linear/nvfp4/nvfp4_column_terms.h"
+#include "ops/linear/nvfp4/nvfp4_static_a4.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_rounded_mlp_fused.h"
 
 #include <algorithm>
@@ -104,8 +105,11 @@ void calibrate(Weight& weight, float scale) {
     weight.input_scale_divisor = 1.F / scale;
 }
 
-// The gated product of an 8-bit text's MLP, encoded.
+// The gated product of an 8-bit text's MLP, encoded, and of an NVFP4 one in `terms` terms.
 std::size_t product_bytes(std::uint32_t rows) { return ops::q8_g128_planes_bytes(I, static_cast<int>(rows), ops::Q8G128Input::Bits16); }
+std::size_t product_bytes(std::uint32_t rows, std::uint32_t terms) {
+    return ops::detail::nvfp4_column_terms_bytes(static_cast<int>(rows), I, static_cast<int>(terms));
+}
 
 residual_rms::NextPlanes fixed_planes(const ops::Q8G128Planes& planes, ops::Q8G128Input input) {
     residual_rms::NextPlanes out;
@@ -134,7 +138,7 @@ std::size_t eight_bit_linear_bytes(int rows) {
     return ops::q8_g128_planes_bytes(H, rows, ops::Q8G128Input::Bits16) + ops::q8_g128_head_workspace_bytes(rows) + kAlignment;
 }
 
-Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora, bool eight_bit) {
+Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora, bool eight_bit, std::uint32_t mlp_terms) {
     if (rows == 0 || rows > static_cast<std::uint32_t>(residual_rms::kMaxRows)) {
         throw std::invalid_argument("Muse Glimmer: a call of an unsupported width");
     }
@@ -159,11 +163,15 @@ Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora, bool 
         s.value = columns(KV);
     }
     s.context   = columns(Q);
-    // The gated product of an 8-bit text, encoded, lies over the attention's rows from the packed columns on.
-    if (eight_bit) { cursor = std::max(cursor, (s.pack + product_bytes(rows) + kAlignment - 1) / kAlignment * kAlignment); }
+    // The gated product of an 8-bit text, encoded, or in terms, lies over the attention's rows from the packed columns on.
+    const std::size_t product = eight_bit ? product_bytes(rows) : mlp_terms != 0 ? product_bytes(rows, mlp_terms) : 0;
+    if (product != 0) { cursor = std::max(cursor, (s.pack + product + kAlignment - 1) / kAlignment * kAlignment); }
     s.rope      = columns(kTargetHeadDim);
     s.activated = lora ? columns(I) : cursor;
     std::size_t linear = eight_bit ? eight_bit_linear_bytes(static_cast<int>(rows)) : linear_bytes(static_cast<int>(rows));
+    if (mlp_terms != 0) { // and the attention projections' inputs of as many terms, which are no wider
+        linear = std::max(linear, ops::detail::nvfp4_column_terms_bytes(static_cast<int>(rows), H, static_cast<int>(mlp_terms)));
+    }
     if (lora) { // an adapted embedding's term, or an adapted head's and its winners
         linear = std::max(linear, token_lora_workspace_bytes(ops::kLoraMaxRank, static_cast<int>(rows)) + kernels::softcap_winners_workspace_bytes(V, static_cast<int>(rows)));
     }
@@ -218,12 +226,13 @@ TextTrunk::TextTrunk(const TextBindings& binding, const artifact::MaterializedAr
     ablate_ = prepare_ablate(ablate, kTargetLayers, kTargetHiddenSize);
 }
 
-std::size_t TextTrunk::workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora, WeightPrecision weights) {
+std::size_t TextTrunk::workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora, WeightPrecision weights, std::uint32_t mlp_terms) {
     const bool eight_bit = weights == WeightPrecision::Q8G128;
     // A prompt's last call may be as narrow as a verification: it splits its attention too.
     const std::uint32_t narrow = std::max(split_rows, 16U);
     const std::size_t tail     = target_attention_scratch_bytes(kTargetTailRows);
-    return std::max({layout(rows, tail, lora, eight_bit).bytes, layout(narrow, target_attention_scratch_bytes(narrow), lora, eight_bit).bytes});
+    return std::max({layout(rows, tail, lora, eight_bit, mlp_terms).bytes,
+                     layout(narrow, target_attention_scratch_bytes(narrow), lora, eight_bit, mlp_terms).bytes});
 }
 
 void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, DeviceSpan backing, DeviceSpan workspace,
@@ -232,19 +241,20 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     const std::uint32_t row_count = call.batch * call.width;
     const bool wide               = call.width > kRingSpareRows; // its local rows do not fit the ring's spare unit
     if (call.batch == 0 || call.batch > CallWords::kLaneWords || call.width == 0 || row_count > call.words.capacity ||
-        (wide && (call.batch != 1 || call.replayed)) || (eight_bit_ ? call.terms || call.head_terms : call.a8) || (call.nodes && (call.width != kNodeColumns || call.whole)) || !call.words.base || !call.tables ||
+        (wide && (call.batch != 1 || call.replayed)) || (eight_bit_ ? call.terms || call.head_terms || call.mlp_terms != 0 : call.a8) ||
+        (call.mlp_terms != 0 && call.mlp_terms != ops::detail::kNvfp4ColumnTerms && call.mlp_terms != ops::detail::kNvfp4FineTerms) || (call.fine_terms && call.mlp_terms != ops::detail::kNvfp4FineTerms) || (call.nodes && (call.width != kNodeColumns || call.whole)) || !call.words.base || !call.tables ||
         (call.logits.data && static_cast<std::uint32_t>(call.logits.ne[1]) > row_count) || call.begin >= call.end || call.end > kTargetLayers) {
         throw std::invalid_argument("Muse Glimmer: invalid trunk call");
     }
     // The attention's scratch takes what the call's own columns leave.
     std::size_t attention_bytes = target_attention_scratch_bytes(call.width <= 16 && !call.whole ? row_count : 1);
     if (call.width > 16 && call.batch == 1 && !call.replayed) {
-        const std::size_t own = layout(row_count, 0, lora_.has_value(), eight_bit_).bytes;
+        const std::size_t own = layout(row_count, 0, lora_.has_value(), eight_bit_, call.mlp_terms).bytes;
         if (workspace.bytes > own) {
             attention_bytes = std::min(target_attention_scratch_bytes(row_count), (workspace.bytes - own) / kAlignment * kAlignment);
         }
     }
-    const Scratch s = layout(row_count, attention_bytes, lora_.has_value(), eight_bit_);
+    const Scratch s = layout(row_count, attention_bytes, lora_.has_value(), eight_bit_, call.mlp_terms);
     if (!workspace.data || workspace.bytes < s.bytes || reinterpret_cast<std::uintptr_t>(workspace.data) % kAlignment != 0) {
         throw std::invalid_argument("Muse Glimmer: insufficient trunk workspace");
     }
@@ -298,13 +308,14 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     const auto terms_layout = [&](const Weight& w, int columns) {
         return columns > ops::detail::nvfp4_column_terms_row_major(w) ? ops::detail::kNvfp4ColumnTermsTiled : Layout::RowMajor;
     };
+    const int attention_terms = call.fine_terms ? ops::detail::kNvfp4FineTerms : ops::detail::kNvfp4ColumnTerms;
     const auto terms_of = [&](int width) {
         auto scope = scratch.scope();
-        return ops::detail::allocate_nvfp4_column_terms(scratch, rows, width);
+        return ops::detail::allocate_nvfp4_column_terms(scratch, rows, width, attention_terms);
     };
     const auto project = [&](const Tensor& from, const Weight& w, Tensor& to, float scale) { // the encoding a launch of its own
         auto scope           = scratch.scope();
-        const Terms planes   = ops::detail::allocate_nvfp4_column_terms(scratch, from.ne[1], w.k);
+        const Terms planes   = ops::detail::allocate_nvfp4_column_terms(scratch, from.ne[1], w.k, attention_terms);
         ops::detail::encode_nvfp4_column_terms(from, planes, terms_layout(w, from.ne[1]), scale, stream);
         ops::detail::linear_nvfp4_column_terms(planes, w, to, stream);
     };
@@ -438,7 +449,8 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         {
             // A layer whose MLP the adapter leaves alone keeps the fused launches, which give the separate ones' bits.
             const bool mlp_terms = terms != nullptr && terms->adapts_mlp(i);
-            const bool coded = !eight_bit_ && !mlp_terms && rows <= kEncodedRows;
+            const bool finer = call.mlp_terms != 0; // than the release's 4 bits
+            const bool coded = !eight_bit_ && !finer && !mlp_terms && rows <= kEncodedRows;
             auto scope       = scratch.scope(); // ends before the next input's planes are placed
             residual_rms::NextPlanes codes;
             if (coded) {
@@ -446,7 +458,12 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
                 codes.codes   = ops::detail::allocate_nvfp4_a4_workspace(scratch, rows, H);
                 codes.divisor = layer.gate_up.input_scale_divisor;
             }
-            if (eight_bit_) { codes = fixed_planes(planes_of(H, static_cast<int>(live)), input); }
+            const int columns = static_cast<int>(live);
+            if (finer) {
+                codes.terms = ops::detail::allocate_nvfp4_column_terms(scratch, columns, H, static_cast<int>(call.mlp_terms));
+                codes.form  = residual_rms::NextPlanes::terms_form(codes.terms.terms, terms_layout(layer.gate_up, columns) != Layout::RowMajor);
+            }
+            if (eight_bit_) { codes = fixed_planes(planes_of(H, columns), input); }
             residual(layer.post_attention_norm, layer.mlp_norm, cut_of(i, Lane::Attn), codes);
             if (eight_bit_) {
                 WorkspaceArena over(DeviceSpan{p + s.pack, product_bytes(live)});
@@ -461,6 +478,19 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
                 }
                 ops::q8_g128_linear(product, input, layer.down, branch, stream);
                 adapt(i, LoraSite::MlpOutput, activated, branch);
+            } else if (finer) {
+                WorkspaceArena over(DeviceSpan{p + s.pack, product_bytes(live, call.mlp_terms)});
+                const Terms product = ops::detail::allocate_nvfp4_column_terms(over, columns, I, codes.terms.terms);
+                if (!mlp_terms) {
+                    ops::detail::rounded_mlp_terms_nvfp4(codes.terms, layer.gate_up, layer.down, product, branch, stream);
+                } else {
+                    ops::detail::linear_nvfp4_column_terms(codes.terms, layer.gate_up, gate_up, stream);
+                    adapt(i, LoraSite::MlpInput, normed, gate_up);
+                    kernels::swiglu(gate_up, activated, stream);
+                    ops::detail::encode_nvfp4_column_terms(activated, product, terms_layout(layer.down, columns), ops::detail::nvfp4_static_terms_scale(layer.down), stream, true);
+                    ops::detail::linear_nvfp4_column_terms(product, layer.down, branch, stream);
+                    adapt(i, LoraSite::MlpOutput, activated, branch);
+                }
             } else if (coded) {
                 ops::detail::rounded_mlp_fused_nvfp4_encoded(codes.codes, layer.gate_up, layer.down, branch, scratch, stream);
             } else if (!mlp_terms) {
@@ -477,7 +507,7 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         if (i + 1 < kTargetLayers) {
             residual_rms::NextPlanes next;
             if (call.terms) {
-                next.form  = terms_layout(layers_[i + 1].qkvg, rows) == Layout::RowMajor ? residual_rms::NextPlanes::Form::Terms : residual_rms::NextPlanes::Form::TiledTerms;
+                next.form  = residual_rms::NextPlanes::terms_form(attention_terms, terms_layout(layers_[i + 1].qkvg, rows) != Layout::RowMajor);
                 next.terms = terms_of(H);
             }
             if (eight_bit_) { next = fixed_planes(planes_of(H, rows), input); }
