@@ -1078,23 +1078,13 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         moe::moe_single(xm, experts_x, op.router, op.router_bias, c_.route_scale, op.bank, b_.moe_decode, b_.experts,
                         stream);
     } else {
-        if (lora_router) { // the logits apart from the selection, for the term between them
-            ik::ProjectionArgs router{};
-            router.columns  = T;
-            router.k        = kH;
-            router.x[0]     = xm;
-            router.fp32_out = true;
-            ik::ProjectionSegment s;
-            s.weight = op.router;
-            s.rows   = op.bank.experts;
-            s.out    = expert_ws.logits;
-            router.segments[router.count++] = s;
-            ik::projections_dmma(router, stream);
+        moe::moe_route(xm, T, op.router, op.router_bias, op.bank.experts, kH, c_.route_scale, expert_ws, stream,
+                       reading ? b_.expert_record + static_cast<std::size_t>(v) * moe::kTopK : nullptr);
+        if (lora_router) {
+            // The term on moe_route's own logits, then the selection again: a request that the gate leaves alone keeps the bits it has
+            // without the adapter, which logits summed in another order would not give it.
             lora_->router(layer, T, xm, expert_ws.logits, false, stream, lora_lanes);
             moe::moe_select(expert_ws.logits, T, op.router_bias, op.bank.experts, c_.route_scale, expert_ws, stream);
-        } else {
-            moe::moe_route(xm, T, op.router, op.router_bias, op.bank.experts, kH, c_.route_scale, b_.moe_decode, stream,
-                           reading ? b_.expert_record + static_cast<std::size_t>(v) * moe::kTopK : nullptr);
         }
         mark("router");
         begin_terms();

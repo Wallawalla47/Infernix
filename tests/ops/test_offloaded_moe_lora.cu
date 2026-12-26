@@ -5,7 +5,8 @@
 //     and joins the entries the GPU adapts itself. Columns a lane mask leaves out equal the unadapted expert, beside adapted ones of the same expert; where the first
 //     ranks are an always-on adapter's, they equal the expert with those alone, as does a call that has them alone (ExpertLoraHook::always_only).
 //   - The rounded routes (BF16 tiles, FP4 terms, 8-bit activations) are compared through their own error: with the adapter their distance to the exact adapted
-//     output stays within 1.5 times the distance of their unadapted output to the exact unadapted one, plus a BF16 rounding of the output.
+//     output stays within 1.5 times the distance of their unadapted output to the exact unadapted one, plus a BF16 rounding of the output. What the adapter
+//     changes there is what it changes in the exact output, within a tenth and the route's own relative error.
 //   - On every route, factors whose B is zero leave the bits of the call without an adapter.
 // Qwen4-35B-A3B's BF16 narrow passes also run rounds of 9 to 32 columns, whose dispatch splits an expert into jobs of eight entries, and a GGUF bank (IQ3_S gate and up, IQ4_NL down) runs the exact,
 // BF16-prefill-tile and 8-bit-activation routes. Adapters of gate and up terms alone are first held, on the CPU, to differ from the same ones exchanged.
@@ -180,6 +181,10 @@ struct Bank {
     }
 };
 
+// How much larger the GGUF bank's B is. Its random rows give outputs of a million, of which the other banks' B changes 0.2 to 0.3 %: as much as the BF16 roundings of
+// two such outputs differ by.
+constexpr float kGgmlSize = 16.0F;
+
 struct Ranks {
     const char* name;
     int gate, up, down;
@@ -223,7 +228,7 @@ ops::ExpertLoraFactors kept(ops::ExpertLoraFactors f) { return f.gate.always = f
 struct Adapter {
     Factors experts, shared;
     Adapter(const Family& f, const Ranks& r, std::mt19937& rng)
-        : experts(f, kExperts, r.gate, r.up, r.down, r.size, rng), shared(f, 1, r.shared_gate, r.shared_up, r.shared_down, r.size, rng) {
+        : experts(f, kExperts, r.gate, r.up, r.down, f.kind == Kind::Ggml ? kGgmlSize * r.size : r.size, rng), shared(f, 1, r.shared_gate, r.shared_up, r.shared_down, r.size, rng) {
         for (ops::ExpertLoraFactors* f : {&experts.host, &shared.host}) {
             if (r.always) { f->gate.always = (f->gate.rank + 1) / 2, f->up.always = (f->up.rank + 1) / 2, f->down_always = (f->down_rank + 1) / 2; }
         }
@@ -460,7 +465,8 @@ double distance(const Halves& a, const Halves& b) {
     return std::sqrt(sum / double(a.size()));
 }
 
-// The part of the change c - d that a - b has: their product over the square of c - d. Rounding noise, which has no direction, leaves it at 1.
+// The part of the change c - d that a - b has: their product over the square of c - d. Rounding noise has no direction, so that of a - b leaves it at 1; that of
+// c - d is in the square, so the change must be large beside it (kGgmlSize).
 double change(const Halves& a, const Halves& b, const Halves& c, const Halves& d) {
     double along = 0, square = 0;
     for (std::size_t i = 0; i < a.size(); ++i) {
@@ -499,6 +505,7 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
         routes.push_back({"MXFP8 activations", moe::NarrowA16::kExact, moe::WideA16::kA8, false});
     }
     int compared = 0, refused = 0, inside = 0, split = 0;
+    double worst_error = 0, worst_effect = 0; // of their limits, on the rounded routes
     for (const int columns : widths) {
         Call call(bank, columns, rng);
         const int entries = call.entries();
@@ -618,7 +625,10 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
                                 const auto entry   = [&](const Halves& v) { return Halves(v.begin() + static_cast<std::ptrdiff_t>(error.at), v.begin() + static_cast<std::ptrdiff_t>(error.at) + H); };
                                 const bool moved_scale = bank.a4() && 2 * distance(entry(got), entry(expected)) < distance(entry(expected), entry(stock));
                                 const double rest      = moved_scale ? std::sqrt((error.all - error.worst) / double(got.size())) : now;
-                                check(rest <= 1.5 * own + 0x1p-9 * size && std::abs(effect - 1) <= 0.1, at + ": error " + std::to_string(now) + ", unadapted " + std::to_string(own) +
+                                // The adapter's terms are of the route's own x and h, which are as far from the exact ones as its output is.
+                                const double limit = 1.5 * own + 0x1p-9 * size, off = 0.1 + own / size;
+                                worst_error = std::max(worst_error, rest / limit), worst_effect = std::max(worst_effect, std::abs(effect - 1) / off);
+                                check(rest <= limit && std::abs(effect - 1) <= off, at + ": error " + std::to_string(now) + ", unadapted " + std::to_string(own) +
                                                                                                  ", the adapter's effect " + std::to_string(moved) + ", of which the call has " + std::to_string(effect) +
                                                                                                  ", output " + std::to_string(size) + error.text());
                             }
@@ -631,8 +641,8 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
     if (family.kind == Kind::A16 && family.shape == moe::kQwen4_35BShape) {
         check(split > 0, std::string(family.name) + ": no call split an expert: the BF16 narrow passes' rounds of 9 and more columns did not run");
     }
-    std::printf("%-28s %d calls compared, %d with the down terms inside the down pass, %d with split experts, %d route and width pairs the Op refuses\n", family.name, compared,
-                inside, split, refused);
+    std::printf("%-28s %d calls compared, %d with the down terms inside the down pass, %d with split experts, %d route and width pairs the Op refuses; rounded routes: %.2f of the "
+                "error's limit, %.2f of the effect's\n", family.name, compared, inside, split, refused, worst_error, worst_effect);
     std::fflush(stdout);
 }
 

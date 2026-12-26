@@ -1,6 +1,8 @@
 // ops::dspine2_linear: the DSpine2 drafter's projections finished in their own launch, at every fused shape and route
 // width (one to eight lanes). Each is compared with a naive FP64 evaluation of its formula from the decoded weight and
-// the represented inputs, and bit for bit with ops::linear followed by the elementwise Op it replaces.
+// the represented inputs, and bit for bit with ops::linear followed by the elementwise Op it replaces. The one schedule that
+// adds in another order than ops::linear's ([4096, 6144] at one column) may differ where a projected value lies next to a tie of
+// its BF16 rounding, and nowhere else.
 #include "infernix/ops/dspine2.h"
 #include "infernix/ops/linear.h"
 
@@ -103,9 +105,23 @@ int run(const Case& c, std::uint32_t seed) {
         }
         cuda_synchronize();
         const auto got_bits = from_device<std::uint16_t>(fused, count), two_step = from_device<std::uint16_t>(apart, count);
-        if (got_bits != two_step) {
-            std::size_t differ = 0;
-            for (std::size_t i = 0; i < count; ++i) differ += got_bits[i] != two_step[i] ? 1 : 0;
+        // Whether FP32 sums of row r's products in two orders may round to different BF16 values.
+        const auto next_to_tie = [&](std::int32_t r) {
+            double size = 0.0;
+            for (std::int32_t k = 0; k < c.k; ++k) {
+                size += std::abs(static_cast<double>(decoded[static_cast<std::size_t>(r) * c.k + k]) * x[static_cast<std::size_t>(k)]);
+            }
+            const double p = product[static_cast<std::size_t>(r)], off = std::ldexp(size, -22);
+            return bfr(p - off) != bfr(p + off);
+        };
+        const bool other_order = c.kind == Kind::SwiGlu && c.k == 6144 && T == 1;
+        std::size_t differ     = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (got_bits[i] == two_step[i]) continue;
+            const auto r = static_cast<std::int32_t>(i);
+            if (!other_order || !(next_to_tie(r) || next_to_tie(rows + r))) ++differ;
+        }
+        if (differ != 0) {
             std::cerr << label << ": " << differ << " of " << count << " values differ from the two-step form\n";
             ++failures;
         }

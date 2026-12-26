@@ -31,11 +31,13 @@ constexpr std::int32_t kDFlashFirstRow   = 4096;
 constexpr std::int32_t kDFlashSecondRow  = 5120;
 
 // Both observable projections use the same A16 arithmetic profile. T and the selected pair
-// launcher never select another correctness criterion.
+// launcher never select another correctness criterion. The gross limit is the one of the same arithmetic's ops::linear
+// (linear_test_common.cpp): the BF16 output alone rounds by up to 2^-8 of a value just above a power of two, and weights rounded
+// to BF16 add to it.
 constexpr ReductionCriterion kLinearPairA16Tolerance{
     2.9e-3,
-    4.0e-3,
-    3.8e-3,
+    1.0 / 256.0,
+    2.0 / 256.0,
 };
 
 struct PairFixture {
