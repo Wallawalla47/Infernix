@@ -3,7 +3,7 @@
 //
 //   infernix_mxfp4_team_bench [--records 256] [--workers 16] [--jobs 1,2,4,8,16] [--columns 1,3,8] [--shared 0|1]
 //                             [--live 0.144] [--spread 0.8] [--a8 0|1] [--ms 400] [--trials 5] [--prefetch BYTES]
-//                             [--isa avxvnni] [--fixture FILE] [--phases 0|1] [--cpu N] [--tall 0|1]
+//                             [--isa avxvnni] [--fixture FILE] [--phases 0|1] [--cpu N] [--tall 0|1] [--pause US]
 //
 // The records' codes and scale words are random, with each up row leaning against the inputs' common direction so that
 // on average --live of a column's 4,096 activations pass the ReLU (--spread: how unevenly that share falls on the
@@ -18,6 +18,9 @@
 // --fixture: real experts and their real inputs in place of the random ones. A file of
 // little-endian int32 "MXT1", records R, inputs J; R records; then J times int32 record, int32 columns n and n columns
 // of 768 BF16 values. A job takes one input's record and its first columns.
+//
+// --pause US: the calling thread waits that long (spinning, as the miss service does between two layers' requests) before
+// each round, and the rates count the rounds alone: what a round costs after the memory has rested.
 //
 // --phases 1: one thread alone, no team: cycles a job of x's encoding, the up rows, h's encoding and the down rows over
 // warm records (the least of the trials, on the thread's own cycle count, so a busy machine disturbs it little). Down
@@ -47,6 +50,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#    include <immintrin.h>
+#endif
 
 #if defined(_WIN32)
 #    ifndef WIN32_LEAN_AND_MEAN
@@ -221,6 +228,12 @@ Records read_fixture(const std::string& name, std::vector<Input>& inputs, std::v
     return out;
 }
 
+void spin_pause() {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#endif
+}
+
 // --phases: the least cycles a job over `trials` of each phase of `n`-column jobs, on this thread.
 void phases(moe::CpuIsa isa, const Records& bank, const std::vector<Input>& inputs, const std::vector<std::uint16_t>& x, int n,
             int trials, int prefetch) {
@@ -297,7 +310,7 @@ void phases(moe::CpuIsa isa, const Records& bank, const std::vector<Input>& inpu
 } // namespace
 
 int main(int argc, char** argv) {
-    int records = 256, workers = 16, ms = 400, trials = 5, prefetch = moe::kDefaultPrefetchBytes, cpu = -1;
+    int records = 256, workers = 16, ms = 400, trials = 5, prefetch = moe::kDefaultPrefetchBytes, cpu = -1, pause = 0;
     bool shared = true, a8 = false, by_phase = false, tall = false;
     double live = 0.144, spread = 0.8;
     std::string isa_name, fixture;
@@ -326,6 +339,7 @@ int main(int argc, char** argv) {
             else if (key == "--phases") { by_phase = number(key, value, 0) != 0; }
             else if (key == "--cpu") { cpu = number(key, value, 0); }
             else if (key == "--tall") { tall = number(key, value, 0) != 0; }
+            else if (key == "--pause") { pause = number(key, value, 0); }
             else { throw std::invalid_argument("unknown option " + key); }
         }
         for (const int j : jobs) { if (j < 1 || j > 16) { throw std::invalid_argument("--jobs: 1 to 16"); } }
@@ -454,9 +468,20 @@ int main(int argc, char** argv) {
                 const auto begin = Clock::now();
                 double seconds   = 0;
                 while (seconds * 1e3 < ms) {
-                    for (int i = 0; i < 16; ++i) { run(iteration++); }
+                    if (pause == 0) {
+                        for (int i = 0; i < 16; ++i) { run(iteration++); }
+                        seconds = std::chrono::duration<double>(Clock::now() - begin).count();
+                    } else {
+                        for (int i = 0; i < 16; ++i) {
+                            set(iteration++);
+                            const auto resume = Clock::now() + std::chrono::microseconds(pause);
+                            while (Clock::now() < resume) { spin_pause(); }
+                            const auto start = Clock::now();
+                            team.run(std::span<const moe::CpuExpertJob>(round.data(), static_cast<std::size_t>(j)));
+                            seconds += std::chrono::duration<double>(Clock::now() - start).count();
+                        }
+                    }
                     rounds += 16;
-                    seconds = std::chrono::duration<double>(Clock::now() - begin).count();
                 }
                 rates.push_back(rounds * j / seconds);
             }

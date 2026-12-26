@@ -3,10 +3,14 @@
 // has none, its exact one-column route once per column. Each projection's oracle tests cover the
 // route's numerical criterion; this test covers the invariance itself:
 //
-// - a column's output is bit-identical at every width from 1 to the widest tested call, through
+// - every column's output is bit-identical at every width from 1 to the widest tested call, through
 //   tile boundaries and the slicing of wider calls;
 // - it does not change when every other column changes;
 // - every column of the widest call equals that column projected alone.
+//
+// The inputs' exponents spread over 14 binades, so a row's FP32 sum is inexact and its bits depend on the order of its
+// additions. With inputs of one binade and these weights' few-bit scales every order gave the same sum: a kernel that added
+// in another order at some width passed (a host simulation of the Q4 and Q5 rows: none of 16,896 sums differed, now 88 %).
 
 #include "ops/op_family.h"
 #include "core/arena.h"
@@ -22,6 +26,7 @@
 #include "ops/quantized_weight.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -47,7 +52,9 @@ std::vector<std::uint16_t> activation(std::int32_t k, std::int32_t columns, std:
         value ^= value >> 16;
         value *= 0x7feb352dU;
         value ^= value >> 15;
-        out[i] = f32_to_bf16(static_cast<float>(static_cast<int>(value & 0x3ffU) - 512) / 256.0F);
+        const float mantissa = 1.0F + static_cast<float>(value & 0x7fU) / 128.0F;
+        const int exponent   = static_cast<int>((value >> 8) % 14U) - 12; // 2^-12 to 2^1
+        out[i] = f32_to_bf16(std::ldexp((value & 0x80U) != 0 ? -mantissa : mantissa, exponent));
     }
     return out;
 }
@@ -106,17 +113,24 @@ std::vector<std::uint16_t> column_bits(const Projection& p,
     return out;
 }
 
-// The residual input pattern is indexed by element, so column 0 holds the same residual at every
-// width; a residual projection's other columns are therefore compared only through column 0.
+// The residual input pattern is indexed by element, so a column holds the same residual at every width that has it, but not
+// alone in a one-column call: a residual projection's columns are compared between the widths only.
 int check(const Projection& p) {
     int failures = 0;
     const std::vector<std::uint16_t> x = activation(p.input_rows, kWidest, 0x1234U);
     const auto widest = run(p, x, kWidest);
-    // Column 0 at every width, with the wider calls' other columns present.
+    // Every column at every width that has it.
     const std::vector<std::uint16_t> first = column_bits(p, widest, 0);
     for (const std::int32_t width : kWidths) {
-        if (column_bits(p, run(p, x, width), 0) != first) {
-            std::cerr << p.name << ": column 0 changes at width " << width << '\n';
+        const auto planes    = run(p, x, width);
+        std::int32_t changed = 0, column = -1;
+        for (std::int32_t c = 0; c < width; ++c) {
+            if (column_bits(p, planes, c) == column_bits(p, widest, c)) { continue; }
+            if (changed++ == 0) { column = c; }
+        }
+        if (changed != 0) {
+            std::cerr << p.name << ": " << changed << " of " << width << " columns change at width " << width << ", the first "
+                      << column << '\n';
             ++failures;
         }
     }

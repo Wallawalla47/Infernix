@@ -417,6 +417,12 @@ INFERNIX_TEST_OFFLOADED_ARTIFACT=$PWD/out/ornith_122b-00001-of-00003.infernix \
 exclusive RAM layout (`--expert-ram-layout exclusive`), the 262,144-token configuration in the default full layout
 with the elastic KV grown from the expert frames.
 
+`infernix_qwen4_dense8_weights_real_test` loads the dense weights of the bit-exact Qwen4-35B-A3B artifact
+(`INFERNIX_QWEN4_BF16_ARTIFACT`) with `--weights dense8` and compares every converted matrix with the Dense8 artifact's
+(`INFERNIX_QWEN4_ARTIFACT`), codes and scales word for word, so both must come from one checkpoint (RadixArk's two, or
+NVIDIA's two); with `INFERNIX_QWEN4_FP8_ARTIFACT` it checks that artifact's
+plan too.
+
 The Qwen3.8-Flash-Next (`qwen4`) artifact tests read `INFERNIX_QWEN4_ARTIFACT` instead (the first
 shard of a `.infernix` artifact) and, when the n-gram volume is not beside it,
 `INFERNIX_QWEN4_NGRAM`:
@@ -668,9 +674,9 @@ expert in RAM or VRAM: a drafter whose start was short of RAM (the rest read fro
 design) is skipped and reported, so give it the RAM of an exclusive-layout start (about 60 GiB free). It reads
 `INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_NGRAM` and `INFERNIX_QWEN4_DFLASH2` (dflash2 skips without it); run it on
 a shared-bank artifact (NVFP4-QAD) and a dense-shared one. Its `rows` case (`infernix_qwen4_fork_route_rows_real_test`)
-runs Qwen4-35B-A3B's FP8 artifact with `INFERNIX_QWEN4_DFLASH2=bundled` on eight lanes and eight requests:
+runs Qwen4-35B-A3B's FP8 artifact in the exclusive layout with `INFERNIX_QWEN4_DFLASH2=bundled` on eight lanes and eight requests:
 dflash2-rows' rounds of up to eight rows verify in one call of up to 16 columns, every call of 1-16 columns must keep
-the fork and a 16-column call must have taken it; an artifact whose expert calls past 8 columns cannot fork (not a
+the fork and a 16-column call must have taken it, and a lone request's staged misses must land in the expert cache; an artifact whose expert calls past 8 columns cannot fork (not a
 block-FP8 bank on its exact route) is skipped and reported.
 
 The entries above compare requests inside one Engine. `tools/reproducible_digest.py` compares two processes: it
@@ -898,6 +904,8 @@ entries but `wide` read the first 4,096); without either it skips. The plain ent
   one and with loans refused, give the tokens of calls of 128.
 - `wide` (`_WIDE=1`; `0` for no draft, `_WIDE_MIXED8` for that weight set): calls of 4,096, 8,192 and 16,384 tokens give
   the same logits with as many expert frames, and a planned start gets the frames its plan says.
+- `chunks` (`_WIDE=2`): 57,000 tokens in calls of up to two chunks of 16,384 give the logits and the drafted reply of
+  calls of one chunk of 8,192, and their experts are counted once a call.
 
 `infernix_conformance_real_test FAMILY [SCENARIO...]` (GPU; one CTest entry a family, each with its artifact variable) is
 the Engine conformance suite: the same scenarios on every model family through the public Engine, on the reproducible
@@ -1025,6 +1033,80 @@ python3 tools/smoke/serve_thinking_preservation.py \
 
 The shared messages are in
 [`fixtures/serve/qwen3_6_thinking_preservation.json`](fixtures/serve/qwen3_6_thinking_preservation.json).
+
+## The list of this machine's artifacts
+
+The two tools below read one local JSON file. It is the `LOCAL.json` of `tools/quality/certify.py`, with more keys and
+fields. Each entry has a `path` to a file or a folder. An artifact's entry may also name its companions:
+`ngram_volume`, `draft_model` (`"bundled"` when the artifact holds its drafter), `dspine_drafter`, `loop_adapter`,
+`lora`, and `screened_heads` (`true` or `false`). A key that is absent means "not on this machine". An unknown field or
+a missing file is an error.
+
+```json
+{"q27": {"path": "E:/models/qwen3_8_27b_nvfp4-official.ninfer", "lora": "E:/adapters/q27"},
+ "rc": {"path": "D:/models/flash-next-00001-of-00003.infernix", "ngram_volume": "D:/models/flash-next.ngram"},
+ "mistral5": {"path": "D:/models/mistral5-nano-00001-of-00002.infernix", "screened_heads": true},
+ "mistral5_tekken": {"path": "E:/models/nano/tekken.json"}}
+```
+
+The keys are those of `ROWS` in [`tools/smoke/options.py`](../tools/smoke/options.py) and of `VARIABLES` in
+[`tools/smoke/real_tests.py`](../tools/smoke/real_tests.py).
+
+Neither tool changes `PATH`. It must reach the DLLs the CLI and the tests load.
+
+## Option sweep
+
+`tools/smoke/options.py` starts the CLI once for each row of artifact and options. The request is a count from 1 to 60,
+and the reply must hold the whole count. Run it after a wide engine change. It uses the GPU.
+
+```bash
+py -3.11 tools/smoke/options.py --artifacts LOCAL.json --infernix build/apps/Release/infernix.exe --out out/smoke
+```
+
+`--list` prints the rows and which can run here. `--quick` runs one row an artifact and every row that has stopped an
+engine. `--only PART` picks rows. `--baseline EXE` runs a failing row once more on another build. `--lock FILE` holds a
+lock file while each row runs. A row ends as ok, failed or not run. A second run with the same engine file skips the
+rows that passed (`--again` runs them too). The exit status is 1 when a row failed, 2 when nothing ran, else 0.
+
+## Real-model test runner
+
+A real test without its variable skips, and the suite stays green. `tools/smoke/real_tests.py` sets the variables from
+the list, runs the tests with the label `real` one at a time, and prints what failed, what did not run and which passes
+skipped an arm.
+
+```bash
+py -3.11 tools/smoke/real_tests.py --build build --artifacts LOCAL.json --out out/real
+```
+
+`--list` prints each test and its unset variables. `--family` and `--only` narrow the choice. `--label` picks
+another CTest label, such as `artifact_pass`. The exit status is 1 on a
+failure, 3 when a test or an arm did not run, and 0 only when everything chosen ran.
+
+The Qwen4 tests take one artifact at a time. The default is the list's `rc` (Flash-Next). Pass
+`--qwen4-artifact q4m` for the cases of the Qwen4-35B. The list cannot give the Inkling 2 prompt logits guard
+(`INFERNIX_INKLING2_PROMPT_LOGITS_OUT` writes it and `..._GUARD` reads it), so that arm shows as skipped unless you set
+it. The invariance case would run every comparison with `INFERNIX_TEST_LORA` and `INFERNIX_TEST_LOOP_ADAPTER`, so a test
+that holds it does not get them from the list.
+
+Switches change what a test does. Some other variables name a file that adds to a run, such as an ablation file or
+an expert stripe. The runner leaves both to you: `--help` names them all.
+
+Mistral 5 Nano's variables:
+
+| Variable | What it names | List entry |
+|---|---|---|
+| `INFERNIX_TEST_MISTRAL5_FULL`, `_ARTIFACT`, `_INDEXED`, `_HOST` | the full artifact | `mistral5` |
+| `INFERNIX_TEST_MISTRAL5_SCREENED` | the artifact stores its head screens | `mistral5.screened_heads` |
+| `INFERNIX_TEST_MISTRAL5_SLICE`, `_TIER` | a test slice (`tools/mistral5/reference/build_slices.py`, then convert) | `mistral5_slice` |
+| `INFERNIX_TEST_MISTRAL5_TEKKEN` | the checkpoint's `tekken.json` | `mistral5_tekken` |
+| `INFERNIX_TEST_MISTRAL5_CORPUS` | at least 16,384 token ids as text | `mistral5_corpus` |
+| `INFERNIX_TEST_MISTRAL5_TOKENIZER_GOLDEN` | optional: another golden file | `mistral5_tokenizer_golden` |
+| `INFERNIX_TEST_MISTRAL5_R1` | the pair diagnostic's reference (also needs `_TRACE`, an output) | `mistral5_r1` |
+| `INFERNIX_TEST_MISTRAL5_CPU_DIR` | a folder that must not exist yet | made under `--out` |
+
+Nano's switches are `_A4`, `_A8`, `_A8_ONLY`, `_BF16`, `_BF16_MMA`, `_BLOCKED`, `_CHART`, `_FAST`, `_GATE`, `_GRAPHS`,
+`_K3`, `_LENT`, `_LOSSLESS`, `_REFERENCE`, `_VERIFY_FORK`, `_WIDE` and `_WIDE_MIXED8`. `_STRIPE` names an expert
+stripe file.
 
 ## What belongs here
 
