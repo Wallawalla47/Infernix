@@ -24,6 +24,11 @@ constexpr int kMergeFan = 4; // the lists a merge takes: 32 KiB of scores (a ker
 constexpr int kThreads  = 512;
 constexpr int kWarps    = kThreads / kWarpSize;
 constexpr int kMax      = 1 << 20;
+constexpr int kPage     = kPagedKVPageSize; // the keys that are contiguous in memory
+constexpr int kNarrow   = 16;               // the widest call whose keys small blocks score (score_tiles)
+constexpr int kTileWarps = 8;               // a page of keys each
+constexpr std::size_t kBudget = std::size_t{34} << 20;
+static_assert(kShard % kPage == 0);
 
 struct alignas(8) Winner {
     unsigned score;
@@ -165,18 +170,11 @@ __device__ Query load_query(Inputs in, std::size_t column, int lane) {
     return q;
 }
 
-// Two independent keys per warp. The last pair is padded by re-reading
-// the last visible key, so even the partial warp uses a full shuffle mask.
+// Two independent keys per warp, one for each half. A lane has eight components of its key: 4 * lane to 4 * lane + 3, and the same 64 on.
 template <bool Exact>
-__device__ unsigned score(const Query& q, Inputs in, const int* table, int id, int lane) {
-    const auto slot = paged_kv_element_offset<1, 1>(table, 0, id, 0);
-    float2 key[4];
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const unsigned x = in.k[slot * 32 + j * 16 + lane];
-        key[2 * j]       = e4m3x2_to_float2(x & 65535);
-        key[2 * j + 1]   = e4m3x2_to_float2(x >> 16);
-    }
+__device__ unsigned score(const Query& q, unsigned low, unsigned high, float scale, int lane) {
+    const float2 key[4] = {e4m3x2_to_float2(low & 65535), e4m3x2_to_float2(low >> 16),
+                           e4m3x2_to_float2(high & 65535), e4m3x2_to_float2(high >> 16)};
     if constexpr (Exact) {
         // E4M3 values are multiples of 2^-9 and at most 448.
         // Every partial dot is an integer of at most 43 bits times
@@ -199,7 +197,7 @@ __device__ unsigned score(const Query& q, Inputs in, const int* table, int id, i
                 total.add(lossless::mul_n(q.weights[h], fmaxf(0.0F, lossless::f32_n(dot))));
             }
         }
-        return lane == 0 ? ordered_score_bits(lossless::mul_n(total.result(), in.scales[slot])) : 0;
+        return lane == 0 ? ordered_score_bits(lossless::mul_n(total.result(), scale)) : 0;
     }
     float sum = 0;
 #pragma unroll
@@ -213,7 +211,69 @@ __device__ unsigned score(const Query& q, Inputs in, const int* table, int id, i
         d   = warp_sum<16>(d);
         sum = __fmaf_rn(q.weights[h], fmaxf(0.0F, d), sum);
     }
-    return ordered_score_bits(__fmul_rn(sum, in.scales[slot]));
+    return ordered_score_bits(__fmul_rn(sum, scale));
+}
+
+// One warp scores the first n keys of a physical page into out. The loads of several pairs are in flight together: a pair that waited for
+// the memory alone took most of a decode call's time. An odd n is padded by reading the last key again, so that the shuffles always have
+// the whole warp.
+template <bool Exact>
+__device__ void score_page(const Query& q, Inputs in, int page, int n, unsigned* out) {
+    constexpr int kPairs  = Exact ? 1 : 8; // the exact sums fill the registers of one pair
+    const int lane        = threadIdx.x % 16;
+    const int half        = threadIdx.x % kWarpSize / 16;
+    const unsigned* codes = in.k + static_cast<std::size_t>(page) * kPage * 32;
+    const float* scales   = in.scales + static_cast<std::size_t>(page) * kPage;
+#pragma unroll 1
+    for (int begin = 0; begin < n; begin += 2 * kPairs) {
+        unsigned low[kPairs], high[kPairs];
+        float scale[kPairs];
+#pragma unroll
+        for (int p = 0; p < kPairs; ++p) {
+            const int i = min(begin + 2 * p + half, n - 1);
+            low[p]      = codes[i * 32 + lane];
+            high[p]     = codes[i * 32 + 16 + lane];
+            scale[p]    = scales[i];
+        }
+#pragma unroll
+        for (int p = 0; p < kPairs; ++p) {
+            const int i      = begin + 2 * p + half;
+            const unsigned x = score<Exact>(q, low[p], high[p], scale[p], lane);
+            if (lane == 0 && i < n) { out[i] = x; }
+        }
+    }
+}
+
+// Scores from device memory into shared memory, several loads of a thread in flight.
+template <class Load>
+__device__ void stage_scores(unsigned* scores, int n, Load load) {
+    constexpr int kAhead = 8;
+    for (int begin = threadIdx.x; begin < n; begin += kAhead * kThreads) {
+        unsigned x[kAhead];
+#pragma unroll
+        for (int p = 0; p < kAhead; ++p) { x[p] = begin + p * kThreads < n ? load(begin + p * kThreads) : 0; }
+#pragma unroll
+        for (int p = 0; p < kAhead; ++p) {
+            if (begin + p * kThreads < n) { scores[begin + p * kThreads] = x[p]; }
+        }
+    }
+}
+
+// The scores of a call of at most kNarrow columns. A shard's scoring in one block leaves most of the device idle at such a width, so every
+// warp takes one page and the finished scores go to device memory, a row a column.
+template <bool Exact>
+__global__ void __launch_bounds__(kTileWarps * kWarpSize)
+    score_tiles(Inputs in, int start, unsigned* scores, int row) {
+    pdl::enter();
+    const int column  = start + blockIdx.y;
+    const int visible = in.positions[column] + 1;
+    const int page    = blockIdx.x * kTileWarps + threadIdx.x / kWarpSize;
+    if (visible <= kTop || visible <= page * kPage) { return; }
+    const auto* table =
+        in.tables + static_cast<std::size_t>(in.rows[column / in.width]) * in.stride;
+    const Query q = load_query(in, column, threadIdx.x % 16);
+    score_page<Exact>(q, in, table[page], min(kPage, visible - page * kPage),
+                      scores + static_cast<std::size_t>(blockIdx.y) * row + page * kPage);
 }
 
 template <bool Exact>
@@ -230,16 +290,38 @@ __global__ void __launch_bounds__(kThreads)
     const int n = min(kShard, visible - first);
     const auto* table =
         in.tables + static_cast<std::size_t>(in.rows[column / in.width]) * in.stride;
-    const int lane = threadIdx.x % 16;
-    const Query q  = load_query(in, column, lane);
-    for (int pair = (threadIdx.x / kWarpSize) * 2; pair < n; pair += 2 * kWarps) {
-        const int i      = pair + (threadIdx.x % kWarpSize) / 16;
-        const unsigned x = score<Exact>(q, in, table, first + min(i, n - 1), lane);
-        if (lane == 0 && i < n) { scores[i] = x; }
+    const Query q = load_query(in, column, threadIdx.x % 16);
+    const int at  = (threadIdx.x / kWarpSize) * kPage;
+    // The table's next entry is read ahead of the page before it.
+    int page = at < n ? table[(first + at) / kPage] : 0;
+#pragma unroll 1
+    for (int i = at; i < n; i += kWarps * kPage) {
+        const int next = i + kWarps * kPage < n ? table[(first + i) / kPage + kWarps] : 0;
+        score_page<Exact>(q, in, page, min(kPage, n - i), scores + i);
+        page = next;
     }
     __syncthreads();
     const Output dst{lists ? lists + (blockIdx.y * gridDim.x + blockIdx.x) * kTop : nullptr,
                      ids + static_cast<std::size_t>(column) * kTop};
+    select_top(Tile{scores, first}, n, dst, search);
+}
+
+// score_shards for scores that score_tiles left in device memory.
+__global__ void __launch_bounds__(kThreads)
+    select_shards(const int* positions, int start, const unsigned* tiles, int row, Winner* lists, int* ids, int* counts) {
+    __shared__ unsigned scores[kShard];
+    __shared__ Search search;
+    pdl::enter();
+    const int column  = start + blockIdx.y;
+    const int visible = positions[column] + 1;
+    if (blockIdx.x == 0 && threadIdx.x == 0) { counts[column] = visible <= kTop ? -1 : kTop; }
+    const int first = blockIdx.x * kShard;
+    if (visible <= kTop || visible <= first) { return; }
+    const int n          = min(kShard, visible - first);
+    const unsigned* mine = tiles + static_cast<std::size_t>(blockIdx.y) * row + first;
+    stage_scores(scores, n, [&](int i) { return mine[i]; });
+    __syncthreads();
+    const Output dst{lists + (blockIdx.y * gridDim.x + blockIdx.x) * kTop, ids + static_cast<std::size_t>(column) * kTop};
     select_top(Tile{scores, first}, n, dst, search);
 }
 
@@ -259,7 +341,7 @@ __global__ void __launch_bounds__(kThreads)
     const int whole     = min(left / span, kMergeFan);
     const int n         = whole * kTop + (whole < kMergeFan ? min(kTop, left % span) : 0);
     const Winner* lists_here = src + (static_cast<std::size_t>(blockIdx.y) * lists + first) * kTop;
-    for (int i = threadIdx.x; i < n; i += kThreads) { scores[i] = lists_here[i].score; }
+    stage_scores(scores, n, [&](int i) { return lists_here[i].score; });
     __syncthreads();
     const Output dst{next ? next + (static_cast<std::size_t>(blockIdx.y) * gridDim.x + blockIdx.x) * kTop : nullptr,
                      ids + static_cast<std::size_t>(column) * kTop};
@@ -288,6 +370,7 @@ bool dense(const Tensor& t, DType type, int x, int y = 1, int z = 1, int w = 1) 
 struct Plan {
     int shards;
     int group;
+    bool tiles; // score_tiles and select_shards take the place of score_shards
     std::size_t bytes;
 };
 
@@ -303,19 +386,17 @@ Plan plan(int columns, int bound) {
         throw std::invalid_argument("FP8 selection: invalid column or context extent");
     }
     const int shards   = (bound + kShard - 1) / kShard;
-    // At most 34 MiB: 12 queries x 170 lists at one million keys.
+    if (shards == 1) { return {1, std::min(columns, 65535), false, 0}; }
+    // At most kBudget: 12 queries x 170 lists at one million keys, or 5 with their scores.
     // Shorter contexts fit more independent queries per launch.
-    // Size for all lists up to the cap, including a possible unused
-    // remainder. Rounding the allocation down to a multiple of the
-    // live list count would break monotonic sizing at tighter bounds.
-    constexpr int max_lists = 2176;
-    static_assert(max_lists >= merge_inputs((kMax + kShard - 1) / kShard));
-    if (shards == 1) { return {1, std::min(columns, 65535), 0}; }
-    const int per_query = merge_inputs(shards);
-    const int group = std::min(columns, max_lists / per_query);
-    const auto bytes = sizeof(Winner) * kTop *
-                       std::min<std::size_t>(max_lists, std::size_t(columns) * per_query);
-    return {shards, group, bytes};
+    static_assert(kBudget >= (std::size_t{merge_inputs((kMax + kShard - 1) / kShard)} * sizeof(Winner) * kTop + kMax * sizeof(unsigned)));
+    const std::size_t lists  = sizeof(Winner) * kTop * merge_inputs(shards);
+    const std::size_t scored = lists + sizeof(unsigned) * kShard * shards;
+    const auto need          = [](std::size_t count, std::size_t each) { return std::min(kBudget, count * each); };
+    // A call sized for more columns covers a narrow one, whose columns take more each.
+    const auto bytes = std::max(need(columns, lists), need(std::min(columns, kNarrow), scored));
+    const bool tiles = columns <= kNarrow;
+    return {shards, static_cast<int>(std::min<std::size_t>(columns, kBudget / (tiles ? scored : lists))), tiles, bytes};
 }
 
 } // namespace
@@ -367,9 +448,20 @@ static void select_index(const Tensor& queries, const Tensor& factors, const Ten
     auto* leaves   = p.shards > 1 ? static_cast<Winner*>(scratch) : nullptr;
     for (int start = 0; start < columns;) {
         const int size = std::min(p.group, columns - start);
-        CUDA_CHECK(pdl::launch_consumer({dim3(p.shards, size), dim3(kThreads), 0, stream},
-                                        score_shards<Exact>, in, start, leaves, ids,
-                                        static_cast<int*>(counts.data)));
+        if (p.tiles) {
+            // The scores lie behind every level's lists.
+            const int row = p.shards * kShard, blocks = (bound + kTileWarps * kPage - 1) / (kTileWarps * kPage);
+            auto* scores = reinterpret_cast<unsigned*>(leaves + static_cast<std::size_t>(size) * merge_inputs(p.shards) * kTop);
+            CUDA_CHECK(pdl::launch_consumer({dim3(blocks, size), dim3(kTileWarps * kWarpSize), 0, stream},
+                                            score_tiles<Exact>, in, start, scores, row));
+            CUDA_CHECK(pdl::launch_consumer({dim3(p.shards, size), dim3(kThreads), 0, stream},
+                                            select_shards, in.positions, start, scores, row, leaves, ids,
+                                            static_cast<int*>(counts.data)));
+        } else {
+            CUDA_CHECK(pdl::launch_consumer({dim3(p.shards, size), dim3(kThreads), 0, stream},
+                                            score_shards<Exact>, in, start, leaves, ids,
+                                            static_cast<int*>(counts.data)));
+        }
         // One merge level after another, each into the scratch after its lists, the last into the ids.
         const Winner* source = leaves;
         Winner* free         = leaves ? leaves + static_cast<std::size_t>(size) * p.shards * kTop : nullptr;

@@ -1115,6 +1115,15 @@ Use `--storage fp8-blocked` alone with the same head flags to time
 `qsa_mqa_fp8_attention`. This reads interleaved 528-byte rows and uses the same
 32 splits at all widths. The fixture writes the rows before timing.
 
+`infernix_qsa_index_select_fp8_bench` times the FP8 selection of Mistral 5 Nano's sparse attention
+(`qsa_index_select_fp8`): one row of W columns at the end of a C-token history, in a graph captured
+for `--bound` tokens as a decode graph is. It prints cold and warm medians and a digest of the
+selected ids. Two builds that select the same keys print the same digests.
+
+```bash
+./build/bench/infernix_qsa_index_select_fp8_bench --bound 160000 --contexts 2560,20000,160000 --widths 1,4,8
+```
+
 The bandwidth and FLOP fields are semantic useful-work models. They do not infer private scratch
 traffic, launch decomposition, or selected implementation from kernel names; physical traffic and
 instruction utilization require a profiler capture of the complete public call.
