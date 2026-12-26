@@ -485,6 +485,8 @@ public:
 
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle, runtime::ExecutionTiming*,
                                                   runtime::TokenMaskProvider*);
+    // Program::prefill_may_complete (request_plan.cpp).
+    [[nodiscard]] bool prefill_may_complete(SequenceHandle) const;
     // KJ-02 (prefill.cpp): prefill groups, as Program::prefill_joins and Program::advance_prefill_group.
     [[nodiscard]] bool prefill_groups() const noexcept;
     // The lane's next prefill pass when it may join a group: its whole remaining prompt in one pass of the prefill

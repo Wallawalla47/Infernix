@@ -471,6 +471,8 @@ public:
     [[nodiscard]] bool recovery_pending(SequenceHandle) const noexcept { return false; }
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr,
                                                   runtime::TokenMaskProvider* masks = nullptr);
+    // Whether the lane's next unit may complete its prompt (runtime/contract/program.h).
+    [[nodiscard]] bool prefill_may_complete(SequenceHandle sequence) const;
     // The Engine's prefill companions (engine-architecture "Prefill order"): whether `companion`'s next prefill unit may
     // join the prompt call of `units` (the lanes already in it, the first the primary, each prefilling): the unit
     // completes its prompt and the call stays within the prefill chunk, whatever the unit's width (joining finishes

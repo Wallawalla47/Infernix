@@ -182,6 +182,8 @@ bool Program::recovery_pending(SequenceHandle sequence) const noexcept {
 
 bool Program::has_context_transaction() const noexcept { return impl_->has_context_transaction(); }
 
+bool Program::prefill_may_complete(SequenceHandle sequence) const { return impl_->prefill_may_complete(sequence); }
+
 bool Program::prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const {
     return impl_->prefill_joins(units, companion);
 }

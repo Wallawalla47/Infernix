@@ -427,6 +427,12 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     return result;
 }
 
+bool Program::prefill_may_complete(SequenceHandle s) const noexcept {
+    if (!valid(s)) { return false; }
+    const Lane& l = lanes_[s.lane];
+    return l.processed < l.prompt && l.replay_end <= l.processed && l.processed + next_chunk(l) == l.prompt;
+}
+
 std::uint32_t Program::groupable(SequenceHandle s) const noexcept {
     if (!valid(s) || plan_.spec.lossless) { return 0; }
     const Lane& l = lanes_[s.lane];

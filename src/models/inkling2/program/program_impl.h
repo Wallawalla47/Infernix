@@ -784,6 +784,11 @@ public:
         return lane.processed < lane.prompt_tokens && !lane.replay ? &lane : nullptr;
     }
 
+    // Program::prefill_may_complete.
+    [[nodiscard]] bool prefill_may_complete(SequenceHandle sequence) const {
+        const Lane* lane = prefilling(sequence);
+        return lane != nullptr && lane->processed + prefill_unit(*lane) == lane->prompt_tokens;
+    }
     // Program::prefill_joins.
     [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
 

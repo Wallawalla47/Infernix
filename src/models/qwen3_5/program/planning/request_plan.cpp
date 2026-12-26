@@ -341,6 +341,16 @@ std::uint32_t ProgramImpl::prefill_step_tokens(const SequenceState& sequence,
     return tokens;
 }
 
+// The unit reserve_units would grant now (its permit, once it has one). A prompt its cached prefix covers whole samples in a
+// unit of no token, which reaches the prompt's end as well.
+bool ProgramImpl::prefill_may_complete(SequenceHandle sequence) const {
+    if (!valid_sequence(sequence)) { return false; }
+    const std::uint32_t lane      = ContractAccess::lane(sequence).value;
+    const RequestControl& request = requests[lane];
+    return request.lifecycle == Lifecycle::Prefilling && request.prefill &&
+           next_unit(sequences[lane], request, ExecutionUnitKind::Prefill, 0).main_frontier >= request.prefill->prompt_tokens;
+}
+
 UnitDemand ProgramImpl::next_unit(const SequenceState& sequence, const RequestControl& request,
                                   ExecutionUnitKind kind, std::uint32_t tokens) const {
     UnitDemand demand{.kind = kind, .tokens = tokens};

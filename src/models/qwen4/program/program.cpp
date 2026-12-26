@@ -145,6 +145,8 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
     return impl_->advance_prefill(sequence, masks);
 }
 
+bool Program::prefill_may_complete(SequenceHandle sequence) const { return impl_->prefill_may_complete(sequence); }
+
 bool Program::prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const {
     return impl_->prefill_joins(units, companion);
 }

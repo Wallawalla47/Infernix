@@ -152,6 +152,8 @@ public:
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle, runtime::ExecutionTiming* = nullptr);
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle, runtime::ExecutionTiming* = nullptr,
                                                   runtime::TokenMaskProvider* = nullptr);
+    // Whether the lane's next unit may complete its prompt (runtime/contract/program.h).
+    [[nodiscard]] bool prefill_may_complete(SequenceHandle s) const noexcept;
     // Short prompts, or the short ends of prompts a cached prefix covers, in one call (prompt_group.h). Every column takes the kernels
     // a decode round does, so its bits are the ones it has alone.
     [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
