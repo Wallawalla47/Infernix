@@ -9,6 +9,9 @@ infernix_add_test(infernix_muse_glimmer_text_parameters_test CPU
   NEEDS_SOURCE_DIR)
 
 # Native CPU-only prompt, tokenizer and output-session replay against pinned NVFP4 assets.
+infernix_add_test(infernix_muse_glimmer_call_stream_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_call_stream.cpp"
+  LIBRARIES infernix_model_runtime infernix::json)
 infernix_add_test(infernix_muse_glimmer_frontend_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend.cpp"
   LIBRARIES infernix_model_runtime infernix_text infernix::json

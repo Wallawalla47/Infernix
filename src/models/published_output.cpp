@@ -20,6 +20,15 @@ void PublishedOutput::append(OutputChannel channel, std::string_view text) {
     }
 }
 
+void PublishedOutput::append(ToolCallDelta step) {
+    if (tool_calls_.empty() || tool_calls_.back().index != step.index || tool_calls_.back().complete) {
+        tool_calls_.push_back(std::move(step));
+        return;
+    }
+    tool_calls_.back().arguments.append(step.arguments);
+    tool_calls_.back().complete = step.complete;
+}
+
 bool precedes(std::uint32_t committed_tokens, std::uint64_t byte_cut, std::uint32_t declaration_order,
               const StopMatch& current) noexcept {
     if (!current.found) { return true; }

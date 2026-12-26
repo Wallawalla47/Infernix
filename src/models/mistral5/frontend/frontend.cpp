@@ -928,6 +928,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     rules->name_max_length  = output.tool_name_max_length;
     rules->tolerant         = output.tolerant_tool_calls;
     rules->reasoning_opened = prompt.data().reasoning_opened;
+    rules->constrained      = policy.has_value();
     if (tools != nullptr) {
         rules->names    = tools->names;
         rules->required = tools->required;

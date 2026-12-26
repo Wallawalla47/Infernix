@@ -1,6 +1,7 @@
 #include "models/inkling2/frontend/output_session.h"
 
 #include "models/call_loop.h"
+#include "models/json_argument_stream.h"
 #include "models/output_text.h"
 #include "models/tool_parameter_types.h"
 #include "models/turn_grammar.h"
@@ -31,6 +32,11 @@ struct State {
     std::string utf8_pending;                // an incomplete code point of the open block
     StopChannels channels;
     std::string call_body;                   // the open call's bytes
+    // A call published as it is written (Settings::constrained_calls), from its arguments' first byte on: its name (empty
+    // before), what went out of its arguments, and the rest of them.
+    std::string call_name, call_arguments;
+    JsonArgumentStream call_stream;
+    bool call_cut_short = false; // it ended before its arguments did: the grammar refuses the token that did it, read here first
     CallLoopGuard call_loop;                 // over the turn's calls
     bool terminal                  = false;
     std::uint32_t reasoning_tokens = 0;
@@ -61,6 +67,27 @@ struct State {
     PublishedOutput notation_output;
     std::vector<GeneratedToolCall> notation_calls;
 };
+
+// Where the arguments of a call block's text begin, `{"name": NAME, "args": ` as the constrained turn's grammar frames it, and
+// the name's JSON string; npos while they have not.
+std::size_t arguments_begin(std::string_view body, std::string_view& name) {
+    std::size_t at   = 0;
+    const auto space = [&] {
+        while (at < body.size() && (body[at] == ' ' || body[at] == '\t' || body[at] == '\n' || body[at] == '\r')) { ++at; }
+    };
+    const auto take = [&](std::string_view text) {
+        space();
+        if (!body.substr(at).starts_with(text)) { return false; }
+        at += text.size();
+        return true;
+    };
+    if (!take("{") || !take("\"name\"") || !take(":") || !take("\"")) { return std::string_view::npos; }
+    const std::size_t from = at - 1;
+    while (at < body.size() && body[at] != '"') { at += body[at] == '\\' ? 2 : 1; }
+    if (at >= body.size()) { return std::string_view::npos; }
+    name = body.substr(from, ++at - from);
+    return take(",") && take("\"args\"") && take(":") ? at : std::string_view::npos;
+}
 
 // The block openers of the XML notation (JC-01).
 constexpr std::string_view kNotationOpeners[] = {"<tool_call>", "<function_calls>", "<invoke "};
@@ -514,6 +541,70 @@ public:
         ++state.diagnostics.structured_call_count;
     }
 
+    // The turn's next call's step in `emitted`.
+    static void publish_step(const State& state, PublishedOutput& emitted, std::string name, std::string arguments, bool complete) {
+        emitted.append(ToolCallDelta{.index     = static_cast<std::uint32_t>(state.calls.size()),
+                                     .name      = std::move(name),
+                                     .arguments = std::move(arguments),
+                                     .complete  = complete});
+    }
+
+    // A constrained call's next bytes. False: they belong to a head that is not whole yet, or to a call this turn may not
+    // make (close_call says what it is).
+    bool feed_call(State& state, std::string_view bytes, PublishedOutput& emitted) const {
+        if (!s.constrained_calls) { return false; }
+        std::string rest;
+        if (state.call_name.empty()) {
+            std::string_view token;
+            const std::string head = state.call_body + std::string(bytes);
+            const std::size_t at   = arguments_begin(head, token);
+            if (at == std::string_view::npos) { return false; }
+            std::string name;
+            try {
+                name = nlohmann::json::parse(token).get<std::string>();
+            } catch (const nlohmann::json::exception&) { return false; }
+            if (name.empty() || (!s.tools->declared.contains(name) &&
+                                 (!s.tools->open || !returnable_tool_name(name, s.output.tool_name_max_length)))) {
+                return false;
+            }
+            state.call_name = name;
+            state.call_body.clear();
+            publish_step(state, emitted, std::move(name), {}, false);
+            rest  = head.substr(at);
+            bytes = rest;
+        }
+        std::string piece = state.call_stream.feed(bytes);
+        if (piece.empty()) { return true; }
+        state.call_arguments.append(piece);
+        publish_step(state, emitted, {}, std::move(piece), false);
+        return true;
+    }
+
+    // The open call, gone: closed, cut or ended by a stop string.
+    static void clear_call(State& state) {
+        state.call_body.clear();
+        state.call_name.clear();
+        state.call_arguments.clear();
+        state.call_stream = {};
+    }
+
+    void close_constrained_call(State& state, PublishedOutput& emitted) const {
+        if (!state.call_stream.complete()) {
+            state.call_cut_short = true;
+            clear_call(state);
+            return;
+        }
+        publish_step(state, emitted, {}, {}, true);
+        const auto declared = std::find_if(s.tools->tools.begin(), s.tools->tools.end(),
+                                           [&](const DeclaredTool& entry) { return entry.name == state.call_name; });
+        if (declared != s.tools->tools.end() && omits_required(state.call_arguments, declared->required)) {
+            ++state.diagnostics.required_arguments_missing;
+        }
+        state.calls.push_back(GeneratedToolCall{.name = std::move(state.call_name), .arguments_json = std::move(state.call_arguments)});
+        ++state.diagnostics.structured_call_count;
+        clear_call(state);
+    }
+
     // A notation candidate's text (State::Notation::Open): its output goes to the hold, its text is kept, and a stop
     // string still matches it as it comes (the match's output is what was published before the hold, then the held
     // text to the stop). `close`: the block's close (an incomplete code point becomes U+FFFD, the stop hold flushes).
@@ -549,13 +640,15 @@ public:
     }
 
     // A closed held block followed by a call block or the turn's end: its calls are the turn's.
-    void accept_notation(State& state) const {
+    void accept_notation(State& state, PublishedOutput& emitted) const {
         for (GeneratedToolCall& call : state.notation_calls) {
             const auto declared = std::find_if(s.notation_tools.begin(), s.notation_tools.end(),
                                                [&](const DeclaredTool& tool) { return tool.name == call.name; });
             if (declared != s.notation_tools.end() && omits_required(call.arguments_json, declared->required)) {
                 ++state.diagnostics.required_arguments_missing;
             }
+            // Beside calls that stream, these stream too, each whole: a stream numbers the turn's calls in order.
+            if (s.constrained_calls) { publish_step(state, emitted, call.name, call.arguments_json, true); }
             state.calls.push_back(std::move(call));
             ++state.diagnostics.structured_call_count;
             ++state.diagnostics.notation_calls;
@@ -614,7 +707,7 @@ public:
             // keeps it calls; a thinking or text block makes it text. Headers between blocks decide nothing.
             if (token == s.markers.tool_call && parse_calls) {
                 if (s.parallel_calls) {
-                    accept_notation(state);
+                    accept_notation(state, emitted);
                 } else {
                     release_notation(state, emitted);
                 }
@@ -670,27 +763,33 @@ public:
         }
         case Phase::Call:
             if (token == s.markers.end_message) {
-                close_call(state, emitted);
+                if (state.call_name.empty()) {
+                    close_call(state, emitted);
+                } else {
+                    close_constrained_call(state, emitted);
+                }
                 state.phase = Phase::Between;
                 return;
             }
             if (decoded.special && !preserve) { return; }
-            state.call_body.append(decoded.bytes);
+            if (!feed_call(state, decoded.bytes, emitted)) { state.call_body.append(decoded.bytes); }
             state.call_loop.read(decoded.bytes);
             return;
         }
     }
 
     // The turn ends with a block open (a limit, a cancellation, a stop token): its text publishes; an open call is
-    // text. `turn_ended`: a stop token ended the turn, which keeps a closed notation block calls; a limit or a
-    // cancellation leaves it text (the turn did not end after it), as a notation block it cut.
+    // text, but on the constrained route, where it is neither a call nor text unless its arguments are whole: then it is
+    // the call a client has received. `turn_ended`: a stop token ended the turn,
+    // which keeps a closed notation block calls; a limit or a cancellation leaves it text (the turn did not end after it),
+    // as a notation block it cut.
     void terminalize(State& state, PublishedOutput& emitted, bool turn_ended = false) const {
         if (state.notation == State::Notation::Open && state.phase == Phase::Content) {
             feed_held(state, {}, true, emitted, 0, nullptr);
             release_notation(state, emitted);
         } else if (state.notation == State::Notation::Closed) {
             if (turn_ended) {
-                accept_notation(state);
+                accept_notation(state, emitted);
             } else {
                 release_notation(state, emitted);
             }
@@ -699,10 +798,12 @@ public:
             close_text(state, raw ? OutputChannel::Content : OutputChannel::Reasoning, emitted, 0, nullptr);
         } else if (state.phase == Phase::Content) {
             close_text(state, OutputChannel::Content, emitted, 0, nullptr);
+        } else if (state.phase == Phase::Call && !state.call_name.empty() && state.call_stream.complete()) {
+            close_constrained_call(state, emitted); // cut behind its arguments: a client has all of it
         } else if (state.phase == Phase::Call) {
             std::string body = std::move(state.call_body);
-            state.call_body.clear();
-            fall_back(state, std::move(body), ToolCallParseFallbackReason::MalformedStructure, emitted);
+            clear_call(state);
+            if (!s.constrained_calls) { fall_back(state, std::move(body), ToolCallParseFallbackReason::MalformedStructure, emitted); }
         }
         state.channels.flush(OutputChannel::Reasoning, emitted);
         state.channels.flush(OutputChannel::Content, emitted);
@@ -760,6 +861,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     const auto complete = [&](std::uint32_t count, FinishReason reason,
                               runtime::ContinuationAction continuation = runtime::ContinuationAction::Decode) {
         m.grammar.accept(tokens.first(count));
+        if (state.call_cut_short) { throw std::logic_error("Inkling 2: the turn's grammar let a call end inside its arguments"); }
         m.preview_finish_reason = reason;
         m.preview_ready         = true;
         return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = reason, .continuation = continuation};
@@ -791,7 +893,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             state.matched_stop_order = match.declaration_order;
             state.utf8_pending.clear();
             state.channels.drop();
-            state.call_body.clear();
+            Impl::clear_call(state);
             state.phase    = Phase::Between;
             state.terminal = true;
             m.preview_output = std::move(match.output);

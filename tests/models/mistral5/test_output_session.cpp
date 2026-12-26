@@ -1,7 +1,8 @@
 // Mistral 5's output session (models/mistral5/frontend/output_session.h) on a synthetic tokenizer (CPU only, no
 // artifact): channels and calls through the Engine's round transactions, stop strings (not matching a call's text), a
 // limit cutting an open call, the thinking budget's control, the reasoning bans, a discarded preview, raw output, the
-// capacity a budget needs, the reasoning-loop guard, and rounds of several tokens giving the one-token rounds' reply.
+// capacity a budget needs, the reasoning-loop guard, and rounds of several tokens giving the one-token rounds' reply;
+// on the constrained route calls published as they are written, in the pieces a client can take.
 
 #include "models/mistral5/frontend/output_session.h"
 
@@ -62,6 +63,7 @@ std::shared_ptr<const infernix::text::Tokenizer> make_tokenizer() {
 
 struct Options {
     bool calls = false;
+    bool constrained = false;
     bool tolerant = false;
     bool raw = false;
     std::optional<std::uint32_t> budget;
@@ -84,6 +86,7 @@ m5::OutputSession make_session(const Options& o) {
     rules->calls       = o.calls && !o.raw;
     rules->names       = {"a"};
     rules->tolerant    = o.tolerant;
+    rules->constrained = o.constrained;
     s.rules            = rules;
     return m5::OutputSession(std::move(s));
 }
@@ -92,6 +95,8 @@ struct Turn {
     std::string reasoning, content;
     FinishReason finish = FinishReason::None;
     std::vector<infernix::GeneratedToolCall> calls;
+    std::vector<infernix::ToolCallDelta> steps; // the calls as a stream received them, one entry a call
+    std::size_t pieces = 0;                     // the steps that brought them
     std::optional<std::string> matched;
     std::uint32_t used = 0; // tokens the session accepted
 };
@@ -102,6 +107,19 @@ Turn run(m5::OutputSession& session, const std::vector<TokenId>& ids, std::size_
     const auto take = [&](const m5::PublishedOutput& output) {
         for (const auto& delta : output) {
             (delta.channel == OutputChannel::Reasoning ? turn.reasoning : turn.content) += delta.text;
+        }
+        for (const auto& step : output.tool_calls()) {
+            ++turn.pieces;
+            const bool opens = step.index == turn.steps.size();
+            // As the protocol encoders take them (OpenAIChatStream::tool_call_delta).
+            check(opens ? !step.name.empty() : step.name.empty() && step.index + 1U == turn.steps.size() && !turn.steps.back().complete,
+                  "a call's steps come in order, the name first");
+            if (opens) {
+                turn.steps.push_back(step);
+            } else if (!turn.steps.empty()) {
+                turn.steps.back().arguments += step.arguments;
+                turn.steps.back().complete = step.complete;
+            }
         }
     };
     std::uint32_t used = 0;
@@ -124,6 +142,56 @@ Turn run(m5::OutputSession& session, const std::vector<TokenId>& ids, std::size_
     return turn;
 }
 
+// Constrained calls: every way of cutting the turn into rounds sends the same calls, whole pieces at a time, and the turn's
+// own calls are what was sent. A cut call stays out of the turn's calls and of its text.
+void test_constrained_calls() {
+    const Options o{.calls = true, .constrained = true};
+    const std::vector<TokenId> two = {kThink, kR, kThinkEnd, kHello, kBreak, kCalls, kA, kArgs, kBreak, kArgsOpen, kArgsClose, kBreak,
+                                      kCalls, kA, kArgs, kEmpty, kEos};
+    for (std::size_t round = 1; round <= two.size(); ++round) {
+        auto session         = make_session(o);
+        const Turn turn      = run(session, two, round);
+        const std::string at = " in rounds of " + std::to_string(round);
+        check(turn.reasoning == "r" && turn.content == "Hello" && turn.finish == FinishReason::StopToken, "the text before the calls" + at);
+        check(turn.calls.size() == 2 && turn.steps.size() == 2, "two calls" + at);
+        for (std::size_t i = 0; i < std::min(turn.calls.size(), turn.steps.size()); ++i) {
+            check(turn.steps[i].complete && turn.steps[i].name == turn.calls[i].name && turn.steps[i].arguments == turn.calls[i].arguments_json,
+                  "a call is what its steps say" + at);
+        }
+        if (turn.calls.size() == 2) {
+            check(turn.calls[0].name == "a" && turn.calls[0].arguments_json == "{\"x\":1}" && turn.calls[1].arguments_json == "{}", "the calls" + at);
+        }
+        if (round == 1) { check(turn.pieces == 7, "name, two pieces and the end of one call, then name, piece and end of the other: " + std::to_string(turn.pieces)); }
+    }
+    for (const std::uint32_t limit : {2U, 3U, 4U}) { // cut in the name, before the arguments, inside them
+        auto session    = make_session(o);
+        const Turn turn = run(session, {kHello, kCalls, kA, kArgs, kArgsOpen, kArgsClose, kEos}, 1, limit + 1U);
+        check(turn.finish == FinishReason::OutputLimit && turn.calls.empty() && turn.content == "Hello",
+              "a cut call is no call and no text: [" + turn.content + "]");
+        check(turn.steps.size() == (limit >= 3 ? 1U : 0U) && (turn.steps.empty() || !turn.steps[0].complete), "what was sent of it stays open");
+    }
+    { // cut right behind the arguments: a client has all of the call, and so does the turn
+        auto session    = make_session(o);
+        const Turn turn = run(session, {kHello, kCalls, kA, kArgs, kArgsOpen, kArgsClose, kBreak, kEos}, 1, 6U);
+        check(turn.finish == FinishReason::OutputLimit && turn.calls.size() == 1 && turn.steps.size() == 1 && turn.steps[0].complete &&
+                  turn.steps[0].arguments == turn.calls[0].arguments_json && turn.content == "Hello",
+              "a call cut behind its whole arguments is one");
+    }
+    // Cut anywhere in a second call, the first one stays and nothing of the second becomes text.
+    for (const std::uint32_t limit : {13U, 14U, 15U}) {
+        auto session         = make_session(o);
+        const Turn turn      = run(session, two, 1, limit);
+        const std::string at = " at " + std::to_string(limit) + " tokens";
+        check(turn.finish == FinishReason::OutputLimit && turn.content == "Hello" && turn.calls.size() == 1 && turn.calls[0].arguments_json == "{\"x\":1}",
+              "a second call cut is no call and no text" + at + ": [" + turn.content + "]");
+        check(turn.steps.size() == (limit == 15 ? 2U : 1U) && !turn.steps.empty() && turn.steps[0].complete && (limit != 15 || !turn.steps[1].complete),
+              "what was sent of the second call stays open" + at);
+    }
+    auto free       = make_session({.calls = true});
+    const Turn turn = run(free, two);
+    check(turn.steps.empty() && turn.calls.size() == 2, "a free turn's calls arrive whole");
+}
+
 // A call that only repeats itself ends as at the output's limit, at one token whatever the rounds: it is text, the calls before it stay.
 void test_repeated_call_text() {
     std::vector<TokenId> ids{kCalls, kA, kArgs, kX1, kCalls, kA, kArgs, kArgsOpen};
@@ -138,6 +206,18 @@ void test_repeated_call_text() {
                       session.tool_call_parse_diagnostics().repeated_call_text,
                   "a call that repeats itself (round " + std::to_string(round) + "): " + std::to_string(turn.used));
         }
+    }
+    // A constrained one goes out as it is written: what a client has of it stays open, and none of it is text.
+    ids.resize(8);
+    ids.insert(ids.end(), 20000, kBreak);
+    alone = 0;
+    for (const std::size_t round : {1U, 7U, 300U}) {
+        auto session    = make_session({.calls = true, .constrained = true});
+        const Turn turn = run(session, ids, round, 100000);
+        if (alone == 0) { alone = turn.used; }
+        check(turn.finish == FinishReason::OutputLimit && turn.used == alone && alone < 9000 && turn.calls.size() == 1 && turn.content.empty() &&
+                  turn.steps.size() == 2 && turn.steps[0].complete && !turn.steps[1].complete && session.tool_call_parse_diagnostics().repeated_call_text,
+              "a constrained call that repeats itself (round " + std::to_string(round) + "): " + std::to_string(turn.used));
     }
     auto answer = make_session({.calls = true});
     check(run(answer, std::vector<TokenId>(5000, kBad), 1, 100000).finish == FinishReason::None, "an answer that repeats itself is not a call's");
@@ -253,6 +333,7 @@ void test_loop_guard() {
 int main() {
     try {
         test_loop_guard();
+        test_constrained_calls();
         test_repeated_call_text();
         // Channels and the end token; rounds of 1, 2 and 5 tokens give one reply.
         for (const std::size_t round : {1U, 2U, 5U}) {

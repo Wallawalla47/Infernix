@@ -58,6 +58,35 @@ struct Outcome {
     infernix::ToolCallParseDiagnostics diagnostics;
 };
 
+// The constrained route's undeclared names: one the client can send back goes out as it is written; any other makes the call
+// text, as on the free route, and nothing of it goes out as a call.
+void test_constrained_names() {
+    m5::ReplyRules rules;
+    rules.calls = rules.any_name = rules.constrained = true;
+    rules.names = {"a"};
+    const auto published = [&](const std::string& name, bool ended) {
+        m5::ReplyParser parser(std::make_shared<const m5::ReplyRules>(rules));
+        m5::ReplyText out;
+        for (const Tok& t : {CALLS, T(name), ARGS, T("{\"x\": 1}")}) { parser.step(t.kind, t.bytes, out); }
+        parser.finish(out, ended);
+        std::string text;
+        for (const auto& delta : out.deltas) { text += delta.text; }
+        return std::pair{text, std::pair{out.calls.size(), parser.calls().size()}};
+    };
+    const std::string known(128, 'n'), long_name(129, 'n');
+    for (const bool ended : {true, false}) {
+        for (const std::string& name : {std::string("a"), std::string("mcp__b"), known}) {
+            check(published(name, ended) == std::pair{std::string(), std::pair{std::size_t{1}, std::size_t{1}}}, "a call to " + name.substr(0, 8) + " is one");
+        }
+        for (const std::string& name : {long_name, std::string("b.c")}) {
+            check(published(name, ended) == std::pair{"[TOOL_CALLS]" + name + "[ARGS]{\"x\": 1}", std::pair{std::size_t{0}, std::size_t{0}}},
+                  "a call the client could not send back is text");
+        }
+    }
+    rules.any_name = false;
+    check(published("b", true).second == std::pair{std::size_t{0}, std::size_t{0}}, "a call to an undeclared tool is text");
+}
+
 Outcome run(const m5::ReplyRules& rules, const std::vector<Tok>& tokens, bool bytewise, bool turn_ended = true) {
     m5::ReplyParser parser(std::make_shared<const m5::ReplyRules>(rules));
     m5::ReplyText out;
@@ -108,6 +137,7 @@ void expect(const std::string& name, const m5::ReplyRules& rules, const std::vec
 } // namespace
 
 int main() {
+    test_constrained_names();
     m5::ReplyRules tools;
     tools.calls = true;
     tools.names = {"get_weather", "a", "b", "bash"};
@@ -201,8 +231,11 @@ int main() {
             check(o.calls.size() == 1 && o.calls.front().arguments == arguments, "a call with a missing argument was changed");
             return o.diagnostics.required_arguments_missing;
         };
-        check(missing("bash", "{\"path\": \"a\"}") == 1, "a missing required argument was not counted");
-        check(missing("bash", "{\"command\": \"ls\"}") == 0 && missing("a", "{}") == 0, "a whole call was counted as one with a missing argument");
+        for (const bool constrained : {false, true}) { // the grammar's calls go out as they are written
+            needs.constrained = constrained;
+            check(missing("bash", "{\"path\": \"a\"}") == 1, "a missing required argument was not counted");
+            check(missing("bash", "{\"command\": \"ls\"}") == 0 && missing("a", "{}") == 0, "a whole call was counted as one with a missing argument");
+        }
     }
     {
         // But for one the API would not take back, which would end the conversation at the next request.

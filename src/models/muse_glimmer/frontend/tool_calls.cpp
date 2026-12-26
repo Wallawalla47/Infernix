@@ -127,6 +127,8 @@ private:
     std::string members_;
 };
 
+} // namespace
+
 // What a tool's schema says of its values.
 class Schema {
 public:
@@ -135,6 +137,12 @@ public:
           strict_(std::ranges::any_of(tools.tools, [&](const DeclaredTool& declared) { return declared.strict && declared.name == tool; })) {}
 
     [[nodiscard]] bool declares(const std::string& key) const { return types_.declares(key); }
+
+    // Whether value() is the text's JSON string whatever the text is.
+    [[nodiscard]] bool text_alone(const std::string& key) const {
+        const ParameterTypes types = types_.of(key);
+        return types.known && (types.bits & ParameterTypes::kString) != 0 && (types.bits & ParameterTypes::kNull) == 0 && !types.mixes_strings();
+    }
 
     // A value's JSON text. The template writes a string argument bare and any other as JSON, so `123` alone does not say which it is: the
     // property's schema does. Where it admits a string the body is one, but for `null` where that is admitted too, and beside another
@@ -170,6 +178,8 @@ private:
     ToolParameterTypes types_;
     bool strict_;
 };
+
+namespace {
 
 // `ended`: the model ended the message itself, so a call may lack closing tags; one the output's limit cut may lack parameters.
 GeneratedToolCall parse_atem(std::string_view recipient, std::string_view input, const ToolDeclarations& tools, bool ended) {
@@ -338,6 +348,90 @@ Body recover_body(std::string_view recipient, std::string_view body, const ToolD
 }
 
 } // namespace
+
+CallStream::CallStream(std::string_view tool, const ToolDeclarations& tools)
+    : schema_(std::make_shared<const Schema>(tools, std::string(tool))) {}
+
+std::string CallStream::feed(std::string_view bytes) {
+    std::string out;
+    pending_.append(bytes);
+    std::string_view body = pending_;
+    const auto opens      = [&](std::string_view tag, At next) { // white space, then the whole tag; false: not yet
+        std::string_view rest = trim_left(body);
+        if (!consume(rest, tag)) { return false; }
+        body = rest;
+        at_  = next;
+        return true;
+    };
+    for (bool read = true; read && at_ != At::Closed;) {
+        read = false;
+        switch (at_) {
+        case At::Opener: read = opens(kCallsOpener, At::Invocation); break;
+        case At::Invocation: {
+            const auto end = body.find('>');
+            read           = end != body.npos;
+            if (read) {
+                std::string_view tag = trim_left(body.substr(0, end));
+                invocation_          = consume(tag, "<atem:invoke name=\"") && tag.find('"') != tag.npos ? read_attribute(tag) : std::string();
+                body.remove_prefix(end + 1), at_ = At::Tags;
+            }
+            break;
+        }
+        case At::Tags: {
+            if (opens(kInvokeCloser, At::Closed)) {
+                out += values_ == 0 ? "{}" : "}";
+                break;
+            }
+            std::string_view rest = trim_left(body);
+            if (!consume(rest, "<atem:parameter name=\"") || rest.find("\">") == rest.npos) { break; }
+            key_ = read_attribute(rest);
+            rest.remove_prefix(1);
+            body = rest;
+            out += (values_++ == 0 ? "{" : ",") + json_string(key_) + ":";
+            at_  = schema_->text_alone(key_) ? At::Text : At::Value;
+            out += at_ == At::Text ? "\"" : "";
+            read = true;
+            break;
+        }
+        case At::Text:
+        case At::Value: {
+            const auto end   = body.find(kParameterCloser);
+            const auto piece = [&](std::string_view text) { // a JSON string's inside
+                const std::string whole = json_string(text);
+                out.append(whole, 1, whole.size() - 2);
+            };
+            if (end != body.npos) {
+                if (at_ == At::Text) {
+                    piece(body.substr(0, end));
+                    out += '"';
+                } else {
+                    out += schema_->value(key_, body.substr(0, end));
+                }
+                body.remove_prefix(end + kParameterCloser.size());
+                at_  = At::Tags;
+                read = true;
+            } else if (at_ == At::Text) {
+                const std::size_t ready = body.size() - longest_suffix_prefix(body, kParameterCloser);
+                std::string partial(body.substr(0, ready));
+                piece(consume_generated_utf8(partial)); // `partial` keeps an incomplete character
+                body.remove_prefix(ready - partial.size());
+            }
+            break;
+        }
+        case At::Closed: break;
+        }
+    }
+    pending_.erase(0, pending_.size() - body.size());
+    if (at_ == At::Closed) { pending_.clear(); }
+    return out;
+}
+
+std::string CallStream::end() {
+    if (at_ != At::Tags || values_ == 0 || !kCallClosing.starts_with(pending_)) { return {}; }
+    pending_.clear();
+    at_ = At::Closed;
+    return "}";
+}
 
 ToolCallRead read_tool_call(std::string_view recipient, std::string_view body, const ToolDeclarations& tools, bool ended) {
     try {

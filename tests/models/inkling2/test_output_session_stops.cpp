@@ -211,19 +211,24 @@ void close_does_not_fit(const std::shared_ptr<const infernix::text::Tokenizer>& 
 void repeated_call_text(const std::shared_ptr<const infernix::text::Tokenizer>& tokenizer) {
     std::vector<TokenId> ids{kMessage, kToolJson};
     ids.insert(ids.end(), 20000, kHello);
-    ink::OutputSession session(settings(tokenizer, false, true));
-    std::size_t used = 0;
-    while (used < ids.size()) {
-        const auto step = session.preview_model(std::span(ids).subspan(used, std::min<std::size_t>(5, ids.size() - used)), 1U << 20, FinishReason::OutputLimit);
-        (void)session.commit_preview();
-        used += step.accepted_tokens;
-        if (step.finished()) {
-            check(step.finish_reason == FinishReason::OutputLimit, "a repeated call's finish reason");
-            break;
+    for (const bool constrained : {false, true}) { // a constrained turn's call is no text either
+        auto chosen              = settings(tokenizer, false, true);
+        chosen.constrained_calls = constrained;
+        ink::OutputSession session(std::move(chosen));
+        std::size_t used = 0;
+        std::string content;
+        while (used < ids.size()) {
+            const auto step = session.preview_model(std::span(ids).subspan(used, std::min<std::size_t>(5, ids.size() - used)), 1U << 20, FinishReason::OutputLimit);
+            for (const auto& delta : session.commit_preview()) { content += delta.text; }
+            used += step.accepted_tokens;
+            if (step.finished()) {
+                check(step.finish_reason == FinishReason::OutputLimit, "a repeated call's finish reason");
+                break;
+            }
         }
+        check(used < 2560 && !session.has_tool_calls() && content.empty() == constrained && session.tool_call_parse_diagnostics().repeated_call_text,
+              "a call that repeats itself: " + std::to_string(used));
     }
-    check(used < 2560 && !session.has_tool_calls() && session.tool_call_parse_diagnostics().repeated_call_text,
-          "a call that repeats itself: " + std::to_string(used));
 }
 
 } // namespace
