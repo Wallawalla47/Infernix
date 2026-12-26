@@ -132,11 +132,12 @@ int main(int argc, char** argv) {
             steps.constraint.capture_logits = true;
             constexpr int kMade = 25;
             std::uint32_t mlp_terms = 0, reply_terms = 0; // --a8-activations and --a16-activations, of the NVFP4 weights; reply-mlp-a4-residual
+            bool bf16_replies = false; // reply-mlp-bf16
             const auto generate = [&](bool terms, std::uint32_t chunk, int pause, KvCacheStorage kv = KvCacheStorage::BFloat16, bool integers = false,
                                       const Request* made = nullptr) {
                 ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = chunk, .terms = terms, .head_terms = terms, .int8_scores = integers, .pv8 = integers, .kv = kv};
                 spec.a8    = eight_bit && !terms; // the 8-bit weights' other route: --a8-activations
-                spec.mlp_terms = mlp_terms, spec.reply_terms = reply_terms;
+                spec.mlp_terms = mlp_terms, spec.reply_terms = reply_terms, spec.bf16_replies = bf16_replies;
                 spec.pages = minimum_pages(spec) * 2;
                 Program program(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
                 if (program.memory_summary().kv_cache != kv) { throw std::runtime_error("the memory summary names another KV format"); }
@@ -197,21 +198,30 @@ int main(int argc, char** argv) {
                 if (plain_rows != all || coded_rows != all) { throw std::runtime_error("generated tokens have other bits in a prompt"); }
                 if (summed_rows == all) { throw std::runtime_error("the comparison does not see a prompt's integer attention"); }
             }
-            if (!eight_bit) { // The default: a prompt's 4-bit MLP and two terms in replies, wherever these are computed; a prompt that repeats a reply has other bits.
-                reply_terms = 2;
+            // Replies with other activations than prompts, wherever these are computed; a prompt that repeats a reply has other bits. The default: a prompt's 4-bit MLP
+            // and two terms in replies. --a16-activations: three terms, and BF16 values in replies.
+            for (const bool values : {false, true}) {
+                if (eight_bit) { break; }
+                mlp_terms = reply_terms = values ? 3 : 0;
+                const Request same_as_prompts = generate(true, 640, 0);
+                if (values) {
+                    bf16_replies = true;
+                } else {
+                    reply_terms = 2;
+                }
                 const Request finer = generate(true, 640, 0), again = generate(true, 77, 25), after = generate(true, 640, 0, KvCacheStorage::BFloat16, false, &finer);
-                reply_terms = 0;
-                std::size_t same = 0, repeated = 0, release = 0;
+                mlp_terms = reply_terms = 0, bf16_replies = false;
+                std::size_t same = 0, repeated = 0, prompts = 0;
                 for (std::size_t i = 0; i < steps.tokens; ++i) {
                     same += finer.draws.at(i).logits == again.draws.at(i).logits ? 1U : 0U;
-                    release += finer.draws[i].logits == whole.draws[i].logits ? 1U : 0U;
+                    prompts += finer.draws[i].logits == same_as_prompts.draws[i].logits ? 1U : 0U;
                 }
                 for (std::size_t i = 0; i < after.draws.size(); ++i) { repeated += after.draws[i].logits == finer.draws[kMade + i].logits ? 1U : 0U; }
-                std::cout << "replies alone in two terms: " << same << " of " << steps.tokens << " draws alike after a pause and in other prompt calls, " << release
-                          << " as with the release's MLP, " << repeated << " of " << steps.tokens - kMade << " after the reply in a prompt\n";
-                if (same != steps.tokens) { throw std::runtime_error("a reply's two terms depend on the call"); }
-                if (release != 1 || finer.draws[0].logits != whole.draws[0].logits) { throw std::runtime_error("the prompt's own draw, and no other, has the release's MLP"); }
-                if (repeated == steps.tokens - kMade) { throw std::runtime_error("the comparison does not see a prompt's 4-bit MLP"); }
+                std::cout << "replies alone " << (values ? "with BF16 activations: " : "in two terms: ") << same << " of " << steps.tokens << " draws alike after a pause and in other prompt calls, "
+                          << prompts << " as with the prompts' activations, " << repeated << " of " << steps.tokens - kMade << " after the reply in a prompt\n";
+                if (same != steps.tokens) { throw std::runtime_error("a reply's activations depend on the call"); }
+                if (prompts != 1 || finer.draws[0].logits != same_as_prompts.draws[0].logits) { throw std::runtime_error("the prompt's own draw, and no other, has the prompts' activations"); }
+                if (repeated == steps.tokens - kMade) { throw std::runtime_error("the comparison does not see a prompt's activations"); }
             }
             for (mlp_terms = eight_bit ? 0U : 2U; mlp_terms != 0;) { // more than the release's 4 bits: in every call, so nothing else changes a bit
                 reply_terms = mlp_terms;
@@ -768,16 +778,21 @@ int main(int argc, char** argv) {
             for (std::size_t i = 0; i < now.size(); ++i) { same(plain[i], now[i], std::string(names[i]) + ", in rounds of seven drafts"); }
             if (now[0].accepted == 0 || chains.instance->program->tree_rounds() != 0) { throw std::runtime_error("the rounds verified no chains"); }
         }
-        { // The default route: every fast path over INT8 keys and values. Drafted, three side by side, as each plain and alone.
+        // The default route, then --a16-activations': every fast path over INT8 keys and values. Drafted, three side by side, as each plain and alone.
+        for (const bool sixteen : {false, true}) {
+            if (sixteen && eight_bit) { break; }
+            const std::string route = sixteen ? "--a16-activations" : "the default route";
             EngineOptions usual         = options;
             usual.fast_paths            = true;
             usual.kv_cache              = KvCacheStorage::Int8Group64;
             usual.context_cache.enabled = false;
+            usual.expert_a16_activations = sixteen;
             const auto shipped          = construct_muse_glimmer(usual, device);
             std::vector<Request> want{requests[0], requests[1], requests[2], copying[0], copying[1]}, got = want;
             {
                 ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640, .terms = true, .head_terms = true, .int8_scores = true, .pv8 = true, .kv = KvCacheStorage::Int8Group64};
-                spec.reply_terms = eight_bit ? 0U : 2U;
+                spec.reply_terms = eight_bit ? 0U : sixteen ? 3U : 2U;
+                spec.mlp_terms   = sixteen ? 3U : 0U, spec.bf16_replies = sixteen;
                 spec.pages       = minimum_pages(spec);
                 Program eager(shipped.instance->trunk, plan_program(fitted(shipped.instance->trunk, spec)), device);
                 Driver one(eager, shipped.instance->frontend);
@@ -787,7 +802,7 @@ int main(int argc, char** argv) {
                     one.run({&row, 1});
                 }
             }
-            if (!eight_bit && want[0].out == plain[0].out && want[1].out == plain[1].out && want[2].out == plain[2].out) { throw std::runtime_error("the default route did not run"); }
+            if (!eight_bit && want[0].out == plain[0].out && want[1].out == plain[1].out && want[2].out == plain[2].out) { throw std::runtime_error(route + " did not run"); }
             Driver together(*shipped.instance->program, shipped.instance->frontend);
             std::uint64_t accepted_drafts = 0;
             for (const std::vector<std::size_t>& group : {std::vector<std::size_t>{0, 1, 2}, std::vector<std::size_t>{3, 4}}) {
@@ -796,10 +811,10 @@ int main(int argc, char** argv) {
                 together.run(live);
             }
             for (std::size_t i = 0; i < got.size(); ++i) {
-                same(want[i], got[i], std::string(i < 3 ? names[i] : copiers[i - 3]) + ", on the default route, drafted beside others");
+                same(want[i], got[i], std::string(i < 3 ? names[i] : copiers[i - 3]) + ", on " + route + ", drafted beside others");
                 accepted_drafts += got[i].accepted;
             }
-            if (accepted_drafts == 0) { throw std::runtime_error("the default route's rounds accepted no draft"); }
+            if (accepted_drafts == 0) { throw std::runtime_error(route + ": the rounds accepted no draft"); }
         }
         std::cout << (failed ? "FAIL" : "OK") << " Muse Program\n";
         return failed ? 1 : 0;

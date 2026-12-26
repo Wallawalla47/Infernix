@@ -636,7 +636,7 @@ count `tree_rounds`, `tree_side_rounds` and `tree_side_accepted_tokens`.
 With `--draft-tokens auto` or `--ngram-draft-tokens`, every round of Muse Glimmer 1.5 that drafts verifies a tree a request, of one to
 eight requests at once (`models/muse_glimmer/program/trees.cpp`, `draft_tree.h`, `draft_policy.h`). A tree holds each node once.
 
-1. **The call.** 2, 4, 8, 16 or 32 rows of four columns; a request takes whole rows, up to `--draft-tree-nodes` columns (64). A column is a
+1. **The call.** 2, 4, 8, 16 or 32 rows of four columns, and 12 or 24 where the MLP takes BF16 values (`reply-mlp-bf16`); a request takes whole rows, up to `--draft-tree-nodes` columns (64). A column is a
    node: a position and its ancestors. Node calls are captured at the start, one a size.
 2. **State.** A lane's column i keeps its keys and values in slot F + i of its pages and ring, F the lane's first uncommitted position; the
    ring's 64 spare rows hold them all. The attention reads the units before F's as in any call, and from there a node's ancestors at their

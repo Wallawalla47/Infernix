@@ -70,6 +70,13 @@ infernix_add_family_op_test(infernix_linear_nvfp4_muse_test FAMILY linear
   LIBRARIES infernix_linear_test_support)
 set_tests_properties(infernix_linear_nvfp4_muse_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# The same matrices with BF16 activations on FP16 tensor cores, Muse Glimmer 1.5's replies under --a16-activations: precision against an FP64 oracle,
+# column invariance across the tiles, the fused MLP.
+infernix_add_family_op_test(infernix_linear_nvfp4_f16_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_f16.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_linear_nvfp4_f16_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # The fused MLP encoder's group scale and its reciprocal without a division, over every input.
 infernix_add_family_op_test(infernix_nvfp4_group_scale_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_group_scale.cu"

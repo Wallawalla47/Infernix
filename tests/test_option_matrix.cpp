@@ -220,6 +220,7 @@ std::string outcome(const Kind& kind, std::vector<std::string> arguments) {
             eight_bit("--fast-path attention-a4-residual", {.fast_path_candidates = {FastPath::AttentionA4Residual}}, "are for the NVFP4 weights");
             eight_bit("--fast-path prompt-pv8", {.fast_path_candidates = {FastPath::PromptPv8}}, "");
             eight_bit("--no-fast-path reply-mlp-a4-residual", {.fast_path_exclusions = {FastPath::ReplyMlpA4Residual}}, "are for the NVFP4 weights");
+            eight_bit("--no-fast-path reply-mlp-bf16", {.fast_path_exclusions = {FastPath::ReplyMlpBf16}}, "are for the NVFP4 weights");
             const auto four_bit = [&](const char* what, EngineOptions options, const char* refusal) {
                 options.artifact_path = "model.infernix";
                 std::string got;
@@ -233,6 +234,10 @@ std::string outcome(const Kind& kind, std::vector<std::string> arguments) {
             four_bit("--no-fast-path reply-mlp-a4-residual", {.fast_path_exclusions = {FastPath::ReplyMlpA4Residual}}, "");
             four_bit("--reproducible --fast-path reply-mlp-a4-residual", {.fast_paths = false, .fast_path_candidates = {FastPath::ReplyMlpA4Residual}}, "");
             four_bit("--a8-activations --fast-path reply-mlp-a4-residual", {.a8_activations = true, .fast_path_candidates = {FastPath::ReplyMlpA4Residual}}, "only without --a8-activations");
+            four_bit("--no-fast-path reply-mlp-bf16", {.fast_path_exclusions = {FastPath::ReplyMlpBf16}}, "is a choice only with --a16-activations");
+            four_bit("--a16-activations --no-fast-path reply-mlp-bf16", {.expert_a16_activations = true, .fast_path_exclusions = {FastPath::ReplyMlpBf16}}, "");
+            four_bit("--a16-activations --reproducible --fast-path reply-mlp-bf16",
+                     {.expert_a16_activations = true, .fast_paths = false, .fast_path_candidates = {FastPath::ReplyMlpBf16}}, "");
             // Beside BF16 keys and values a cached reply differs from a prompt that repeats it where replies have more bits.
             four_bit("--kv-dtype bf16 --no-fast-path free-cache-resume",
                      {.fast_path_exclusions = {FastPath::FreeCacheResume}, .kv_cache = KvCacheStorage::BFloat16, .kv_cache_auto = false}, "");

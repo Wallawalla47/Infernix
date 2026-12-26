@@ -116,6 +116,7 @@ struct ConfigurationWeights {
     case FastPath::AttentionA4Residual: // another model's
     case FastPath::HeadA4Residual3:
     case FastPath::ReplyMlpA4Residual:
+    case FastPath::ReplyMlpBf16:
     case FastPath::ExpertFp8Pair:
     case FastPath::GumbelSampling: return false;
     case FastPath::ExpertA4Residual:

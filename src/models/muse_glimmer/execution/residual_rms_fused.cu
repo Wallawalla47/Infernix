@@ -4,6 +4,7 @@
 #include "core/pdl.cuh"
 #include "ops/kernel/rmsnorm.cuh"
 #include "ops/linear/nvfp4/nvfp4_column_encode.cuh"
+#include "ops/linear/nvfp4/nvfp4_f16.cuh"
 #include "ops/linear/q8_g128/q8_g128_encode.cuh"
 
 #include <array>
@@ -94,8 +95,11 @@ void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ po
         hold[j] = __float2bfloat16_rn(ops::rmsnorm_epilogue<ops::RmsEpilogue::Offset>(
             __bfloat162float(hold[j]), next_inv, __bfloat162float(next_weight[j]), 0.F));
         next[base + feature] = hold[j];
+        if constexpr (Planes == Form::F16) {
+            planes.f16.x[ops::detail::nvfp4_f16_place(feature, static_cast<int>(blockIdx.x), planes.f16.stride)] = ops::detail::nvfp4_f16_value(__bfloat162float(hold[j]), planes.f16.unit);
+        }
     }
-    if constexpr (Planes != Form::None) {
+    if constexpr (Planes != Form::None && Planes != Form::F16) {
         __shared__ __align__(16) BF row[h]; // a group's values are 16 threads'
 #pragma unroll
         for (int j = 0; j < features_per_thread; ++j) { row[tid + j * threads] = hold[j]; }
@@ -136,6 +140,7 @@ auto kernel_for(Form form) {
            : form == Form::Fixed8  ? post_residual_next<Cut, Form::Fixed8>
            : form == Form::FineTerms ? post_residual_next<Cut, Form::FineTerms>
            : form == Form::TiledFineTerms ? post_residual_next<Cut, Form::TiledFineTerms>
+           : form == Form::F16     ? post_residual_next<Cut, Form::F16>
                                  : post_residual_next<Cut, Form::TiledTerms>;
 }
 
@@ -177,6 +182,7 @@ Receipt try_fused(const Tensor& branch, const Tensor& post_gain, Tensor& residua
     const bool fixed = planes.form == Form::Fixed16 || planes.form == Form::Fixed8;
     const bool fine  = planes.form == Form::FineTerms || planes.form == Form::TiledFineTerms;
     if (fixed ? !planes.fixed.high || !planes.fixed.scales || planes.fixed.stride < rows || (planes.form == Form::Fixed16) != (planes.fixed.low != nullptr)
+        : planes.form == Form::F16 ? !planes.f16.x || planes.f16.stride < rows || planes.f16.stride % 16 != 0 || !(planes.f16.unit > 0.F)
         : planes.form == Form::Codes ? !planes.codes.codes || !planes.codes.scales || planes.codes.terms != 1 || !(planes.divisor > 0.F)
                                    : planes.form != Form::None && (!planes.terms.codes || !planes.terms.scales || !planes.terms.inverse ||
                                                                    planes.terms.terms != (fine ? ops::detail::kNvfp4FineTerms : ops::detail::kNvfp4ColumnTerms))) {

@@ -5,6 +5,7 @@
 #include "infernix/ops/q8_g128.h"
 #include "models/muse_glimmer/geometry.h"
 #include "ops/linear/nvfp4/nvfp4_column_terms.h"
+#include "ops/linear/nvfp4/nvfp4_f16.h"
 
 #include <cuda_runtime_api.h>
 
@@ -28,6 +29,7 @@ struct NextPlanes {
         Fixed8,     // and with Bits8
         FineTerms,  // Terms and TiledTerms with three terms instead of two
         TiledFineTerms,
+        F16,        // the values themselves for the FP16 tiles, ops::detail::encode_nvfp4_f16_columns
     } form = Form::None;
     [[nodiscard]] static constexpr Form terms_form(int terms, bool tiled) noexcept {
         if (terms == ops::detail::kNvfp4FineTerms) { return tiled ? Form::TiledFineTerms : Form::FineTerms; }
@@ -37,6 +39,7 @@ struct NextPlanes {
     ops::detail::Nvfp4A4Workspace codes;
     float divisor = 0.F; // of `codes`: the matrix's Weight::input_scale_divisor
     ops::Q8G128Planes fixed;
+    ops::detail::Nvfp4F16Columns f16;
 };
 
 struct Receipt {

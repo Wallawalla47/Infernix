@@ -173,7 +173,7 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
   and decoding alike. With INT8 KV, the default, one thing can still change an output: whether the prefix cache held an earlier
   answer that the prompt now contains. Two more fast paths, `prompt-int8-scores` and `prompt-pv8`, compute a prompt's attention
   over the 8-bit history in integers, and decoding does not; and with every `--kv-dtype` replies of the NVFP4 artifact give the MLP more bits
-  than prompts do (`reply-mlp-a4-residual`, [below](#more-precise-activations)). `--no-fast-path free-cache-resume` keeps replies out of the
+  than prompts do (`reply-mlp-a4-residual`, with `--a16-activations` `reply-mlp-bf16`, [below](#more-precise-activations)). `--no-fast-path free-cache-resume` keeps replies out of the
   cache and removes that as well. A model that reasons again after a thinking budget closed its
   reasoning may, with a drafter, write a few more reasoning tokens before the budget closes it again. `--reproducible` leaves
   all these paths out and closes the budget at the same token with or without a drafter, and then the prefix cache changes
@@ -191,20 +191,21 @@ Meta's NVFP4 release runs the MLP, the largest matrices, on 4-bit activations. I
 | `--no-fast-path reply-mlp-a4-residual`: the release's | 4 bits | 4 bits | 8-bit class | 0.0306 | 94.5 % |
 | default | 4 bits | 8-bit class | 8-bit class | 0.0204 | 95.6 % |
 | `--a8-activations` | 8-bit class | 8-bit class | 8-bit class | 0.0192 | 95.7 % |
-| `--a16-activations` | 16-bit class | 16-bit class | 16-bit class | 0.0191 | 95.7 % |
+| `--a16-activations` | 16-bit class | BF16 | 16-bit class | 0.0191 | 95.7 % |
+| the same with `--no-fast-path reply-mlp-bf16` | 16-bit class | 16-bit class | 16-bit class | 0.0191 | 95.7 % |
 
 The output head has a 16-bit class in every row. A prompt's own distance is 0.0302 by default, 0.0192 and 0.0191 with the options.
 Longer prompts keep the gain: over prompts of 256 to 3,840 tokens the replies' distance falls from 0.061 to 0.041 by default and 0.040 with
 `--a8-activations`, over 8,192 to 32,512 tokens from 0.040 to 0.027 and 0.025.
-The classes are two and three 4-bit terms a value. The figures are of 300 passages of encyclopedia text, chat, code and reasoning. What is left is
+The classes are two and three 4-bit terms a value; BF16 is the value itself, as the model computes it, on 16-bit tensor cores. The figures are of 300 passages of encyclopedia text, chat, code and reasoning. What is left is
 mostly the weights' own four bits, so the 16-bit class gains nothing that they show. The options cost speed mostly in prompts: on an RTX 5090 at its
 stock memory clock the first token takes 1.5 times as long with the 8-bit class and twice as long with the 16-bit class up to 32,768 tokens, 1.3
 and 1.6 times at 131,072. Replies without a drafter
-are as fast by default as on the release's 4 bits and about 1 % slower with the 16-bit class. With the drafter one request was 5 to 6 % faster in tokens a second with either,
-as the drafter guessed more of those texts; eight requests together were 2 % slower by default and 13 % slower with the 16-bit class.
+are as fast by default as on the release's 4 bits, and with `--a16-activations` within 0.4 % of the default. With the drafter the same rounds take 2 to 5 % more time a token than by default,
+from one to eight requests.
 
-A request's output does not depend on other requests, drafting or how its prompt was cut with any of them. Under the options prompts and replies have
-the same bits in the MLP. A saved prefix cache is not read under another setting. `--reproducible` keeps the release's 4 bits everywhere and takes `--a16-activations`, not
+A request's output does not depend on other requests, drafting or how its prompt was cut with any of them. Under `--a8-activations` prompts and replies have
+the same bits in the MLP, and under `--a16-activations` with `--no-fast-path reply-mlp-bf16`. A saved prefix cache is not read under another setting. `--reproducible` keeps the release's 4 bits everywhere and takes `--a16-activations`, not
 `--a8-activations`; `--lossless` takes neither ([measurements](maintainer/muse-glimmer-1.5-bring-up.md#56-more-than-4-bits-in-the-mlp)).
 
 ## 8-bit weights

@@ -66,6 +66,7 @@ struct ProgramSpec {
     bool a8                  = false; // --a8-activations: TrunkCall::a8 of the prompt calls, with 8-bit weights
     std::uint32_t mlp_terms  = 0;     // TrunkCall::mlp_terms of the prompt calls, with NVFP4 ones: 2 under --a8-activations, 3 under --a16-activations
     std::uint32_t reply_terms = 0;    // of decoding, verification and recomputed replies: 2 with reply-mlp-a4-residual, else mlp_terms
+    bool bf16_replies        = false; // reply-mlp-bf16: TrunkCall::bf16 of the same calls: their MLP's inputs, instead of reply_terms
     [[nodiscard]] std::uint32_t most_terms() const noexcept { return mlp_terms > reply_terms ? mlp_terms : reply_terms; }
     bool lossless            = false; // --lossless: the trunk's exact route, every call eager
     KvCacheStorage kv        = KvCacheStorage::BFloat16; // the global layers' (--kv-dtype): BF16 or INT8-G64
@@ -94,6 +95,7 @@ struct ProgramLayout {
     LayoutRegion penalties; // ops::TokenPenalty a sampled column
     TensorRegion logits, counts, masks, support;
     TensorRegion cut_lanes; // a gated spec's TrunkCall::cut_lanes
+    TensorRegion arrivals;  // with bf16_replies: TrunkCall::arrivals
     std::size_t bytes = 0;
 
     // Columns of a lane's widest verification call.
@@ -366,6 +368,7 @@ private:
     // bf16p: marks a lane free of rows with no packed form; and its least position with one since (after a wait), or none.
     void clear_unpackable(std::uint32_t slot);
     [[nodiscard]] std::optional<std::uint32_t> unpackable_at(std::uint32_t slot);
+    [[nodiscard]] std::uint32_t* arrivals() const noexcept { return static_cast<std::uint32_t*>(plan_.arrivals.bind(backing_).data); }
     [[nodiscard]] const std::uint8_t* cut_lanes() const noexcept {
         return plan_.spec.gated ? static_cast<const std::uint8_t*>(plan_.cut_lanes.bind(backing_).data) : nullptr;
     }

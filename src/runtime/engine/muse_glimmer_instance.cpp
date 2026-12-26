@@ -47,7 +47,8 @@ void refuse(bool condition, const char* what) {
 // The fast paths: with the NVFP4 weights the attention projections' and the head's, of every call, and the MLP's of replies; two of prompt calls over an INT8
 // history, which need one; and where one of the last three or, with 8-bit weights, --a8-activations runs, free-cache-resume (2026-12-23, ahead of its gate; a next turn's first token 47 -> 18 ms): a cached reply then
 // holds the bits of decoding, not those of a prompt that repeats it.
-constexpr std::array kPaths{FastPath::AttentionA4Residual, FastPath::HeadA4Residual3, FastPath::ReplyMlpA4Residual, FastPath::PromptInt8Scores, FastPath::PromptPv8,
+constexpr std::array kPaths{FastPath::AttentionA4Residual, FastPath::HeadA4Residual3, FastPath::ReplyMlpA4Residual, FastPath::ReplyMlpBf16, FastPath::PromptInt8Scores,
+                            FastPath::PromptPv8,
                             FastPath::FreeCacheResume};
 bool runs(FastPath path, const EngineOptions& o, bool eight_bit);
 // ProgramSpec::mlp_terms and reply_terms.
@@ -58,12 +59,13 @@ std::uint32_t reply_terms(const EngineOptions& o, bool eight_bit) {
     return runs(FastPath::ReplyMlpA4Residual, o, eight_bit) ? 2U : prompt_terms(o, eight_bit);
 }
 bool prompts_differ(const EngineOptions& o, bool eight_bit) {
-    return (o.a8_activations && eight_bit) || prompt_terms(o, eight_bit) != reply_terms(o, eight_bit) || runs(FastPath::PromptInt8Scores, o, eight_bit) || runs(FastPath::PromptPv8, o, eight_bit);
+    return runs(FastPath::ReplyMlpBf16, o, eight_bit) || (o.a8_activations && eight_bit) || prompt_terms(o, eight_bit) != reply_terms(o, eight_bit) || runs(FastPath::PromptInt8Scores, o, eight_bit) || runs(FastPath::PromptPv8, o, eight_bit);
 }
 bool applies(FastPath path, const EngineOptions& o, bool eight_bit) {
     if (path == FastPath::FreeCacheResume) { return o.purpose == EnginePurpose::Generation && o.context_cache.enabled && prompts_differ(o, eight_bit); }
-    // --a8-activations and --a16-activations give prompts and replies the same.
+    // --a8-activations and --a16-activations set the MLP's inputs in replies too.
     if (path == FastPath::ReplyMlpA4Residual) { return !eight_bit && !o.lossless && o.purpose == EnginePurpose::Generation && prompt_terms(o, eight_bit) == 0; }
+    if (path == FastPath::ReplyMlpBf16) { return !eight_bit && !o.lossless && o.purpose == EnginePurpose::Generation && o.expert_a16_activations; }
     const bool terms = path == FastPath::AttentionA4Residual || path == FastPath::HeadA4Residual3; // of 4-bit weights
     return !o.lossless && (terms ? !eight_bit : o.kv_cache == KvCacheStorage::Int8Group64);
 }
@@ -155,8 +157,9 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
                    o.speculative.ngram_draft_tokens != 0 || o.speculative.ngram_draft_tokens_auto,
                "--lossless has no speculation (no --draft-model or --ngram-draft-tokens)");
     }
-    // The NVFP4 release takes 4-bit inputs in the MLP; replies take two terms by default. The options give it two or three, in prompts and replies alike, and
-    // --a16-activations gives the attention projections three as well: a token keeps its bits wherever it is computed.
+    // The NVFP4 release takes 4-bit inputs in the MLP; replies take two terms by default. The options give it two or three, and --a16-activations gives the
+    // attention projections three as well; its replies take BF16 values in the MLP (reply-mlp-bf16). Without that path a token keeps its bits wherever it
+    // is computed.
     refuse(eight_bit && (o.expert_a4_activations || o.expert_a16_activations),
            "8-bit weights take 16-bit activations, or in prompts 8-bit ones with --a8-activations");
     refuse(o.expert_a4_activations, "the MLP takes 4-bit activations by itself; --a8-activations and --a16-activations give it more");
@@ -168,14 +171,15 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
     for (const auto* paths : {&o.fast_path_candidates, &o.fast_path_exclusions}) {
         for (const FastPath path : *paths) {
             refuse(std::ranges::find(kPaths, path) == kPaths.end(),
-                   "its fast paths are attention-a4-residual, head-a4-residual-3, reply-mlp-a4-residual and, with --kv-dtype int8, prompt-int8-scores and "
-                   "prompt-pv8, and free-cache-resume");
-            refuse(eight_bit && (path == FastPath::AttentionA4Residual || path == FastPath::HeadA4Residual3 || path == FastPath::ReplyMlpA4Residual),
-                   "attention-a4-residual, head-a4-residual-3 and reply-mlp-a4-residual are for the NVFP4 weights; this artifact's are 8-bit");
+                   "its fast paths are attention-a4-residual, head-a4-residual-3, reply-mlp-a4-residual, reply-mlp-bf16 and, with --kv-dtype int8, "
+                   "prompt-int8-scores and prompt-pv8, and free-cache-resume");
+            refuse(eight_bit && (path == FastPath::AttentionA4Residual || path == FastPath::HeadA4Residual3 || path == FastPath::ReplyMlpA4Residual || path == FastPath::ReplyMlpBf16),
+                   "attention-a4-residual, head-a4-residual-3, reply-mlp-a4-residual and reply-mlp-bf16 are for the NVFP4 weights; this artifact's are 8-bit");
+            refuse(path == FastPath::ReplyMlpBf16 && !o.expert_a16_activations, "reply-mlp-bf16 is a choice only with --a16-activations");
             refuse(path == FastPath::ReplyMlpA4Residual && (o.a8_activations || o.expert_a16_activations),
                    "reply-mlp-a4-residual is a choice only without --a8-activations and --a16-activations, which set the MLP's inputs in replies too");
             refuse(path == FastPath::FreeCacheResume && !applies(path, o, eight_bit),
-                   "free-cache-resume is a choice only beside reply-mlp-a4-residual, prompt-int8-scores, prompt-pv8 or --a8-activations: without them a cached reply changes no output, and "
+                   "free-cache-resume is a choice only beside reply-mlp-a4-residual, reply-mlp-bf16, prompt-int8-scores, prompt-pv8 or --a8-activations: without them a cached reply changes no output, and "
                    "the prefix cache always keeps it");
             refuse(!applies(path, o, eight_bit), "--fast-path and --no-fast-path take prompt-int8-scores and prompt-pv8 with --kv-dtype int8 only");
         }
@@ -396,6 +400,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
                          .a8           = options.a8_activations && eight_bit,
                          .mlp_terms    = prompt_terms(options, eight_bit),
                          .reply_terms  = reply_terms(options, eight_bit),
+                         .bf16_replies = runs(FastPath::ReplyMlpBf16, options, eight_bit),
                          .lossless     = options.lossless,
                          .kv           = options.kv_cache,
                          .lora         = lora ? lora->rank : 0,
@@ -557,6 +562,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     if (spec.a8) { load.prefill_signature += "+a8"; }
     if (spec.mlp_terms != 0) { load.prefill_signature += spec.mlp_terms == 2 ? "+mlp-a4r2" : "+a4r3"; }
     if (spec.reply_terms != spec.mlp_terms) { load.prefill_signature += "+replies-a4r2"; }
+    if (spec.bf16_replies) { load.prefill_signature += "+replies-bf16"; }
     if (spec.replies && prompts_differ(options, eight_bit)) { load.prefill_signature += "+free-cache-resume"; }
     if (options.reference) { load.prefill_signature += "+reference"; }
     if (cache.enabled) {
