@@ -204,15 +204,18 @@ void Program::plan_prefix(Lane& next, const SourceCandidate& source, std::uint32
     p.identity    = next.source;
     p.path.reserve(next.prompt / pc::kBlockTokens);
     if (!prompt_left) { return; } // a resume takes snapshots only of what its prompt still has to compute, and of its reply
-    p.taps = pc::plan_paged_taps(next.prompt, std::max(reused, target), source.cached_block_tokens,
-                                 next.source->tap_hints, next.source->media_exclusions, prefix_->taps());
-    std::erase_if(p.taps, [&](const pc::PlannedTap& tap) { return tap.position <= target; });
+    p.taps = pc::plan_paged_taps({.tokens = next.prompt, .base = reused, .computed = target, .cached = source.branch_tokens},
+                                 next.source->tap_hints, next.source->media_exclusions, prefix_->taps(), prefix_->index().config().cost);
     // Cutting the prompt for a snapshot takes a call more: only for one the Host store has room for or values above what it holds.
     std::uint32_t last = reused;
     std::erase_if(p.taps, [&](const pc::PlannedTap& tap) {
         const bool cuts = tap.placement == pc::TapPlacement::Exact && tap.position + capture_reach() < next.prompt;
         const bool tail = tap.position % pc::kBlockTokens != 0;
-        if (cuts && !prefix_->index().has_host_image_room(tail, prefix_->index().estimate_priority(last, tap.position, tail, {}))) { return true; }
+        // offer_sources asked for the branch, on its path.
+        if (cuts && tap.position != source.branch_tokens &&
+            !prefix_->index().has_host_image_room(tail, prefix_->index().estimate_priority(last, tap.position, tail, {}))) {
+            return true;
+        }
         last = std::max(last, tap.position);
         return false;
     });
@@ -263,7 +266,7 @@ void Program::publish_prefix(Lane& l, std::uint32_t slot) {
     while (!p.taps.empty() && p.taps.front().position <= end) {
         const pc::PlannedTap tap = p.taps.front();
         p.taps.erase(p.taps.begin());
-        // A flexible tap rounded to the call end must not consume an exact branch behind it.
+        // Taken at the call's end it would leave no room for a later one the call also passed, such as the opener.
         if (tap.placement == pc::TapPlacement::Flexible && !p.taps.empty() && p.taps.front().position <= end) { continue; }
         const std::uint32_t at = std::min(tap.position + capture_reach() >= end ? tap.position : end, l.prompt - 1);
         if (at <= p.deepest() || !p.identity->can_restore(at) ||
@@ -275,8 +278,9 @@ void Program::publish_prefix(Lane& l, std::uint32_t slot) {
                                                {.id = ++next_capture_, .lane = slot, .frontier = at, .kind = kind,
                                                 .background = l.options.background},
                                                l.tokens, l.pages, device_.stream);
-        if (saved && tap.retry) { ++taps_retried_; }
-        if (!saved && !tap.retry) {
+        if (saved) {
+            taps_retried_ += tap.retry ? 1U : 0U;
+        } else if (tap.placement == pc::TapPlacement::Flexible && !tap.retry) {
             pc::retry_paged_tap(p.taps, end, l.prompt, plan_.spec.chunk, false, p.identity->media_exclusions);
         }
     }

@@ -165,6 +165,9 @@ spare pages ([§6.6](hybrid-prefix-cache-spec.md#66-prefetching-for-waiting-requ
 Snapshots of a prompt are planned where later prompts are likely to leave this one: at the generation opener, at the end of a leading system turn of 64
 tokens or more (with its tools), behind the last image or video, and at the client's cache breakpoints, `/v1/decide`'s behind its evidence
 among them. The template's own system text of about 150 tokens is such a turn, so every request without a system message resumes behind it. A breakpoint inside a message lies before any token its text shares with what follows.
+One more lies where a prompt leaves the cached blocks, and a budget above the default fills the gaps of a long document
+([§7.1](hybrid-prefix-cache-spec.md#71-tap-planning)). Of the planned snapshots one call reaches, a history one gives way to the next: taken
+at the call's end, it would lie past the opener and shut it out.
 
 A snapshot never ends inside an image or in the rest of the block an image begins in: its key would be the tokens alone, which are
 the same for every image of that size.

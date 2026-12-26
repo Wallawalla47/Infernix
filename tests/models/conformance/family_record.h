@@ -56,14 +56,17 @@ struct FamilyRecord {
     std::span<const Absence> absent_offloaded  = {}; // on an artifact whose routed experts are offloaded, as well
 };
 
-inline constexpr Absence kQwen35Absent[] = {{"memory", "infernix_qwen3_5_memory_exhausted_real_test runs its steps"}};
-inline constexpr Absence kQwen4Absent[]  = {{"memory", "infernix_qwen4_memory_exhausted_real_test runs its steps"}};
+inline constexpr Absence kQwen35Absent[] = {{"memory", "infernix_qwen3_5_memory_exhausted_real_test runs its steps"},
+                                            {"branch", "it plans no snapshot where a prompt leaves the cached blocks (hybrid-prefix-cache-spec §16.8)"}};
+inline constexpr Absence kQwen4Absent[]  = {{"memory", "infernix_qwen4_memory_exhausted_real_test runs its steps"},
+                                            {"branch", "a prompt that starts from the root leaves no snapshot where it parts from the cached blocks (IC-D340, open)"}};
 inline constexpr Absence kQwen4OffloadedAbsent[] = {
     {"paused_prompt", "a long prompt runs as one walk of the layers, inside which no request is paused"},
     {"packed_rows", "the seam for a planted row is in a prompt call of its own, and a long prompt runs as one walk of the layers"},
     {"side_by_side", "a second prompt waits while the first walks the layers, so nothing is computed twice"}};
 
 inline constexpr Absence kInklingAbsent[] = {{"waiting", "its Program does not load a waiting request's blocks ahead of its lane"},
+                                             {"branch", "it plans no snapshot where a prompt leaves the cached blocks"},
                                              {"packed_rows", "it reads the lanes' flags before every publication, with no seam for a planted one"}};
 inline constexpr Absence kNanoAbsent[]    = {{"packed_rows", "it reads the lane's flag at every release, with no seam for a planted one"},
                                              {"side_by_side", "the first prompt is done before the second has waited for its snapshot, so nothing is computed twice"}};

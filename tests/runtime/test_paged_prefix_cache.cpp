@@ -7,6 +7,8 @@
 //   completed    the same request without a failure keeps both, the older one superseded.
 //   start        a reply that is its turn's only snapshot leaves the one the turn resumed from: another request with the turn's
 //                prompt starts there. A pause's snapshot passes it on to the reply's, and the idle pass keeps its own source.
+//   branch       where a prompt leaves the cached blocks well past its source is offered as a snapshot's place, but not while the Host
+//                tier would refuse one there.
 //   undelivered  a snapshot only on the SSD tier, whose parts find no room on the Host, gives way to the deepest one above the SSD.
 //   held         an entry another lane maps stays until that lane releases it.
 //   paused       a request that fails after a pause and a resume leaves nothing it published before the pause either; one
@@ -89,7 +91,7 @@ struct Fixture {
             config.ssd_directory = ssd;
         }
         cache             = std::make_unique<paged::PrefixCache>(config, *pool, images, host_bytes, device.stream);
-        for (std::uint32_t i = 0; i < 4 * pc::kBlockTokens; ++i) { tokens.push_back(static_cast<TokenId>(1000 + i)); }
+        for (std::uint32_t i = 0; i < (kPages + 1) * pc::kBlockTokens; ++i) { tokens.push_back(static_cast<TokenId>(1000 + i)); }
         hashes = pc::block_lookup_hashes(tokens, {});
     }
 
@@ -298,6 +300,40 @@ void full_tier() {
     for (pc::HostImageReservation& image : images) { index.release_host_image(std::move(image)); }
     index.check_invariants();
     index.release_path(turn.path);
+}
+
+void branch() {
+    std::printf("== where a prompt leaves the cached blocks\n");
+    Fixture f(kImageBytes, std::uint64_t{1} << 20U);
+    pc::PrefixCacheIndex& index = f.cache->index();
+    Fixture::Request first;
+    f.publish_block(first);
+    const pc::SnapshotRef began = f.publish_snapshot(first, std::nullopt);
+    while (first.path.size() < kPages) { f.publish_block(first); }
+    const auto sources = [&](bool resumes) {
+        pc::MatchResult match = index.match(f.tokens, f.hashes, {}, static_cast<std::uint32_t>(f.tokens.size()));
+        std::optional<std::size_t> chosen;
+        for (std::size_t i = 0; resumes && i < match.candidates.size(); ++i) {
+            if (match.candidates[i].snapshot == began) { chosen = i; }
+        }
+        bool waiting = false;
+        return paged::offer_sources(*f.cache, std::move(match), chosen, static_cast<std::uint32_t>(f.tokens.size()), waiting);
+    };
+    const auto root = sources(false);
+    check(root.size() == 1 && root[0].cached_block_tokens == 1024 && root[0].branch_tokens == 1024, "1,024 tokens past the root are a place for one");
+    const auto near = sources(true);
+    check(near.size() == 2 && near[0].reused_tokens == 64 && near[0].branch_tokens == 0 && near[1].branch_tokens == 1024,
+          "960 past a snapshot are too few, and the root beside it keeps its own answer");
+    std::vector<pc::HostImageReservation> images;
+    {
+        const pc::SnapshotPin keeps(index, began);
+        while (auto image = index.reserve_host_image(false, std::numeric_limits<double>::infinity())) { images.push_back(std::move(*image)); }
+        const auto full = sources(false);
+        check(full.size() == 1 && full[0].cached_block_tokens == 1024 && full[0].branch_tokens == 0, "a Host tier without room: none, though the blocks match");
+    }
+    for (pc::HostImageReservation& image : images) { index.release_host_image(std::move(image)); }
+    (void)f.release(first, false);
+    index.check_invariants();
 }
 
 void undelivered() {
@@ -567,6 +603,7 @@ int main() {
         start(false, true);
         pass_of_two();
         full_tier();
+        branch();
         undelivered();
         held();
         paused();

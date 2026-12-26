@@ -108,6 +108,38 @@ void test_taps() {
     }
 }
 
+// The budget counts the snapshots that are taken, not the history taps that share one.
+void test_planned_taps() {
+    using V = std::vector<std::uint32_t>;
+    constexpr std::uint32_t kStep = 32768; // two chunks of a lone request
+    const auto any = [](std::uint32_t) { return true; };
+    const pc::CacheCostModel cost{.chunk_seconds = 0.75, .chunk_tokens = 16384, .token_seconds = 4.6e-5, .call_route_fraction = 10.0 / 512};
+    const auto taken = [](const std::vector<pc::PlannedTap>& taps) {
+        V at;
+        for (const auto& tap : taps) { at.push_back(tap.position); }
+        return at;
+    };
+    const auto hints = [](std::uint32_t n) {
+        return std::vector<pc::TapHint>{{146, pc::TapHintKind::Structural}, {n - 7, pc::TapHintKind::GenerationOpener}};
+    };
+    const auto plan = [&](std::uint32_t n, std::uint32_t budget, std::uint32_t cached = 0) {
+        return taken(m::plan_prompt_taps({.tokens = n, .cached = cached}, hints(n), {}, {.max_new_taps = budget}, cost, kStep, true, any));
+    };
+    const auto usual = [&](std::uint32_t n) { return taken(m::place_taps(pc::plan_taps(n, 0, hints(n), {}, {}, {}), 0, n, kStep, true, any).taps); };
+    // Three of the eight planned share the last call's end: as many more snapshots go into the gaps before them.
+    constexpr std::uint32_t n = 378669;
+    const V before = usual(n), now = plan(n, 8);
+    require(before.size() == 5 && now.size() == 8 && std::ranges::includes(now, before), "the default budget of a long prompt");
+    require(std::ranges::none_of(now, [](std::uint32_t at) { return at % pc::kBlockTokens == 0; }), "a snapshot that ends a page");
+    // More than the calls can take: one at each end, and no call more.
+    const V all = plan(n, 64);
+    require(all.size() == 13 && all[1] == 146 + kStep, "a snapshot at every call's end");
+    for (const std::uint32_t shorter : {5000U, 40000U, 131071U}) { require(plan(shorter, 8) == usual(shorter), "a shorter prompt's snapshots changed"); }
+    // The branch ends its call, one token before the page's end.
+    const V parted = plan(n, 8, 156352);
+    require(parted.size() == 8 && std::ranges::count(parted, 156351U) == 1, "the branch of a long prompt");
+}
+
 // A screened round keeps the rows near each column's best one. While reasoning is open its end-of-turn token may not be
 // drawn, so where that token leads a column the draw reached, the kept rows may miss an allowed one.
 void test_banned_lead() {
@@ -171,6 +203,7 @@ void test_screened_draw() {
 int main() {
     try {
         test_taps();
+        test_planned_taps();
         test_banned_lead();
         test_screened_draw();
     } catch (const std::exception& e) {

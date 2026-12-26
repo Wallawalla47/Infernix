@@ -348,8 +348,8 @@ private:
     // is at least `gain` tokens past what is cached.
     [[nodiscard]] bool captures_generated(const Lane& lane, std::uint32_t gain) const noexcept;
     void capture_generated(Lane& lane, std::uint32_t slot, std::uint32_t gain, bool pausing = false);
-    void capture_state(Lane& lane, std::uint32_t slot, runtime::prefix_cache::SnapshotKind kind, bool pausing = false,
-                       bool retry = false);
+    // Whether the Host store took it.
+    bool capture_state(Lane& lane, std::uint32_t slot, runtime::prefix_cache::SnapshotKind kind, bool pausing = false);
     void switch_cut(std::uint32_t slot, bool cut);
     bool probe_gate(SequenceHandle s);
     [[nodiscard]] std::vector<std::byte> gate_scores() const;

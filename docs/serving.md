@@ -2817,7 +2817,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--no-prefix-reuse` | disable the prefix cache: every request prefills from the root, and a paused request recovers by replay; rejected with `--host-context-mib` and the cache options below | prefix reuse on |
 | `--host-context-mib N\|auto` | pinned Host budget in decimal MiB that resolve to whole bytes: the slab pool the prefix cache's KV blocks and state snapshots share ([spec](maintainer/hybrid-prefix-cache-spec.md)), split at run time by eviction value. `0` keeps the cache on the Device only, on the Qwen3.5 family; every other model keeps its state snapshots in this pool and refuses `0` (`--no-prefix-reuse` turns the cache off). A nonzero budget below one snapshot is rejected. `auto` gives it all the RAM the model's own plan leaves beyond `--ram-free-mib`, the only headroom: the plan places the weights, the offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B) and the n-gram table first and counts the Program's later pins, the frontend's caches at their caps and the process's growth; the tier stays within what Windows still lets the process page-lock, in 256 MiB steps and at least 1 GiB. The size therefore depends on the RAM free at startup. Once the Engine is ready, an automatic tier also gives back, in 64 MiB chunks, what keeps less than `--ram-free-mib` available (the plan cannot count every buffer the running process holds), and `--ram-resize auto` gives part of it back while other programs need the RAM and, once RAM other programs held at startup stays free, grows it past its startup size (the experts first): up to what the plan would have given it with that RAM free, still within what Windows lets the process page-lock, so a tier sized beside a program that later closes does not stay small. The startup line `prefix cache | on | ... in RAM` (`..., up to ... as RAM frees` when it may grow) shows the result, and Qwen3.8-Flash-Next's `RAM plan:` line the RAM left free. A number is set aside before the experts instead. | `auto` |
 | `--device-snapshot-slots N` | Device state snapshot slots (`1..64`); not available for Qwen3.8-Flash-Next and Qwen4-35B-A3B, whose snapshots live in the Host tier, nor for Inkling 2, Mistral 5 Nano and Muse Glimmer 1.5 | `1` with a Host tier (snapshots restore from it, and each further slot is VRAM the KV cache would hold: 115-187 MiB on the 27B); `max-concurrency + 2` without a Host tier |
-| `--cache-taps-per-request N` | new prefill state snapshots per request (`0..64`) | `8`; `2` without a Host tier |
+| `--cache-taps-per-request N` | new prefill state snapshots per request (`0..64`); on Mistral 5 Nano and Muse Glimmer 1.5 a larger number also covers the earlier parts of a long document ([below](#mistral-5-nano-and-muse-glimmer-15)) | `8`; `2` without a Host tier |
 | `--cache-tap-ladder N` | history-snapshot ladder base G; flexible taps at `prompt − G·2^k` | `max(4096, 2 * prefill-chunk)`; Qwen3.8-Flash-Next counts the chunk as at most `4096`; Mistral 5 Nano and Muse Glimmer 1.5 `4096` |
 | `--cache-tap-min-gap N` | minimum tokens between ladder snapshots | `max(1024, prefill-chunk)`; Qwen3.8-Flash-Next counts the chunk as at most `4096`; Mistral 5 Nano and Muse Glimmer 1.5 `1024` |
 | `--no-queue-holds` | turn off queue holds. With them, the snapshot each waiting request would resume from and its blocks are evicted after every other cache entry, the request furthest back in the queue first, and new snapshots or Host block writes that would need a held snapshot's slabs are skipped instead; without them eviction is plain LRU (Device) and GDSF (Host), so under a working set larger than the cache a queued request can lose its prefix while it waits ([spec §9.6](maintainer/hybrid-prefix-cache-spec.md#96-queue-holds)) On Inkling 2 the holds cover queued and paused requests alike. | holds on |
@@ -3578,8 +3578,8 @@ blocks refused Host slabs, which then stay Device-only), `device_slot_evictions`
 slots taken from another snapshot) and `device_slot_refusals` (slot requests refused);
 `free_device_snapshot_slots` is an end-of-interval gauge. Of these, the Qwen3.8-Flash-Next prefix cache keeps
 `taps_retried` (it retries a tap refused for room at the next prefill call boundary) and reports 0 for the others,
-which count Qwen3.5's Device snapshot slots and Host refusals. Nano and Muse count a successful
-replacement after a Host refusal in `taps_retried` too. Inkling 2 reports 0 for all of them. `host_image_writes`, `host_block_writes`,
+which count Qwen3.5's Device snapshot slots and Host refusals; Mistral 5 Nano and Muse Glimmer 1.5 do the same;
+Inkling 2 reports 0 for all of them. `host_image_writes`, `host_block_writes`,
 `host_image_restores`, `host_block_restores`, `host_write_bytes`, and `host_restore_bytes` count
 Host-tier write-through and restores, and `host_write_copies` and `host_restore_copies` the copy
 calls that moved those bytes (a restore enqueues its copies in batches, one call a model layer's KV
@@ -3724,23 +3724,23 @@ require an earlier snapshot or a root prefill.
 
 ### Mistral 5 Nano and Muse Glimmer 1.5
 
-When matching full blocks extend at least 1,024 tokens beyond the restore or replay point
-and end before the last searchable block, both models try to save a snapshot there for the
-next request sharing that prefix. This can split one prefill call. With MTP, Nano stops a
-token earlier to avoid sharing a draft row whose successor has not been written.
+A request starts from the deepest snapshot before the first token that differs, so the tokens between that snapshot and the
+difference are computed again. Two things keep that part short in long prompts:
 
-With at least 131,072 tokens left to prefill, some flexible history snapshots cover earlier
-parts of the document. These share the existing `--cache-taps-per-request` budget with the
-branch and the usual geometric ladder. Selected message and prompt-end snapshots take
-precedence. Once the original history targets are selected, unused tap budget is spent
-bisecting the largest remaining intervals (subject to the minimum gap and media exclusions).
-For long prompts with edits throughout the document, increasing the budget to 32 or 64 can
-reduce replay between matching snapshots at the cost of more copies and space in the same
-Host pool. A zero ladder disables these additional history taps. Snapshots cannot be reused
-beyond the exact matching prefix of a different prompt.
-Both models can move flexible positions to call ends. If a prefill capture is refused for
-room, one later ordinary capture may replace it, subject to media and spacing constraints.
-A replacement cannot serve an edit before its own position.
+- **Where prompts part.** When a prompt shares cached blocks well past the snapshot it starts from (1,024 tokens or more), it
+  leaves a snapshot where it parts from them, and the next prompt that parts there starts at it. That ends one prompt call early,
+  so it is done only where the next prompt saves more than the call costs, and only while the prefix cache's RAM has room for
+  the snapshot or holds less useful ones. On Nano with `--kv-dtype int8`, where the cut takes about 0.4 s, that is from about
+  8,000 shared tokens on, and with the other KV formats, whose prompt calls are shorter, from about 3,300.
+- **Edits early in a long document.** The usual snapshots lie close together near a prompt's end and far apart near its
+  beginning, which suits a conversation. With 131,072 tokens or more to compute, what they leave of `--cache-taps-per-request`
+  goes into the widest gaps. Nano takes one snapshot a prompt call at most, up to 32,768 tokens apart: its usual ones share
+  calls, so the default of 8 already fills gaps, and 16 gives a prompt of 380,000 tokens a snapshot at every call. On Muse
+  Glimmer the usual ones take all 8: for a long document that is edited anywhere, start the server with 32 or 64. Each keeps
+  about 120 MiB of RAM there: with `--host-context-mib 4000`, one document of 137,000 tokens and 64 snapshots pushed an earlier
+  conversation out of the cache. `--cache-tap-ladder 0` turns these snapshots off with the usual history ones.
+
+A history snapshot that finds no room is tried once more at the end of the next prompt call.
 
 ### Inkling 2's prefix cache
 

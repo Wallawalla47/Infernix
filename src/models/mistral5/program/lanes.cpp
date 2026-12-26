@@ -192,33 +192,12 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         p.identity = base.prompt;
         p.path.reserve(next.prompt / pc::kBlockTokens);
         if (target < next.prompt) {
-            p.taps = pc::plan_paged_taps(next.prompt, std::max(source.reused_tokens, target), source.cached_block_tokens,
-                                         base.prompt->tap_hints, base.prompt->media_exclusions, prefix_->taps());
-        }
-        // A full-page MTP snapshot at F would share an unwritten
-        // draft position F-1. Leave that last page private instead.
-        if (plan_.mtp) {
-            for (auto& tap : p.taps) {
-                if (tap.position % pc::kBlockTokens == 0) { --tap.position; }
-            }
-            std::erase_if(p.taps, [&](const auto& tap) {
-                return tap.position <= source.reused_tokens || !p.identity->can_restore(tap.position);
-            });
-            const auto last = std::unique(p.taps.begin(), p.taps.end(), [](const auto& a, const auto& b) {
-                return a.position == b.position;
-            });
-            p.taps.erase(last, p.taps.end());
-        }
-        if (next.gate.cut()) {
-            std::erase_if(p.taps, [](const auto& tap) { return tap.position < pc::kBlockTokens; });
-        }
-        std::erase_if(p.taps, [&](const auto& tap) { return tap.position <= target; });
-        if (!p.taps.empty()) {
-            auto placed = place_taps(p.taps, std::max(source.reused_tokens, target), next.prompt,
-                                     static_cast<std::uint32_t>(plan_.prompt_step()), plan_.mtp, [&](std::uint32_t at) {
-                                         return p.identity->can_restore(at) && !(next.gate.cut() && at < pc::kBlockTokens);
-                                     });
-            p.taps = std::move(placed.taps);
+            p.taps = plan_prompt_taps(
+                {.tokens = next.prompt, .base = source.reused_tokens, .computed = target, .cached = source.branch_tokens},
+                base.prompt->tap_hints, base.prompt->media_exclusions, prefix_->taps(), prefix_->index().config().cost,
+                static_cast<std::uint32_t>(plan_.prompt_step()), plan_.mtp, [&](std::uint32_t at) {
+                    return p.identity->can_restore(at) && !(next.gate.cut() && at < pc::kBlockTokens);
+                });
         }
     }
     if (source.quote) {
