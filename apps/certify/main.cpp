@@ -21,7 +21,7 @@
 //                    [--lm-head-draft|--no-lm-head-draft]
 //                    [--ngram-draft-tokens N|auto] [--draft-tree-nodes auto|LIST] [--draft-model FILE]
 //                    [--prefix-reuse [--warm-tokens N]] [--kv-tokens N]
-//   route options: [--reproducible] [--fast-path NAME]... [--kv-dtype K] [--logits-dtype fp32|bf16]
+//   route options: [--reproducible] [--fast-path NAME]... [--no-fast-path NAME]... [--kv-dtype K] [--logits-dtype fp32|bf16]
 //   Nano: [--weights dense8|mixed8|exact] [--design --reference-experts mxfp8|bf16]
 //                  [--prefill-chunk N] [--ngram-volume FILE] [--expert-a4-activations] [--a16-activations]
 //                  [--a8-activations]
@@ -134,7 +134,7 @@ struct Options {
     std::optional<infernix::Mistral5ReferenceExperts> reference_experts;
     std::string logits         = "fp32"; // --logits-dtype, every route and reference
     bool reproducible          = false;
-    std::vector<infernix::FastPath> candidates;
+    std::vector<infernix::FastPath> candidates, exclusions; // --fast-path, --no-fast-path
     std::optional<std::uint32_t> prefill_chunk;
     std::uint32_t concurrency  = 1;
     // Decode: the speculative options as infernix-serve parses them (no --spec: none).
@@ -265,11 +265,11 @@ Options parse(int argc, char** argv) {
             (void)infernix::product::parse_logits_dtype(out.logits);
         } else if (option == "--reproducible") {
             out.reproducible = true;
-        } else if (option == "--fast-path") {
+        } else if (option == "--fast-path" || option == "--no-fast-path") {
             const std::string_view name = value();
             const std::optional<infernix::FastPath> path = infernix::parse_fast_path(name);
             if (!path) { throw std::invalid_argument("unknown fast path " + std::string(name)); }
-            out.candidates.push_back(*path);
+            (option == "--fast-path" ? out.candidates : out.exclusions).push_back(*path);
         } else if (option == "--prefill-chunk") {
             out.prefill_chunk = parse_integer<std::uint32_t>(value(), "prefill chunk");
         } else if (option == "--concurrency") {
@@ -490,11 +490,11 @@ infernix::SpeculativeOptions decode_speculation(const Options& options) {
     }
     // Nano's automatic head depends on depth, weight profile and
     // the optional ranking. Leave that decision with its Engine.
+    // Muse Glimmer's drafter has one head, which its Engine takes under Auto alone.
     // Keep the existing optimized-head policy for the other arms.
-    if (spec.backend == infernix::SpeculativeBackend::Mtp) {
-        const infernix::artifact::Reader reader{std::filesystem::path(artifact_path(options.artifact))};
-        if (reader.directory().component("text").config.value("model_type", "") == "mistral_large5") { return spec; }
-    }
+    const infernix::artifact::Reader reader{std::filesystem::path(artifact_path(options.artifact))};
+    const std::string model = reader.directory().component("text").config.value("model_type", "");
+    if (model == "muse_glimmer_text" || (spec.backend == infernix::SpeculativeBackend::Mtp && model == "mistral_large5")) { return spec; }
     spec.proposal_head = infernix::ProposalHead::Optimized;
     return spec;
 }
@@ -571,6 +571,7 @@ void apply_route(const Options& options, infernix::EngineOptions& engine_options
     engine_options.logits_dtype          = infernix::product::parse_logits_dtype(options.logits);
     engine_options.fast_paths            = !options.reproducible;
     engine_options.fast_path_candidates  = options.candidates;
+    engine_options.fast_path_exclusions  = options.exclusions;
     engine_options.expert_a4_activations = options.expert_a4_activations;
     engine_options.expert_a16_activations = options.a16_activations;
     engine_options.a8_activations        = options.a8_activations;
@@ -1741,6 +1742,7 @@ int run_llama_prefill(const Options& options) {
     meta["round_logits"]   = rounding_label(options);
     meta["fast_path_candidates"] = json::array();
     for (const infernix::FastPath path : options.candidates) { meta["fast_path_candidates"].push_back(infernix::fast_path_name(path)); }
+    for (const infernix::FastPath path : options.exclusions) { meta["fast_path_exclusions"].push_back(infernix::fast_path_name(path)); }
     meta["route"]         = options.lossless ? (options.noise_seed != 0 ? "noise_twin" : (options.design ? "design" : "lossless"))
                                              : (options.reproducible ? "reproducible" : "default");
     meta["noise_seed"]    = options.noise_seed;
@@ -1934,6 +1936,7 @@ int run_llama_decode(const Options& options) {
     meta["route"]            = options.reproducible ? "reproducible" : "default";
     meta["fast_path_candidates"] = json::array();
     for (const infernix::FastPath path : options.candidates) { meta["fast_path_candidates"].push_back(infernix::fast_path_name(path)); }
+    for (const infernix::FastPath path : options.exclusions) { meta["fast_path_exclusions"].push_back(infernix::fast_path_name(path)); }
     meta["kv_dtype"]         = options.kv;
     meta["logits_dtype"]     = options.logits;
     meta["concurrency"]      = options.concurrency;
