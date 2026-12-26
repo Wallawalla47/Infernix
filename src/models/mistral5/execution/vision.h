@@ -5,6 +5,8 @@
 #include "models/mistral5/frontend/image.h"
 #include "models/mistral5/load/vision.h"
 
+#include <optional>
+
 namespace infernix::models::mistral5 {
 
 [[nodiscard]] std::size_t vision_workspace_bytes(const VisionTower& tower, int max_cells);
@@ -26,5 +28,19 @@ struct VisionEvents {
 // result, first residual, all 30 block outputs, merge norm and unfold.
 void vision_forward(const VisionTower& tower, const Tensor& rope, const ProcessedImage& image, Tensor& out,
                     WorkspaceArena& work, VisionEvents& events, DeviceContext& device, Tensor trace = {});
+
+// An image part way through the tower. Its patches' rows after `blocks` blocks and their positions wait in host memory, so
+// the workspace is free for other work until the next step.
+struct VisionProgress {
+    int blocks = 0;
+    std::optional<PinnedHostBuffer> rows;
+};
+// As vision_forward, but at most `blocks` more blocks from where `progress` stands. True with the last block: `out` is
+// written. Host memory and `progress` belong to the call until the compute stream completes.
+[[nodiscard]] bool vision_step(const VisionTower& tower, const Tensor& rope, const ProcessedImage& image, Tensor& out,
+                               WorkspaceArena& work, VisionEvents& events, DeviceContext& device, VisionProgress& progress,
+                               int blocks, Tensor trace = {});
+// A step's blocks beside requests that write: as many as take the largest image one block, some 40 ms.
+[[nodiscard]] int vision_step_blocks(std::int64_t cells) noexcept;
 
 } // namespace infernix::models::mistral5

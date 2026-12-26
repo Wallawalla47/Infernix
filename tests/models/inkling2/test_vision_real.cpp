@@ -147,6 +147,10 @@ int main() {
         auto parameters = std::make_unique<m::Parameters>(*model);
         std::int32_t max_cells = 1;
         for (const auto& image : images) { max_cells = std::max(max_cells, image.cells()); }
+        // An image without a reference, large enough for several steps of an encode: 40 x 40 cells of made-up pixels.
+        m::ProcessedImage large;
+        large.rows = large.cols = 40;
+        max_cells = std::max(max_cells, large.cells());
         auto tower = std::make_unique<m::VisionTower>(*model->config().vision, *parameters->vision,
                                                       static_cast<std::uint32_t>(max_cells));
         const auto rows_of = [&](const m::ProcessedImage& image) {
@@ -180,10 +184,44 @@ int main() {
             first.push_back(got);
             ++index;
         }
+        {
+            const auto& vision = *model->config().vision;
+            std::vector<std::uint16_t> pixels(static_cast<std::size_t>(large.cells()) * vision.merge * vision.merge * vision.patch_width());
+            std::uint32_t state = 40;
+            for (auto& word : pixels) { // BF16 of magnitude 0.5 to 2, either sign
+                state = state * 1664525U + 1013904223U;
+                word  = static_cast<std::uint16_t>(0x3F00U + ((state >> 20) & 0xFFU) + ((state >> 13) & 0x8000U));
+            }
+            large.patches = std::make_shared<const std::vector<std::uint16_t>>(std::move(pixels));
+            images.push_back(large);
+            first.push_back(rows_of(large));
+        }
         // The same bits encoded again, and after the other image.
         for (std::size_t i = images.size(); i-- > 0;) {
             check(rows_of(images[i]) == first[i], "an image's rows depend on what the tower encoded before it");
         }
+        // The same bits in steps, an image's layers a few at a time, and after an image left part way.
+        const auto rows_in_steps = [&](const m::ProcessedImage& image) {
+            const m::VisionImage input{image.rows, image.cols, std::span<const std::uint16_t>(*image.patches)};
+            tower->begin(input, device.stream);
+            (void)tower->advance(false, device.stream);
+            tower->begin(input, device.stream);
+            int steps = 1;
+            while (!tower->advance(false, device.stream)) { ++steps; }
+            std::vector<std::uint16_t> out(static_cast<std::size_t>(image.cells()) * config.output_size);
+            CUDA_CHECK(cudaMemcpyAsync(out.data(), tower->rows(), out.size() * 2, cudaMemcpyDeviceToHost, device.stream));
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            return std::pair{out, steps};
+        };
+        const auto check_steps = [&](const char* where) {
+            for (std::size_t i = 0; i < images.size(); ++i) {
+                const auto [rows, steps] = rows_in_steps(images[i]);
+                check(rows == first[i], std::string(where) + ": an image encoded in steps has other rows");
+                check(steps > 1 || i + 1 != images.size(), std::string(where) + ": the large image took one step");
+                std::cout << "  image " << i << " (" << images[i].cells() << " cells): " << steps << " steps, " << where << '\n';
+            }
+        };
+        check_steps("resident");
         // Each image's encode time (resident), reported.
         const auto encode_ms = [&](m::VisionTower& t, const m::ProcessedImage& image) {
             cudaEvent_t a, b;
@@ -229,6 +267,7 @@ int main() {
         for (std::size_t i = images.size(); i-- > 0;) {
             check(rows_of(images[i]) == first[i], "an offloaded tower's rows depend on what it encoded before");
         }
+        check_steps("offloaded");
         std::cout << "offload: rows equal the resident tower's bit for bit (" << images.size() << " images, twice); "
                   << "device memory freed " << (static_cast<double>(free_offloaded) - free_resident) / (1 << 20)
                   << " MiB (reported); streamed " << tower->streamed_bytes() / double(1 << 20) << " MiB an encode\n";

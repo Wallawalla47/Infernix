@@ -386,6 +386,16 @@ private:
                       bool probe = false, bool prompt_math = false, bool copied = false,
                       std::span<const TrunkCall::Segment> segments = {}, bool tree = false, bool selected = false, bool stock_decode = false);
     Tensor image_input(SequenceHandle s, const Tensor& ids);
+    struct ImageEncoder; // what a lane's EncodedRuns takes of the tower
+    using ImageSlice = EncodedRuns<PromptImage>::Slice;
+    [[nodiscard]] static std::vector<ImageSlice> image_slices(const std::vector<PromptImage>& images, int first, int end);
+    [[nodiscard]] Tensor image_store(std::uint32_t slot);
+    // The next step of the lane's image, or all the rest of it; whether it is whole.
+    [[nodiscard]] bool encode_image(std::uint32_t slot, bool whole);
+    // An image's encode takes the stream every lane's rounds run on. While another lane writes, the images of a lane's next
+    // prompt call of `count` tokens are therefore encoded ahead of it, a step a unit. True: a step ran, the unit's whole
+    // work; false: the call may run.
+    [[nodiscard]] bool encode_ahead(SequenceHandle s, std::uint32_t count);
     DecodeGraphExecutable& graph(int batch, int width, int bound, bool copied = false, bool tree = false, bool stock = false);
     // `row` and `column` place a grouped prompt's maps beside the others'.
     // `beside`: up to five uploads of the caller's, taken in the same launch.

@@ -493,6 +493,13 @@ lane makes during the transaction) and its lane is released at the first cycle a
 (`release_finished`). The publication follows the cache's rules at that moment: the binding's pinned source is not
 evictable room, so under Host-tier pressure an endpoint can be refused that a later finish would have kept.
 
+The other families encode a prompt's images with its prefill, on the compute stream. While another lane writes, a prefill
+unit whose call would encode one is a step of that encode alone: it reports no tokens, and the lanes' rounds go in between.
+Muse Glimmer and Inkling 2 keep the tower's buffers and one image's rows (`models/encoded_runs.h`: a run in steps is
+finished before another takes the buffers, and rows a prompt has not read yet move to host memory), Mistral 5 Nano a cell
+store a lane. On Mistral 5 Nano and the Qwen3.5 family the tower works in the rounds' own workspace, so its residual rows
+wait in host memory between steps. The rows are the same bits as those of an encode in one go.
+
 ### 5.2 Model unit transactions
 
 Prefill finalization, decode and control can produce a move-only `PendingBatch` containing the frozen

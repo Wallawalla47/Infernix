@@ -190,12 +190,16 @@ int main() {
             std::cout << "answer: \"" << answer.content << "\" (" << answer.generated_token_ids.size() << " tokens, "
                       << answer.prompt.prompt_tokens << " prompt tokens)\n";
             require(lower.find("red") != std::string::npos, "the red disc's colour is not named red");
+            require(answer.timings.vision_seconds > 0.0 && answer.timings.prefill_seconds > 0.0, "an image request reports no time of its image");
             disc_greedy = answer.generated_token_ids;
             const auto big = engine.generate(engine.prepare(large), greedy(200));
             lower = big.content;
             std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
             std::cout << "large image answer: \"" << big.content << "\" (" << big.prompt.prompt_tokens << " prompt tokens)\n";
             require(lower.find("red") != std::string::npos, "the large red disc's colour is not named red");
+            std::cout << "large image: " << big.timings.vision_seconds << " s to encode, " << big.timings.prefill_seconds << " s for the prompt\n";
+            require(big.timings.vision_seconds > answer.timings.vision_seconds, "a large image takes no longer to encode than a small one");
+            require(engine.generate(engine.prepare(prompts[2]), greedy(4)).timings.vision_seconds == 0.0, "a text request reports image time");
             large_greedy = big.generated_token_ids;
             for (std::size_t i = 0; i < prompts.size(); ++i) {
                 solo.push_back(engine.generate(engine.prepare(prompts[i]), sampled(i)).generated_token_ids);

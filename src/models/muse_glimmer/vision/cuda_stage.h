@@ -76,13 +76,16 @@ void cuda_tower_projector(const CudaTowerProjector& projector, const std::uint16
     const CudaPoolTaps* taps, std::uint16_t* output, std::uint32_t rows, std::uint32_t projected,
     std::span<std::uint16_t> scratch, cudaStream_t stream);
 
-// The whole tower on caller-owned storage, from patch bytes to projected rows. `before`, if any, is called with a block's
-// index before the block's work is enqueued, in order: a streamed tower's uploads.
+// The tower on caller-owned storage, from patch bytes to projected rows, in kTowerStages stages: the embedding, each block, the
+// projector. A call enqueues stages [begin, end); between two calls `residual` and the geometry's arrays stay as they are, the
+// scratch need not. `before`, if any, is called with a block's index before the block's work is enqueued, in order: a streamed
+// tower's uploads.
+inline constexpr std::size_t kTowerStages = kTowerLayers + 2;
 [[nodiscard]] CudaLayerScratchSize cuda_tower_scratch_size(const CudaTowerWeights& weights,
     const CudaVisionGeometry& g, MxActivation mx);
 void cuda_tower_encode(const CudaTowerWeights& weights, const CudaVisionGeometry& g, const std::uint8_t* source_patches,
     std::uint16_t* residual, std::uint16_t* output, MxActivation mx, std::span<std::uint16_t> bf16_scratch,
     std::span<std::byte> codec_scratch, WorkspaceArena& tiles, cudaStream_t stream,
-    const std::function<void(std::size_t)>& before = {});
+    const std::function<void(std::size_t)>& before = {}, std::size_t begin = 0, std::size_t end = kTowerStages);
 
 } // namespace infernix::models::muse_glimmer::vision

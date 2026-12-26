@@ -9,6 +9,7 @@
 #include <functional>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 namespace infernix::models::muse_glimmer {
 namespace {
@@ -233,7 +234,7 @@ VisionTower::VisionTower(const TowerBindings& tower, const artifact::Materialize
     tiles_           = {base + p.tiles, p.tile_bytes};
 }
 
-void VisionTower::encode(const PromptMedia& item, std::uint32_t first_group, std::uint32_t groups, cudaStream_t stream) {
+void VisionTower::begin(const PromptMedia& item, std::uint32_t first_group, std::uint32_t groups, cudaStream_t stream) {
     const Layout& layout     = item.layout;
     const std::size_t group  = std::size_t{layout.grid_h} * layout.grid_w, n = group * groups;
     const TowerGrid grid{groups, layout.grid_h, layout.grid_w};
@@ -255,56 +256,84 @@ void VisionTower::encode(const PromptMedia& item, std::uint32_t first_group, std
     const auto segments = [](std::int32_t* at, const auto& schedule) {
         return Tensor(at, DType::I32, {static_cast<std::int32_t>(schedule.bounds.size())});
     };
-    const CudaVisionGeometry geometry{.embed_schedule = embed_,
-                                      .global         = segments(wide_, wide),
-                                      .window         = segments(local_, local),
-                                      .cosine         = cosine_,
-                                      .sine           = sine_,
-                                      .merge_schedule = merge_,
-                                      .rows           = static_cast<std::uint32_t>(n),
-                                      .patch_bytes    = layout.patch_bytes(),
-                                      .projected      = merge.projected_rows};
+    geometry_ = CudaVisionGeometry{.embed_schedule = embed_,
+                                   .global         = segments(wide_, wide),
+                                   .window         = segments(local_, local),
+                                   .cosine         = cosine_,
+                                   .sine           = sine_,
+                                   .merge_schedule = merge_,
+                                   .rows           = static_cast<std::uint32_t>(n),
+                                   .patch_bytes    = layout.patch_bytes(),
+                                   .projected      = merge.projected_rows};
+    stage_ = 0;
+}
+
+void VisionTower::advance(std::size_t end, cudaStream_t stream) {
     WorkspaceArena tiles(DeviceSpan{tiles_.data(), tiles_.size()});
     std::function<void(std::size_t)> before;
     if (streamed_) { before = [&](std::size_t block) { streamed_->before(block, stream); }; }
-    cuda_tower_encode(weights_, geometry, patches_, residual_, projected_, kActivation, scratch_, codec_, tiles, stream, before);
+    cuda_tower_encode(weights_, geometry_, patches_, residual_, projected_, kActivation, scratch_, codec_, tiles, stream, before, stage_, end);
+    stage_ = end;
 }
 
-void VisionTower::park(cudaStream_t stream) {
-    const auto dropped = [](const ParkedRun& p) { return p.run.media.expired(); };
-    if (std::ranges::any_of(parked_, dropped)) {
-        CUDA_CHECK(cudaStreamSynchronize(stream)); // the copies of their rows
-        std::erase_if(parked_, dropped);
+void VisionTower::read_timers() {
+    for (std::size_t i = 0; i < timing_.size();) {
+        const auto ms = timing_[i].try_elapsed_ms();
+        if (!ms) {
+            ++i;
+            continue;
+        }
+        encode_seconds_ += *ms * 1e-3;
+        timers_.push_back(std::move(timing_[i]));
+        timing_.erase(timing_.begin() + static_cast<std::ptrdiff_t>(i));
     }
-    if (held_.media.expired() || held_.next >= held_.rows) { return; }
-    const std::size_t bytes = (held_.rows - held_.next) * kTargetHiddenSize * sizeof(*projected_);
-    ParkedRun& to           = parked_.emplace_back(ParkedRun{held_, PinnedHostBuffer(bytes)});
-    CUDA_CHECK(cudaMemcpyAsync(to.rows.data(), projected_ + held_.next * kTargetHiddenSize, bytes, cudaMemcpyDeviceToHost, stream));
 }
 
-bool VisionTower::unpark(const std::shared_ptr<const std::vector<PromptMedia>>& media, std::size_t index, std::uint32_t group,
-                         std::size_t row, cudaStream_t stream) {
-    const auto at = std::ranges::find_if(parked_, [&](const ParkedRun& p) {
-        return p.run.media.lock() == media && p.run.index == index && p.run.group == group;
-    });
-    if (at == parked_.end()) { return false; }
-    const bool holds = row >= at->run.next; // a prompt computed again from further back encodes again
-    if (holds) {
-        const std::size_t bytes = (at->run.rows - at->run.next) * kTargetHiddenSize * sizeof(*projected_);
-        CUDA_CHECK(cudaMemcpyAsync(projected_ + at->run.next * kTargetHiddenSize, at->rows.data(), bytes, cudaMemcpyHostToDevice, stream));
-        held_      = at->run;
-        held_.from = held_.next;
+double VisionTower::take_encode_seconds() {
+    read_timers();
+    return std::exchange(encode_seconds_, 0.0);
+}
+
+template <class Step>
+void VisionTower::timed(cudaStream_t stream, Step&& step) {
+    read_timers();
+    if (timers_.empty()) { timers_.emplace_back(stream); }
+    CudaEventTimer timer = std::move(timers_.back());
+    timers_.pop_back();
+    timer.start();
+    step(); // a step that throws is not counted
+    timer.record_stop();
+    timing_.push_back(std::move(timer));
+}
+
+struct VisionTower::Encoder {
+    VisionTower& tower;
+    const std::vector<PromptMedia>& media;
+    std::size_t step_rows = 0; // a step's patch rows over all its blocks
+
+    void begin(const Runs::Slice& slice, cudaStream_t stream) const {
+        const PromptMedia& item = media[slice.item];
+        tower.timed(stream, [&] {
+            tower.begin(item, slice.group, std::min(tower.run_groups(item.layout), item.layout.grid_t - slice.group), stream);
+        });
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream)); // the copies of the rows being dropped
-    parked_.erase(at);
-    return holds;
+    [[nodiscard]] bool advance(bool whole, cudaStream_t stream) const {
+        const std::size_t blocks = std::max<std::size_t>(1, step_rows / tower.geometry_.rows);
+        tower.timed(stream, [&] { tower.advance(whole ? kTowerStages : std::min(tower.stage_ + blocks, kTowerStages), stream); });
+        return tower.stage_ == kTowerStages;
+    }
+    [[nodiscard]] std::byte* rows() const noexcept { return reinterpret_cast<std::byte*>(tower.projected_); }
+    [[nodiscard]] static std::size_t row_bytes() noexcept { return kTargetHiddenSize * sizeof(std::uint16_t); }
+};
+
+std::uint32_t VisionTower::run_groups(const Layout& layout) const noexcept {
+    return std::max(1U, static_cast<std::uint32_t>(max_rows_ / (std::size_t{layout.grid_h} * layout.grid_w)));
 }
 
-void VisionTower::overlay(const std::shared_ptr<const std::vector<PromptMedia>>& media, std::uint32_t first, std::uint32_t count,
-                          std::uint16_t* embeddings, cudaStream_t stream) {
-    if (!media) { return; }
-    for (std::size_t i = 0; i < media->size(); ++i) {
-        const PromptMedia& item = (*media)[i];
+std::vector<VisionTower::Runs::Slice> VisionTower::slices(const std::vector<PromptMedia>& media, std::uint32_t first, std::uint32_t count) const {
+    std::vector<Runs::Slice> out;
+    for (std::size_t i = 0; i < media.size(); ++i) {
+        const PromptMedia& item = media[i];
         const Layout& layout    = item.layout;
         const auto& at          = item.positions;
         const auto begin = static_cast<std::size_t>(std::ranges::lower_bound(at, first) - at.begin());
@@ -315,31 +344,39 @@ void VisionTower::overlay(const std::shared_ptr<const std::vector<PromptMedia>>&
             item.patches->size() != layout.packed_bytes() || at.size() != layout.projected_tokens()) {
             throw std::invalid_argument("Muse Glimmer: a prompt's media disagree with its tokens");
         }
-        // Runs lie on a fixed grid of groups, whatever the calls that read them.
-        const std::uint32_t run_groups = std::max(1U, static_cast<std::uint32_t>(max_rows_ / group));
-        const std::size_t run_tokens   = std::size_t{run_groups} * layout.tokens_per_group;
+        const std::uint32_t groups   = run_groups(layout);
+        const std::size_t run_tokens = std::size_t{groups} * layout.tokens_per_group;
         for (std::size_t row = begin; row < end;) {
-            const auto run          = static_cast<std::uint32_t>(row / run_tokens) * run_groups;
+            const auto run          = static_cast<std::uint32_t>(row / run_tokens) * groups;
             const std::size_t base  = std::size_t{run} * layout.tokens_per_group;
             const std::size_t until = std::min(end, base + run_tokens);
-            // A prompt computed again from further back may want rows the held run came back without.
-            if (held_.media.lock() != media || held_.index != i || held_.group != run || row - base < held_.from) {
-                park(stream);
-                held_ = {}; // a failed encode holds nothing
-                const std::uint32_t groups = std::min(run_groups, layout.grid_t - run);
-                if (!unpark(media, i, run, row - base, stream)) {
-                    encode(item, run, groups, stream);
-                    held_ = {media, i, run, 0, std::size_t{groups} * layout.tokens_per_group};
-                }
-            }
-            const auto rows = static_cast<std::uint32_t>(until - row);
-            upload_pinned(positions_, at.data() + row, rows * sizeof(std::uint32_t), stream);
-            cuda_scatter_vision_prefill(projected_ + (row - base) * kTargetHiddenSize, positions_, embeddings, rows, first, count,
-                                        stream);
-            held_.next = until - base;
+            out.push_back({.item  = i,
+                           .group = run,
+                           .rows  = std::size_t{std::min(groups, layout.grid_t - run)} * layout.tokens_per_group,
+                           .row   = row - base,
+                           .until = until - base});
             row = until;
         }
     }
+    return out;
+}
+
+bool VisionTower::prepare(const std::shared_ptr<const std::vector<PromptMedia>>& media, std::uint32_t first, std::uint32_t count,
+                          std::size_t step_rows, cudaStream_t stream) {
+    return !media || runs_.prepare(Encoder{*this, *media, step_rows}, media, slices(*media, first, count), stream);
+}
+
+void VisionTower::overlay(const std::shared_ptr<const std::vector<PromptMedia>>& media, std::uint32_t first, std::uint32_t count,
+                          std::uint16_t* embeddings, cudaStream_t stream) {
+    if (!media) { return; }
+    const auto copy = [&](const Runs::Slice& slice) {
+        const PromptMedia& item = (*media)[slice.item];
+        const std::size_t base  = std::size_t{slice.group} * item.layout.tokens_per_group;
+        const auto rows         = static_cast<std::uint32_t>(slice.until - slice.row);
+        upload_pinned(positions_, item.positions.data() + base + slice.row, rows * sizeof(std::uint32_t), stream);
+        cuda_scatter_vision_prefill(projected_ + slice.row * kTargetHiddenSize, positions_, embeddings, rows, first, count, stream);
+    };
+    runs_.read(Encoder{*this, *media}, media, slices(*media, first, count), copy, stream);
 }
 
 } // namespace infernix::models::muse_glimmer

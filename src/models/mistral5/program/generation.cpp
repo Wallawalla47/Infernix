@@ -113,101 +113,156 @@ SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift
             .every_key = plan_.every_key.bind(backing_)};
 }
 
+Tensor Program::image_store(std::uint32_t slot) {
+    return plan_.image_cells.bind(backing_).slice(2, static_cast<int>(slot), 1);
+}
+
+struct Program::ImageEncoder {
+    Program& program;
+    std::uint32_t slot;
+    const std::vector<PromptImage>& prompt;
+
+    void begin(const ImageSlice& slice, cudaStream_t) const {
+        auto& images    = program.lanes_[slot].images;
+        images.image    = prompt[slice.item].image;
+        images.progress = {};
+    }
+    [[nodiscard]] bool advance(bool whole, cudaStream_t) const { return program.encode_image(slot, whole); }
+    [[nodiscard]] std::byte* rows() const { return static_cast<std::byte*>(program.image_store(slot).data); }
+    [[nodiscard]] static std::size_t row_bytes() noexcept { return 3072 * sizeof(std::uint16_t); }
+};
+
+namespace {
+
+// An image's tokens are its cells by row, each row ended by a break or the image's end: the cells before token `at`.
+int cells_before(const ImageGrid& grid, int at) {
+    const int pitch = grid.cols + 1;
+    return at / pitch * grid.cols + std::min(at % pitch, grid.cols);
+}
+
+} // namespace
+
+std::vector<Program::ImageSlice> Program::image_slices(const std::vector<PromptImage>& images, int first, int end) {
+    std::vector<ImageSlice> out;
+    for (std::size_t i = 0; i < images.size(); ++i) {
+        const int begin = static_cast<int>(images[i].first_token), tokens = static_cast<int>(images[i].tokens);
+        if (begin >= end) { break; }
+        if (begin + tokens <= first) { continue; }
+        const auto& grid = images[i].image->grid;
+        const auto row   = static_cast<std::size_t>(cells_before(grid, std::max(0, first - begin)));
+        const auto until = static_cast<std::size_t>(cells_before(grid, std::min(end - begin, tokens)));
+        if (row < until) { out.push_back({.item = i, .rows = static_cast<std::size_t>(grid.cells()), .row = row, .until = until}); }
+    }
+    return out;
+}
+
+bool Program::encode_image(std::uint32_t slot, bool whole) {
+    using Cache = runtime::expert_offload::ExpertResidency;
+    using Clock = std::chrono::steady_clock;
+    const auto start  = Clock::now();
+    const auto stream = device_.stream;
+    auto& l           = lanes_[slot];
+    const auto image  = l.images.image;
+    auto& timing      = l.timings;
+    const auto& tower = *model_.vision;
+    const auto count  = image->grid.cells();
+    auto cells        = image_store(slot).slice(1, 0, static_cast<int>(count));
+    const auto need   = vision_workspace_bytes(tower, static_cast<int>(count));
+    Cache::LeaseHold hold;
+    auto window = plan_.vision_window.bind(backing_);
+    if (need > window.bytes) {
+        if (!cache_) { throw std::logic_error("missing Pixtral window"); }
+        // The frames never fall below what the largest image needs (start_elastic's floor). Should they all the
+        // same, the running requests fail and the Engine goes on.
+        if (cache_->lendable_bytes() < need) {
+            throw runtime::RecoverableExecutionError("the expert cache cannot lend the image encoder its workspace");
+        }
+        const auto evicted = cache_->stats().lend_evictions;
+        const std::array writers{device_.transfer_stream};
+        hold = Cache::LeaseHold(*cache_, cache_->lend(need, stream, writers), stream);
+        window = hold.get().memory;
+        if (window.bytes < need) { throw std::logic_error("short Pixtral frame loan"); }
+        timing.vision_offload_evicted_bytes += (cache_->stats().lend_evictions - evicted) * cache_->frame_bytes();
+        timing.vision_offload_evict_seconds += std::chrono::duration<double>(Clock::now() - start).count();
+    }
+    WorkspaceArena scratch(window);
+    bool done = false;
+    try {
+        done = vision_step(tower, model_.vision_rope, *image, cells, scratch, *vision_events_, device_, l.images.progress,
+                           whole ? kPixtralLayers : vision_step_blocks(count));
+        sync(); // the step's completion and measured duration; its rows are in host memory
+    } catch (...) {
+        // A layer upload may not have reached its compute
+        // join yet. Retire both users before releasing frames.
+        (void)cudaStreamSynchronize(device_.transfer_stream);
+        (void)cudaStreamSynchronize(stream);
+        throw;
+    }
+    const auto complete = Clock::now();
+    if (hold.get().valid()) {
+        hold.give_back();
+        timing.vision_offload_restore_seconds += std::chrono::duration<double>(Clock::now() - complete).count();
+    }
+    const auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+    timing.vision_seconds += elapsed;
+    if (tower.offload) { timing.vision_offload_window_seconds += elapsed; }
+    vision_peak_ = std::max(vision_peak_, scratch.peak_used());
+    if (done) {
+        if (tower.offload) { timing.vision_offload_staged_bytes += tower.bytes; }
+        l.images.image    = nullptr;
+        l.images.progress = {};
+    }
+    return done;
+}
+
+bool Program::encode_ahead(SequenceHandle s, std::uint32_t count) {
+    auto& l            = lane(s);
+    const auto writing = [&](const Lane& other) { return &other != &l && other.active && !other.replay_end && other.processed >= other.prompt; };
+    if (!l.media || std::none_of(lanes_.begin(), lanes_.end(), writing)) { return false; }
+    const std::shared_ptr<const std::vector<PromptImage>> prompt(l.media, &l.media->images);
+    const auto slices = image_slices(*prompt, static_cast<int>(l.processed), static_cast<int>(l.processed + count));
+    return !l.images.runs.prepare(ImageEncoder{*this, s.lane, *prompt}, prompt, slices, device_.stream);
+}
+
 Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
     auto& l = lane(s);
     if (!l.media || l.processed >= l.prompt) { return {}; }
-    Tensor result;
     const auto stream = device_.stream;
     const int first = static_cast<int>(l.processed), end = first + ids.ne[0];
-    for (const auto& item : l.media->images) {
-        const int begin = static_cast<int>(item.first_token);
-        if (begin >= end) { break; }
-        if (begin + static_cast<int>(item.tokens) <= first) { continue; }
+    const std::shared_ptr<const std::vector<PromptImage>> prompt(l.media, &l.media->images);
+    const auto slices = image_slices(*prompt, first, end);
+    if (slices.empty()) { return {}; }
+    // Keep the base embeddings of all text, row breaks and
+    // image ends. Only cell positions receive a projection.
+    Tensor result = plan_.embeddings.bind(backing_).slice(1, 0, ids.ne[0]);
+    const ops::LoraLaneMask every;
+    embed_tokens(model_, ids, result, main_, stream, adapts_prompt(l) ? &every : nullptr);
+    const auto store = image_store(s.lane);
+    const auto bytes = result.nb[1];
+    const auto copy  = [&](const ImageSlice& slice) {
+        const auto& item = (*prompt)[slice.item];
         const auto& grid = item.image->grid;
-        const int pitch = grid.cols + 1;
+        const int begin = static_cast<int>(item.first_token), pitch = grid.cols + 1;
         const int limit = std::min(end - begin, grid.rows * pitch);
         int at = std::max(0, first - begin);
         if (at % pitch == grid.cols) { ++at; }
-        if (at >= limit) {
-            if (end >= begin + static_cast<int>(item.tokens)) { l.projected = nullptr; }
-            continue;
-        }
-        if (!result.data) {
-            // Keep the base embeddings of all text, row breaks and
-            // image ends. Only cell positions receive a projection.
-            result = plan_.embeddings.bind(backing_).slice(1, 0, ids.ne[0]);
-            const ops::LoraLaneMask every;
-            embed_tokens(model_, ids, result, main_, stream, adapts_prompt(l) ? &every : nullptr);
-        }
-        auto cells = plan_.image_cells.bind(backing_).slice(2, static_cast<int>(s.lane), 1)
-                         .slice(1, 0, static_cast<int>(grid.cells()));
-        if (l.projected != &item) {
-            using Cache = runtime::expert_offload::ExpertResidency;
-            using Clock = std::chrono::steady_clock;
-            const auto start = Clock::now();
-            auto& timing = l.timings;
-            const auto& tower = *model_.vision;
-            const auto need = vision_workspace_bytes(tower, static_cast<int>(grid.cells()));
-            Cache::LeaseHold hold;
-            auto window = plan_.vision_window.bind(backing_);
-            if (need > window.bytes) {
-                if (!cache_) { throw std::logic_error("missing Pixtral window"); }
-                // The frames never fall below what the largest image needs (start_elastic's floor). Should they all the
-                // same, the running requests fail and the Engine goes on.
-                if (cache_->lendable_bytes() < need) {
-                    throw runtime::RecoverableExecutionError("the expert cache cannot lend the image encoder its workspace");
-                }
-                const auto evicted = cache_->stats().lend_evictions;
-                const std::array writers{device_.transfer_stream};
-                hold = Cache::LeaseHold(*cache_, cache_->lend(need, stream, writers), stream);
-                window = hold.get().memory;
-                if (window.bytes < need) { throw std::logic_error("short Pixtral frame loan"); }
-                timing.vision_offload_evicted_bytes += (cache_->stats().lend_evictions - evicted) * cache_->frame_bytes();
-                timing.vision_offload_evict_seconds += std::chrono::duration<double>(Clock::now() - start).count();
-            }
-            WorkspaceArena scratch(window);
-            try {
-                vision_forward(tower, model_.vision_rope, *item.image, cells, scratch, *vision_events_, device_);
-                sync(); // image completion and measured encode duration
-            } catch (...) {
-                // A layer upload may not have reached its compute
-                // join yet. Retire both users before releasing frames.
-                (void)cudaStreamSynchronize(device_.transfer_stream);
-                (void)cudaStreamSynchronize(stream);
-                throw;
-            }
-            const auto complete = Clock::now();
-            if (hold.get().valid()) {
-                hold.give_back();
-                timing.vision_offload_restore_seconds += std::chrono::duration<double>(Clock::now() - complete).count();
-            }
-            const auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
-            timing.vision_seconds += elapsed;
-            if (tower.offload) {
-                timing.vision_offload_staged_bytes += tower.bytes;
-                timing.vision_offload_window_seconds += elapsed;
-            }
-            vision_peak_ = std::max(vision_peak_, scratch.peak_used());
-            l.projected = &item;
-            std::size_t active = 0;
-            for (const auto& row : lanes_) {
-                if (row.active && row.projected) { active += row.projected->image->grid.cells() * result.nb[1]; }
-            }
-            image_peak_ = std::max(image_peak_, active);
-        }
         // At most two partial rows around one pitched transfer.
-        const auto bytes = result.nb[1];
         while (at < limit) {
             const int col = at % pitch, row = at / pitch;
             const int width = std::min(grid.cols - col, limit - at);
             const int rows = col ? 1 : std::max(1, (limit - at + 1) / pitch);
             CUDA_CHECK(cudaMemcpy2DAsync(result.slice(1, begin + at - first, 1).data, pitch * bytes,
-                                         cells.slice(1, row * grid.cols + col, 1).data, grid.cols * bytes,
+                                         store.slice(1, row * grid.cols + col, 1).data, grid.cols * bytes,
                                          width * bytes, rows, cudaMemcpyDeviceToDevice, stream));
             at += rows * pitch - col;
         }
-        if (end >= begin + static_cast<int>(item.tokens)) { l.projected = nullptr; }
-    }
+        std::size_t active = 0;
+        for (const auto& row : lanes_) {
+            if (row.active) { active += row.images.runs.held_rows() * bytes; }
+        }
+        image_peak_ = std::max(image_peak_, active);
+    };
+    l.images.runs.read(ImageEncoder{*this, s.lane, *prompt}, prompt, slices, copy, stream);
     return result;
 }
 

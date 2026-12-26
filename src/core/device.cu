@@ -362,9 +362,11 @@ namespace {
 
 CudaEventTimer::CudaEventTimer(const DeviceContext& ctx) : CudaEventTimer(ctx, ctx.stream) {}
 
-CudaEventTimer::CudaEventTimer(const DeviceContext& ctx, cudaStream_t stream) : stream_(stream) {
+CudaEventTimer::CudaEventTimer(const DeviceContext& ctx, cudaStream_t stream)
+    : CudaEventTimer((ctx.bind_to_current_thread(), stream)) {}
+
+CudaEventTimer::CudaEventTimer(cudaStream_t stream) : stream_(stream) {
     if (stream == nullptr) { throw std::invalid_argument("CUDA timer stream is null"); }
-    ctx.bind_to_current_thread();
 
     cudaEvent_t start = nullptr;
     cudaEvent_t stop  = nullptr;

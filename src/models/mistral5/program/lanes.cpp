@@ -152,7 +152,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     Lane next;
     if (resume) {
         next = std::move(resume->saved);
-        next.projected = nullptr;
+        next.images = {}; // its cell store is this lane's now
         next.replay_end = target;
         next.processed = 0;
     } else {
@@ -371,7 +371,6 @@ bool Program::probe_gate(SequenceHandle s) {
     // position. The first successor also replaces the draft carry.
     reset_lane(s.lane);
     switch_cut(s.lane, true);
-    l.projected = nullptr;
     if (p.identity) {
         p.cut_extras = ablate::cut_extras(p.identity->block_extras, l.prompt);
         p.cut_hashes = pc::block_lookup_hashes(std::span<const TokenId>(l.tokens).first(l.prompt), p.cut_extras);
@@ -406,6 +405,14 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     result.summary.prompt_tokens = l.prompt;
     result.summary.reused_prompt_tokens = l.reused;
     if (l.reused) { result.summary.prefix_reuse_path = PrefixReusePath::HybridSnapshot; }
+    const auto time = [&] {
+        result.timing = elapsed(start, wait_ns_);
+        l.timings.prefill_seconds += std::max(0.0, result.timing.elapsed_ns() * 1e-9 - (l.timings.vision_seconds - encoded));
+    };
+    if (encode_ahead(s, n)) {
+        time();
+        return result;
+    }
     result.processed_prompt_tokens = n;
     result.complete = l.processed + n == l.prompt;
     const bool sample = result.complete && l.options.requested_output_tokens != 0;
@@ -426,8 +433,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
         if (route_columns_) { settle_experts({}, !result.complete); }
         if (!result.complete && !l.gate.undecided()) { capture_prefix(l, s.lane); }
     }
-    result.timing = elapsed(start, wait_ns_);
-    l.timings.prefill_seconds += std::max(0.0, result.timing.elapsed_ns() * 1e-9 - (l.timings.vision_seconds - encoded));
+    time();
     return result;
 }
 

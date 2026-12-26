@@ -369,6 +369,7 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
     ReplayProgress result;
     const std::uint32_t end = l.processed < l.prompt ? std::min(l.prompt, l.replay_end) : l.replay_end;
     result.processed_tokens = std::min(plan_.spec.chunk, end - l.processed);
+    (void)take_encode_seconds(l); // a failed call's
     prompt_call(s, result.processed_tokens, 0);
     if (l.processed == l.replay_end) {
         l.replay_end    = 0;
@@ -377,7 +378,16 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
     }
     sync();
     result.timing = unit.finish();
+    l.timings.vision_seconds += take_encode_seconds(l);
     return result;
+}
+
+double Program::take_encode_seconds(const Lane& l) { return l.media ? vision_->take_encode_seconds() : 0.0; }
+
+void Program::count_prompt_time(Lane& l, const runtime::ExecutionTiming& timing) {
+    const double encoded = take_encode_seconds(l);
+    l.timings.vision_seconds += encoded;
+    l.timings.prefill_seconds += std::max(0.0, seconds(timing) - encoded);
 }
 
 PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTiming* failed,
@@ -392,6 +402,15 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     result.summary.prompt_tokens        = l.prompt;
     result.summary.reused_prompt_tokens = l.reused;
     if (l.reused != 0) { result.summary.prefix_reuse_path = PrefixReusePath::HybridSnapshot; }
+    (void)take_encode_seconds(l); // a failed call's
+    // While other requests write, the call's images are encoded ahead of it, a step a unit: their rounds go in between.
+    const bool writing = std::ranges::any_of(lanes_, [&](const Lane& other) { return &other != &l && other.active && other.processed >= other.prompt; });
+    if (l.media && writing && !vision_->prepare(l.media, l.processed, count, kVisionStepRows, device_.stream)) {
+        sync();
+        result.timing = unit.finish();
+        count_prompt_time(l, result.timing);
+        return result;
+    }
     result.processed_prompt_tokens = count;
     result.complete                = l.processed + count == l.prompt;
     const bool sample              = result.complete && l.options.requested_output_tokens != 0;
@@ -411,7 +430,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
         result.complete                = false;
         result.ablation_restart        = true;
         result.timing                  = unit.finish();
-        l.timings.prefill_seconds     += seconds(result.timing);
+        count_prompt_time(l, result.timing);
         return result;
     }
     publish_prefix(l, s.lane);
@@ -423,7 +442,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
         sync();
     }
     result.timing = unit.finish();
-    l.timings.prefill_seconds += seconds(result.timing);
+    count_prompt_time(l, result.timing);
     return result;
 }
 

@@ -9,6 +9,7 @@
 // axial rotary, D64 attention over the whole image, the output projection into the layer-scaled residual; LayerNorm,
 // the exact-GELU MLP into the second scaled residual), then each cell's merge^2 patch rows as one [merge^2 H] row
 // through the projector. Token-parallel stages run kVisionChunk tokens at a time; Q/K/V and the residual are whole.
+// begin() and advance() run the same image in steps of some layers, between which the stream may do other work.
 
 #include "core/arena.h"
 #include "models/inkling2/config.h"
@@ -53,7 +54,20 @@ public:
 
     // Encodes one image on `stream`; returns its rows, BF16 [cells][output_size] in the tower's buffers, valid until
     // the next encode.
-    const std::uint16_t* encode(const VisionImage& image, cudaStream_t stream);
+    const std::uint16_t* encode(const VisionImage& image, cudaStream_t stream) {
+        begin(image, stream);
+        (void)advance(true, stream);
+        return rows();
+    }
+    // The image's patches embedded, its layers to come.
+    void begin(const VisionImage& image, cudaStream_t stream);
+    // Enqueues a step of the image begun last: as many layers as take a kStepCells image kStepLayers, at least one; or,
+    // `whole`, all that are left. True with the last layer and the projector: rows() are the image's.
+    bool advance(bool whole, cudaStream_t stream);
+    [[nodiscard]] std::uint16_t* rows() const noexcept { return qkv_; }
+    [[nodiscard]] std::uint32_t row_width() const noexcept { return c_.output_size; }
+
+    static constexpr std::uint32_t kStepCells = 4096, kStepLayers = 2;
 
     [[nodiscard]] std::uint32_t max_cells() const noexcept { return max_cells_; }
     // An offloaded tower's bytes uploaded by the last encode (0 when resident).
@@ -62,6 +76,8 @@ public:
 private:
     struct Layout;
     void upload_layer(std::uint32_t layer);
+    // LayerNorm of the residual's tokens [first, first + n) into h_.
+    void norm(const std::uint16_t* weight, const std::uint16_t* bias, std::int32_t first, std::int32_t n, cudaStream_t stream);
     const VisionConfig& c_;
     const VisionOperands* w_ = nullptr;
     std::uint32_t max_cells_ = 0;
@@ -83,6 +99,8 @@ private:
     std::int32_t* tap_index_    = nullptr;
     float* tap_weight_          = nullptr;
     void* arena_                = nullptr;
+    std::int32_t cells_         = 0; // of the image begun last
+    std::uint32_t layer_        = 0; // its next layer
     std::vector<std::int32_t> host_positions_, host_index_;
     std::vector<float> host_weight_;
 };

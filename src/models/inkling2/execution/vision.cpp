@@ -14,6 +14,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace infernix::models::inkling2 {
 namespace {
@@ -214,10 +215,9 @@ void VisionTower::upload_layer(std::uint32_t layer) {
     next_upload_ = layer + 1;
 }
 
-const std::uint16_t* VisionTower::encode(const VisionImage& image, cudaStream_t stream) {
+void VisionTower::begin(const VisionImage& image, cudaStream_t stream) {
     const std::int32_t m = static_cast<std::int32_t>(c_.merge), H = static_cast<std::int32_t>(c_.hidden_size);
     const std::int32_t K = static_cast<std::int32_t>(c_.patch_width());
-    const std::int32_t I = static_cast<std::int32_t>(c_.intermediate);
     const std::int32_t cells = image.cells();
     if (image.rows <= 0 || image.cols <= 0 || static_cast<std::uint32_t>(cells) > max_cells_ ||
         image.patches.size() != static_cast<std::size_t>(cells) * m * m * K) {
@@ -278,35 +278,49 @@ const std::uint16_t* VisionTower::encode(const VisionImage& image, cudaStream_t 
         ops::vision_pos_embed_add(table, index, weight, out, stream);
     }
     CUDA_CHECK(cudaMemcpyAsync(x_, w.class_row, static_cast<std::size_t>(H) * 2, cudaMemcpyDeviceToDevice, stream));
+    // The pre-norm: the residual stream is its output.
+    for (std::int32_t first = 0; first < T; first += kVisionChunk) {
+        const std::int32_t n = std::min(kVisionChunk, T - first);
+        norm(w.pre_norm, w.pre_norm_bias, first, n, stream);
+        CUDA_CHECK(cudaMemcpyAsync(x_ + static_cast<std::size_t>(first) * H, h_, static_cast<std::size_t>(n) * H * 2,
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+    cells_ = cells;
+    layer_ = 0;
+}
 
+void VisionTower::norm(const std::uint16_t* weight, const std::uint16_t* bias, std::int32_t first, std::int32_t n, cudaStream_t stream) {
+    const std::int32_t H = static_cast<std::int32_t>(c_.hidden_size);
+    Tensor in            = matrix(x_ + static_cast<std::size_t>(first) * H, H, n);
+    Tensor out           = matrix(h_, H, n);
+    ops::layer_norm(in, vector(weight, H), vector(bias, H), c_.layer_norm_eps, out, stream);
+}
+
+bool VisionTower::advance(bool whole, cudaStream_t stream) {
+    const std::int32_t m = static_cast<std::int32_t>(c_.merge), H = static_cast<std::int32_t>(c_.hidden_size);
+    const std::int32_t I = static_cast<std::int32_t>(c_.intermediate), cells = cells_, T = 1 + cells * m * m;
+    const VisionOperands& w = *w_;
     const auto chunks = [&](auto&& body) {
         for (std::int32_t first = 0; first < T; first += kVisionChunk) { body(first, std::min(kVisionChunk, T - first)); }
     };
-    const auto norm = [&](const std::uint16_t* weight, const std::uint16_t* bias, std::int32_t first, std::int32_t n) {
-        Tensor in  = matrix(x_ + static_cast<std::size_t>(first) * H, H, n);
-        Tensor out = matrix(h_, H, n);
-        ops::layer_norm(in, vector(weight, H), vector(bias, H), c_.layer_norm_eps, out, stream);
-    };
-    // The pre-norm: the residual stream is its output.
-    chunks([&](std::int32_t first, std::int32_t n) {
-        norm(w.pre_norm, w.pre_norm_bias, first, n);
-        CUDA_CHECK(cudaMemcpyAsync(x_ + static_cast<std::size_t>(first) * H, h_, static_cast<std::size_t>(n) * H * 2,
-                                   cudaMemcpyDeviceToDevice, stream));
-    });
+    // A layer's work over T tokens: the attention's 4 H T^2 operations beside its projections' and the MLP's 24 H^2 T.
+    const auto work = [&](double tokens) { return tokens * (tokens + 6.0 * H); };
 
     const std::int32_t D = static_cast<std::int32_t>(c_.head_dim()), heads = static_cast<std::int32_t>(c_.heads);
     DeviceArena arena(DeviceSpan{arena_, kArenaBytes});
     // An offloaded tower: layers 0 and 1 into their slots once everything issued so far (the previous image's layers)
     // is past; then each layer waits for its slot, and refills the slot the layer before it read.
     const auto layer_count = static_cast<std::uint32_t>(w.layers.size());
-    if (host_ != nullptr) {
+    const auto step        = static_cast<std::uint32_t>(std::max(1.0, kStepLayers * work(1.0 + kStepCells * m * m) / work(T)));
+    const auto end         = whole ? layer_count : std::min(layer_count, layer_ + step);
+    if (host_ != nullptr && layer_ == 0) {
         streamed_bytes_ = 0;
         CUDA_CHECK(cudaEventRecord(fence_, stream));
         CUDA_CHECK(cudaStreamWaitEvent(transfer_, fence_, 0));
         upload_layer(0);
         if (layer_count > 1) { upload_layer(1); }
     }
-    for (std::uint32_t li = 0; li < layer_count; ++li) {
+    for (std::uint32_t li = std::exchange(layer_, end); li < end; ++li) {
         const VisionLayerOperands& l = w.layers[li];
         if (host_ != nullptr) {
             CUDA_CHECK(cudaStreamWaitEvent(stream, uploaded_[li % 2], 0));
@@ -317,7 +331,7 @@ const std::uint16_t* VisionTower::encode(const VisionImage& image, cudaStream_t 
             }
         }
         chunks([&](std::int32_t first, std::int32_t n) {
-            norm(l.attention_norm, l.attention_norm_bias, first, n);
+            norm(l.attention_norm, l.attention_norm_bias, first, n, stream);
             Tensor out = matrix(qkv_ + static_cast<std::size_t>(first) * 3 * H, 3 * H, n);
             ops::linear(matrix(h_, H, n), l.qkv, out, stream);
         });
@@ -336,7 +350,7 @@ const std::uint16_t* VisionTower::encode(const VisionImage& image, cudaStream_t 
                 {x_ + static_cast<std::size_t>(first) * H, o_, l.output_bias, l.attention_scale, n, H}, stream);
         });
         chunks([&](std::int32_t first, std::int32_t n) {
-            norm(l.mlp_norm, l.mlp_norm_bias, first, n);
+            norm(l.mlp_norm, l.mlp_norm_bias, first, n, stream);
             Tensor up = matrix(u_, I, n);
             ops::linear(matrix(h_, H, n), l.up, up, stream);
             ops::add_bias(vector(l.up_bias, I), up, stream);
@@ -348,12 +362,14 @@ const std::uint16_t* VisionTower::encode(const VisionImage& image, cudaStream_t 
         });
     }
 
+    if (end < layer_count) { return false; }
+
     // The projector: each cell's merge^2 consecutive patch rows as one [merge^2 H] row; the output rows into the QKV
     // region (free after the last layer).
     const std::int32_t merged = m * m * H, hidden = static_cast<std::int32_t>(c_.projection_hidden);
-    const std::int32_t out_width = static_cast<std::int32_t>(c_.output_size), step = kVisionChunk / (m * m);
-    for (std::int32_t first = 0; first < cells; first += step) {
-        const std::int32_t n = std::min(step, cells - first);
+    const std::int32_t out_width = static_cast<std::int32_t>(c_.output_size), columns = kVisionChunk / (m * m);
+    for (std::int32_t first = 0; first < cells; first += columns) {
+        const std::int32_t n = std::min(columns, cells - first);
         Tensor in  = matrix(x_ + static_cast<std::size_t>(1 + first * m * m) * H, merged, n);
         Tensor mid = matrix(u_, hidden, n);
         ops::linear(in, w.projector_in, mid, stream);
@@ -361,7 +377,7 @@ const std::uint16_t* VisionTower::encode(const VisionImage& image, cudaStream_t 
         Tensor out = matrix(qkv_ + static_cast<std::size_t>(first) * out_width, out_width, n);
         ops::linear(mid, w.projector_out, out, stream);
     }
-    return qkv_;
+    return true;
 }
 
 } // namespace infernix::models::inkling2

@@ -124,6 +124,88 @@ void test_handoff_lifetime(infernix::DeviceContext& device,
             "Vision execution released durable prepared media");
 }
 
+// Steps of an encode (VisionPrefillSession::encode_ahead): the item's rows are those of an encode in one go, with the whole
+// workspace overwritten between two steps and another request's item part way at the same time. Where that one holds the
+// handoff, prepare_chunk encodes what is left, and neither request keeps the other from its rows.
+void test_steps(infernix::DeviceContext& device, const qwen::execution::Parameters& parameters) {
+    const auto& config           = parameters.model.config().vision.value();
+    constexpr std::int32_t kSide = 64; // patches: 4,096, more than one step's layers take
+    const std::size_t patches    = std::size_t{kSide} * kSide;
+    const std::uint32_t merged   = static_cast<std::uint32_t>(patches / (config.spatial_merge_size * config.spatial_merge_size));
+    const std::uint32_t tokens   = merged + 2;
+    const auto make_prompt = [&](std::uint32_t seed) {
+        qwen::PreparedPromptData prompt;
+        prompt.token_ids.resize(tokens);
+        prompt.token_types.assign(tokens, static_cast<std::uint8_t>(qwen::PromptModality::Image));
+        prompt.token_types.front() = prompt.token_types.back() = 0;
+        prompt.prepare.media_items   = 1;
+        prompt.prepare.raw_patches   = patches;
+        prompt.prepare.vision_tokens = merged;
+        prompt.vision_items.push_back(qwen::VisionItem{.modality    = qwen::PromptModality::Image,
+                                                       .grid        = {.temporal = 1, .height = kSide, .width = kSide},
+                                                       .patch_begin = 0,
+                                                       .patch_count = patches,
+                                                       .token_spans = {{.begin = 1, .count = merged}}});
+        auto payload            = std::make_shared<qwen::PreparedMediaPayload>();
+        payload->patch_elements = patches * config.patch_width();
+        payload->patches        = std::make_unique<std::uint16_t[]>(payload->patch_elements);
+        for (auto& value : payload->mutable_span()) {
+            seed  = seed * 1664525U + 1013904223U;
+            value = static_cast<std::uint16_t>(0x3f00U | ((seed >> 24) & 0x7fU) | ((seed >> 16) & 0x8000U));
+        }
+        prompt.media_payloads.push_back(std::move(payload));
+        return prompt;
+    };
+    const auto prompt_a = make_prompt(5), prompt_b = make_prompt(7);
+    qwen::detail::VisionPrefillPlan plan;
+    plan.control_plan     = std::make_shared<qwen::VisionControlPlan>(qwen::plan_vision_control(prompt_a, config));
+    plan.control          = std::make_shared<qwen::VisionControl>(qwen::build_vision_control(prompt_a, *plan.control_plan, 0));
+    plan.uses             = {{.begin = 0, .end = 1 + merged, .prepared_item_index = 0, .control_index = 0}};
+    plan.max_merged_count = merged;
+    const auto workspace_plan = qwen::execution::VisionContext::plan_workspace(config, *parameters.vision, merged, 256);
+    infernix::DeviceBuffer workspace(workspace_plan.capacity_bytes);
+    qwen::detail::VisionHandoffState handoff;
+    std::size_t peak_bytes  = 0;
+    const auto make_session = [&](const qwen::PreparedPromptData& prompt) {
+        return std::make_unique<qwen::execution::VisionPrefillSession>(device, parameters, infernix::DeviceSpan{workspace.p, workspace.bytes},
+                                                                       workspace_plan, prompt, plan, handoff, peak_bytes);
+    };
+    const auto rows = [&](qwen::execution::VisionPrefillSession& session) {
+        const auto chunk = session.prepare_chunk(0, tokens);
+        std::vector<std::uint16_t> out(chunk.embeddings.bytes() / sizeof(std::uint16_t));
+        CUDA_CHECK(cudaMemcpyAsync(out.data(), chunk.embeddings.data, chunk.embeddings.bytes(), cudaMemcpyDeviceToHost, device.stream));
+        device.synchronize();
+        return out;
+    };
+    const auto overwrite = [&] { CUDA_CHECK(cudaMemsetAsync(workspace.p, 0xa5, workspace.bytes, device.stream)); };
+    const auto whole_a = rows(*make_session(prompt_a)), whole_b = rows(*make_session(prompt_b));
+    require(whole_a != whole_b, "Vision step fixture needs distinguishable requests");
+
+    auto a = make_session(prompt_a), b = make_session(prompt_b);
+    int steps = 0;
+    require(b->encode_ahead(0, tokens), "an item no one holds was not begun");
+    overwrite();
+    while (a->encode_ahead(0, tokens)) {
+        ++steps;
+        if (a->active_handoff_bytes() == 0) { overwrite(); }
+    }
+    require(steps > 1, "the fixture's item is one step");
+    require(a->active_handoff_bytes() != 0 && !b->encode_ahead(0, tokens), "a step took the handoff from a request that has not read it");
+    require(rows(*a) == whole_a, "an item encoded in steps has other rows");
+    require(rows(*b) == whole_b, "an item finished behind its first step has other rows");
+    require(!a->encode_ahead(0, tokens) && rows(*a) == whole_a, "a request did not get its overwritten item back");
+    // A request that has read its item leaves the handoff, not before.
+    a->release_read(merged);
+    require(a->active_handoff_bytes() != 0, "an item was given up before its last token");
+    a->release_read(merged + 1);
+    require(a->active_handoff_bytes() == 0, "an item read to its end kept the handoff");
+    // An item left part way, its session gone.
+    b = make_session(prompt_b);
+    require(b->encode_ahead(0, tokens), "an item no one holds was not begun");
+    b.reset();
+    require(a->encode_ahead(0, tokens) && rows(*a) == whole_a, "an item left part way changed another's");
+}
+
 } // namespace
 
 int main() {
@@ -177,9 +259,11 @@ int main() {
                                          " above=" + std::to_string(above_item_limit));
             }
             test_handoff_lifetime(device, parameters);
+            test_steps(device, parameters);
         }
         std::cout << "Vision workspace remains bounded for long text context\n";
         std::cout << "Vision handoff survives request rotation and replay\n";
+        std::cout << "Vision items in steps have the rows of whole encodes\n";
         // Candidates RX-89: EngineOptions::vision_max_merged_tokens 0 leaves the compiled item limit. The planner took
         // the zero as the item's size and refused it ("Vision workspace extents must be positive") before a weight was
         // read; it now plans what the default (32,768, over the compiled 16,384) plans, and an explicit 64 plans less.

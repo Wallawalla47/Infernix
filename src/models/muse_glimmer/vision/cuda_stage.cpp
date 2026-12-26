@@ -234,7 +234,8 @@ CudaLayerScratchSize cuda_tower_scratch_size(const CudaTowerWeights& weights,
 void cuda_tower_encode(const CudaTowerWeights& weights, const CudaVisionGeometry& g, const std::uint8_t* source_patches,
     std::uint16_t* residual, std::uint16_t* output, MxActivation mx, std::span<std::uint16_t> scratch,
     std::span<std::byte> codec_scratch, WorkspaceArena& tiles, cudaStream_t stream,
-    const std::function<void(std::size_t)>& before) {
+    const std::function<void(std::size_t)>& before, std::size_t begin, std::size_t end) {
+    if (begin >= end || end > kTowerStages) { throw std::invalid_argument("invalid Muse CUDA vision tower stages"); }
     const auto need = cuda_tower_scratch_size(weights, g, mx);
     const auto& embed = weights.embedding;
     if (!source_patches || !residual || !output || !g.global.data || !g.window.data || !g.cosine || !g.sine ||
@@ -243,20 +244,24 @@ void cuda_tower_encode(const CudaTowerWeights& weights, const CudaVisionGeometry
             scratch.size() < need.bf16_elements || codec_scratch.size() < need.codec_bytes) {
         throw std::invalid_argument("invalid Muse CUDA full private vision tower buffers");
     }
-    auto* patch_or_sorted = scratch.data();
-    auto* raster = patch_or_sorted + std::size_t(g.rows) * H;
-    cuda_vision_cast_patches(source_patches, patch_or_sorted, g.rows, g.patch_bytes, stream);
-    auto projected = matrix(raster, H, g.rows);
-    ops::linear(matrix(patch_or_sorted, kPatchElements, g.rows), embed.patch, projected, stream);
-    cuda_vision_embed_positions(raster, static_cast<const std::uint16_t*>(embed.position.qdata), g.embed_schedule,
-                               patch_or_sorted, g.rows, stream);
-    auto residual_t = matrix(residual, H, g.rows);
-    norm_cuda(embed.pre_norm, matrix(patch_or_sorted, H, g.rows), residual_t, stream);
-    for (std::size_t i = 0; i < weights.layers.size(); ++i) {
+    if (begin == 0) {
+        auto* patch_or_sorted = scratch.data();
+        auto* raster = patch_or_sorted + std::size_t(g.rows) * H;
+        cuda_vision_cast_patches(source_patches, patch_or_sorted, g.rows, g.patch_bytes, stream);
+        auto projected = matrix(raster, H, g.rows);
+        ops::linear(matrix(patch_or_sorted, kPatchElements, g.rows), embed.patch, projected, stream);
+        cuda_vision_embed_positions(raster, static_cast<const std::uint16_t*>(embed.position.qdata), g.embed_schedule,
+                                   patch_or_sorted, g.rows, stream);
+        auto residual_t = matrix(residual, H, g.rows);
+        norm_cuda(embed.pre_norm, matrix(patch_or_sorted, H, g.rows), residual_t, stream);
+    }
+    for (std::size_t i = std::max<std::size_t>(begin, 1) - 1; i < std::min(end - 1, weights.layers.size()); ++i) {
         if (before) { before(i); }
         cuda_tower_layer(weights.layers[i], residual, g, mx, scratch, codec_scratch, tiles, stream);
     }
-    cuda_tower_projector(weights.projector, residual, g.merge_schedule, output, g.rows, g.projected, scratch, stream);
+    if (end == kTowerStages) {
+        cuda_tower_projector(weights.projector, residual, g.merge_schedule, output, g.rows, g.projected, scratch, stream);
+    }
 }
 
 } // namespace infernix::models::muse_glimmer::vision

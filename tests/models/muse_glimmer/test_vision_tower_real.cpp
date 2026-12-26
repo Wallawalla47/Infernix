@@ -338,12 +338,63 @@ int main() {
                 ok = false;
             }
         }
+        // Runs encoded in steps ahead of their calls (prepare), two prompts taking turns after every step, one of them gone
+        // halfway through a third's: the same rows, no run encoded twice.
+        const auto stepped = [&](VisionTower& steps, const std::string& what) {
+            const auto other = std::make_shared<std::vector<PromptMedia>>();
+            other->push_back(item(v::Kind::Image, 112, 224, 1, 2));
+            const std::uint32_t others = other->back().positions.back() + 3;
+            const auto alone           = overlaid(steps, other, others, others, device);
+            const std::uint64_t start  = steps.encoded_runs();
+            (void)overlaid(steps, std::make_shared<std::vector<PromptMedia>>(*media), tokens, 7, device);
+            const std::uint64_t needed = steps.encoded_runs() - start + 1;
+            const std::array<std::shared_ptr<const std::vector<PromptMedia>>, 2> prompts{std::make_shared<std::vector<PromptMedia>>(*media),
+                                                                                        std::make_shared<std::vector<PromptMedia>>(*other)};
+            const std::array lengths{tokens, others};
+            const std::array wanted{&whole, &alone};
+            const std::uint64_t before = steps.encoded_runs();
+            std::array<std::uint32_t, 2> at{};
+            std::array<std::size_t, 2> units{};
+            std::array<DeviceBuffer, 2> rows{DeviceBuffer(whole.size() * 2), DeviceBuffer(alone.size() * 2)};
+            for (std::size_t p = 0; p < 2; ++p) { CUDA_CHECK(cudaMemcpy(rows[p].p, std::vector<std::uint16_t>(rows[p].bytes / 2, kUntouched).data(), rows[p].bytes, cudaMemcpyHostToDevice)); }
+            while (at[0] < lengths[0] || at[1] < lengths[1]) {
+                for (std::size_t p = 0; p < 2; ++p) {
+                    if (at[p] >= lengths[p]) { continue; }
+                    const std::uint32_t count = std::min(7U, lengths[p] - at[p]);
+                    if (++units[p] > 100000) { throw std::runtime_error(what + ": the steps never end"); }
+                    if (!steps.prepare(prompts[p], at[p], count, 1, device.stream)) { continue; }
+                    steps.overlay(prompts[p], at[p], count, static_cast<std::uint16_t*>(rows[p].p) + std::size_t{at[p]} * kTargetHiddenSize, device.stream);
+                    at[p] += count;
+                }
+            }
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            for (std::size_t p = 0; p < 2; ++p) {
+                std::vector<std::uint16_t> got(rows[p].bytes / 2);
+                CUDA_CHECK(cudaMemcpy(got.data(), rows[p].p, rows[p].bytes, cudaMemcpyDeviceToHost));
+                if (got != *wanted[p]) {
+                    std::cerr << "FAILED: " << what << ": runs in steps give other rows to prompt " << p << '\n';
+                    ok = false;
+                }
+            }
+            const std::uint64_t encoded = steps.encoded_runs() - before;
+            std::cout << what << ": " << encoded << " runs in steps, " << needed << " needed, " << units[0] << " and " << units[1] << " units\n";
+            ok = ok && encoded == needed && units[0] > v::kTowerStages;
+            auto gone = std::make_shared<std::vector<PromptMedia>>(*media);
+            for (int i = 0; i < 3; ++i) { (void)steps.prepare(gone, 0, tokens, 1, device.stream); }
+            gone.reset();
+            if (overlaid(steps, std::make_shared<std::vector<PromptMedia>>(*other), others, others, device) != alone) {
+                std::cerr << "FAILED: " << what << ": a run left halfway changes the next one\n";
+                ok = false;
+            }
+        };
+        stepped(tower, "resident tower");
         // Weights streamed from pinned RAM give the same rows.
         artifact::Binder pinned_binder(reader);
         const auto pinned_bindings = v::request_tower_device(pinned_binder, artifact::Residency::HostPinned);
         const auto pinned_store    = artifact::materialize(reader, std::move(pinned_binder).finish(), device);
         {
             VisionTower streamed(pinned_bindings, pinned_store, 128, device.transfer_stream);
+            stepped(streamed, "streamed tower");
             for (int run = 0; run < 2; ++run) {
                 if (overlaid(streamed, media, tokens, run == 0 ? tokens : 7U, device) != whole) {
                     std::cerr << "FAILED: a tower streamed from RAM gives other rows\n";
@@ -363,8 +414,15 @@ int main() {
                 const auto began = std::chrono::steady_clock::now();
                 large.overlay(prompt, 0, 1024, static_cast<std::uint16_t*>(rows.p), device.stream);
                 CUDA_CHECK(cudaStreamSynchronize(device.stream));
-                std::cout << "4,096-token image, " << (from_ram ? "streamed" : "resident") << " weights, encode " << run + 1 << ": "
-                          << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << " ms\n";
+                const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+                const double told = large.take_encode_seconds();
+                std::cout << "4,096-token image, " << (from_ram ? "streamed" : "resident") << " weights, encode " << run + 1 << ": " << wall * 1e3
+                          << " ms, " << told * 1e3 << " ms of it the tower's\n";
+                // The image's rows are copied behind the encode, so the tower's own time is most of the wait and never more.
+                if (told < 0.5 * wall || told > wall || large.take_encode_seconds() != 0.0) {
+                    std::cout << "FAIL the tower's time\n";
+                    ok = false;
+                }
             }
             std::cout << "tower buffers " << VisionTower::device_bytes(kVisionPatchRows) / 1048576 << " MiB, "
                       << (from_ram ? VisionTower::streamed_bytes(bindings, reader) : store.stats().device_capacity_bytes) / 1048576

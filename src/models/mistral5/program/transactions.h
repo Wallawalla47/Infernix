@@ -1,7 +1,9 @@
 #pragma once
 
 #include "core/paged_kv_cache.h"
+#include "models/encoded_runs.h"
 #include "models/ablate/request_gate.h"
+#include "models/mistral5/execution/vision.h"
 #include "models/mistral5/frontend/frontend.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/program_features.h"
@@ -126,12 +128,19 @@ struct LanePrefix : runtime::paged_prefix::LaneUse {
     std::vector<std::uint64_t> cut_hashes, cut_extras;
 };
 
+// What a lane's cell store (ProgramLayout::image_cells) holds: the image encoded last, and one in steps.
+struct LaneImages {
+    EncodedRuns<PromptImage> runs;
+    std::shared_ptr<const ProcessedImage> image; // the one begun last, until it is whole
+    VisionProgress progress;
+};
+
 struct Lane {
     LanePrefix prefix;
     ablate::RequestGate gate;
     std::shared_ptr<const PreparedPromptData> media;
     std::shared_ptr<const PreparedPromptData> source; // the request's prompt: its listings
-    const PromptImage* projected = nullptr; // valid only in this lane's current binding
+    LaneImages images; // of this lane's current binding
     DeviceKVPageReservation permit;
     std::vector<DeviceKVPageLease> pages;
     std::uint64_t epoch = 0;

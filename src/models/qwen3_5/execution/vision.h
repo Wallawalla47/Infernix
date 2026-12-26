@@ -35,6 +35,13 @@ struct VisionItemView {
     const qwen3_5::VisionItemControl* control = nullptr;
 };
 
+// An item part way through the tower. Its workspace is the rounds' own, so between two steps the patches' rows after `layers`
+// layers and their positions wait in host memory.
+struct VisionProgress {
+    std::size_t layers = 0;
+    std::optional<PinnedHostBuffer> rows;
+};
+
 class VisionContext {
 public:
     VisionContext(DeviceContext& device, const execution::Parameters& parameters);
@@ -59,6 +66,7 @@ public:
                                                                  std::uint32_t max_merged_tokens);
 
     [[nodiscard]] const VisionConfig& config() const noexcept { return config_; }
+    [[nodiscard]] std::size_t layers() const noexcept { return parameters_.layers.size(); }
 
     [[nodiscard]] static Tensor bind_output(DeviceSpan backing, const VisionWorkspacePlan& plan,
                                             std::size_t merged_tokens);
@@ -66,8 +74,17 @@ public:
     // resident execution passes nullptr.
     void encode(const VisionItemView& item, Tensor& output, DeviceSpan backing,
                 const VisionWorkspacePlan& plan, VisionWeightStream* weight_stream = nullptr) const;
+    // The same item from where `progress` stands through at most `layers` more layers, on `encode`'s resident route. True with
+    // the last layer: `output` is written. `progress` stays the call's until the stream completes.
+    [[nodiscard]] bool step(const VisionItemView& item, Tensor& output, DeviceSpan backing, const VisionWorkspacePlan& plan,
+                            VisionProgress& progress, std::size_t layers) const;
+    // A step's layers beside requests that write: as many as take a frame of kStepPatches patches two, at least one.
+    [[nodiscard]] std::size_t step_layers(const qwen3_5::VisionItemControl& control) const noexcept;
+    static constexpr std::size_t kStepPatches = 16384;
 
 private:
+    bool run(const VisionItemView& item, Tensor& output, DeviceSpan backing, const VisionWorkspacePlan& plan,
+             VisionWeightStream* weight_stream, VisionProgress& progress, std::size_t layers) const;
     DeviceContext& ctx_;
     const VisionConfig& config_;
     const VisionParameters& parameters_;
@@ -91,7 +108,16 @@ public:
     VisionPrefillSession& operator=(const VisionPrefillSession&) = delete;
 
     [[nodiscard]] VisionChunk prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length);
+    // An encode takes the stream every request's rounds run on. While others write, the item of a request's next pass is
+    // therefore encoded ahead of it, a step a unit. True: a step was enqueued, the unit's whole work. False: prepare_chunk may
+    // run for the same pass; it encodes what is left of the item, all of it where another request's item holds the handoff,
+    // which a step would take away before that request has read it.
+    [[nodiscard]] bool encode_ahead(std::uint32_t begin, std::uint32_t nominal_length);
     void retire_handoff() noexcept;
+    // Behind a pass that ended at `cursor`: an item read to its end leaves the handoff to other requests' items.
+    void release_read(std::uint32_t cursor) noexcept {
+        if (owns_handoff() && active_end_ <= cursor) { retire_handoff(); }
+    }
     [[nodiscard]] double elapsed_seconds() const;
 
     [[nodiscard]] std::size_t active_handoff_bytes() const noexcept {
@@ -110,6 +136,15 @@ private:
         return handoff_.owner_ == this && handoff_.generation_ == active_generation_;
     }
 
+    // The first use that ends behind `position`.
+    [[nodiscard]] std::span<const VisionUseSpan>::iterator use_behind(std::uint32_t position) const noexcept;
+    [[nodiscard]] bool holds(const VisionUseSpan& use) const noexcept {
+        return owns_handoff() && active_item_ == use.prepared_item_index;
+    }
+    // The next `layers` layers of a use's item, into the handoff with the last. Whether it is whole.
+    bool encode(const VisionUseSpan& use, std::size_t layers);
+    void take_handoff(const VisionUseSpan& use, std::size_t bytes) noexcept;
+
     DeviceContext& device_;
     DeviceSpan workspace_;
     const VisionWorkspacePlan& workspace_plan_;
@@ -121,6 +156,9 @@ private:
     std::optional<std::uint32_t> active_item_;
     std::uint64_t active_generation_  = 0;
     std::size_t active_handoff_bytes_ = 0;
+    std::uint32_t active_end_         = 0; // the position behind the item's last token
+    std::optional<std::uint32_t> encoding_; // the item in steps, by its prepared index
+    VisionProgress progress_;
     std::vector<CudaEventTimer> timers_;
     std::vector<PinnedVisionResult> preencoded_;
     std::optional<VisionOverlayWindowStats> overlay_stats_;

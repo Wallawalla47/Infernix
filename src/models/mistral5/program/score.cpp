@@ -472,7 +472,7 @@ MemorySummary Program::memory_summary() const {
         const auto& handoff = plan_.image_cells.region;
         std::size_t active = 0;
         for (const auto& l : lanes_) {
-            if (l.active && l.projected) { active += l.projected->image->grid.cells() * kWidth * 2; }
+            if (l.active) { active += l.images.runs.held_rows() * kWidth * 2; }
         }
         m.vision_workspace = VisionWorkspaceMemorySummary{
             .aggregate_prompt_tokens = static_cast<std::uint32_t>(plan_.context),
