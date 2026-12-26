@@ -3,6 +3,7 @@
 // Other checks by variable (tests/README.md): INFERNIX_TEST_MISTRAL5_FAST,
 // _GRAPHS (with _K3, _BLOCKED, _A8 or _A4), _LENT and _WIDE.
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "models/mistral5/program/program.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "runtime/contract/execution.h"
@@ -325,10 +326,10 @@ void lent_test(const char* path, const char* corpus) {
     {
         auto narrow = opts;
         narrow.prefill_chunk = 128;
-        Engine engine(narrow);
+        Engine engine = infernix::test::start_engine(narrow);
         solo(engine, "128-token calls");
     }
-    Engine engine(opts);
+    Engine engine = infernix::test::start_engine(opts);
     if (engine.options().prefill_chunk != 4096) { throw std::runtime_error("automatic K3 two-lane chunk is not 4096"); }
     solo(engine, "automatic chunk");
     const auto together = [&](bool cancel, const char* what) {
@@ -364,7 +365,7 @@ void lent_test(const char* path, const char* corpus) {
     solo(engine, "after the refusals");
 }
 
-void test(const char* path, const char* corpus) {
+void prompt_routes(const char* path, const char* corpus) {
     std::ifstream input(corpus);
     std::vector<TokenId> ids(4096);
     for (auto& id : ids) {
@@ -391,7 +392,7 @@ void test(const char* path, const char* corpus) {
             chosen.fast_paths = true;
             chosen.prefill_chunk = 128;
             chosen.fast_path_exclusions = std::move(without);
-            Engine engine(chosen);
+            Engine engine = infernix::test::start_engine(chosen);
             const auto& load = engine.load_summary();
             const auto& able = load.fast_paths_applicable;
             const auto& out = chosen.fast_path_exclusions;
@@ -417,6 +418,7 @@ void test(const char* path, const char* corpus) {
             throw std::runtime_error("invalid prompt path exclusion accepted");
         }
     }
+    infernix::test::engine_host().release(); // the plans read the free memory
     const auto automatic = Engine::plan(opts);
     auto forced = opts;
     forced.prefill_chunk = 4096;
@@ -437,7 +439,7 @@ void test(const char* path, const char* corpus) {
     std::printf("under pressure: automatic fits %d, explicit 4096 refused %d\n", smaller.fits, refused);
     if (!smaller.fits || !refused) { throw std::runtime_error("automatic vs explicit prefill under pressure"); }
     {
-        Engine engine(limited);
+        Engine engine = infernix::test::start_engine(limited);
         const auto chunk = engine.options().prefill_chunk;
         std::printf("under pressure: automatic chunk %u\n", chunk);
         if (chunk >= 4096) { throw std::runtime_error("automatic prefill ignored the memory pressure"); }
@@ -447,7 +449,7 @@ void test(const char* path, const char* corpus) {
     bool different = false;
     for (auto chunk : {128U, 512U, 1024U, 2048U, 4096U}) {
         opts.prefill_chunk = chunk == 4096 ? 0 : chunk;
-        Engine engine(opts);
+        Engine engine = infernix::test::start_engine(opts);
         if (engine.options().prefill_chunk != chunk || engine.load_summary().prefill_chunk != chunk) {
             throw std::runtime_error("resolved chunk differs at load");
         }
@@ -484,7 +486,7 @@ int main() {
                                      ? Mistral5Weights::Mixed8 : Mistral5Weights::Dense8;
             wide_test(path, corpus, *mode == '1', weights);
         } else {
-            test(path, corpus);
+            prompt_routes(path, corpus);
         }
         return 0;
     } catch (const std::exception& e) {

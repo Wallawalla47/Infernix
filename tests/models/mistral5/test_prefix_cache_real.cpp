@@ -1,6 +1,7 @@
 // Real Nano prefix images. Compare complete logits after a restore
 // with the same Engine run from the root, including page eviction.
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "runtime/expert_offload/prefix_pressure.h"
 
 #include <algorithm>
@@ -227,7 +228,7 @@ void exercise_window(const char* file, KvCacheStorage kv, const char* name, bool
         o.speculative.backend = SpeculativeBackend::Mtp;
         o.speculative.draft_tokens = 3;
     }
-    Engine engine(o);
+    Engine engine = infernix::test::start_engine(o);
     const auto sample = engine.tokenize_text("A river crosses a bridge. The nearest village is on a hill. ");
     const auto make = [&](int n, int offset) {
         std::vector<TokenId> ids;

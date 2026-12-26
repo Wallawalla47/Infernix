@@ -4,6 +4,7 @@
 // the same Engine, where nothing competes for pages.
 //   INFERNIX_TEST_MISTRAL5_FULL  a full artifact with its MTP drafter
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -66,7 +67,7 @@ void pressure(const char* file, const char* label, KvCacheStorage kv, int drafts
         o.speculative.backend = SpeculativeBackend::Mtp;
         o.speculative.draft_tokens = static_cast<std::uint32_t>(drafts);
     }
-    Engine engine(o);
+    Engine engine = infernix::test::start_engine(o);
     const auto text = engine.tokenize_text("A river crosses a bridge. The nearest village is on a hill. ");
     const auto prompt = [&](int n, int offset) {
         std::vector<TokenId> ids;
@@ -130,7 +131,7 @@ void copies_after_resume(const char* file) {
     o.fast_path_candidates = {FastPath::FreeCacheResume};
     o.speculative.ngram_draft_tokens = 4;
     o.speculative.ngram_min_match = 4;
-    Engine engine(o);
+    Engine engine = infernix::test::start_engine(o);
     const auto line = engine.tokenize_text("one two three four five six seven eight nine ten, ");
     TokenId opening = 2000; // each prompt its own, so none shares a page with another
     const auto prompt = [&](int tokens) {
@@ -170,7 +171,7 @@ void long_message(const char* file, Mistral5Weights weights) {
     for (int i = 0; i < 16; ++i) {
         o.thinking_budget_message += "I have used the time I was given and will now write the best answer I have found. ";
     }
-    Engine engine(o);
+    Engine engine = infernix::test::start_engine(o);
     PromptInput input;
     input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Plan a three-day trip to Rome."}}});
     RequestOptions r;
