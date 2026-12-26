@@ -184,7 +184,7 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
 ## More precise activations
 
 Meta's NVFP4 release runs the MLP, the largest matrices, on 4-bit activations. Infernix does so in prompts and by default gives replies an
-8-bit class there, at 0.4 to 0.9 % of an undrafted reply's speed. Two options give prompts more as well, and are off by default:
+8-bit class there, at no measurable cost without the drafter. Two options give prompts more as well, and are off by default:
 
 | | MLP in prompts | MLP in replies | Attention projections | Distance of replies from the BF16 weights (mean KL) | The same most likely token |
 |---|---|---|---|---:|---:|
@@ -199,10 +199,9 @@ Longer prompts keep the gain: over prompts of 256 to 3,840 tokens the replies' d
 The classes are two and three 4-bit terms a value. The figures are of 300 passages of encyclopedia text, chat, code and reasoning. What is left is
 mostly the weights' own four bits, so the 16-bit class gains nothing that they show. The options cost speed mostly in prompts: on an RTX 5090 at its
 stock memory clock the first token takes 1.5 times as long with the 8-bit class and twice as long with the 16-bit class up to 32,768 tokens, 1.3
-and 1.6 times at 131,072. Against the release's 4 bits, replies without a drafter are 0.5 % slower with the 8-bit class, the default's too, and 5 %
-slower with the 16-bit one. With the drafter a
-round of the default takes 1.4 % longer for one request, 3 % for two, 4 % for eight and 1 % less for four; one request was 4 % faster in tokens a second
-and several 1 to 3 % slower, as the texts and the drafter's hits differ too.
+and 1.6 times at 131,072. Replies without a drafter
+are as fast by default as on the release's 4 bits and about 1 % slower with the 16-bit class. With the drafter one request was 5 to 6 % faster in tokens a second with either,
+as the drafter guessed more of those texts; eight requests together were 2 % slower by default and 13 % slower with the 16-bit class.
 
 A request's output does not depend on other requests, drafting or how its prompt was cut with any of them. Under the options prompts and replies have
 the same bits in the MLP. A saved prefix cache is not read under another setting. `--reproducible` keeps the release's 4 bits everywhere and takes `--a16-activations`, not

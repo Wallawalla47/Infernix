@@ -63,15 +63,21 @@ __device__ __forceinline__ float encode_nvfp4_column_with(float fixed, const Loa
         scale                        = __uint_as_float((264U - exponent) << 23);
         inverse                      = __uint_as_float((exponent - 10U) << 23);
     }
+    const auto encode = [&](const auto& some, int first) { // a thread's groups past the column's end are zero and not stored
+        constexpr int kSome = sizeof(some) / sizeof(some[0]);
+        Nvfp4QuantizedK16 terms[kSome][Terms];
+        quantize_nvfp4_terms_groups<Terms, Reciprocal>(some, scale, terms);
 #pragma unroll
-    for (int g = 0; g < kMine; ++g) {
-        const int group = tid + g * 256;
-        if (group >= kGroups) { continue; }
-        Nvfp4QuantizedK16 terms[Terms];
-        quantize_nvfp4_terms_words<Terms, Reciprocal>(words[g], scale, terms);
+        for (int g = 0; g < kSome; ++g) {
+            const int group = tid + (first + g) * 256;
+            if (group >= kGroups) { continue; }
 #pragma unroll
-        for (int term = 0; term < Terms; ++term) { store(term, group, make_uint2(terms[term].codes_lo, terms[term].codes_hi), terms[term].scale); }
-    }
+            for (int term = 0; term < Terms; ++term) { store(term, group, make_uint2(terms[g][term].codes_lo, terms[g][term].codes_hi), terms[g][term].scale); }
+        }
+    };
+#pragma unroll
+    for (int g = 0; g + 1 < kMine; g += 2) { encode(reinterpret_cast<const std::uint32_t(&)[2][8]>(words[g]), g); }
+    if constexpr (kMine % 2 != 0) { encode(reinterpret_cast<const std::uint32_t(&)[1][8]>(words[kMine - 1]), kMine - 1); }
     return inverse;
 }
 
@@ -92,15 +98,16 @@ __device__ __forceinline__ void store_nvfp4_column_quad(const Nvfp4ColumnTerms& 
     constexpr auto kTiled = kNvfp4ColumnTermsTiled;
     const unsigned lane = threadIdx.x & 31U;
     const int group     = at / 16;
-    std::uint16_t codes[Terms];
-    std::uint8_t scales[Terms];
-    quantize_nvfp4_terms_quad(values, p, 0xFU << (lane & ~3U), codes, scales);
+    const uint2 packed[1] = {values};
+    std::uint16_t codes[1][Terms];
+    std::uint8_t scales[1][Terms];
+    quantize_nvfp4_terms_quads<Terms, false>(packed, p, 0xFU << (lane & ~3U), codes, scales);
     const std::int64_t code_at  = tiled ? nvfp4_tiled_code_offset<kTiled>(token, group, K / 2) : static_cast<std::int64_t>(token) * (K / 2) + group * 8;
     const std::int64_t scale_at = tiled ? nvfp4_tiled_scale_offset<Nvfp4ColumnTermsRow<K>, kTiled>(token, group) : static_cast<std::int64_t>(token) * (K / 16) + group;
 #pragma unroll
     for (int term = 0; term < Terms; ++term) {
-        *reinterpret_cast<std::uint16_t*>(to.codes + term * to.code_plane + code_at + at % 16 / 2) = codes[term];
-        if (at % 16 == 0) { to.scales[term * to.scale_plane + scale_at] = scales[term]; }
+        *reinterpret_cast<std::uint16_t*>(to.codes + term * to.code_plane + code_at + at % 16 / 2) = codes[0][term];
+        if (at % 16 == 0) { to.scales[term * to.scale_plane + scale_at] = scales[0][term]; }
     }
 }
 

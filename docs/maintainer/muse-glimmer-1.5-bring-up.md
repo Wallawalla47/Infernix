@@ -580,8 +580,8 @@ prompt and the next 255 as the reply):
 | Replies | Mean KL | Same top token | Plain tok/s against 4 bits, 1 to 8 requests |
 |---|---:|---:|---:|
 | 4 bits | 0.0306 | 94.5 % | |
-| two terms: the default since | 0.0204 | 95.6 % | −0.4 to −0.9 % |
-| three terms, the attention's too | 0.0203 | 95.5 % | −5 % |
+| two terms: the default since | 0.0204 | 95.6 % | −0.2 to +0.2 % |
+| three terms, the attention's too | 0.0203 | 95.5 % | −0.6 to −1.4 % |
 
 The first token takes as long as before. Two terms in replies keep 89 % (87 to 91) of what two terms everywhere gain, and 82 to 86 % in a reply's first 32
 tokens, whose context is almost all 4-bit. A third term adds 0.0001.
@@ -600,17 +600,6 @@ tokens, whose context is almost all 4-bit. A third term adds 0.0001.
 The first four rows are 48 documents of six kinds with 128 reply tokens each. The last is only four documents, 256 reply tokens at each length, too few for an
 interval; by length the share there is 61 % (16,384 tokens) to 97 % (8,192).
 
-**The default against the release's 4 bits**, tok/s and ms a round, the mean of a start forwards and one backwards after prompts of 1,024 tokens:
-
-| Requests | Plain | DFlash2, tok/s | DFlash2, ms a round |
-|---:|---:|---:|---:|
-| 1 | 97.9 → 97.4 (−0.5 %) | 359 → 373 (+3.9 %) | 13.22 → 13.40 (+1.4 %) |
-| 2 | 193.6 → 192.9 (−0.4 %) | 580 → 574 (−0.9 %) | 15.36 → 15.82 (+3.0 %) |
-| 4 | 384.1 → 382.4 (−0.4 %) | 971 → 959 (−1.3 %) | 19.02 → 18.83 (−1.0 %) |
-| 8 | 762.0 → 755.0 (−0.9 %) | 1,539 → 1,499 (−2.6 %) | 20.53 → 21.36 (+4.0 %) |
-
-The drafted texts differ between the two (16, 8, 6 and 4 of them), so their tok/s depends on the drafter's hits as well.
-
 **Memory**: `--plan` gives every setting the same bytes with one and with four requests, and the full 1,048,576 tokens of context.
 
 **First token**, ms, nothing cached, INT8 KV, chunks of 2,048, one start for each setting forwards and one backwards (RTX 5090, memory at the stock 13,801 MHz; "4 bits" is the default):
@@ -623,18 +612,40 @@ The drafted texts differ between the two (16, 8, 6 and 4 of them), so their tok/
 | 32,768 | 2,419 | 3,512 (+45 %) | 4,612 (+91 %) |
 | 131,072 | 14,101 | 18,559 (+32 %) | 22,917 (+63 %) |
 
-**Replies**, tok/s of all requests together after prompts of 1,024 tokens, the same two starts. Drafted replies differ in text between the settings, so
-their tok/s also depends on how much of each text the drafter guesses; the time of a round is the engine's part:
+**Replies**, tok/s of all requests together after prompts of 1,024 tokens, 26 December (one start for each setting forwards; for one and eight requests one
+backwards as well, at most 1.3 % apart):
 
-| Requests | Plain: 4 bits | 8-bit class | 16-bit class | DFlash2: 4 bits | 8-bit class | 16-bit class | ms a round against 4 bits |
-|---:|---:|---:|---:|---:|---:|---:|---|
-| 1 | 97.9 | 97.5 | 92.9 | 359 | 387 | 371 | +1.5 %, +6 % |
-| 2 | 194.0 | 192.9 | 183.6 | 579 | 608 | 590 | +4 %, +4 % |
-| 4 | 384.2 | 382.6 | 364.8 | 973 | 993 | 925 | 0 %, −2 % |
-| 8 | 760.9 | 756.7 | 719.8 | 1,541 | 1,490 | 1,305 | +10 %, +16 % |
+| Requests | Plain: 4 bits | default (two terms) | `--a16-activations` | DFlash2: 4 bits | default | `--a16-activations` |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 99.4 | 99.6 (+0.1 %) | 98.4 (−1.1 %) | 365 | 385 (+5.6 %) | 384 (+5.4 %) |
+| 2 | 196.7 | 196.2 (−0.2 %) | 194.0 (−1.4 %) | 590 | 591 (+0.1 %) | 627 (+6.2 %) |
+| 4 | 389.2 | 388.9 (−0.1 %) | 384.6 (−1.2 %) | 992 | 973 (−1.9 %) | 992 (0.0 %) |
+| 8 | 770.6 | 772.0 (+0.2 %) | 766.2 (−0.6 %) | 1,558 | 1,532 (−1.7 %) | 1,359 (−12.8 %) |
 
-With three terms in the MLP and two in the attention projections plain replies are 3.2 % slower than with the release's 4 bits, so the attention's third term costs
-2 %. (The 16-bit class' reply figures are from a run before the last kernel change, which left the other two settings' within 0.3 % plain.)
+Drafted replies differ in text between the settings (16, 8, 6 and 4 texts), so their tok/s also depends on how much of each text the drafter guesses, and
+the drafter sizes its trees by the rounds' measured time. At eight requests a round has well over 64 columns, where a third term costs the matrix products
+most. Replies under `--a8-activations` run the default's kernels.
+
+**Where a reply's time went.** Before that day's change to the encoder, `--a16-activations` cost plain replies 6.5 % (92.9 tok/s) and the default 0.4 to 0.9 %. In a trace
+of plain rounds the sixteen-bit class took 505 µs longer than two terms; the largest part, 362 µs, was not in the matrix products but in the residual step,
+which encodes each column's next input on one SM, 103 times a round: 10.5 µs with three terms against 7.0 with two. A thread held one or two groups of
+16 values and divided them one at a time, each division with a branch of its own. The encoder now takes its groups side by side with a branch-free
+quotient (`nvfp4_scaled_quotient`), whose 4-bit codes equal the division's for every FP32 value up to 4,096 over every scale (`infernix_nvfp4_group_scale_test`).
+Alone, the step takes 8.3 to 9.0 µs with three terms instead of 12.1 to 14.1, and 7.6 to 8.9 with two instead of 8.5 to 9.2 (1 to 128 columns; 6.7 to 7.6
+without any encoding). Every token stayed the same; `--a16-activations` gained 5.4 to 6.3 % plain and 4.1 to 6.7 % drafted.
+
+**BF16 activations in replies, not built.** The matrices on the request-invariant BF16 kernels (eight K slices, the gate and up projection's extended to paired rows for
+the measurement), µs at 1, 8, 16, 32 and 64 columns, the best of up to twelve tiles, against three terms:
+
+| | BF16 | Three terms |
+|---|---|---|
+| Gate and up | 93, 97, 105, 181, 230 | 95, 95, 96, 100, 123 |
+| Down | 51, 51, 54, 111, 153 | 52, 53, 53, 55, 79 |
+| QKV and gate | 25, 25, 27, 42, 54 | 25, 25, 24, 25, 31 |
+| Attention output | 14, 14, 15, 23, 33 | 13, 13, 11, 15, 19 |
+
+Up to eight columns they are level, so BF16 could save at most the encoding, under 2 % of a plain round. A drafted round of one request has about 35 columns, where BF16
+would nearly double the products' time, and one start has to keep to one arithmetic for drafted and plain replies to agree.
 
 **Where a prompt's time goes.** A call of 2,048 tokens, median µs of a kernel with one, two and three terms: gate and up projection 970, 1,917, 2,687; down
 projection 489, 877, 1,218; QKV 394, 411, 570 (two terms by default); attention output 161, 175, 248. A further term runs at 84 to 95 % of the
