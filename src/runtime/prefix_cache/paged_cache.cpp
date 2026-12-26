@@ -507,7 +507,7 @@ void PrefixCache::poll() {
                 const pc::SnapshotRef start = c.capture.kind == pc::SnapshotKind::Endpoint
                                                   ? index_->kept_source(*c.capture.supersedes)
                                                   : pc::SnapshotRef{};
-                if (index_->supersede(*c.capture.supersedes)) { result.superseded = c.capture.supersedes; }
+                if (index_->supersede(*c.capture.supersedes, c.capture.continuation)) { result.superseded = c.capture.supersedes; }
                 if (start.valid()) { index_->keep_behind(result.snapshot, start); }
             }
         }
@@ -632,13 +632,19 @@ void PrefixCache::forget_capture(std::uint64_t id) noexcept {
 
 void PrefixCache::open_restore(cudaStream_t producer) {
     if (restore_.open) { throw std::logic_error("paged prefix cache: a restore is already open"); }
-    restore_          = RestoreBatch{};
-    restore_.open     = true;
-    restore_.ticket   = RestoreTicket{next_ticket_++};
     cudaEvent_t start = take_event();
-    CUDA_CHECK(cudaEventRecord(start, producer));
-    CUDA_CHECK(cudaStreamWaitEvent(restore_stream_, start, 0));
+    try {
+        CUDA_CHECK(cudaEventRecord(start, producer));
+        CUDA_CHECK(cudaStreamWaitEvent(restore_stream_, start, 0));
+    } catch (...) {
+        recycle(start);
+        throw;
+    }
     recycle(start);
+    // Open only now: a caller ends the restore it opened, and none was when a call above failed (IC-D274).
+    restore_        = RestoreBatch{};
+    restore_.open   = true;
+    restore_.ticket = RestoreTicket{next_ticket_++};
 }
 
 void PrefixCache::restore_block(pc::NodeRef node, DeviceKVPageLease&& destination) {
@@ -910,7 +916,10 @@ void PrefixCache::release_device_block(std::uint32_t device_id) noexcept {
     // A published block was its lane's partial page when a tap captured it, and the tap may still be copying it.
     try {
         order_page_reuse(std::span<const DeviceKVPageLease>(&*blocks_[device_id], 1));
-    } catch (...) {}
+    } catch (...) { // the streams could not be ordered: the host waits for the copies, or the page's next owner writes into them
+        (void)cudaDeviceSynchronize();
+        (void)cudaGetLastError();
+    }
     blocks_[device_id].reset(); // the lease returns its page to the pool
     free_blocks_.push_back(device_id);
 }

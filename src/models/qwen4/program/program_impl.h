@@ -654,6 +654,12 @@ public:
         // (vision_seconds_of) without waiting, and waited for when the request ends or pauses
         // (settled_vision_seconds).
         std::optional<VisionEncodeTimes> vision_timer;
+        // The tower runs from the request's admission on, and its first prompt unit waits for what is left of it then.
+        struct TowerWait {
+            std::optional<Clock::time_point> started; // until that unit begins
+            std::optional<double> ahead;              // the seconds the tower had by then
+        };
+        TowerWait tower_wait;
         ops::SamplingConfig sampling;
         // /v1/decide: the tokens the prompt's readout names, the constraint, the draws of the pending
         // round's tokens (one per licensed token) and the committed trace they move into.
@@ -1183,7 +1189,7 @@ public:
     // failed round's state is unknown), the cache's transfers in flight land, and a cache the
     // failure may have published into is emptied. False when that fails (the device itself failed;
     // the Engine then fails everything).
-    bool recover_after_failure() noexcept;
+    bool recover_after_failure(runtime::RecoveryCause cause) noexcept;
 
     void release_all() noexcept;
 
@@ -1296,14 +1302,19 @@ public:
         abandon_commit_gate();
         settle_round();
     }
-    // The same for an entry point that may not throw: an update that fails is dropped, as a failed round's is.
-    void settle_deferred_or_drop() noexcept {
+    // The same for an entry point that may not throw: an update that fails is dropped, as a failed round's is. A shortage of
+    // GPU memory is returned, for the caller to hand to the Engine.
+    [[nodiscard]] std::exception_ptr settle_deferred_or_drop() noexcept {
         abandon_commit_gate();
         try {
             settle_round();
+        } catch (const DeviceMemoryExhausted&) {
+            deferred_.pending = false;
+            return std::current_exception();
         } catch (...) {
             deferred_.pending = false;
         }
+        return {};
     }
 
     // A call between two decode rounds that is no part of their cycle: a prefill chunk or group, an admission or its
@@ -1328,7 +1339,10 @@ public:
     void set_maintenance_waker(std::function<void()> waker) {
         if (ram_) { ram_->set_waker(waker); }
         if (frames_) { frames_->set_waker(waker); }
-        if (prefix_ && prefix_->ssd() != nullptr) { prefix_->ssd()->set_waker(waker); }
+        if (prefix_ && prefix_->ssd() != nullptr) {
+            prefix_->ssd()->set_waker(waker);
+            prefix_->ssd()->set_report([this](DiagnosticLevel level, const std::string& line) { diagnostic(line, level); });
+        }
         waker_ = std::move(waker);
     }
     // The SSD tier's transfers land while the Engine is idle: applied, and its write-back continued.
@@ -1608,6 +1622,9 @@ private:
     void report_ngram(const Lane& lane) noexcept;
 
     std::uint32_t* gate_ready() const { return static_cast<std::uint32_t*>(gate_host_.data()); }
+    // The ready word of a prompt call's rows (run_rows_behind), apart from the rounds': with resident experts such a call may
+    // still wait on the device when the next decode round publishes its own word, and the gate waits for equality.
+    std::uint32_t* prompt_gate_ready() const { return gate_ready() + 16; }
 
     // The n-gram gate of a decode or verification graph: the pinned rows behind the round's word.
     execution::NgramRowGate row_gate() const {
@@ -1638,6 +1655,14 @@ private:
             publish_pinned_word(owner->gate_ready(), word);
         }
     };
+
+    // Whether anyone reads a Debug line: a report that asks the device for its figures is not made otherwise.
+    [[nodiscard]] bool shows_debug() const noexcept {
+        const auto& observer = options_.diagnostics;
+        try {
+            return observer.callback && (!observer.enabled || observer.enabled(DiagnosticLevel::Debug));
+        } catch (...) { return true; }
+    }
 
     // A diagnostic (Info unless stated) for the Engine's observer, or stderr without one.
     void diagnostic(const std::string& text, DiagnosticLevel level = DiagnosticLevel::Info) const noexcept {
@@ -1717,12 +1742,26 @@ private:
     GenerationTimings final_timings(const Lane& lane) const {
         GenerationTimings out = timings(lane);
         out.vision_seconds    = settled_vision_seconds(lane);
+        out.prefill_seconds   = prompt_seconds(lane, out.vision_seconds);
         return out;
+    }
+
+    static void begin_prompt_unit(Lane& lane) {
+        if (!lane.tower_wait.started) { return; }
+        lane.tower_wait.ahead = static_cast<double>(elapsed_ns(*lane.tower_wait.started)) * 1e-9;
+        lane.tower_wait.started.reset();
+    }
+    // The prompt units' time without the part of the tower's `vision_seconds` that the first of them waited for: it counted as image
+    // time and as prompt time (IC-D239). Where other requests' rounds waited for the tower, it was in no prompt unit.
+    static double prompt_seconds(const Lane& lane, double vision_seconds) {
+        const double units  = static_cast<double>(lane.prefill_ns) * 1e-9;
+        const double waited = lane.tower_wait.ahead ? std::max(0.0, vision_seconds - *lane.tower_wait.ahead) : 0.0;
+        return std::max(0.0, units - waited);
     }
 
     GenerationTimings timings(const Lane& lane) const {
         GenerationTimings out;
-        out.prefill_seconds      = static_cast<double>(lane.prefill_ns) * 1e-9;
+        out.prefill_seconds      = prompt_seconds(lane, vision_seconds_of(lane));
         out.decode_seconds       = static_cast<double>(lane.decode_ns) * 1e-9;
         out.decode_share_seconds = static_cast<double>(lane.decode_share_ns) * 1e-9;
         out.vision_seconds       = vision_seconds_of(lane);
@@ -3403,6 +3442,28 @@ private:
     // the prompt (or a root start) with its lane's byte on, and it prefills its prompt again from there. Returns the
     // prompt positions the Engine was told of that the cut pass starts below (PrefillProgress::rewound_prompt_tokens).
     std::uint32_t ablation_restart(Lane& lane, std::uint32_t index);
+    // The device waits of the running unit (advance_prefill, a group's or a decode round's start clears them), for timing_since.
+    std::uint64_t wait_ns_ = 0;
+    void wait_device() {
+        const auto began = Clock::now();
+        device_.synchronize();
+        wait_ns_ += elapsed_ns(began);
+    }
+    void wait_event(CudaCompletionEvent& event) {
+        const auto began = Clock::now();
+        event.synchronize();
+        wait_ns_ += elapsed_ns(began);
+    }
+    // The unit's time since `start`: the waits it made for the device, and the rest as host time. All of it counted as host time until
+    // 2026-12-25, so the console said the host was busy while the GPU was (IC-D212).
+    [[nodiscard]] runtime::ExecutionTiming timing_since(Clock::time_point start) {
+        runtime::ExecutionTiming timing;
+        const std::uint64_t total = elapsed_ns(start);
+        timing.device_wait_ns     = std::min(std::exchange(wait_ns_, 0), total);
+        timing.submit_host_ns     = total - timing.device_wait_ns;
+        return timing;
+    }
+
     // The progress of the prompt unit whose probe cut the request: no position the Engine counts, those it was told of
     // that the cut pass starts below taken back (ablation_restart), and the time the unit took.
     PrefillProgress ablation_restarted(Lane& lane, std::uint32_t index, Clock::time_point start) {
@@ -3411,8 +3472,8 @@ private:
         out.rewound_prompt_tokens = ablation_restart(lane, index);
         out.capacity_released     = leases_returnable();
         out.snapshot_published    = prefix_publications_observed();
-        out.timing.submit_host_ns = elapsed_ns(start);
-        lane.prefill_ns += out.timing.submit_host_ns;
+        out.timing = timing_since(start);
+        lane.prefill_ns += out.timing.elapsed_ns();
         return out;
     }
     // A prompt unit over [begin, begin + width) of a cut pass: its positions below the prompt frontier the request was
@@ -3671,7 +3732,7 @@ private:
     // enqueued, never a bit.
     static constexpr std::uint32_t kWalkStepTokensBesideDecode = 4096;
     [[nodiscard]] std::uint32_t walk_step_layers(std::uint32_t index) const noexcept;
-    static constexpr std::uint32_t kWalkMaxTokens = 65536;
+    static constexpr std::uint32_t kWalkMaxTokens = 65536; // EngineCore::kLargestPrefillUnit is no smaller
     // A walk's MoE calls take up to this many columns (several chunks'): at 16,384 tokens the
     // experts run 33-50 % more effective TOPS than at 4,096, and at 32,768 a further 7-14 %
     // (infernix_offloaded_moe_ggml_test --bench; IQ3_S prefill +1.4 % at 32K tokens and +2.5 % at
@@ -4412,7 +4473,7 @@ private:
     std::array<std::vector<std::int32_t>, kMaximumConcurrency> drafts_;
     // The n-gram gate of verification rounds (design §12.3): the pinned ready word, its last
     // published value (strictly increasing, never 0) and per-lane device wait statistics.
-    PinnedHostBuffer gate_host_{64};
+    PinnedHostBuffer gate_host_{128}; // the rounds' word, and in the second cache line a prompt call's (prompt_gate_ready)
     std::uint32_t gate_sequence_ = 0;
     DeviceBuffer gate_stats_;
     // A prompt call's rows read behind the gate without the expert stream (run_rows_behind), and the event recorded

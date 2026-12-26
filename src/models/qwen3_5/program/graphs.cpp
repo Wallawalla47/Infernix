@@ -113,6 +113,7 @@ DecodeGraphExecutable& DecodeGraphFamily::install(DecodeGraphProfile& profile) {
     if (it == topologies.end()) { throw std::logic_error("CUDA Graph topology is unavailable"); }
     const auto index = static_cast<std::size_t>(&profile - profiles.data());
     if (it->installed_profile != index) {
+        it->installed_profile = std::numeric_limits<std::size_t>::max(); // a refused update leaves the executable undefined
         it->executable.update(profile.definition);
         it->installed_profile = index;
     }
@@ -600,6 +601,7 @@ void ProgramImpl::prepare_graphs() {
                                                     dflash_draft_handoff->ready};
                 state.host_confidence        = dflash_draft_handoff->confidence();
                 state.ngram                  = ngram;
+                state.drafter_always         = execution_schedule.fixed_speculation;
                 state.neural_proposal_drafts = split ? neural_draft_window : proposal_of(batch);
                 state.tree                   = tree;
                 state.tree_paths             = draft_tree_paths;

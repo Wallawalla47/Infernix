@@ -171,7 +171,8 @@ private:
     bool strict_;
 };
 
-GeneratedToolCall parse_atem(std::string_view recipient, std::string_view input, const ToolDeclarations& tools) {
+// `ended`: the model ended the message itself, so a call may lack closing tags; one the output's limit cut may lack parameters.
+GeneratedToolCall parse_atem(std::string_view recipient, std::string_view input, const ToolDeclarations& tools, bool ended) {
     if (!tools.schemas.contains(std::string(recipient)) && !tools.allow_undeclared) { malformed("undeclared tool"); }
     if (!whole_utf8(input)) { malformed("a call that is not UTF-8"); } // JSON cannot carry it: published as text, with U+FFFD
     const Schema schema(tools, std::string(recipient));
@@ -183,6 +184,7 @@ GeneratedToolCall parse_atem(std::string_view recipient, std::string_view input,
     if (name != recipient || !consume(body, ">")) { malformed("ATEM name does not match recipient"); }
     body = trim(body);
     Arguments args;
+    std::string_view after; // the last parameter
     while (consume(body, "<atem:parameter name=\"")) {
         auto key = read_attribute(body);
         if (!consume(body, ">") || args.contains(key)) { malformed("invalid or repeated ATEM parameter"); }
@@ -192,8 +194,10 @@ GeneratedToolCall parse_atem(std::string_view recipient, std::string_view input,
         if (end == body.npos) { malformed("unterminated ATEM parameter"); }
         args.add(key, schema.value(key, body.substr(0, end)));
         body.remove_prefix(end + kParameterCloser.size());
-        body = trim(body);
+        after = body;
+        body  = trim(body);
     }
+    if (ended && after.data() != nullptr && kCallClosing.starts_with(after)) { return {std::move(name), args.json()}; }
     if (!consume(body, kInvokeCloser)) { malformed("unterminated ATEM invocation"); }
     body = trim(body);
     if (!consume(body, kCallsCloser) || !trim(body).empty()) { malformed("invalid ATEM closing wrapper"); }
@@ -335,9 +339,9 @@ Body recover_body(std::string_view recipient, std::string_view body, const ToolD
 
 } // namespace
 
-ToolCallRead read_tool_call(std::string_view recipient, std::string_view body, const ToolDeclarations& tools) {
+ToolCallRead read_tool_call(std::string_view recipient, std::string_view body, const ToolDeclarations& tools, bool ended) {
     try {
-        return {.calls = {parse_atem(recipient, body, tools)}};
+        return {.calls = {parse_atem(recipient, body, tools, ended)}};
     } catch (const std::invalid_argument&) { return {.reason = Reason::MalformedStructure}; }
 }
 
@@ -349,7 +353,7 @@ ToolCallRead recover_tool_calls(std::string_view addressed, std::string_view bod
         body.remove_suffix(pending.size());
     }
     if (tools.allow_undeclared || tools.schemas.contains(std::string(recipient))) {
-        if (auto strict = read_tool_call(recipient, body, tools); !strict.calls.empty()) {
+        if (auto strict = read_tool_call(recipient, body, tools, !cut); !strict.calls.empty()) {
             strict.recovered = recipient != addressed;
             return strict;
         }

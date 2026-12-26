@@ -29,6 +29,8 @@
 #include "ops/offloaded_sparse_moe/cpu/fetch_channel.h"
 #include "ops/offloaded_sparse_moe/csf_record.h"
 
+#include "expert_cache_shortage.h"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -339,6 +341,36 @@ void test_abandoned_walk(const ExpertStore& store) {
         residency.before_round(stream);
         check(tier.round_open(), "abandoned: the next round opens as usual");
         tier.end_round();
+        cudaStreamSynchronize(stream);
+    }
+    cudaStreamDestroy(stream);
+}
+
+// GPU memory shortages inside the residency's operations (expert_cache_shortage.h), its records in RAM slots and on the SSD.
+void test_shortages(const ExpertStore& store) {
+    namespace offload = infernix::runtime::expert_offload;
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) { throw std::runtime_error("shortages: stream"); }
+    {
+        auto o     = options();
+        o.allocate = [](std::size_t bytes) -> void* {
+            void* p = nullptr;
+            return cudaHostAlloc(&p, bytes, cudaHostAllocDefault) == cudaSuccess ? p : nullptr;
+        };
+        o.release = [](void* p) { cudaFreeHost(p); };
+        HostExpertTier tier(store, o);
+        std::vector<std::uint32_t> ranked(kKeys - 1); // the last key's record cannot be read
+        for (std::uint32_t k = 0; k < ranked.size(); ++k) { ranked[k] = k; }
+        (void)tier.prefill(ranked);
+        const offload::ExpertLayout layout{.layers = kLayers, .experts = kExperts, .top_k = 4};
+        offload::ExpertResidency residency(layout, std::vector<const std::uint8_t*>(kLayers, nullptr), kRecord, 2, 0);
+        residency.attach_tier(&tier);
+        auto vram = infernix::open_vram_budget_source(0);
+        (void)residency.resize(40, stream, *vram);
+        const auto calls = infernix::test::expert_shortage::sweep(
+            {.cache = residency, .tier = &tier, .stream = stream, .vram = *vram, .layers = kLayers, .experts = kExperts, .top_k = 4,
+             .frames = residency.frames(), .fewer = 24, .record = kRecord, .matches = matches});
+        check(calls > 40, "shortages: " + std::to_string(calls) + " calls of the residency over an SSD tier, rebuilt after each");
         cudaStreamSynchronize(stream);
     }
     cudaStreamDestroy(stream);
@@ -2542,6 +2574,7 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string_view(argv[1]) == "--fetch") {
             test_loan_record_table(store);
             test_abandoned_walk(store);
+            test_shortages(store);
             test_fetch(store);
             test_fetch_stall_report(store);
             test_fetch_cancel_report(store);

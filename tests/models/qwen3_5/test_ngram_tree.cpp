@@ -4,11 +4,16 @@
 // deterministic children whose parents' laws hold every child). CPU only.
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/ngram_tree.h"
+#include "infernix/ops/sampling.h"
 
+#include <cstdint>
 #include <iostream>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 using infernix::runtime::speculative::build_ngram_tree;
@@ -80,6 +85,47 @@ infernix::runtime::speculative::NgramMatch candidate(std::vector<int> tokens, st
 
 } // namespace
 
+// IC-D175: a round reads the uniform of every column of its tree, failed ones too (the transport rule), and ends at some depth A;
+// the next round starts at A + 1. No number it reads, by the same rule or by the walk of a drafter's tree, may be one of the
+// first round's. The keys are the kernels' (ops/kernel/speculative_round.cuh): (position, purpose, index).
+void check_round_keys(const std::vector<NgramTree>& trees) {
+    namespace ops = infernix::ops;
+    using Key     = std::tuple<std::uint64_t, int, std::uint32_t>;
+    std::size_t met = 0;
+    for (const NgramTree& first : trees) {
+        std::set<Key> read;
+        std::set<std::pair<std::uint64_t, std::uint32_t>> by_column; // position and column alone, the index until 2026-12-25
+        int deepest = 0;
+        for (std::uint32_t v = 1; v < first.columns; ++v) {
+            const int depth = first.row.depth[v];
+            deepest         = std::max(deepest, depth);
+            read.emplace(static_cast<std::uint64_t>(depth) + 1U, ops::kSamplePurposeSpeculativeTransport,
+                         ops::speculative_transport_index(static_cast<std::int32_t>(v), depth));
+            by_column.emplace(static_cast<std::uint64_t>(depth) + 1U, v);
+        }
+        require(read.size() + 1U == first.columns, "two columns of one tree share a uniform");
+        for (int accepted = 0; accepted <= deepest; ++accepted) {
+            const auto start = static_cast<std::uint64_t>(accepted) + 1U; // the next round's committed length, from the first's
+            for (const NgramTree& next : trees) {
+                for (std::uint32_t v = 1; v < next.columns; ++v) {
+                    const int depth = next.row.depth[v];
+                    require(!read.contains({start + static_cast<std::uint64_t>(depth) + 1U, ops::kSamplePurposeSpeculativeTransport,
+                                            ops::speculative_transport_index(static_cast<std::int32_t>(v), depth)}),
+                            "a later n-gram tree reads a uniform that an earlier one has read");
+                    met += by_column.contains({start + static_cast<std::uint64_t>(depth) + 1U, v}) ? 1U : 0U;
+                }
+                // A walk's child j at depth d reads (start + d, SpeculativeAccept, j).
+                for (std::uint64_t d = 1; d < 32; ++d) {
+                    for (std::uint32_t j = 0; j < 16; ++j) {
+                        require(!read.contains({start + d, ops::kSamplePurposeSpeculativeAccept, j}), "a drafter's tree reads a uniform an n-gram tree has read");
+                    }
+                }
+            }
+        }
+    }
+    require(met != 0, "these trees would not have shown a repeated uniform");
+}
+
 int main() {
     try {
         constexpr std::int32_t kDomain = 1000;
@@ -99,6 +145,10 @@ int main() {
                                                 candidate({1, 2, 3, 40, 50, 60, 70, 80}, 25),
                                                 candidate({10, 20, 30}, 12)};
             const infernix::runtime::speculative::NgramTree tree = infernix::runtime::speculative::build_ngram_tree(three, limits, kDomain);
+            // The next round's branch leaves at the anchor: its column 8 is at depth 1, where this tree's is at depth 4.
+            const std::vector<infernix::runtime::speculative::NgramMatch> next{candidate({1, 2, 3, 4, 5, 6, 7, 8}, 30),
+                                                                             candidate({10, 20, 30, 40, 50, 60, 70, 80}, 25)};
+            check_round_keys({tree, infernix::runtime::speculative::build_ngram_tree(next, limits, kDomain)});
             check_layout(tree, three, limits);
             require(tree.columns == 1 + 7 + 4 + 3 && tree.row.paths == 3, "main 7, a 4-column branch and a 3-column one");
             require(tree.row.parent[8] == 3 && tree.drafts[7] == 40, "the second branch hangs off draft 3");

@@ -301,7 +301,8 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
     with section("The listen address"):
         # --port overrides the saved port (1234), and the web UI quotes the address actually in use.
         listen = call(port, "GET", "/launcher/api/state")[1].get("listen", {})
-        check("the state names the address in use", listen == {"host": "127.0.0.1", "port": port}, str(listen))
+        check("the state names the address in use", listen == {"host": "127.0.0.1", "port": port, "address_missing": False},
+              str(listen))
 
     with section("The folder and file picker"):
         # Browse beside a path box: POST fs lists folders, with files the files after them, and a file's path (one

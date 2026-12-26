@@ -207,6 +207,25 @@ void close_does_not_fit(const std::shared_ptr<const infernix::text::Tokenizer>& 
           "exactly enough room schedules the forced control");
 }
 
+// A call that only repeats itself ends as at the output's limit.
+void repeated_call_text(const std::shared_ptr<const infernix::text::Tokenizer>& tokenizer) {
+    std::vector<TokenId> ids{kMessage, kToolJson};
+    ids.insert(ids.end(), 20000, kHello);
+    ink::OutputSession session(settings(tokenizer, false, true));
+    std::size_t used = 0;
+    while (used < ids.size()) {
+        const auto step = session.preview_model(std::span(ids).subspan(used, std::min<std::size_t>(5, ids.size() - used)), 1U << 20, FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        used += step.accepted_tokens;
+        if (step.finished()) {
+            check(step.finish_reason == FinishReason::OutputLimit, "a repeated call's finish reason");
+            break;
+        }
+    }
+    check(used < 2560 && !session.has_tool_calls() && session.tool_call_parse_diagnostics().repeated_call_text,
+          "a call that repeats itself: " + std::to_string(used));
+}
+
 } // namespace
 
 int main() {
@@ -215,6 +234,7 @@ int main() {
         stop_across_blocks(tokenizer);
         thinking_cap_width(tokenizer);
         close_does_not_fit(tokenizer);
+        repeated_call_text(tokenizer);
     } catch (const std::exception& error) {
         std::cerr << "exception: " << error.what() << '\n';
         return 1;

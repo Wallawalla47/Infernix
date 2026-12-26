@@ -95,14 +95,15 @@ void fill_load_stats(LoadSummary& summary, const artifact::MaterializationStats&
 // encoded payload bytes of every distinct weight parent, routed experts included whether they are resident, pinned or
 // streamed from the SSD tier, so the totals describe the model and not the residency a start chose (RX-1118). Several
 // weights can share a parent (tied embeddings, packed projections): each is counted once. `weights_id` is the format
-// covering the most elements. A DFlash2 companion artifact's weights (named "dflash2/", present only when a companion
-// is loaded) are a separate artifact and are left out.
+// covering the most elements. A companion artifact's weights (a DFlash2 or DSpine drafter's, named "dflash2/" or "dspine/",
+// present only when a companion is loaded) are a separate artifact and are left out.
 template <class Bound>
 void add_weight_totals(ModelMetadata& metadata, std::span<const Bound> weights, bool companion_loaded) {
     std::set<const WeightParent*> counted;
     std::map<std::string, std::uint64_t> elements_by_format;
     for (const Bound& weight : weights) {
-        if (companion_loaded && std::string_view(weight.name).starts_with("dflash2/")) { continue; }
+        const std::string_view name = weight.name;
+        if (companion_loaded && (name.starts_with("dflash2/") || name.starts_with("dspine/"))) { continue; }
         for (const auto& part : weight.view.parts) {
             if (part.parent == nullptr || !counted.insert(part.parent).second) { continue; }
             metadata.parameters += part.parent->geometry.elements;

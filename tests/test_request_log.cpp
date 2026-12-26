@@ -6,6 +6,8 @@
 #include <spdlog/logger.h>
 #include <spdlog/sinks/ostream_sink.h>
 
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -20,6 +22,13 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <process.h>
 #else
 #include <unistd.h>
@@ -1003,6 +1012,7 @@ int main() {
         .required_arguments_missing = 1,
         .notation_calls             = 1,
         .fallback_reason            = infernix::ToolCallParseFallbackReason::None,
+        .repeated_call_text         = true,
         .tolerant_recovered         = true,
     };
     const Json normalized_tool_done =
@@ -1019,6 +1029,7 @@ int main() {
             normalized_tool_done.at("result").at("tool_call_parse").at("arguments_unwrapped") == 1 &&
             normalized_tool_done.at("result").at("tool_call_parse").at("required_arguments_missing") == 1 &&
             normalized_tool_done.at("result").at("tool_call_parse").at("notation_calls") == 1 &&
+            normalized_tool_done.at("result").at("tool_call_parse").at("repeated_call_text") == true &&
             normalized_tool_done.at("result").at("tool_call_parse").at("fallback_reason") ==
                 "none" &&
             normalized_tool_done.at("result").at("tool_call_parse").at("tolerant_recovered") ==
@@ -1537,6 +1548,30 @@ int main() {
     failures += check(std::filesystem::exists(rotated(1)) && !read_records(rotated(1)).empty() &&
                           !read_records(rotation_log).empty(),
                       "a failed rotation removed the retained file");
+
+    // A write that fails (a full disk; here another program's lock on the file) does not end the log: the file is opened again after
+    // five seconds, and the console says how many records are missing (IC-D200).
+    reset_rotation_dir();
+    {
+        std::ostringstream said;
+        const auto logger = std::make_shared<spdlog::logger>("request-log", std::make_shared<spdlog::sinks::ostream_sink_mt>(said));
+        JsonlRequestLog log(rotation_log.string(), {}, logger);
+        write_request(log, 1);
+        const HANDLE holder = CreateFileW(rotation_log.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        OVERLAPPED range{};
+        failures += check(holder != INVALID_HANDLE_VALUE && LockFileEx(holder, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, 0, &range) != 0,
+                          "the test could not lock the request log");
+        write_request(log, 2);
+        CloseHandle(holder);
+        write_request(log, 3); // within the five seconds: lost as well
+        std::this_thread::sleep_for(std::chrono::milliseconds(5200));
+        write_request(log, 4);
+        const std::string console = said.str();
+        failures += check(read_records(rotation_log).size() == 2, "the request log stays silent after one failed write");
+        failures += check(console.find("request log stopped") != std::string::npos && console.find("request log written again") != std::string::npos,
+                          "the request log's failure or its return is not said");
+    }
 
     // A retained file that cannot be moved (held open without delete sharing) fails the rotation without discarding
     // any retained file: the shift into a held file's place or out of it must not delete the newest history

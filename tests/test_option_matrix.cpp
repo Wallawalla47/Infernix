@@ -664,6 +664,33 @@ int main() {
             return 1;
         }
     }
+    {
+        // An option that a Qwen model takes and does not use is said, and does not change what its saved cache is matched by (IC-D265).
+        const auto normalized = [](bool given, std::vector<std::string>& said) {
+            EngineOptions options;
+            options.artifact_path   = "model.infernix";
+            options.max_context     = 4096;
+            options.kv_capacity     = KvCapacityPolicy::explicit_capacity(4096);
+            options.kv_cache        = KvCacheStorage::Int8Group64;
+            options.speculative.backend_auto = false;
+            if (given) { options.original_int8_prefill_kernel = true; }
+            options.diagnostic_observer.callback = [&said](const Diagnostic& diagnostic) {
+                if (diagnostic.level == DiagnosticLevel::Warning) { said.push_back(std::string(diagnostic.message)); }
+            };
+            return runtime::normalize_engine_options(std::move(options), models::Architecture::Qwen4, true, {});
+        };
+        std::vector<std::string> plain, warned;
+        const EngineOptions without = normalized(false, plain), with = normalized(true, warned);
+        const cudaDeviceProp device{};
+        const auto names = [](const std::vector<std::string>& lines) {
+            return std::any_of(lines.begin(), lines.end(), [](const std::string& line) { return line.find("--use-original-int8-prefill-kernel") != std::string::npos; });
+        };
+        if (names(plain) || !names(warned) ||
+            runtime::hybrid_cache_fingerprint(without, "s", device) != runtime::hybrid_cache_fingerprint(with, "s", device)) {
+            std::cerr << "FAIL: an option without effect is not said, or changes the saved cache's fingerprint\n";
+            return 1;
+        }
+    }
     const std::filesystem::path golden =
         std::filesystem::path(INFERNIX_SOURCE_DIR) / "tests" / "fixtures" / "option_matrix.golden.txt";
     const std::string now = matrix();

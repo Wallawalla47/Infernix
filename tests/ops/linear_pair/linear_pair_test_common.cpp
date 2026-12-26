@@ -3,6 +3,7 @@
 
 #include "infernix/ops/linear_pair.h"
 #include "infernix/ops/weight_input.h"
+#include "ops/hashed_inputs.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -30,11 +31,13 @@ constexpr std::int32_t kDFlashFirstRow   = 4096;
 constexpr std::int32_t kDFlashSecondRow  = 5120;
 
 // Both observable projections use the same A16 arithmetic profile. T and the selected pair
-// launcher never select another correctness criterion.
+// launcher never select another correctness criterion. The gross limit is the one of the same arithmetic's ops::linear
+// (linear_test_common.cpp): the BF16 output alone rounds by up to 2^-8 of a value just above a power of two, and weights rounded
+// to BF16 add to it.
 constexpr ReductionCriterion kLinearPairA16Tolerance{
     2.9e-3,
-    4.0e-3,
-    3.8e-3,
+    1.0 / 256.0,
+    2.0 / 256.0,
 };
 
 struct PairFixture {
@@ -128,20 +131,8 @@ std::vector<std::int32_t> physical_rows(std::span<const std::int32_t> logical_ro
 }
 
 std::vector<std::uint16_t> make_activation(std::int32_t k, std::int32_t t, std::uint32_t seed) {
-    std::vector<std::uint16_t> result(checked_elements(k, t, "activation"));
-    for (std::int32_t token = 0; token < t; ++token) {
-        for (std::int32_t column = 0; column < k; ++column) {
-            const std::uint64_t token_block = static_cast<std::uint64_t>(token / 256);
-            const std::uint64_t coordinate =
-                static_cast<std::uint64_t>(column) * 17U + static_cast<std::uint64_t>(token) * 31U +
-                static_cast<std::uint64_t>(seed) * 13U +
-                token_block * (static_cast<std::uint64_t>(column / 256) * 13U + 47U);
-            const int raw = static_cast<int>(coordinate & 0xffU);
-            result[static_cast<std::size_t>(token) * k + column] =
-                test::f32_to_bf16(static_cast<float>(raw - 128) * (1.0F / 256.0F));
-        }
-    }
-    return result;
+    static_cast<void>(checked_elements(k, t, "activation"));
+    return test::hashed_inputs::activation_bits(k, t, seed);
 }
 
 std::vector<double> linear_pair_oracle(std::span<const float> weight, std::int32_t k,
@@ -240,7 +231,7 @@ int run_q8_a16_shape(std::string_view label, const ShapeCase& shape) {
     if (tokens.empty()) { throw std::invalid_argument("linear_pair test: no token cases"); }
     const std::int32_t maximum_t = tokens.back();
 
-    const std::vector<std::int32_t> oracle_rows = sampled_indices(kOutputRows);
+    const std::vector<std::int32_t> oracle_rows = test::hashed_inputs::spread_rows(kOutputRows);
     PairFixture fixture                         = make_pair_fixture(shape.k, shape.seed);
     const quantized_weight::PackedWeight& second_storage =
         fixture.shared_payload ? fixture.first_storage : fixture.second_storage;

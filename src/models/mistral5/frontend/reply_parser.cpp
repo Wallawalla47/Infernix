@@ -201,6 +201,9 @@ void ReplyParser::close_call(ReplyText& out) {
         }
     }
     if (recovered) { diagnostics_.tolerant_recovered = true; }
+    if (const auto needs = rules_->required.find(name); needs != rules_->required.end() && omits_required(arguments, needs->second)) {
+        ++diagnostics_.required_arguments_missing; // published as it is
+    }
     calls_.push_back(GeneratedToolCall{.name = name, .arguments_json = std::move(arguments)});
     ++diagnostics_.structured_call_count;
 }

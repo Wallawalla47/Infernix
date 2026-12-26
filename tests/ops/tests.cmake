@@ -166,6 +166,10 @@ infernix_add_family_op_test(infernix_fp8_row_f32_test FAMILY projection
 infernix_add_test(infernix_linear_route_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear/test_linear_route.cpp"
   LIBRARIES infernix_ops)
+# The dense tests' own data: packed weights without equal rows, hashed inputs with gains, row samples (host-only).
+infernix_add_test(infernix_op_fixtures_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fixtures.cpp"
+  LIBRARIES infernix_ops)
 
 # Low-rank terms on a mixture's routed experts: the Ops at every family's expert shape against the reference sequence and an FP64 oracle.
 infernix_add_family_op_test(infernix_expert_lora_test FAMILY projection
@@ -175,10 +179,16 @@ infernix_add_family_op_test(infernix_expert_lora_test FAMILY projection
 infernix_add_family_op_test(infernix_expert_lora_cpu_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_lora_cpu.cpp"
   LIBRARIES infernix_offloaded_moe_cpu)
-# And through moe_experts: every bank kind and route, wherever an expert lies, against the CPU engine.
-infernix_add_family_op_test(infernix_offloaded_moe_lora_test FAMILY offloaded_moe
+# And through moe_experts: every bank kind and route, wherever an expert lies, against the CPU engine. In four parts, each with
+# every fourth bank of the test's own list: in one, the oracle's CPU time came close to the limit beside other tests.
+infernix_add_family_op_test(infernix_offloaded_moe_lora_test FAMILY offloaded_moe NO_TEST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_lora.cu"
   LIBRARIES infernix_ops)
+foreach(part RANGE 3)
+  add_test(NAME infernix_offloaded_moe_lora_${part}_test COMMAND ${infernix_offloaded_moe_lora_test_COMMAND} part ${part} 4)
+  set_property(TEST infernix_offloaded_moe_lora_${part}_test APPEND PROPERTY LABELS gpu)
+  set_tests_properties(infernix_offloaded_moe_lora_${part}_test PROPERTIES SKIP_RETURN_CODE 77)
+endforeach()
 # The down terms inside the combine, against the separate Ops.
 infernix_add_family_op_test(infernix_combine_lora_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_combine_lora.cu"

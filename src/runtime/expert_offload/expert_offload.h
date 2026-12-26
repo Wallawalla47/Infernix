@@ -298,6 +298,18 @@ public:
                std::span<const std::uint8_t> live = {});
     void settle(cudaStream_t compute);
     void drop_deferred() noexcept { deferred_.pending = false; }
+    // After a GPU memory shortage (ExpertResidency::rebuild): the stream's loans end before the lanes are released, and the
+    // cache starts again from the weights once they are.
+    void forget_loans() noexcept {
+        leases_ = {};
+        residency_->forget_loans();
+    }
+    [[nodiscard]] bool rebuild(cudaStream_t compute) noexcept {
+        const bool rebuilt = residency_->rebuild(compute);
+        if (elastic_) { elastic_->resync(); }
+        return rebuilt;
+    }
+    [[nodiscard]] bool half_changed() const noexcept { return residency_->half_changed(); }
     // After a failed round, with the device idle (ExpertResidency::abandon_round).
     void abandon_round() noexcept { residency_->abandon_round(); }
     // A prefill or forced call's update (after its synchronization): `promotions` per layer, the call

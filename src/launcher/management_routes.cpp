@@ -184,6 +184,18 @@ void Launcher::register_settings_routes(const std::string& api) {
     server_.Put(api + "/settings", admin([this](const Request& q, Response& s) {
                     const Json patch           = body_json(q);
                     const Settings before      = store_.settings();
+                    // A folder before it is stored: "Open the log folder" hands it to the system, which would run a
+                    // program that stood there.
+                    if (patch.is_object() && patch.contains("log_dir") && patch["log_dir"].is_string()) {
+                        const std::string dir = trim(patch["log_dir"].get<std::string>());
+                        if (!dir.empty() && dir != before.log_dir) {
+                            std::error_code error;
+                            std::filesystem::create_directories(utf8_path(dir), error);
+                            if (!std::filesystem::is_directory(utf8_path(dir), error)) {
+                                throw std::invalid_argument("the log folder is not a folder that can be made: " + dir);
+                            }
+                        }
+                    }
                     (void)store_.patch_settings(patch);
                     const Settings after = store_.settings();
                     // A load that failed may succeed now (the server port, say): only when a setting that decides
@@ -296,7 +308,11 @@ void Launcher::register_config_routes(const std::string& api) {
             if (name.empty() || name.find('=') != std::string::npos || name.find_first_of(" \t\r\n") != std::string::npos) {
                 throw std::invalid_argument("not an environment variable name: \"" + name + "\"");
             }
-            env.emplace_back(name, json_or<std::string>(variable, "value", ""));
+            std::string setting = json_or<std::string>(variable, "value", "");
+            if (setting.find_first_of("\r\n") != std::string::npos) {
+                throw std::invalid_argument("the value of " + name + " holds a line break");
+            }
+            env.emplace_back(name, std::move(setting));
         }
         return env;
     };
@@ -471,6 +487,7 @@ void Launcher::register_config_routes(const std::string& api) {
                            throw std::invalid_argument(alias + " is loaded: unload it first");
                        }
                        store_.erase_model_config(id);
+                       (void)remove_prefix_cache(id);
                        event("info", "settings", "configuration " + alias + " deleted");
                        publish_library();
                        publish_model_event("*", "models_reload");
@@ -633,11 +650,13 @@ void Launcher::register_status_routes(const std::string& api) {
                     send_json(s, event_log_.page(after, limit));
                 }));
     server_.Post(api + "/logs/open", admin([this](const Request&, Response& s) {
-                     // Only the log folder: this opens a file manager on this computer.
-                     if (!open_in_browser(path_utf8(event_log_.dir()))) {
+                     // Only the log folder: this opens a file manager on this computer. With a trailing separator the
+                     // system opens the folder, not a program of the same name beside it.
+                     const std::filesystem::path dir = event_log_.dir();
+                     std::error_code error;
+                     if (!std::filesystem::is_directory(dir, error) || !open_in_browser(path_utf8(dir / ""))) {
                          // The folder is named so the user can open it by hand.
-                         throw std::runtime_error("this computer would not open the log folder " +
-                                                  path_utf8(event_log_.dir()));
+                         throw std::runtime_error("this computer would not open the log folder " + path_utf8(dir));
                      }
                      send_json(s, {{"ok", true}});
                  }));
@@ -674,6 +693,7 @@ void Launcher::register_download_routes(const std::string& api) {
                      store_.update_settings([&](Settings& settings) {
                          settings.download_dir = json_or<std::string>(request, "dest_dir", settings.download_dir);
                      });
+                     publish("settings", settings_to_json(store_.settings())); // the next dialog proposes that folder
                      send_json(s, job);
                  }));
     server_.Post(api + R"(/downloads/([0-9a-f]+)/(pause|resume|cancel))", admin([this](const Request& q, Response& s) {
@@ -818,7 +838,9 @@ void Launcher::register_disk_routes(const std::string& api) {
                            file_name = model->file_name;
                            files     = {model->path};
                            files.insert(files.end(), model->part_files.begin(), model->part_files.end());
-                           for (const char* suffix : {".conversion.json", ".expert-state"}) {
+                           // .cpu-rates: what infernix-serve keeps beside the expert state.
+                           for (const char* suffix : {".conversion.json", ".expert-state", ".expert-state.cpu-rates",
+                                                      ".expert-state.cpu-rates-decode"}) {
                                std::filesystem::path sidecar = model->path;
                                sidecar += suffix;
                                files.push_back(sidecar);
@@ -852,8 +874,12 @@ void Launcher::register_disk_routes(const std::string& api) {
                            another_copy = another_copy || std::filesystem::exists(copy, exists);
                        }
                        if (!another_copy) {
-                           for (const auto& [id, config] : store_.named_configs(key)) { store_.erase_model_config(id); }
+                           for (const auto& [id, config] : store_.named_configs(key)) {
+                               store_.erase_model_config(id);
+                               freed += remove_prefix_cache(id);
+                           }
                            store_.erase_model_config(key);
+                           freed += remove_prefix_cache(key);
                            // The answer is the library without it, not the one of before the scan that follows.
                            std::lock_guard lock(library_mutex_);
                            std::erase_if(library_.models, [&key](const ScannedModel& model) { return model.key == key; });

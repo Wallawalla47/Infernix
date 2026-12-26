@@ -92,6 +92,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--media-cache-mib"},
     ServeOptionArity{"--media-live-mib"},
     ServeOptionArity{"--media-preprocess-threads"},
+    ServeOptionArity{"--remote-media"},
     ServeOptionArity{"--device-snapshot-slots"},
     ServeOptionArity{"--cache-taps-per-request"},
     ServeOptionArity{"--cache-tap-ladder"},
@@ -640,7 +641,8 @@ std::string serve_usage_text(const char* argv0) {
            "                             display and other programs: resident models, after\n"
            "                             --kv-capacity auto; offloaded experts, after the\n"
            "                             expert cache (auto: 1024 with a display on the\n"
-           "                             GPU, else 256)\n"
+           "                             GPU, 512 there with offloaded experts whose cache\n"
+           "                             can resize, else 256)\n"
            "  --vram-past-budget         Windows: also use the VRAM the OS budget withholds\n"
            "                             (~0.6 GiB on an RTX 5090) for the expert cache,\n"
            "                             or the KV of --kv-capacity auto (may move to\n"
@@ -764,10 +766,11 @@ std::string serve_usage_text(const char* argv0) {
            "                             Qwen3.5 (122B) mtp; other Qwen3.5/3.6 dflash2, then\n"
            "                             mtp, then dflash, as bundled; plain decode without\n"
            "                             one and on --lossless (startup reports the choice).\n"
-           "                             off: plain decode. dspine (never auto): the DSpine\n"
-           "                             drafter artifact --draft-model names, verified as\n"
-           "                             dflash2's drafts: Qwen3.5/3.6's DSpine (no trees or\n"
-           "                             --lm-head-draft) or Qwen4-35B-A3B's DSpine2\n"
+           "                             off: plain decode. dspine: the drafter artifact\n"
+           "                             --draft-model names, verified as dflash2's drafts:\n"
+           "                             Qwen3.5/3.6's DSpine (never auto; no trees or\n"
+           "                             --lm-head-draft) or Qwen4-35B-A3B's DSpine2 (auto\n"
+           "                             takes it where --draft-model names it)\n"
            "  --draft-tokens N|auto      drafts per round: mtp 1-7 (Qwen3.5/3.6 1-5),\n"
            "                             dflash/dflash2/dspine 1-15 (Qwen3.8-Flash-Next\n"
            "                             dflash2 1-7)\n"
@@ -863,6 +866,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             (default auto: on with offloaded experts, else\n"
            "                             off); on requires --vision\n"
            "  --vision-max-merged N      bound merged vision tokens, 64-32768 (default 32768)\n"
+           "  --remote-media on|off      whether a request may name a picture, video or PDF by a\n"
+           "                             public http(s) URL for this machine to fetch (default on;\n"
+           "                             private addresses are never fetched)\n"
            "  --media-cache-mib N        retained decoded-media cache\n"
            "                             (default 1024; 0 disables)\n"
            "  --media-live-mib N         cap on live processed-media payloads (default 2048)\n"
@@ -1026,6 +1032,24 @@ bool is_loopback_host(std::string_view host) noexcept {
     return parts == 4;
 }
 
+std::filesystem::path requested_plan_path(int argc, char** argv) noexcept {
+    try {
+        std::vector<std::string> arguments;
+        try {
+            arguments = product::read_program_arguments(argc, argv, serve_config_program()).arguments;
+        } catch (const std::exception&) { arguments.assign(argv + (argc > 0 ? 1 : 0), argv + argc); }
+        std::filesystem::path plan;
+        for (std::size_t i = 0; i < arguments.size(); ++i) {
+            // An option's value is never read as an option (`--model-id --plan` names a model id).
+            const ServeOptionArity* const option = find_option(arguments[i]);
+            if (option == nullptr || !option->takes_value || i + 1 == arguments.size()) { continue; }
+            ++i;
+            if (option->name == "--plan") { plan = arguments[i]; }
+        }
+        return plan;
+    } catch (const std::exception&) { return {}; }
+}
+
 ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchitectureReader reader) {
     ServeOptions options;
     infernix::product::DynamicLoraOptions conditional;
@@ -1118,6 +1142,12 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
         }
         if (arg == "--loop-prompt-split") {
             options.loop_prompt_split = true;
+            continue;
+        }
+        if (arg == "--remote-media") {
+            const std::string mode = require_value("--remote-media");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--remote-media must be on or off"); }
+            options.remote_media = mode == "on";
             continue;
         }
         if (arg == "--tool-loop-guard") {

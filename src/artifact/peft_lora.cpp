@@ -3,6 +3,7 @@
 #include "artifact/schema.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -174,6 +175,18 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path, const PeftPa
         if ((key == "target_parameters" && parts.experts) || (key == "modules_to_save" && parts.whole)) { continue; } // the tensors say which
         if (feature_set(config, feature.key)) { refuse(feature.what); }
     }
+    // These take part of the base weight out before training (PEFT's tuners/lora/layer.py, each `*_init` that writes the base
+    // layer's weight), and PEFT repeats that when it loads the adapter. Added to the plain base the part counts twice.
+    if (config.contains("init_lora_weights") && config.at("init_lora_weights").is_string()) {
+        std::string init = config.at("init_lora_weights").get<std::string>();
+        std::transform(init.begin(), init.end(), init.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        for (const std::string_view method : {"pissa", "corda", "olora", "astra", "loftq", "lora_ga"}) {
+            if (init.compare(0, method.size(), method) != 0) { continue; }
+            refuse("was trained on base weights that its initialization had changed (init_lora_weights is '" + init +
+                   "'), so its factors do not fit the model as published. Save it with PEFT's path_initial_model_for_weight_conversion "
+                   "(PiSSA, CorDA and OLoRA), which writes a plain adapter, or merge it into its own base model");
+        }
+    }
     // A variant's own configuration (arrow, KaSA, VeLoRA, MonteCLoRA, ...) may change the computation; only the
     // initialization methods' (LoftQ, EVA, CorDA, LoRA-GA), which act before training, are accepted when set.
     for (const auto& [key, value] : config.items()) {
@@ -232,7 +245,13 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path, const PeftPa
     std::map<std::string, std::pair<std::string, std::string>> pairs; // module -> (A, B)
     std::map<std::string, std::pair<std::string, std::string>> embeddings;
     std::set<std::string> dtypes;
+    std::vector<std::pair<std::string, std::string>> base_copies; // module and tensor
     const std::string where = "LoRA adapter " + weights.string() + " is refused: ";
+    const auto refuse_tensor = [&](const std::string& name) {
+        throw ArtifactError("LoRA adapter " + weights.string() + " is refused: it holds tensor '" + name +
+                            "', which is not a lora_A or lora_B factor. Infernix applies plain LoRA only, without "
+                            "DoRA magnitudes, biases, embeddings or saved modules");
+    };
     for (const auto& [name, tensor] : file_->tensors()) {
         std::string_view view = name;
         if (view.substr(0, kPrefix.size()) != kPrefix) {
@@ -248,6 +267,9 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path, const PeftPa
             embeddings[std::string(view.substr(0, view.size() - kEmbeddingA.size()))].first = name;
         } else if (parts.embedding && ends_with(view, kEmbeddingB)) {
             embeddings[std::string(view.substr(0, view.size() - kEmbeddingB.size()))].second = name;
+        } else if (constexpr std::string_view kBase = ".base_layer.weight"; ends_with(view, kBase)) {
+            base_copies.emplace_back(std::string(view.substr(0, view.size() - kBase.size())), name);
+            continue;
         } else if (parts.whole && ends_with(view, kWeight) && view.find("lora_") == std::string_view::npos && tensor.shape.size() == 2 &&
                    (tensor.dtype == "F32" || tensor.dtype == "BF16" || tensor.dtype == "F16")) {
             std::string module(view.substr(0, view.size() - kWeight.size()));
@@ -256,9 +278,7 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path, const PeftPa
             whole_.push_back({std::move(module), name, tensor.shape[1], tensor.shape[0]});
             continue;
         } else {
-            throw ArtifactError("LoRA adapter " + weights.string() + " is refused: it holds tensor '" + name +
-                                "', which is not a lora_A or lora_B factor. Infernix applies plain LoRA only, without "
-                                "DoRA magnitudes, biases, embeddings or saved modules");
+            refuse_tensor(name);
         }
         if (tensor.dtype != "F32" && tensor.dtype != "BF16" && tensor.dtype != "F16") {
             throw ArtifactError("LoRA adapter " + weights.string() + " is refused: tensor '" + name + "' is " +
@@ -270,6 +290,12 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path, const PeftPa
             throw ArtifactError("LoRA adapter " + weights.string() + " is refused: tensor '" + name +
                                 "' is not two-dimensional, as a LoRA factor is");
         }
+    }
+    // Where an adapter targets the output head or the embedding, PEFT saves the untouched base weight beside its factors
+    // (save_embedding_layers). The model has that weight; one without factors of its own is a trained copy.
+    for (const auto& [module, name] : base_copies) {
+        if (!pairs.contains(module) && !embeddings.contains(module)) { refuse_tensor(name); }
+        base_copies_.push_back(module);
     }
     for (const std::string& type : dtypes) { dtype_ += (dtype_.empty() ? "" : " and ") + type; }
     for (const auto& [module, names] : embeddings) {

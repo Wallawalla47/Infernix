@@ -12,6 +12,7 @@
 #include "launcher/downloads.h"
 #include "launcher/event_log.h"
 #include "launcher/events.h"
+#include "launcher/listener.h"
 #include "launcher/log_buffer.h"
 #include "launcher/proxy.h"
 #include "launcher/router.h"
@@ -61,6 +62,10 @@ struct LauncherOptions {
     std::string version;
     // The command-line arguments, for starting again after an update (restart_arguments).
     std::vector<std::string> restart_args;
+    // Whether the listen address is one of this computer's (empty: a socket is bound to it), and how often it is asked
+    // again while it is not. For tests, which have no address that comes and goes.
+    std::function<bool(const std::string& host)> address_available;
+    std::chrono::milliseconds address_retry = std::chrono::minutes(1);
 };
 
 // The /v1/models list body for one page of model entries: OpenAI's `object` and `data`, Anthropic's
@@ -87,6 +92,8 @@ public:
 
     [[nodiscard]] std::string ui_url() const;
     [[nodiscard]] std::string event_log_file() const;
+    // Whether the loaded model saves its prefix cache when it is stopped, which can take a while. Any thread.
+    [[nodiscard]] bool keeps_prefix_cache() const;
 
 private:
     struct ProxyRecord {
@@ -119,6 +126,10 @@ private:
     };
     void request_scan();
     void scan_loop();
+    // Moves the settings of a model whose file at a known path got a new id (Store::follow_artifacts).
+    void follow_new_artifact_ids(const LibraryScan& scan);
+    // The autoloader's thread: asks for the model to load at start once a scan finds it.
+    void autoload();
     [[nodiscard]] Json library_json() const;
     [[nodiscard]] std::optional<ConfigRef> find_config_locked(const std::string& config_id) const;
     [[nodiscard]] std::vector<std::string> config_ids(const ScannedModel& model) const;
@@ -249,17 +260,28 @@ private:
     // The admin key a request presents or is signed in with.
     std::optional<ApiKey> admin_key(const httplib::Request& request);
     Json session_json(const httplib::Request& request);
-    // A request may use the models: no keys exist, it sent one (named in `call`), or it comes from
-    // the launcher's own page. Otherwise the error is written.
+    // A request may use the models: it sent a key (named in `call`), it comes from the launcher's own page, or no keys
+    // exist and, with CORS off, the browser does not say it comes from another page. Otherwise the error is written.
     bool client_authorized(const httplib::Request& request, httplib::Response& response, bool anthropic, ApiCall& call);
     // The launcher's own page: same origin, and a Host the management API would accept.
     [[nodiscard]] bool from_own_page(const httplib::Request& request);
+    // Sent by this computer, not forwarded by a proxy (http_access.h).
+    [[nodiscard]] static bool local_request(const httplib::Request& request);
+    // Before a body is read: a computer that may not send the request is refused without it, and the management routes
+    // but the chats take small bodies only.
+    httplib::Server::HandlerResponse check_before_body(const httplib::Request& request, httplib::Response& response);
+    // Adds the listen address once this computer has it (serve, while it is missing).
+    void watch_address();
     // Where a request naming `name` goes: pinned model, a route, a model id, or the unknown-name
     // policy; `routed_by` says which.
     [[nodiscard]] std::optional<std::string> route_request(const std::string& name, std::string& routed_by) const;
     // The folder of the prefix cache files it keeps, in its data folder.
     static constexpr std::string_view kPrefixCacheFolder = "launcher-prefix-cache";
     [[nodiscard]] std::optional<std::filesystem::path> prefix_cache_file(const std::string& config_id, const Args& args) const;
+    // Where the launcher keeps that configuration's prefix cache, whether or not it keeps one now.
+    [[nodiscard]] std::filesystem::path prefix_cache_path(const std::string& config_id) const;
+    // Deletes it, for a configuration that is gone; the bytes freed.
+    std::uint64_t remove_prefix_cache(const std::string& config_id);
     // A configuration's own parameters completed with what the launcher adds to them (prefix_cache_file, whose folder is
     // created): what a load, its preview, its plan and an exported script all pass. The managed flags are not among them.
     [[nodiscard]] Args completed_args(const std::string& config_id, Args args) const;
@@ -402,15 +424,21 @@ private:
     std::mutex stop_mutex_;
     bool stopped_ = false;
     std::thread scanner_;
-    std::thread autoloader_; // settings.autoload: loads the model once the first scan has found it
+    std::thread autoloader_; // settings.autoload: loads the model once a scan has found it (autoload)
+    bool said_waiting_ = false; // autoloader_'s alone: its wait is in the event log
     std::mutex publish_instance_mutex_; // publish_instance (taken with no other launcher lock held)
     std::mutex publish_library_mutex_;  // publish_library (likewise)
     std::mutex install_stopper_mutex_;
     std::thread install_stopper_; // POST /infernix/install: stops the server after the answer went out
     std::thread log_flusher_;
     std::thread console_writer_;
-    httplib::Server server_;
-    std::string bound_host_;
+    Listener server_;
+    std::string bound_host_; // the listen address asked for, which the server has unless address_missing_
+    // The listen address is not one of this computer's (yet): the server is on 127.0.0.1, and address_watch_ waits.
+    std::atomic<bool> address_missing_{false};
+    std::mutex address_mutex_;
+    std::condition_variable address_cv_;
+    std::thread address_watch_;
     int bound_port_ = 0;
     // The settings the listener runs with (bind): a save differing from them asks for a restart. Remote management
     // (remote_admin_open) closes with the save that turns it off and then stays closed until the next start.

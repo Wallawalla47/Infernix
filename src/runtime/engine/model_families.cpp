@@ -169,6 +169,11 @@ ConstructedFamily<Qwen4Instance> Qwen4Family::construct(EngineOptions& options, 
                                "the routed experts do not fit in VRAM beside what other programs "
                                "hold now (%s): starting with them offloaded",
                                resident.what());
+            if (!options.fast_paths && options.prefill_chunk == 0) {
+                // The reproducible routes cut prompts on the chunk's grid, and a reply can depend on it (IC-D176): the grid of a start
+                // that fits stays, for some prompt speed.
+                options.prefill_chunk = kResidentPrefillChunk;
+            }
             try {
                 return construct_qwen4(options, device, nullptr, start.slot_pool, start.shelf, false);
             } catch (const std::exception& offloaded) {

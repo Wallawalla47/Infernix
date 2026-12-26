@@ -114,6 +114,7 @@ Json diagnostics_json(const infernix::ToolCallParseDiagnostics& d) {
                 {"required_arguments_missing", d.required_arguments_missing},
                 {"notation_calls", d.notation_calls},
                 {"fallback_reason", infernix::tool_call_parse_fallback_reason_name(d.fallback_reason)},
+                {"repeated_call_text", d.repeated_call_text},
                 {"tolerant_recovered", d.tolerant_recovered},
                 {"recovered_from_reasoning", d.recovered_from_reasoning}};
 }

@@ -168,12 +168,20 @@ private:
                 fail(*job, std::current_exception());
             } catch (...) {
                 const std::exception_ptr error = std::current_exception();
+                auto cause                     = RecoveryCause::Unit;
+                bool settled                   = true;
+                try {
+                    throw;
+                } catch (const DeviceMemoryExhausted&) { // reported a second time by the recovery's own wait otherwise
+                    cause   = RecoveryCause::MemoryShortage;
+                    settled = settle_after_memory_exhausted();
+                } catch (...) {}
                 // As the generation core does after a failed unit: the CPU expert service's unread messages and what else the
                 // score left half done go before the next one starts. A Program that cannot be recovered scores nothing more.
                 bool recovered = false;
                 {
                     std::scoped_lock lock(execution_mutex_);
-                    recovered = instance_.program->recover_after_failure();
+                    recovered = settled && instance_.program->recover_after_failure(cause);
                 }
                 if (!recovered) {
                     std::lock_guard lock(queue_mutex_);

@@ -95,7 +95,8 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     plan.sample_positions = layout.add_tensor(DType::I32, {sampled}, 256, "Muse sampling positions");
     plan.sampled          = layout.add_tensor(DType::I32, {sampled}, 256, "Muse sampled tokens");
     plan.nonfinite        = layout.add_tensor(DType::I32, {sampled}, 256, "Muse sampling status");
-    plan.count_ids        = layout.add_tensor(DType::I32, {static_cast<int>(spec.chunk)}, 256, "Muse counted tokens");
+    // Also a prompt group's ends, a column and a lane for each of its prompts, whatever the chunk (IC-D264).
+    plan.count_ids        = layout.add_tensor(DType::I32, {static_cast<int>(std::max(spec.chunk, 2U * spec.lanes))}, 256, "Muse counted tokens");
     const int lanes       = static_cast<int>(spec.lanes);
     plan.readout_ids      = layout.add_tensor(DType::I32, {ops::kReadoutIds, lanes}, 256, "Muse readout tokens");
     plan.readout_counts   = layout.add_tensor(DType::I32, {lanes}, 256, "Muse readout counts");
@@ -123,6 +124,9 @@ Program::Program(const TextTrunk& trunk, const ProgramLayout& plan, DeviceContex
     if (static_cast<bool>(drafter_) != (plan.spec.drafts != 0) || trunk.weights() != plan.spec.weights) {
         throw std::invalid_argument("Muse Glimmer: the plan and the drafter or the weights disagree");
     }
+    // A group's padding columns read cache rows that no call wrote (their results go nowhere): zeros, not what the memory held
+    // before (IC-D282). About 0.1 s for the whole pool.
+    arena_.fill(0);
     if (plan.spec.trees()) {
         policy_.emplace(tree_call_rows(plan.spec), plan.spec.lanes);
         drafts_.resize(plan.spec.lanes);
@@ -553,7 +557,9 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
         Lane& l         = lane(*std::exchange(pause_, std::nullopt));
         result.request_timings     = l.timings;
         result.request_speculative = l.speculation;
-        if (result.published && captures_reply(l, 1)) { capture_reply(l, slot, true); }
+        if (result.published && captures_reply(l, 1)) {
+            if (const std::exception_ptr shortage = capture_reply(l, slot, true)) { std::rethrow_exception(shortage); }
+        }
         runtime::paged_prefix::CacheLedger::Paused published;
         release_prefix(l, result.published ? &published : nullptr);
         if (result.published) {
@@ -740,6 +746,8 @@ CommitResult Program::commit(PendingBatch&& batch, std::span<const runtime::Comm
         drafter_->commit_paths(std::span(paths).first(decisions.size()), taps(), batch.paths_.columns, device_.stream);
     } else if (drafter_ && enters) {
         drafter_->commit(std::span(columns).first(decisions.size()), taps(), batch.width_, device_.stream);
+    } else if (drafter_) {
+        drafter_->forget_projection(); // every row ended: no later round's columns are the ones projected (IC-D285)
     }
     pending_      = 0;
     batch.owner_  = nullptr;
@@ -752,6 +760,7 @@ DiscardResult Program::abort_pending(PendingBatch&& batch) noexcept {
     if (pending_ == 0 || batch.owner_ != this || batch.serial_ != pending_) { return {}; }
     pending_     = 0;
     batch.owner_ = nullptr;
+    if (drafter_) { drafter_->forget_projection(); }
     return {runtime::ConsumeStatus::Consumed, std::exchange(batch.rows_, 0)};
 }
 
@@ -765,7 +774,7 @@ FinishResult Program::end(SequenceHandle s, bool keep) noexcept {
     result.constrained_draws = std::move(l.draws);
     if (gate_) { result.ablation_gate = ablate::gate_decision(l.gate, *gate_); }
     // A block's worth of tokens pays for the snapshot's copy. A decision (publish_endpoint) has no next turn.
-    if (keep && l.options.publish_endpoint && captures_reply(l, runtime::prefix_cache::kBlockTokens)) { capture_reply(l, s.lane); }
+    if (keep && l.options.publish_endpoint && captures_reply(l, runtime::prefix_cache::kBlockTokens)) { result.device_error = capture_reply(l, s.lane); }
     l.prefix.finished = keep;
     release_prefix(l);
     result.cache_created_prompt_tokens = l.cached;
@@ -774,6 +783,7 @@ FinishResult Program::end(SequenceHandle s, bool keep) noexcept {
 }
 
 void Program::fail_all_cleanup() noexcept {
+    if (drafter_) { drafter_->forget_projection(); }
     pending_ = 0;
     clock_   = nullptr;
     binding_.reset();
@@ -784,10 +794,11 @@ void Program::fail_all_cleanup() noexcept {
     }
 }
 
-bool Program::recover_after_failure() noexcept {
+bool Program::recover_after_failure(runtime::RecoveryCause cause) noexcept {
     const bool drained = cudaStreamSynchronize(device_.stream) == cudaSuccess &&
                          cudaStreamSynchronize(device_.transfer_stream) == cudaSuccess;
     fail_all_cleanup();
+    if (cause == runtime::RecoveryCause::MemoryShortage && prefix_) { ledger_.rebuild(*prefix_); }
     return drained;
 }
 
@@ -805,6 +816,7 @@ PhysicalUsage Program::physical_usage() const noexcept {
 MemoryUsage Program::memory_usage() const noexcept {
     MemoryUsage usage;
     usage.device.weights     = weight_bytes_;
+    usage.device.adapter     = trunk_.adapter_bytes();
     usage.device.drafter     = draft_weight_bytes_;
     usage.device.kv          = plan_.state.pool.payload_bytes() + plan_.state.tables.region.bytes;
     usage.device.kv_used     = static_cast<std::uint64_t>(pool_->allocated_pages()) * page_group_bytes(plan_.spec.kv);

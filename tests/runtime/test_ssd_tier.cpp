@@ -1090,6 +1090,54 @@ void test_refused_submit(const std::filesystem::path& directory) {
     index.check_invariants();
 }
 
+// IC-D180: a tier whose drive refused three writes in a row says so once, waits, and writes again once the drive does.
+void test_write_pause_ends(const std::filesystem::path& directory) {
+    namespace pc = infernix::runtime::prefix_cache;
+    std::filesystem::create_directories(directory);
+    Backend backend;
+    PrefixCacheIndex index(config(), backend);
+    SsdTier tier(directory, 64, kSlabBytes, [&](std::uint32_t slab) { return backend.slab(slab); });
+    std::vector<infernix::DiagnosticLevel> lines;
+    tier.set_report([&](infernix::DiagnosticLevel level, const std::string&) { lines.push_back(level); });
+    pc::testing::set_ssd_write_pause(300);
+    (void)publish(index, backend, 870, 2);
+    (void)publish(index, backend, 871, 3);
+    pc::testing::fail_ssd_writes(4, 0);
+    const auto began = std::chrono::steady_clock::now();
+    while (tier.counters().write_failures < 3 && std::chrono::steady_clock::now() - began < std::chrono::seconds(5)) { (void)tier.poll(index); }
+    const auto writes = [&] { return tier.counters().image_writes + tier.counters().block_writes; };
+    (void)tier.poll(index);
+    require(tier.counters().write_failures == 3 && writes() == 0 && !tier.write_back_due(), "three refused writes did not pause the tier");
+    require(tier.write_back_retry_at().has_value(), "an idle Engine is not told when the pause ends");
+    require(lines == std::vector{infernix::DiagnosticLevel::Warning}, "the pause was not reported once");
+    // The drive refuses once more after the pause, then takes the writes.
+    while (writes() == 0 && std::chrono::steady_clock::now() - began < std::chrono::seconds(20)) {
+        (void)tier.poll(index);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    pc::testing::fail_ssd_writes(0, 0);
+    pc::testing::set_ssd_write_pause(0);
+    settle(tier, index);
+    require(tier.counters().write_failures == 4 && writes() > 0, "the tier did not write again after its pause");
+    require(std::chrono::steady_clock::now() - began >= std::chrono::milliseconds(550), "a pause was cut short");
+    require(lines == std::vector{infernix::DiagnosticLevel::Warning, infernix::DiagnosticLevel::Info}, "the end of the pause was not reported once");
+    tier.drain(index);
+    index.check_invariants();
+}
+
+// IC-D178: one slow read does not price the tier out of every later choice.
+void test_read_rate() {
+    using infernix::runtime::prefix_cache::blend_ssd_rate;
+    require(blend_ssd_rate(0.0, 2.0e9, 7.0e9) == 7.0e9, "a first fast read is the drive's rate");
+    require(blend_ssd_rate(0.0, 2.0e9, 1.0e6) > 1.5e9, "a first slow read was taken for the drive");
+    require(blend_ssd_rate(7.0e9, 2.0e9, 1.0e6) > 5.0e9, "one slow read replaced the rate");
+    double rate = 7.0e9;
+    for (int i = 0; i < 40; ++i) { rate = blend_ssd_rate(rate, 2.0e9, 1.0e6); }
+    require(rate < 0.25e9 && rate >= infernix::runtime::prefix_cache::kSsdFloorBytesPerSecond * 0.999, "a drive that stays slow is not priced as one");
+    for (int i = 0; i < 12; ++i) { rate = blend_ssd_rate(rate, 2.0e9, 7.0e9); }
+    require(rate > 6.0e9, "a drive that is fast again is not priced as one");
+}
+
 // DR-864: the stop counts failures in a row. Three rounds, each one refused write and then a write that lands: three
 // failures in all, never two in a row, and the tier keeps writing (a total-count limit stopped it at the third
 // failure, so nothing landed after it). A first conversation gives the Host tier the dirty data write-back starts at.
@@ -1742,6 +1790,8 @@ int main() {
         test_idle_retry(directory / "retry");
         test_refused_submit(directory / "refused");
         test_failures_reset_by_landed_write(directory / "failures-reset");
+        test_write_pause_ends(directory / "write-pause");
+        test_read_rate();
         test_refused_promotion(directory / "refused-promotion");
         test_file_round_trip(directory / "file");
         test_file_foreign_destination(directory / "foreign");

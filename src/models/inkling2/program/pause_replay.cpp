@@ -83,7 +83,7 @@ std::uint64_t ProgramImpl::pause_publish(std::uint32_t idx) {
     return p.captures.size() != before ? p.captures.back() : 0U;
 }
 
-void ProgramImpl::keep_reply(std::uint32_t idx) noexcept {
+std::exception_ptr ProgramImpl::keep_reply(std::uint32_t idx) noexcept {
     namespace pc    = runtime::prefix_cache;
     Lane& lane      = lanes_[idx];
     Lane::Prefix& p = lane.prefix;
@@ -92,18 +92,21 @@ void ProgramImpl::keep_reply(std::uint32_t idx) noexcept {
     // A decision (publish_endpoint) has no next turn.
     if (!o_.reply_cache || !lane.options.publish_endpoint || !prefix_ || !p.reuse || p.withdraw || !ledger_.usable() || lane.replay || F <= lane.prompt_tokens ||
         lane.tokens.size() != F + std::size_t{1} || excluded(image_spans(lane.images), F)) {
-        return;
+        return {};
     }
     std::uint32_t below = p.base;
     for (const std::uint32_t f : p.frontiers) { below = std::max(below, f); }
-    if (F < below + pc::kBlockTokens) { return; } // fewer do not pay for the image's copy
+    if (F < below + pc::kBlockTokens) { return {}; } // fewer do not pay for the image's copy
     try {
         ledger_keys(lane);
         publish_blocks(idx, F);
         if (p.reuse) { capture_tap(idx, F, pc::SnapshotKind::Endpoint); }
+    } catch (const DeviceMemoryExhausted&) {
+        return std::current_exception();
     } catch (const std::exception& error) {
         report(DiagnosticLevel::Warning, (std::string("Inkling 2 did not cache a reply: ") + error.what()).c_str());
     }
+    return {};
 }
 
 std::uint32_t ProgramImpl::pause_replay_tokens(SequenceHandle sequence) const noexcept {
@@ -164,7 +167,9 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle sequence) {
     const std::uint32_t end =
         prompt ? std::min({lane.prompt_tokens, lane.processed + o_.prefill_chunk, lane.replay_target})
                : std::min(lane.replay_target,
-                          lane.processed + static_cast<std::uint32_t>(ops::inkling2::kMaxAttentionLaneColumns));
+                          lane.processed + static_cast<std::uint32_t>(
+                                               lossless_ ? std::min(ops::inkling2::kMaxAttentionLaneColumns, lossless_columns(o_))
+                                                         : ops::inkling2::kMaxAttentionLaneColumns));
     ReplayProgress out;
     out.processed_tokens = end - lane.processed;
     continue_lane(index, end);

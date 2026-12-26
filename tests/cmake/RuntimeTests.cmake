@@ -120,6 +120,16 @@ add_test(NAME infernix_regex_choice_oracle_test
     ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_regex_choice.py)
 set_property(TEST infernix_regex_choice_oracle_test APPEND PROPERTY LABELS cpu)
 
+# The guard on a tool call that never ends (models/call_loop.h).
+infernix_add_test(infernix_call_loop_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/test_call_loop.cpp"
+  LIBRARIES infernix_model_runtime)
+
+# A strict string's length bound, counted (models/bounded_text.h), against its definition.
+infernix_add_test(infernix_bounded_text_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/test_bounded_text.cpp"
+  LIBRARIES infernix_model_runtime infernix::json)
+
 infernix_add_test(infernix_json_schema_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_json_schema.cpp"
   LIBRARIES infernix_grammar infernix::json)

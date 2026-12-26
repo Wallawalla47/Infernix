@@ -60,6 +60,12 @@ public:
     // reclaim: `release` unmaps memory of the other pool and returns its bytes; the frames grow into them.
     void reclaim(const std::function<std::uint64_t()>& release, cudaStream_t compute);
 
+    // After ExpertResidency::rebuild: what the control law takes for the frames is what they are now.
+    void resync() noexcept {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        note_pool();
+    }
+
     void set_waker(std::function<void()> waker);
     // A Program-side condition the monitor thread also wakes the idle engine for; cheap and thread-safe.
     void set_due(std::function<bool()> due);

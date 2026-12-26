@@ -12,6 +12,7 @@
 #include "infernix/model_kinds.h"
 #include "infernix/types/options.h"
 
+#include <vector>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -48,6 +49,10 @@ struct OptionRule {
 // and whose start enforces it there: a start that can only narrow the model to `possible` kinds refuses an option
 // only when it applies to none of them and every one of them enforces it. The message is `prefix` + flag + " " + why.
 void refuse_inapplicable_options(const EngineOptions& options, OptionModels possible, std::string_view prefix);
+
+// The options of `options` given to a model whose start takes them although they do nothing there (`passes`), as sentences for a
+// warning: "--ngram-volume has no effect on this model: it configures ...".
+[[nodiscard]] std::vector<std::string> options_without_effect(const EngineOptions& options, OptionModels possible);
 
 // A front end's own option (infernix-serve's, the CLI's; a row without `given`), and whether it was asked for.
 struct GivenOption {

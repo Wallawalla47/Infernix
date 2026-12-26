@@ -114,7 +114,12 @@ bool ElasticFrames::fund(std::uint64_t bytes, const std::function<bool()>& map,
     const std::uint32_t spare =
         control_ ? std::max<std::uint32_t>(control_->target(vram_.query(), pool_now_), frames) - frames : 0;
     const std::uint64_t phantom     = testing::take_phantom_spare();
-    const std::uint64_t spare_bytes = static_cast<std::uint64_t>(spare) * stride + phantom;
+    std::uint64_t spare_bytes       = static_cast<std::uint64_t>(spare) * stride + phantom;
+    if (frames + spare >= residency_.frame_limit()) {
+        // Every expert has its frame: memory the sizing leaves beyond them is as free (IC-D181, a card that holds them all).
+        const std::int64_t room = growth_room(vram_.query(), growth_limit());
+        if (room > 0) { spare_bytes = std::max(spare_bytes, static_cast<std::uint64_t>(room) + phantom); }
+    }
     const std::uint64_t before      = mapped();
     std::uint64_t freed             = 0; // what the frames unmapped for this growth, over both passes
     const auto refuse = [&](const char* why, std::uint64_t want, const std::string& detail, bool retry = false) {
@@ -132,6 +137,20 @@ bool ElasticFrames::fund(std::uint64_t bytes, const std::function<bool()>& map,
     // Below the floor they give nothing: another use must always be able to borrow that many.
     const std::uint64_t kept = floor_frames_ != 0 ? residency_.bytes_for_frames(floor_frames_) : 0;
     bool grown = false;
+    // A shortage inside (a chunk's clearing, a frame's move) ends this at any point: what `map` had mapped by then is
+    // the other pool's all the same, or the frames would stay smaller by it (IC-D287).
+    struct Accounts {
+        ElasticFrames& owner;
+        const std::function<std::uint64_t()>& mapped;
+        std::uint64_t before;
+        bool settled = false;
+        ~Accounts() {
+            if (const std::uint64_t added = settled ? 0 : mapped() - before; owner.control_ && added != 0) {
+                owner.control_->account_fixed(static_cast<std::int64_t>(added));
+            }
+            owner.note_pool();
+        }
+    } accounts{*this, mapped, before};
     for (const std::uint64_t free_bytes : {spare_bytes, std::uint64_t{0}}) {
         if (free_bytes == 0 && spare_bytes != 0) { funding_retry_count.fetch_add(1, std::memory_order_relaxed); }
         const std::uint64_t covered = free_bytes + freed;
@@ -171,13 +190,13 @@ bool ElasticFrames::fund(std::uint64_t bytes, const std::function<bool()>& map,
     }
     const std::uint64_t added = mapped() - before;
     if (control_ && added != 0) { control_->account_fixed(static_cast<std::int64_t>(added)); }
+    accounts.settled = true;
     if (!grown) {
         // The frames get back what the other pool did not keep, so the two never claim the same memory.
         const std::uint32_t gave = frames - std::min(frames, residency_.frames());
         const auto held = static_cast<std::uint32_t>(std::min<std::uint64_t>(gave, (added + stride - 1) / stride));
         if (gave > held) { (void)residency_.resize(frames - held, compute, vram_, growth_limit()); }
     }
-    note_pool();
     return grown;
 }
 

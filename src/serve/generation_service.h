@@ -4,6 +4,7 @@
 // adapters normalize before this layer and render IDs, usage, and response events after it.
 
 #include "infernix/engine.h"
+#include "product/media_acquire/acquire.h"
 #include "serve/prefix_miss.h"
 #include "serve/request.h"
 #include "serve/score.h"
@@ -118,6 +119,10 @@ enum class GenerationConsumerMode : std::uint8_t {
     Aggregate,
     Streaming,
 };
+
+// How a request's media and documents are acquired: the defaults of media acquisition, with no remote URL under
+// --remote-media off. The request adds its byte budget, deadline and cancellation.
+[[nodiscard]] infernix::product::media_acquire::Policy request_media_policy(const ServeOptions& options);
 
 // Translate Engine request failures into the shared protocol-neutral HTTP error contract. A
 // queue-pressure answer (429 overloaded, 503 queue timeout) carries retry_after_seconds as its

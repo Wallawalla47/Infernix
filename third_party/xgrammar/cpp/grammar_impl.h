@@ -21,6 +21,15 @@
 
 namespace xgrammar {
 
+/*! \brief Properties of a state of an optimized grammar's automaton. */
+enum FsmStateFlag : uint8_t {
+  kFsmStateScanable = 1 << 1,
+  kFsmStateNonTerminal = 1 << 2,
+  kFsmStateEnd = 1 << 3,
+  kFsmStateHasEdges = 1 << 4,
+  kFsmStateHasExcludeToken = 1 << 5,
+};
+
 /*!
  * \brief This class stores the abstract syntax tree (AST) of the Backus-Naur Form (BNF) grammar.
  * The BNF definition here is standard BNF, and the characters are represented using regex-style
@@ -438,6 +447,24 @@ class Grammar::Impl {
 
   /*! \brief Whether the grammar is optimized. */
   bool optimized = false;
+
+  /*!
+   * \brief Infernix: what every parser of the grammar asks of it, worked out once (PrepareMatching). A parser is made for each state
+   * whose token mask is compiled and for each running request; working this out in each took (states x rules) steps and a byte for
+   * each state and rule it entered (IC-D291). Derived from the members above, so it is not serialized.
+   */
+  struct MatchingFacts {
+    std::vector<uint8_t> state_flags;       // of each state of complete_fsm: FsmStateFlag bits. A state belongs to one rule
+    std::vector<uint8_t> rule_is_nullable;  // whether a rule can match the empty string
+    bool has_budget_rules = false;
+    bool has_char_budget_rules = false;
+    bool capture_tracking = false;
+    bool has_hidden_capture_rules = false;
+  };
+  MatchingFacts matching;
+
+  /*! \brief Fill `matching`; the grammar is optimized. */
+  void PrepareMatching();
 
   friend class GrammarBuilder;
   friend class GrammarCompiler;

@@ -7,10 +7,10 @@ namespace infernix::models::qwen4::detail {
 
 void ProgramImpl::save_request(const Lane& lane, ResumeStateImpl& r) const {
     r.begin                   = lane.begin;
-    r.prefill_ns              = lane.prefill_ns;
     r.decode_ns               = lane.decode_ns;
     r.decode_share_ns         = lane.decode_share_ns;
     r.vision_seconds          = settled_vision_seconds(lane);
+    r.prefill_ns              = static_cast<std::uint64_t>(prompt_seconds(lane, r.vision_seconds) * 1e9);
     r.speculative             = lane.speculative;
     r.mtp_accept              = lane.mtp_accept;
     r.mtp_policy_rounds       = lane.mtp_policy_rounds;
@@ -122,6 +122,7 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
     lane.state_tokens   = 0;
     lane.vision_seconds = 0;
     lane.vision_timer.reset();
+    lane.tower_wait     = {};
     lane.speculative    = {};
     lane.mtp_cells      = 0;
     lane.mtp_live       = mtp_;

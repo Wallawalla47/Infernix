@@ -5,18 +5,23 @@
 //     and joins the entries the GPU adapts itself. Columns a lane mask leaves out equal the unadapted expert, beside adapted ones of the same expert; where the first
 //     ranks are an always-on adapter's, they equal the expert with those alone, as does a call that has them alone (ExpertLoraHook::always_only).
 //   - The rounded routes (BF16 tiles, FP4 terms, 8-bit activations) are compared through their own error: with the adapter their distance to the exact adapted
-//     output stays within 1.5 times the distance of their unadapted output to the exact unadapted one, plus a BF16 rounding of the output.
+//     output stays within 1.5 times the distance of their unadapted output to the exact unadapted one, plus a BF16 rounding of the output. What the adapter
+//     changes there is what it changes in the exact output, within a tenth and the route's own relative error.
 //   - On every route, factors whose B is zero leave the bits of the call without an adapter.
+// Qwen4-35B-A3B's BF16 narrow passes also run rounds of 9 to 32 columns, whose dispatch splits an expert into jobs of eight entries, and a GGUF bank (IQ3_S gate and up, IQ4_NL down) runs the exact,
+// BF16-prefill-tile and 8-bit-activation routes. Adapters of gate and up terms alone are first held, on the CPU, to differ from the same ones exchanged.
 // Eager, and captured in a graph and replayed (the decode routes' programmatic launches).
 
 #include "infernix/ops/offloaded_sparse_moe.h"
 
 #include "ops/expert_lora/cpu_expert_lora.h"
 #include "ops/fp8_block/fp8_exact.h"
+#include "ops/ggml_expert_records.h"
 #include "ops/mxfp4_expert_fixtures.h"
 #include "ops/offloaded_moe_fixtures.h"
 #include "ops/offloaded_sparse_moe/cpu/expert_team.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
+#include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
 
@@ -85,7 +90,7 @@ struct Pinned {
     ~Pinned() { (void)cudaFreeHost(host); }
 };
 
-enum class Kind { A16, A4, A4Shared, Fp8, Mxfp4 };
+enum class Kind { A16, A4, A4Shared, Fp8, Mxfp4, Ggml };
 
 struct Family {
     const char* name;
@@ -94,6 +99,7 @@ struct Family {
     int top_k;
     bool job = false; // the bank stores a shared expert too, the call's last job
     bool rounded = false; // an MXFP4 bank's calls under --a8-activations: x and h take MXFP8's values, the sums stay exact
+    bool tiles = false; // a GGUF bank's BF16 prefill tiles alone, which begin at 512 columns: gate and up terms only
 };
 
 constexpr int kExperts = 20, kRecords = kExperts + 1; // the last record: the shared expert's
@@ -120,6 +126,13 @@ struct Bank {
                 auto* s = reinterpret_cast<std::uint16_t*>(r.data() + 3 * gate);
                 for (std::size_t t = 0; t < tiles; ++t) { s[t] = static_cast<std::uint16_t>(((127 - 14 + rng() % 8) << 7) | (rng() & 0x7F)); }
                 records.push_back(std::move(r));
+            } else if (f.kind == Kind::Ggml) {
+                namespace gg = infernix::test::ggml_expert;
+                const auto format = gg::format_of(QType::GGML_IQ3_S, QType::GGML_IQ4_NL, f.shape);
+                std::vector<std::uint8_t> r(2ULL * f.shape.intermediate * format.gate_row_bytes + static_cast<std::size_t>(f.shape.hidden) * format.down_row_bytes);
+                gg::random_rows(QType::GGML_IQ3_S, 2 * f.shape.intermediate, f.shape.hidden, rng, r.data());
+                gg::random_rows(QType::GGML_IQ4_NL, f.shape.hidden, f.shape.intermediate, rng, r.data() + 2ULL * f.shape.intermediate * format.gate_row_bytes);
+                records.push_back(std::move(r));
             } else if (f.kind == Kind::Mxfp4) {
                 using namespace infernix::test::mxfp4_fixtures;
                 records.push_back(pack_record(f.shape, random_matrix(f.shape.intermediate, f.shape.hidden, 26, rng), random_matrix(f.shape.hidden, f.shape.intermediate, 26, rng)));
@@ -139,6 +152,7 @@ struct Bank {
             ggml.gate_row_bytes      = static_cast<std::uint32_t>(f.shape.hidden);
             ggml.down_row_bytes      = static_cast<std::uint32_t>(f.shape.intermediate);
         }
+        if (f.kind == Kind::Ggml) { ggml = infernix::test::ggml_expert::format_of(QType::GGML_IQ3_S, QType::GGML_IQ4_NL, f.shape); }
         if (f.kind == Kind::Mxfp4) {
             relu2.resize(65536);
             moe::mxfp4_relu2_table(16.0F, relu2.data());
@@ -166,6 +180,10 @@ struct Bank {
         return o;
     }
 };
+
+// How much larger the GGUF bank's B is. Its random rows give outputs of a million, of which the other banks' B changes 0.2 to 0.3 %: as much as the BF16 roundings of
+// two such outputs differ by.
+constexpr float kGgmlSize = 16.0F;
 
 struct Ranks {
     const char* name;
@@ -210,7 +228,7 @@ ops::ExpertLoraFactors kept(ops::ExpertLoraFactors f) { return f.gate.always = f
 struct Adapter {
     Factors experts, shared;
     Adapter(const Family& f, const Ranks& r, std::mt19937& rng)
-        : experts(f, kExperts, r.gate, r.up, r.down, r.size, rng), shared(f, 1, r.shared_gate, r.shared_up, r.shared_down, r.size, rng) {
+        : experts(f, kExperts, r.gate, r.up, r.down, f.kind == Kind::Ggml ? kGgmlSize * r.size : r.size, rng), shared(f, 1, r.shared_gate, r.shared_up, r.shared_down, r.size, rng) {
         for (ops::ExpertLoraFactors* f : {&experts.host, &shared.host}) {
             if (r.always) { f->gate.always = (f->gate.rank + 1) / 2, f->up.always = (f->up.rank + 1) / 2, f->down_always = (f->down_rank + 1) / 2; }
         }
@@ -258,6 +276,7 @@ struct Route {
     moe::NarrowA16 narrow;
     moe::WideA16 wide;
     bool exact;
+    bool ggml_a8 = false; // a GGUF bank's 8-bit activation kernels
 };
 
 // One call of the layer; `adapter` null: without terms.
@@ -266,7 +285,7 @@ public:
     Call(const Bank& bank, int columns, std::mt19937& rng)
         : bank_(bank), T_(columns), K_(bank.family.top_k), J_(bank.family.job ? 1 : 0), x_(fixtures::random_activations(rng, columns, bank.family.shape.hidden)), dx_(x_),
           ids_(static_cast<std::size_t>(K_) * T_), weights_(static_cast<std::size_t>(K_) * T_), gate_(static_cast<std::size_t>(T_)),
-          dispatch_bytes_(ops::moe_dispatch_bytes(kExperts + J_, (K_ + J_) * T_)) {
+          dispatch_bytes_(ops::moe_dispatch_bytes(std::max(kExperts + J_, (K_ + J_) * T_), (K_ + J_) * T_)) {
         std::normal_distribution<float> normal(0.0F, 1.0F);
         std::vector<float> logits(static_cast<std::size_t>(kExperts + 1) * T_);
         for (auto& v : logits) { v = normal(rng); }
@@ -297,6 +316,7 @@ public:
 
     // `inside`: the down terms in the experts' own pass, where the route has them (`took_inside` says so).
     bool took_inside = false;
+    bool was_split   = false; // a run of this call had its experts split into jobs of eight entries
     Halves run(const Route& route_of, Place place, const OnDevice* adapter, const ops::LoraLaneMask& lanes, moe::CpuMissService* service, bool captured, bool inside = false, bool always_only = false) {
         const auto& shape = bank_.family.shape;
         std::vector<std::int32_t> frames(kExperts, -1);
@@ -314,7 +334,10 @@ public:
         source.narrow_a16 = route_of.narrow, source.wide_a16 = route_of.wide;
         source.a4_shared_input = bank_.family.kind == Kind::A4Shared;
         if (place == Place::Staged || place == Place::Mixed) { source.staging_base = staging.p, source.staging_slots = 8; }
-        if (bank_.family.kind == Kind::Fp8) {
+        if (bank_.family.kind == Kind::Ggml) {
+            source.ggml = {.gate_up_format = bank_.ggml.gate_up, .down_format = bank_.ggml.down, .gate_row_bytes = bank_.ggml.gate_row_bytes,
+                           .down_row_bytes = bank_.ggml.down_row_bytes, .record_bytes = (bank_.record + 15) / 16 * 16, .a8 = route_of.ggml_a8};
+        } else if (bank_.family.kind == Kind::Fp8) {
             source.ggml = {.gate_up_format = QType::FP8_E4M3FN_B128, .down_format = QType::FP8_E4M3FN_B128, .gate_row_bytes = bank_.ggml.gate_row_bytes,
                            .down_row_bytes = bank_.ggml.down_row_bytes, .record_bytes = (bank_.record + 15) / 16 * 16};
         } else if (bank_.family.kind == Kind::Mxfp4) {
@@ -323,7 +346,10 @@ public:
         }
         if (service != nullptr) { source.cpu = service->channel(0); }
         if (J_ != 0) { source.shared_expert = kExperts, source.shared_record = bank_.frames->p + bank_.stride * kExperts; }
-        const int max_jobs = std::min(kExperts, routed()) + J_;
+        const int split = route_of.narrow == moe::NarrowA16::kBf16 && T_ > moe::kMaxColumns ? ops::moe_split_columns(source, T_, entries()) : 0;
+        const int max_jobs = split != 0 ? entries() : std::min(kExperts, routed()) + J_;
+        const int slots    = split != 0 ? std::max(kExperts + J_, entries()) : kExperts + J_;
+        was_split |= split != 0;
         const Device<std::uint8_t> workspace(ops::moe_experts_workspace_bytes(shape, max_jobs, entries(), T_, source.activation, source.wide_a16));
         const Device<std::uint16_t> out(Halves(static_cast<std::size_t>(entries()) * shape.hidden, 0x7FC1));
         const std::size_t terms_rows = static_cast<std::size_t>(shape.intermediate) * (bank_.family.kind == Kind::Mxfp4 ? 1 : 2);
@@ -341,7 +367,8 @@ public:
             if (took_inside) { lora.down_in_experts = true, source.lora.h = nullptr; }
         }
         ops::MoeRouting routing = route();
-        ops::MoeDispatch dispatch = ops::carve_moe_dispatch(dispatch_bytes_.p, kExperts + J_, entries());
+        ops::MoeDispatch dispatch = ops::carve_moe_dispatch(dispatch_bytes_.p, slots, entries());
+        dispatch.split_columns    = split;
         Tensor outputs(out.p, DType::BF16, {shape.hidden, entries()});
         const Tensor x(dx_.p, DType::BF16, {shape.hidden, T_});
         cudaStream_t stream = nullptr;
@@ -438,7 +465,8 @@ double distance(const Halves& a, const Halves& b) {
     return std::sqrt(sum / double(a.size()));
 }
 
-// The part of the change c - d that a - b has: their product over the square of c - d. Rounding noise, which has no direction, leaves it at 1.
+// The part of the change c - d that a - b has: their product over the square of c - d. Rounding noise has no direction, so that of a - b leaves it at 1; that of
+// c - d is in the square, so the change must be large beside it (kGgmlSize).
 double change(const Halves& a, const Halves& b, const Halves& c, const Halves& d) {
     double along = 0, square = 0;
     for (std::size_t i = 0; i < a.size(); ++i) {
@@ -453,11 +481,12 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
     const Bank bank(family, rng);
     moe::CpuExpertTeam team(bank.team());
     const int H = family.shape.hidden;
-    const std::vector<Ranks> routed_only{{"all three parts", 2, 3, 2, 0.5F}, {"down alone", 0, 0, 1, 0.5F}, {"up alone", 0, 4, 0, 0.5F}, {"zero B", 2, 2, 2, 0.0F},
+    const std::vector<Ranks> routed_only{{"all three parts", 2, 3, 2, 0.5F}, {"down alone", 0, 0, 1, 0.5F}, {"up alone", 0, 4, 0, 0.5F}, {"gate and up alone", 2, 3, 0, 0.5F}, {"zero B", 2, 2, 2, 0.0F},
                                          {"an always-on half", 2, 3, 3, 0.5F, 0, 0, 0, true}};
     const std::vector<Ranks> with_shared{{"all parts of both", 2, 3, 2, 0.5F, 3, 1, 4}, {"down of both", 0, 0, 1, 0.5F, 0, 0, 2}, {"the shared expert alone", 0, 0, 0, 0.5F, 2, 2, 2},
-                                         {"the routed experts alone", 2, 0, 2, 0.5F}, {"routed down, shared gate", 0, 0, 2, 0.5F, 3, 0, 0}, {"zero B", 2, 2, 2, 0.0F, 2, 2, 2}, {"an always-on half of both", 2, 3, 3, 0.5F, 3, 1, 4, true}};
-    const std::vector<Ranks>& adapters = family.job ? with_shared : routed_only;
+                                         {"the routed experts alone", 2, 0, 2, 0.5F}, {"gate and up of the routed", 2, 3, 0, 0.5F}, {"routed down, shared gate", 0, 0, 2, 0.5F, 3, 0, 0}, {"zero B", 2, 2, 2, 0.0F, 2, 2, 2}, {"an always-on half of both", 2, 3, 3, 0.5F, 3, 1, 4, true}};
+    const std::vector<Ranks> tile_ranks{{"gate and up alone", 2, 3, 0, 0.5F}};
+    const std::vector<Ranks>& adapters = family.tiles ? tile_ranks : family.job ? with_shared : routed_only;
     std::vector<Route> routes{{"exact", moe::NarrowA16::kExact, moe::WideA16::kExact, true}};
     if (family.kind == Kind::A16 && family.shape == moe::kFlashNextShape) {
         routes.push_back({"two FP4 terms", moe::NarrowA16::kA4Residual, moe::WideA16::kA4Residual, false});
@@ -469,11 +498,14 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
     }
     if (family.kind == Kind::A16 && family.shape == moe::kQwen4_35BShape) { routes.push_back({"BF16 narrow", moe::NarrowA16::kBf16, moe::WideA16::kExact, false}); }
     if (family.kind == Kind::Fp8) { routes.push_back({"MXFP8 tiles", moe::NarrowA16::kExact, moe::WideA16::kA8, false}); }
+    if (family.kind == Kind::Ggml && !family.tiles) { routes.push_back({"8-bit activations", moe::NarrowA16::kExact, moe::WideA16::kA8, false, true}); }
+    if (family.tiles) { routes = {{"BF16 prefill tiles", moe::NarrowA16::kExact, moe::WideA16::kGgmlBf16, false}}; }
     if (family.kind == Kind::Mxfp4 && !family.rounded) {
         routes.push_back({"BF16 tiles", moe::NarrowA16::kExact, moe::WideA16::kBf16, false});
         routes.push_back({"MXFP8 activations", moe::NarrowA16::kExact, moe::WideA16::kA8, false});
     }
-    int compared = 0, refused = 0, inside = 0;
+    int compared = 0, refused = 0, inside = 0, split = 0;
+    double worst_error = 0, worst_effect = 0; // of their limits, on the rounded routes
     for (const int columns : widths) {
         Call call(bank, columns, rng);
         const int entries = call.entries();
@@ -502,6 +534,14 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
             const Adapter adapter(family, ranks, ranks.always ? always_rng : rng);
             const OnDevice device(adapter);
             const Halves want = ranks.size == 0.0F ? stock : reference(&adapter);
+            if (ranks.size != 0.0F && ranks.gate > 0 && ranks.up > 0 && ranks.down == 0 && !ranks.always && adapter.experts.host.gate_rows) {
+                Adapter exchanged(adapter);
+                std::swap(exchanged.experts.host.gate, exchanged.experts.host.up);
+                const Halves other = reference(&exchanged);
+                const double effect = change(other, stock, want, stock);
+                check(std::abs(effect - 1) > 0.3, std::string(family.name) + ", " + std::to_string(columns) + " columns, " + ranks.name +
+                                                      ": the case is too weak, exchanged gate and up terms have " + std::to_string(effect) + " of the effect");
+            }
             const Adapter first(adapter.always_on(family)); // without always-on ranks: no term at all
             const OnDevice first_device(first);
             const Halves out  = ranks.always ? reference(&first) : stock;
@@ -554,9 +594,10 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
                             const Halves got = call.run(route, place, &device, lanes ? ops::LoraLaneMask{don.p, dslots.p, 1} : ops::LoraLaneMask{}, service.get(), captured);
                             const std::string at = label + (captured ? ", captured" : "") + (lanes ? ", masked" : "");
                             ++compared;
+                            split += call.was_split;
                             if (route.narrow == moe::NarrowA16::kBf16 && ranks.down > 0) {
                                 const Halves again = call.run(route, place, &device, lanes ? ops::LoraLaneMask{don.p, dslots.p, 1} : ops::LoraLaneMask{}, service.get(), captured, true);
-                                check(call.took_inside == (columns <= moe::kMaxColumns), at + ": the down pass takes its terms in calls of at most eight columns");
+                                check(call.took_inside == (columns <= moe::kMaxColumns || call.was_split), at + ": the down pass takes its terms in calls of at most eight columns, or split into jobs of eight");
                                 check(again == got, at + ": the down pass's own terms differ from the separate step" + difference(again, got));
                                 inside += call.took_inside;
                             }
@@ -584,7 +625,10 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
                                 const auto entry   = [&](const Halves& v) { return Halves(v.begin() + static_cast<std::ptrdiff_t>(error.at), v.begin() + static_cast<std::ptrdiff_t>(error.at) + H); };
                                 const bool moved_scale = bank.a4() && 2 * distance(entry(got), entry(expected)) < distance(entry(expected), entry(stock));
                                 const double rest      = moved_scale ? std::sqrt((error.all - error.worst) / double(got.size())) : now;
-                                check(rest <= 1.5 * own + 0x1p-9 * size && std::abs(effect - 1) <= 0.1, at + ": error " + std::to_string(now) + ", unadapted " + std::to_string(own) +
+                                // The adapter's terms are of the route's own x and h, which are as far from the exact ones as its output is.
+                                const double limit = 1.5 * own + 0x1p-9 * size, off = 0.1 + own / size;
+                                worst_error = std::max(worst_error, rest / limit), worst_effect = std::max(worst_effect, std::abs(effect - 1) / off);
+                                check(rest <= limit && std::abs(effect - 1) <= off, at + ": error " + std::to_string(now) + ", unadapted " + std::to_string(own) +
                                                                                                  ", the adapter's effect " + std::to_string(moved) + ", of which the call has " + std::to_string(effect) +
                                                                                                  ", output " + std::to_string(size) + error.text());
                             }
@@ -594,7 +638,11 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
             }
         }
     }
-    std::printf("%-28s %d calls compared, %d with the down terms inside the down pass, %d route and width pairs the Op refuses\n", family.name, compared, inside, refused);
+    if (family.kind == Kind::A16 && family.shape == moe::kQwen4_35BShape) {
+        check(split > 0, std::string(family.name) + ": no call split an expert: the BF16 narrow passes' rounds of 9 and more columns did not run");
+    }
+    std::printf("%-28s %d calls compared, %d with the down terms inside the down pass, %d with split experts, %d route and width pairs the Op refuses; rounded routes: %.2f of the "
+                "error's limit, %.2f of the effect's\n", family.name, compared, inside, split, refused, worst_error, worst_effect);
     std::fflush(stdout);
 }
 
@@ -602,7 +650,11 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
 
 INFERNIX_OP_TEST(offloaded_moe_lora) {
     if (infernix::test::cuda_unavailable()) { return 77; }
+    // No argument: every bank. NAME: that one. `part K N`: every Nth bank from the Kth on, how CTest runs them side by side.
     const std::string only = argc > 1 ? argv[1] : "";
+    const bool parted      = only == "part" && argc == 4;
+    const unsigned part = parted ? std::stoul(argv[2]) : 0, parts = parted ? std::stoul(argv[3]) : 1;
+    if (part >= parts) { throw std::invalid_argument("offloaded_moe_lora part K N: K must be below N"); }
     const std::vector<int> widths{1, 3, 8, 40, 200};
     const std::pair<const char*, Family> families[] = {
         {"flash", {"Flash-Next W4A16", Kind::A16, moe::kFlashNextShape, 10}},       {"flash-a4", {"Flash-Next W4A4", Kind::A4, moe::kFlashNextShape, 10}},
@@ -614,12 +666,19 @@ INFERNIX_OP_TEST(offloaded_moe_lora) {
         {"flash-job", {"Flash-Next W4A16, a shared job", Kind::A16, moe::kFlashNextShape, 10, true}},
         {"flash-a4-job", {"Flash-Next W4A4, a shared job", Kind::A4, moe::kFlashNextShape, 10, true}},
         {"122b-job", {"Qwen3.5-122B W4A16, a shared job", Kind::A16, moe::kQwen3_5_122BShape, 8, true}},
+        {"flash-iq3", {"Flash-Next IQ3_S", Kind::Ggml, moe::kFlashNextShape, 10}},
+        {"flash-iq3-tiles", {"Flash-Next IQ3_S, BF16 tiles", Kind::Ggml, moe::kFlashNextShape, 2, false, false, true}},
     };
-    unsigned seed = 1;
+    const std::vector<int> tile_widths{moe::wide::kGgmlStageDecodeMinColumns};
+    const std::vector<int> split_widths{1, 3, 8, 9, 16, 32, 40, 200}; // Qwen4-35B's W4A16 bank
+    unsigned seed = 1, ran = 0;
     for (const auto& [name, family] : families) {
-        ++seed;
-        if (only.empty() || only == name) { test_family(family, widths, seed); }
+        const unsigned index = seed++ - 1; // a bank's data are the same however it is chosen
+        if (parted ? index % parts != part : !only.empty() && only != name) { continue; }
+        ++ran;
+        test_family(family, family.tiles ? tile_widths : std::string(name) == "35b" ? split_widths : widths, seed);
     }
+    check(ran != 0, "no bank is named " + only);
     std::printf("%s\n", g_failures == 0 ? "offloaded_moe_lora: passed" : "offloaded_moe_lora: FAILED");
     return g_failures == 0 ? 0 : 1;
 }

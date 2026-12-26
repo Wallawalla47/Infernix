@@ -6,6 +6,7 @@
 #include "launcher/store.h"
 #include "launcher/updates.h"
 #include "launcher/util.h"
+#include "serve/session_end.h"
 
 #include <curl/curl.h>
 
@@ -189,7 +190,10 @@ int main(int raw_argc, char** raw_argv) {
     sigemptyset(&signals);
     sigaddset(&signals, SIGINT);
     sigaddset(&signals, SIGTERM);
-    sigaddset(&signals, SIGHUP);
+    // A closed terminal stops the launcher in order, unless it was started to outlive one (nohup): a blocked signal
+    // that is ignored still reaches sigwait, so it is not blocked then.
+    struct sigaction hangup {};
+    if (sigaction(SIGHUP, nullptr, &hangup) != 0 || hangup.sa_handler != SIG_IGN) { sigaddset(&signals, SIGHUP); }
     pthread_sigmask(SIG_BLOCK, &signals, nullptr);
     std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -215,6 +219,11 @@ int main(int raw_argc, char** raw_argv) {
         set_launcher(launcher.get());
 #ifdef _WIN32
         SetConsoleCtrlHandler(on_console_event, TRUE);
+        // A sign-out or a shutdown: this program has loaded user32.dll, so its console handler is not told of them.
+        // It is ended before infernix-serve, which it stops in order.
+        const infernix::serve::SessionEndWindow session_end(
+            stop_launcher, [&launcher] { return launcher->keeps_prefix_cache(); },
+            {.title = L"Infernix Launcher", .level = 0x300});
 #else
         // Left blocked in sigwait when main returns first; it touches only launcher_mutex() and g_launcher.
         std::thread([signals] {

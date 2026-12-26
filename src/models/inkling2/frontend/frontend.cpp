@@ -6,6 +6,7 @@
 #include "runtime/speculative/ngram_listings.h"
 #include "text/grammar.h"
 #include "text/jinja.h"
+#include "text/json_input.h"
 #include "text/template_media.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
@@ -44,11 +45,12 @@ std::string_view role_name(ChatRole role) {
     throw std::invalid_argument("unknown chat role");
 }
 
-Json parse_object(std::string_view json, std::string_view what) {
+// `spelled`: numbers no int64 or double holds keep their digits (text::parse_json_numbers), for the chat template alone.
+Json parse_object(std::string_view json, std::string_view what, bool spelled = false) {
     if (json.empty()) { return Json::object(); }
     Json value;
     try {
-        value = Json::parse(json);
+        value = spelled ? text::parse_json_numbers(json, true).value : text::parse_ordered_json(json);
     } catch (const nlohmann::json::exception& error) {
         throw std::invalid_argument(std::string(what) + " is not valid JSON: " + error.what());
     }
@@ -121,7 +123,7 @@ Json message_json(const ChatMessage& message, std::vector<const OwnedMedia*>* me
             if (!call.id.empty()) { entry["id"] = call.id; }
             entry["type"]     = "function";
             entry["function"] = {{"name", call.name},
-                                 {"arguments", parse_object(call.arguments_json, "tool call arguments")}};
+                                 {"arguments", parse_object(call.arguments_json, "tool call arguments", /*spelled=*/true)}};
             calls.push_back(std::move(entry));
         }
         out["tool_calls"] = std::move(calls);

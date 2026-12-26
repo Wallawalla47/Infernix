@@ -22,6 +22,19 @@ namespace infernix::launcher {
 // A DNS name that only begins "127." (127.evil.com) is not one.
 [[nodiscard]] bool loopback_host(const std::string& host);
 
+// The request headers a proxy or tunnel adds to what it forwards.
+inline constexpr const char* kForwardingHeaders[] = {"Forwarded", "X-Forwarded-For", "X-Real-IP", "Via"};
+
+// Whether a request comes from this computer: from a loopback address, or from the address it arrived on (a computer
+// that calls its own LAN address has that address as its source). One that a proxy or tunnel forwarded (it carries one
+// of kForwardingHeaders) does not, whatever its address: the proxy runs here, its caller anywhere.
+[[nodiscard]] bool from_this_computer(const std::string& remote_address, const std::string& local_address, bool forwarded);
+
+// Whether the browser says a request comes from another web page than the server's own: Sec-Fetch-Site other than
+// `same-origin` and `none`, or an Origin that is not the request's Host (a loopback one also passes with `same-origin`,
+// the web UI's development server). Neither header: no browser, or no claim.
+[[nodiscard]] bool from_other_page(std::string_view host, std::string_view origin, std::string_view fetch_site);
+
 // Whether a web page may drive the management API, from the request's Host, Origin and Sec-Fetch-Site headers: the
 // message to refuse it with, or nullopt. Browsers name the page a request comes from in Sec-Fetch-Site, for an image or a
 // link too, which carry no Origin: only this page's own (`same-origin`) and an address the user typed (`none`) pass. They

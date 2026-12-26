@@ -5,8 +5,8 @@ import { SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Hint } from "@/components/ui/tooltip";
 import type { Chat, ChatOptions } from "@/lib/api-types";
 
@@ -105,16 +105,26 @@ function OptionsForm({ chat, onChange }: { chat: Chat; onChange: (patch: ChatSet
       </div>
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
-          <Label htmlFor="chat-thinking">Thinking</Label>
+          <div className="text-sm font-medium">Thinking</div>
           <div className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            Lets the model reason before it answers (enable_thinking).
+            Whether the model reasons before it answers. Default leaves it to the server. Mistral 5 Nano cannot turn it
+            off: Off asks it for low effort.
           </div>
         </div>
-        <Switch
-          id="chat-thinking"
-          checked={chat.options.thinking}
-          onCheckedChange={(checked) => onChange({ options: { ...chat.options, thinking: checked } })}
-        />
+        <ToggleGroup
+          type="single"
+          value={chat.options.thinking ?? "default"}
+          onValueChange={(value) => {
+            // Empty: the pressed item was pressed again.
+            if (value !== "") onChange({ options: { ...chat.options, thinking: value === "on" || value === "off" ? value : null } });
+          }}
+          aria-label="Thinking"
+          className="shrink-0"
+        >
+          <ToggleGroupItem value="default">Default</ToggleGroupItem>
+          <ToggleGroupItem value="on">On</ToggleGroupItem>
+          <ToggleGroupItem value="off">Off</ToggleGroupItem>
+        </ToggleGroup>
       </div>
       <p className="text-xs text-muted-foreground">Empty fields use the server's defaults. Changes apply to the next message.</p>
     </div>
@@ -127,7 +137,7 @@ export function ChatOptionsButton({ chat, onChange }: { chat: Chat; onChange: (p
     chat.system_prompt.trim().length > 0 ||
     chat.options.temperature !== null ||
     chat.options.max_tokens !== null ||
-    !chat.options.thinking;
+    chat.options.thinking !== null;
   return (
     <Popover.Root>
       <Hint label="Chat options">

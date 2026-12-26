@@ -28,7 +28,17 @@ enum SamplePurpose : std::int32_t {
     kSamplePurposeDSpineProposal = 8,
     // A DSpine2 drafter's sampled proposal (ops::dspine2_pick), keyed by the anchor position plus the step.
     kSamplePurposeDSpine2Proposal = 9,
+    // The transport rule of a draft tree (ops::SpeculativeTreeRow transport), keyed by (L + depth(v) + 1, purpose,
+    // speculative_transport_index(v, depth(v))): it reads every column's uniform, passed or failed, so neither the
+    // walk of a later round (kSamplePurposeSpeculativeAccept) nor a later transport round may meet one again.
+    kSamplePurposeSpeculativeTransport = 10,
 };
+
+// The index of tree column v's uniform at depth d (columns below 32). At one position a later round's columns are less deep, so
+// the depth keeps the rounds' numbers apart where the column alone repeated them (IC-D175).
+[[nodiscard]] __host__ __device__ constexpr std::uint32_t speculative_transport_index(std::int32_t column, std::int32_t depth) noexcept {
+    return static_cast<std::uint32_t>(column) | (static_cast<std::uint32_t>(depth) << 5U);
+}
 
 // Borrowed round operand. Positions are contiguous packed vocabulary masks; null disables it.
 // Each consumed position must have at least one legal token. The caller carries dead-end status

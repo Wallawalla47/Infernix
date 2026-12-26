@@ -288,12 +288,16 @@ bool Program::start_pause(SequenceHandle s, runtime::ExecutionTiming*) {
     return true;
 }
 
+// Whether the experts' 8-bit activations are summed one way in calls of up to kCpuSharedColumns and another in wider ones.
+static bool narrow_a8(const TextTrunk& model) noexcept { return !model.lossless && model.layers.front().mxfp8_experts; }
+
 bool Program::prompt_route() const noexcept {
-    return plan_.prompt_experts != PromptExperts::A16 || plan_.bf16_prompt_mma || model_.prompt_tiles;
+    return plan_.prompt_experts != PromptExperts::A16 || plan_.bf16_prompt_mma || model_.prompt_tiles || narrow_a8(model_);
 }
 
 int Program::generated_limit() const noexcept {
-    return prompt_route() ? std::min(prompt_limit(), kResidentPromptColumns) : prompt_limit();
+    // Replayed tokens take the sums they were decoded with (IC-D229).
+    return prompt_route() ? std::min(prompt_limit(), narrow_a8(model_) ? kCpuSharedColumns : kResidentPromptColumns) : prompt_limit();
 }
 
 ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTiming*) {
@@ -409,6 +413,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     } else if (!l.prefix.taps.empty()) {
         n = std::min(n, l.prefix.taps.front().position - l.processed);
     }
+    const double encoded = l.timings.vision_seconds; // before this call: what it adds is no prompt time (IC-D239)
     PrefillProgress result;
     result.summary.prompt_tokens = l.prompt;
     result.summary.reused_prompt_tokens = l.reused;
@@ -434,7 +439,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
         if (!result.complete && !l.gate.undecided()) { capture_prefix(l, s.lane); }
     }
     result.timing = elapsed(start, wait_ns_);
-    l.timings.prefill_seconds += result.timing.elapsed_ns() * 1e-9;
+    l.timings.prefill_seconds += std::max(0.0, result.timing.elapsed_ns() * 1e-9 - (l.timings.vision_seconds - encoded));
     return result;
 }
 
@@ -790,6 +795,8 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
         // (publish_endpoint) has no next turn.
         try {
             if (l.options.publish_endpoint) { capture_generated(l, s.lane, pc::kBlockTokens); }
+        } catch (const DeviceMemoryExhausted&) {
+            result.device_error = std::current_exception(); // the reply is whole; the Engine recovers the device
         }
         catch (const std::exception& e) {
             expert_diagnostic(DiagnosticLevel::Warning, std::string("Mistral 5 did not cache a reply: ") + e.what());
@@ -817,15 +824,26 @@ void Program::fail_all_cleanup() noexcept {
     }
 }
 
-bool Program::recover_after_failure() noexcept {
+bool Program::recover_after_failure(runtime::RecoveryCause cause) noexcept {
+    const bool shortage = cause == runtime::RecoveryCause::MemoryShortage;
+    const bool refill   = cache_ && (shortage || cache_->half_changed());
+    if (refill) { cache_->forget_loans(); }
     const auto a = cudaStreamSynchronize(device_.stream);
     const auto b = cudaStreamSynchronize(device_.transfer_stream);
     const bool staged = stage_.drain();
     fail_all_cleanup();
+    if (shortage && prefix_) { ledger_.rebuild(*prefix_); }
     // A failed service or a missed heartbeat poisons its shared
     // channel. Do not admit another round on that instance.
-    return a == cudaSuccess && b == cudaSuccess && staged &&
-           (!expert_error_ || !*static_cast<const std::uint32_t*>(expert_error_->data()));
+    if (a != cudaSuccess || b != cudaSuccess || !staged ||
+        (expert_error_ && *static_cast<const std::uint32_t*>(expert_error_->data()))) {
+        return false;
+    }
+    if (refill) {
+        if (!cache_->rebuild(device_.stream)) { return false; }
+        if (elastic_) { elastic_->resync(); }
+    }
+    return true;
 }
 
 PhysicalUsage Program::physical_usage() const noexcept {

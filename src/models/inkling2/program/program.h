@@ -498,7 +498,7 @@ public:
     [[nodiscard]] AbortResult abort(SequenceHandle sequence) noexcept;
 
     void fail_all_cleanup() noexcept;
-    [[nodiscard]] bool recover_after_failure() noexcept;
+    [[nodiscard]] bool recover_after_failure(runtime::RecoveryCause cause) noexcept;
     void shutdown_cleanup() noexcept;
 
     // Teacher-forced scoring (ProgramOptions::causal_scoring; an idle Program).

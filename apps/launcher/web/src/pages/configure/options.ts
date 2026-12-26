@@ -1140,6 +1140,19 @@ const VISION: FormSection = {
       max: 64,
       more: true,
     },
+    {
+      kind: "select",
+      flag: "--remote-media",
+      label: "Remote media URLs",
+      help: "Whether a request may name a picture, video or PDF by a public URL for this PC to fetch. On by default.",
+      usage: "Turn off if the people using the model should not make this PC fetch addresses.",
+      options: [
+        { value: "on", label: "on" },
+        { value: "off", label: "off" },
+      ],
+      unsetLabel: "on (default)",
+      more: true,
+    },
   ],
 };
 

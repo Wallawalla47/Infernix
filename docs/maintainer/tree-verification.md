@@ -275,7 +275,11 @@ sampled tree rounds (Qwen3.5 and Qwen4, DFlash2 and n-gram trees) on the default
 Gumbel and transport rows keep their bits.
 
 Counter keys use the logical position `L + depth + 1` of the emitted token, exactly as the chain
-does (`L` is the old round length). One node per depth is processed in a walk, so no key repeats.
+does (`L` is the old round length). One node per depth is processed in a walk, so no key repeats. The transport
+rule reads every column's uniform, the failed ones too, so it has a purpose of its own and the depth in its index
+(`speculative_transport_index`): until 2026-12-25 it shared the walk's purpose and named the column alone, and the next
+tree round tested a draft with a number that had already failed (IC-D175). At one position a later round's columns are
+less deep, so no number is read twice. Sampled n-gram tree rounds emit other tokens since then, from the same distribution.
 With m=1 the loop is the chain acceptance, bit for bit. Greedy rows accept the child equal to the
 (penalty-adjusted) target argmax of `p_v`, if any, and otherwise emit that argmax.
 

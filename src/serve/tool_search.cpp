@@ -2,6 +2,7 @@
 
 #include "serve/request_json.h"
 #include "text/unicode.h"
+#include "text/json_input.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1229,7 +1230,7 @@ std::vector<std::string> tokenize(std::string_view text) {
 std::vector<std::string> searched_fields(const ToolDefinition& tool) {
     std::vector<std::string> fields{tool.name};
     if (!tool.description.empty()) { fields.push_back(tool.description); }
-    const RequestJson schema = RequestJson::parse(tool.input_schema_json, nullptr, false);
+    const RequestJson schema = text::parse_ordered_json(tool.input_schema_json, false);
     if (!schema.is_object() || !schema.contains("properties") ||
         !schema.at("properties").is_object()) {
         return fields;

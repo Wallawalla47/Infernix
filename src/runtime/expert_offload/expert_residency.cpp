@@ -104,11 +104,7 @@ ExpertResidency::ExpertResidency(const ExpertLayout& layout, std::vector<const s
             pool.arena = std::make_unique<VmmArena>(device, total_bytes, kChunkBytes);
             pool.limit = static_cast<std::uint32_t>(std::min<std::uint64_t>(pool.limit, pool.arena->reserved_bytes() / pitch));
         }
-        // The pool ticks once per call of its layers: its halving period is their share.
-        const auto period = static_cast<std::uint32_t>(
-            std::max<std::uint64_t>(1, static_cast<std::uint64_t>(kLfruHalvingPeriod) * layers.size() / layers_));
-        pool.controller = std::make_unique<CacheController>(static_cast<std::uint32_t>(keys), 0, slack_frames(0), 1,
-                                                            pool.limit, period);
+        pool.controller = make_controller(pool);
         pools_.push_back(std::move(pool));
     }
     table_device_ = DeviceBuffer(keys * sizeof(std::int32_t));
@@ -146,6 +142,13 @@ ExpertResidency::ExpertResidency(const ExpertLayout& layout, std::vector<const s
     CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
     CUDA_CHECK(cudaEventCreateWithFlags(&table_ready_, cudaEventDisableTiming));
     table_dirty_ = false;
+}
+
+std::unique_ptr<CacheController> ExpertResidency::make_controller(const Pool& pool) const {
+    // The pool ticks once per call of its layers: its halving period is their share.
+    const auto period = static_cast<std::uint32_t>(
+        std::max<std::uint64_t>(1, static_cast<std::uint64_t>(kLfruHalvingPeriod) * pool.layers.size() / layers_));
+    return std::make_unique<CacheController>(layers_ * experts_, 0, slack_frames(0), 1, pool.limit, period);
 }
 
 ExpertResidency::ExpertResidency(Resident, const ExpertLayout& layout) : layout_(layout), resident_(true) {
@@ -270,6 +273,8 @@ ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream
             return out;
         }
     }
+    require_whole();
+    const Changing changing(*this);
     frames = std::min(frames, frame_limit());
     finish_demotions(compute, true); // held frames return before frames move or go
     sync_copies();
@@ -308,6 +313,8 @@ ExpertResidency::Shrink ExpertResidency::shrink_bytes(std::uint64_t bytes, cudaS
         }
     }
     if (bytes == 0 || !elastic()) { return out; } // without VMM a pool keeps its one allocation
+    require_whole();
+    const Changing changing(*this);
     finish_demotions(compute, true); // held frames return before frames go
     sync_copies();
     publish_landed();
@@ -570,7 +577,7 @@ void ExpertResidency::finish_demotions(cudaStream_t compute, bool wait) {
                 ++it;
                 continue;
             }
-            tier_->refill_release(it->refill);
+            tier_->refill_release(std::exchange(it->refill, HostExpertTier::kNoRefill));
             if (state == 2) {
                 // The read failed: a held frame is copied back over the link instead. Without one (a lent victim's
                 // refill) the slot is freed: the key keeps no host copy.
@@ -592,7 +599,6 @@ void ExpertResidency::finish_demotions(cudaStream_t compute, bool wait) {
                     CUDA_CHECK(cudaEventCreateWithFlags(&it->done, cudaEventDisableTiming));
                 }
                 CUDA_CHECK(cudaEventRecord(it->done, d2h_stream_));
-                it->refill = HostExpertTier::kNoRefill;
                 ++stats_.refill_fallbacks;
                 fell_back = true;
                 ++it;
@@ -725,6 +731,8 @@ void ExpertResidency::upload_records(cudaStream_t compute) {
 
 void ExpertResidency::tier_step(cudaStream_t compute) {
     if (tier_ == nullptr || resident_) { return; }
+    require_whole();
+    const Changing changing(*this);
     tier_->end_round();
     tier_->begin_round(0);
     upload_records(compute);
@@ -751,6 +759,8 @@ void ExpertResidency::freeze(cudaStream_t compute) {
 void ExpertResidency::before_round(cudaStream_t compute, bool landing, bool walking, std::uint32_t stream_slots) {
     if (resident_) { return; }
     const nvtx::ScopedRange range(nvtx::Name::ResidencyBeforeRound, nvtx::Category::Moe);
+    require_whole();
+    const Changing changing(*this);
     release_loads();
     decode_round_ = landing;
     if (!frozen_ && freeze_after_ >= 0 && round_ >= static_cast<std::uint64_t>(freeze_after_)) { freeze(compute); }
@@ -838,6 +848,8 @@ void ExpertResidency::release_reservations() {
 
 void ExpertResidency::publish_promotions() {
     if (resident_) { return; }
+    require_whole();
+    const Changing changing(*this);
     sync_copies();
     publish_landed();
 }
@@ -909,6 +921,8 @@ void ExpertResidency::after_parts(cudaStream_t compute, std::span<const RoundPar
 void ExpertResidency::finish_round(cudaStream_t compute, std::span<const RoundPart> parts,
                                    std::span<const std::uint8_t> live, std::span<const std::int32_t> lanes) {
     const nvtx::ScopedRange range(nvtx::Name::ResidencyAfterRound, nvtx::Category::Moe);
+    require_whole();
+    const Changing changing(*this);
     release_loads();
     auto* table = static_cast<std::int32_t*>(table_host_.data());
     for (auto& pool : pools_) { pool.commands.clear(); }
@@ -1215,6 +1229,115 @@ std::uint32_t ExpertResidency::warm_start(const SavedState& state, std::uint32_t
     return loaded;
 }
 
+// ---- after a GPU memory shortage -----------------------------------------------------------------------
+
+void ExpertResidency::report_half_changed() {
+    throw DeviceMemoryExhausted("out of device memory: an earlier shortage left the expert cache half changed");
+}
+
+void ExpertResidency::forget_loans() noexcept {
+    if (resident_) { return; }
+    ++generation_;
+    half_changed_ = true; // until rebuild(): a lane's release must start nothing here
+}
+
+void ExpertResidency::reset(cudaStream_t compute) {
+    load_commands_.clear();
+    hold_loads_ = held_ = false;
+    reserved_.clear();
+    landing_per_layer_ = 0;
+    landing_uploaded_  = true; // the next round writes the landing table whatever it reserves
+    decode_round_      = false;
+    for (Batch& batch : in_flight_) { spare_events_.push_back(batch.done); }
+    in_flight_.clear();
+    bounce_pending_[0] = bounce_pending_[1] = false;
+    if (tier_ != nullptr) {
+        auto& host               = tier_->controller();
+        const std::uint32_t keys = layers_ * experts_;
+        // What VRAM took or was to take from RAM: the pins of the loads and of the queue go, and a copy of an expert that
+        // VRAM held too is its only one now.
+        for (std::uint32_t key = 0; key < keys; ++key) {
+            if (std::exchange(copies_in_flight_[key], std::uint16_t{0}) != 0) { host.promotion_completed(key, false); }
+            if (std::exchange(queue_pinned_[key], std::uint8_t{0}) != 0) { host.unqueued(key); }
+            queue_mark_[key] = 0;
+            demoting_[key]   = 0;
+            if (const std::int32_t slot = host.slot_of(key);
+                slot >= 0 && host.state(static_cast<std::uint32_t>(slot)) == expert_cache::SlotState::kShadow) {
+                std::uint32_t unused = 0;
+                (void)host.vram_evicted(key, false, unused);
+            }
+        }
+        queue_pinned_keys_.clear();
+        // The demotions under way: a record read from the artifact counts once it is there, a frame's copy never does.
+        for (const auto& demotion : demotions_) {
+            bool landed = false;
+            if (demotion.refill != HostExpertTier::kNoRefill) {
+                while (tier_->refill_state(demotion.refill) == 0) { std::this_thread::yield(); }
+                landed = tier_->refill_state(demotion.refill) == 1;
+                tier_->refill_release(demotion.refill);
+            }
+            if (landed) {
+                host.demotion_completed(demotion.key, demotion.slot, false);
+            } else {
+                host.demotion_failed(demotion.key, demotion.slot);
+            }
+            if (demotion.done != nullptr) { spare_events_.push_back(demotion.done); }
+        }
+        demotions_.clear();
+        // One whose copy was refused before it was listed.
+        for (std::uint32_t slot = 0; slot < host.config().slots; ++slot) {
+            if ((host.pins(slot) & expert_cache::kPinD2H) != 0) { host.demotion_failed(host.key(slot), slot); }
+        }
+    }
+    for (Pool& pool : pools_) {
+        // A resize that stopped half way can have unmapped chunks the count still names.
+        if (pool.arena) {
+            pool.frames = static_cast<std::uint32_t>(std::min<std::uint64_t>(pool.frames, pool.arena->mapped_bytes() / pool.pitch));
+        }
+        pool.controller = make_controller(pool);
+        pool.commands.clear();
+        pool.controller->resize(pool.frames, pool.commands);
+        pool.commands.clear();
+    }
+    stats_.lent_frames = 0;
+    lend_broken_       = false;
+    frozen_            = false;
+    std::fill_n(static_cast<std::int32_t*>(table_host_.data()), static_cast<std::size_t>(layers_) * experts_, -1);
+    upload_table(compute);
+    if (tier_ != nullptr) {
+        dirty_.clear();
+        tier_->take_dirty(dirty_);
+        dirty_.clear();
+        auto* records = static_cast<const std::uint8_t**>(records_host_.data());
+        for (std::uint32_t key = 0; key < layers_ * experts_; ++key) { records[key] = tier_->record_tagged(key); }
+        upload_pinned(records_device_.p, records_host_.data(), records_device_.bytes, compute);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(compute));
+    half_changed_ = false;
+}
+
+bool ExpertResidency::rebuild(cudaStream_t compute) noexcept {
+    if (resident_) { return true; }
+    // A second shortage while the caller's is not over: what it left is reset as well, this time without loads.
+    try {
+        if (!settle_after_memory_exhausted()) { return false; }
+        const SavedState ranking = saved_state();
+        for (const bool warm : {true, false}) {
+            try {
+                reset(compute);
+                if (warm) {
+                    const Changing changing(*this);
+                    (void)warm_start(ranking, std::numeric_limits<std::uint32_t>::max(), frames(), compute);
+                }
+                return true;
+            } catch (const DeviceMemoryExhausted&) {
+                if (!warm || !settle_after_memory_exhausted()) { return false; }
+            }
+        }
+        return false;
+    } catch (...) { return false; }
+}
+
 std::uint32_t ExpertResidency::pool_lendable(const Pool& pool) const noexcept {
     // A quarter of the frames is never lent, and a lease is one contiguous run: after a lease in the
     // middle of the pool the next one fits only the longest piece left (FP8 SSD tier, 16,384-token
@@ -1297,16 +1420,20 @@ std::uint32_t ExpertResidency::apply_moves(Pool& pool, cudaStream_t compute) {
 ExpertResidency::FrameLease ExpertResidency::lend(std::uint64_t bytes, cudaStream_t compute,
                                                   std::span<const cudaStream_t> writers) {
     if (pools_.empty()) { throw std::logic_error("expert residency: no frames to lend"); }
+    require_whole();
     if (lend_broken_) { throw std::runtime_error("expert residency: an earlier frame loan failed and could not be recovered"); }
     const std::size_t p = lend_pool();
     Pool& pool          = pools_[p];
     const auto count    = static_cast<std::uint32_t>((bytes + pool.pitch - 1) / pool.pitch);
     if (count == 0 || count > pool_lendable(pool)) { throw std::logic_error("expert residency: cannot lend that many bytes"); }
-    finish_demotions(compute, true); // a held frame must not be lent
-    // The run's experts move by device copies, which need every promotion landed and published.
-    sync_copies();
-    publish_landed();
-    release_reservations();
+    {
+        const Changing changing(*this);
+        finish_demotions(compute, true); // a held frame must not be lent
+        // The run's experts move by device copies, which need every promotion landed and published.
+        sync_copies();
+        publish_landed();
+        release_reservations();
+    }
     const std::vector<std::uint8_t> busy(pool.frames, 0);
     const std::optional<std::uint32_t> first = pool.controller->choose_run(count, busy);
     if (!first) { throw std::logic_error("expert residency: no run of frames to lend"); }
@@ -1323,7 +1450,8 @@ ExpertResidency::FrameLease ExpertResidency::lend(std::uint64_t bytes, cudaStrea
     // complete or return it (run_lend_steps), so a throw never leaves loaned frames without an owner.
     FrameLease lease{static_cast<std::uint32_t>(p), *first, count,
                      DeviceSpan{pool.base() + static_cast<std::size_t>(*first) * pool.pitch,
-                                static_cast<std::size_t>(count) * pool.pitch}};
+                                static_cast<std::size_t>(count) * pool.pitch},
+                     generation_};
     stats_.lent_frames += count;
     bool settled = false;
     expert_cache::LendSteps steps;
@@ -1351,6 +1479,9 @@ ExpertResidency::FrameLease ExpertResidency::lend(std::uint64_t bytes, cudaStrea
     bool unrecoverable = false;
     try {
         expert_cache::run_lend_steps(steps, unrecoverable);
+    } catch (const DeviceMemoryExhausted&) {
+        half_changed_ = half_changed_ || unrecoverable; // a rebuild puts it right
+        throw;
     } catch (const std::exception& error) {
         if (!unrecoverable) { throw; }
         // The run's frames and the device table could not be restored: not an error a request recovery can repair
@@ -1372,7 +1503,8 @@ ExpertResidency::FrameLease ExpertResidency::split(FrameLease& lease, std::uint6
     if (head >= lease.count) { return {}; }
     FrameLease tail{lease.pool, lease.first + head, lease.count - head,
                     DeviceSpan{static_cast<std::byte*>(lease.memory.data) + static_cast<std::size_t>(head) * pitch,
-                               static_cast<std::size_t>(lease.count - head) * pitch}};
+                               static_cast<std::size_t>(lease.count - head) * pitch},
+                    lease.generation};
     lease.count        = head;
     lease.memory.bytes = static_cast<std::size_t>(head) * pitch;
     return tail;
@@ -1380,6 +1512,12 @@ ExpertResidency::FrameLease ExpertResidency::split(FrameLease& lease, std::uint6
 
 void ExpertResidency::give_back(FrameLease& lease, cudaStream_t compute) {
     if (!lease.valid()) { return; }
+    if (lease.generation != generation_) { // the cache was rebuilt since: the frames are its own again
+        lease = {};
+        return;
+    }
+    require_whole();
+    const Changing changing(*this);
     release_loads();
     Pool& pool = pools_[lease.pool];
     pool.commands.clear();
@@ -1425,7 +1563,10 @@ void ExpertResidency::issue_loads(cudaStream_t compute) {
 }
 
 void ExpertResidency::release_loads() {
-    if (std::exchange(held_, false)) { start_loads(); }
+    if (std::exchange(held_, false)) {
+        const Changing changing(*this);
+        start_loads();
+    }
 }
 
 void ExpertResidency::start_loads() {

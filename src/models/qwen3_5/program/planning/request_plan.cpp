@@ -194,7 +194,11 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
             const std::size_t borrow =
                 (overlay.layout.staging_bytes + 255) / 256 * 256 + window.capacity_bytes;
             if (offload) {
-                if (borrow > offload->engine().residency().lend_capacity_bytes()) {
+                // The window and the pitch ExpertOffload::lend keeps beside it: without the pitch a window within one record of
+                // the largest loan was admitted and could never be lent (IC-D222).
+                const auto& frames   = offload->engine().residency();
+                const auto lent_most = frames.lend_capacity(frames.frames());
+                if (borrow + lent_most.pitch > lent_most.frames * lent_most.pitch) {
                     throw std::invalid_argument("vision overlay window exceeds what the expert cache can lend");
                 }
             } else if (borrow > overlay.ladder_bytes) {
@@ -396,6 +400,11 @@ UnitDemand ProgramImpl::next_unit(const SequenceState& sequence, const RequestCo
             if (tree_columns > extent + 1U && capacity - frontier - 1U >= tree_columns - 1U) {
                 extent = tree_columns - 1U;
             }
+        }
+        // An n-gram tree's depth follows the output budget, its columns do not: the two sides of a tree near the token limit
+        // take up to twice the tokens left (ngram_tree_limits), past the pages those tokens need (IC-D215).
+        if (ngram_tree_nodes != 0 && extent != 0 && !execution_schedule.fixed_speculation) {
+            extent = std::max(extent, std::min(ngram_tree_nodes, capacity - frontier) - 1U);
         }
         demand.main_frontier    = frontier + extent + 1U;
         demand.backend_frontier = speculative_backend == SpeculativeBackend::Mtp

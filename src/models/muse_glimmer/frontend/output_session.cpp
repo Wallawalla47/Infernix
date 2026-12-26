@@ -1,5 +1,6 @@
 #include "models/muse_glimmer/frontend/output_session.h"
 
+#include "models/call_loop.h"
 #include "models/output_text.h"
 #include "models/reasoning_loop.h"
 #include "models/turn_grammar.h"
@@ -39,6 +40,7 @@ struct State {
     std::uint32_t controls = 0;    // applied
     std::uint32_t injected = 0;    // tokens of those
     LoopGuard loop; // over every reasoning message of the turn
+    CallLoopGuard call_loop; // over every message to a tool
     bool wrote_content = false;    // a commentary or answer message has text: the next one starts a paragraph
     bool initial_opener() const noexcept { return phase == Phase::Header && header == "assistant"; }
 };
@@ -86,6 +88,9 @@ struct OutputSession::Impl {
         // Raw output is one content channel without reasoning accounting: refused rather than ignored.
         if (settings.output.raw && settings.thinking.budget) {
             throw std::invalid_argument("Muse Glimmer 1.5: a thinking budget needs split output; raw output does not count thinking");
+        }
+        if (settings.output.raw && settings.thinking.loop != ReasoningLoopAction::Off) {
+            throw std::invalid_argument("Muse Glimmer 1.5: the reasoning loop guard needs split output; raw output does not follow thinking");
         }
         if (plain() || settings.answer_opened) { state.phase = Phase::User; state.header.clear(); }
     }
@@ -136,7 +141,13 @@ struct OutputSession::Impl {
         auto& d = p.next.diagnostics;
         d.structured_call_count += static_cast<std::uint32_t>(calls.size());
         d.tolerant_recovered = d.tolerant_recovered || recovered;
-        for (GeneratedToolCall& call : calls) { p.calls.push_back(std::move(call)); }
+        for (GeneratedToolCall& call : calls) {
+            const auto needs = settings.declarations->required.find(call.name);
+            if (needs != settings.declarations->required.end() && omits_required(call.arguments_json, needs->second)) {
+                ++d.required_arguments_missing; // published as it is
+            }
+            p.calls.push_back(std::move(call));
+        }
     }
 
     // Whether the client can send a call of this name back.
@@ -241,6 +252,7 @@ struct OutputSession::Impl {
         }
         if (s.phase == Phase::Tool) {
             s.tool_body.append(bytes);
+            s.call_loop.read(bytes);
             if (s.tool_body.size() > (1U << 20)) { publish_call_text(p); }
             return FinishReason::None;
         }
@@ -307,6 +319,12 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     for (const auto id : tokens.first(count)) {
         ++decision.accepted_tokens;
         decision.finish_reason = i.token(p, id);
+        if (!decision.finished() && p.next.call_loop.detected()) { // its call is text, whatever a tolerant read makes of a cut one
+            if (p.next.phase == Phase::Tool) { i.publish_call_text(p); }
+            p.next.diagnostics.repeated_call_text = true;
+            decision.finish_reason                = FinishReason::OutputLimit;
+            i.end(p, decision.finish_reason);
+        }
         if (decision.finished()) { break; }
     }
     if (!decision.finished() && decision.accepted_tokens == remaining) {
@@ -401,6 +419,7 @@ runtime::MaskFill OutputSession::grammar_masks(std::span<const TokenId> drafts, 
     return impl_->grammar.masks(drafts, words, held);
 }
 bool OutputSession::constraint_pending() const noexcept { return impl_ && impl_->grammar.pending(); }
+bool OutputSession::constraint_slow() const noexcept { return impl_ && impl_->grammar.slow(); }
 std::exception_ptr OutputSession::constraint_failure() const noexcept {
     return impl_ ? impl_->grammar.failure() : std::exception_ptr{};
 }

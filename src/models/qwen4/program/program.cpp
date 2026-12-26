@@ -183,24 +183,30 @@ DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept {
 
 FinishResult Program::finish(SequenceHandle sequence) noexcept {
     impl_->interrupt_round();
-    impl_->settle_deferred_or_drop();
-    return impl_->finish(sequence);
+    const std::exception_ptr error = impl_->settle_deferred_or_drop();
+    FinishResult out               = impl_->finish(sequence);
+    if (!out.device_error) { out.device_error = error; }
+    return out;
 }
 
 bool Program::can_finish_held(SequenceHandle sequence) const noexcept { return impl_->can_finish_held(sequence); }
 
 FinishResult Program::finish_held(SequenceHandle sequence) noexcept {
     impl_->interrupt_round();
-    impl_->settle_deferred_or_drop();
-    return impl_->finish_held(sequence);
+    const std::exception_ptr error = impl_->settle_deferred_or_drop();
+    FinishResult out               = impl_->finish_held(sequence);
+    if (!out.device_error) { out.device_error = error; }
+    return out;
 }
 
 void Program::release_finished(SequenceHandle sequence) noexcept { impl_->release_finished(sequence); }
 
 AbortResult Program::abort(SequenceHandle sequence) noexcept {
     impl_->interrupt_round();
-    impl_->settle_deferred_or_drop();
-    return impl_->abort(sequence);
+    const std::exception_ptr error = impl_->settle_deferred_or_drop();
+    AbortResult out                = impl_->abort(sequence);
+    if (!out.device_error) { out.device_error = error; }
+    return out;
 }
 
 void Program::fail_all_cleanup() noexcept {
@@ -208,13 +214,13 @@ void Program::fail_all_cleanup() noexcept {
     impl_->release_all();
 }
 
-bool Program::recover_after_failure() noexcept {
+bool Program::recover_after_failure(runtime::RecoveryCause cause) noexcept {
     impl_->interrupt_round();
-    return impl_->recover_after_failure();
+    return impl_->recover_after_failure(cause);
 }
 
 void Program::shutdown_cleanup() noexcept {
-    impl_->settle_deferred_or_drop();
+    (void)impl_->settle_deferred_or_drop();
     impl_->report_cache_layers();
     impl_->release_all();
     impl_->save_expert_state();

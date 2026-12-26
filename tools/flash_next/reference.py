@@ -220,7 +220,8 @@ class Reference:
         self.theta = float(rope["rope_theta"])
         self.rotary = int(self.c["head_dim"] * rope["partial_rotary_factor"])
         self.layer_types = [
-            "full" if kind in ("full_attention", "qwen_sparse_attention") else "linear" for kind in self.c["layer_types"]
+            "full" if kind in ("full_attention", "indexed_attention", "qwen_sparse_attention") else "linear"
+            for kind in self.c["layer_types"]
         ]
         eos = self.c["eos_token_id"]
         self.eos = eos[0] if isinstance(eos, list) else eos

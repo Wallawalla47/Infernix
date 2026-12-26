@@ -29,6 +29,11 @@ inline std::uint64_t mix64(std::uint64_t value) {
     return value ^ (value >> 31);
 }
 
+// One word of the stream `stream` of a fixture seeded `seed`, at (row, at): no period in either.
+inline std::uint64_t fixture_word(std::uint32_t seed, std::uint32_t stream, std::uint64_t row, std::uint64_t at) {
+    return mix64(mix64((static_cast<std::uint64_t>(seed) << 8) ^ stream) ^ (row << 24) ^ at);
+}
+
 inline std::uint32_t float_bits(float f) {
     std::uint32_t u = 0;
     std::memcpy(&u, &f, sizeof(u));
@@ -431,12 +436,10 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
             0x18U, 0x98U, 0x38U, 0xb8U, 0x44U, 0xc4U, 0x7eU, 0xfeU,
         };
         for (std::int32_t row = 0; row < n; ++row) {
-            const std::uint32_t row_mix =
-                static_cast<std::uint32_t>(row) ^ (static_cast<std::uint32_t>(row) >> 7);
+            std::uint64_t word = 0; // sixteen 4-bit picks
             for (std::int32_t column = 0; column < k; ++column) {
-                const std::uint32_t pattern =
-                    row_mix * 13U + static_cast<std::uint32_t>(column) * 7U + seed;
-                packed.payload[static_cast<std::size_t>(row) * k + column] = kCodes[pattern & 15U];
+                if ((column & 15) == 0) { word = detail::fixture_word(seed, 1U, row, column / 16); }
+                packed.payload[static_cast<std::size_t>(row) * k + column] = kCodes[(word >> (4 * (column & 15))) & 15U];
             }
         }
         constexpr std::uint16_t kScales[]{0x3b00U, 0x3b40U, 0x3b80U, 0x3bc0U};
@@ -444,10 +447,11 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
         constexpr float kF32Scales[]{1.7212361e-3F, 2.3398041e-3F, 9.8713506e-4F, 3.0519772e-3F};
         for (std::int32_t row = 0; row < n; ++row) {
             const auto at = packed.scale_plane_offset + static_cast<std::size_t>(row) * word;
+            const std::size_t pick = detail::fixture_word(seed, 2U, row, 0) & 3U;
             if (f32) {
-                std::memcpy(&packed.payload[at], &kF32Scales[(static_cast<std::uint32_t>(row) + seed) & 3U], 4);
+                std::memcpy(&packed.payload[at], &kF32Scales[pick], 4);
             } else {
-                detail::store_u16_le(packed.payload, at, kScales[(static_cast<std::uint32_t>(row) + seed) & 3U]);
+                detail::store_u16_le(packed.payload, at, kScales[pick]);
             }
         }
 
@@ -517,17 +521,14 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
         packed.weight_divisor_offset = packed.scale_plane_offset + packed.scale_plane_bytes;
         packed.payload.assign(static_cast<std::size_t>(packed.weight_divisor_offset) + 4U, 0);
 
+        // Sixteen codes a word, low nibble first: byte j of a word holds columns 2j and 2j + 1 as stored.
         for (std::int32_t row = 0; row < n; ++row) {
-            for (std::int32_t column = 0; column < k; column += 2) {
-                const auto code = [&](std::int32_t logical_column) {
-                    return static_cast<std::uint8_t>(
-                        (static_cast<std::uint32_t>(row) * 13U +
-                         static_cast<std::uint32_t>(logical_column) * 7U + seed) &
-                        0x0fU);
-                };
-                packed.payload[static_cast<std::size_t>(row) * k / 2 +
-                               static_cast<std::size_t>(column / 2)] =
-                    static_cast<std::uint8_t>(code(column) | (code(column + 1) << 4));
+            for (std::int32_t group = 0; group < k / 16; ++group) {
+                const std::uint64_t word = detail::fixture_word(seed, 1U, row, group);
+                for (std::int32_t byte = 0; byte < 8; ++byte) {
+                    packed.payload[static_cast<std::size_t>(row) * k / 2 + static_cast<std::size_t>(group) * 8 + byte] =
+                        static_cast<std::uint8_t>(word >> (8 * byte));
+                }
             }
         }
 
@@ -555,9 +556,7 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
                     static_cast<std::size_t>(row_inner % 32) * 16U +
                     static_cast<std::size_t>(row_inner / 32) * 4U +
                     static_cast<std::size_t>(scale_lane);
-                const std::size_t pattern = (static_cast<std::uint32_t>(row) * 5U +
-                                             static_cast<std::uint32_t>(group) * 3U + seed) &
-                                            7U;
+                const std::size_t pattern = detail::fixture_word(seed, 2U, row, group) & 7U;
                 packed.payload[stored_offset] = kScaleWords[pattern];
             }
         }

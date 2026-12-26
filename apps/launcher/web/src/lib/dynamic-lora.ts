@@ -1,4 +1,22 @@
 import type { ModelFamily } from "./api-types";
+import { setFlag, type TakesValue } from "./args";
+
+/** The parameters the Dynamic LoRA page saves over `args`, those of the configuration as it is now. `choice` null removes
+ * dynamic LoRA; else `conflicts` are turned off, and the always-on adapter is written only when it was chosen on this
+ * page (undefined: what the configuration has, set elsewhere since the page was opened too, stays). */
+export function dynamicLoraArgs(
+  args: readonly string[],
+  choice: { adapter: string; gate: string; always: string | undefined } | null,
+  conflicts: readonly string[],
+  takesValue: TakesValue,
+): string[] {
+  let next = [...args];
+  if (choice !== null) for (const flag of conflicts) next = setFlag(next, flag, null, takesValue);
+  next = setFlag(next, "--dynamic-lora", choice?.adapter.trim() ?? null, takesValue);
+  next = setFlag(next, "--ablation-gate", choice?.gate.trim() ?? null, takesValue);
+  if (choice !== null && choice.always !== undefined) next = setFlag(next, "--lora", choice.always || null, takesValue);
+  return next;
+}
 
 export interface Choice {
   repo: string;

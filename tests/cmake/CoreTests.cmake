@@ -49,6 +49,8 @@ infernix_add_test(infernix_host_memory_test GPU SOURCES "${CMAKE_CURRENT_LIST_DI
   LIBRARIES infernix_core)
 set_tests_properties(infernix_host_memory_test PROPERTIES SKIP_RETURN_CODE 77)
 # The process page-locking limit (core/page_lock_limit.h): reservations, holds, a Host buffer refused before CUDA.
+infernix_add_test(infernix_vision_result_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/qwen3_5/test_vision_result.cpp"
+  LIBRARIES infernix_model_runtime)
 infernix_add_test(infernix_page_lock_limit_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_page_lock_limit.cpp"
   LIBRARIES infernix_core)
 
@@ -76,6 +78,8 @@ set_tests_properties(infernix_device_sync_empty_test PROPERTIES
 infernix_add_test(infernix_temporary_switches_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_temporary_switches.cpp"
   LIBRARIES infernix_core ARGS 0.25)
 set_tests_properties(infernix_temporary_switches_test PROPERTIES ENVIRONMENT "INFERNIX_TMP_CONTINUING_PROMPT=0.25")
+infernix_add_test(infernix_lossless_workspace_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../ops/test_lossless_workspace.cpp"
+  LIBRARIES infernix_ops)
 add_test(NAME infernix_temporary_switches_unset_test COMMAND infernix_temporary_switches_test 0)
 set_property(TEST infernix_temporary_switches_unset_test APPEND PROPERTY LABELS cpu)
 set_tests_properties(infernix_temporary_switches_unset_test PROPERTIES

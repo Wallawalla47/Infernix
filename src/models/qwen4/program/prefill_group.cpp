@@ -153,6 +153,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
                                                         runtime::TokenMaskProvider* masks) {
     const GrammarScope grammar(*this, masks);
     const auto start     = Clock::now();
+    wait_ns_             = 0;
     const cudaStream_t s = device_.stream;
     const std::uint32_t L = c_.num_hidden_layers;
     if (!prefill_groups() || sequences.size() < 2 || sequences.size() > options_.max_concurrency) {
@@ -179,6 +180,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
         const Lane& lane = lanes_[m.index];
         const auto unit  = group_unit(lane);
         if (!unit) { throw std::logic_error("Qwen4: a prefill group's lane does not end its prompt in one unit"); }
+        begin_prompt_unit(lanes_[m.index]);
         m.unit   = *unit;
         m.begin  = static_cast<std::int32_t>(lane.state_tokens);
         m.column = T;
@@ -319,7 +321,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
         // stages its positions in one pinned image, so the one before it has run first.
         bool context_staged = false;
         const auto context = [&](const Member& m, std::int32_t offset, std::int32_t n) {
-            if (context_staged) { device_.synchronize(); }
+            if (context_staged) { wait_device(); }
             dflash2_context(feature_column + m.column + offset, n, m.begin + offset, static_cast<std::int32_t>(m.index));
             context_staged = true;
         };
@@ -332,7 +334,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             if (m.unit.tail == 0) { continue; }
             walk_capture(m.walk, 0, L);
             if (dflash2_) {
-                device_.synchronize();
+                wait_device();
                 if (m.walk.taps[0].staged != 0) {
                     if (const auto events = prefix_->staged_events(m.walk.taps[0].staged); !events.empty()) {
                         CUDA_CHECK(cudaStreamWaitEvent(s, events.back(), 0));
@@ -437,8 +439,8 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
     }
     std::vector<SequenceHandle> handles;
     for (const Member& m : group) { handles.push_back(handle(m.index)); }
-    out.timing.submit_host_ns = elapsed_ns(start);
-    for (const Member& m : group) { lanes_[m.index].prefill_ns += out.timing.submit_host_ns; }
+    out.timing = timing_since(start);
+    for (const Member& m : group) { lanes_[m.index].prefill_ns += out.timing.elapsed_ns(); }
     out.pending.emplace(ContractAccess::make_pending(this, ++next_transaction_, handles,
                                                      {pending_tokens_.data(), static_cast<std::size_t>(N)}, out.timing));
     mark_row_failures(*out.pending, {});

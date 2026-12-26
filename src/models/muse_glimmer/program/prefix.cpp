@@ -283,7 +283,7 @@ bool Program::captures_reply(const Lane& l, std::uint32_t gain) const noexcept {
            !(l.gate.cut() && l.processed < pc::kBlockTokens); // no block key would tell it from a stock request's
 }
 
-void Program::capture_reply(Lane& l, std::uint32_t slot, bool pausing) noexcept {
+std::exception_ptr Program::capture_reply(Lane& l, std::uint32_t slot, bool pausing) noexcept {
     try {
         const std::span<const TokenId> ledger(l.tokens);
         const auto extras = ledger_extras(l);
@@ -293,11 +293,14 @@ void Program::capture_reply(Lane& l, std::uint32_t slot, bool pausing) noexcept 
                                     {.id = ++next_capture_, .lane = slot, .frontier = l.processed, .kind = pc::SnapshotKind::Endpoint, .ends = true,
                                      .prompt = l.prompt, .background = l.options.background, .resume_point = pausing},
                                     device_.stream, [&](std::size_t block, DeviceKVPageHandle page) { map_shared(l, slot, block, page); });
+    } catch (const DeviceMemoryExhausted&) {
+        return std::current_exception();
     } catch (const std::exception& error) {
         if (diagnostics_.callback) {
             diagnostics_.callback(Diagnostic{.level = DiagnosticLevel::Warning, .message = std::string("Muse Glimmer 1.5 did not cache a reply: ") + error.what()});
         }
     }
+    return {};
 }
 
 void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexcept {

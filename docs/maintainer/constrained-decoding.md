@@ -186,7 +186,11 @@ is enqueued, just before the sampler (Qwen3.5 through `PrefillContext::before_fi
 zero-suffix sample too), so the compile overlaps the whole prefill. Until 2026-11-08 Qwen3.5 filled it
 before the step that reaches the prompt's end, so a short prompt (one step) overlapped nothing. A lane whose
 compile is still running yields the prefill turn while another lane has work, so the wait never holds
-another request; it then waits as it did before admission, holding its lane. A compile that fails on
+another request; it then waits as it did before admission, holding its lane. A lane alone goes on with its
+prompt. A compile about to end (within 0.25 s by the token masks made so far, `GrammarSession::slow()`) is
+waited for in the prompt's last call as above; for a slower one the lane stays off that call, so the Engine's
+thread goes on admitting, cancelling and stopping, and a request that arrives is served (until 2026-12-25 it
+waited in the call, for minutes at worst). A compile that fails on
 the worker (no request error is expected there: validation ran before) leaves every mask position dead,
 so the request fails at its first position with that compile's error.
 
@@ -452,7 +456,22 @@ lookahead mask is that reading's, so a token the decoder would read as no call i
 Until 2026-12-03 an xgrammar grammar read the calls too and admitted a few such tokens, which the
 decoder then refused in the committed call (RE-01 stages 2 and 3).
 
-A strict tool's JSON values and constrained raw values (a pattern, a length bound or members) are read
+A raw value whose schema bounds its length alone (`minLength`, `maxLength`, null beside them allowed) is
+counted: the companion follows the value to its terminator and allows the tokens that leave a value within
+the bounds possible (`models/bounded_text.h`, one table per vocabulary; far from the bounds a comparison).
+Nothing compiles for it, and the grammars below take it for free text. Until 2026-12-25 it was a grammar
+too, one rule for each length and each part of the terminator: 142 s of compile at 1,000 characters, and a
+refusal above 5,000. Muse Glimmer counts such values in its calls' companion in the same way.
+
+A mask that refuses the turn's end does not make the model want to go on. Muse Glimmer ends about one call in three right after its last
+`</atem:parameter>`; held to the closing tags, it opened parameters it had made up in 17 of 113 finished calls and in 7 of 120 never left
+them (one request, NVFP4, 26 December 2026). So a companion may name closing bytes the output can leave out
+(`GrammarStateConstraint::implied_closing`): where the matcher admits them, the session's mask also holds what it admits after them, and
+accepting such a token first feeds the matcher those bytes. The reader takes the call as whole. A model can also lose its way
+where no end is right (a JSON string whose quote it takes for closed): every family's output session ends a turn whose calls only
+repeat themselves (`models/call_loop.h`), looking at fixed counts of the request's own tokens, so drafts and other requests do not move it.
+
+A strict tool's JSON values and other constrained raw values (a pattern or members) are read
 by a second compiled grammar, the values grammar (`GrammarCompiler::compile_part`, `tool_grammar.cpp`):
 `<function=T>\n` and each such tool's parameter object from the converter, with nothing required. Each
 value gets its own matcher, forked from one that read `<function=T>\n<parameter=P>`; it takes the

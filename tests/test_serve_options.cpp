@@ -269,6 +269,15 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "invalid archive contract admitted");
     }
+    // IC-D234: --spec auto (the default) copies by itself, so it takes an archive without --ngram-draft-tokens; with
+    // copies off, or a named drafter and none, there is nothing to archive.
+    failures += check(parse_error({"infernix-serve", "model.ninfer", "--ngram-archive-mib", "512",
+                                   "--ngram-session-mib", "128"}).empty(),
+                      "the archive beside the default --spec auto was refused");
+    failures += check(!parse_error({"infernix-serve", "model.ninfer", "--ngram-archive-mib", "512",
+                                    "--ngram-draft-tokens", "0"}).empty() &&
+                          !parse_error({"infernix-serve", "model.ninfer", "--spec", "off", "--ngram-archive-mib", "512"}).empty(),
+                      "an archive without copies was accepted");
     const auto ngram = parse({"infernix-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens",
                               "5", "--ngram-draft-tokens", "15", "--ngram-min-match", "12"});
     failures +=
@@ -2133,6 +2142,17 @@ int main() {
     failures += check(serve_usage_text("infernix-serve").find("--claude-code-prompt") !=
                           std::string::npos,
                       "serve help omits --claude-code-prompt");
+
+    // --remote-media (IC-D325): requests may name public addresses by default; off refuses them.
+    failures += check(defaults.remote_media && parse({"infernix-serve", "model.ninfer"}).remote_media &&
+                          parse({"infernix-serve", "model.ninfer", "--remote-media", "on"}).remote_media &&
+                          !parse({"infernix-serve", "model.ninfer", "--remote-media", "off"}).remote_media,
+                      "--remote-media on|off was not kept (on by default)");
+    failures += check(!parse_error({"infernix-serve", "model.ninfer", "--remote-media", "no"}).empty() &&
+                          !parse_error({"infernix-serve", "model.ninfer", "--remote-media"}).empty(),
+                      "--remote-media took another value");
+    failures += check(serve_usage_text("infernix-serve").find("--remote-media on|off") != std::string::npos,
+                      "serve help omits --remote-media");
 
     // --claude-code-usage-compat: an explicit opt-in for the affected Claude Code streaming usage
     // merge. It never turns on through --claude-code-prompt or any other Claude Code option.

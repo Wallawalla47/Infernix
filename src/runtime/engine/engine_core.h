@@ -422,13 +422,20 @@ public:
     }
 
     [[nodiscard]] RuntimeStats runtime_stats() const {
+        const double unit = running_unit_seconds();
         std::lock_guard lock(stats_mutex_);
-        return published_stats_;
+        RuntimeStats stats         = published_stats_;
+        stats.running_unit_seconds = unit;
+        stats.no_progress_seconds  = without_progress(stats.no_progress_seconds, unit);
+        return stats;
     }
 
     [[nodiscard]] RequestMonitor request_monitor() const {
+        const double unit = running_unit_seconds();
         std::lock_guard lock(stats_mutex_);
-        return published_monitor_;
+        RequestMonitor monitor      = published_monitor_;
+        monitor.no_progress_seconds = without_progress(monitor.no_progress_seconds, unit);
+        return monitor;
     }
 
     [[nodiscard]] bool is_available() const {
@@ -564,10 +571,28 @@ private:
         bool active_ = true;
     };
 
+    // The worker publishes its figures between units, so a unit that never returns (IC-D272: a wait in the driver) froze
+    // them all. The start of the unit it is in is stored apart, and read by whoever asks.
+    [[nodiscard]] double running_unit_seconds() const noexcept {
+        const std::int64_t began = unit_began_ns_.load(std::memory_order_relaxed);
+        if (began == 0) { return 0.0; }
+        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+        return static_cast<double>(std::max<std::int64_t>(now - began, 0)) * 1e-9;
+    }
+    // A unit longer than any ordinary one counts as no progress while it runs.
+    static constexpr double kOrdinaryUnitSeconds = 10.0;
+    [[nodiscard]] static double without_progress(double published, double unit) noexcept {
+        return unit > kOrdinaryUnitSeconds ? std::max(published, unit) : published;
+    }
+
     class ProgramCallScope {
     public:
         explicit ProgramCallScope(EngineCore& owner)
-            : owner_(owner), measurement_(owner.begin_host_phase()) {}
+            : owner_(owner), measurement_(owner.begin_host_phase()) {
+            owner_.unit_began_ns_.store(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(measurement_.started.time_since_epoch()).count(),
+                std::memory_order_relaxed);
+        }
 
         ~ProgramCallScope() noexcept { finish(failed_timing_); }
 
@@ -578,6 +603,7 @@ private:
 
         void finish(runtime::ExecutionTiming timing) noexcept {
             if (!active_) { return; }
+            owner_.unit_began_ns_.store(0, std::memory_order_relaxed);
             owner_.finish_program_call(measurement_, timing);
             active_ = false;
         }
@@ -1860,6 +1886,10 @@ private:
         return complete;
     }
 
+    // The most prompt tokens one prefill unit computes in any family (Qwen4's layer-walk span, kWalkMaxTokens): with more left, the
+    // next unit does not end the prompt.
+    static constexpr std::uint32_t kLargestPrefillUnit = 65536;
+
     // Whether the lane's request may be in a prefill group: prefilling its own prompt (not a Replay), a client's (not
     // the idle next-turn pass), live and runnable (not cancelled, pausing, held by a context transaction or waiting
     // for its grammar).
@@ -2788,7 +2818,9 @@ private:
         }
         // A lane whose grammar still compiles beside its prefill would wait for it at the mask of
         // its prompt's last position, holding this thread. While another lane has work it yields
-        // the prefill turn instead, so that wait never stalls the others (constrained-decoding §3.2).
+        // the prefill turn instead, so that wait never stalls the others (constrained-decoding §3.2). Alone it goes on, and a
+        // compile about to end is waited for in that last call, beside the GPU's work; but for a slow one it stays off the call,
+        // and this thread goes on admitting, cancelling and stopping (IC-D269).
         const auto has_work = [&](std::uint32_t lane) {
             const auto& request = slots_[lane];
             return request && request->sequence &&
@@ -2800,12 +2832,10 @@ private:
         };
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (!prefill_view[lane] || !prefill_view[lane]->output.constraint_pending()) { continue; }
-            for (std::uint32_t other = 0; other < max_concurrency_; ++other) {
-                if (other != lane && has_work(other)) {
-                    prefill_view[lane].reset();
-                    break;
-                }
-            }
+            bool yields = prefill_view[lane]->prefill_remaining_tokens() <= kLargestPrefillUnit &&
+                          prefill_view[lane]->output.constraint_slow();
+            for (std::uint32_t other = 0; other < max_concurrency_ && !yields; ++other) { yields = other != lane && has_work(other); }
+            if (yields) { prefill_view[lane].reset(); }
         }
         // The owner's (or the recovering lane's) while it can run; a blocked one leaves the permit to the
         // lane it waits behind (Scheduler::prefill_turn).
@@ -3086,7 +3116,7 @@ private:
     // other worker error.
     // `failed_requests`, when given: the requests it failed.
     bool recover_locked(const std::exception_ptr& error, bool with_binding = false,
-                        std::uint32_t* failed_requests = nullptr) noexcept {
+                        std::uint32_t* failed_requests = nullptr, RecoveryCause cause = RecoveryCause::Unit) noexcept {
         device_error_after_release_ = nullptr; // this recovery covers a failure a release reported too
         try {
             if ((materializing_ || context_owner_) && !with_binding) { return false; }
@@ -3099,7 +3129,7 @@ private:
                 ++failed;
             }
             paused_.clear();
-            if (!instance_.program->recover_after_failure()) { return false; }
+            if (!instance_.program->recover_after_failure(cause)) { return false; }
             admission_decision_.reset();
             if (materializing_) {
                 // In no list while it binds or restores: answered here, once its transaction is aborted, however its
@@ -3145,18 +3175,51 @@ private:
     // Such a failure belongs to the call shape of the request that met it, which fails as often as a client retries
     // it, with no other unit succeeding meanwhile; each one consumes a request, so they cannot repeat on their own,
     // while one that consumes none (work no request owns) still can, and the bound stops that.
-    bool recover_unit_failure_locked(const std::exception_ptr& error, bool per_request = false) noexcept {
+    bool recover_unit_failure_locked(const std::exception_ptr& error, bool per_request = false,
+                                     RecoveryCause cause = RecoveryCause::Unit) noexcept {
         if (!per_request && ++unit_recoveries_in_a_row_ >= kMaximumUnitRecoveries) {
             fail_all_locked(error);
             return false;
         }
         std::uint32_t failed = 0;
-        if (!recover_locked(error, true, &failed) ||
+        if (!recover_locked(error, true, &failed, cause) ||
             (per_request && failed == 0 && ++unit_recoveries_in_a_row_ >= kMaximumUnitRecoveries)) {
             fail_all_locked(error);
             return false;
         }
         return true;
+    }
+
+    // Every shortage of GPU memory the worker meets ends in one of these two. The error is not sticky: once the enqueued
+    // work has drained the device serves on. Any other error then means its context is lost, which only a restart
+    // recovers (as CUDA_CHECK aborts on one).
+    [[nodiscard]] std::exception_ptr settled_shortage(const DeviceMemoryExhausted& exhausted) noexcept {
+        if (!settle_after_memory_exhausted()) { std::abort(); }
+        ++memory_exhausted_recoveries_;
+        // The device's shortage does not mean the host has memory for its message: the request's error
+        // is the prepared one when the text cannot be built (candidates RX-309).
+        return error_or(device_shortage_error_, [&] {
+            return RequestError(RequestErrorKind::Unavailable, std::string(exhausted.what()) + "; the request can be retried");
+        });
+    }
+    // Of a unit, or of maintenance between rounds. False when the Engine stopped.
+    bool recover_shortage_locked(const DeviceMemoryExhausted& exhausted) noexcept {
+        return recover_unit_failure_locked(settled_shortage(exhausted), false, RecoveryCause::MemoryShortage);
+    }
+    // Of an idle Engine's own work (`what`: a resize, the periodic save). No request fails with it, so such failures in a row
+    // never stop the Engine: after kMaximumUnitRecoveries of them the log alone hears of the next, and what it left half
+    // done raises the shortage again in the next unit that needs it (ExpertResidency::half_changed).
+    bool recover_idle_shortage_locked(const DeviceMemoryExhausted& exhausted, const char* what) noexcept {
+        if (idle_shortages_in_a_row_ >= kMaximumUnitRecoveries) {
+            if (!settle_after_memory_exhausted()) { std::abort(); }
+            publish_diagnostic(diagnostics_, DiagnosticLevel::Warning, "%s failed again: %s", what, exhausted.what());
+            return true;
+        }
+        ++idle_shortages_in_a_row_;
+        const std::exception_ptr error = settled_shortage(exhausted);
+        if (recover_locked(error, true, nullptr, RecoveryCause::MemoryShortage)) { return true; }
+        fail_all_locked(error);
+        return false;
     }
 
     // The worker holds execution_mutex_ across the failing operation and this cleanup, so no
@@ -3247,6 +3310,7 @@ private:
     void save_prefix_cache_if_due() {
         if (prefix_save_interval_.count() == 0 || Clock::now() < next_prefix_save_) { return; }
         const auto started = Clock::now();
+        next_prefix_save_  = started + prefix_save_interval_; // also after a save that throws (IC-D310)
         const auto saved   = instance_.program->save_prefix_cache_now(CancellationView([this] {
             std::lock_guard lock(queue_mutex_);
             return stopping_;
@@ -3489,6 +3553,9 @@ private:
                         std::scoped_lock execution_lock(execution_mutex_);
                         try {
                             save_prefix_cache_if_due();
+                            idle_shortages_in_a_row_ = 0;
+                        } catch (const DeviceMemoryExhausted& exhausted) {
+                            if (!recover_idle_shortage_locked(exhausted, "the periodic prefix cache save")) { return; }
                         } catch (...) {
                             fail_all_locked(std::current_exception());
                             return;
@@ -3506,6 +3573,9 @@ private:
                             try {
                                 hold_queued_sources(); // a hold past its deadline keeps nothing from the resize
                                 instance_.program->maintain();
+                                idle_shortages_in_a_row_ = 0;
+                            } catch (const DeviceMemoryExhausted& exhausted) {
+                                if (!recover_idle_shortage_locked(exhausted, "VRAM or RAM resize outside rounds")) { return; }
                             } catch (const std::exception& error) {
                                 publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
                                                    "VRAM or RAM resize outside rounds failed: %s", error.what());
@@ -3540,6 +3610,8 @@ private:
             if (maintain_busy) {
                 try {
                     instance_.program->maintain_busy();
+                } catch (const DeviceMemoryExhausted& exhausted) {
+                    if (!recover_shortage_locked(exhausted)) { return; }
                 } catch (const std::exception& error) {
                     publish_diagnostic(diagnostics_, DiagnosticLevel::Warning, "RAM resize between rounds failed: %s",
                                        error.what());
@@ -3704,6 +3776,16 @@ private:
                     charge_service(mark);
                     executed = true;
                 }
+                // A reply this round ended is completed before the other requests' prompt call, not after it: its client has the
+                // finish reason, the usage and the end of the stream up to a second earlier (IC-D279). An open context
+                // transaction keeps the order it needs.
+                if (!instance_.program->has_context_transaction() &&
+                    std::any_of(slots_.begin(), slots_.end(), [](const auto& r) { return r && r->terminal_reason; })) {
+                    set_host_work_class(HostWorkClass::Control);
+                    auto finish_boundary = begin_host_phase();
+                    (void)settle_terminal_requests(finish_boundary);
+                    finish_engine_phase(finish_boundary, EngineHostPhase::Boundary);
+                }
                 if (instance_.program->has_context_transaction()) {
                     set_host_work_class(HostWorkClass::Control);
                     auto progress_boundary = begin_host_phase();
@@ -3818,23 +3900,12 @@ private:
                 watch_progress(executed);
                 publish_runtime_stats();
                 raise_device_error_after_release(); // before a successful unit resets the failure count
-                if (executed) { unit_recoveries_in_a_row_ = 0; }
+                if (executed) { unit_recoveries_in_a_row_ = idle_shortages_in_a_row_ = 0; }
             } catch (const RecoverableExecutionError&) {
                 if (!recover_unit_failure_locked(std::current_exception())) { return; }
                 executed = true;
             } catch (const DeviceMemoryExhausted& exhausted) {
-                // Not sticky: once the enqueued work has drained the device serves on. Any other error then
-                // means its context is lost, which only a restart recovers (as CUDA_CHECK aborts on one).
-                if (!settle_after_memory_exhausted()) { std::abort(); }
-                ++memory_exhausted_recoveries_;
-                // The device's shortage does not mean the host has memory for its message: the request's error
-                // is the prepared one when the text cannot be built (candidates RX-309).
-                if (!recover_unit_failure_locked(error_or(device_shortage_error_, [&] {
-                        return RequestError(RequestErrorKind::Unavailable,
-                                            std::string(exhausted.what()) + "; the request can be retried");
-                    }))) {
-                    return;
-                }
+                if (!recover_shortage_locked(exhausted)) { return; }
                 executed = true;
             } catch (const ArenaExhausted& overflow) {
                 // A workspace too small for the unit (a plan that missed an allocation, GitHub #115). The arena
@@ -4004,6 +4075,8 @@ private:
     // workspace_overflow_recoveries).
     static constexpr std::uint32_t kMaximumUnitRecoveries = 8;
     std::uint32_t unit_recoveries_in_a_row_     = 0;
+    std::atomic<std::int64_t> unit_began_ns_{0};     // ProgramCallScope's: the steady clock at the running unit's start, else 0
+    std::uint32_t idle_shortages_in_a_row_      = 0; // recover_idle_shortage_locked's, since work that succeeded
     // A device failure a Program reported after releasing a lane in place (note_device_error_after_release).
     std::exception_ptr device_error_after_release_;
     std::uint64_t memory_exhausted_recoveries_ = 0;

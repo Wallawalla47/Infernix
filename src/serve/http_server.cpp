@@ -7,6 +7,7 @@
 #include "serve/http_transport.h"
 #include "serve/openai_common.h"
 #include "serve/request_log.h"
+#include "serve/unit_watch.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/logger.h>
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -92,6 +94,51 @@ bool refused_as_form(const httplib::Request& request, std::size_t max_request_by
            request.get_header_value_u64("Content-Length") <= max_request_bytes;
 }
 
+// cpp-httplib answers a body it could not read (a pause past the read limit, a connection closed part-way) with a bare
+// 400. It is recognised by a declared length the body never reached; a chunked body, which declares none, by the 400
+// after its headers. The other 400s cpp-httplib gives before reading a body (an Accept header it cannot parse, two
+// framings) are left as they are.
+bool request_body_incomplete(const httplib::Request& request, const httplib::Response& response) {
+    if (response.status != 400 || !response.body.empty()) { return false; }
+    if (request.has_header("Accept") && request.accept_content_types.empty()) { return false; }
+    const bool chunked = request.has_header("Transfer-Encoding");
+    const auto declared = request.get_header_value_u64("Content-Length");
+    return chunked ? declared == 0 : declared > request.body.size();
+}
+
+// The host of a `Host` header, lower-cased, without its port and an IPv6 address's brackets.
+std::string host_name(std::string_view authority) {
+    const bool bracketed  = authority.starts_with('[');
+    std::string_view host = bracketed ? authority.substr(1, authority.find(']') - 1) : authority.substr(0, authority.find(':'));
+    std::string name(host);
+    for (char& c : name) { c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
+    return name;
+}
+
+// A web page whose name is changed to this machine's address (DNS rebinding) is the same site to its browser, which then
+// lets it read every answer; its requests give themselves away by the name they send as Host (IC-D316). True for a
+// request from a page (it carries Origin, or Sec-Fetch-Site other than "none", which is an address the user typed)
+// under a host that is neither an IP address nor localhost: the launcher's rule (launcher/http_access.h). Programs,
+// proxies and containers send neither header, whatever name they use.
+bool page_under_foreign_host(const httplib::Request& request) {
+    const std::string site = request.get_header_value("Sec-Fetch-Site");
+    if (!request.has_header("Origin") && (site.empty() || site == "none")) { return false; }
+    const std::string name = host_name(request.get_header_value("Host"));
+    if (name.empty() || name == "localhost" || name.ends_with(".localhost") || name.find(':') != std::string::npos) {
+        return false;
+    }
+    // An IPv4 address: four runs of digits.
+    int dots = 0;
+    for (const char c : name) {
+        if (c == '.') {
+            ++dots;
+        } else if (c < '0' || c > '9') {
+            return true;
+        }
+    }
+    return dots != 3;
+}
+
 void ensure_http_request_id(const httplib::Request& request, httplib::Response& response) {
     if (is_anthropic_path(request.path) && !response.has_header("request-id")) {
         response.set_header("request-id", new_anthropic_request_id());
@@ -147,7 +194,13 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const ServeOptions
     if (!response.body.empty()) { return httplib::Server::HandlerResponse::Unhandled; }
 
     ApiError error;
-    if (response.status == 413 && refused_as_form(request, options.max_request_bytes)) {
+    if (request_body_incomplete(request, response)) {
+        error.status  = 400;
+        error.type    = "invalid_request_error";
+        error.code    = "request_body_incomplete";
+        error.message = "the request body was not received whole: its connection closed, or it paused for more than " +
+                        std::to_string(kReadTimeoutSec) + " seconds";
+    } else if (response.status == 413 && refused_as_form(request, options.max_request_bytes)) {
         error.status  = 415;
         error.type    = "invalid_request_error";
         error.code    = "unsupported_content_type";
@@ -565,8 +618,27 @@ void HttpServer::register_routes() {
     // A response write waits up to kWriteTimeoutSec (60 s) for a client that stops reading (cpp-httplib's own default
     // is 5 s).
     server_.set_write_timeout(static_cast<time_t>(kWriteTimeoutSec));
+    // A request body waits as long for a client that pauses (cpp-httplib's own default is 5 s, after which a large
+    // request over a network that dropped for a moment was refused; IC-D295). An idle connection is closed by the
+    // keep-alive window above, not by this limit.
+    server_.set_read_timeout(static_cast<time_t>(kReadTimeoutSec));
+    // A stop does not wait for a client that no longer reads its answer, or sends its request in drips: a connection
+    // still open two seconds after the listener stopped is shut down.
+    server_.set_stop_grace(std::chrono::seconds(2));
     server_.set_error_handler([this](const httplib::Request& request, httplib::Response& response) {
-        return handle_unrendered_http_error(options_, request, response);
+        const bool cut      = request_body_incomplete(request, response);
+        const auto rendered = handle_unrendered_http_error(options_, request, response);
+        if (cut) {
+            operational_log_.http_failure(
+                endpoint_name(request.path),
+                make_request_failure(RequestFailurePhase::Http,
+                                     ApiError{.status  = 400,
+                                              .type    = "invalid_request_error",
+                                              .message = "the request body was not received whole",
+                                              .code    = "request_body_incomplete"}),
+                response_request_id(response));
+        }
+        return rendered;
     });
     if (options_.enable_cors) {
         server_.set_default_headers(
@@ -582,6 +654,21 @@ void HttpServer::register_routes() {
 
     server_.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         ensure_http_request_id(req, res);
+        // With a key the key is the guard; with --cors every page is admitted by choice.
+        if (options_.api_key.empty() && !options_.enable_cors && page_under_foreign_host(req)) {
+            ApiError error;
+            error.status  = 403;
+            error.type    = "invalid_request_error";
+            error.code    = "foreign_host";
+            error.message = "a web page reaches this server by IP address or localhost, not by another name (start it "
+                            "with --api-key or --cors to allow that)";
+            if (is_anthropic_path(req.path)) {
+                write_anthropic_error(res, error, res.get_header_value("request-id"));
+            } else {
+                write_openai_error(res, error);
+            }
+            return httplib::Server::HandlerResponse::Handled;
+        }
         if (options_.api_key.empty() || req.path == "/health" || req.method == "OPTIONS") {
             return httplib::Server::HandlerResponse::Unhandled;
         }
@@ -869,6 +956,13 @@ bool HttpServer::listen() {
 }
 
 void HttpServer::run_engine_watch() {
+    // Made now: once the driver hangs, a CUDA call of this thread would hang too.
+    GpuSampler gpu;
+    try {
+        gpu = make_gpu_sampler(options_.device, [](int device) { return std::make_shared<const infernix::GpuTelemetry>(device); });
+    } catch (...) {} // without readings a lost unit is reported, and the process stays
+    UnitWatch units;
+    std::uint32_t looks = 0;
     for (;;) {
         {
             std::unique_lock lock(watch_mutex_);
@@ -883,6 +977,23 @@ void HttpServer::run_engine_watch() {
             server_.stop();
             return;
         }
+        if (++looks % 4 != 0) { continue; } // a unit's age once a second
+        try {
+            const double seconds = service_->runtime_stats().running_unit_seconds;
+            std::optional<std::uint32_t> busy;
+            if (seconds >= UnitWatch::kWarnSeconds && gpu) {
+                if (const auto sample = gpu(); sample.has_utilization) { busy = sample.utilization; }
+            }
+            switch (units.observe(seconds, busy, UnitWatch::Clock::now())) {
+            case UnitWatch::Verdict::None: break;
+            case UnitWatch::Verdict::Warn: operational_log_.unit_overdue(seconds); break;
+            case UnitWatch::Verdict::Lost:
+                // The Engine's thread holds what every orderly end waits for.
+                operational_log_.unit_lost(seconds, kEngineFailureExitStatus);
+                std::fflush(nullptr);
+                std::_Exit(kEngineFailureExitStatus);
+            }
+        } catch (...) {} // a reading or a log line that failed: the next second looks again
     }
 }
 

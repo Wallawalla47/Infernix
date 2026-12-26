@@ -34,10 +34,12 @@
 #include "runtime/expert_offload/expert_offload.h"
 #include "models/qwen4/program/ngram_gate_testing.h"
 #include "dflash2_drafter.h"
+#include "resident_experts.h"
 #include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -285,6 +287,72 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
     return 0;
 }
 
+// With resident experts a prompt call that is not the last returns while the device still has it before it, and the next round
+// is another request's. Here the device reaches the prompt call late: its gate must still find the word it waits for, not the
+// round's (they shared one word until 2026-12-25: every running request failed on the GPU's wait).
+int late_prompt_call(const char* artifact, const char* ngram) {
+    using namespace infernix::models::qwen4::testing;
+    failures = 0;
+    infernix::EngineOptions options;
+    options.artifact_path = artifact;
+    if (ngram != nullptr) { options.ngram_volume_path = ngram; }
+    options.ngram_residency = infernix::NgramResidency::Volume;
+    options.max_context     = 4096;
+    options.max_concurrency = 2;
+    options.prefill_chunk   = 512;
+    options.kv_cache        = infernix::KvCacheStorage::Int8Group64;
+    options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(8192);
+    options.context_cache.host_capacity_bytes = 1ULL << 30;
+    if (!infernix::test::resident_experts(options)) {
+        std::printf("  left out: a prompt call of offloaded experts ends before the next round begins\n");
+        return 0;
+    }
+    const infernix::test::ScopeExit disarm([] { hold_next_gated_prompt_call(std::chrono::milliseconds(0)); });
+    try {
+        infernix::Engine engine(options, infernix::test::engine_host());
+        struct Began final : infernix::OutputSink {
+            std::atomic<bool> decoding{false};
+            void start(infernix::GenerationStart) override {}
+            void progress(infernix::PromptProgress) override {}
+            void timing(infernix::GenerationTimingObservation at) override {
+                if (at.generated_tokens >= 1) { decoding = true; }
+            }
+            void publish(infernix::OutputDelta) override {}
+            void tool_call(infernix::ToolCallDelta) override {}
+        } sink;
+        std::string writer_error, prompt_error;
+        std::uint32_t written = 0;
+        infernix::GenerationObservationOptions observation;
+        observation.live_timings = true;
+        std::thread writer([&] {
+            try {
+                written = static_cast<std::uint32_t>(
+                    engine.submit(engine.prepare(story()), greedy(1500), infernix::OutputConsumerMode::Streaming, observation)
+                        .wait(&sink)
+                        .generated_token_ids.size());
+            } catch (const std::exception& e) { writer_error = e.what(); }
+            sink.decoding = true;
+        });
+        while (!sink.decoding) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+        hold_next_gated_prompt_call(std::chrono::milliseconds(60));
+        try {
+            auto input       = story();
+            std::string text = "Summarise these notes.\n";
+            for (int i = 1; i <= 100; ++i) { text += "Note " + std::to_string(i) + ": shelf " + std::to_string(i * 7919 % 1000) + " was counted twice.\n"; }
+            input.messages.front().parts.front().text = std::move(text);
+            (void)engine.generate(engine.prepare(input), greedy(8));
+        } catch (const std::exception& e) { prompt_error = e.what(); }
+        writer.join();
+        check(!gated_prompt_hold_armed(), "the device was held before a gated prompt call beside a decoding request");
+        check(prompt_error.empty(), "the prompt whose call the device reached late completed" + (prompt_error.empty() ? "" : ": " + prompt_error));
+        check(writer_error.empty() && written != 0, "the request that decoded beside it completed" + (writer_error.empty() ? "" : ": " + writer_error));
+    } catch (const std::exception& error) {
+        std::printf("FAIL: %s\n", error.what());
+        return 1;
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 } // namespace
 
 INFERNIX_REAL_TEST(expert_fault) {
@@ -302,6 +370,8 @@ INFERNIX_REAL_TEST(expert_fault) {
     const char* drafter = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
     std::printf("plain decoding:\n");
     int status = run(artifact, ngram, nullptr);
+    std::printf("a prompt call the device reaches late:\n");
+    status += late_prompt_call(artifact, ngram);
     if (drafter != nullptr) {
         std::printf("DFlash2 drafting:\n");
         status += run(artifact, ngram, drafter);

@@ -398,7 +398,7 @@ void restart(const char* file) {
     require(!fs::exists(o.route_trace_path) && !fs::exists(o.expert_state_path), "plan produced files");
     std::vector<TokenId> ids, expected;
     {
-        Engine engine(o);
+        Engine engine = infernix::test::start_engine(o);
         require(!engine.load_summary().prefix_cache.restored, "unexpected startup state");
         const auto sample = engine.tokenize_text("Base case for the proof by induction. ");
         for (int i = 0; i < 390; ++i) { ids.push_back(sample[i % sample.size()]); }
@@ -428,7 +428,7 @@ void restart(const char* file) {
     std::vector<TokenId> warm_probe;
     std::uint64_t saved_hits = 0;
     {
-        Engine engine(o);
+        Engine engine = infernix::test::start_engine(o);
         const auto restored = engine.load_summary().prefix_cache;
         require(restored.restored && restored.snapshots && restored.blocks >= 6, "missing persisted path");
         warm_probe = first_call_hits(engine, true);
@@ -463,7 +463,7 @@ void restart(const char* file) {
         o.fast_paths = false;
     }
     {
-        Engine engine(o);
+        Engine engine = infernix::test::start_engine(o);
         const auto rejected = engine.load_summary().prefix_cache;
         (void)first_call_hits(engine, false);
         require(rejected.attempted && !rejected.restored && !rejected.message.empty(), "weight or route mismatch accepted");
@@ -483,7 +483,7 @@ void restart(const char* file) {
     o.context_cache.ssd_directory = dir;
     o.context_cache.ssd_capacity_bytes = 512ULL << 20;
     o.context_cache.ssd_write_bytes_per_hour = ContextCacheOptions::kSsdWritesUnlimited;
-    Engine engine(o);
+    Engine engine = infernix::test::start_engine(o);
     require(first_call_hits(engine, true) == warm_probe && probe_hits < saved_hits,
             "expected a calibrated fallback after rejecting the saved identity");
     for (int i = 0; i < 4; ++i) {

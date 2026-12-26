@@ -6,6 +6,7 @@
 
 #include "infernix/types/memory.h"
 
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -22,5 +23,11 @@ inline constexpr int kPlanFailedExitStatus     = 1;
 [[nodiscard]] std::string render_plan_json(const infernix::EnginePlan& plan);
 // The object a failed plan leaves: {"schema": 1, "error": message}.
 [[nodiscard]] std::string render_plan_error_json(std::string_view message);
+// Writes a report to `path`, or to standard output for "-" and /dev/stdout; false when it could not.
+[[nodiscard]] bool write_plan_report(const std::filesystem::path& path, std::string_view body);
+// For a run refused before its options could be checked against each other (IC-D238): the error object goes to `path`
+// when that cannot lose anything, standard output, a pipe, no file yet, an empty one or an earlier report. A --plan that
+// names another file (the artifact, a log) leaves it as it is.
+void write_refused_plan(const std::filesystem::path& path, std::string_view message) noexcept;
 
 } // namespace infernix::serve

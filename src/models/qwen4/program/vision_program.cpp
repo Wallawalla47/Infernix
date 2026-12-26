@@ -214,6 +214,7 @@ void ProgramImpl::vision_step(Lane& lane) {
         v.layout = std::make_unique<vx::VisionPassLayout>(vx::plan_vision_pass(config, *parameters_.vision, patches));
         if (v.layout->bytes > arena.bytes) { throw std::logic_error("Qwen4: the Vision pass exceeds its window"); }
         v.timer.emplace();
+        lane.tower_wait = {.started = Clock::now(), .ahead = {}};
         v.pass = std::make_unique<vx::VisionTowerPass>(device_, config, *weights, std::move(items), arena, *v.layout,
                                                        v.stream.get());
     }

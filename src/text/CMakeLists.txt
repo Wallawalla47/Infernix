@@ -1,4 +1,5 @@
 add_library(infernix_text STATIC
+  python_float.cpp
   unicode.cpp
   encoded_span_cache.cpp
   tokenizer.cpp

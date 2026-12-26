@@ -26,10 +26,12 @@ constexpr std::uint32_t kWriteJobs = 2;
 // refused scans once in two seconds, not ten times a second.
 constexpr std::chrono::milliseconds kWriteRetry{100};
 constexpr std::chrono::milliseconds kWriteRetryMax{2000};
-// After this many failed writes in a row the tier stops writing (reads go on). A write that lands resets the run
+// After this many failed writes in a row the tier stops writing for kWritePause (reads go on), says so once, and then tries
+// again: three failures take milliseconds, a drive that wakes up or a loose cable longer. A write that lands resets the run
 // (DR-864): transient failures spread over a long session never add up to a stop; Counters::write_failures keeps
 // the total.
 constexpr std::uint64_t kWriteFailureLimit = 3;
+constexpr std::chrono::minutes kWritePause{5};
 // Consecutive slabs join one I/O up to this size: several in flight reach a drive's sequential rate.
 constexpr std::size_t kMaxIoBytes = 8U << 20U;
 // Only batches this large measure a rate (smaller ones measure latency).
@@ -43,6 +45,7 @@ constexpr std::size_t kSpareStaging = 1;
 std::atomic<std::uint32_t> g_refused_codec_posts{0}; // testing::refuse_ssd_codec_posts
 std::atomic<std::uint32_t> g_refused_writes{0};      // testing::fail_ssd_writes
 std::atomic<std::uint32_t> g_failed_writes{0};
+std::atomic<std::uint32_t> g_write_pause_ms{0}; // testing::set_ssd_write_pause
 
 // Takes one of an injected count, if any is left.
 bool take_injected(std::atomic<std::uint32_t>& count) noexcept {
@@ -54,6 +57,7 @@ bool take_injected(std::atomic<std::uint32_t>& count) noexcept {
 } // namespace
 
 void testing::refuse_ssd_codec_posts(std::uint32_t count) noexcept { g_refused_codec_posts.store(count); }
+void testing::set_ssd_write_pause(std::uint32_t milliseconds) noexcept { g_write_pause_ms.store(milliseconds); }
 
 void testing::fail_ssd_writes(std::uint32_t refused, std::uint32_t failed) noexcept {
     g_refused_writes.store(refused);
@@ -199,6 +203,33 @@ SsdTier::~SsdTier() {
     if (workers_) { workers_->wait_idle(); }
     file_.wait_idle();
     if (budget_) { budget_->save(SsdWriteBudget::WallClock::now(), SsdWriteBudget::Clock::now()); }
+}
+
+bool SsdTier::writes_paused() const noexcept {
+    return consecutive_write_failures_ >= kWriteFailureLimit && std::chrono::steady_clock::now() < writes_resume_at_;
+}
+
+void SsdTier::write_failed() noexcept {
+    ++counters_.write_failures;
+    if (++consecutive_write_failures_ < kWriteFailureLimit) { return; }
+    const std::uint32_t test = g_write_pause_ms.load(std::memory_order_relaxed);
+    writes_resume_at_ = std::chrono::steady_clock::now() +
+                        (test != 0 ? std::chrono::milliseconds(test) : std::chrono::duration_cast<std::chrono::milliseconds>(kWritePause));
+    if (std::exchange(pause_reported_, true) || !report_) { return; }
+    try {
+        report_(DiagnosticLevel::Warning,
+                "the SSD context tier could not write " + std::to_string(kWriteFailureLimit) + " times in a row" +
+                    (last_error_.empty() ? std::string() : " (" + last_error_ + ")") + ": conversations stay in RAM only, and it tries again every " +
+                    std::to_string(kWritePause.count()) + " minutes; what it holds can still be read");
+    } catch (...) {} // no memory for the line
+}
+
+void SsdTier::write_landed() noexcept {
+    consecutive_write_failures_ = 0;
+    if (!std::exchange(pause_reported_, false) || !report_) { return; }
+    try {
+        report_(DiagnosticLevel::Info, "the SSD context tier writes again");
+    } catch (...) {}
 }
 
 void SsdTier::set_waker(std::function<void()> waker) {
@@ -534,7 +565,8 @@ void SsdTier::apply(PrefixCacheIndex& index) {
             if (done.ok) {
                 counters_.read_bytes += done.bytes;
                 if (done.bytes >= kRateBatchBytes && seconds > 0.0) {
-                    counters_.read_bytes_per_second = static_cast<double>(done.bytes) / seconds;
+                    counters_.read_bytes_per_second = blend_ssd_rate(counters_.read_bytes_per_second, index.config().cost.ssd_bytes_per_second,
+                                                                     static_cast<double>(done.bytes) / seconds);
                     index.set_ssd_rate(counters_.read_bytes_per_second);
                 }
             }
@@ -559,7 +591,7 @@ void SsdTier::apply(PrefixCacheIndex& index) {
                     ++manifest_revision_;
                 }
                 index.complete_ssd_write(job.job);
-                consecutive_write_failures_ = 0;
+                write_landed();
             } else {
                 write_failed();
                 index.abort_ssd_write(job.job);
@@ -596,7 +628,7 @@ bool SsdTier::budget_still_blocked(const PrefixCacheIndex& index) const noexcept
 bool SsdTier::compute_wanted(const PrefixCacheIndex& index, bool count_budget) const noexcept {
     const std::uint64_t room   = index.host_lossless_slabs() + write_slabs_in_flight_;
     const std::uint64_t target = write_back_target(index);
-    return consecutive_write_failures_ < kWriteFailureLimit && writes_in_flight_ < kWriteJobs &&
+    return writes_in_flight_ < kWriteJobs &&
            !(packed_write_busy_ && 2U * room >= target) && !(count_budget && budget_still_blocked(index)) &&
            room < target;
 }
@@ -621,6 +653,7 @@ void SsdTier::publish_due(const PrefixCacheIndex& index) noexcept {
     const bool wanted          = compute_wanted(index, true);
     const bool budget_held     = !wanted && budget_ && compute_wanted(index, false);
     std::chrono::steady_clock::time_point at = next_write_attempt_;
+    if (writes_paused()) { at = std::max(at, writes_resume_at_); } // a pause ends without a wake either
     if (budget_held) { at = std::max(at, budget_ready_at(index)); }
     // The time first: a reader that sees `wanted` then reads the attempt it belongs to, or a later one.
     retry_at_.store(at.time_since_epoch().count(), std::memory_order_relaxed);
@@ -628,7 +661,7 @@ void SsdTier::publish_due(const PrefixCacheIndex& index) noexcept {
 }
 
 void SsdTier::start_write_backs(PrefixCacheIndex& index) {
-    if (consecutive_write_failures_ >= kWriteFailureLimit) { return; }
+    if (writes_paused()) { return; }
     if (budget_ && budget_still_blocked(index)) { return; }
     const auto began = std::chrono::steady_clock::now();
     struct Timed {
@@ -668,9 +701,9 @@ void SsdTier::start_write_backs(PrefixCacheIndex& index) {
     // write at a time fell behind a small Host tier's captures). Raw writes beside a packed one while
     // there is slack made more content clean early and demoted it, losing a snapshot a later resume
     // needed: with slack the tier waits for the packed write.
-    // The failure limit is tested at every start: a write the file refuses at once (issue_write) fails here,
+    // The pause is tested at every start: a write the file refuses at once (issue_write) fails here,
     // inside the loop, and its candidate is offered again.
-    while (consecutive_write_failures_ < kWriteFailureLimit && writes_in_flight_ < kWriteJobs &&
+    while (!writes_paused() && writes_in_flight_ < kWriteJobs &&
            index.host_lossless_slabs() + write_slabs_in_flight_ < target) {
         const bool slack = 2U * (index.host_lossless_slabs() + write_slabs_in_flight_) >= target;
         if (packed_write_busy_ && slack) { break; }

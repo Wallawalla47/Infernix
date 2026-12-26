@@ -4,6 +4,8 @@
 #include "core/arena.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
+#include "ops/common/canonical_math.h"
+#include "ops/hashed_inputs.h"
 #include "ops/op_tester.h"
 #include "ops/direct_bf16_weight.h"
 
@@ -35,7 +37,6 @@ constexpr std::size_t kOutputScanWords    = 1U << 20;
 constexpr int kOracleTBlock               = 8;
 constexpr double kBf16UnitRoundoff        = 1.0 / 256.0;
 constexpr double kA8QuantizationAllowance = 0.04;
-constexpr double kA4QuantizationAllowance = 0.16;
 
 // The criterion belongs to the activation compute path, not to a private kernel, schedule, or
 // launcher selected inside that path. The relative-L2 allowance is one BF16 unit roundoff; the
@@ -43,11 +44,10 @@ constexpr double kA4QuantizationAllowance = 0.16;
 constexpr ReductionCriterion tolerance_for(ActivationCompute activation_compute) {
     switch (activation_compute) {
     case ActivationCompute::A16:
+    case ActivationCompute::A4: // of the product with the A4 rule's activations (quantized_a4)
         return {kBf16UnitRoundoff, kBf16UnitRoundoff, 2.0 * kBf16UnitRoundoff};
     case ActivationCompute::A8:
         return {kA8QuantizationAllowance, kBf16UnitRoundoff, 1.5 * kA8QuantizationAllowance};
-    case ActivationCompute::A4:
-        return {kA4QuantizationAllowance, kBf16UnitRoundoff, kA4QuantizationAllowance};
     }
     throw std::invalid_argument("linear test: unknown activation compute path");
 }
@@ -104,34 +104,9 @@ std::vector<std::int32_t> sampled_indices(std::int32_t extent) {
     return result;
 }
 
-std::vector<std::uint16_t> make_activation(std::int32_t k, std::int32_t t, std::uint32_t seed,
-                                           ActivationCompute activation_compute) {
-    const std::size_t elements = checked_elements(k, t, "activation");
-    std::vector<std::uint16_t> result(elements);
-    for (std::int32_t token = 0; token < t; ++token) {
-        for (std::int32_t column = 0; column < k; ++column) {
-            std::uint32_t coordinate = seed ^ (static_cast<std::uint32_t>(column) * 0x9e3779b9U) ^
-                                       (static_cast<std::uint32_t>(token) * 0x85ebca6bU);
-            if (activation_compute == ActivationCompute::A16) {
-                const std::uint64_t token_block = static_cast<std::uint64_t>(token / 256);
-                coordinate                      = static_cast<std::uint32_t>(
-                    static_cast<std::uint64_t>(column) * 17U +
-                    static_cast<std::uint64_t>(token) * 31U +
-                    static_cast<std::uint64_t>(seed) * 13U +
-                    token_block * (static_cast<std::uint64_t>(column / 256) * 13U + 47U));
-            } else {
-                coordinate ^= coordinate >> 16;
-                coordinate *= 0x7feb352dU;
-                coordinate ^= coordinate >> 15;
-                coordinate *= 0x846ca68bU;
-                coordinate ^= coordinate >> 16;
-            }
-            const int raw     = static_cast<int>(coordinate & 0xffU);
-            const float value = static_cast<float>(raw - 128) * (1.0F / 256.0F);
-            result[static_cast<std::size_t>(token) * k + column] = test::f32_to_bf16(value);
-        }
-    }
-    return result;
+std::vector<std::uint16_t> make_activation(std::int32_t k, std::int32_t t, std::uint32_t seed) {
+    static_cast<void>(checked_elements(k, t, "activation"));
+    return test::hashed_inputs::activation_bits(k, t, seed);
 }
 
 std::vector<float> materialize_activation(const std::vector<std::uint16_t>& bits, std::int32_t k,
@@ -147,6 +122,23 @@ std::vector<float> materialize_activation(const std::vector<std::uint16_t>& bits
         }
     }
     return result;
+}
+
+// The activations as the A4 route represents them: groups of sixteen, an E4M3 scale s = e4m3(max |x| d / 6) and E2M1 codes
+// e2m1(x d / s), d the weight's input scale divisor. Four bits leave a tenth of the product, and single values more, so an
+// output is held to the product with these values and not to the unquantized one.
+std::vector<float> quantized_a4(std::vector<float> values, float divisor) {
+    namespace canon = ops::canon;
+    for (std::size_t group = 0; group < values.size(); group += 16) {
+        float top = 0.0F;
+        for (std::size_t i = group; i < group + 16; ++i) { top = std::max(top, std::abs(values[i])); }
+        const float scale = canon::e4m3_value(canon::e4m3_rn_satfinite(divisor * top / 6.0F));
+        for (std::size_t i = group; i < group + 16; ++i) {
+            const int twice = scale == 0.0F ? 0 : canon::e2m1_x2(canon::e2m1_rn_satfinite(values[i] * divisor / scale));
+            values[i]       = 0.5F * static_cast<float>(twice) * scale / divisor;
+        }
+    }
+    return values;
 }
 
 struct OutputRead {
@@ -201,9 +193,19 @@ OutputRead read_output(const void* device, std::int32_t n, std::int32_t t,
     return result;
 }
 
+// `quantized`: the product with the A4 rule's activations, empty on the other paths. AllowA4 runs some widths at 16 bits, whose
+// output is the unquantized product.
 int compare_output(std::string_view label, std::span<const double> actual,
-                   std::span<const double> reference, ActivationCompute activation_compute) {
-    return verify_reduction(label, actual, reference, tolerance_for(activation_compute));
+                   std::span<const double> reference, std::span<const double> quantized,
+                   ActivationCompute activation_compute) {
+    const ReductionCriterion criterion = tolerance_for(activation_compute);
+    if (activation_compute != ActivationCompute::A4) { return verify_reduction(label, actual, reference, criterion); }
+    const auto count = static_cast<std::int64_t>(actual.size());
+    if (actual.size() == reference.size() &&
+        reduction_passes(compute_reduction_stats(actual.data(), reference.data(), count), count, criterion)) {
+        return 0;
+    }
+    return verify_reduction(std::string(label) + " (the A4 rule's product)", actual, quantized, criterion);
 }
 
 } // namespace
@@ -337,7 +339,7 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
     const std::vector<float> oracle_weight =
         quantized_weight::materialize_rows_fp32(host_weight, oracle_rows);
     std::vector<std::uint16_t> activation_bits =
-        make_activation(shape.k, maximum->t, shape.seed + 1U, activation_compute);
+        make_activation(shape.k, maximum->t, shape.seed + 1U);
     if (shape.activation_pattern != ActivationPattern::Dense) {
         for (int token = 0; token < maximum->t; ++token) {
             for (int column = 0; column < shape.k; ++column) {
@@ -360,7 +362,8 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
     device_weight.copy_from_host(host_weight.payload.data(), device_weight.bytes);
     const Weight weight = host_weight.device_weight(device_weight.p);
 
-    std::vector<double> full_reference;
+    const bool a4 = activation_compute == ActivationCompute::A4;
+    std::vector<double> full_reference, full_quantized;
     if (shape.comparison == Comparison::Full) {
         const std::vector<std::int32_t> columns = all_indices(maximum->t);
         const std::vector<float> activation =
@@ -368,6 +371,11 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
         full_reference.resize(checked_elements(shape.n, maximum->t, "full reference"));
         cpu_linear_gemm_fp64(oracle_weight.data(), activation.data(), full_reference.data(),
                              shape.n, shape.k, maximum->t);
+        if (a4) {
+            full_quantized.resize(full_reference.size());
+            cpu_linear_gemm_fp64(oracle_weight.data(), quantized_a4(activation, weight.input_scale_divisor).data(),
+                                 full_quantized.data(), shape.n, shape.k, maximum->t);
+        }
     }
 
     int failures = 0;
@@ -429,17 +437,20 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
                 failures += actual.failures;
 
                 if (shape.comparison == Comparison::Full) {
-                    std::span<const double> reference(
-                        full_reference.data(),
-                        checked_elements(shape.n, invocation.t, "reference prefix"));
-                    std::vector<double> negative_reference;
+                    const std::size_t prefix = checked_elements(shape.n, invocation.t, "reference prefix");
+                    std::span<const double> reference(full_reference.data(), prefix);
+                    std::span<const double> quantized(full_quantized.data(), a4 ? prefix : 0);
+                    std::vector<double> negative_reference, negative_quantized;
                     if (replay == 1) {
                         negative_reference.assign(reference.begin(), reference.end());
                         for (double& value : negative_reference) value = -value;
                         reference = negative_reference;
+                        negative_quantized.assign(quantized.begin(), quantized.end());
+                        for (double& value : negative_quantized) value = -value;
+                        quantized = negative_quantized;
                     }
-                    failures +=
-                        compare_output(case_label, actual.selected, reference, activation_compute);
+                    failures += compare_output(case_label, actual.selected, reference, quantized,
+                                               activation_compute);
                 } else {
                     std::vector<float> activation =
                         materialize_activation(activation_bits, shape.k, columns);
@@ -451,8 +462,16 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
                     cpu_linear_gemm_fp64(oracle_weight.data(), activation.data(), reference.data(),
                                          static_cast<std::int32_t>(oracle_rows.size()), shape.k,
                                          static_cast<std::int32_t>(columns.size()));
-                    failures +=
-                        compare_output(case_label, actual.selected, reference, activation_compute);
+                    std::vector<double> quantized;
+                    if (a4) {
+                        quantized.resize(reference.size());
+                        cpu_linear_gemm_fp64(oracle_weight.data(),
+                                             quantized_a4(activation, weight.input_scale_divisor).data(),
+                                             quantized.data(), static_cast<std::int32_t>(oracle_rows.size()),
+                                             shape.k, static_cast<std::int32_t>(columns.size()));
+                    }
+                    failures += compare_output(case_label, actual.selected, reference, quantized,
+                                               activation_compute);
                 }
                 if (replay == 1) {
                     std::vector<std::uint16_t> after(activation_bits.size());

@@ -34,6 +34,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -86,6 +87,7 @@ struct PromptImage {
 // The tools a prompt makes callable: the listed ones the conversation did not withdraw, then the deferred ones.
 struct PromptTools {
     std::unordered_set<std::string> names;
+    std::unordered_map<std::string, std::vector<std::string>> required; // of each name, the properties its schema requires
     std::vector<DeclaredTool> tools; // in declaration order (the constrained route's)
     bool open = false;               // the client keeps its own tools: any well-formed name is a call
 };

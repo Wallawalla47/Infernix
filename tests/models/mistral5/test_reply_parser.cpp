@@ -193,6 +193,18 @@ int main() {
         return r;
     }(), {CALLS, T("zzz"), ARGS, T("{}")}, {"", "", {{"zzz", "{}"}}});
     {
+        // A call that leaves out a property its tool requires is published as it is, and counted (IC-D327).
+        m5::ReplyRules needs = tools;
+        needs.required       = {{"bash", {"command"}}};
+        const auto missing = [&](const char* name, const char* arguments) {
+            const Outcome o = run(needs, {CALLS, T(name), ARGS, T(arguments)}, false);
+            check(o.calls.size() == 1 && o.calls.front().arguments == arguments, "a call with a missing argument was changed");
+            return o.diagnostics.required_arguments_missing;
+        };
+        check(missing("bash", "{\"path\": \"a\"}") == 1, "a missing required argument was not counted");
+        check(missing("bash", "{\"command\": \"ls\"}") == 0 && missing("a", "{}") == 0, "a whole call was counted as one with a missing argument");
+    }
+    {
         // But for one the API would not take back, which would end the conversation at the next request.
         const m5::ReplyRules open{.calls = true, .any_name = true, .names = {"kept.name"}, .name_max_length = 12};
         for (const char* name : {"functions.a", "get weather", "caf\xC3\xA9", "mcp__a__b__cd"}) {

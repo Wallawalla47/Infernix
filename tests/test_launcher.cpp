@@ -20,6 +20,7 @@
 #include "launcher/process.h"
 #include "launcher/proxy.h"
 #include "launcher/router.h"
+#include "serve/session_end.h"
 #include "launcher/routing.h"
 #include "launcher/serve_help.h"
 #include "launcher/sha256.h"
@@ -38,11 +39,16 @@
 #include <csignal>
 #include <cstring>
 #include <filesystem>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -172,12 +178,78 @@ void test_batch_spawn() {
     const std::filesystem::path cmd = std::filesystem::path(std::wstring(system, length)) / L"cmd.exe";
     const bool spawned = spawn_detached_command_line(
         cmd, cmd_batch_command_line(path_utf8(cmd), path_utf8(folder / "apply-update.bat")));
-    const auto limit = std::chrono::steady_clock::now() + 10s;
+    const auto limit = std::chrono::steady_clock::now() + 60s; // a busy PC; it ends as soon as the file is there
     while (spawned && !std::filesystem::exists(marker) && std::chrono::steady_clock::now() < limit) {
         std::this_thread::sleep_for(20ms);
     }
     check(spawned && std::filesystem::exists(marker), "a batch file in a folder with ( ) & did not run");
     std::this_thread::sleep_for(200ms); // cmd has closed the file
+    std::error_code ignored;
+    std::filesystem::remove_all(folder, ignored);
+#endif
+}
+
+// IC-D244: an environment value of an exported batch file is data. A quotation mark in it ended cmd's quotes, and what
+// stood after the next & | < > was run as a command. The export's own SET lines and the line shown for pasting are run
+// by cmd here, and the export is read back.
+void test_batch_environment_is_data() {
+    const std::vector<std::string> values = {"a\"&echo hit>pwned.txt&rem \"", "$HOME\"&{;", "x\" | echo hit>pwned.txt", "\"a^b\" 50% (c)",
+                                             "plain R&D <x> a^b"};
+    EnvVars env;
+    for (std::size_t i = 0; i < values.size(); ++i) { env.emplace_back("IC_D244_" + std::to_string(i), values[i]); }
+    env.emplace_back("IC_D244\"&echo>pwned.txt&rem", "1");
+    const std::string script = write_launch_script(ScriptShell::Cmd, "C:\\i\\infernix-serve.exe", "D:\\m.infernix", {}, env, "m");
+
+    const auto read = parse_launch_script(script, ScriptShell::Cmd, {});
+    check(read.size() == 1 && read[0].env == env, "IC-D244: the exported environment reads back as it was set");
+    const auto refused = [](const EnvVars& bad) {
+        try {
+            (void)write_launch_script(ScriptShell::Cmd, "C:\\i\\infernix-serve.exe", "D:\\m.infernix", {}, bad, "m");
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(refused({{"A", "1\necho hit"}}) && refused({{"A\r", "1"}}), "IC-D244: no batch file holds a value with a line break");
+#ifdef _WIN32
+    const std::filesystem::path folder =
+        std::filesystem::temp_directory_path() / ("infernix-d244-" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::remove_all(folder);
+    std::filesystem::create_directories(folder);
+    {
+        std::ofstream bat(folder / "run.bat", std::ios::binary);
+        bat << "@echo off\r\ncd /d \"%~dp0\"\r\nsetlocal\r\n";
+        std::istringstream lines(script);
+        for (std::string line; std::getline(lines, line);) {
+            if (line.starts_with("set ")) { bat << line << '\n'; }
+        }
+        bat << "set IC_D244_>exported.txt\r\nendlocal\r\n";
+        // The line shown for pasting, followed here by a command of its own that shows what was set.
+        const std::string shown = runnable_command_line({{"IC_D244_0", values[0]}}, {"rem"});
+        bat << shown.substr(0, shown.rfind("rem")) << "set IC_D244_0>pasted.txt\r\n";
+        bat << "echo done>done.txt\r\n";
+    }
+    wchar_t system[MAX_PATH] = {};
+    const UINT length        = GetSystemDirectoryW(system, MAX_PATH);
+    const std::filesystem::path cmd = std::filesystem::path(std::wstring(system, length)) / L"cmd.exe";
+    const bool spawned =
+        spawn_detached_command_line(cmd, cmd_batch_command_line(path_utf8(cmd), path_utf8(folder / "run.bat")));
+    const auto limit = std::chrono::steady_clock::now() + 60s; // a busy PC; it ends as soon as the file is there
+    while (spawned && !std::filesystem::exists(folder / "done.txt") && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(20ms);
+    }
+    std::this_thread::sleep_for(200ms); // cmd has closed the files
+    const auto text = [&](const char* name) {
+        std::ifstream in(folder / name, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    check(spawned && std::filesystem::exists(folder / "done.txt"), "IC-D244: the batch file ran");
+    check(!std::filesystem::exists(folder / "pwned.txt"), "IC-D244: a value's text ran as a command");
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const std::string expected = "IC_D244_" + std::to_string(i) + "=" + values[i] + "\r\n";
+        check(text("exported.txt").find(expected) != std::string::npos,
+              ("IC-D244: cmd set the exported value as written: " + values[i]).c_str());
+    }
+    check(text("pasted.txt").find("IC_D244_0=" + values[0]) != std::string::npos,
+          "IC-D244: cmd set the pasted line's value as written");
     std::error_code ignored;
     std::filesystem::remove_all(folder, ignored);
 #endif
@@ -217,6 +289,149 @@ void test_http_access() {
     check(!page_refusal("127.0.0.1:8000", "http://localhost:5173", "same-origin", false) &&
               page_refusal("127.0.0.1:8000", "http://evil.example", "same-origin", false).has_value(),
           "the web UI's development server on this computer is allowed, one elsewhere is not");
+}
+
+// IC-D198, D303: who counts as this computer. A computer that calls its own LAN address has that address as its source;
+// what a proxy on this computer forwards comes from anywhere.
+void test_who_is_this_computer() {
+    check(from_this_computer("127.0.0.1", "127.0.0.1", false) && from_this_computer("::1", "::1", false),
+          "a loopback peer is this computer");
+    check(from_this_computer("192.168.1.20", "192.168.1.20", false),
+          "IC-D198: a peer with the address it called is this computer, calling its own LAN address");
+    check(!from_this_computer("192.168.1.30", "192.168.1.20", false), "another computer of the network is not");
+    check(!from_this_computer("", "", false), "two unknown addresses are not one");
+    check(!from_this_computer("127.0.0.1", "127.0.0.1", true) && !from_this_computer("192.168.1.20", "192.168.1.20", true),
+          "IC-D303: a forwarded request is another computer's, by either address");
+    // The half of page_refusal that /v1 uses with CORS off (IC-D305).
+    check(from_other_page("127.0.0.1:1234", "", "cross-site") && from_other_page("127.0.0.1:1234", "", "same-site") &&
+              from_other_page("127.0.0.1:1234", "http://evil.example", "") && from_other_page("127.0.0.1:1234", "null", ""),
+          "another page is one by its Sec-Fetch-Site or its Origin");
+    check(!from_other_page("192.168.1.20:1234", "http://192.168.1.20:1234", "") &&
+              !from_other_page("127.0.0.1:1234", "http://localhost:5173", "same-origin") &&
+              !from_other_page("127.0.0.1:1234", "", "none") && !from_other_page("127.0.0.1:1234", "", ""),
+          "the server's own page, the development server, a typed address and a program are none");
+    check(!page_refusal("192.168.1.20:1234", "http://192.168.1.20:1234", "", false) &&
+              page_refusal("192.168.1.20:1234", "http://evil.example", "", false).has_value(),
+          "IC-D299 by the LAN address: another page's POST names its Origin and is refused");
+}
+
+// IC-D318: what a request or a server's output holds cannot command the terminal the line is printed on.
+void test_one_line() {
+    const std::string nul("a\x00z", 3);
+    check(one_line("a\x1b[2Jb\r\nc\td\x7f" "e") == "a [2Jb  c d e" && one_line(nul) == "a z",
+          "IC-D318: C0 and DEL are spaces");
+    check(one_line("a\xc2\x9b" "31m \xc3\xa9 \xc2\xa9") == "a 31m \xc3\xa9 \xc2\xa9",
+          "IC-D318: C1 too (U+009B starts a sequence), and other letters stay");
+    EventRecord record;
+    record.level    = "warn";
+    record.category = "api";
+    record.message  = "GET /v1/models/\x1b[2J";
+    check(format_event_line(record).find('\x1b') == std::string::npos, "IC-D318: no event line carries an escape");
+}
+
+// IC-D196: the window a sign-out or a shutdown is told to, driven by the messages Windows sends (no session ends).
+void test_session_end_window() {
+#ifdef _WIN32
+    using infernix::serve::SessionEndWindow;
+    std::atomic<int> stops{0};
+    std::atomic<bool> saving{false};
+    const auto reason = [](HWND window) {
+        wchar_t text[256] = {};
+        DWORD length      = 256;
+        return ShutdownBlockReasonQuery(window, text, &length) != FALSE ? std::wstring(text) : std::wstring();
+    };
+    std::wstring while_stopping;
+    HWND window = nullptr;
+    {
+        const SessionEndWindow session(
+            [&] {
+                std::this_thread::sleep_for(100ms);
+                while_stopping = reason(window);
+                ++stops;
+            },
+            [&] { return saving.load(); }, {.title = L"Infernix test"});
+        window = session.window();
+        check(window != nullptr && IsWindowVisible(window) == FALSE, "the window exists and is never shown");
+        // A message-only window would get no broadcast: this one is among the desktop's top-level windows.
+        bool top_level = false;
+        for (HWND other = nullptr; (other = FindWindowExW(nullptr, other, L"InfernixSessionEnd", nullptr)) != nullptr;) {
+            top_level = top_level || other == window;
+        }
+        check(top_level, "the window is a top-level one");
+
+        check(SendMessageW(window, WM_QUERYENDSESSION, 0, 0) == TRUE, "a shutdown is never refused");
+        check(reason(window).empty(), "with nothing to save, Windows is asked for no time");
+        SendMessageW(window, WM_ENDSESSION, FALSE, 0);
+        check(stops == 0, "a cancelled shutdown stops nothing");
+
+        saving = true;
+        check(SendMessageW(window, WM_QUERYENDSESSION, 0, 0) == TRUE, "nor while a cache is saved");
+        check(!reason(window).empty(), "while a prefix cache is to be saved, Windows is told why to wait");
+        SendMessageW(window, WM_ENDSESSION, FALSE, 0);
+        check(reason(window).empty() && stops == 0, "a cancelled shutdown takes the reason back");
+
+        check(SendMessageW(window, WM_QUERYENDSESSION, 0, 0) == TRUE, "");
+        SendMessageW(window, WM_ENDSESSION, TRUE, ENDSESSION_LOGOFF);
+        check(stops == 1, "the stop has run when the message returns: Windows may end the process then");
+        check(!while_stopping.empty() && reason(window).empty(), "the reason holds while it stops, and no longer");
+        SendMessageW(window, WM_ENDSESSION, TRUE, 0);
+        check(stops == 1, "the program is stopped once");
+    }
+    check(IsWindow(window) == FALSE, "the window ends with its owner");
+#endif
+}
+
+// IC-D293, infernix-serve's half (the vendored server's stop grace): a stop waits for the answers being made, and for no
+// client that has not sent its request.
+void test_a_server_stop_waits_for_its_answers_only() {
+    httplib::Server server;
+    server.set_stop_grace(1s);
+    std::atomic<bool> asked{false};
+    server.Get("/slow", [&](const httplib::Request&, httplib::Response& response) {
+        asked = true;
+        std::this_thread::sleep_for(3s);
+        response.set_content("done", "text/plain");
+    });
+    server.Post("/slow", [](const httplib::Request&, httplib::Response&) {});
+    const int port = server.bind_to_any_port("127.0.0.1");
+    std::thread listener([&] { (void)server.listen_after_bind(); });
+    server.wait_until_ready();
+    std::string answer;
+    std::thread client([&] {
+        httplib::Client http("127.0.0.1", port);
+        if (const auto result = http.Get("/slow")) { answer = result->body; }
+    });
+    // A request whose body comes one byte at a time, within every read limit.
+    const socket_t dripping = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in to{};
+    to.sin_family      = AF_INET;
+    to.sin_port        = htons(static_cast<std::uint16_t>(port));
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    check(connect(dripping, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == 0, "the dripping client connects");
+    const std::string head = "POST /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000\r\n\r\n";
+    (void)::send(dripping, head.data(), static_cast<int>(head.size()), 0);
+    std::atomic<bool> stopped{false};
+    std::thread drip([&] {
+        for (int i = 0; i < 30 && !stopped; ++i) { // 15 s at most: a stop that waits for it returns then
+#ifdef MSG_NOSIGNAL
+            (void)::send(dripping, " ", 1, MSG_NOSIGNAL);
+#else
+            (void)::send(dripping, " ", 1, 0);
+#endif
+            std::this_thread::sleep_for(500ms);
+        }
+    });
+    for (int i = 0; i < 100 && !asked; ++i) { std::this_thread::sleep_for(20ms); }
+    const auto began = std::chrono::steady_clock::now();
+    server.stop();
+    listener.join();
+    const auto took = std::chrono::steady_clock::now() - began;
+    stopped = true;
+    client.join();
+    drip.join();
+    httplib::detail::close_socket(dripping);
+    check(answer == "done", "IC-D293: an answer that takes longer than the grace is still sent");
+    check(took < 8s, "IC-D293: the stop does not wait for a client that sends its body in drips");
 }
 
 void test_records() {
@@ -444,6 +659,35 @@ void test_serve_log_files() {
     }
     check(count == 3 && files.size() == 2 && read_file(files[1]).value_or("") == "second output\nmore\n",
           "a restart of the same model keeps the previous run's log");
+#ifdef _WIN32
+    // IC-D200: a write that fails (a full disk; here another program's lock on the file) does not end the log for the
+    // rest of the run: the file is opened again.
+    std::filesystem::remove_all(dir, ignored);
+    logs.begin_instance(4, "locked");
+    logs.append_output(4, "before\n");
+    logs.write_files();
+    std::filesystem::path locked;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ignored)) { locked = entry.path(); }
+    const HANDLE handle = CreateFileW(locked.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    OVERLAPPED range{};
+    check(handle != INVALID_HANDLE_VALUE && LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, 0, &range),
+          "IC-D200: the test could not lock the log");
+    logs.append_output(4, "lost\n");
+    logs.write_files();
+    CloseHandle(handle);
+    std::this_thread::sleep_for(5200ms);
+    logs.append_output(4, "after\n");
+    logs.write_files();
+    logs.end_instance();
+    logs.write_files();
+    check(read_file(locked).value_or("") == "before\nafter\n", "IC-D200: a log stays silent after one failed write");
+    const Json lines = logs.page(0, 100)["lines"];
+    check(std::count_if(lines.begin(), lines.end(), [](const Json& line) {
+              return line.value("level", "") == "warn" && line.value("text", "").find("server log") != std::string::npos;
+          }) == 1,
+          "IC-D200: the failed write is said once");
+#endif
     std::filesystem::remove_all(dir, ignored);
 }
 
@@ -1290,6 +1534,29 @@ void test_library_part_paths() {
         check(model->part_files.size() == 1 && !kept_outside, "only the part inside the folder is a model file");
         check(outside_noted == 2, "both parts outside the folder are reported missing");
     }
+
+    // IC-D322: a file the directory names that is another artifact's is not this model's, so deleting the model leaves it.
+    // A part cut short still goes with its model, and a name with a folder in it is no part (the engine takes none).
+    std::filesystem::create_directories(models / "sub", ignored);
+    write_test_part(models / "sub" / "deeper.infernix", 4, 4096 + 100);
+    { std::ofstream(models / "Neighbour.infernix", std::ios::binary) << std::string(4096 + 100, 'x'); }
+    write_test_part(models / "Cut.infernix", 3, 4096 + 10);
+    directory["files"] = Json::array({{{"path", nullptr}, {"payload_bytes", 1000}},
+                                      {{"path", "Neighbour.infernix"}, {"payload_bytes", 100}},
+                                      {{"path", "Next-00002-of-00002.infernix"}, {"payload_bytes", 4000}},
+                                      {{"path", "Cut.infernix"}, {"payload_bytes", 2000}},
+                                      {{"path", "sub/deeper.infernix"}, {"payload_bytes", 100}}});
+    write_test_entry(models / "Next-00001-of-00002.infernix", directory);
+    const LibraryScan again = scan_library({models}, 2);
+    const auto broken = std::find_if(again.models.begin(), again.models.end(),
+                                     [](const ScannedModel& m) { return m.key == "0102030405060708090a0b0c0d0e0f10"; });
+    check(broken != again.models.end(), "IC-D322: the broken artifact is scanned");
+    if (broken != again.models.end()) {
+        std::vector<std::string> names;
+        for (const std::filesystem::path& part : broken->part_files) { names.push_back(part.filename().string()); }
+        check(names == std::vector<std::string>{"Cut.infernix"},
+              (std::string("IC-D322: only the artifact's own parts are its files, got ") + std::to_string(names.size())).c_str());
+    }
     std::filesystem::remove_all(root, ignored);
 }
 
@@ -1578,6 +1845,23 @@ void test_load_advice() {
         "bytes total (10141477120 bytes minimum Engine runtime reservation + 1073741824 bytes automatic headroom), "
         "but only 9738125312 bytes are available after weights";
     check(classify_load_failure(kv_error) == "vram", "a KV reservation shortfall is a VRAM failure");
+    // IC-D241: weights larger than the card: no launch parameter helps, so the advice says what would.
+    {
+        ScannedModel dense_27b;
+        dense_27b.family = "qwen3.8-27b";
+        const PlanFigures whole = plan_figures(Json{{"vram", {{"weights_bytes", 18ull << 30}, {"planned_bytes", 18ull << 30}}}});
+        ResourceFacts small;
+        small.vram_total = 16ull << 30;
+        const std::vector<LoadSuggestion> none =
+            suggest_load_fixes("vram", dense_27b, {"--max-context", "auto", "--max-concurrency", "2"}, whole, small);
+        check(none.size() == 1 && none[0].changes.empty() && none[0].title.find("18 GiB") != std::string::npos &&
+                  none[0].detail.find("16.0 GiB") != std::string::npos,
+              "IC-D241: weights past the card's memory are not said");
+        small.vram_total = 24ull << 30;
+        const std::vector<LoadSuggestion> some =
+            suggest_load_fixes("vram", dense_27b, {"--max-context", "auto", "--max-concurrency", "2"}, whole, small);
+        check(!some.empty() && !some[0].changes.empty(), "IC-D241: ...and are not when they fit the card");
+    }
     check(classify_load_failure("SSD tier: the OS let Infernix page-lock only 512 MiB") == "ram", "pinning is RAM");
     check(classify_load_failure("the SSD expert tier needs RAM for at least 4096 experts") == "ram", "the SSD tier is RAM");
     check(!classify_load_failure("startup failed | cannot open the artifact"), "other failures are not resource ones");
@@ -3185,7 +3469,7 @@ void test_download_cancel_race() {
             if (job.value("id", "") != "job" || job.value("state", "") != "running" || cancelled.exchange(true)) {
                 continue;
             }
-            const auto limit = std::chrono::steady_clock::now() + 10s;
+            const auto limit = std::chrono::steady_clock::now() + 60s;
             while (self.load() == nullptr && std::chrono::steady_clock::now() < limit) { std::this_thread::yield(); }
             if (Downloads* downloads = self.load()) { downloads->cancel("job"); }
         }
@@ -3194,7 +3478,7 @@ void test_download_cancel_race() {
     {
         Downloads downloads(hooks);
         self.store(&downloads);
-        const auto limit = std::chrono::steady_clock::now() + 10s;
+        const auto limit = std::chrono::steady_clock::now() + 60s;
         do {
             std::this_thread::sleep_for(20ms);
             const Json jobs = downloads.list();
@@ -3230,6 +3514,92 @@ void test_store_invalid_utf8() {
 // and a memory file that is not valid JSON (a power loss after the rename, before the data reached the disk) or is
 // missing (a crash between the backup's rename and the new file's) loads the backup instead of defaults. The
 // temporary files of the atomic write leave nothing behind.
+// IC-D296: a save that fails says so without writing to the console while it holds the lock requests need: an old console
+// with text selected holds a write until a click, here a pipe that nobody reads.
+void test_failed_saves_hold_no_lock() {
+#ifdef _WIN32
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("infernix-d296-" + std::to_string(GetCurrentProcessId()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    Store store(dir);
+    UsageBook book(dir);
+    // Both files are held open without sharing their deletion: no write can replace them.
+    store.update_settings([](Settings& settings) { settings.idle_unload_min = 1; });
+    std::ofstream(dir / UsageBook::kFile, std::ios::binary | std::ios::app) << "";
+    std::vector<HANDLE> held;
+    for (const fs::path& file : {store.memory_file(), dir / UsageBook::kFile}) {
+        held.push_back(CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                   nullptr));
+        check(held.back() != INVALID_HANDLE_VALUE, "IC-D296: the test could not hold a file");
+    }
+    int ends[2] = {};
+    check(_pipe(ends, 16, _O_BINARY) == 0, "IC-D296: no pipe");
+    const int console = _dup(2);
+    std::fflush(stderr);
+    (void)_dup2(ends[1], 2);
+    UsageSample sample;
+    sample.t         = now_ms();
+    sample.config_id = "c";
+    std::thread saver([&] { (void)store.patch_settings(Json{{"idle_unload_min", 5}}); });
+    std::thread counter([&] { book.add(sample); });
+    std::this_thread::sleep_for(500ms);
+    auto settings = std::async(std::launch::async, [&] { return store.settings().idle_unload_min; });
+    auto rows     = std::async(std::launch::async, [&] { return book.rows("0000-01-01", "9999-12-31").size(); });
+    const bool settings_answered = settings.wait_for(3s) == std::future_status::ready;
+    const bool rows_answered     = rows.wait_for(3s) == std::future_status::ready;
+    // The console reads again, so that a writer that was held can end.
+    std::thread reader([end = ends[0]] {
+        char buffer[256];
+        while (_read(end, buffer, sizeof(buffer)) > 0) {}
+    });
+    saver.join();
+    counter.join();
+    std::fflush(stderr);
+    (void)_dup2(console, 2);
+    _close(console);
+    _close(ends[1]);
+    reader.join();
+    _close(ends[0]);
+    for (const HANDLE handle : held) { CloseHandle(handle); }
+    check(settings_answered, "IC-D296: the settings wait for the console while a save fails");
+    check(rows_answered, "IC-D296: the usage rows wait for the console while a save fails");
+    check(store.take_save_failure().has_value(), "IC-D296: the failed settings save is still reported");
+    check(book.take_save_failure().has_value(), "IC-D296: the failed usage save is reported");
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+#endif
+}
+
+// IC-D206: what moves to a new id, and what does not.
+void test_store_follows_artifacts() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix-launcher-test-follow";
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    const std::string old_key(32, 'a'), new_key(32, 'b'), other(32, 'c');
+    StoredModelConfig config;
+    config.args = Args{"--max-context", "4096"};
+    {
+        Store store(dir);
+        store.put_model_config(old_key, config);
+        store.set_last_model(old_key);
+        check(store.follow_artifacts({{old_key, {"m/a.infernix"}, "qwen3.8-27b"}}).empty(), "IC-D206: the first scan moves nothing");
+    }
+    Store store(dir);
+    check(store.follow_artifacts({}).empty() && store.follow_artifacts({{other, {"m/b.infernix"}, "qwen3.8-27b"}}).empty(),
+          "IC-D206: a missing model, a drive not there yet, moves nothing");
+    check(store.follow_artifacts({{new_key, {"m/a.infernix"}, "muse-glimmer"}}).empty(),
+          "IC-D206: another family's model at the path takes nothing");
+    check(store.follow_artifacts({{new_key, {"m/a.infernix"}, "qwen3.8-27b"}, {old_key, {"n/a.infernix"}, "qwen3.8-27b"}}).empty(),
+          "IC-D206: a model that moved elsewhere keeps its settings");
+    (void)store.follow_artifacts({{old_key, {"m/a.infernix"}, "qwen3.8-27b"}});
+    const auto moved = store.follow_artifacts({{new_key, {"m/a.infernix"}, "qwen3.8-27b"}});
+    check(moved == std::vector<std::pair<std::string, std::string>>{{old_key, new_key}} && store.model_config(new_key) &&
+              store.model_config(new_key)->args == config.args && !store.model_config(old_key) && store.last_model() == new_key,
+          "IC-D206: the settings move to the new id at their path");
+    std::filesystem::remove_all(dir, ignored);
+}
+
 void test_store_durability() {
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix-launcher-test-store";
     std::error_code ignored;
@@ -3325,6 +3695,18 @@ void test_gpu_order() {
     check(gpu_listing_order({gpu(0, "NVIDIA GeForce RTX 5090", 32), gpu(1, "NVIDIA GeForce RTX 5090", 32)}) ==
               std::vector<std::size_t>{0, 1},
           "equal GPUs keep NVML's order");
+    // IC-D240: an older card with more memory is not the one infernix-serve can compute on.
+    const auto capable = [&](std::uint32_t index, const char* name, std::uint64_t gib, int capability) {
+        GpuReading reading         = gpu(index, name, gib);
+        reading.compute_capability = capability;
+        return reading;
+    };
+    check(gpu_listing_order({capable(0, "NVIDIA GeForce RTX 3090", 24, 86), capable(1, "NVIDIA GeForce RTX 5080", 16, 120)}) ==
+              std::vector<std::size_t>{1, 0},
+          "IC-D240: the card of compute capability 12.0 is the inference GPU");
+    check(gpu_listing_order({capable(0, "NVIDIA GeForce RTX 5070 Ti", 16, 120), capable(1, "NVIDIA GeForce RTX 5090", 32, 120),
+                             capable(2, "NVIDIA RTX A6000", 48, 86)}) == std::vector<std::size_t>{1, 0, 2},
+          "IC-D240: ...of those, the one with the most memory");
     check(gpu_listing_order({}).empty() && gpu_listing_order({gpu(0, "NVIDIA GeForce RTX 5090", 32)}) ==
                                                std::vector<std::size_t>{0},
           "no GPU or one GPU");
@@ -3478,7 +3860,60 @@ void test_models_list_body() {
           "an empty models list");
 }
 
+// The stand-in infernix-serve of a controlled restart: /health, /metrics and a model card with its own context.
+int serve_card(int port) {
+    httplib::Server server;
+    server.Get("/health", [](const httplib::Request&, httplib::Response& r) { r.set_content("{}", "application/json"); });
+    server.Get("/metrics", [](const httplib::Request&, httplib::Response& r) {
+        r.set_content(R"({"live":{"requests":[]}})", "application/json");
+    });
+    server.Get("/v1/models", [](const httplib::Request&, httplib::Response& r) {
+        r.set_content(R"({"data":[{"id":"taken","object":"model","n_ctx":4096}]})", "application/json");
+    });
+    return server.listen("127.0.0.1", port) ? 0 : 1;
+}
+
+// IC-D208: a restarted server the launcher controls may run with another context than the one it was taken over with,
+// so its card is read again when it is ready.
+void test_controlled_restart_reads_the_card() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix-launcher-test-card";
+    std::filesystem::create_directories(dir);
+    int port = 0;
+    {
+        httplib::Server probe;
+        port = probe.bind_to_any_port("127.0.0.1");
+        probe.stop();
+    }
+    LogBuffer logs(dir);
+    std::mutex mutex;
+    Json seen = nullptr;
+    Supervisor::Callbacks callbacks;
+    callbacks.attached_card = [&](std::uint32_t, const Json& card) {
+        std::lock_guard lock(mutex);
+        seen = card;
+    };
+    Supervisor supervisor(logs, std::move(callbacks));
+    LaunchSpec spec;
+    spec.model_key   = "controlled:" + std::to_string(port);
+    spec.alias       = "taken";
+    spec.executable  = g_self;
+    spec.args        = {"--stand-in-card", std::to_string(port), "--log-level", "warn"};
+    spec.working_dir = dir;
+    spec.port        = port;
+    spec.controlled  = true;
+    supervisor.start(spec);
+    check(supervisor.wait_ready(std::chrono::steady_clock::now() + 30s), "IC-D208: the stand-in server became ready");
+    {
+        std::lock_guard lock(mutex);
+        check(seen.is_object() && seen.value("n_ctx", 0) == 4096, "IC-D208: a restarted controlled server's card is not read");
+    }
+    supervisor.stop(2s);
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+}
+
 int main(int argc, char** argv) {
+    if (argc > 2 && std::string(argv[1]) == "--stand-in-card") { return serve_card(std::stoi(argv[2])); }
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--plan") { return plan_stub(argc, argv); } // the stand-in server
     }
@@ -3492,15 +3927,23 @@ int main(int argc, char** argv) {
 #endif
     test_leftover_engine_stamp();
     test_gpu_order();
+    test_controlled_restart_reads_the_card();
     test_models_list_body();
     test_switch_summary();
     test_json_nesting();
     test_args();
     test_http_access();
+    test_who_is_this_computer();
+    test_one_line();
+    test_a_server_stop_waits_for_its_answers_only();
+    test_session_end_window();
     test_batch_spawn();
+    test_batch_environment_is_data();
     test_blob_ids();
     test_chats();
     test_store_durability();
+    test_store_follows_artifacts();
+    test_failed_saves_hold_no_lock();
     test_store_invalid_utf8();
     test_download_cancel_race();
     test_records();

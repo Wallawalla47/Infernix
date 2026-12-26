@@ -716,6 +716,35 @@ int test_tools() {
     body["tools"] = Json::array({ordinary_tool(), ordinary_tool()});
     failures += check(api_param([&] { (void)parse(body); }) == "tools",
                       "duplicate tool names were accepted");
+
+    // The first MCP connector beta put its servers at the top level and turned their tools on without a `tools`
+    // entry: refused, not ignored (IC-D184). Like toolsets, inactive under tool_choice none.
+    body                = base_request();
+    body["mcp_servers"] = Json::array({Json{{"type", "url"}, {"url", "https://example.test/mcp"}, {"name", "docs"}}});
+    failures += check(api_code([&] { (void)parse(body); }) == "mcp_servers_not_supported",
+                      "mcp_servers was ignored");
+    failures += check(api_code([&] { (void)parse_anthropic_count_tokens_request(body); }) == "mcp_servers_not_supported",
+                      "Count Tokens ignored mcp_servers");
+    body["tool_choice"] = Json{{"type", "none"}};
+    failures += check(api_code([&] { (void)parse(body); }).empty(),
+                      "inactive mcp_servers blocked generation");
+    for (const Json& empty : {Json(nullptr), Json::array()}) {
+        body                = base_request();
+        body["mcp_servers"] = empty;
+        failures += check(api_code([&] { (void)parse(body); }).empty(), "an empty mcp_servers was refused");
+    }
+    body["mcp_servers"] = "docs";
+    failures += check(api_param([&] { (void)parse(body); }) == "mcp_servers", "a non-array mcp_servers was accepted");
+
+    // Each stop sequence is searched for at every token on the Engine's thread (IC-D290).
+    body = base_request();
+    Json stops = Json::array();
+    for (int index = 0; index < 64; ++index) { stops.push_back("stop-" + std::to_string(index)); }
+    body["stop_sequences"] = stops;
+    failures += check(parse(body).generation.stop_strings.size() == 64, "64 stop sequences were not accepted");
+    stops.push_back("one too many");
+    body["stop_sequences"] = stops;
+    failures += check(api_param([&] { (void)parse(body); }) == "stop_sequences", "65 stop sequences were accepted");
     return failures;
 }
 

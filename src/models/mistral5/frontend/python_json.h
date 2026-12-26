@@ -50,9 +50,6 @@ struct Value {
 // json.dumps(text, ensure_ascii=False) of a str: the quoted, escaped string.
 [[nodiscard]] std::string dumps_string(std::string_view text);
 
-// repr(float) of a binary64 as json.dumps writes it (NaN, Infinity, -Infinity for the non-finite).
-[[nodiscard]] std::string float_text(double value);
-
 [[nodiscard]] inline Value string_value(std::string text) {
     Value v;
     v.kind = Value::Kind::String;

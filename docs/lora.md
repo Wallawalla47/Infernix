@@ -5,7 +5,7 @@ projections, on a mixture's routed experts, router and shared expert, and on the
 ([what an adapter may adapt](#what-an-adapter-may-adapt)). The
 artifact is unchanged: the engine reads the adapter's own Hugging Face files at load and adds the adapter's term to
 every projection it targets. Every product command takes the option: `infernix-serve`, `infernix` (CLI),
-`infernix-perplexity` and `infernix-bench`. The launcher finds adapters on Hugging Face and downloads them
+`infernix-perplexity` and `infernix_bench`. The launcher finds adapters on Hugging Face and downloads them
 (**Discover → LoRA adapters**), lists the ones in its model folders, and its model page has a LoRA adapter picker
 ([launcher guide](launcher.md#download-models)).
 
@@ -66,11 +66,14 @@ infernix-serve model.infernix --lora adapters/coding-agent --dynamic-lora adapte
 
 Every request runs with the `--lora` adapter, for example one trained for a coding agent. A request that the gate selects
 runs with both: `y = W x + s₁ B₁ (A₁ x) + s₂ B₂ (A₂ x)`, what a checkpoint with both merged into it computes. It works on
-every family, and the two adapters may adapt the same projections, also under different spellings of their names.
+every family, and the two adapters may adapt the same projections, also under different spellings of their names. One pair does
+not fit: on Mistral 5 Nano an adapter with the fused `in_proj_qkv` of a GDP block beside one with that block's `wq`, `wk` or `wv`.
 
 - **Limits.** Two ranks on one projection must fit 128 together. The start refuses a pair that does not, naming both. The
   `--dynamic-lora` adapter keeps the limits of the table above. The `--lora` adapter keeps its own, wider ones.
-- **Speed.** A batch without a selected request does the work of `--lora` alone. Against `--lora` alone that measured −1.0 %
+- **Speed.** A batch without a selected request does the work of `--lora` alone, except in a decode graph that every
+  batch shares (Inkling 2 Mini, Flash-Next, Qwen4-35B-A3B): it runs the joined adapter's kernels with the second adapter
+  masked out. Against `--lora` alone that measured −1.0 %
   in prefill and +0.3 % in decode on Qwen3.8-27B, and −1.1 % and −4.3 % on Flash-Next, where the joined factors take their
   VRAM from the expert cache (9,566 experts in it instead of 9,693). That is one start of each with
   `infernix_bench -pg 2048,128 -r 3` (2026-12-24), and on Flash-Next the three decode runs have a standard deviation of 12 to
@@ -179,7 +182,10 @@ Refused, with a message that names the adapter and says why ("LoRA adapter C:\ad
 - everything that is not plain LoRA on linear weights: DoRA (`use_dora`), LoRA biases (`lora_bias`, `bias` other than
   `none`), `modules_to_save` (but for Qwen4's router and shared expert's score), trainable tokens, `layer_replication`,
   `fan_in_fan_out`, aLoRA, QALoRA, and every variant's own `*_config` (an initialization method's config — LoftQ, EVA, CorDA,
-  LoRA-GA — is accepted: it acts before training);
+  LoRA-GA — is accepted when `init_lora_weights` no longer names the method);
+- an adapter whose `init_lora_weights` is `pissa`, `pissa_niter_N`, `corda`, `olora`, `astra`, `loftq` or `lora_ga`: these take
+  part of the base weight out before training, and only PEFT, which repeats that, computes what was trained. PEFT's
+  `path_initial_model_for_weight_conversion` saves a PiSSA, CorDA or OLoRA adapter as a plain one;
 - a `rank_pattern` or `alpha_pattern` that is not an object (absent, `null` and `{}` mean no overrides), and a
   module's scale that FP32 cannot hold (infinite, past FP32's largest value, or nonzero but rounding to zero): the
   scale is computed in double, as PEFT does, and is never clipped.
@@ -200,6 +206,9 @@ An adapter's experts may come in any of the forms that training tools write, and
 - Tinker's `mlp.experts.w1`, `w2`, `w3`, with one factor shared by all experts, and its names for the head and the embedding
   (`model.unembed_tokens`, `model.embed_tokens`).
 
+Where an adapter targets the head or the embedding, PEFT also saves that module's untouched weight (`<module>.base_layer.weight`).
+Infernix leaves it out: the model has it.
+
 In the first form PEFT orders `lora_B`'s columns by rank and then expert, Unsloth by expert and then rank. Both are on the Hub,
 in files that do not say which. Infernix reads the order off the factors: the wrong reading mixes different experts' columns,
 which shows. The startup log names the order it used. Where the values do not tell, it takes PEFT's.
@@ -211,7 +220,8 @@ expert that the artifact stores among the routed ones (Flash-Next's QAD conversi
 same launches.
 
 The router's and the head's terms are added to their FP32 logits before anything is chosen from them. Where a fast path screens the head
-in 2 bits first, the screen ranks its scores with the adapter's terms. The embedding's term is
+in 2 bits first, the screen ranks its scores with the adapter's terms (Inkling 2 Mini instead computes the whole head when
+an adapter adapts it). The embedding's term is
 added where the row is read, before the model's own scale.
 
 Factors that all experts have in common are stored once. That is most of a refusal adapter: every expert writes along the same
@@ -314,9 +324,9 @@ convolution among them), and every PEFT variant the
 [list above](#what-an-adapter-may-adapt) names. On `--lossless` also the routed experts, the router, the per-layer embeddings,
 the head, the embedding, and the shared expert of an artifact that stores it in its expert bank (Flash-Next's QAD conversions).
 
-Every route takes an adapter: the default, `--a8-activations`, `--reproducible` and `--lossless`, with `--spec`
-(MTP, DFlash2, n-grams), `--ablate`, `--dynamic-ablation` and `--loop-adapter` in any combination, at any
-`--concurrency`.
+Every route takes an adapter: the default, `--a8-activations`, `--reproducible` and `--lossless`, at any
+`--max-concurrency`. All but `--lossless` also combine it with `--spec` (MTP, DFlash2, n-grams), `--ablate`,
+`--dynamic-ablation` and `--loop-adapter` in any combination; `--lossless` takes none of those four.
 
 How it is computed:
 

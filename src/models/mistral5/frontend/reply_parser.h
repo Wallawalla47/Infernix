@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -42,6 +43,7 @@ struct ReplyRules {
     std::size_t name_max_length = 128;  // of an undeclared one (OutputOptions::tool_name_max_length)
     bool tolerant = false;              // --tolerant-tool-calls
     bool reasoning_opened = false;      // the prompt left [THINK] open: the turn starts in reasoning
+    std::unordered_map<std::string, std::vector<std::string>> required; // of a declared tool, the properties its schema requires
 };
 
 // The reply's text in order; consecutive pieces of one channel join.

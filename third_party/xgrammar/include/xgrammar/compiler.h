@@ -7,6 +7,8 @@
 #ifndef XGRAMMAR_COMPILER_H_
 #define XGRAMMAR_COMPILER_H_
 
+#include <atomic>
+#include <cstdint>
 #include <xgrammar/grammar.h>
 #include <xgrammar/tokenizer_info.h>
 
@@ -51,6 +53,16 @@ class CompiledGrammar {
 };
 
 /*!
+ * \brief How far a compile's token-mask pass is, for a caller that must not wait for a long one (Infernix). `total` is 0
+ * until the pass has listed its masks.
+ */
+struct CompileProgress {
+  std::atomic<int64_t> began_ns{0};  // steady_clock, when the pass began
+  std::atomic<uint32_t> total{0};
+  std::atomic<uint32_t> done{0};
+};
+
+/*!
  * \brief A cache to get the compiled grammar for grammar or schema. This class avoids
  * redundant preprocessing of the grammar or schema when constructing a CompiledGrammar.
  * \note This class is associated with a vocabulary when constructed. The vocabulary is used to
@@ -92,7 +104,8 @@ class GrammarCompiler {
   // composition. The factory runs synchronously and is never retained by the cache.
   CompiledGrammar CompileCachedGrammar(const std::string& key,
                                        const std::function<Grammar()>& factory,
-                                       CompilationCacheAccess* access = nullptr);
+                                       CompilationCacheAccess* access = nullptr,
+                                       CompileProgress* progress = nullptr);
 
   // Whether CompileCachedGrammar's key has an entry, ready or in flight (false with the cache
   // disabled). Advisory: an entry may be evicted before the next call.

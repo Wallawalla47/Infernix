@@ -178,7 +178,18 @@ LoraBinding bind_lora(const TextConfig& cfg, std::span<const LayerBinding> layer
         }
     }
     if (!remaining.empty()) {
-        throw std::invalid_argument("Mistral 5 LoRA does not target this projection: " + remaining.begin()->first);
+        const std::string& left = remaining.begin()->first;
+        for (const char* part : {".attention.wq", ".attention.wk", ".attention.wv"}) {
+            const std::string_view name(part);
+            if (left.size() <= name.size() || left.compare(left.size() - name.size(), name.size(), name) != 0) { continue; }
+            const std::string fused = left.substr(0, left.size() - 2) + "in_proj_qkv";
+            const bool taken        = std::any_of(modules.begin(), modules.end(), [&](const auto& m) { return lora_key(cfg, m.module) == fused; });
+            if (taken) {
+                throw std::invalid_argument("Mistral 5 LoRA: one adapter adapts " + fused + ", the fused form, and the other " + left +
+                                            ", a part of it. Infernix does not join the two; save one of them with the other's module names");
+            }
+        }
+        throw std::invalid_argument("Mistral 5 LoRA does not target this projection: " + left);
     }
     if (!binding.adapter->expert_pairs().empty()) {
         // "layers.<position>.experts" as the checkpoint counts blocks, or a PEFT export's logical block.

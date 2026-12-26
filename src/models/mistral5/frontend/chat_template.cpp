@@ -3,6 +3,8 @@
 #include "infernix/types.h"
 #include "text/template_media.h"
 
+#include "text/json_input.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -25,8 +27,8 @@ std::string role_name(ChatRole role) {
     throw ChatEncodingError("a message has no role");
 }
 
-Json parsed(const std::string& text, const char* what) {
-    Json value = Json::parse(text, nullptr, false);
+Json parsed(const std::string& source, const char* what) {
+    Json value = text::parse_ordered_json(source, /*allow_exceptions=*/false);
     if (!value.is_object()) { throw ChatEncodingError(std::string(what) + " must be a JSON object"); }
     return value;
 }
@@ -53,7 +55,7 @@ Json message_json(const ChatMessage& message) {
     if (!message.tool_calls.empty()) {
         Json calls = Json::array();
         for (const auto& call : message.tool_calls) {
-            Json arguments = Json::parse(call.arguments_json, nullptr, false);
+            Json arguments = text::parse_ordered_json(call.arguments_json, /*allow_exceptions=*/false);
             if (!arguments.is_object()) { arguments = call.arguments_json; }
             calls.push_back({{"id", call.id},
                              {"type", "function"},

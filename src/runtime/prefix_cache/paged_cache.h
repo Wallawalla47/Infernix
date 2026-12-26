@@ -177,6 +177,9 @@ public:
         runtime::prefix_cache::SnapshotKind kind = runtime::prefix_cache::SnapshotKind::Tap;
         double claim = 0.0; // the new snapshot's estimate_priority
         std::optional<runtime::prefix_cache::SnapshotRef> supersedes;
+        // The request's tokens from the frontier of `supersedes` up to its own, when that one goes: the replies below it that
+        // they leave were not sent back (PrefixCacheIndex::supersede).
+        std::vector<TokenId> continuation;
         // `supersedes` stays behind the new snapshot instead (PrefixCacheIndex::keep_behind): the turn it began may be asked
         // for again, until the next one resumes at the new snapshot. It gives way where the capture finds no room otherwise.
         bool keeps_source = false;

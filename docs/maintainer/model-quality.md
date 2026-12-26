@@ -542,6 +542,28 @@ and residual draws verified by UniVer, arXiv 2605.04543; `gumbel-sampling`: samp
 Gumbel-max, their drafts verified by equality under the same keys) is decided by its distribution test
 (`iqs_e2e.py specdist`); it is registered on every configuration whose drafter it runs on.
 
+That test notices only large errors at its default of 1,600 samples a prompt (400 until 2026-12-26). In a
+simulation of its decision rule on made-up laws (one drafted token after a first one, three wrong acceptance
+rules), 1,600 samples found a law 8 % away in total variation distance in 12 to 100 % of runs, by how many of
+the prompts test a drafted token and how open their first one is, and one 3 % away in at most 2 %; 400 found
+them in 1 to 23 % and at most 1 %. Finding it in 90 % of runs takes, in samples a prompt, for the hardest of
+those laws:
+
+| Prompts that test a drafted token | 8 % | 3 % |
+|---|---|---|
+| all four: first token settled, second open over about ten values | 1,300 | 9,700 |
+| all four: first token open over five values, second over ten after each | 2,300 | 16,000 |
+| one, first token settled | 2,900 | 19,000 |
+| one, first token open | 4,100 | 29,000 |
+
+A prompt whose first token decides the string, or whose strings are all different, tests almost nothing.
+The four built-in prompts are far from the shape of the first row: on the NVFP4 27B their samples fell
+into one to three categories (2, 1, 0 and 1 degrees of freedom, 6.7, `gumbel-sampling`), and which
+prompts have that shape can only be seen on a model. The check sends eight requests a
+sample: 3,200 at 400 samples, which with both model loads took about two minutes on the NVFP4 27B on an
+RTX 5090 (2026-11-16 and -25). At that rate the default takes at most 8 minutes a configuration and 10,000
+samples at most 50. `certify.py plan --specdist-samples N` sets the number.
+
 For Mistral 5, `certify.py` passes `--mistral5` to `iqs_e2e.py`.
 Chat requires reasoning. Identity and the four-token distribution check use low effort.
 Each category in the latter is the ordered pair of reasoning and answer text, including

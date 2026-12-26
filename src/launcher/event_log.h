@@ -10,6 +10,7 @@
 
 #include "launcher/util.h"
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -32,6 +33,9 @@ struct EventRecord {
 };
 
 [[nodiscard]] Json to_json(const EventRecord& record);
+// `text` fit for one line of a console or a log: every control character (C0, DEL, and C1 in its UTF-8 form, which some
+// terminals obey as an escape sequence) is a space. A request's path or model name, or a server's output, can hold them.
+[[nodiscard]] std::string one_line(std::string text);
 // "2026-10-31 07:14:56.431  ERROR  watchdog  message" (local time), without a line end.
 [[nodiscard]] std::string format_event_line(const EventRecord& record);
 
@@ -72,7 +76,7 @@ private:
         std::uint64_t bytes     = 0;
         std::uint64_t rotate_at = 0; // after a failed rotation, the size of the next try
         bool failed             = false; // not opened or not written: tried again at retry_at
-        std::int64_t retry_at   = 0;     // Unix ms
+        std::chrono::steady_clock::time_point retry_at{};
     };
     // Written; NotWritten (nothing reached the file: it is kept and retried); Failed (the write began and failed).
     enum class Write { Written, NotWritten, Failed };

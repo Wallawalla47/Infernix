@@ -181,6 +181,21 @@ def test_clustered_requests_are_resampled_at_the_observed_count(n):
     assert intervals["computed_tokens"] == (1000 * n, 1000 * n)    # a fixed total over exactly n requests
 
 
+@pytest.mark.parametrize("heavy", [0, 30, 58], ids=["first", "middle", "last"])
+def test_every_request_is_drawn_as_often_as_the_others(monkeypatch, heavy):  # IC-D188
+    # Ten requests hold nearly all the computed tokens, as a run's first, cold prompts do: over the resamples the
+    # total must come out at the run's own wherever the ten lie.
+    rows = interval_rows(68)
+    for i, r in enumerate(rows):
+        r.update(prompt=10000, computed=10000 if heavy <= i < heavy + 10 else 100)
+        r["hit"] = r["prompt"] - r["computed"]
+    total = sum(r["computed"] for r in rows)
+    monkeypatch.setattr(analyze, "pct", lambda values, q: sum(values) / len(values))  # the resamples' mean
+    means = analyze.request_intervals(rows)
+    assert means["computed_tokens"][0] == pytest.approx(total, rel=0.04)
+    assert means["hit_rate"][0] == pytest.approx(1 - total / (10000 * len(rows)), abs=0.01)
+
+
 def test_too_few_blocks_of_requests_give_no_interval():
     assert analyze.request_intervals(interval_rows(40)) == {}
     assert analyze.request_intervals(interval_rows(41))
@@ -623,6 +638,36 @@ def test_a_crashed_actor_does_not_strand_the_actors_waiting_for_its_signal(tmp_p
         t.join(timeout=10)
     assert not any(t.is_alive() for t in threads)
     assert client.failures and client.failures[0][0] == "A"
+
+
+def test_a_crash_before_a_spawn_does_not_hold_up_the_send_order(tmp_path, monkeypatch):  # IC-D297
+    # A crashes before it starts its subagent, which would have started one of its own: neither will ever take its
+    # place in the send order or set its signal, and B comes after both.
+    def request(order):
+        return {"op": "request", "cls": "loop", "seed": order, "order": order, "user": "x"}
+
+    plan = {"personas": {"p": {"tools": []}}, "actors": [
+        {"name": "A", "persona": "p", "initial": [], "top": True,
+         "steps": [{"op": "bogus"}, {"op": "spawn", "actors": ["sub"]}]},
+        {"name": "sub", "persona": "p", "initial": [],
+         "steps": [request(0), {"op": "spawn", "actors": ["subsub"]}]},
+        {"name": "subsub", "persona": "p", "initial": [],
+         "steps": [request(1), {"op": "signal", "name": "subsub_done"}]},
+        {"name": "B", "persona": "p", "initial": [], "top": True,
+         "steps": [{"op": "wait", "signal": "subsub_done"}, request(2)]}]}
+    srv = SseServer(delta("ok", "stop") + b"data: [DONE]\n\n")
+    make_client(tmp_path, srv.port, monkeypatch)  # points the runner at the server
+    client = runner.ArmClient("treatment", plan, "m", str(tmp_path), 100000)
+    run = threading.Thread(target=client.run, daemon=True)
+    try:
+        run.start()
+        run.join(timeout=20)
+    finally:
+        srv.close()
+    assert not run.is_alive()
+    assert [name for name, _ in client.failures] == ["A"]
+    sent = [json.loads(ln) for ln in (tmp_path / "client.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(r["actor"], r["status"]) for r in sent] == [("B", "ok")]
 
 
 def test_a_failed_prime_refuses_the_arm_and_stops_the_serve(tmp_path, monkeypatch):  # DR-578, DR-234

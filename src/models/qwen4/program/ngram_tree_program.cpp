@@ -278,6 +278,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         N > plan_.tree_nodes || N < 3) {
         throw std::logic_error("Qwen4: a tree round is outside its plan");
     }
+    grammar_dead_[0] = 0; // a constrained row verifies a chain: a mark here is an earlier round's (IC-D221)
     // The chain the round chose (drafts_[0], before the paths' drafts replace it: a copy, or the DFlash2 drafts
     // after the cut, the tree's main chain): the tree's gain is over it.
     const auto copy_drafts = static_cast<std::int32_t>(drafts_[0].size());
@@ -442,7 +443,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
             CUDA_CHECK(cudaMemcpyAsync(reference.logits.data(), read_logits(W).data, reference.logits.size(),
                                        cudaMemcpyDeviceToHost, s));
             copy_records(reference);
-            device_.synchronize();
+            wait_device();
             check_device_error();
         }
         // Each path once more, padded with its last draft to the tree call's R x W columns (positions within the
@@ -478,7 +479,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
             }
             std::vector<std::byte>& into = padded.emplace_back(column_size * static_cast<std::size_t>(W));
             CUDA_CHECK(cudaMemcpyAsync(into.data(), read_logits(Wp).data, into.size(), cudaMemcpyDeviceToHost, s));
-            device_.synchronize();
+            wait_device();
             check_device_error();
         }
     }
@@ -526,7 +527,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         // common prefix with row 0's) against row 0's.
         tree_host.resize(column_size * static_cast<std::size_t>(R * W));
         CUDA_CHECK(cudaMemcpyAsync(tree_host.data(), logits.data, tree_host.size(), cudaMemcpyDeviceToHost, s));
-        device_.synchronize();
+        wait_device();
         check_device_error();
         const auto column = [&](const std::vector<std::byte>& buffer, std::int32_t c) {
             return buffer.data() + column_size * static_cast<std::size_t>(c);
@@ -639,7 +640,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     }
     const PinnedResult accepted_words{host_words + io.licensed, tree_word(io.licensed), 4ULL * (io.words - io.licensed)};
     store_pinned_group({&accepted_words, 1}, s);
-    device_.synchronize();
+    wait_device();
     check_device_error();
 
     const std::int32_t A = host_words[io.accepted], L = host_words[io.counts];
@@ -713,7 +714,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         // bit), and for a side row the lane's pages against the row's own (a copy: bit for bit).
         RowReference promoted;
         copy_records(promoted);
-        device_.synchronize();
+        wait_device();
         check_device_error();
         const auto same = [](const std::vector<std::byte>& a, const std::vector<std::byte>& b) {
             return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size()) == 0;
@@ -776,7 +777,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         // The promoted one-row round's records against the accepted path's one-row call's.
         RowReference promoted;
         copy_records(promoted);
-        device_.synchronize();
+        wait_device();
         check_device_error();
         const RowReference& reference = references[static_cast<std::size_t>(taken)];
         double& largest = checked.record_max_difference;
@@ -887,9 +888,9 @@ PendingBatch ProgramImpl::finish_paths(std::span<const SequenceHandle> sequences
     round_width_   = W;
     round_columns_ = RoundColumns::rectangle(1, W);
     runtime::ExecutionTiming timing;
-    timing.submit_host_ns = elapsed_ns(start);
-    lane.decode_ns += timing.submit_host_ns;
-    lane.decode_share_ns += timing.submit_host_ns;
+    timing = timing_since(start);
+    lane.decode_ns += timing.elapsed_ns();
+    lane.decode_share_ns += timing.elapsed_ns();
     pending_transaction_ = ++next_transaction_;
     auto pending = ContractAccess::make_pending(this, pending_transaction_, sequences,
                                                 {pending_tokens_.data(), static_cast<std::size_t>(W)}, timing,

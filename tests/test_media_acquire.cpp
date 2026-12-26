@@ -2,6 +2,7 @@
 // server: the encodings of a data URI, a file name that starts with two dots, a redirect with a long body, and a
 // gzip-encoded response. CPU only; the server listens on a loopback port.
 #include "product/media_acquire/acquire.h"
+#include "serve/generation_service.h"
 
 #include <httplib.h>
 
@@ -279,9 +280,23 @@ void test_ipv6_literal() {
     listener.join();
 }
 
+// --remote-media off (IC-D325): a request's URL is refused before anything is resolved or sent; inline data is read.
+void test_remote_media_option() {
+    infernix::serve::ServeOptions options;
+    check(infernix::serve::request_media_policy(options).allow_remote, "remote media are off by default");
+    options.remote_media     = false;
+    const media::Policy off  = infernix::serve::request_media_policy(options);
+    media::Source url;
+    url.kind  = media::SourceKind::Url;
+    url.value = "http://93.184.216.34/picture.png";
+    check(acquired(url, off).find("remote media URLs are disabled") != std::string::npos, "a URL was fetched with remote media off");
+    check(acquired(data("data:image/png;base64,QUJD"), off) == "ABC", "inline data was refused with remote media off");
+}
+
 } // namespace
 
 int main() {
+    test_remote_media_option();
     test_data_uris();
     test_inline_cancellation();
     test_paths();

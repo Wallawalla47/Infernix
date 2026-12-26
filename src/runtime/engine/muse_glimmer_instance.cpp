@@ -187,6 +187,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
     const bool companion  = !spec.draft_model.empty();
     // --draft-model's, else the artifact's own, which --spec auto takes too.
     const bool drafter = companion || (bundled && !o.lossless && (spec.backend_auto || spec.backend == SpeculativeBackend::DFlash2));
+    refuse(o.vram_headroom_bytes && o.kv_capacity.mode == KvCapacityMode::Explicit, "--vram-headroom-mib applies only with --kv-capacity auto");
     refuse((spec.backend != SpeculativeBackend::None && spec.backend != SpeculativeBackend::DFlash2) ||
                spec.proposal_head == ProposalHead::Optimized,
            "the drafter is DFlash2 (--spec dflash2)");
@@ -196,8 +197,11 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
     // --spec auto copies repeated text as well, unless --ngram-draft-tokens says otherwise (0: none), on one to four lanes: an edit of
     // a file the request holds decodes 1.2 to 4.7 times as fast and other text alike (2026-12-22), but with eight requests other text
     // loses 2.2 %.
+    // Decision lanes do not count: a decision decodes a token or two.
     const bool own_copies = drafter && !scoring && !o.lossless && spec.backend_auto && !spec.ngram_draft_tokens_set &&
-                            spec.ngram_draft_tokens == 0 && o.max_concurrency <= kCopyLanes && (spec.draft_tokens == 0 || spec.draft_tokens_auto);
+                            spec.ngram_draft_tokens == 0 &&
+                            o.max_concurrency - std::min(o.decision_lanes, o.max_concurrency) <= kCopyLanes &&
+                            (spec.draft_tokens == 0 || spec.draft_tokens_auto);
     const std::uint32_t copies = own_copies || spec.ngram_draft_tokens_auto ? kMaxCopies : spec.ngram_draft_tokens;
     const std::uint32_t copy_match = spec.ngram_min_match;
     refuse(copies > kMaxCopies, "--ngram-draft-tokens must be in [1,63]");
@@ -464,7 +468,8 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
         plan.vram.bytes_per_page_group      = page_bytes;
         plan.vram.minimum_reservation_bytes = curve.minimum_device_reservation_bytes;
         plan.vram.graph_allowance_bytes     = graph_bytes(spec);
-        plan.vram.workspace_bytes           = curve.minimum_device_reservation_bytes - graph_bytes(spec) -
+        if (adapter_bytes != 0) { plan.vram.adapter_bytes = adapter_bytes; }
+        plan.vram.workspace_bytes           = curve.minimum_device_reservation_bytes - graph_bytes(spec) - adapter_bytes -
                                               static_cast<std::uint64_t>(spec.pages) * page_bytes;
         plan.vram.planned_bytes             = loaded + curve.minimum_device_reservation_bytes;
         plan.max_context                    = largest;
@@ -480,7 +485,17 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
             plan.vram.shortfall = shortfall.figures();
             plan_refuse(plan, shortfall.what());
         }
+        if (std::string shortfall = artifact::pinned_shortfall(loads, host.available_physical); !shortfall.empty()) { plan_refuse(plan, std::move(shortfall)); }
         const auto tier = host_tier(before, false);
+        if (cache.enabled && cache.host_capacity_bytes) {
+            // The refusal of a start whose stated cache holds no snapshot (PrefixCache).
+            const auto program = plan_program(spec);
+            const auto layout  = runtime::paged_prefix::plan_prefix_host_layout(program.state.pool.spec.geometry, program.capture_stage.bytes, tier.bytes);
+            if (layout.slabs < layout.image_slabs + 2U) {
+                plan_refuse(plan, "--host-context-mib is too small for the Muse Glimmer 1.5 prefix cache: one snapshot needs " +
+                                      std::to_string((std::uint64_t{layout.image_slabs + 2U} * layout.slab_bytes + (1U << 20U) - 1U) >> 20U) + " MiB");
+            }
+        }
         if (cache.enabled) { plan.ram.host_context_bytes = tier.bytes; }
         if (pinned != 0) { plan.ram.pinned_bytes = pinned; }
         plan_ram_totals(plan, pinned + tier.bytes);
@@ -608,7 +623,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     out.model_metadata            = base_metadata(eight_bit ? "muse-glimmer-1.5-30b-int8" : "muse-glimmer-1.5-30b-nvfp4", kTargetVocabSize, kTargetHiddenSize, kTargetMaxContext);
     out.model_metadata.weights_id = eight_bit ? "q8_g128_fp16" : "nvfp4_mul";
     out.model_metadata.parameters = text_parameters();
-    out.model_metadata.weight_bytes = weights;
+    out.model_metadata.weight_bytes = weights + pinned; // the model, wherever its weights lie
     out.options                     = std::move(options);
     return out;
 }

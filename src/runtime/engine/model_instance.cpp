@@ -223,6 +223,9 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
         !offloaded_experts && options.vram_headroom_bytes.has_value()) {
         throw std::invalid_argument("Qwen3.5 applies --vram-headroom-mib only with --kv-capacity auto");
     }
+    if (options.lossless && options.rope_yarn_factor != 1.0F) { // refused before the weights are read, not after (IC-D261)
+        throw std::invalid_argument("--lossless has no YaRN scaling: leave out --rope-yarn-factor");
+    }
     // The prompt-kernel choice exists only for INT8 KV; accepting it elsewhere would select a
     // kernel that never runs.
     if (options.original_int8_prefill_kernel && options.kv_cache != KvCacheStorage::Int8Group64) {
@@ -843,6 +846,8 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         options.speculative.draft_tokens      = 0;
         options.speculative.draft_tokens_auto = false;
         options.speculative.proposal_head     = ProposalHead::Full;
+        options.speculative.draft_tree_auto   = false; // its trees go with the drafter
+        options.speculative.draft_tree_nodes  = {};
     }
     // ProposalHead::Auto: the head measured fastest for the drafter this start runs. The proposal head where the
     // artifact carries one (Qwen4 needs its indexed form), except under DSpine, which drafts from the full head; under
@@ -929,6 +934,16 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     }
     // The option table's refusals for this family (infernix/option_table.h): Inkling 2's own options.
     refuse_inapplicable_options(options, option_models_of(architecture, offloaded_experts), "");
+    for (const std::string& unused : options_without_effect(options, option_models_of(architecture, offloaded_experts))) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning, "%s", unused.c_str());
+    }
+    if (qwen4) {
+        // Qwen3.5's prompt kernels, which a saved prefix cache is matched by (hybrid_cache_fingerprint): one that does nothing here must
+        // not have a good cache thrown away (IC-D265).
+        options.original_int8_prefill_kernel  = false;
+        options.original_nvfp4_prefill_kernel = false;
+        options.prefill_split_workspace_mib   = kDefaultPrefillSplitWorkspaceMiB;
+    }
     // An automatic draft length chooses up to the model's most drafts unless given a ceiling: MTP on
     // Qwen3.8-Flash-Next verifies 8 columns column-invariantly, the Qwen3.5 planner captures 5. The
     // block drafters propose their whole block: Qwen3.8-Flash-Next's DFlash2 7; the Qwen3.5 planner
@@ -2091,28 +2106,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     ModelMetadata metadata = base_metadata(instance->model->info().name, instance->model->resources().public_token_count,
                                            instance->model->config().text.hidden_size,
                                            instance->model->config().text.max_position_embeddings);
-    // Total logical elements and encoded payload bytes over the artifact's distinct weight parents.
-    // Several logical weights (tied embeddings, packed projections) can share one encoded parent,
-    // so count each parent once. ftype is the format covering the most weights (a single
-    // llama.cpp-style name); the full format set stays in LoadSummary::weight_formats.
-    std::set<const WeightParent*> counted;
-    std::map<std::string, std::uint64_t> elements_by_format;
-    for (const auto& weight : instance->model->weight_data()) {
-        for (const auto& part : weight.view.parts) {
-            if (part.parent == nullptr || !counted.insert(part.parent).second) { continue; }
-            metadata.parameters += part.parent->geometry.elements;
-            metadata.weight_bytes += part.parent->geometry.bytes;
-            elements_by_format[std::string(artifact::format_name(part.parent->geometry.format))] +=
-                part.parent->geometry.elements;
-        }
-    }
-    std::uint64_t dominant_elements = 0;
-    for (const auto& [name, elements] : elements_by_format) {
-        if (elements > dominant_elements) {
-            dominant_elements   = elements;
-            metadata.weights_id = name;
-        }
-    }
+    add_weight_totals(metadata, instance->model->weight_data(), instance->model->draft_storage_stats() != nullptr);
     return {std::move(instance), std::move(summary), std::move(metadata)};
 }
 

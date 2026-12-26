@@ -513,6 +513,7 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending, std::span<const runtime
         }
         if (d.cancelled || d.failed) {
             lane.constraint_round.clear();
+            speculative_of(lane, out.rows[row]); // what it drafted so far: left at zero, the server's totals went down (IC-D286)
             out.rows[row].disposition = d.failed ? runtime::CommitDisposition::FailedReleased
                                                  : runtime::CommitDisposition::CancelledReleased;
             continue;
@@ -621,7 +622,7 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
     out.speculative   = std::move(stats.speculative);
     out.ablation_gate = gate_decision(lanes_[index]);
     report_rounds(lanes_[index]);
-    keep_reply(index);
+    out.device_error = keep_reply(index);
     lanes_[index].prefix.finished = true;
     // The prompt tokens past the reused prefix that this request's accepted captures made reusable for a later
     // request (Anthropic's cache_creation_input_tokens), as the other families report them.
@@ -722,6 +723,9 @@ PendingBatch ProgramImpl::decode_lossless(std::span<const SequenceHandle> sequen
             const std::uint32_t index = rows[r];
             Lane& lane                = lanes_[index];
             if (lane.processed >= lane.tokens.size()) { throw std::logic_error("Inkling 2: a decode row has no input"); }
+            // Forced tokens past what one call holds (a small --prefill-chunk) run first, as on the other route (IC-D224).
+            const auto widest = static_cast<std::uint32_t>(lossless_columns(o_));
+            while (lane.tokens.size() - lane.processed > widest) { continue_lane(index, lane.processed + widest); }
             CallPlan call;
             call.first.assign(index + 1, 0);
             for (std::uint32_t p = lane.processed; p < lane.tokens.size(); ++p) {

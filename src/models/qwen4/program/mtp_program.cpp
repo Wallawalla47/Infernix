@@ -421,7 +421,7 @@ void ProgramImpl::mtp_draft(std::span<const std::uint32_t> lanes, std::int32_t s
         device_.flush();
         while_drafting();
     }
-    device_.synchronize();
+    wait_device();
     read_mtp_drafts(lanes, steps, unwritten, sampled);
 }
 
@@ -600,7 +600,7 @@ void ProgramImpl::sample(std::span<const std::uint32_t> lanes, std::span<const s
     if (prompts) { // the device has all its work: a short prompt's last call may already be done, and then waited for its sampler
         for (const std::uint32_t lane : lanes) { build_proposer(lanes_[lane]); }
     }
-    device_.synchronize();
+    wait_device();
     check_device_error();
     const auto* tokens = static_cast<const std::int32_t*>(host_sampled_.data());
     for (std::int32_t b = 0; b < batch; ++b) { pending_tokens_[b] = tokens[b]; }

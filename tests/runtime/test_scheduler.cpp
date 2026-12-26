@@ -357,6 +357,21 @@ void test_ended_owner_ends_the_pressure() {
         require(scheduler.settle_ended_turn(none) && !scheduler.progress_owner(), "a shortage that had passed kept the pressure up");
     }
     {
+        // IC-D163: b was short while a owned the turn and is given it; served, it ends the pressure. The mark a's turn had left
+        // gave c, never short, a whole turn behind it, with fresh requests waiting.
+        Scheduler scheduler;
+        auto a = request(1), b = request(2), c = request(3);
+        for (const auto& r : {a, b, c}) { admit(scheduler, r); }
+        scheduler.require_progress(a->id);
+        scheduler.offer_units();
+        scheduler.require_progress(b->id);
+        scheduler.finished(a->id);
+        require(scheduler.settle_ended_turn(none) && scheduler.progress_owner() == b->id, "the short request did not get the turn");
+        scheduler.offer_units();
+        scheduler.served(b->id, Scheduler::service_quantum_ns);
+        require(scheduler.advance_service(false, false) && !scheduler.progress_owner(), "an old shortage handed the turn to a request short of nothing");
+    }
+    {
         Scheduler scheduler;
         auto a = request(1), b = request(2), c = request(3), d = request(4);
         for (const auto& r : {a, b, c, d}) { admit(scheduler, r); }

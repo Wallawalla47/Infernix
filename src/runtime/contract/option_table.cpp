@@ -230,6 +230,15 @@ void refuse_inapplicable_options(const EngineOptions& options, OptionModels poss
     }
 }
 
+std::vector<std::string> options_without_effect(const EngineOptions& options, OptionModels possible) {
+    std::vector<std::string> out;
+    for (const OptionRule& rule : kRules) {
+        if (rule.given == nullptr || (rule.applies & possible) != 0 || (rule.passes & possible) != possible) { continue; }
+        if (rule.given(options)) { out.push_back(std::string(rule.flag) + " has no effect on this model: it " + std::string(rule.why)); }
+    }
+    return out;
+}
+
 void refuse_given_options(std::span<const GivenOption> options, OptionModels possible, std::string_view prefix) {
     for (const GivenOption& option : options) {
         const OptionRule* rule = option_rule(option.flag);

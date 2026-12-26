@@ -39,6 +39,8 @@ public:
     [[nodiscard]] runtime::MaskFill masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
                                           std::span<const std::uint32_t*> held) const;
     [[nodiscard]] bool pending() const noexcept;
+    // Whether that compile is not about to end (GrammarSession::slow()).
+    [[nodiscard]] bool slow() const noexcept;
     [[nodiscard]] std::exception_ptr failure() const noexcept;
 
 private:

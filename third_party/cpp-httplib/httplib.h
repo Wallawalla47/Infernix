@@ -2228,6 +2228,17 @@ public:
 
   Server &set_payload_max_length(size_t length);
 
+  // Infernix local change (third_party/cpp-httplib/LOCAL_CHANGES.md): a stop
+  // does not wait for a client that does not read its answer or sends its body
+  // in drips. end_connections() waits up to `grace` for the open connections to
+  // end by themselves and then shuts down those left, so their workers return.
+  // With a stop grace set, the listening thread, once it stops accepting, ends
+  // only the connections that have waited that long for their client (the
+  // request not read yet, or the answer not taken); one being answered is waited
+  // for.
+  void end_connections(std::chrono::milliseconds grace) noexcept;
+  Server &set_stop_grace(std::chrono::milliseconds grace);
+
   Server &set_static_file_compression(bool on);
   Server &set_static_file_compression_min_length(size_t length);
   Server &set_static_file_compression_max_length(size_t length);
@@ -2312,6 +2323,10 @@ protected:
       CPPHTTPLIB_WEBSOCKET_PING_INTERVAL_SECOND;
   int websocket_max_missed_pongs_ = CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS;
 
+  // Infernix local change: protected (upstream: private), so a second listener
+  // of a derived server can serve its connections as this one serves its own.
+  virtual bool process_and_close_socket(socket_t sock);
+
 private:
   using Handlers =
       std::vector<std::pair<std::unique_ptr<detail::MatcherBase>, Handler>>;
@@ -2391,8 +2406,6 @@ private:
                          FormDataHeader multipart_header,
                          ContentReceiver multipart_receiver) const;
 
-  virtual bool process_and_close_socket(socket_t sock);
-
   void output_log(const Request &req, const Response &res) const;
   void output_pre_compression_log(const Request &req,
                                   const Response &res) const;
@@ -2457,6 +2470,20 @@ private:
   Headers default_headers_;
   std::function<ssize_t(Stream &, Headers &)> header_writer_ =
       detail::write_headers;
+
+  // Infernix local change: the accepted connections whose sockets are open, for
+  // end_connections().
+  std::mutex connections_mutex_;
+  std::condition_variable connections_ended_;
+  struct Connection {
+    bool answering = false; // its request is read; a handler answers it
+    std::chrono::steady_clock::time_point waiting_since{};
+    bool ended = false;
+  };
+  std::map<socket_t, Connection> connections_;
+  std::chrono::milliseconds stop_grace_{0};
+  void set_answering(socket_t sock, bool answering);
+  void end_waiting_connections() noexcept;
 };
 
 class Result {
@@ -13771,6 +13798,8 @@ inline bool Server::listen_internal() {
       }
     }
 
+    // Infernix local change: see set_stop_grace().
+    if (stop_grace_.count() > 0) { end_waiting_connections(); }
     task_queue->shutdown();
     queue_shut = true;
   }
@@ -13915,6 +13944,7 @@ inline bool Server::dispatch_request(Request &req, Response &res,
         return false;
       }
 
+      set_answering(strm.socket(), true); // Infernix local change
       handler(req, res);
       return true;
     }
@@ -14385,6 +14415,9 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     // No matching handler - fall through to 404
   }
 
+  // Infernix local change: a request without a body is read by now.
+  set_answering(strm.socket(), !detail::has_framed_body(req));
+
   // Routing
   auto routed = false;
 #ifdef CPPHTTPLIB_NO_EXCEPTIONS
@@ -14410,6 +14443,9 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     }
   }
 #endif
+  // Infernix local change: the answer (a stream's too) is written below.
+  set_answering(strm.socket(), true);
+
   auto ret = false;
   if (routed) {
     if (res.status == -1) {
@@ -14458,6 +14494,9 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     ret = write_response(strm, close_connection, req, res);
   }
 
+  // Infernix local change: what follows reads from the client again.
+  set_answering(strm.socket(), false);
+
   // Drain any unconsumed framed body to prevent request smuggling on
   // keep-alive. Without framing there is no body to drain — reading would
   // consume the next request (issue #2450). If the response has committed the
@@ -14492,6 +14531,11 @@ inline bool Server::process_and_close_socket(socket_t sock) {
 
   bool websocket_upgraded = false;
   auto ret = serve_guarded([&]() {
+    // Infernix local change: known to end_connections() while it is served.
+    {
+      std::lock_guard<std::mutex> guard(connections_mutex_);
+      connections_.emplace(sock, Connection{});
+    }
     return detail::process_server_socket(
         svr_sock_, sock, keep_alive_max_count_,
         keep_alive_timeout_sec_ + keep_alive_timeout_buffer_sec_,
@@ -14505,8 +14549,86 @@ inline bool Server::process_and_close_socket(socket_t sock) {
         });
   });
 
-  detail::drain_and_close_socket(sock);
+  // Forgotten before it is closed: the descriptor may be handed out again. One
+  // that is not listed any more was closed by end_connections().
+  bool open = false;
+  {
+    std::lock_guard<std::mutex> guard(connections_mutex_);
+    open = connections_.erase(sock) != 0;
+  }
+  connections_ended_.notify_all();
+  if (open) { detail::drain_and_close_socket(sock); }
   return ret;
+}
+
+// Infernix local change.
+inline void Server::end_connections(std::chrono::milliseconds grace) noexcept {
+  std::unique_lock<std::mutex> lock(connections_mutex_);
+  connections_ended_.wait_for(lock, grace,
+                              [this] { return connections_.empty(); });
+#ifdef _WIN32
+  // Winsock's shutdown() wakes no wait (WSAPoll, recv, send); closing does.
+  for (const auto &connection : connections_) {
+    detail::close_socket(connection.first);
+  }
+  connections_.clear();
+#else
+  for (const auto &connection : connections_) {
+    detail::shutdown_socket(connection.first);
+  }
+#endif
+}
+
+// Infernix local change.
+inline void Server::set_answering(socket_t sock, bool answering) {
+  std::lock_guard<std::mutex> guard(connections_mutex_);
+  auto found = connections_.find(sock);
+  if (found != connections_.end()) { found->second.answering = answering; }
+}
+
+// Infernix local change: returns once every connection has ended, or has been
+// ended for waiting stop_grace_ for its client.
+inline void Server::end_waiting_connections() noexcept {
+  std::unique_lock<std::mutex> lock(connections_mutex_);
+  for (;;) {
+    const auto now = std::chrono::steady_clock::now();
+    auto left = false;
+    for (auto it = connections_.begin(); it != connections_.end();) {
+      auto &connection = it->second;
+      if (connection.ended) {
+        ++it;
+        continue;
+      }
+      // Answered and its socket takes bytes: the server's own work.
+      if (connection.answering &&
+          detail::select_write(it->first, 0, 0) != 0) {
+        connection.waiting_since = {};
+      } else if (connection.waiting_since ==
+                 std::chrono::steady_clock::time_point{}) {
+        connection.waiting_since = now;
+      } else if (now - connection.waiting_since >= stop_grace_) {
+#ifdef _WIN32
+        detail::close_socket(it->first);
+        it = connections_.erase(it);
+        continue;
+#else
+        detail::shutdown_socket(it->first);
+        connection.ended = true;
+        ++it;
+        continue;
+#endif
+      }
+      left = true;
+      ++it;
+    }
+    if (!left) { return; }
+    connections_ended_.wait_for(lock, std::chrono::milliseconds(50));
+  }
+}
+
+inline Server &Server::set_stop_grace(std::chrono::milliseconds grace) {
+  stop_grace_ = grace;
+  return *this;
 }
 
 inline void Server::output_log(const Request &req, const Response &res) const {

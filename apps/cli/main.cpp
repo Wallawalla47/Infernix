@@ -469,7 +469,8 @@ int main(int argc, char** argv) {
         }
 
         if (cli.raw_output) { infernix::cli::prepare_raw_stdout(); }
-        infernix::cli::AnswerSink sink(std::cout, std::cerr, cli.raw_output);
+        infernix::cli::AnswerSink sink(std::cout, std::cerr, cli.raw_output, infernix::cli::is_terminal(stdout),
+                                       infernix::cli::is_terminal(stderr));
         infernix::GenerationHandle generation = engine.submit(std::move(prompt), std::move(request),
                                                             infernix::OutputConsumerMode::Streaming);
         const infernix::ResolvedSamplingParameters sampling = generation.resolved_sampling();

@@ -151,6 +151,7 @@ RULES: dict[str, Rule] = {
     "--media-cache-mib": Rule(DROP, "text only"),
     "--media-live-mib": Rule(DROP, "text only"),
     "--media-preprocess-threads": Rule(DROP, "text only"),
+    "--remote-media": Rule(DROP, "text only"),
     # SAMPLING: every request sets temperature 0 and enable_thinking itself
     "--temperature": Rule(DROP, "requests are greedy"),
     "--top-p": Rule(DROP, "requests are greedy"),

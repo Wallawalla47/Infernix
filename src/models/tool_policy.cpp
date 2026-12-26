@@ -1,5 +1,6 @@
 #include "models/tool_policy.h"
 
+#include "text/json_input.h"
 #include "text/json_schema.h"
 #include "text/tokenizer.h"
 
@@ -39,7 +40,7 @@ std::unique_ptr<text::GrammarCompiler> make_marker_grammar_compiler(const text::
 std::string strict_tool_schema(const std::string& name, const std::string& parameters, const std::string& pointer) {
     using Json          = nlohmann::ordered_json;
     std::string schema  = text::prepare_json_schema(parameters);
-    const Json document = Json::parse(schema);
+    const Json document = text::parse_ordered_json(schema);
     // The parameters' own schema: the document, or what its reference or its only `allOf` branch leads to. The preparation gives every schema
     // it had to reduce (a numeric bound, a oneOf, assertions beside a reference) a root that refers to a definition.
     const Json* root = &document;

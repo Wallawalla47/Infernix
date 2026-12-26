@@ -262,6 +262,7 @@ int hosted_tool_aggregation() {
     round.outcome.tool_call_parse.arguments_unwrapped      = 1;
     round.outcome.tool_call_parse.required_arguments_missing = 2;
     round.outcome.tool_call_parse.notation_calls           = 3;
+    round.outcome.tool_call_parse.repeated_call_text       = true;
     round.outcome.tool_call_parse.fallback_reason          = infernix::ToolCallParseFallbackReason::TrailingContent;
     GenerationOutcome last;
     last.engine_timing.queue_wait_seconds    = 0.25;
@@ -270,7 +271,7 @@ int hosted_tool_aggregation() {
     failures += check(near(total.engine_timing.queue_wait_seconds, 2.25), "queue waits add over the generations");
     failures += check(total.tool_call_parse.arguments_unwrapped == 5 &&
                           total.tool_call_parse.required_arguments_missing == 2 &&
-                          total.tool_call_parse.notation_calls == 3,
+                          total.tool_call_parse.notation_calls == 3 && total.tool_call_parse.repeated_call_text,
                       "decoder repair counts add");
     failures += check(total.tool_call_parse.fallback_reason == infernix::ToolCallParseFallbackReason::TrailingContent,
                       "an earlier generation's fallback reason is kept when the last had none");

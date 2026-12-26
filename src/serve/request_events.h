@@ -239,8 +239,5 @@ RequestRejectionLogContext make_request_rejection_log_context(std::uint64_t id,
 [[nodiscard]] RequestFailure make_internal_request_failure(RequestFailurePhase phase,
                                                            std::string machine_message);
 [[nodiscard]] RequestFailure make_client_disconnected_failure(RequestFailurePhase phase);
-// A generation cancelled because the server is stopping: Unavailable, never counted as a client transport failure
-// (DR-071).
-[[nodiscard]] RequestFailure make_server_cancelled_failure(RequestFailurePhase phase);
 
 } // namespace infernix::serve

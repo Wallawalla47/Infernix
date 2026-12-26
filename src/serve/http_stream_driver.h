@@ -66,36 +66,18 @@ bool end_failed_stream_generation(Lifecycle& lifecycle, Normalize&& normalize, I
 
 // Records the finished generation (`totals`, over every generation of the response; its finish reason is the last
 // one's) and whether the stream goes on to its terminal events. False when it ends here instead: the last generation
-// was cancelled, or the client left (a response failure after the request's record). The cause is carried, not read
-// from the socket (DR-071): a generation cancelled while the server is stopping (`server_stopping`, set before the
-// server stops its service) is the server's own, never a client transport failure; otherwise the client left.
+// was cancelled, or the client left (a response failure after the request's record). The Engine cancels a generation
+// only at its caller's asking, so this is the client's leaving: a server that stops fails the requests under it with
+// `service_unavailable` (IC-D237). The cause is carried, not read from the socket (DR-071).
 template <class Lifecycle>
 [[nodiscard]] bool record_stream_generation(Lifecycle& lifecycle, const GenerationOutcome& totals,
-                                            const std::atomic<bool>& cancelled, bool server_stopping) {
+                                            const std::atomic<bool>& cancelled) {
     lifecycle.done(totals);
-    const bool client_left = cancelled.load(std::memory_order_acquire);
-    if (totals.finish_reason != infernix::FinishReason::Cancelled && !client_left) { return true; }
-    lifecycle.response_failure(server_stopping && !client_left
-                                   ? make_server_cancelled_failure(RequestFailurePhase::Transport)
-                                   : make_client_disconnected_failure(RequestFailurePhase::Transport));
+    if (totals.finish_reason != infernix::FinishReason::Cancelled && !cancelled.load(std::memory_order_acquire)) {
+        return true;
+    }
+    lifecycle.response_failure(make_client_disconnected_failure(RequestFailurePhase::Transport));
     return false;
-}
-
-// The error a request gets when the server stops while it runs: the stream's error event, or an aggregate answer's
-// HTTP 503 (the Anthropic route's, and `docs/serving.md`'s "Stop the server").
-[[nodiscard]] inline ApiError server_stopping_error() {
-    return ApiError{.status  = 503,
-                    .type    = "server_error",
-                    .message = "the server stopped before the request finished",
-                    .code    = "server_stopping"};
-}
-
-// True when a generation that ended Cancelled was cancelled by the server's own stop (the client is still there), so
-// the stream owes its client the error event rather than a silent end (RX-732).
-[[nodiscard]] inline bool cancelled_by_server_stop(const GenerationOutcome& totals, const std::atomic<bool>& cancelled,
-                                                   bool server_stopping) {
-    return server_stopping && totals.finish_reason == infernix::FinishReason::Cancelled &&
-           !cancelled.load(std::memory_order_acquire);
 }
 
 // Writes the stream's terminal events (each an event or a list of them, in order) and ends it. True when they were

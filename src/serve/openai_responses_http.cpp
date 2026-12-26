@@ -242,19 +242,40 @@ void write_failed_response_stream(httplib::Response& res, const std::string& id,
     bad_request(std::move(message), std::move(param), std::move(code));
 }
 
+// The official SDKs write a list as one `include[]` key an entry (their query strings' "brackets" form), others as
+// `include`: one spelling a request (IC-D183).
+constexpr const char* kIncludeList = "include[]";
+
 // Every query parameter of these routes takes one value: a repeated one would otherwise answer from whichever
-// arrived first.
+// arrived first. `include[]`, a list by its spelling, repeats.
 void reject_unknown_query(const httplib::Request& request,
                           const std::vector<std::string_view>& allowed) {
     for (const auto& [key, value] : request.params) {
         (void)value;
-        if (std::find(allowed.begin(), allowed.end(), key) == allowed.end()) {
+        const bool list = key == kIncludeList;
+        if (std::find(allowed.begin(), allowed.end(), list ? std::string_view("include") : std::string_view(key)) ==
+            allowed.end()) {
             invalid_query("unknown query parameter: " + key, key, "unknown_parameter");
         }
-        if (request.params.count(key) > 1) {
+        if (!list && request.params.count(key) > 1) {
             invalid_query("query parameter " + key + " must be given once", key, "repeated_parameter");
         }
     }
+    if (request.has_param("include") && request.has_param(kIncludeList)) {
+        invalid_query("query parameter include must be given once", "include", "repeated_parameter");
+    }
+}
+
+// The non-empty values of `include`, in either spelling.
+std::vector<std::string> query_includes(const httplib::Request& request) {
+    std::vector<std::string> values;
+    for (const char* key : {"include", kIncludeList}) {
+        const auto [begin, end] = request.params.equal_range(key);
+        for (auto it = begin; it != end; ++it) {
+            if (!it->second.empty()) { values.push_back(it->second); }
+        }
+    }
+    return values;
 }
 
 bool query_bool(const httplib::Request& request, const char* key, bool fallback) {
@@ -267,7 +288,7 @@ bool query_bool(const httplib::Request& request, const char* key, bool fallback)
 
 void validate_retrieve_query(const httplib::Request& request) {
     reject_unknown_query(request, {"include", "include_obfuscation", "starting_after", "stream"});
-    if (request.has_param("include") && !request.get_param_value("include").empty()) {
+    if (!query_includes(request).empty()) {
         invalid_query("additional stored Response fields are not available", "include",
                       "include_not_supported");
     }
@@ -324,8 +345,8 @@ int parse_limit(const httplib::Request& request) {
 Json paginated_input_items(const httplib::Request& request, const std::vector<Json>& stored_items) {
     reject_unknown_query(request, {"after", "include", "limit", "order"});
     bool include_image_urls = false;
-    if (request.has_param("include") && !request.get_param_value("include").empty()) {
-        if (request.get_param_value("include") != "message.input_image.image_url") {
+    for (const std::string& include : query_includes(request)) {
+        if (include != "message.input_image.image_url") {
             invalid_query("only include=message.input_image.image_url is available", "include",
                           "include_not_supported");
         }
@@ -499,12 +520,6 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         }
         const GenerationOutcome outcome = rounds.totals();
         lifecycle->done(settled_outcome(outcome, rounds.finish));
-        // A response cut by the server's own stop is the server's 503, not a 200 whose body says cancelled (as
-        // Anthropic's); a client that left is answered as before (RX-732).
-        if (outcome.finish_reason == infernix::FinishReason::Cancelled && stop_requested_.load()) {
-            write_openai_error(res, responses_error(server_stopping_error()));
-            return;
-        }
 
         std::optional<BuiltOpenAIResponse> response;
         try {
@@ -650,13 +665,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 }
 
                 const GenerationOutcome outcome = stream->rounds.totals();
-                if (!record_stream_generation(*lifecycle, settled_outcome(outcome, stream->rounds.finish), stream->cancelled,
-                                              stop_requested_.load())) {
-                    // The server's own stop is owed the client as an error event (RX-732).
-                    if (cancelled_by_server_stop(settled_outcome(outcome, stream->rounds.finish), stream->cancelled,
-                                                 stop_requested_.load())) {
-                        return send_failed(responses_error(server_stopping_error()));
-                    }
+                if (!record_stream_generation(*lifecycle, settled_outcome(outcome, stream->rounds.finish),
+                                             stream->cancelled)) {
                     return false;
                 }
                 std::optional<OpenAIResponsesStreamFinish> finished;

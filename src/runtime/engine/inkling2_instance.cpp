@@ -855,9 +855,12 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
                                               ? host.available_physical - options.ram_free_bytes
                                               : 0U;
         planned->ram.left_bytes         = spare > planned->ram.planned_bytes ? spare - planned->ram.planned_bytes : 0U;
-        if (planned->ram.planned_bytes > spare) {
+        // An automatic tier takes what there is, down to its floor, and a start asks nothing more of it: only the weights and a
+        // tier of a stated size can be refused (IC-D226).
+        const std::uint64_t demanded = pinned + (options.context_cache.host_capacity_bytes ? host_tier : 0U);
+        if (demanded > spare) {
             plan_refuse(*planned, "the pinned weights and the Host tier need " +
-                                      std::to_string(planned->ram.planned_bytes >> 20U) + " MiB of RAM, and " +
+                                      std::to_string(demanded >> 20U) + " MiB of RAM, and " +
                                       std::to_string(spare >> 20U) + " MiB is available beyond --ram-free-mib");
         }
         // Both are committed allocations: an explicit --host-context-mib bypasses the automatic tier's commit bound,
@@ -865,9 +868,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         const std::uint64_t commit_spare = host.available_commit > options.ram_free_bytes
                                                ? host.available_commit - options.ram_free_bytes
                                                : 0U;
-        if (planned->ram.planned_bytes > commit_spare) {
+        if (demanded > commit_spare) {
             plan_refuse(*planned, "the pinned weights and the Host tier need " +
-                                      std::to_string(planned->ram.planned_bytes >> 20U) + " MiB of committed memory, and " +
+                                      std::to_string(demanded >> 20U) + " MiB of committed memory, and " +
                                       std::to_string(commit_spare >> 20U) +
                                       " MiB of the system's commit limit (RAM and page file) remains beyond --ram-free-mib");
         }

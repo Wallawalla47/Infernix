@@ -6,6 +6,7 @@
 #include "serve/request_events.h"
 #include "serve/serve_options.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -102,6 +103,8 @@ public:
 
 private:
     void append(std::string record);
+    // Caller holds mutex_ (or is the constructor). Opens PATH to append, closing a last line that was cut short.
+    [[nodiscard]] bool open_locked();
     // Caller holds mutex_. Returns a warning to log after the lock is released, or empty.
     [[nodiscard]] std::string rotate_locked();
     [[nodiscard]] std::string rotated_path(std::uint32_t index) const;
@@ -115,7 +118,9 @@ private:
     std::string server_start_record_;
     std::uint64_t written_bytes_ = 0; // bytes in the current file
     bool enabled_                = false;
-    bool failed_                 = false;
+    bool failed_                 = false; // a write failed (a full disk): PATH is opened again from retry_at_ on
+    std::chrono::steady_clock::time_point retry_at_{};
+    std::uint64_t lost_ = 0; // records not written since then
 };
 
 } // namespace infernix::serve

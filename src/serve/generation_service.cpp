@@ -79,6 +79,12 @@ std::string vision_overflow_note(const infernix::ContextLengthDetails& details) 
            std::to_string(details.max_context) + " tokens; drop or summarize earlier images.)";
 }
 
+infernix::product::media_acquire::Policy request_media_policy(const ServeOptions& options) {
+    infernix::product::media_acquire::Policy policy;
+    policy.allow_remote = options.remote_media;
+    return policy;
+}
+
 ApiError request_error_to_api_error(const infernix::RequestError& exception,
                                     std::string_view constraint_param,
                                     std::span<const std::string> tool_schema_params,
@@ -250,6 +256,7 @@ using Clock = std::chrono::steady_clock;
 
 // A media or document source's bytes, charged to the request's aggregate media budget.
 std::vector<std::uint8_t> acquire_source_bytes(const infernix::product::media_acquire::Source& source,
+                                               infernix::product::media_acquire::Policy policy,
                                                Clock::time_point deadline,
                                                const std::function<bool()>& is_cancelled,
                                                std::size_t& remaining_bytes, std::uint32_t retry_after_seconds) {
@@ -258,7 +265,6 @@ std::vector<std::uint8_t> acquire_source_bytes(const infernix::product::media_ac
             infernix::product::media_acquire::ErrorKind::BudgetExceeded,
             "request media exceeds aggregate byte limit"));
     }
-    infernix::product::media_acquire::Policy policy;
     policy.max_bytes    = std::min(policy.max_bytes, remaining_bytes);
     policy.deadline     = deadline;
     policy.is_cancelled = is_cancelled;
@@ -274,7 +280,8 @@ std::vector<std::uint8_t> acquire_source_bytes(const infernix::product::media_ac
     return source_bytes;
 }
 
-infernix::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point deadline,
+infernix::OwnedMedia acquire_media(const ContentPart& part, const infernix::product::media_acquire::Policy& policy,
+                                   Clock::time_point deadline,
                                    const std::function<bool()>& is_cancelled,
                                    std::size_t& remaining_bytes,
                                    std::uint32_t retry_after_seconds) {
@@ -282,7 +289,7 @@ infernix::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point de
     // So were those of an image or video resolve_documents read.
     std::size_t uncharged_budget           = infernix::kMaximumPromptMediaBytes;
     std::vector<std::uint8_t> source_bytes = acquire_source_bytes(
-        part.source, deadline, is_cancelled, part.derived || part.charged ? uncharged_budget : remaining_bytes,
+        part.source, policy, deadline, is_cancelled, part.derived || part.charged ? uncharged_budget : remaining_bytes,
         retry_after_seconds);
     infernix::OwnedMedia media;
     media.kind =
@@ -334,7 +341,8 @@ using FetchedSources = std::unordered_map<const infernix::product::media_acquire
 // The request's documents resolved (documents.h): their bytes charged to the media budget, PDF pages read
 // under the deadline and cancellation, their images within `page_token_limit`.
 DocumentResolution resolve_request_documents(const GenerationRequest& request, const infernix::Engine& engine,
-                                             PdfCache& cache, Clock::time_point deadline,
+                                             PdfCache& cache, const infernix::product::media_acquire::Policy& policy,
+                                             Clock::time_point deadline,
                                              const std::function<bool()>& is_cancelled,
                                              std::size_t& remaining_media_bytes, std::uint32_t retry_after_seconds,
                                              std::uint64_t page_token_limit, FetchedSources& fetched) {
@@ -348,14 +356,14 @@ DocumentResolution resolve_request_documents(const GenerationRequest& request, c
     options.acquire = [&, keep](const infernix::product::media_acquire::Source& source) {
         using infernix::product::media_acquire::SourceKind;
         if (!keep || (source.kind != SourceKind::Url && source.kind != SourceKind::Path)) {
-            return acquire_source_bytes(source, deadline, is_cancelled, remaining_media_bytes, retry_after_seconds);
+            return acquire_source_bytes(source, policy, deadline, is_cancelled, remaining_media_bytes, retry_after_seconds);
         }
         if (const auto held = fetched.find(&source); held != fetched.end()) {
             remaining_media_bytes -= std::min(remaining_media_bytes, held->second.size());
             return held->second;
         }
         return fetched
-            .emplace(&source, acquire_source_bytes(source, deadline, is_cancelled, remaining_media_bytes,
+            .emplace(&source, acquire_source_bytes(source, policy, deadline, is_cancelled, remaining_media_bytes,
                                                    retry_after_seconds))
             .first->second;
     };
@@ -608,7 +616,7 @@ void GenerationService::resolve_media_sources(std::vector<ContentPart>& parts, s
     if (!options_.enable_vision) { return; }
     std::size_t remaining_media_bytes = std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
     read_media_sources_once(parts, [&](const infernix::product::media_acquire::Source& source) {
-        return acquire_source_bytes(source, deadline, is_cancelled, remaining_media_bytes,
+        return acquire_source_bytes(source, request_media_policy(options_), deadline, is_cancelled, remaining_media_bytes,
                                     queue_retry_after_seconds());
     });
 }
@@ -698,7 +706,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         FetchedSources fetched;
         const auto resolve = [&](std::uint64_t page_token_limit) {
             remaining_media_bytes = std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
-            return resolve_request_documents(request, *engine_, *pdf_cache_, prepared.lifetime->deadline, is_cancelled,
+            return resolve_request_documents(request, *engine_, *pdf_cache_, request_media_policy(options_), prepared.lifetime->deadline, is_cancelled,
                                              remaining_media_bytes, queue_retry_after_seconds(), page_token_limit,
                                              fetched);
         };
@@ -708,7 +716,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
             const bool lowered_has_media     = lowered.media_item_count() != 0;
             infernix::PromptInput input =
                 to_prompt_input(lowered, semantics, [&](const ContentPart& part) {
-                    return acquire_media(part, prepared.lifetime->deadline, is_cancelled,
+                    return acquire_media(part, request_media_policy(options_), prepared.lifetime->deadline, is_cancelled,
                                          remaining_media_bytes, queue_retry_after_seconds());
                 });
             prepared.acquisition_seconds =
@@ -835,14 +843,14 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
         FetchedSources fetched;
         const auto resolve = [&](std::uint64_t page_token_limit) {
             remaining_media_bytes = std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
-            return resolve_request_documents(request, *engine_, *pdf_cache_, deadline, is_cancelled,
+            return resolve_request_documents(request, *engine_, *pdf_cache_, request_media_policy(options_), deadline, is_cancelled,
                                              remaining_media_bytes, queue_retry_after_seconds(), page_token_limit,
                                              fetched);
         };
         const auto count = [&](const DocumentResolution& documents) {
             infernix::PromptInput input = to_prompt_input(
                 documents.request ? *documents.request : request, semantics, [&](const ContentPart& part) {
-                    return acquire_media(part, deadline, is_cancelled, remaining_media_bytes,
+                    return acquire_media(part, request_media_policy(options_), deadline, is_cancelled, remaining_media_bytes,
                                          queue_retry_after_seconds());
                 });
             check_preparation_control(deadline, is_cancelled, queue_retry_after_seconds());

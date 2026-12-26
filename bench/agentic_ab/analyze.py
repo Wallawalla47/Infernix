@@ -330,10 +330,11 @@ def request_intervals(rows):
     draws = -(-len(rows) // REQUEST_BLOCK)
     if draws < BOOTSTRAP_MIN_BLOCKS:
         return {}
-    # Moving blocks: each resample holds exactly as many requests as the run, so a total over it compares with the
-    # run's. A block starts anywhere a whole one fits and the last draw is cut to the requests still missing; the
-    # ends do not wrap round, so the first and last few requests are drawn less often than the others.
-    starts = len(rows) - REQUEST_BLOCK + 1
+    # Circular moving blocks: a block starts at any request and runs on from the last to the first, so every request is
+    # drawn as often as every other (without the wrap the first ones, a run's long cold prompts, are nearly never
+    # drawn and the intervals lean). The last draw is cut, so that each resample holds exactly as many requests as the
+    # run and a total over it compares with the run's.
+    wrapped = rows + rows[:REQUEST_BLOCK - 1]
     stats = {
         "ttft_mean": lambda rs: mean([r["ttft"] for r in rs]),
         "ttft_median": lambda rs: median([r["ttft"] for r in rs]),
@@ -349,8 +350,8 @@ def request_intervals(rows):
     samples = {k: [] for k in stats}
     rng = random.Random(1)
     for _ in range(BOOTSTRAP_RESAMPLES):
-        drawn = [r for start in [rng.randrange(starts) for _ in range(draws)]
-                 for r in rows[start:start + REQUEST_BLOCK]][:len(rows)]
+        drawn = [r for start in [rng.randrange(len(rows)) for _ in range(draws)]
+                 for r in wrapped[start:start + REQUEST_BLOCK]][:len(rows)]
         for k, f in stats.items():
             v = f(drawn)
             if v is not None:

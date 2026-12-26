@@ -91,6 +91,8 @@ INFERNIX_REAL_TEST(media_reask) {
                     first.reused_prompt_tokens, first.timings.vision_seconds, second.reused_prompt_tokens,
                     second.timings.vision_seconds);
         failures += check(first.timings.vision_seconds > 0.0, "the first chat encodes the image");
+        failures += check(first.timings.vision_seconds + first.timings.prefill_seconds <= first.timings.first_token_seconds,
+                          "the image's encoding is not counted as prompt time as well");
         failures += check(second.reused_prompt_tokens >= 1024, "the second chat resumes past the image (" +
                                                                    std::to_string(second.reused_prompt_tokens) +
                                                                    " prompt tokens reused)");

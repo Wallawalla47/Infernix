@@ -8,6 +8,7 @@ namespace infernix::models::qwen4::testing {
 static std::atomic<std::chrono::milliseconds::rep> publication_delay_ms{0};
 static std::atomic<std::chrono::milliseconds::rep> prompt_rows_delay_ms{0};
 static std::atomic<double> assumed_read_rate{0.0};
+static std::atomic<std::chrono::milliseconds::rep> prompt_hold_ms{0};
 
 void delay_next_ngram_publication(std::chrono::milliseconds delay) noexcept {
     publication_delay_ms.store(delay.count(), std::memory_order_relaxed);
@@ -18,6 +19,12 @@ void delay_next_gated_prompt_rows(std::chrono::milliseconds delay) noexcept {
 }
 
 bool gated_prompt_rows_delay_armed() noexcept { return prompt_rows_delay_ms.load(std::memory_order_relaxed) > 0; }
+
+void hold_next_gated_prompt_call(std::chrono::milliseconds hold) noexcept {
+    prompt_hold_ms.store(hold.count(), std::memory_order_relaxed);
+}
+
+bool gated_prompt_hold_armed() noexcept { return prompt_hold_ms.load(std::memory_order_relaxed) > 0; }
 
 void assume_ngram_read_rate(double reads_per_second) noexcept {
     assumed_read_rate.store(reads_per_second, std::memory_order_relaxed);
@@ -114,7 +121,7 @@ void ProgramImpl::run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t w
     const std::uint32_t word = next_gate_word();
     const execution::NgramRowGate gate{
         .pinned_rows = rows,
-        .ready       = gate_ready(),
+        .ready       = prompt_gate_ready(),
         .expected    = reinterpret_cast<const std::uint32_t*>(static_cast<std::byte*>(io_device_.p) + io_layout_.gate)};
     std::exception_ptr failed;
     std::thread reader([&, word] {
@@ -130,9 +137,18 @@ void ProgramImpl::run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t w
             failed = std::current_exception();
             std::memset(rows, 0, io_prefix(width) - io_layout_.ngram);
         }
-        publish_pinned_word(gate_ready(), word);
+        publish_pinned_word(prompt_gate_ready(), word);
     });
     try {
+        if (const auto hold = testing::prompt_hold_ms.exchange(0); hold > 0) {
+            // A gate whose word never comes: the device waits for the whole bound, as behind work of that length, and copies nothing.
+            // (Behind a host function the driver lets this thread enqueue no further, so the call was never left waiting.)
+            std::uint32_t* never = gate_ready() + 24;
+            never[0]             = 0;
+            never[4]             = 1;
+            upload_pinned_when(never, never, 16, never, never + 4, nullptr, nullptr, DeviceFault{}, device_.stream,
+                               static_cast<std::uint64_t>(hold) * 1'000'000U);
+        }
         run(1, width, logit_columns, chunk, vision, streamed, &gate);
     } catch (...) {
         reader.join();

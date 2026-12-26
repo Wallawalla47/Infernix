@@ -97,6 +97,8 @@ public:
     [[nodiscard]] runtime::MaskFill grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
                                                   std::span<const std::uint32_t*> held);
     [[nodiscard]] bool constraint_pending() const noexcept;
+    // Whether that compile is not about to end (GrammarSession::slow()).
+    [[nodiscard]] bool constraint_slow() const noexcept;
     [[nodiscard]] std::exception_ptr constraint_failure() const noexcept;
     [[nodiscard]] std::vector<GeneratedToolCall> take_tool_calls() noexcept;
     [[nodiscard]] bool has_tool_calls() const noexcept;

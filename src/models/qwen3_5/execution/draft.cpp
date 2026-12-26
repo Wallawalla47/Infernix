@@ -1136,7 +1136,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 throw std::logic_error("neural proposal is outside its supported frame");
             }
             // The drafter always runs at its own width. A neural round verifies at that width; a
-            // batch>1 ngram round takes the drafter's proposals into its wider frame for rows
+            // batch>1 ngram round (and any at the fixed width) takes the drafter's proposals into its wider frame for rows
             // without a copy, and a tree round builds each row's draft tree into its own wider
             // frame.
             if (tree_round) {
@@ -1144,7 +1144,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 propose_batch_impl(state, draft_frame, batch_size, proposal_k, envelopes, &frame);
             } else if (!state.ngram) {
                 propose_batch_impl(state, frame, batch_size, k, envelopes);
-            } else if (batch_size > 1) {
+            } else if (batch_size > 1 || state.drafter_always) {
                 auto draft_frame = state.frame.narrowed(proposal_k);
                 propose_batch_impl(state, draft_frame, batch_size, proposal_k, envelopes, &frame);
             }

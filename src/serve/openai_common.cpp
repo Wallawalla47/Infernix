@@ -1,4 +1,6 @@
 #include "serve/openai_common.h"
+#include "serve/openai_responses.h"
+#include "serve/random_bits.h"
 #include "serve/request_validation.h"
 
 #include <nlohmann/json.hpp>
@@ -8,7 +10,6 @@
 #include <optional>
 #include <chrono>
 #include <cstdio>
-#include <random>
 #include <vector>
 #include <string_view>
 #include <utility>
@@ -18,21 +19,16 @@ namespace infernix::serve {
 namespace {
 
 std::string chat_identifier(std::string_view prefix) {
-    static thread_local std::mt19937_64 random{std::random_device{}()};
-    std::uniform_int_distribution<std::uint64_t> distribution;
     std::array<char, 32> buffer{};
-    std::snprintf(buffer.data(), buffer.size(), "%016llx",
-                  static_cast<unsigned long long>(distribution(random)));
+    std::snprintf(buffer.data(), buffer.size(), "%016llx", static_cast<unsigned long long>(system_random_bits()));
     return std::string(prefix) + buffer.data();
 }
 
 std::string responses_identifier(std::string_view prefix) {
-    static thread_local std::mt19937_64 random{std::random_device{}()};
-    std::uniform_int_distribution<std::uint64_t> distribution;
     std::array<char, 48> buffer{};
     std::snprintf(buffer.data(), buffer.size(), "%016llx%016llx",
-                  static_cast<unsigned long long>(distribution(random)),
-                  static_cast<unsigned long long>(distribution(random)));
+                  static_cast<unsigned long long>(system_random_bits()),
+                  static_cast<unsigned long long>(system_random_bits()));
     return std::string(prefix) + "_" + buffer.data();
 }
 
@@ -112,6 +108,32 @@ bool parse_openai_prompt_cache_breakpoint(const RequestJson& value, std::string_
     return true;
 }
 
+std::string openai_custom_tool_input_schema(const RequestJson* grammar, std::string_view param) {
+    std::string description = "The tool's complete free-form input, passed to it exactly as written (not JSON).";
+    if (grammar != nullptr) {
+        const std::string where(param);
+        const auto member = [&](const char* key) -> const std::string* {
+            const auto found = grammar->find(key);
+            return found != grammar->end() && found->is_string() ? &found->get_ref<const std::string&>() : nullptr;
+        };
+        if (!grammar->is_object()) { bad_request("custom tool grammar must be an object with syntax and definition", where); }
+        const std::string* syntax = member("syntax");
+        if (syntax == nullptr || (*syntax != "lark" && *syntax != "regex")) {
+            bad_request("custom tool grammar syntax must be lark or regex", where);
+        }
+        const std::string* definition = member("definition");
+        if (definition == nullptr) { bad_request("custom tool grammar must contain a string definition", where); }
+        description += " It must match this " + *syntax + " grammar:\n" + *definition;
+    }
+    return RequestJson{{"type", "object"},
+                       {"properties",
+                        RequestJson{{kCustomToolInputParameter,
+                                     RequestJson{{"type", "string"}, {"description", std::move(description)}}}}},
+                       {"required", RequestJson::array({kCustomToolInputParameter})},
+                       {"additionalProperties", false}}
+        .dump();
+}
+
 OpenAIPromptCachePolicy parse_openai_prompt_cache_policy(const RequestJson& body) {
     auto require_string_hint = [&](const char* field, std::optional<std::size_t> maximum = {}) {
         if (!body.contains(field) || body.at(field).is_null()) { return; }
@@ -133,7 +155,8 @@ OpenAIPromptCachePolicy parse_openai_prompt_cache_policy(const RequestJson& body
             bad_request("prompt_cache_retention must be a string", "prompt_cache_retention");
         }
         const std::string value = body.at("prompt_cache_retention").get<std::string>();
-        if (value != "in_memory" && value != "24h") {
+        // "in-memory" is what the official SDKs' types spell (IC-D185); the value has no effect here either way.
+        if (value != "in_memory" && value != "in-memory" && value != "24h") {
             bad_request("prompt_cache_retention must be 'in_memory' or '24h'",
                         "prompt_cache_retention");
         }

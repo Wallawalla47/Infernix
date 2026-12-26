@@ -99,8 +99,10 @@ One proposal runs about 310 kernels in one CUDA Graph per row count. Two things 
 
 - **Fused projections** (`dspine2_linear`): the SiLU, residual add, CLSM gate or SwiGLU after a projection runs where
   the projection stores its value. The value is rounded to BF16 first, so the result is bit for bit the projection
-  followed by the elementwise Op. It covers the drafter's Q8 and NVFP4 shapes at one to eight lanes, 45 kernels a
-  proposal with the NVFP4 artifact; another format, and the bridge's Q8 SwiGLU, take the two Ops.
+  followed by the elementwise Op. One schedule adds in another order than the projection's own (NVFP4 [4096, 6144] at
+  one lane), where a value next to a BF16 tie may round to the other side. The fused form covers the drafter's Q8 and
+  NVFP4 shapes at one to eight lanes, 45 kernels a proposal with the NVFP4 artifact; another format, and the bridge's Q8
+  SwiGLU, take the two Ops.
 - **Programmatic launches**: every DSpine2 kernel starts with `pdl::enter()` and is captured as a programmatic
   dependent of the kernel before it. An input another kernel writes therefore carries no `const __restrict__`
   ([Op development](op-development.md)).
@@ -346,7 +348,7 @@ Measured choices (same conditions; the first four with the proposal before the s
   K 64 and 128.
 - `infernix_dspine2_linear_test` (`tests/ops/linear/test_dspine2_linear.cpp`): the fused projections at every shape,
   finish and route width of one to eight lanes, against an FP64 evaluation from the decoded weights and bit for bit
-  against `ops::linear` followed by the elementwise Op.
+  against `ops::linear` followed by the elementwise Op (but for a value next to a tie in that one schedule).
 - `infernix_screened_head_test`: `screened_head_rows` (pass 1's form) on BF16 and Q8 heads at 64 ranks of 128 rows and
   at one: counts, distinct rows and padding, every listed logit against its FP64 dot, and the listed set against
   every row's FP64 screen score (the margin's or the ranks' best, up to the FP32 error of the cut). The form without

@@ -228,6 +228,8 @@ if(WIN32)
   target_compile_definitions(infernix_launcher_fake_serve PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(infernix_launcher_fake_serve PRIVATE ws2_32)
 endif()
+# The service test loads the stand-in for its watchdog check.
+add_dependencies(infernix_launcher_service_test infernix_launcher_fake_serve)
 
 infernix_add_test(infernix_stop_control_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_stop_control.cpp"
@@ -239,6 +241,13 @@ if(TARGET infernix-serve AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_serve_stop_while_loading.py"
             $<TARGET_FILE:infernix-serve>)
   set_tests_properties(infernix_serve_stop_while_loading_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 LABELS cpu)
+endif()
+# --plan FILE when the command line or the artifact is refused: FILE holds the error (no model, no GPU).
+if(TARGET infernix-serve)
+  add_test(NAME infernix_serve_plan_refused_test
+    COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_serve_plan_refused.py"
+            $<TARGET_FILE:infernix-serve>)
+  set_tests_properties(infernix_serve_plan_refused_test PROPERTIES TIMEOUT 120 LABELS cpu)
 endif()
 # The whole server stopped (Ctrl+Break, SIGTERM) while a client streams: the stream ends with an error event,
 # the prefix cache file is saved and the process exits 0 (INFERNIX_TEST_ARTIFACT: any Qwen3.5 artifact).
@@ -319,6 +328,11 @@ infernix_add_test(infernix_http_anthropic_usage_test CPU
 infernix_add_test(infernix_http_stream_lone_token_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_stream_lone_token.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
+
+# IC-D272: a unit of the Engine that never returns is reported, and given up only while the GPU rests.
+infernix_add_test(infernix_unit_watch_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_unit_watch.cpp"
+  LIBRARIES infernix_serve)
 
 # YH-01: a client that stops reading a stream for 7 s (past cpp-httplib's 5 s default write timeout)
 # keeps it: every delta, the finish and [DONE] arrive once it reads again (one 7 s pause).

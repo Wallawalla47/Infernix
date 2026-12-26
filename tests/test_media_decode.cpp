@@ -13,6 +13,7 @@
 #include "png_fixtures_generated.h"
 #endif
 
+#include <random>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -481,6 +482,77 @@ void test_resize_rounding_mode() {
             throw std::runtime_error("a resize tie rounded differently under another floating-point mode");
         }
     }
+}
+
+// The two passes by their definition, every row of the first kept (resize.h states the arithmetic).
+std::vector<std::uint8_t> resized_by_definition(const infernix::media::decode::Image& input, int width, int height) {
+    const auto pass = [](const std::vector<std::uint8_t>& from, int lines, int length, int out) { // `length` samples a line become `out`
+        std::vector<std::uint8_t> to(static_cast<std::size_t>(lines) * out * 3);
+        const double scale = static_cast<double>(length) / out, wide = std::max(scale, 1.0);
+        for (int d = 0; d < out; ++d) {
+            const double center = scale * (d + 0.5);
+            const int begin = std::max(static_cast<int>(center - 2.0 * wide + 0.5), 0), end = std::min(static_cast<int>(center + 2.0 * wide + 0.5), length);
+            std::vector<float> weights;
+            double sum = 0.0;
+            for (int s = begin; s < end; ++s) {
+                const double x = std::abs((s - center + 0.5) * (1.0 / wide));
+                const double w = x < 1.0 ? (1.5 * x - 2.5) * x * x + 1.0 : x < 2.0 ? ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0 : 0.0;
+                weights.push_back(static_cast<float>(w));
+                sum += w;
+            }
+            for (float& w : weights) { w = static_cast<float>(w / sum); }
+            for (int line = 0; line < lines; ++line) {
+                for (int c = 0; c < 3; ++c) {
+                    float value = 0.0F;
+                    for (int s = begin; s < end; ++s) {
+                        value += weights[static_cast<std::size_t>(s - begin)] * from[(static_cast<std::size_t>(line) * length + s) * 3 + c];
+                    }
+                    to[(static_cast<std::size_t>(line) * out + d) * 3 + c] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::nearbyint(value)), 0, 255));
+                }
+            }
+        }
+        return to;
+    };
+    const auto turned = [](const std::vector<std::uint8_t>& from, int rows, int cols) {
+        std::vector<std::uint8_t> to(from.size());
+        for (int y = 0; y < rows; ++y) {
+            for (int x = 0; x < cols; ++x) {
+                for (int c = 0; c < 3; ++c) { to[(static_cast<std::size_t>(x) * rows + y) * 3 + c] = from[(static_cast<std::size_t>(y) * cols + x) * 3 + c]; }
+            }
+        }
+        return to;
+    };
+    const auto across = pass(input.rgb, input.height, input.width, width);
+    return turned(pass(turned(across, input.height, width), width, input.height, height), width, height);
+}
+
+// IC-D276: the resize keeps only the rows it still needs, with the result of one that keeps all; a side beyond the limit is refused.
+void test_resize_rows() {
+    namespace md = infernix::media::decode;
+    std::mt19937 random(276);
+    struct Shape {
+        int width, height, out_width, out_height;
+    };
+    for (const Shape s : {Shape{37, 91, 28, 56}, Shape{91, 37, 224, 28}, Shape{5, 7, 28, 28}, Shape{64, 3, 28, 1}, Shape{1, 400, 1, 3}, Shape{120, 90, 121, 89}}) {
+        md::Image input;
+        input.width  = s.width;
+        input.height = s.height;
+        for (int i = 0; i < s.width * s.height * 3; ++i) { input.rgb.push_back(static_cast<std::uint8_t>(random())); }
+        const md::Image out = md::resize_bicubic(input, s.out_width, s.out_height);
+        if (out.rgb != resized_by_definition(input, s.out_width, s.out_height)) {
+            throw std::runtime_error("resize_bicubic of " + std::to_string(s.width) + " x " + std::to_string(s.height) + " differs from its definition");
+        }
+    }
+    md::Image tall;
+    tall.width  = 1;
+    tall.height = md::kMaxResizeSide + 1;
+    tall.rgb.resize(static_cast<std::size_t>(tall.height) * 3);
+    try {
+        (void)md::resize_bicubic(tall, 28, 28);
+    } catch (const md::Error& error) {
+        if (error.kind() == md::ErrorKind::BudgetExceeded) { return; }
+    }
+    throw std::runtime_error("a picture side beyond the limit was resized");
 }
 
 // DR-393: eight frames sampled to four pick the same indices under any floating-point rounding mode ([0, 2, 5, 7]:
@@ -1749,6 +1821,7 @@ int main() {
         attempt("library_log_fragment_metadata", test_library_log_fragment_metadata);
         attempt("media_names_no_other_file", test_media_names_no_other_file);
         attempt("vfr_presentation_times", test_vfr_presentation_times);
+        attempt("resize_rows", test_resize_rows);
         attempt("estimated_frame_count", test_estimated_frame_count);
         attempt("estimated_video_pixel_budget", test_estimated_video_pixel_budget);
         attempt("anamorphic_geometry", test_anamorphic_geometry);

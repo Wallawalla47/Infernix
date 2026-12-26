@@ -58,6 +58,24 @@ bool rotate(const std::filesystem::path& path, int keep) {
 
 } // namespace
 
+std::string one_line(std::string text) {
+    std::size_t out = 0;
+    for (std::size_t at = 0; at < text.size(); ++at) {
+        const auto byte = static_cast<unsigned char>(text[at]);
+        const auto next = at + 1 < text.size() ? static_cast<unsigned char>(text[at + 1]) : 0U;
+        if (byte < 0x20 || byte == 0x7F) {
+            text[out++] = ' ';
+        } else if (byte == 0xC2 && next >= 0x80 && next <= 0x9F) {
+            text[out++] = ' ';
+            ++at;
+        } else {
+            text[out++] = text[at];
+        }
+    }
+    text.resize(out);
+    return text;
+}
+
 Json to_json(const EventRecord& record) {
     return {{"seq", record.seq},           {"t", record.t},           {"level", record.level},
             {"category", record.category}, {"message", record.message}, {"fields", record.fields}};
@@ -76,11 +94,7 @@ std::string format_event_line(const EventRecord& record) {
     char head[96];
     std::snprintf(head, sizeof(head), "%s.%03d  %-5s  %-8s  ", stamp, static_cast<int>(record.t % 1000),
                   upper(record.level).c_str(), record.category.c_str());
-    std::string line = head + record.message;
-    // One record, one line.
-    std::replace(line.begin(), line.end(), '\n', ' ');
-    std::replace(line.begin(), line.end(), '\r', ' ');
-    return line;
+    return one_line(head + record.message); // one record, one line
 }
 
 EventLog::EventLog(std::filesystem::path dir) {
@@ -194,7 +208,7 @@ EventLog::Write EventLog::write_locked(File& file, const std::filesystem::path& 
     // lines wait in memory meanwhile, and the file resumes by itself once the folder is back.
     constexpr std::int64_t kRetryMs = 5000;
     if (file.failed) {
-        if (now_ms() < file.retry_at) { return Write::NotWritten; }
+        if (std::chrono::steady_clock::now() < file.retry_at) { return Write::NotWritten; }
         file.failed = false;
     }
     if (!file.stream.is_open()) {
@@ -206,7 +220,7 @@ EventLog::Write EventLog::write_locked(File& file, const std::filesystem::path& 
         if (!file.stream) {
             file.stream.close();
             file.failed   = true;
-            file.retry_at = now_ms() + kRetryMs;
+            file.retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRetryMs);
             return Write::NotWritten;
         }
     }
@@ -224,7 +238,7 @@ EventLog::Write EventLog::write_locked(File& file, const std::filesystem::path& 
         if (!file.stream) {
             file.stream.close();
             file.failed   = true;
-            file.retry_at = now_ms() + kRetryMs;
+            file.retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRetryMs);
             return Write::NotWritten;
         }
     }
@@ -236,7 +250,7 @@ EventLog::Write EventLog::write_locked(File& file, const std::filesystem::path& 
         file.stream.close();
         file.stream.clear();
         file.failed   = true;
-        file.retry_at = now_ms() + kRetryMs;
+        file.retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRetryMs);
         return Write::Failed; // possibly partly written: not repeated
     }
     file.bytes += line.size() + 1;

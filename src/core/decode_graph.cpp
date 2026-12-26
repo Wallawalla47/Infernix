@@ -297,6 +297,10 @@ void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
 
     cudaGraphExecUpdateResultInfo result{};
     const cudaError_t err = cudaGraphExecUpdate(exec_, definition.graph_, &result);
+    if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        throw GraphMemoryExhausted("CUDA Graph executable update: out of device memory");
+    }
     if (err != cudaSuccess || result.result != cudaGraphExecUpdateSuccess) {
         throw std::runtime_error(
             "CUDA Graph executable update failed: " + std::string(cudaGetErrorName(err)) +

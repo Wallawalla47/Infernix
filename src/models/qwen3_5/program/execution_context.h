@@ -150,6 +150,9 @@ struct DFlashBatchContext {
     // or log-probabilities (DFlash), [K * B] row-major by row, beside host_drafts.
     std::span<float> host_confidence{};
     bool ngram                           = false;
+    // An n-gram round of one row drafts too: the fixed width's (--reproducible), whose round is the same with and without a
+    // copy. Elsewhere such a round has a copy, and its drafts would go unused.
+    bool drafter_always                  = false;
     std::uint32_t neural_proposal_drafts = 0;
     // A tree round: the drafter's proposal (DFlash2's lattice, DFlash's independent positions)
     // becomes a per-row draft tree verified at the round's width, whose rows hold at most

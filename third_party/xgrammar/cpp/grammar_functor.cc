@@ -3163,6 +3163,7 @@ class GrammarOptimizerImpl {
     ValidateLazyRules(result);
     RepetitionNormalizer::Apply(&result);
     GrammarFSMBuilder::Apply(&result);
+    result->PrepareMatching();
     result->optimized = true;
     return result;
   }

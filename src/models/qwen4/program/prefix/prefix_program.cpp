@@ -340,7 +340,8 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
     root.need = E;
     if (resumed) { root.follow = resume->follow; }
     if (lane == kNoLane) { prefix_ssd_wait_ = false; }
-    if (base.reuse && n > 1) {
+    // A cache waiting to be emptied (a withdrawal or an activation failed) serves nothing meanwhile (IC-D333).
+    if (base.reuse && n > 1 && !clear_prefix_on_release_) {
         prefix_->poll();
         pc::MatchResult match = index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
         if (prefix_->await_extended_capture(match.path, prompt.token_ids, options_.free_cache_resume)) {
@@ -516,8 +517,11 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const RequestBasePlan&
     pc::PrefixCacheIndex& index = prefix_->index();
     pc::MatchResult match       = index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
     const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
-    std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-        return c.filling_blocks != 0 || prefix::inside_exclusion(c.frontier, spans);
+    const bool grid                           = !options_.free_cache_resume;
+    std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) { // prefix_select's rules: no other source would be taken (IC-D332)
+        return c.filling_blocks != 0 || prefix::inside_exclusion(c.frontier, spans) ||
+               !ablation_source_allowed(base.impl_->ablation, c.frontier) ||
+               (grid && (c.frontier % resume_grid() != 0 || index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint));
     });
     const pc::AdmissionChoice choice = index.choose(match, n);
     if (!choice.candidate) { return 0U; }
@@ -604,8 +608,13 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
         }
         const auto n          = static_cast<std::uint32_t>(prompt.token_ids.size());
         pc::MatchResult match = index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
-        std::erase_if(match.candidates,
-                      [&](const pc::MatchCandidate& c) { return prefix::inside_exclusion(c.frontier, spans); });
+        const AblationGate& gate = resume != nullptr && resume->ablation.state != AblationGate::State::Off ? resume->ablation
+                                                                                                            : base->impl_->ablation;
+        std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) { // prefix_select's rules (IC-D332)
+            return prefix::inside_exclusion(c.frontier, spans) || !ablation_source_allowed(gate, c.frontier) ||
+                   (!options_.free_cache_resume &&
+                    (c.frontier % resume_grid() != 0 || index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint));
+        });
         const pc::AdmissionChoice choice = index.choose(match, n);
         if (choice.candidate) { holds.add(match.candidates[*choice.candidate].snapshot); }
     }
@@ -1070,7 +1079,7 @@ std::uint32_t ProgramImpl::prefix_frontier(const Lane& lane, bool finishing) con
 }
 
 void ProgramImpl::prefix_publish(Lane& lane, std::uint32_t frontier) {
-    if (!prefix_ || !lane.prefix.reuse) { return; }
+    if (!prefix_ || !lane.prefix.reuse || clear_prefix_on_release_) { return; }
     // Without free cache resume only what whole prefill calls computed is published. Decode's KV differs, and so may that of
     // the prompt's shorter last call: another request that computes the same blocks in a call of another width would read
     // these pages for its own, and its reply would depend on this one. A request resumes at those boundaries alone.

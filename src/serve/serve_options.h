@@ -40,6 +40,8 @@ inline constexpr std::uint32_t kKeepAliveBufferSec = 10;
 // ended such streams, with no finish, after a 5 s pause (Flare #199). A peer that stops
 // acknowledging is still cut sooner by the TCP retransmission limit (http_transport.cpp).
 inline constexpr std::uint32_t kWriteTimeoutSec = 60;
+// And how long a request body may pause on its way (IC-D295).
+inline constexpr std::uint32_t kReadTimeoutSec = 60;
 
 // --tool-parameter-names: which parameter names a constrained non-strict tool call may write.
 enum class ToolParameterNames : std::uint8_t { Open, Declared };
@@ -251,6 +253,8 @@ struct ServeOptions {
     // context warnings or rate limits then sees the prompt's uncached tokens only once the stream
     // ends.
     bool claude_code_usage_compat = false;
+    // --remote-media: whether a request may name a picture, video or PDF by a public URL for this machine to fetch.
+    bool remote_media = true;
     // Process-level explicit overrides layered between registered model/mode defaults and request
     // fields. An omitted seed is replaced per request with a fresh random seed.
     SamplingOverrides sampling_overrides;
@@ -271,6 +275,9 @@ struct ServeOptions {
 // without the dashes (product/config/config_file.h); options on the command line override the
 // file, and the file overrides the defaults.
 ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchitectureReader reader = nullptr);
+// The --plan FILE that `argv` (or its --config file) names, or empty: for a command line parse_serve_options refused,
+// whose plan report must still get the error. A config file that cannot be read is left aside.
+[[nodiscard]] std::filesystem::path requested_plan_path(int argc, char** argv) noexcept;
 // The server's own options that the model `architecture` (LoadSummary::architecture, EnginePlan::architecture) has
 // nothing to apply them to, and those the Engine's options cannot tell from their defaults (--expert-state FILE,
 // --ram-resize, --kv-capacity): throws std::invalid_argument naming the first one given. A start calls it once the

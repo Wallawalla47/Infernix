@@ -1,4 +1,5 @@
 #include "models/qwen3_5/frontend/tool_call_rules.h"
+#include "models/bounded_text.h"
 #include "models/qwen3_5/frontend/call_framing.h"
 #include "models/qwen3_5/frontend/call_framing_table.h"
 #include "models/qwen3_5/frontend/reasoning_framing.h"
@@ -30,6 +31,8 @@ struct CallShape {
     std::vector<bool> plain;
     // Which values the values grammar reads (a strict tool's JSON and constrained raw values).
     std::vector<bool> constrained;
+    // Which raw values are read by their length (Contract::Parameter::bounds).
+    std::vector<std::optional<TextBounds>> bounds;
     // A strict call's first required parameter from each index on (parameters.size(): none; one entry past the last
     // index), and its last required one (-1: none).
     std::vector<std::size_t> next_required;
@@ -146,7 +149,7 @@ std::shared_ptr<const ToolMasks> make_tool_masks(const std::vector<std::string>&
 // may. A strict tool's JSON and constrained raw values are the values grammar's (tool_grammar.cpp): each value's
 // matcher, forked from one that read `<function=T>\n<parameter=P>`, takes the value's bytes as written from the line
 // break after its name through the line break after its terminator, and its mask decides the tokens that stay in the
-// value. A token this reading refuses is masked, so the decoder reads every output the masks allow; the vocabulary's
+// value. One whose schema bounds its length alone is counted here instead (BoundedText). A token this reading refuses is masked, so the decoder reads every output the masks allow; the vocabulary's
 // CallFramingTable says how each token reads from the call's framing state (and which tokens leave a value), its name
 // index gives a finite name set's tokens, and the tokens either leaves to the request's state are read here.
 // `quotes`: in the answer's free text, a `<tool_call>` token inside Markdown code is a quoted example
@@ -160,12 +163,12 @@ public:
                   std::int32_t tool_call, const text::ReasoningFraming& reasoning, bool combined, bool required,
                   bool parallel, bool joined, bool quotes, bool open, std::shared_ptr<const CallShapes> shapes,
                   std::vector<std::int32_t> eos, std::shared_ptr<text::GrammarPart> values,
-                  std::shared_ptr<text::GrammarPart> body)
+                  std::shared_ptr<text::GrammarPart> body, std::shared_ptr<const BoundedTextTokens> lengths)
         : table_(std::move(table)), masks_(std::move(masks)), tool_call_(tool_call),
           reasoning_close_(reasoning.close_token), separator_size_(reasoning.separator.size()),
           body_phase_(required ? Phase::Opening : combined ? Phase::Branch : Phase::Text), parallel_(parallel),
           joined_(joined), quotes_rule_(quotes), open_(open), shapes_(std::move(shapes)), eos_(std::move(eos)),
-          values_(std::move(values)), body_(std::move(body)) {
+          values_(std::move(values)), body_(std::move(body)), lengths_(std::move(lengths)) {
         if (reasoning_close_ && masks_->separator.size() != separator_size_) {
             throw std::logic_error("the tool masks were built for another reasoning separator");
         }
@@ -185,6 +188,7 @@ public:
     [[nodiscard]] bool pending() const noexcept override {
         return (values_ && values_->pending()) || (body_ && body_->pending());
     }
+    [[nodiscard]] bool slow() const noexcept override { return (values_ && values_->slow()) || (body_ && body_->slow()); }
     [[nodiscard]] std::vector<const text::GrammarPart*> parts() const override {
         std::vector<const text::GrammarPart*> out;
         if (values_) { out.push_back(values_.get()); }
@@ -303,6 +307,7 @@ public:
                     }
                 }
             }
+            if (cursor_.text) { filter_length(mask); }
             if (value) {
                 for (const std::int32_t token : entry.leaving) {
                     if (test(mask, token)) { live_.push_back(token); }
@@ -382,6 +387,7 @@ private:
         bool json                 = false;   // the parameter being read has a JSON value
         bool plain                = true;    // the raw value being read is free text
         std::int32_t value        = -1;      // the matcher of the value the values grammar reads (a slot), or -1
+        std::optional<BoundedText> text;     // the value read by its length, up to its terminator
         bool ended                = false;   // the turn's end token was read
     };
 
@@ -480,6 +486,8 @@ private:
             cursor.parameter = index;
             cursor.json      = index >= 0 && shape.json[static_cast<std::size_t>(index)];
             cursor.plain     = index < 0 || shape.plain[static_cast<std::size_t>(index)];
+            cursor.text.reset();
+            if (index >= 0 && shape.bounds[static_cast<std::size_t>(index)]) { cursor.text.emplace(*shape.bounds[static_cast<std::size_t>(index)]); }
             names.added.push_back(std::move(name));
             return true;
         }
@@ -616,6 +624,23 @@ private:
         for (const std::int32_t token : kept_) { set(mask, token); }
         for (const std::int32_t token : uncertain_) {
             if (reads(token)) { set(mask, token); }
+        }
+    }
+
+    // In a value read by its length, the tokens within its bounds, among those the framing allows. Before the line break that
+    // begins the value, only tokens that begin with it are allowed.
+    void filter_length(std::span<std::uint32_t> mask) {
+        const CallFraming::Phase phase = cursor_.call.phase();
+        if (phase == CallFraming::Phase::Value) {
+            lengths_->filter(*cursor_.text, mask);
+        } else if (phase == CallFraming::Phase::ValueStart) {
+            const std::vector<std::string>& vocabulary = table_->vocabulary();
+            for (const std::int32_t token : table_->starting("\n")) {
+                if (test(mask, token) &&
+                    !lengths_->admits(*cursor_.text, std::string_view(vocabulary[static_cast<std::size_t>(token)]).substr(1))) {
+                    clear(mask, token);
+                }
+            }
         }
     }
 
@@ -854,6 +879,11 @@ private:
             cursor.call.step(bytes[at], token && at == 0, reader);
             if (cursor.call.invalid()) { return false; }
             const Framing after = cursor.call.phase();
+            if (cursor.text && before == Framing::Value) {
+                const BoundedText::Step step = cursor.text->step(bytes[at], lengths_->terminator());
+                if (step == BoundedText::Step::Refused) { return false; }
+                if (step == BoundedText::Step::Ended) { cursor.text.reset(); }
+            }
             if (cursor.value >= 0) {
                 feed.bytes.push_back(bytes[at]);
                 if (before == Framing::ValueClose && after == Framing::Parameters) {
@@ -868,6 +898,7 @@ private:
                 start_value(cursor, feed);
             }
         }
+        if (cursor.text && !cursor.text->open()) { return false; }
         return cursor.value < 0 || feed_value(cursor, feed);
     }
 
@@ -902,6 +933,8 @@ private:
     // The JSON answer's grammar beside the calls (null without one) and its matcher's slot (-1 until its first use).
     std::shared_ptr<text::GrammarPart> body_;
     std::int32_t body_slot_ = -1;
+    // The vocabulary as a value read by its length reads it (null without one).
+    std::shared_ptr<const BoundedTextTokens> lengths_;
     mutable std::vector<std::vector<std::int32_t>> starts_;
     mutable std::vector<std::unique_ptr<text::GrammarPart::Matcher>> matchers_;
     mutable std::vector<bool> forked_;
@@ -918,7 +951,8 @@ std::unique_ptr<text::GrammarStateConstraint>
 make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutputContract& contract,
                      std::int32_t tool_call_token, const text::ReasoningFraming& reasoning,
                      std::shared_ptr<text::GrammarPart> values, std::shared_ptr<text::GrammarPart> answer) {
-    auto shapes = std::make_shared<CallShapes>();
+    auto shapes  = std::make_shared<CallShapes>();
+    bool counted = false;
     for (const auto& tool : contract.tools) {
         CallShape shape{.name = tool.name, .strict = tool.strict, .declared = contract.declared_names(tool)};
         for (const auto& parameter : tool.parameters) {
@@ -926,6 +960,8 @@ make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutput
             shape.json.push_back(parameter.encoding == Contract::Encoding::Json);
             shape.plain.push_back(parameter.plain);
             shape.constrained.push_back(constrained(tool, parameter));
+            shape.bounds.push_back(tool.strict ? parameter.bounds : std::nullopt);
+            counted = counted || shape.bounds.back();
             if (shape.constrained.back() && !values) {
                 throw std::logic_error("a constrained tool value needs the values grammar");
             }
@@ -950,6 +986,12 @@ make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutput
             return make_tool_masks(*compiler.vocabulary(), tool_call_token, reasoning.close_token,
                                    reasoning.separator, compiler.eos());
         });
+    std::shared_ptr<const BoundedTextTokens> lengths;
+    if (counted) {
+        lengths = compiler.derived<BoundedTextTokens>("qwen3_5.bounded_text", [&] {
+            return std::make_shared<const BoundedTextTokens>(compiler.vocabulary(), std::string(kValueEnd));
+        });
+    }
     // A JSON answer is read beside the calls only where calls are not required (otherwise the answer's grammar goes
     // unused); only a grammar with free text before its calls (an auto choice without a JSON answer) needs quotes.
     const bool combined = answer && !contract.required;
@@ -958,11 +1000,13 @@ make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutput
                                            contract.required, contract.parallel, contract.joined_calls, quotes,
                                            contract.open_names, std::move(shapes),
                                            compiler.eos(), std::move(values),
-                                           combined ? std::move(answer) : std::shared_ptr<text::GrammarPart>());
+                                           combined ? std::move(answer) : std::shared_ptr<text::GrammarPart>(),
+                                           std::move(lengths));
 }
 
 bool constrained(const ToolCallOutputContract::Tool& tool, const ToolCallOutputContract::Parameter& parameter) noexcept {
-    return tool.strict && (parameter.encoding == ToolCallOutputContract::Encoding::Json || !parameter.plain);
+    return tool.strict &&
+           (parameter.encoding == ToolCallOutputContract::Encoding::Json || (!parameter.plain && !parameter.bounds));
 }
 
 } // namespace infernix::models::qwen3_5::frontend

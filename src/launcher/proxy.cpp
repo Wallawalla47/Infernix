@@ -248,6 +248,8 @@ std::shared_ptr<Bridge> start_bridge(httplib::Request upstream, int port, std::s
         } catch (const std::bad_alloc&) {
             thrown = "the launcher ran out of memory relaying the request";
         } catch (...) { thrown = "the launcher failed relaying the request"; }
+        // The server has said all it will, whenever the client reads it.
+        if (raw->lease) { raw->lease->server_done(); }
         {
             std::lock_guard lock(raw->mutex);
             raw->done = true;

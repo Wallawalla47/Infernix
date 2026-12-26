@@ -1784,7 +1784,34 @@ Result<FSMWithStartEnd> FSMWithStartEnd::ToDFA(int max_num_states) const {
   std::unordered_set<int> closure;
   closure.insert(start_);
   fsm_.GetEpsilonClosure(&closure);
-  closures.push_back(closure);
+  // Infernix: the closures met so far by a hash that does not depend on their order. Comparing each new one with every earlier one
+  // took (states)^2 steps, minutes for a pattern of 30 characters (IC-D289).
+  std::unordered_multimap<uint64_t, int> known;
+  // The state of `states`, a new one where it is met for the first time; -1 past the limit.
+  const auto state_of = [&](const std::unordered_set<int>& states) -> int {
+    uint64_t hash = states.size();
+    for (const int state : states) {
+      uint64_t mixed = static_cast<uint32_t>(state) + 0x9e3779b97f4a7c15ULL;
+      mixed = (mixed ^ (mixed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      mixed = (mixed ^ (mixed >> 27)) * 0x94d049bb133111ebULL;
+      hash += mixed ^ (mixed >> 31);
+    }
+    const auto [first, last] = known.equal_range(hash);
+    for (auto it = first; it != last; ++it) {
+      if (closures[it->second] == states) {
+        return it->second;
+      }
+    }
+    if (static_cast<int>(closures.size()) >= max_num_states) {
+      return -1;
+    }
+    closures.push_back(states);
+    known.emplace(hash, static_cast<int>(closures.size()) - 1);
+    return static_cast<int>(closures.size()) - 1;
+  };
+  if (state_of(closure) < 0) {
+    return ResultErr("The number of DFA states exceeds the limit.");
+  }
   while (now_process < static_cast<int>(closures.size())) {
     rules.clear();
     repeat_aux_indices.clear();
@@ -1858,21 +1885,11 @@ Result<FSMWithStartEnd> FSMWithStartEnd::ToDFA(int max_num_states) const {
           }
         }
       }
-      bool flag = false;
-      for (int j = 0; j < static_cast<int>(closures.size()); j++) {
-        if (closures[j] == next_closure) {
-          dfa.GetFsm().AddEdge(now_process, j, interval.first, interval.second);
-          flag = true;
-          break;
-        }
+      const int next_state = state_of(next_closure);
+      if (next_state < 0) {
+        return ResultErr("The number of DFA states exceeds the limit.");
       }
-      if (!flag) {
-        if (static_cast<int>(closures.size()) >= max_num_states) {
-          return ResultErr("The number of DFA states exceeds the limit.");
-        }
-        dfa.GetFsm().AddEdge(now_process, closures.size(), interval.first, interval.second);
-        closures.push_back(next_closure);
-      }
+      dfa.GetFsm().AddEdge(now_process, next_state, interval.first, interval.second);
     }
     for (auto rule : rules) {
       std::unordered_set<int> next_closure;
@@ -1891,21 +1908,11 @@ Result<FSMWithStartEnd> FSMWithStartEnd::ToDFA(int max_num_states) const {
           }
         }
       }
-      bool flag = false;
-      for (int j = 0; j < static_cast<int>(closures.size()); j++) {
-        if (closures[j] == next_closure) {
-          dfa.GetFsm().AddRuleEdge(now_process, j, rule);
-          flag = true;
-          break;
-        }
+      const int next_state = state_of(next_closure);
+      if (next_state < 0) {
+        return ResultErr("The number of DFA states exceeds the limit.");
       }
-      if (!flag) {
-        if (static_cast<int>(closures.size()) >= max_num_states) {
-          return ResultErr("The number of DFA states exceeds the limit.");
-        }
-        dfa.GetFsm().AddRuleEdge(now_process, closures.size(), rule);
-        closures.push_back(next_closure);
-      }
+      dfa.GetFsm().AddRuleEdge(now_process, next_state, rule);
     }
 
     for (auto aux_idx : repeat_aux_indices) {
@@ -1923,21 +1930,11 @@ Result<FSMWithStartEnd> FSMWithStartEnd::ToDFA(int max_num_states) const {
           }
         }
       }
-      bool flag = false;
-      for (int j = 0; j < static_cast<int>(closures.size()); j++) {
-        if (closures[j] == next_closure) {
-          dfa.GetFsm().AddEdge(now_process, j, FSMEdge::EdgeType::kRepeatRef, aux_idx);
-          flag = true;
-          break;
-        }
+      const int next_state = state_of(next_closure);
+      if (next_state < 0) {
+        return ResultErr("The number of DFA states exceeds the limit.");
       }
-      if (!flag) {
-        if (static_cast<int>(closures.size()) >= max_num_states) {
-          return ResultErr("The number of DFA states exceeds the limit.");
-        }
-        dfa.GetFsm().AddEdge(now_process, closures.size(), FSMEdge::EdgeType::kRepeatRef, aux_idx);
-        closures.push_back(next_closure);
-      }
+      dfa.GetFsm().AddEdge(now_process, next_state, FSMEdge::EdgeType::kRepeatRef, aux_idx);
     }
 
     for (auto aux_idx : token_aux_indices) {
@@ -1955,21 +1952,11 @@ Result<FSMWithStartEnd> FSMWithStartEnd::ToDFA(int max_num_states) const {
           }
         }
       }
-      bool flag = false;
-      for (int j = 0; j < static_cast<int>(closures.size()); j++) {
-        if (closures[j] == next_closure) {
-          dfa.GetFsm().AddEdge(now_process, j, FSMEdge::EdgeType::kToken, aux_idx);
-          flag = true;
-          break;
-        }
+      const int next_state = state_of(next_closure);
+      if (next_state < 0) {
+        return ResultErr("The number of DFA states exceeds the limit.");
       }
-      if (!flag) {
-        if (static_cast<int>(closures.size()) >= max_num_states) {
-          return ResultErr("The number of DFA states exceeds the limit.");
-        }
-        dfa.GetFsm().AddEdge(now_process, closures.size(), FSMEdge::EdgeType::kToken, aux_idx);
-        closures.push_back(next_closure);
-      }
+      dfa.GetFsm().AddEdge(now_process, next_state, FSMEdge::EdgeType::kToken, aux_idx);
     }
 
     for (auto aux_idx : exclude_token_aux_indices) {
@@ -1987,23 +1974,11 @@ Result<FSMWithStartEnd> FSMWithStartEnd::ToDFA(int max_num_states) const {
           }
         }
       }
-      bool flag = false;
-      for (int j = 0; j < static_cast<int>(closures.size()); j++) {
-        if (closures[j] == next_closure) {
-          dfa.GetFsm().AddEdge(now_process, j, FSMEdge::EdgeType::kExcludeToken, aux_idx);
-          flag = true;
-          break;
-        }
+      const int next_state = state_of(next_closure);
+      if (next_state < 0) {
+        return ResultErr("The number of DFA states exceeds the limit.");
       }
-      if (!flag) {
-        if (static_cast<int>(closures.size()) >= max_num_states) {
-          return ResultErr("The number of DFA states exceeds the limit.");
-        }
-        dfa.GetFsm().AddEdge(
-            now_process, closures.size(), FSMEdge::EdgeType::kExcludeToken, aux_idx
-        );
-        closures.push_back(next_closure);
-      }
+      dfa.GetFsm().AddEdge(now_process, next_state, FSMEdge::EdgeType::kExcludeToken, aux_idx);
     }
 
     now_process++;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <stdexcept>
 
 namespace infernix::launcher {
 namespace {
@@ -216,12 +217,27 @@ std::string batch_command_line(const std::vector<std::string>& argv) {
     return out;
 }
 
+std::string cmd_set_command(std::string_view name, std::string_view value) {
+    const std::string pair = std::string(name) + "=" + std::string(value);
+    if (pair.find_first_of("\r\n") != std::string::npos) {
+        throw std::invalid_argument("an environment variable with a line break cannot be written for cmd: " +
+                                    std::string(name));
+    }
+    if (pair.find('"') == std::string::npos) { return "set \"" + pair + "\""; }
+    std::string out = "set ";
+    for (const char c : "\"" + pair + "\"") {
+        if (std::string_view("\"&|<>^()").find(c) != std::string_view::npos) { out.push_back('^'); }
+        out.push_back(c);
+    }
+    return out;
+}
+
 std::string runnable_command_line(const std::vector<std::pair<std::string, std::string>>& env,
                                   const std::vector<std::string>& argv) {
     std::string out;
     for (const auto& [name, value] : env) {
 #ifdef _WIN32
-        out += "set \"" + name + "=" + value + "\" && ";
+        out += cmd_set_command(name, value) + " && ";
 #else
         out += name + "=" + shell_quote(value) + " ";
 #endif

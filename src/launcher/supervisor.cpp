@@ -809,6 +809,24 @@ void Supervisor::monitor(std::uint32_t instance, const std::filesystem::path& lo
                         continue;
                     }
                 }
+                // A controlled server's restart may resolve another context (--max-context auto, an edited --config): its
+                // card is read before the instance shows as ready. (A read-only attachment is re-read by attach_monitor.)
+                bool controlled = false;
+                {
+                    std::lock_guard lock(mutex_);
+                    controlled = state_.controlled;
+                }
+                if (controlled && callbacks_.attached_card) {
+                    try {
+                        if (const auto models = client.Get("/v1/models"); models && models->status == 200) {
+                            const Json list = Json::parse(models->body);
+                            if (list.contains("data") && list.at("data").is_array() && !list.at("data").empty() &&
+                                list.at("data").front().is_object()) {
+                                callbacks_.attached_card(instance, list.at("data").front());
+                            }
+                        }
+                    } catch (const std::exception&) {}
+                }
                 {
                     std::lock_guard lock(mutex_);
                     // A cancel that arrived during the health request is read again at the top of the loop (it ends
@@ -864,7 +882,11 @@ void Supervisor::monitor(std::uint32_t instance, const std::filesystem::path& lo
                     // A stall: requests in the server, yet nothing processed for the stall timeout. An
                     // idle server (nothing running or waiting) never stalls.
                     const Json live         = snapshot.value("live", Json::object());
-                    const auto busy         = json_or<std::uint64_t>(live, "running", 0) + json_or<std::uint64_t>(live, "waiting", 0);
+                    // The launcher's own count too: a server hung in the first step after an idle time has not yet
+                    // published the request it took.
+                    const auto busy         = std::max<std::uint64_t>(
+                        json_or<std::uint64_t>(live, "running", 0) + json_or<std::uint64_t>(live, "waiting", 0),
+                        static_cast<std::uint64_t>(std::max(watch.awaiting, 0)));
                     server_busy             = busy > 0;
                     const auto counter      = progress_counter(snapshot);
                     if (busy == 0 || !counter || !progress || *counter != *progress) {

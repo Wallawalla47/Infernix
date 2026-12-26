@@ -273,6 +273,33 @@ void refusals() {
     with_config("base model as number", [](Json& c) { c["base_model_name_or_path"] = 27; },
                 "states base_model_name_or_path as 27, not a string");
 
+    // IC-D170: initialisations that take part of the base weight out before training. Those that only choose the factors'
+    // first values are plain adapters.
+    for (const char* init : {"pissa", "pissa_niter_16", "olora", "OLoRA", "corda", "astra", "loftq", "lora_ga"}) {
+        with_config(std::string("initialization ") + init, [init](Json& c) { c["init_lora_weights"] = init; }, "path_initial_model_for_weight_conversion");
+    }
+    for (const Json& init : {Json(true), Json(false), Json(nullptr), Json("gaussian"), Json("eva"), Json("orthogonal"), Json("mica"), Json("nora")}) {
+        Dir dir("init");
+        write_safetensors(dir.path / "adapter_model.safetensors", factors("BF16"));
+        Json c = config();
+        c["init_lora_weights"] = init;
+        write_json(dir.path / "adapter_config.json", c);
+        PeftLoraAdapter adapter(dir.path);
+        if (adapter.modules().empty()) { throw std::runtime_error("init_lora_weights " + init.dump() + " is a plain adapter's"); }
+    }
+    // IC-D169: PEFT saves the untouched base weight beside the factors of a head or an embedding it targets.
+    {
+        Dir dir("base_copy");
+        auto t = factors("BF16");
+        t.push_back({kPrefix + kQ + ".base_layer.weight", "BF16", {4, 4}, pattern(16, 6)});
+        write_safetensors(dir.path / "adapter_model.safetensors", t);
+        write_json(dir.path / "adapter_config.json", config());
+        PeftLoraAdapter adapter(dir.path);
+        if (adapter.base_copies() != std::vector<std::string>{kQ} || adapter.modules().size() != 2) {
+            throw std::runtime_error("a saved base weight was not left out");
+        }
+    }
+
     const auto with_tensors = [](const std::string& label, std::vector<TensorSpec> tensors, const std::string& needle) {
         Dir dir("tensors");
         write_safetensors(dir.path / "adapter_model.safetensors", tensors);
@@ -283,6 +310,11 @@ void refusals() {
         auto t = factors("BF16");
         t.push_back({kPrefix + kQ + ".lora_magnitude_vector", "BF16", {128, 1}, pattern(128, 5)});
         with_tensors("DoRA magnitude", t, "not a lora_A or lora_B factor");
+    }
+    {
+        auto t = factors("BF16"); // no factors of its own: a trained copy
+        t.push_back({kPrefix + "model.layers.0.self_attn.other.base_layer.weight", "BF16", {4, 4}, pattern(16, 6)});
+        with_tensors("base weight of an unadapted module", t, "not a lora_A or lora_B factor");
     }
     {
         auto t = factors("BF16");

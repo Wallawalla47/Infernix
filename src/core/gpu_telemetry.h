@@ -21,6 +21,8 @@ struct GpuTelemetrySample {
     double power_watts               = 0.0; // instantaneous board power
     bool has_energy                  = false;
     std::uint64_t energy_millijoules = 0; // cumulative since the driver loaded
+    bool has_utilization             = false;
+    std::uint32_t utilization        = 0; // percent of the last sample period (up to a second) in which a kernel ran
     // nvmlClocksEventReasons bits at the reading (idle, application clocks, power cap, slowdowns...).
     std::uint64_t clock_event_reasons = 0;
     // Each policy's counter is read on its own (DR-387): a device that supports one keeps its reading.

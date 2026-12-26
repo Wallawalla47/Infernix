@@ -1181,7 +1181,7 @@ export interface LauncherState {
     anthropic: string;
   };
   /** The address the launcher listens on (--host/--port override Settings until a restart). */
-  listen: { host: string; port: number };
+  listen: { host: string; port: number; address_missing: boolean };
   restart_required: boolean;
   settings: Settings;
   instance: InstanceInfo;
@@ -1252,8 +1252,8 @@ export interface ChatOptions {
   /** null: the server's default. */
   temperature: number | null;
   max_tokens: number | null;
-  /** Ask for thinking (chat_template_kwargs.enable_thinking). */
-  thinking: boolean;
+  /** Ask for thinking or for none; null: nothing is sent, so the server's setting decides. */
+  thinking: "on" | "off" | null;
 }
 
 export interface ChatMessage {
@@ -1267,6 +1267,8 @@ export interface ChatMessage {
   stats: ChatStats | null;
   /** The configuration that answered (assistant messages). */
   model: string | null;
+  /** The model id the server answered as (assistant messages), shown where no configuration has its name. */
+  answered_as?: string | null;
   error: string | null;
   /** Why the model stopped (assistant messages): "stop", "length" (the token cap cut it), "tool_calls"...; null when
    * unknown (a stream that was cut or failed, or a chat saved before this was kept). */

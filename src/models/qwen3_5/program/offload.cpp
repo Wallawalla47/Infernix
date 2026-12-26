@@ -320,6 +320,16 @@ void ProgramOffload::release_wide(cudaStream_t compute) noexcept {
     wide_fallback_ = DeviceBuffer();
 }
 
+void ProgramOffload::forget_loans() noexcept {
+    engine_.forget_loans();
+    wide_lease_ = {};
+    vision_window_.forget();
+}
+
+bool ProgramOffload::refill(cudaStream_t compute) noexcept {
+    return engine_.rebuild(compute) && (!drafter_pool_ || drafter_pool_->reset(compute));
+}
+
 void ProgramOffload::return_stream(cudaStream_t compute) {
     engine_.return_stream(compute);
     release_wide(compute);

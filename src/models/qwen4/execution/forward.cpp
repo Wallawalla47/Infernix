@@ -2003,9 +2003,14 @@ void Forward::head_logits(const Tensor& residuals, Tensor& logits) {
         lossless_head(residuals, logits);
         return;
     }
+    // Scored positions are a prompt's: its final mixer route too, not the last call's, which one of a single column changed (IC-D232).
+    const bool last_call = std::exchange(eager_chunk_, true);
     const Tensor final_x = mix(parameters_.final_mixer, residuals, nullptr);
+    eager_chunk_         = last_call;
     text_head_logits(parameters_, final_x, logits, work_, device_.stream);
-    add_head_lora(stock_lora_call() ? parameters_.always_head_lora : parameters_.head_lora, final_x, logits, work_, device_.stream);
+    // Scoring's alone, and scoring runs every window without the gated adapter: chosen by the option, not by what the last call
+    // happened to be (a last call of one column left the gated head in every row, IC-D172).
+    add_head_lora(parameters_.model.options().dynamic_lora ? parameters_.always_head_lora : parameters_.head_lora, final_x, logits, work_, device_.stream);
 }
 
 Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, Tensor* into) {
@@ -3088,11 +3093,16 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     ops::MoeExpertLora expert_lora = stock_lora_call() ? ops::MoeExpertLora{.factors = p.always_expert_lora, .shared = p.always_shared_bank_lora} : every;
     Tensor combine_u; // a wide combine's ranks of its down terms (ops::CombineLora::u)
     const bool terms_in_combine = inject != nullptr && T >= ops::kCombineLoraMinColumns && ops::combine_lora_takes(expert_lora);
+    // Allocated where any call's adapter passes: a plan is made for no particular call, and the --lora adapter alone can pass where
+    // the pair does not (IC-D162).
+    const bool ranks_in_combine = inject != nullptr && T >= ops::kCombineLoraMinColumns &&
+                                  (ops::combine_lora_takes(every) ||
+                                   ops::combine_lora_takes(ops::MoeExpertLora{.factors = p.always_expert_lora, .shared = p.always_shared_bank_lora}));
     if (every.present()) {
         const std::int32_t rows = dim(m.intermediate), held = every.entries(K, T);
         const Tensor terms      = every.gate_up() ? a.alloc(DType::BF16, {2 * rows, held}) : Tensor{};
         const Tensor hidden_out = !every.down() ? Tensor{} : carried ? carry_.expert_h.slice(1, 0, held) : a.alloc(DType::BF16, {rows, held});
-        if (terms_in_combine || (inject != nullptr && T >= ops::kCombineLoraMinColumns && ops::combine_lora_takes(every))) { combine_u = a.alloc(DType::FP32, {ops::kCombineLoraMaxRank, held}); }
+        if (terms_in_combine || ranks_in_combine) { combine_u = a.alloc(DType::FP32, {ops::kCombineLoraMaxRank, held}); }
         if constexpr (kRuns<A>) {
             if (expert_lora.present()) {
                 expert_lora.down_in_combine = terms_in_combine && !ablate_cut(layer, AblateParameters::Lane::Mlp, batch).active();

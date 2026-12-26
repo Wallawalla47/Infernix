@@ -396,6 +396,10 @@ struct Config {
 // without the PLE injection).
 void check_dflash2_taps(const DFlash2Config& drafter, const TextConfig& target);
 
+// Whether the fused DFlash2 Ops take a drafter of this shape (context_kv_materialize: five or six local layers, eps 1e-6; the
+// selector's 16 candidates; convolutions of kernel 2 in groups of 16).
+[[nodiscard]] bool dflash2_geometry_supported(const DFlash2Config& drafter) noexcept;
+
 // Whether `companion` is a DFlash2 drafter for `target`'s text (parse_dflash2_config accepts it); false for any
 // other artifact or a malformed one.
 [[nodiscard]] bool dflash2_companion_fits(const artifact::Directory& companion, const artifact::Directory& target) noexcept;

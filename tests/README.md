@@ -117,8 +117,8 @@ Every participating comparison emits one `OP_ERROR_STATS` record containing the 
 actual error, active limit, and error-to-limit ratio. The switch changes reporting only; the same
 statistics still drive the normal verdict. Passing tests remain quiet without it.
 
-An adapter on a mixture's experts has its own tests. `infernix_offloaded_moe_lora_test` runs every offloaded expert route (W4A16,
-W4A4, block FP8, MXFP4; Flash-Next's, Qwen4-35B-A3B's, the 122B's and Nano's shapes) with experts in VRAM, staged, on the CPU and
+An adapter on a mixture's experts has its own tests. `infernix_offloaded_moe_lora_0_test` to `_3_test` run every offloaded expert route (W4A16,
+W4A4, block FP8, MXFP4, GGUF; Flash-Next's, Qwen4-35B-A3B's, the 122B's and Nano's shapes) with experts in VRAM, staged, on the CPU and
 split between them, against the CPU engine's one-column result with the same factors: bit for bit where the route is exact,
 otherwise within the route's own error, with the adapter's effect along the exact one. It includes a shared expert stored
 as the call's last job, lane masks, CUDA Graph replays, a zero `B` and a check that the call writes no operand. Where a route's
@@ -135,6 +135,9 @@ per-layer embeddings, the head and the embedding: a zero one keeps the outcome, 
 alone, drafting gives plain decoding's, and the decode path's effect follows the prefill path's. `lora pair` runs `--lora`
 beside `--dynamic-lora`, each adapting what the other leaves alone, with selected and other requests together. `lora kinds`
 gates one kind of module at a time: a request that the gate leaves alone gives the outcome without an adapter.
+Three further runs are not part of the release suite: `lora kinds-more` (the writers and each part of the mixture),
+`infernix_mistral5_ablate_real_test --kinds` (Nano's embedding, head, router and experts, on the full checkpoint) and
+`infernix_inkling2_adapters_real_test kinds` (Inkling 2's experts, router and embedding).
 
 The `lora` family covers `--lora` ([LoRA adapters](../docs/lora.md)). `infernix_lora_mma_position_test`
 checks the hardware assumption the canonical term rests on: a BF16 tensor-core MMA element's result does not depend
@@ -474,7 +477,7 @@ to expire (every client is answered; the Engine fails, as for any host allocatio
 dense `INFERNIX_TEST_ARTIFACT`) make the N-th CUDA call of the Engine's work report no device memory, over a
 sweep of N from binding through prefill into decode (`tests/memory_exhausted_recovery.h`): the request in
 flight fails with the retryable out-of-memory error, or completes with its reference tokens; the next
-request and a prefix-cached extension of the failed one return their cold tokens; a queued request
+request and an extension of the failed one (nothing of it may be cached after a shortage) return their cold tokens; a queued request
 completes; and eight failures in a row stop the Engine. After each swept failure no cached block stays
 pinned and no Device state slot is left reserved. `INFERNIX_TEST_OOM_SWEEP_STRIDE=S` adds every S-th count
 up to 4181 to the sweep (28: 166 counts, about 5 minutes on the NVFP4 27B and 15 on FP4-Local).
@@ -547,6 +550,12 @@ uploading it again (about 3 s of an 18-21 GiB start), binding its own adapter an
 weights together where the checks allow. `INFERNIX_TEST_FRESH_STARTS=1` starts every Engine without the host
 (each loads its weights), to compare a run's output with and without the reuse; the Inkling engine test checks
 that the reuse engages (a variant's graphs Engine takes its reference's weights) unless it is set.
+
+Most of Mistral 5 Nano's Engine tests do the same. A load of its weights takes about 13 s, 46 GiB of page-locked experts
+included, and any other drafter, proposal head, weight set, adapter or sidecar is another model. `Engine::plan` reads the free
+memory and does not count what the host keeps as free, so these tests make their plans before their first start or release the
+host first (`infernix::test::engine_host().release()`), then start the Engines of the same weights one after another.
+`prefill_wide` starts without the host: it compares the expert frames of a plan and its start exactly.
 
 Without their artifact variable, CTest marks these real Engine tests as skipped. Real-artifact targets
 carry the `real` label and `RUN_SERIAL` so CTest runs them alone. Run directly invoked GPU

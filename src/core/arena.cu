@@ -99,6 +99,15 @@ void disarm_arena_exhausted_everywhere() noexcept { g_arena_fault_generation.fet
 std::uint64_t arena_exhausted_injections() noexcept { return g_arena_fault_injections.load(std::memory_order_relaxed); }
 } // namespace testing
 
+namespace {
+// A shortage keeps its kind, so one inside a unit costs the running requests and not the Engine (IC-D314).
+[[noreturn]] void throw_allocation_failed(std::size_t bytes, cudaError_t err) {
+    const std::string what = cuda_error_message(("cudaMalloc of " + std::to_string(bytes) + " bytes failed").c_str(), err);
+    if (err == cudaErrorMemoryAllocation) { throw DeviceMemoryExhausted(what); }
+    throw std::runtime_error(what);
+}
+} // namespace
+
 DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
     if (bytes == 0) { return; }
 
@@ -109,7 +118,7 @@ DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
         // exception, and not again by the next launch's error check (which would abort a process that
         // recovered from the failed allocation; closed PR #46).
         (void)cudaGetLastError();
-        throw std::runtime_error(cuda_error_message(("cudaMalloc of " + std::to_string(bytes) + " bytes failed").c_str(), err));
+        throw_allocation_failed(bytes, err);
     }
     p = ptr;
 }
@@ -220,7 +229,7 @@ DeviceArena::DeviceArena(std::size_t capacity_bytes) {
     const cudaError_t err = cudaMalloc(&ptr, capacity_bytes);
     if (err != cudaSuccess) {
         (void)cudaGetLastError(); // reported by this exception only (see DeviceBuffer)
-        throw std::runtime_error(cuda_error_message(("cudaMalloc of " + std::to_string(capacity_bytes) + " bytes failed").c_str(), err));
+        throw_allocation_failed(capacity_bytes, err);
     }
 
     base_ = ptr;

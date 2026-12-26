@@ -119,6 +119,7 @@
     "--tool-parameter-names": ["open", "declared"],
     "--end-in-thinking": ["refuse", "allow"],
     "--prefill-groups": ["on", "off"],
+    "--remote-media": ["on", "off"],
     "--claude-code-prompt": ["as-sent", "local"],
     "--vision-offload": ["auto", "on", "off"],
     "--weights": ["dense8", "mixed8", "exact"],

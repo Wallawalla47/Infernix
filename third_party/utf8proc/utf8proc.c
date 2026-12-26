@@ -544,6 +544,35 @@ UTF8PROC_DLLEXPORT utf8proc_ssize_t utf8proc_decompose(
     return utf8proc_decompose_custom(str, strlen, buffer, bufsize, options, NULL, NULL);
 }
 
+/* Sorts a run of combining marks by class, stable; 0 if memory runs out. */
+static int order_marks(utf8proc_int32_t *marks, utf8proc_ssize_t length) {
+  utf8proc_ssize_t i;
+  if (length <= 32) {
+    for (i = 1; i < length; i++) {
+      const utf8proc_int32_t mark = marks[i];
+      const utf8proc_propval_t rank = unsafe_get_property(mark)->combining_class;
+      utf8proc_ssize_t at = i;
+      while (at > 0 && unsafe_get_property(marks[at-1])->combining_class > rank) {
+        marks[at] = marks[at-1];
+        at--;
+      }
+      marks[at] = mark;
+    }
+    return 1;
+  }
+  {
+    utf8proc_ssize_t next[257] = {0};
+    utf8proc_int32_t *copy = (utf8proc_int32_t *) malloc((size_t)length * sizeof(utf8proc_int32_t));
+    if (!copy) return 0;
+    memcpy(copy, marks, (size_t)length * sizeof(utf8proc_int32_t));
+    for (i = 0; i < length; i++) next[(unsafe_get_property(copy[i])->combining_class & 255) + 1]++;
+    for (i = 1; i < 257; i++) next[i] += next[i-1];
+    for (i = 0; i < length; i++) marks[next[unsafe_get_property(copy[i])->combining_class & 255]++] = copy[i];
+    free(copy);
+  }
+  return 1;
+}
+
 UTF8PROC_DLLEXPORT utf8proc_ssize_t utf8proc_decompose_custom(
   const utf8proc_uint8_t *str, utf8proc_ssize_t strlen,
   utf8proc_int32_t *buffer, utf8proc_ssize_t bufsize, utf8proc_option_t options,
@@ -590,32 +619,14 @@ UTF8PROC_DLLEXPORT utf8proc_ssize_t utf8proc_decompose_custom(
     }
   }
   if ((options & (UTF8PROC_COMPOSE|UTF8PROC_DECOMPOSE)) && bufsize >= wpos) {
+    /* Infernix: each run of characters with a combining class is sorted by it, equal ones in their order. The exchanges of
+       neighbours this replaces took (marks)^2 steps, minutes for one string of 1 MB (IC-D289). */
     utf8proc_ssize_t pos = 0;
-    while (pos < wpos-1) {
-      utf8proc_int32_t uc1, uc2;
-      const utf8proc_property_t *property1, *property2;
-      uc1 = buffer[pos];
-      if (uc1 < 0) {
-        /* skip grapheme break */
-        pos++;
-        continue;
-      }
-      uc2 = buffer[pos+1];
-      if (uc2 < 0) {
-        /* cannot recombine; skip grapheme break */
-        pos+=2;
-        continue;
-      }
-      property1 = unsafe_get_property(uc1);
-      property2 = unsafe_get_property(uc2);
-      if (property1->combining_class > property2->combining_class &&
-          property2->combining_class > 0) {
-        buffer[pos] = uc2;
-        buffer[pos+1] = uc1;
-        if (pos > 0) pos--; else pos++;
-      } else {
-        pos++;
-      }
+    while (pos < wpos) {
+      utf8proc_ssize_t start = pos;
+      while (pos < wpos && buffer[pos] >= 0 && unsafe_get_property(buffer[pos])->combining_class > 0) pos++;
+      if (pos - start > 1 && !order_marks(buffer + start, pos - start)) return UTF8PROC_ERROR_NOMEM;
+      if (pos == start) pos++;
     }
   }
   return wpos;

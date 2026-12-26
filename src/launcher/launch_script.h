@@ -32,6 +32,8 @@ struct ScriptCommand {
     std::vector<std::string> dropped;
     // Variables of `env` whose value took in one the script did not set (PATH=%PATH%;C:\x), from `inherited`.
     std::vector<std::string> inherited;
+    // Names that the command or a variable before it uses and that are set nowhere: empty, as the shell has them.
+    std::vector<std::string> unset;
 };
 
 // A variable of the environment a script would be started in; nullopt when it is not set there.
@@ -45,11 +47,13 @@ enum class ScriptShell { Cmd, Sh };
 // Every infernix-serve / ninfer-serve command of the script, and every command of `server_name` (the
 // launcher's own server, whatever its file is called). `takes_value` tells which flags take a value
 // (so a flag's value is never taken for the artifact). A variable the script does not set itself has its value from
-// `inherited`; without one its name stays as written.
+// `inherited`, and is nothing when that has none either. Without `inherited` its name stays as written, as do the names
+// the shell itself provides (%CD%, $PWD) and, in a `pasted` single command of cmd's, every unset one: cmd keeps those
+// at its prompt.
 [[nodiscard]] std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShell shell,
                                                              const TakesValue& takes_value,
                                                              std::string_view server_name = {},
-                                                             const EnvLookup& inherited = {});
+                                                             const EnvLookup& inherited = {}, bool pasted = false);
 
 // The library model an imported command's artifact names: the model with that path (compared as the filesystem does:
 // not case-folded on Linux), else the one model with that file name. A file name two or more models share is not a

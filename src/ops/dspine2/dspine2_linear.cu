@@ -1,7 +1,8 @@
 // The DSpine2 drafter's projections finished in the launch that computes them (dspine2_linear, include/infernix/ops/
 // dspine2.h): the SiLU, residual add, CLSM gate or SwiGLU that follows a projection runs where the projection stores its
-// value, instead of in a kernel of its own. Each projected value is rounded to BF16 first, so the result is bit for bit
-// ops::linear followed by the elementwise Op. The schedules are the ones ops::linear selects for these shapes.
+// value, instead of in a kernel of its own. Each projected value is rounded to BF16 first, and the schedules are the ones
+// ops::linear selects for these shapes, so the result is bit for bit ops::linear followed by the elementwise Op. One is not
+// (Simt1, one column of [4096, 6144]): it adds in another order, and a value next to a BF16 tie may round to the other side.
 
 #include "ops/dspine2/dspine2_common.cuh"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"

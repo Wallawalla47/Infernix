@@ -149,7 +149,7 @@ void speculative_prepare_tree_verify_inputs(const Tensor& anchors, const Tensor&
  *   pt_c = a_c / (1 - sum of the a of c's earlier siblings) for each child c in sibling order;
  *   threshold_v = pt_v at a leaf, else 1 - reject_v / (1 - sum over v's children of a_c).
  * Decision: the first column in post-order (children's subtrees in sibling order, then the node)
- * whose uniform (seed, L+depth(v)+1, kSamplePurposeSpeculativeAccept, v) is below its threshold
+ * whose uniform (seed, L+depth(v)+1, kSamplePurposeSpeculativeTransport, v | depth(v) << 5) is below its threshold
  * ends the path there: a leaf emits the bonus from p_v as above, any other node the correction
  * from max(pt_v p_v - q'_v, 0) over the tokens that are not its children (correction key above).
  * The emitted sequence again has the processed target distribution.

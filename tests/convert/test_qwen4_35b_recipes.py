@@ -243,6 +243,19 @@ def _qwen4_35b_config() -> dict:
     }
 
 
+@pytest.mark.parametrize("name", ["indexed_attention", "qwen_sparse_attention"])
+def test_the_other_names_of_the_attention_layer_are_read_as_full_attention(name) -> None:
+    # IC-D187: transformers saves the attention layers of this family as `indexed_attention`, the MTP block's included.
+    source = _qwen4_35b_config()
+    text = source["text_config"]
+    text["layer_types"] = [name if kind == "full_attention" else kind for kind in text["layer_types"]]
+    text["mtp"]["layer_types"] = [name]
+    assert text_config(source, mtp=True) == text_config(_qwen4_35b_config(), mtp=True)
+    text["mtp"]["layer_types"] = ["linear_attention"]
+    with pytest.raises(ValueError, match="MTP block"):
+        text_config(source, mtp=True)
+
+
 def test_qwen4_moe_config_keeps_its_architecture_with_its_own_geometry() -> None:
     config = text_config(_qwen4_35b_config(), mtp=True)
     assert config["architectures"] == ["Qwen4MoeForCausalLM"]

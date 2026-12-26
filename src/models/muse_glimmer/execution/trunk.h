@@ -136,6 +136,11 @@ public:
                                                               std::uint32_t bf16_rows, WeightPrecision weights);
 
     [[nodiscard]] WeightPrecision weights() const noexcept { return config_.weight_precision; }
+    // The device bytes of the adapters' factors (--lora, --dynamic-lora), beside the weights.
+    [[nodiscard]] std::size_t adapter_bytes() const noexcept {
+        return (lora_ ? lora_->allocated_bytes() : 0) + (always_lora_ ? always_lora_->allocated_bytes() : 0) +
+               (lossless_lora_ ? lossless_lora_->allocated_bytes() : 0);
+    }
     // Whether a decode call of `columns` columns, with TrunkCall::head_terms or without, writes TrunkCall::winners.
     [[nodiscard]] bool writes_winners(std::uint32_t columns, bool head_terms) const noexcept {
         return eight_bit_ || head_terms || columns >= static_cast<std::uint32_t>(ops::kHeadWinnerMinColumns);

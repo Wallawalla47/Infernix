@@ -419,6 +419,12 @@ def homogeneity(a: list[str], b: list[str], permutations: int = HOMOGENEITY_PERM
     return (at_least + 1) / (permutations + 1), categories - 1
 
 
+# Samples a prompt and arm. 400 found an error of 8 % in total variation distance in at most 23 % of simulated runs, 1,600 find it
+# in 98 % or more where all four prompts settle the first token and leave the second open, which the built-in ones do not
+# (docs/maintainer/model-quality.md, section 6).
+SPECDIST_SAMPLES = 1600
+
+
 def specdist_seed(prompt: int, sample_index: int, arm: int) -> int:
     """The seed of one specdist request: each arm draws from its own stream (even for the speculative arm, odd for the
     plain one), so the two samples are independent, as the homogeneity test assumes. Paired by seed, an arm could
@@ -623,7 +629,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--golden", help="identity: the release's stored hash file of the reproducible responses")
     parser.add_argument("--count", type=int, default=16)
     parser.add_argument("--max-tokens", type=int, default=1024)
-    parser.add_argument("--samples", type=int, default=400)
+    parser.add_argument("--samples", type=int, default=SPECDIST_SAMPLES, help="specdist: samples a prompt (default %(default)s)")
     parser.add_argument("--gsm8k", type=int, default=250)
     parser.add_argument("--mmlu", type=int, default=500)
     args = parser.parse_args(argv)

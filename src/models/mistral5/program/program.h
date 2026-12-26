@@ -256,7 +256,7 @@ public:
     FinishResult finish(SequenceHandle) noexcept;
     FinishResult abort(SequenceHandle s) noexcept { return finish(s); }
     void fail_all_cleanup() noexcept;
-    bool recover_after_failure() noexcept;
+    bool recover_after_failure(runtime::RecoveryCause cause) noexcept;
     void shutdown_cleanup() noexcept;
 
     [[nodiscard]] MemoryUsage memory_usage() const noexcept;
@@ -303,7 +303,10 @@ public:
     void set_maintenance_waker(std::function<void()> wake) {
         if (pressure_) { pressure_->set_waker(wake); }
         if (elastic_) { elastic_->set_waker(wake); }
-        if (prefix_ && prefix_->ssd()) { prefix_->ssd()->set_waker(std::move(wake)); }
+        if (prefix_ && prefix_->ssd()) {
+            prefix_->ssd()->set_waker(std::move(wake));
+            prefix_->ssd()->set_report([this](DiagnosticLevel level, const std::string& line) { expert_diagnostic(level, line); });
+        }
     }
     std::uint64_t engine_thread_cpus() const noexcept { return 0; }
 

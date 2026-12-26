@@ -107,6 +107,8 @@ public:
     // drafter's between them.
     void project(std::size_t rows, const void* verified, std::uint32_t width, cudaStream_t stream);
     void project_paths(const void* verified, std::uint32_t columns, cudaStream_t stream);
+    // A round ended without its commit: what was projected ahead belongs to no later one.
+    void forget_projection() noexcept { projected_ = {}; }
     // Rows of one prompt call, row r's columns from r * width of `features` on: commits of as many rows as kMaxCommitColumns holds.
     void append_rows(std::span<const Commit> rows, const void* features, std::uint32_t width, cudaStream_t stream);
     // One lane's prompt columns [first, first + count), consecutive rows of `features`; only the last kContextColumns

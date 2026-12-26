@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <unordered_map>
 #include <utility>
 
 namespace infernix::text {
@@ -14,6 +16,105 @@ std::string escape(std::string_view key) {
     for (char c : key) result += c == '~' ? "~0" : c == '/' ? "~1" : std::string(1, c);
     return result;
 }
+
+// The ordered DOM as nlohmann's parser builds it (members in the order of their first appearance, each with its last
+// value), in time linear in the members of an object: nlohmann::ordered_map finds a key by scanning the object, so
+// building one of 100,000 members took seconds on an HTTP thread (IC-D289). A SAX consumer.
+class OrderedDom {
+public:
+    explicit OrderedDom(Json& root) : root_(root) {}
+
+    bool null() { return put(nullptr); }
+    bool boolean(bool value) { return put(value); }
+    bool number_integer(Json::number_integer_t value) { return put(value); }
+    bool number_unsigned(Json::number_unsigned_t value) { return put(value); }
+    bool number_float(Json::number_float_t value, const Json::string_t&) { return put(value); }
+    // Copied, not moved: the lexer keeps the buffer it reads every string into.
+    bool string(Json::string_t& value) { return put(value); }
+    bool binary(Json::binary_t& value) { return put(Json::binary(std::move(value))); }
+
+    bool start_object(std::size_t) { return open(Json::object()); }
+    bool start_array(std::size_t) { return open(Json::array()); }
+    bool end_object() { return close(); }
+    bool end_array() { return close(); }
+
+    bool key(Json::string_t& name) {
+        Frame& frame = stack_.back();
+        // The vector under the map: its own operator[] and insertion look for a key by scanning.
+        auto& members = static_cast<Json::object_t::Container&>(frame.node->get_ref<Json::object_t&>());
+        std::size_t at = members.size();
+        if (frame.index) {
+            const auto [found, added] = frame.index->try_emplace(name, at);
+            if (!added) { at = found->second; }
+        } else {
+            for (std::size_t i = 0; i < members.size(); ++i) {
+                if (members[i].first == name) {
+                    at = i;
+                    break;
+                }
+            }
+        }
+        if (at == members.size()) {
+            members.emplace_back(name, nullptr);
+            // A short object is scanned; a long one gets an index of its names.
+            if (!frame.index && members.size() > kScanned) {
+                frame.index = std::make_unique<std::unordered_map<std::string, std::size_t>>();
+                for (std::size_t i = 0; i < members.size(); ++i) { frame.index->emplace(members[i].first, i); }
+            }
+        }
+        member_ = &members[at].second;
+        return true;
+    }
+
+    // As nlohmann's DOM parser: the exception it was given, thrown.
+    template <class Error>
+    bool parse_error(std::size_t, const std::string&, const Error& error) {
+        throw error;
+    }
+
+private:
+    static constexpr std::size_t kScanned = 16;
+
+    struct Frame {
+        Json* node;
+        std::unique_ptr<std::unordered_map<std::string, std::size_t>> index;
+    };
+
+    // Where the next value goes: the root, the end of an array, or the member the last key named. A container stays in
+    // place while it is open: only the innermost one grows.
+    Json* place(Json value) {
+        if (stack_.empty()) {
+            root_ = std::move(value);
+            return &root_;
+        }
+        if (Json& top = *stack_.back().node; top.is_array()) {
+            auto& elements = top.get_ref<Json::array_t&>();
+            elements.push_back(std::move(value));
+            return &elements.back();
+        }
+        *member_ = std::move(value);
+        return member_;
+    }
+
+    bool put(Json value) {
+        place(std::move(value));
+        return true;
+    }
+
+    bool open(Json container) {
+        stack_.push_back({place(std::move(container)), nullptr});
+        return true;
+    }
+
+    bool close() {
+        stack_.pop_back();
+        return true;
+    }
+
+    Json& root_;
+    Json* member_ = nullptr;
+    std::vector<Frame> stack_;
+};
 
 class NumberSax {
 public:
@@ -142,9 +243,7 @@ private:
     }
 
     ParsedJsonNumbers& result_;
-    using InputAdapter =
-        decltype(nlohmann::detail::input_adapter(std::declval<std::string_view>()));
-    nlohmann::detail::json_sax_dom_parser<Json, InputAdapter> dom_;
+    OrderedDom dom_;
     std::vector<Frame> stack_;
     std::size_t pointer_bytes_ = 0;
     bool spelled_;
@@ -187,6 +286,18 @@ std::optional<std::string> find(const Json& node, const std::string& path, const
     return {};
 }
 } // namespace
+
+Json parse_ordered_json(std::string_view source, bool allow_exceptions) {
+    Json value;
+    OrderedDom dom(value);
+    try {
+        Json::sax_parse(source, &dom);
+    } catch (const Json::exception&) {
+        if (allow_exceptions) { throw; }
+        return Json(Json::value_t::discarded);
+    }
+    return value;
+}
 
 ParsedJsonNumbers parse_json_numbers(std::string_view source, bool spelled) {
     ParsedJsonNumbers parsed;

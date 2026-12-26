@@ -18,10 +18,11 @@
 namespace infernix {
 
 std::string gpu_clock_event_reason_names(std::uint64_t reasons) {
-    // nvmlClocksEventReason* bits 0x1 .. 0x100.
-    static constexpr std::array<std::string_view, 9> kNames{
+    // nvmlClocksEventReason* bits 0x1 .. 0x400.
+    static constexpr std::array<std::string_view, 11> kNames{
         "idle",        "application-clocks", "sw-power-cap", "hw-slowdown",    "sync-boost",
-        "sw-thermal",  "hw-thermal",         "power-brake",  "display-clocks",
+        "sw-thermal",  "hw-thermal",         "power-brake",  "display-clocks", "board-limit",
+        "reliability",
     };
     if (reasons == 0) { return "none"; }
     std::string out;
@@ -37,6 +38,9 @@ struct GpuTelemetry::Library {
     struct ViolationTime { // nvmlViolationTime_t
         unsigned long long reference_time;
         unsigned long long violation_time;
+    };
+    struct Utilization { // nvmlUtilization_t
+        unsigned gpu, memory;
     };
     static constexpr unsigned kClockSm = 1, kClockMemory = 2;  // nvmlClockType_t
     static constexpr unsigned kTemperatureGpu = 0;             // nvmlTemperatureSensors_t
@@ -56,6 +60,7 @@ struct GpuTelemetry::Library {
     int (*reasons)(void*, unsigned long long*)             = nullptr;
     int (*temperature)(void*, unsigned, unsigned*)         = nullptr;
     int (*violation)(void*, unsigned, ViolationTime*)      = nullptr;
+    int (*utilization)(void*, Utilization*)                = nullptr;
     int (*link_generation)(void*, unsigned*)               = nullptr;
     int (*link_width)(void*, unsigned*)                    = nullptr;
     int (*max_link_generation)(void*, unsigned*)           = nullptr;
@@ -83,6 +88,7 @@ struct GpuTelemetry::Library {
         energy      = reinterpret_cast<int (*)(void*, unsigned long long*)>(symbol("nvmlDeviceGetTotalEnergyConsumption"));
         temperature = reinterpret_cast<int (*)(void*, unsigned, unsigned*)>(symbol("nvmlDeviceGetTemperature"));
         violation   = reinterpret_cast<int (*)(void*, unsigned, ViolationTime*)>(symbol("nvmlDeviceGetViolationStatus"));
+        utilization = reinterpret_cast<int (*)(void*, Utilization*)>(symbol("nvmlDeviceGetUtilizationRates"));
         using LinkQuery = int (*)(void*, unsigned*);
         link_generation =
             reinterpret_cast<LinkQuery>(symbol("nvmlDeviceGetCurrPcieLinkGeneration"));
@@ -132,6 +138,10 @@ GpuTelemetrySample GpuTelemetry::sample() const {
     if (l.device == nullptr) { return out; }
     out.valid = true;
     unsigned value = 0;
+    if (Library::Utilization rates{}; l.utilization != nullptr && l.utilization(l.device, &rates) == 0) {
+        out.utilization     = rates.gpu;
+        out.has_utilization = true;
+    }
     if (l.clock != nullptr && l.clock(l.device, Library::kClockSm, &value) == 0) {
         out.sm_clock_mhz = value;
         out.has_sm_clock = true;

@@ -1,10 +1,12 @@
 #pragma once
 
 #include "infernix/types/request.h"
+#include "models/bounded_text.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -47,6 +49,9 @@ struct ToolCallOutputContract {
         // A raw value read as free text, which the values grammar leaves alone (a string without a pattern, length
         // bound or members; every non-strict value): the only kind the whole call's quoted closing lines may continue.
         bool plain = true;
+        // A strict raw value whose schema bounds its length alone: the companion counts it (models/bounded_text.h), and the
+        // grammars take it for free text.
+        std::optional<TextBounds> bounds;
     };
 
     struct Tool {

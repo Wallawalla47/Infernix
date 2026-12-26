@@ -813,16 +813,20 @@ void Downloads::run_job(DownloadJob& job) {
                 break;
             }
             if (check == Check::Match) { continue; }
+            // A file that cannot be read (another program holds it, a drive dropped out) is not a wrong one: it keeps
+            // what it was, and a resume checks it again.
+            if (check == Check::Unreadable) {
+                fail(nullptr, "cannot read " + path_utf8(final_path) + " to check it again: resume to try again");
+                return;
+            }
             // An update replaces what is installed, so it fetches the file again below. A plain download does not.
             if (!job.replace) {
                 {
                     std::lock_guard lock(mutex_);
                     file.done = 0;
                 }
-                fail(&file, check == Check::Mismatch
-                                ? path_utf8(final_path) + " changed after this download finished it (checksum mismatch) "
-                                  "and is left as it is: move it away and resume to download it again"
-                                : "cannot read " + path_utf8(final_path) + " to check it again");
+                fail(&file, path_utf8(final_path) + " changed after this download finished it (checksum mismatch) and is "
+                            "left as it is: move it away and resume to download it again");
                 return;
             }
             std::lock_guard lock(mutex_);
@@ -841,6 +845,10 @@ void Downloads::run_job(DownloadJob& job) {
                 if (check == Check::Interrupted) {
                     stopped = true;
                     break;
+                }
+                if (check == Check::Unreadable) {
+                    fail(&file, "cannot read " + path_utf8(final_path) + " to check it: resume to try again");
+                    return;
                 }
                 same = check == Check::Match;
             }
@@ -887,11 +895,23 @@ void Downloads::run_job(DownloadJob& job) {
                 stopped = true;
                 break;
             }
-            if (check != Check::Match) {
+            if (check == Check::Unreadable) {
+                const std::string message = "cannot read the downloaded file to check it: it is kept, resume to try again";
+                if (resumed_staged) { // it stays staged: a resume checks it where it is, and fetches nothing
+                    {
+                        std::lock_guard lock(mutex_);
+                        file.state = "staged";
+                    }
+                    fail(nullptr, message);
+                } else {
+                    fail(&file, message);
+                }
+                return;
+            }
+            if (check == Check::Mismatch) {
                 remove_partial(final_path);
                 file.done = 0;
-                fail(&file, check == Check::Mismatch ? "checksum mismatch: the file was deleted; resume to download it again"
-                                                     : "cannot read the downloaded file to check it");
+                fail(&file, "checksum mismatch: the file was deleted; resume to download it again");
                 return;
             }
         }

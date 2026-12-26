@@ -956,10 +956,13 @@ pc::HostSlabStore::Progress PrefixCache::step_host_resize(HostMemoryWorker& work
 void PrefixCache::release_device_block(std::uint32_t device_id) noexcept {
     if (device_id >= blocks_.size() || !blocks_[device_id]) { std::terminate(); }
     // A published block was its lane's partial page when a tap captured it, and the tap may still
-    // be copying it. A wait that fails has failed the context: nothing writes the page after it.
+    // be copying it.
     try {
         order_page_reuse(std::span<const DeviceKVPageLease>(&*blocks_[device_id], 1));
-    } catch (...) {}
+    } catch (...) { // the streams could not be ordered: the host waits for the copies, or the page's next owner writes into them
+        (void)cudaDeviceSynchronize();
+        (void)cudaGetLastError();
+    }
     blocks_[device_id].reset(); // the lease returns its page to the pool
     free_blocks_.push_back(device_id);
 }

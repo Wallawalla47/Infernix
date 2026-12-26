@@ -806,7 +806,7 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
                 std::size_t part_index = 0;
                 for (const auto& [part, expected] : facts.parts) {
                     ++part_index; // continuation files are numbered from 1 in their headers
-                    if (!safe_relative(part)) {
+                    if (!safe_relative(part) || utf8_path(part).has_parent_path()) { // the reader takes a plain name
                         // Never looked at, counted or deleted with the model's files.
                         model.missing_files.push_back(part + " (outside the artifact's folder)");
                         continue;
@@ -820,7 +820,11 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
                         // shard's) at load, after the running model has been stopped.
                         model.missing_files.push_back(part + " (not this artifact's file)");
                     }
-                    if (actual != 0) { model.part_files.push_back(part_path); }
+                    // Deleting the model deletes these: a file that is another artifact's is not one of them, whatever
+                    // this directory calls it. One of its own that is cut short is.
+                    if (actual != 0 && continuation_belongs(part_path, part_index, model.key)) {
+                        model.part_files.push_back(part_path);
+                    }
                 }
                 if (!model.missing_files.empty()) {
                     scan.issues.push_back({path, "missing or incomplete parts: " +

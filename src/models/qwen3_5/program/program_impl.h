@@ -505,7 +505,11 @@ public:
     [[nodiscard]] DiscardResult abort_pending(PendingBatch&&) noexcept;
     [[nodiscard]] FinishResult finish(SequenceHandle) noexcept;
     [[nodiscard]] AbortResult abort(SequenceHandle) noexcept;
-    [[nodiscard]] bool recover_after_failure() noexcept;
+    [[nodiscard]] bool recover_after_failure(runtime::RecoveryCause cause) noexcept;
+    // The shortage a lane's release met, raised by the next unit where no finish or abort could hand it on.
+    void raise_release_error() {
+        if (hybrid_release_error_) [[unlikely]] { std::rethrow_exception(std::exchange(hybrid_release_error_, nullptr)); }
+    }
     void fail_all_cleanup() noexcept;
     void shutdown_cleanup() noexcept;
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
@@ -1064,7 +1068,7 @@ public:
     [[nodiscard]] runtime::speculative::NgramProposer::Match propose_ngram_one(std::uint32_t lane,
                                                          const runtime::RoundBudget& budget,
                                                          std::uint32_t neural_drafts,
-                                                         std::uint32_t window);
+                                                         std::uint32_t window, bool beside_drafter);
     // The drafts a round of batch_rows rows would propose neurally: the drafter's window, or
     // adaptive-dflash's batch length for several rows.
     [[nodiscard]] std::uint32_t ngram_copy_floor(std::uint32_t batch_rows) const noexcept;
@@ -1151,6 +1155,7 @@ public:
     // Entries withdrawn after a non-finite failure that another sequence or a transfer still pinned
     // (spec §7.8): every later lane release retries them.
     runtime::prefix_cache::Withdrawal hybrid_withdrawal_;
+    std::exception_ptr hybrid_release_error_; // hybrid_release_lane's shortage, until the Engine has it
     // What the last finished lane's next turn resumes from, for a tool-call hold: its endpoint
     // (an echoing client) and its prompt's last tap (a client re-rendering the reply). Invalid
     // where none was published.

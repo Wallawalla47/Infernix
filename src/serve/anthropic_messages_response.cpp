@@ -6,6 +6,7 @@
 #include "serve/generation_service.h"
 #include "text/json_input.h"
 #include "text/unicode.h"
+#include "serve/random_bits.h"
 
 #include <nlohmann/json.hpp>
 
@@ -27,11 +28,8 @@ using Json        = nlohmann::json;
 using OrderedJson = nlohmann::ordered_json;
 
 std::string random_identifier(const char* prefix) {
-    static thread_local std::mt19937_64 random{std::random_device{}()};
-    std::uniform_int_distribution<std::uint64_t> distribution;
     std::array<char, 32> buffer{};
-    std::snprintf(buffer.data(), buffer.size(), "%016llx",
-                  static_cast<unsigned long long>(distribution(random)));
+    std::snprintf(buffer.data(), buffer.size(), "%016llx", static_cast<unsigned long long>(system_random_bits()));
     return std::string(prefix) + buffer.data();
 }
 

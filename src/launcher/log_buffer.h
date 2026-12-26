@@ -9,6 +9,7 @@
 
 #include "launcher/util.h"
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -83,6 +84,7 @@ private:
     void push_locked(LogRecord record, std::vector<LogRecord>& emitted);
     void settle_partial_locked(std::vector<LogRecord>& emitted);
     void open_file(std::filesystem::path path, std::uint32_t instance);
+    void write_data(const std::string& data); // write_files()'s
 
     std::filesystem::path log_dir_;
     mutable std::mutex mutex_;
@@ -95,6 +97,9 @@ private:
     // write_files() only; taken before mutex_, never under it.
     std::mutex file_mutex_;
     std::ofstream file_;
+    std::filesystem::path file_path_; // the current instance's file, while its output goes to it
+    std::optional<std::chrono::steady_clock::time_point> retry_; // a failed write: when to open it again
+    bool said_failed_ = false;        // ...which is in the log already
 };
 
 } // namespace infernix::launcher

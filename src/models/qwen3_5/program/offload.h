@@ -145,6 +145,10 @@ public:
     // workspace lent or allocated outside them.
     void return_stream(cudaStream_t compute);
     void release_wide(cudaStream_t compute) noexcept;
+    // After a GPU memory shortage (ExpertResidency::rebuild): every frame lease held here ends, before the lanes are
+    // released; then the cache and the drafter's pool are filled again. False: the device still has no memory for it.
+    void forget_loans() noexcept;
+    [[nodiscard]] bool refill(cudaStream_t compute) noexcept;
 
     // ---- a decode or verification round (graphed or eager; Flash-Next design §19.3.5) ----
     // Before its forward: settles an update still pending, wakes the CPU service and opens the round
@@ -175,6 +179,7 @@ private:
         explicit VisionFrames(ProgramOffload& owner) noexcept : owner_(owner), engine_(owner.engine_) {}
         [[nodiscard]] DeviceSpan lend(std::size_t bytes, cudaStream_t compute, cudaStream_t writer) override;
         void give_back(cudaStream_t compute) noexcept override;
+        void forget() noexcept { lease_ = {}; }
 
     private:
         ProgramOffload& owner_;

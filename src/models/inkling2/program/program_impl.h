@@ -351,11 +351,12 @@ constexpr std::int32_t kRowsGraphs = 42;
 
 // Constrained rows' token masks (constrained-decoding.md §7.1): one packed vocabulary mask a position. Slot r is a plain
 // round's row r, slot i a drafting round's verify column i (a row's columns in a round of several rows), so the slots
-// cover both: a block a lane with a drafter (DSpark or DFlash2, both blocks of 8), a row a lane without; with n-gram
-// copies at least a copy round's columns (its one row's anchor and drafts).
+// cover both: a block a lane with a drafter (DSpark or DFlash2, both blocks of 8) or with n-gram copies, whose rounds of
+// several rows have as many columns (IC-D216), a row a lane without either; with copies at least a copy round's columns too
+// (its one row's anchor and drafts).
 inline std::int32_t mask_slots(const ProgramOptions& options) {
     const std::int32_t slots =
-        options.dspark || options.dflash2
+        options.dspark || options.dflash2 || options.ngram_draft_tokens != 0
             ? std::max<std::int32_t>(static_cast<std::int32_t>(options.max_concurrency), 1) * ops::inkling2::kDSparkBlock
             : kMaximumConcurrency;
     return options.ngram_draft_tokens != 0 ? std::max(slots, 1 + static_cast<std::int32_t>(options.ngram_draft_tokens))
@@ -717,8 +718,8 @@ public:
     void ledger_keys(Lane& lane);
 
     // free-cache-resume: the state after a finished reply, at least a block past the lane's deepest snapshot, for the conversation's next
-    // turn. Before the lane's release; a failure costs the snapshot alone.
-    void keep_reply(std::uint32_t idx) noexcept;
+    // turn. Before the lane's release; a failure costs the snapshot alone. A shortage of GPU memory is returned, for the Engine.
+    [[nodiscard]] std::exception_ptr keep_reply(std::uint32_t idx) noexcept;
 
     // A pause's publication: the lane's full blocks through its frontier F (ledger_keys) and its endpoint at F when the
     // snapshot's key is private or prompt-computed (a frontier past the prompt inside the prompt's last block would be
@@ -860,10 +861,11 @@ public:
         pause_.reset();
     }
 
-    bool recover() noexcept {
+    bool recover(runtime::RecoveryCause cause) noexcept {
         try {
             release_all();
             CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+            if (cause == runtime::RecoveryCause::MemoryShortage && prefix_) { ledger_.rebuild(*prefix_); }
             return true;
         } catch (...) {
             return false;
@@ -1176,6 +1178,9 @@ public:
     void set_maintenance_waker(std::function<void()> waker) {
         const std::lock_guard<std::mutex> lock(waker_mutex_);
         if (ram_) { ram_->set_waker(waker); }
+        if (prefix_ && prefix_->ssd() != nullptr) {
+            prefix_->ssd()->set_report([this](DiagnosticLevel level, const std::string& line) { report(level, line.c_str()); });
+        }
         waker_ = std::move(waker);
     }
 

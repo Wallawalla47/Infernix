@@ -99,6 +99,7 @@ std::shared_ptr<Router::Lease> Router::grant_locked() {
     // The owning lease first: counted only once it exists, so an allocation failure leaves no phantom request.
     auto lease = std::make_shared<Lease>(*this, ready_port_, ready_instance_);
     ++leases_[ready_instance_];
+    ++awaiting_[ready_instance_];
     touch_locked();
     return lease;
 }
@@ -181,6 +182,19 @@ std::shared_ptr<Router::Lease> Router::acquire(const std::string& key, const std
     cv_.notify_all();
     announce(hooks_.changed);
     return lease;
+}
+
+void Router::server_done(std::uint32_t instance) {
+    std::lock_guard lock(mutex_);
+    if (const auto found = awaiting_.find(instance); found != awaiting_.end() && --found->second <= 0) {
+        awaiting_.erase(found);
+    }
+}
+
+int Router::awaiting_server() const {
+    std::lock_guard lock(mutex_);
+    const auto found = awaiting_.find(ready_instance_);
+    return found == awaiting_.end() ? 0 : found->second;
 }
 
 void Router::release(std::uint32_t instance) {

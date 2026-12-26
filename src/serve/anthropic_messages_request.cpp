@@ -2096,10 +2096,18 @@ void parse_output_config(const Json& body, GenerationRequest& request) {
     request.reasoning_effort = *effort;
 }
 
+constexpr std::size_t kMaxStopSequences = 64;
+
 void parse_generation_fields(const Json& body, GenerationRequest& request) {
     if (body.contains("stop_sequences") && !body.at("stop_sequences").is_null()) {
         if (!body.at("stop_sequences").is_array()) {
             bad_request("stop_sequences must be an array of strings", "stop_sequences");
+        }
+        // Each is searched for at every output token on the Engine's thread, so their number bounds what one request
+        // costs every lane (IC-D290). Chat Completions takes 4.
+        if (body.at("stop_sequences").size() > kMaxStopSequences) {
+            bad_request("stop_sequences supports at most " + std::to_string(kMaxStopSequences) + " strings",
+                        "stop_sequences");
         }
         for (const Json& value : body.at("stop_sequences")) {
             if (!value.is_string() || value.get<std::string>().empty()) {
@@ -2235,6 +2243,15 @@ std::vector<AnthropicToolSearch> parse_common_prompt(const Json& body, Generatio
         request.reasoning_effort.reset();
     }
     apply_anthropic_prompt_cache_policy(body, request);
+    // The first MCP connector beta turned a server's tools on by this member alone, without a `tools` entry, so ignoring
+    // it answered without them (IC-D184). Like a toolset, it asks for nothing under tool_choice none.
+    if (const auto servers = body.find("mcp_servers"); servers != body.end() && !servers->is_null()) {
+        if (!servers->is_array()) { bad_request("mcp_servers must be an array", "mcp_servers"); }
+        if (!servers->empty() && request.tool_choice.mode != ToolChoiceMode::None) {
+            bad_request("mcp_servers needs an MCP client, which Infernix does not provide", "mcp_servers",
+                        "mcp_servers_not_supported");
+        }
+    }
     if (body.contains("container") && !body.at("container").is_null()) {
         bad_request("container requires an external execution environment that Infernix does not "
                     "provide",
