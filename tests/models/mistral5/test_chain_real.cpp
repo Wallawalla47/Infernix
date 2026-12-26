@@ -772,13 +772,18 @@ void target_trial(const char* path, Mistral5Weights weights) {
     check(baseline.fits && plan.fits &&
           plan.vram.weights_bytes == baseline.vram.weights_bytes + plane,
           "wrong target screen weight charge");
-    // Several lanes keep the full head by default.
-    auto several = candidate;
-    several.max_concurrency = 2;
-    auto named = several;
-    named.fast_path_candidates = {FastPath::ScreenedLmHead};
-    check(Engine::plan(named).vram.weights_bytes == Engine::plan(several).vram.weights_bytes + plane,
-          "screen selected for several lanes");
+    // Two lanes take the screen too, more keep the full head by default.
+    for (const unsigned lanes : {2U, 3U}) {
+        auto several = candidate, other = candidate;
+        several.max_concurrency = other.max_concurrency = lanes;
+        if (lanes == 2) {
+            other.fast_path_exclusions = {FastPath::ScreenedLmHead};
+        } else {
+            other.fast_path_candidates = {FastPath::ScreenedLmHead};
+        }
+        const auto chosen = Engine::plan(several).vram.weights_bytes, changed = Engine::plan(other).vram.weights_bytes;
+        check(lanes == 2 ? chosen == changed + plane : changed == chosen + plane, "the screen's default by lanes");
+    }
     for (int i = 0; i < 4; ++i) {
         auto bad = candidate;
         bad.fast_path_candidates = {FastPath::ScreenedLmHead};
@@ -795,13 +800,17 @@ void target_trial(const char* path, Mistral5Weights weights) {
     greedy.stop.include_model_defaults = false;
     greedy.execution.requested_output_tokens = 32;
     greedy.execution.sampling.temperature = 0.0F;
-    std::array<RequestOptions, 2> exact{greedy, greedy};
+    std::array<RequestOptions, 3> exact{greedy, greedy, greedy};
     exact[0].execution.sampling.temperature = .8F;
     exact[0].execution.sampling.seed = 1199;
     exact[0].execution.sampling.top_k = 0;
     exact[1].execution.sampling.frequency_penalty = 1.5F;
+    exact[2].execution.sampling.temperature = 1.0F;
+    exact[2].execution.sampling.seed = 77;
+    exact[2].execution.sampling.top_k = 20;
+    exact[2].execution.sampling.top_p = .95F;
     std::vector<TokenId> input, plain;
-    std::array<std::vector<TokenId>, 2> expected;
+    std::array<std::vector<TokenId>, 3> expected;
     std::vector<std::vector<float>> reference;
     const auto replay = [&](Engine& engine, const std::vector<TokenId>& tokens) {
         auto forced = greedy;
@@ -821,7 +830,7 @@ void target_trial(const char* path, Mistral5Weights weights) {
         input = engine.tokenize_text("Write a Python function that merges two sorted lists.\n\ndef merge(left, right):\n");
         plain = engine.generate(engine.prepare_tokens(input), greedy).generated_token_ids;
         check(plain.size() == 32 && engine.load_summary().fast_paths == with_prompt_paths(weights), "unexpected control");
-        for (int i = 0; i < 2; ++i) {
+        for (std::size_t i = 0; i < exact.size(); ++i) {
             expected[i] = engine.generate(engine.prepare_tokens(input), exact[i]).generated_token_ids;
         }
         reference = replay(engine, plain);
@@ -835,10 +844,11 @@ void target_trial(const char* path, Mistral5Weights weights) {
         }
         Engine engine(candidate);
         const auto& report = engine.load_summary();
-        check(report.fast_paths == with_prompt_paths(weights, {"screened-lm-head"}) && report.request_invariant,
+        // The prompt paths go by where a call starts, so no default route promises a request the same bits (IC-D231).
+        check(report.fast_paths == with_prompt_paths(weights, {"screened-lm-head"}) && !report.request_invariant,
               "target screen not selected");
         check(replay(engine, plain) == reference, "target screen reached an observed logit");
-        for (int i = 0; i < 2; ++i) {
+        for (std::size_t i = 0; i < exact.size(); ++i) {
             check(engine.generate(engine.prepare_tokens(input), exact[i]).generated_token_ids == expected[i],
                   "target screen changed a sampled or penalized output");
         }
@@ -925,7 +935,7 @@ void sampled_trial(const char* path) {
         Engine engine(o);
         const auto& report = engine.load_summary();
         std::vector<std::string> paths{"sampled-mtp-drafts"};
-        if (o.head_screens && o.max_concurrency == 1) { paths.emplace_back("screened-lm-head"); }
+        if (o.head_screens && o.max_concurrency <= 2) { paths.emplace_back("screened-lm-head"); }
         check(report.fast_paths == with_prompt_paths(o.mistral5_weights, paths) &&
               report.draft_head_screen == o.head_screens && !report.request_invariant, "sampled path selection");
         std::vector<GenerationHandle> handles;

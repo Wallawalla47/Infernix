@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <functional>
 #include <optional>
 #include <span>
@@ -36,6 +37,34 @@ static_assert(kMaxCopies + 1 <= kMaxPaths * (kMaxDrafts + 1)); // a long copy fi
 // A sampled round of up to this many columns draws from its screened head's rows, at most this many a column.
 constexpr int kSupportColumns = 8;
 constexpr int kSupportRows = 256;
+
+// What a draw reads of a screened head: the rows within `margin` of a column's best one, at most `rescored`, at least `ranks`. A column that
+// kept fewer than `need` of the tokens it may draw draws again from the whole head (screened_short).
+struct ScreenedDraw {
+    float margin = 0;
+    int rescored = 0;
+    int ranks = 1;
+    int need = 1;
+    friend bool operator==(const ScreenedDraw&, const ScreenedDraw&) = default;
+};
+
+// The draws a screened head serves, beside the plain argmax: sample() draws among a column's twenty best tokens at most where top_k is set, and
+// min_p alone bounds how far below the best one a token may lie. A grammar's argmax is its one best token. The need of a top_k draw
+// counts the three tokens an open reasoning may withhold. Any other draw (penalties, top_p without top_k) reads the whole head.
+inline std::optional<ScreenedDraw> screened_draw(const ResolvedSamplingParameters& s, bool grammar) noexcept {
+    if (s.presence_penalty != 0 || s.frequency_penalty != 0) { return {}; }
+    if (!(s.temperature > 0)) { return grammar ? std::optional(ScreenedDraw{5.0F, 64}) : std::nullopt; }
+    if (s.top_k > 0) { return ScreenedDraw{20.0F, 128, 32, std::min<int>(s.top_k, 20) + 3}; }
+    if (s.top_p < 1 || !(s.min_p > 0)) { return {}; }
+    // The tokens min_p keeps lie within T log(1 / min_p) of the best logit. The rest is for the screen's error.
+    const float margin = s.temperature * std::log(1 / s.min_p) + 3.0F;
+    return margin <= 12.0F ? std::optional(ScreenedDraw{margin, kSupportRows}) : std::nullopt;
+}
+
+// Whether a column that kept `kept` rows may miss a token of its draw, `allowed` being the tokens its grammar leaves.
+inline bool screened_short(int kept, int need, int allowed) noexcept {
+    return kept >= kSupportRows || kept < std::min(need, allowed);
+}
 
 // A one-row round's draft tree as its root-to-leaf paths. Path 0 is the
 // main chain. Each path is verified as a row of the same lane, with its

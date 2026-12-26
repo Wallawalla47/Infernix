@@ -1254,7 +1254,7 @@ const ROUTES: FormSection = {
       flag: "--fast-path",
       label: "Fast paths added",
       help: "Names of fast paths to run as well, qualified for this configuration or not. A path that cannot apply to the model fails the start. None by default.",
-      usage: "Leave empty for normal use. Nano already runs mxfp4-bf16-prompt, bf16-prompt-mma and q8-dual-int8 with INT8 KV, and screened-lm-head too with one lane. Its candidate to add is sampled-mtp-drafts.",
+      usage: "Leave empty for normal use. Nano already runs mxfp4-bf16-prompt, bf16-prompt-mma and q8-dual-int8 with INT8 KV, and screened-lm-head too with one or two lanes. Its candidate to add is sampled-mtp-drafts.",
       placeholder: "none",
       more: true,
     },

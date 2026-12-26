@@ -446,27 +446,37 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
     std::array<std::uint64_t, kMaxLanes> dead{};
     std::array<int, kMaxVerifyColumns> unpackable;
     PendingBatch result;
+    if (masked) {
+        // A grammar advances over the host's copy of the proposals. They
+        // are drawn inside the round, so its masks follow the forward.
+        std::array<TokenId, kMaxLanes * kMaxDrafts> proposed{};
+        CUDA_CHECK(cudaMemcpyAsync(proposed.data(), offered.data, offered.bytes(), cudaMemcpyDeviceToHost, stream));
+        sync();
+        const int stride = (vocab + 31) / 32;
+        const bool screened = grammar_screen(rows, columns, provider);
+        auto* words = static_cast<std::uint32_t*>(plan_.masks.bind(backing_).data);
+        for (int b = 0; b < batch; ++b) {
+            const int first = b * width * stride;
+            const auto mask = std::span(masks_).subspan(first, (params[b] + 1) * stride);
+            if (provider->constrained(b)) {
+                dead[b] = provider->fill(b, std::span(proposed).subspan(b * drafts, params[b]), mask, {}).dead;
+                provider->uploaded(b, mask.size_bytes());
+                sampling[b].mask = {words + first, stride};
+            } else if (screened) {
+                std::fill(mask.begin(), mask.end(), ~0U); // the screen reads a mask for every column
+            } else {
+                continue;
+            }
+            upload_pinned(words + first, mask.data(), mask.size_bytes(), stream);
+        }
+        if (screened) {
+            const auto allowed = plan_.masks.bind(backing_).slice(1, 0, columns);
+            decode_head(rows, width, provider, batch, {}, &allowed);
+        }
+    }
     const auto asked = sampling;
     for (bool whole = false;; whole = true) {
         if (need_argmax) { ops::argmax(logits, winners, vocab, stream); }
-        if (masked) {
-            // A grammar advances over the host's copy of the proposals. They
-            // are drawn inside the round, so its masks follow the forward.
-            std::array<TokenId, kMaxLanes * kMaxDrafts> proposed{};
-            CUDA_CHECK(cudaMemcpyAsync(proposed.data(), offered.data, offered.bytes(), cudaMemcpyDeviceToHost, stream));
-            sync();
-            const int stride = (vocab + 31) / 32;
-            auto* words = static_cast<std::uint32_t*>(plan_.masks.bind(backing_).data);
-            for (int b = 0; b < batch; ++b) {
-                if (!provider->constrained(b)) { continue; }
-                const int first = b * width * stride;
-                const auto mask = std::span(masks_).subspan(first, (params[b] + 1) * stride);
-                dead[b] = provider->fill(b, std::span(proposed).subspan(b * drafts, params[b]), mask, {}).dead;
-                upload_pinned(words + first, mask.data(), mask.size_bytes(), stream);
-                provider->uploaded(b, mask.size_bytes());
-                sampling[b].mask = {words + first, stride};
-            }
-        }
         auto out = plan_.sampled.bind(backing_).slice(0, 0, columns).view({width, batch});
         WorkspaceArena work(plan_.sample.bind(backing_));
         for (int b = 0; b < batch; ++b) {
@@ -549,7 +559,11 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
         // A column that was reached and whose support may have been cut draws again from the whole head.
         bool cut = false;
         for (int b = 0; b < batch && support_; ++b) {
-            for (int j = 0; j < result.licensed_[b]; ++j) { cut |= kept[b * width + j] >= kSupportRows; }
+            const bool constrained = masked && provider->constrained(b);
+            for (int j = 0; j < result.licensed_[b]; ++j) {
+                const int c = b * width + j;
+                cut |= screened_short(kept[c], need_, kept[c] < need_ ? allowed_tokens(c, constrained) : need_);
+            }
         }
         for (int b = 0; b < batch && leads_; ++b) {
             const auto reached = static_cast<std::size_t>(std::clamp(result.licensed_[b], 0, width));

@@ -128,12 +128,51 @@ void test_banned_lead() {
     require(!again(open, {}, {}), "a row that reached no column");
 }
 
+// Which draws a screened head serves, and when a column draws again from the whole one.
+void test_screened_draw() {
+    using Sampling = infernix::ResolvedSamplingParameters;
+    const auto with = [](float temperature, int top_k, float top_p, float min_p) {
+        Sampling s;
+        s.temperature = temperature;
+        s.top_k = top_k;
+        s.top_p = top_p;
+        s.min_p = min_p;
+        return s;
+    };
+    for (const bool grammar : {false, true}) {
+        for (const float min_p : {0.0F, 0.005F}) {
+            const auto top = m::screened_draw(with(1.0F, 20, 0.95F, min_p), grammar);
+            require(top && top->need == 23 && top->ranks >= top->need && top->rescored > top->ranks, "top_k keeps the draw's tokens and three withheld ones");
+        }
+        require(m::screened_draw(with(1.0F, 50, 1.0F, 0.0F), grammar)->need == 23, "sample() draws among twenty at most");
+        require(m::screened_draw(with(1.0F, 1, 1.0F, 0.0F), grammar)->need == 4, "a small top_k");
+        const auto bounded = m::screened_draw(with(1.0F, 0, 1.0F, 0.005F), grammar);
+        require(bounded && bounded->margin > 5.3F && bounded->margin < 12.0F && bounded->rescored == m::kSupportRows, "min_p bounds the draw");
+        require(!m::screened_draw(with(1.0F, 0, 0.95F, 0.005F), grammar), "top_p without top_k weighs every token");
+        require(!m::screened_draw(with(1.0F, 0, 1.0F, 0.0F), grammar), "an unbounded draw");
+        require(!m::screened_draw(with(2.0F, 0, 1.0F, 0.005F), grammar), "a margin beyond the screen's rows");
+        auto penalised = with(1.0F, 20, 0.95F, 0.0F);
+        penalised.presence_penalty = 0.5F;
+        require(!m::screened_draw(penalised, grammar), "a penalty may lift a token the screen left out");
+    }
+    require(!m::screened_draw(with(0.0F, 0, 1.0F, 0.0F), false), "a plain argmax has its own route");
+    require(m::screened_draw(with(0.0F, 0, 1.0F, 0.0F), true).has_value(), "a grammar's argmax is a draw of one");
+
+    require(!m::screened_short(128, 23, 262144), "rows enough");
+    require(m::screened_short(22, 23, 262144), "one token short");
+    require(!m::screened_short(5, 23, 5), "a grammar that leaves five tokens, all kept");
+    require(m::screened_short(4, 23, 5), "one of the five is missing");
+    require(m::screened_short(0, 1, 262144), "no finite score: the whole head reports it");
+    require(m::screened_short(m::kSupportRows, 1, 262144), "a support that may have been cut");
+}
+
 } // namespace
 
 int main() {
     try {
         test_taps();
         test_banned_lead();
+        test_screened_draw();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

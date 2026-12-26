@@ -181,11 +181,15 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
  * screened_head_logits without its estimates, for a draw over a filtered support: logits[r,t] = e[r,t] for r in P_t,
  * -infinity otherwise, and counts[t] = |P_t| (I32 [T]). counts[t] < policy.rescored says that every listed row
  * within the margin is in P_t. At policy.rescored the support may be cut, and the caller computes the whole head.
+ * P_t holds at least `ranks` rows (1 to policy.rescored) where the screen lists as many: a draw that reads a column's best n
+ * rows alone asks for n or more.
+ * With `allowed` (I32 [W, T], 32 W >= R, bit r % 32 of word r / 32 of column t; K = 3,072 alone) only the rows
+ * whose bit is set exist: P_t is chosen among them, its margin counts from the best of them, and counts[t] = 0 where none is set.
  * The other operands, the workspace and the execution are screened_head_logits'.
  */
 void screened_head_support(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                            std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits, Tensor& counts,
-                           WorkspaceArena& workspace, cudaStream_t stream);
+                           WorkspaceArena& workspace, cudaStream_t stream, std::int32_t ranks = 1, const Tensor* allowed = nullptr);
 
 /**
  * screened_head_logits' rescored rows alone, without the logits of the others: per column t, the rows
