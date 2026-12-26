@@ -19,6 +19,7 @@
 #include <string>
 #include <chrono>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -212,11 +213,11 @@ void graph_test(const char* path, const char* corpus) {
     // Only compare different chunks on the invariant arithmetic.
     const bool check_small = check_fork && !opts.fast_paths && !blocked;
     const int modes = check_small ? 7 : deep ? 6 : 4;
+    // Every plan before the first start: a plan reads the free memory, and after it the process keeps a loaded model.
+    std::vector<std::pair<EngineOptions, EnginePlan>> planned;
     for (int mode = 0; mode < modes; ++mode) {
         const bool small = mode == 6;
         if (small) { opts.prefill_chunk = 512; }
-        const auto before = ops::testing::moe_forked_calls(4);
-        const auto lost = ops::testing::moe_lost_forks(4);
         const bool draft = mode >= 2;
         opts.use_cuda_graph = small || (mode & 1) != 0;
         if (draft) {
@@ -224,8 +225,16 @@ void graph_test(const char* path, const char* corpus) {
             opts.speculative.draft_tokens = mode >= 4 ? 3 : 1;
             if (mode >= 4) { opts.speculative.proposal_head = ProposalHead::Optimized; }
         }
-        const auto plan = Engine::plan(opts);
-        Engine engine(opts);
+        planned.emplace_back(opts, Engine::plan(opts));
+    }
+    for (int mode = 0; mode < modes; ++mode) {
+        const bool small = mode == 6;
+        const bool draft = mode >= 2;
+        const auto before = ops::testing::moe_forked_calls(4);
+        const auto lost = ops::testing::moe_lost_forks(4);
+        opts = planned[mode].first;
+        const auto& plan = planned[mode].second;
+        Engine engine = infernix::test::start_engine(opts);
         const auto memory = engine.memory_summary();
         if (opts.a8_activations && (!engine.options().a8_activations ||
             !engine.load_summary().prefill_signature.starts_with("mistral5-mxfp8"))) {

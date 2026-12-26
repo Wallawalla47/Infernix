@@ -551,6 +551,12 @@ weights together where the checks allow. `INFERNIX_TEST_FRESH_STARTS=1` starts e
 (each loads its weights), to compare a run's output with and without the reuse; the Inkling engine test checks
 that the reuse engages (a variant's graphs Engine takes its reference's weights) unless it is set.
 
+Most of Mistral 5 Nano's Engine tests do the same. A load of its weights takes about 13 s, 46 GiB of page-locked experts
+included, and any other drafter, proposal head, weight set, adapter or sidecar is another model. `Engine::plan` reads the free
+memory and does not count what the host keeps as free, so these tests make their plans before their first start or release the
+host first (`infernix::test::engine_host().release()`), then start the Engines of the same weights one after another.
+`prefill_wide` starts without the host: it compares the expert frames of a plan and its start exactly.
+
 Without their artifact variable, CTest marks these real Engine tests as skipped. Real-artifact targets
 carry the `real` label and `RUN_SERIAL` so CTest runs them alone. Run directly invoked GPU
 integration tests serially. `INFERNIX_PREFIX_REAL_SCENARIO` selects a focused prefix scenario such as
