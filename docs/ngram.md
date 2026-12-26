@@ -63,11 +63,12 @@ measured fastest with, and logs the result. `--ngram-min-match N` sets another m
 | Model | Copies of up to | Where |
 |---|---:|---|
 | Qwen3.8-27B NVFP4 | 63 drafts, 31 in rounds of several requests | beside `--spec dflash2 --draft-tokens auto` |
-| Qwen4-35B-A3B | 15, 7 with `--reproducible` | beside DFlash2, with the experts in VRAM |
+| Qwen4-35B-A3B | 15, 7 with `--reproducible` | beside DFlash2, with every expert in RAM or VRAM |
 | Muse Glimmer 1.5 | 63 | with or without its drafter; `--spec auto` takes them on one to four lanes |
 | Mistral 5 Nano | 7 | one request, INT8 KV |
+| Inkling 2 | 15 | beside a drafter |
 
-Everywhere else copies stay off. The Qwen3.6-35B-A3B's DFlash rounds gained nothing from them. Offloaded experts
+Everywhere else copies stay off. The Qwen3.6-35B-A3B's DFlash rounds gained nothing from them. Other offloaded experts
 pay a wrong copy's columns over PCIe. On the Qwen3.5 family's fixed speculation (`--reproducible`, or a
 configuration without `adaptive-speculation`) every round would verify the whole window. With eight requests at
 once Muse decodes other text 2.2 % slower with copies. `Engine::options()` and the request log's `server_start`
@@ -275,11 +276,11 @@ Tool results containing at least three consecutively numbered lines can provide 
 de-numbered source. Recognized separators include colon-space, tab, an arrow and pipe-space;
 an optional `L` prefix is supported. Indentation, CRLF and terminal newlines are preserved.
 Every model family takes them; Mistral 5 Nano and Inkling 2, whose tool calls carry JSON arguments, take them spelled as a JSON
-string.
+string, and with them the rest of each tool result of 64 bytes or more whose spelling differs there (a line break is `\n`).
 Like message content in the prompt, the source is tokenized as ordinary text: a control-token
 spelling in it stays text.
 The original tool message, target tokens, positions and prefix-cache identity are unchanged.
-Plain tool results and earlier generated edits can match directly without normalization.
+Where calls are written as text, plain tool results and earlier generated edits match directly without normalization.
 This is protocol-neutral and does not require Kilo-, Codex- or Claude-specific engine paths.
 Derived-source tokenization uses the engine's context budget and stops when that
 budget is exhausted. This only limits optional proposal sources: it never truncates

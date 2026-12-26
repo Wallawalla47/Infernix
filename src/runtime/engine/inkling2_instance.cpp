@@ -409,9 +409,16 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     const SpeculativeOptions defaults;
     const SpeculativeOptions& asked = options.speculative;
     // N-gram copies (--ngram-draft-tokens N, ProgramOptions::ngram_draft_tokens): proposals from the request's own
-    // history, verified as a drafter's are. No measured configuration enables them, so auto is refused.
-    refuse_option(asked.ngram_draft_tokens_auto, "--ngram-draft-tokens auto",
-                  "applies to Qwen3.8-27B / Qwen3.6-35B-A3B; name a copy window of 1-15 drafts");
+    // history, verified as a drafter's are. auto: the widest, of which a round takes the part its measured costs favour. --spec auto
+    // copies beside the drafter it finds, unless the option is given. With DSpark edits of files +16.5 % tok/s, JSON +3.9 %, reprinted
+    // listings, conversation, prose and two requests at once level; with DFlash2 edits +42.7 %, listings +8.6 %, JSON +4.0 % (INT8 KV, two
+    // starts an arm, RTX 5090, 26 December 2026).
+    const bool finds_drafter = asked.backend_auto && options.purpose == EnginePurpose::Generation && !options.lossless && !options.reference &&
+                               (!asked.draft_model.empty() || bundled_drafter || dflash2_companions.size() == 1);
+    if (asked.ngram_draft_tokens_auto || (finds_drafter && !asked.ngram_draft_tokens_set && asked.ngram_draft_tokens == 0)) {
+        options.speculative.ngram_draft_tokens      = models::inkling2::kMaxCopyDrafts;
+        options.speculative.ngram_draft_tokens_auto = false;
+    }
     refuse(asked.ngram_draft_tokens > models::inkling2::kMaxCopyDrafts, "--ngram-draft-tokens copies 1-15 drafts a round");
     refuse(asked.ngram_draft_tokens != 0 && (asked.ngram_min_match < 4 || asked.ngram_min_match > 64),
            "--ngram-min-match must be 4-64 tokens");

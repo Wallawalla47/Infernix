@@ -125,7 +125,7 @@ otherwise. An option is refused before the model loads, the options only `infern
 | A request ending in an assistant message (prefill) | the request is refused: only a new assistant turn is rendered |
 | `--reasoning-loop stop` or `conclude` | refused: the model has no reasoning-loop guard |
 | `--preserve-thinking`, `--tolerant-tool-calls on`, `--tool-parameter-names declared` | refused: Qwen template and tool-call options. The template renders the history's reasoning as given |
-| N-gram options other than copies and their trees: `--ngram-draft-tokens auto`, `--ngram-volume`, `--ngram-archive-mib`, `--ngram-session-mib`, `--ngram-residency` | refused: [n-gram copies](#n-gram-copies) of 1 to 15 drafts from the request's own text work, and their [trees](#trees) |
+| N-gram options other than copies and their trees: `--ngram-volume`, `--ngram-archive-mib`, `--ngram-session-mib`, `--ngram-residency` | refused: [n-gram copies](#n-gram-copies) of 1 to 15 drafts from the request's own text work, and their [trees](#trees) |
 | The MTP and DFlash backends | `--spec mtp` and `dflash` are refused: the model drafts with DSpark or a [DFlash2 companion](#dflash2-drafting). `--spec dflash2` without `--draft-model` is refused, and so is `--draft-model` with `--spec dspark` or `off`. So is `--spec-min-p`; a `--draft-tree-nodes` size is refused with DSpark, whose drafts verify as a chain ([trees](#trees) need the DFlash2 companion; `auto` verifies chains there) |
 | `--lm-head-draft` when no drafter runs | refused: no DSpark in the artifact and no DFlash2 companion, `--spec off` or `--lossless` |
 | Offloaded-expert options: `--expert-state`, `--expert-ram-mib`, `--expert-ram-layout`, `--expert-pin-mib`, `--expert-csf`, `--expert-stripe`, `--expert-tail-skip`, `--route-trace` | refused: the experts stay in VRAM |
@@ -311,11 +311,14 @@ seeds, their range in brackets:
 
 ## N-gram copies
 
-`--ngram-draft-tokens N` (1 to 15) lets a round verify a copy of earlier text: where a request's last tokens (at least
+`--ngram-draft-tokens N` (1 to 15, or `auto` beside a drafter: 15) lets a round verify a copy of earlier text: where a request's last tokens (at least
 `--ngram-min-match`, 4 to 64, default 12) occurred earlier in its prompt or output, the round can verify that
 occurrence's continuation instead of the drafter's block. Verification is DSpark's: a copied token stands only while it
 equals the token the model draws there, so greedy and sampled output stay plain decoding's, token for token. Copies
-work beside DSpark, beside a DFlash2 companion, or alone (`--spec off`); off by default ([n-gram copies](ngram.md)).
+work beside DSpark, beside a DFlash2 companion, or alone (`--spec off`). `--spec auto`, the default, copies up to 15 tokens beside its drafter;
+`--ngram-draft-tokens 0` turns that off ([n-gram copies](ngram.md)). Against no copies (INT8 KV, RTX 5090, 2026-12-26): beside DSpark edits of files
++16.5 % tok/s, JSON +3.9 %, reprinted listings, conversation, prose and two requests at once within 1 %; beside DFlash2 edits +42.7 %, listings +8.6 %,
+JSON +4.0 %, the rest level.
 
 ```bat
 infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --spec dspark --draft-tokens auto --lm-head-draft --ngram-draft-tokens 15
@@ -331,11 +334,11 @@ infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtyp
 - A request with presence or frequency penalties or a token constraint decodes plainly, as with the drafters (one with
   penalties rides beside copying requests when copies are the only drafts, as with the drafters). A request
   under a JSON grammar or the reasoning ban copies: each column samples under its own mask.
-- Sources are the request's own prompt and output, and the numbered file listings in its tool results without their
-  numbers, spelled as a call's JSON arguments hold them; there is no archive shared between requests. The index takes about
+- Sources are the request's own prompt and output, and its tool results spelled as a call's JSON arguments hold them, the
+  numbered file listings without their numbers; there is no archive shared between requests. The index takes about
   36 bytes a token of the context rounded up to a power of two, in RAM, for each lane (18 MiB a lane at 256K), and
-  only when the option is given; the plan and VRAM are unchanged without it.
-- Refused: `--ngram-draft-tokens auto`, more than 15 drafts, `--ngram-min-match` without copies, the archive and session
+  only with copies.
+- Refused: more than 15 drafts, `--ngram-min-match` without copies, the archive and session
   options, `--ngram-volume`, and copies with `--lossless`. `--ngram-tree-nodes` verifies [trees](#trees) of copies.
 
 ## Trees
@@ -570,8 +573,9 @@ declared with `strict: true`, `parallel_tool_calls: false`, and the protection o
   its calls; `required` and named choices allow thinking, then calls; `none` allows no call.
 - A JSON answer and the call JSON take whitespace in runs of at most 32 characters. A JSON answer beside callable
   tools (`auto`) is either the answer or the calls.
-- Calls arrive whole when they close, not streamed argument by argument as Qwen's constrained calls are. A call's
-  arguments are its `args` object as the model wrote it (with or without a constraint).
+- Under a constraint, the default with tools, a call streams while it is written: its name, then its arguments. Without
+  one it arrives whole when it closes, since a malformed call is then text. A call's arguments are its `args` object as
+  the model wrote it, either way.
 - The model sometimes writes a call in an XML notation it was never shown, as a text block:
   `<invoke name="NAME"><parameter name="KEY">VALUE</parameter>...</invoke>`, bare or inside
   `<tool_call><function_calls>`, a parameter with or without `string="true"` (18 of 50 replies on Basalt #540's
