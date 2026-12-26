@@ -3578,7 +3578,8 @@ blocks refused Host slabs, which then stay Device-only), `device_slot_evictions`
 slots taken from another snapshot) and `device_slot_refusals` (slot requests refused);
 `free_device_snapshot_slots` is an end-of-interval gauge. Of these, the Qwen3.8-Flash-Next prefix cache keeps
 `taps_retried` (it retries a tap refused for room at the next prefill call boundary) and reports 0 for the others,
-which count Qwen3.5's Device snapshot slots and Host refusals; Inkling 2 reports 0 for all of them. `host_image_writes`, `host_block_writes`,
+which count Qwen3.5's Device snapshot slots and Host refusals. Nano and Muse count a successful
+replacement after a Host refusal in `taps_retried` too. Inkling 2 reports 0 for all of them. `host_image_writes`, `host_block_writes`,
 `host_image_restores`, `host_block_restores`, `host_write_bytes`, and `host_restore_bytes` count
 Host-tier write-through and restores, and `host_write_copies` and `host_restore_copies` the copy
 calls that moved those bytes (a restore enqueues its copies in batches, one call a model layer's KV
@@ -3720,6 +3721,26 @@ Changing `preserve_thinking` or reasoning effort changes the rendered prompt whe
 already cached exact prefixes remain usable. An appended mid-conversation system message is an
 ordinary suffix. Modifying, removing or moving a historical message changes the prefix and may
 require an earlier snapshot or a root prefill.
+
+### Mistral 5 Nano and Muse Glimmer 1.5
+
+When matching full blocks extend at least 1,024 tokens beyond the restore or replay point
+and end before the last searchable block, both models try to save a snapshot there for the
+next request sharing that prefix. This can split one prefill call. With MTP, Nano stops a
+token earlier to avoid sharing a draft row whose successor has not been written.
+
+With at least 131,072 tokens left to prefill, some flexible history snapshots cover earlier
+parts of the document. These share the existing `--cache-taps-per-request` budget with the
+branch and the usual geometric ladder. Selected message and prompt-end snapshots take
+precedence. Once the original history targets are selected, unused tap budget is spent
+bisecting the largest remaining intervals (subject to the minimum gap and media exclusions).
+For long prompts with edits throughout the document, increasing the budget to 32 or 64 can
+reduce replay between matching snapshots at the cost of more copies and space in the same
+Host pool. A zero ladder disables these additional history taps. Snapshots cannot be reused
+beyond the exact matching prefix of a different prompt.
+Both models can move flexible positions to call ends. If a prefill capture is refused for
+room, one later ordinary capture may replace it, subject to media and spacing constraints.
+A replacement cannot serve an edit before its own position.
 
 ### Inkling 2's prefix cache
 

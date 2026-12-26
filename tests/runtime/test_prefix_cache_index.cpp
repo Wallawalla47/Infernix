@@ -3127,6 +3127,115 @@ void test_block_writes_keep_resume_state() {
     index.check_invariants();
 }
 
+void test_paged_history() {
+    constexpr std::uint32_t n = 379000;
+    const std::array hints{TapHint{146, TapHintKind::Structural}, TapHint{n - 7, TapHintKind::Automatic}};
+    const auto plan = plan_paged_taps(n, 0, 0, hints, {}, {});
+    require(plan.size() <= 8 && plan.front().position == 146 && plan.back().position == n - 7,
+            "history crowded out the system or opener");
+    // Even the first edit must find history before the first tenth of a long document.
+    for (const auto depth : {10U, 25U, 50U, 75U, 90U}) {
+        const auto edit = n * depth / 100;
+        require(std::any_of(plan.begin(), plan.end(), [&](const PlannedTap& tap) {
+            return tap.position < edit && edit - tap.position <= n / 10 && tap.position > 146;
+        }), "long prompt left a large hole before an edit");
+    }
+    const TapPlannerConfig dense_config{64, 2688, 1024};
+    const auto dense = plan_paged_taps(n, 0, 0, hints, {}, dense_config);
+    require(dense.size() == 64, "long history did not use the available budget");
+    for (const auto& tap : plan_taps(n, 0, hints, {}, {}, dense_config)) {
+        if (tap.placement == TapPlacement::Exact) {
+            require(std::find(dense.begin(), dense.end(), tap) != dense.end(),
+                    "dense history displaced a semantic tap");
+        }
+    }
+    std::uint32_t prev = 0;
+    for (const auto& tap : dense) {
+        require(tap.position > prev && tap.position < n && tap.position - prev <= 10000,
+                "dense history left a large hole or invalid frontier");
+        if (tap.placement == TapPlacement::Flexible) {
+            require(tap.position - prev >= dense_config.min_gap_tokens,
+                    "dense history too close to the preceding tap");
+        }
+        prev = tap.position;
+    }
+    require(n - prev <= 10000, "dense history left a large tail hole");
+    const std::array dense_excluded{TapExclusion{50000, 175000}, TapExclusion{140000, 225000}};
+    const auto dense_branch = plan_paged_taps(n, 12000, 32768, hints, dense_excluded, dense_config);
+    require(dense_branch.size() <= 64 && std::any_of(dense_branch.begin(), dense_branch.end(),
+                [](const PlannedTap& tap) { return tap.position == 32768 && tap.boundary &&
+                                                  tap.placement == TapPlacement::Exact; }),
+            "dense history exceeded its budget or displaced a branch");
+    prev = 12000;
+    for (const auto& tap : dense_branch) {
+        require(tap.position > prev && tap.position < n &&
+                    (tap.position <= 50000 || tap.position >= 225000),
+                "dense history crossed a base or overlapping media exclusion");
+        prev = tap.position;
+    }
+    const auto disabled = plan_paged_taps(n, 0, 0, hints, {}, {64, 0, 1024});
+    require(disabled == plan_taps(n, 0, hints, {}, {}, {64, 0, 1024}), "disabled ladder was refilled");
+    const auto widely_spaced = plan_paged_taps(n, 0, 0, hints, {}, {64, 2688, 50000});
+    require(widely_spaced.size() < 64, "dense history ignored the spacing limit");
+    const auto short_plan = plan_paged_taps(8192, 0, 0, {}, {}, {});
+    require(short_plan == plan_taps(8192, 0, {}, {}, {}, {}), "short prompt changed without a branch");
+    require(plan_paged_taps(n, 0, 32768, hints, {}, {.max_new_taps = 0}).empty(), "zero budget ignored");
+    const auto one = plan_paged_taps(n, 0, 32768, hints, {}, {.max_new_taps = 1});
+    require(one == plan_taps(n, 0, hints, {}, {}, {.max_new_taps = 1}), "branch displaced a semantic tap");
+    const std::array excluded{TapExclusion{30000, 38000}};
+    const auto resumed = plan_paged_taps(n, 3000, 32768, hints, excluded, {});
+    std::uint32_t previous = 3000;
+    for (const auto& tap : resumed) {
+        require(tap.position > previous && tap.position < n && (tap.position <= 30000 || tap.position >= 38000),
+                "replay, ordering or media exclusion violated");
+        previous = tap.position;
+    }
+    require(plan_paged_taps(8192, 0, 8128, {}, {}, {}) == short_plan, "full match split again");
+    require(plan_paged_taps(8192, 0, 960, {}, {}, {}) == short_plan, "tiny gain split the prompt");
+    require(plan_paged_taps(8192, 4096, 4096, {}, {}, {}) == plan_taps(8192, 4096, {}, {}, {}, {}),
+            "branch at the resume point");
+
+    // The second request shares blocks but no deep snapshot. Publish its branch and verify
+    // the real index selects it for a third suffix, but never for an edit before the branch.
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(), backend);
+    auto tokens = make_tokens(8192, 41);
+    const auto path = insert_sequence(index, backend, tokens);
+    publish_at(index, backend, path, tokens, 146, SnapshotKind::Boundary);
+    const auto match = [&] { return index.match(tokens, block_lookup_hashes(tokens, {}), {}, 8192); };
+    ++tokens[3081];
+    const auto before = match();
+    const auto blocks = static_cast<std::uint32_t>(before.path.size()) * kBlockTokens;
+    require(blocks == 3072 && !before.candidates.empty() && before.candidates.front().frontier == 146,
+            "unexpected cold branch");
+    const auto next = plan_paged_taps(8192, 146, blocks, {}, {}, {});
+    require(std::any_of(next.begin(), next.end(), [&](const PlannedTap& tap) {
+        return tap.position == blocks && tap.placement == TapPlacement::Exact && tap.boundary;
+    }), "no exact branch");
+    publish_at(index, backend, path, tokens, blocks, SnapshotKind::Boundary);
+    ++tokens[3081];
+    const auto after = match();
+    const auto choice = index.choose(after, 8192).candidate;
+    require(choice && after.candidates[*choice].frontier == blocks, "next suffix missed the branch");
+    ++tokens[3071];
+    const auto earlier = match();
+    require(!earlier.candidates.empty() && earlier.candidates.front().frontier == 146,
+            "reused a branch after an earlier edit");
+    index.release_path(path);
+    index.check_invariants();
+
+    std::vector<PlannedTap> pending;
+    retry_paged_tap(pending, 8192, n, 16384, true, {});
+    require(pending.size() == 1 && pending.front().retry && !pending.front().boundary &&
+                pending.front().position == 24575, "retry shared an unwritten MTP successor");
+    retry_paged_tap(pending, 8192, n, 16384, true, {});
+    require(pending.size() == 1, "duplicate retry");
+    pending.clear();
+    retry_paged_tap(pending, 16384, n, 16384, false, excluded);
+    retry_paged_tap(pending, 16384, 18000, 2048, false, {});
+    require(pending.empty(), "retry inside media or after the prompt");
+}
+
 void test_tap_planner() {
     TapPlannerConfig config;
     config.max_new_taps   = 8;
@@ -3960,6 +4069,7 @@ int main() {
         test_publish_refusals_consume();
         test_block_writes_keep_resume_state();
         test_tap_planner();
+        test_paged_history();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

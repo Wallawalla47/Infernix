@@ -501,7 +501,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         auto* const bytes = static_cast<std::uint8_t*>(plan_.cut_lanes.bind(backing_).data);
         CUDA_CHECK(cudaMemsetAsync(bytes + id.value, next.gate.cut() ? 1 : 0, 1, device_.stream));
     }
-    plan_prefix(next, source.reused_tokens, target);
+    plan_prefix(next, source, target);
     if (source.quote) {
         restore_prefix(next, id.value, source, resume != nullptr);
         pins->path.release(); // the lane's path holds them now

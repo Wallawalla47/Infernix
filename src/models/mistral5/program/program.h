@@ -348,7 +348,8 @@ private:
     // is at least `gain` tokens past what is cached.
     [[nodiscard]] bool captures_generated(const Lane& lane, std::uint32_t gain) const noexcept;
     void capture_generated(Lane& lane, std::uint32_t slot, std::uint32_t gain, bool pausing = false);
-    void capture_state(Lane& lane, std::uint32_t slot, runtime::prefix_cache::SnapshotKind kind, bool pausing = false);
+    void capture_state(Lane& lane, std::uint32_t slot, runtime::prefix_cache::SnapshotKind kind, bool pausing = false,
+                       bool retry = false);
     void switch_cut(std::uint32_t slot, bool cut);
     bool probe_gate(SequenceHandle s);
     [[nodiscard]] std::vector<std::byte> gate_scores() const;
@@ -470,6 +471,7 @@ private:
     std::optional<DeviceKVPagePool> pool_;
     std::unique_ptr<runtime::paged_prefix::PrefixCache> prefix_;
     std::uint64_t next_capture_ = 0;
+    std::uint64_t taps_retried_ = 0;
     // Captures publish as their copies land, so a hold names its capture.
     runtime::prefix_cache::ToolHolds tool_holds_;
     bool waiting_for_ssd_ = false;

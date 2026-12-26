@@ -75,6 +75,8 @@ struct PlannedTap {
     // marker of its cluster that is tapped in its place. A cluster that begins with an older boundary (the system
     // block's end before a short first turn) has none: other conversations resume there too.
     bool opener = false;
+    // One replacement for a capture refused by the Host tier. Never retry a retry.
+    bool retry = false;
 
     [[nodiscard]] friend bool operator==(PlannedTap, PlannedTap) noexcept = default;
 };
@@ -110,5 +112,18 @@ struct TapPlannerConfig {
                                                 std::span<const std::uint32_t> existing_frontiers,
                                                 std::span<const TapExclusion> exclusions,
                                                 const TapPlannerConfig& config, bool opener_near_base = false);
+
+// Nano and Muse: keep the normal semantic taps, learn where the cached path ends, and spread
+// some flexible history taps across a long uncached suffix. cached_tokens counts matching full
+// blocks in tokens, not the snapshot actually restored. The model still owns physical placement.
+[[nodiscard]] std::vector<PlannedTap> plan_paged_taps(std::uint32_t prompt_tokens, std::uint32_t base,
+                                                      std::uint32_t cached_tokens, std::span<const TapHint> hints,
+                                                      std::span<const TapExclusion> exclusions,
+                                                      const TapPlannerConfig& config);
+
+// The old frontier is gone. Try one ordinary snapshot at a later call end, sharing no
+// boundary designation with the refused tap. Do not displace another planned snapshot.
+void retry_paged_tap(std::vector<PlannedTap>& remaining, std::uint32_t end, std::uint32_t prompt_tokens,
+                     std::uint32_t step, bool successors, std::span<const TapExclusion> exclusions);
 
 } // namespace infernix::runtime::prefix_cache

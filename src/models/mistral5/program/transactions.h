@@ -287,7 +287,9 @@ struct PhysicalUsage {
     runtime::ContextResourceUsage occupied, capacity;
 };
 
-using CacheStats = runtime::paged_prefix::CacheStats;
+struct CacheStats : runtime::paged_prefix::CacheStats {
+    std::uint64_t taps_retried = 0;
+};
 
 struct RuntimeTypes {
     static constexpr runtime::ProgramFeatures kFeatures{
@@ -296,7 +298,7 @@ struct RuntimeTypes {
         .binding_cancellation = runtime::absent("not built: a cancelled request is released at the binding's poll"),
         .ablation_rebind      = runtime::absent("a cut rewinds the prompt in place"),
         .score_lookahead      = runtime::kBuilt,
-        .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
+        .tap_retries          = runtime::kBuilt,
         .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
         .queue_prefetch       = runtime::kBuilt,
     };

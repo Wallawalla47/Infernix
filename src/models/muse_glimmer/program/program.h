@@ -379,7 +379,7 @@ private:
 
     // ---- prefix cache --------------------------------------------------------------------------------
     [[nodiscard]] runtime::prefix_cache::MatchResult usable_prefixes(const RequestBasePlan&, const ResumeState*);
-    void plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target);
+    void plan_prefix(Lane& next, const SourceCandidate& source, std::uint32_t target);
     void restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate& source, bool resumed);
     // The lane's execution table: a physical page a logical one.
     [[nodiscard]] int* page_table(std::uint32_t slot);
@@ -423,6 +423,7 @@ private:
     std::unique_ptr<runtime::paged_prefix::PrefixCache> prefix_;
     std::unique_ptr<runtime::paged_prefix::HostPressure> pressure_; // resizes prefix_'s Host tier
     std::uint64_t next_capture_ = 0;
+    std::uint64_t taps_retried_ = 0;
     bool waiting_for_ssd_       = false;
     runtime::paged_prefix::CacheLedger ledger_; // withdrawals and the cache file
     runtime::prefix_cache::ToolHolds tool_holds_;
@@ -492,7 +493,7 @@ struct RuntimeTypes {
         .binding_cancellation = runtime::absent("not built: a cancelled request is released at the binding's poll"),
         .ablation_rebind      = runtime::kBuilt,
         .score_lookahead      = runtime::absent("not built"),
-        .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
+        .tap_retries          = runtime::kBuilt,
         .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
         .queue_prefetch       = runtime::kBuilt,
     };
