@@ -83,4 +83,30 @@ template <class Legal>
     return out;
 }
 
+// The snapshots of a prompt, each where a call ends: plan_paged_taps' plan as place_taps serves it. Calls are long, so the
+// history taps near the prompt's end often share one; the budget counts the snapshots that are left.
+template <class Legal>
+[[nodiscard]] std::vector<runtime::prefix_cache::PlannedTap>
+plan_prompt_taps(const runtime::prefix_cache::PagedPrompt& prompt, std::span<const runtime::prefix_cache::TapHint> hints,
+                 std::span<const runtime::prefix_cache::TapExclusion> exclusions, const runtime::prefix_cache::TapPlannerConfig& config,
+                 const runtime::prefix_cache::CacheCostModel& cost, std::uint32_t chunk, bool successors, Legal&& legal) {
+    namespace pc = runtime::prefix_cache;
+    const std::uint32_t from = std::max(prompt.base, prompt.computed);
+    const auto placed        = [&](std::span<const pc::PlannedTap> planned) {
+        std::vector<pc::PlannedTap> taps(planned.begin(), planned.end());
+        // A full-page snapshot at F would share an unwritten draft position F-1. Leave that last page private instead.
+        if (successors) {
+            for (auto& tap : taps) {
+                if (tap.position % pc::kBlockTokens == 0) { --tap.position; }
+            }
+        }
+        std::erase_if(taps, [&](const auto& tap) { return tap.position <= from || !legal(tap.position); });
+        const auto last = std::unique(taps.begin(), taps.end(), [](const auto& a, const auto& b) { return a.position == b.position; });
+        taps.erase(last, taps.end());
+        return place_taps(taps, from, prompt.tokens, chunk, successors, legal).taps;
+    };
+    return placed(pc::plan_paged_taps(prompt, hints, exclusions, config, cost,
+                                      [&](std::span<const pc::PlannedTap> planned) { return placed(planned).size(); }));
+}
+
 } // namespace infernix::models::mistral5

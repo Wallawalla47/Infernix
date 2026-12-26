@@ -68,6 +68,7 @@ struct SourceCandidate {
     std::uint32_t reused_tokens       = 0;
     PrefixReusePath reuse_path        = PrefixReusePath::Root;
     std::uint32_t cached_block_tokens = 0; // the prompt's prefix held as cached blocks, reusable or not
+    std::uint32_t branch_tokens       = 0; // the same where it ends well past the source and the Host store would take a snapshot there
     std::shared_ptr<const PrefixQuote> quote;
 };
 

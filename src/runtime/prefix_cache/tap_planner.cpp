@@ -46,6 +46,23 @@ constexpr std::uint32_t distance(std::uint32_t a, std::uint32_t b) noexcept {
     return a > b ? a - b : b - a;
 }
 
+// PagedPrompt::cached where a snapshot is worth the prompt call it ends early, else 0: the next prompt that leaves the path
+// there saves more than the call costs.
+std::uint32_t branch_frontier(const PagedPrompt& prompt, std::span<const TapExclusion> exclusions, const CacheCostModel& cost) {
+    const std::uint32_t from = std::max(prompt.base, prompt.computed), at = prompt.cached;
+    // A match of every block a request can resume behind (it computes its last token itself) is the same prompt again.
+    if (at <= from || at - from < kMinimumBranchTokens || at / kBlockTokens >= (prompt.tokens - 1U) / kBlockTokens ||
+        outside_exclusions(at, exclusions) != at) {
+        return 0;
+    }
+    // The calls it saves by their share of the tokens: the next prompt has another length, so where this one's calls end says
+    // nothing about it.
+    const double gain  = at - from;
+    const double saved = gain * (cost.token_seconds + cost.chunk_seconds / std::max(cost.chunk_tokens, 1U)) +
+                         gain * (from + gain / 2.0) * cost.attention_pair_seconds;
+    return saved > cost.call_seconds(std::min(at - from, prompt.tokens - at)) ? at : 0U;
+}
+
 } // namespace
 
 TapExclusion media_exclusion(std::uint32_t begin, std::uint32_t end) noexcept {
@@ -225,6 +242,89 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
                   return left.position < right.position;
               });
     return accepted;
+}
+
+std::vector<PlannedTap> plan_paged_taps(const PagedPrompt& prompt, std::span<const TapHint> hints,
+                                        std::span<const TapExclusion> exclusions, const TapPlannerConfig& config,
+                                        const CacheCostModel& cost,
+                                        const std::function<std::size_t(std::span<const PlannedTap>)>& taken) {
+    const std::uint32_t from = std::max(prompt.base, prompt.computed);
+    if (prompt.tokens <= from || config.max_new_taps == 0) { return {}; }
+    auto taps = plan_taps(prompt.tokens, prompt.base, hints, {}, exclusions, config);
+    std::erase_if(taps, [&](const PlannedTap& tap) { return tap.position <= from; });
+    const auto by_position = [](const PlannedTap& a, const PlannedTap& b) { return a.position < b.position; };
+    const auto insert      = [&](const PlannedTap& tap) { taps.insert(std::lower_bound(taps.begin(), taps.end(), tap, by_position), tap); };
+    const auto count        = [&] { return taken ? taken(taps) : taps.size(); };
+    const std::uint32_t gap = std::max(config.min_gap_tokens, kMinimumTapSeparation);
+
+    if (const std::uint32_t branch = branch_frontier(prompt, exclusions, cost)) {
+        // A Flexible tap just before it does not serve it: the models take that one at a call's end, past the branch.
+        const bool served = std::any_of(taps.begin(), taps.end(), [&](const PlannedTap& tap) {
+            return tap.placement == TapPlacement::Exact && tap.position <= branch && branch - tap.position < kMinimumTapSeparation;
+        });
+        if (!served) {
+            const std::uint32_t tail = outside_exclusions(prompt.tokens - 1U, exclusions);
+            const auto history       = [&](const PlannedTap& tap) { return tap.placement == TapPlacement::Flexible && tap.position != tail; };
+            std::erase_if(taps, [&](const PlannedTap& tap) { return history(tap) && distance(tap.position, branch) < gap; });
+            // Over the budget the history tap farthest from the prompt's end makes way, as in plan_taps; no other does.
+            while (count() >= config.max_new_taps) {
+                const auto farthest = std::find_if(taps.begin(), taps.end(), history);
+                if (farthest == taps.end()) { break; }
+                taps.erase(farthest);
+            }
+            if (count() < config.max_new_taps) {
+                insert({.position = branch, .placement = TapPlacement::Exact, .boundary = true});
+            }
+        }
+    }
+
+    // The ladder grows only with the logarithm of the prompt's length. What it leaves of the budget halves the widest gaps.
+    constexpr std::uint32_t kLongPrefill = 131072;
+    if (config.ladder_tokens == 0 || prompt.tokens - from < kLongPrefill) { return taps; }
+    while (count() < config.max_new_taps) {
+        std::uint32_t best = 0, best_clearance = 0, left = from;
+        const auto consider = [&](std::uint32_t right) {
+            if (right <= left || (right - left) / 2 < gap) { return; }
+            const std::uint32_t middle = left + (right - left) / 2;
+            // Inside a media item: either edge of it, past any item that overlaps it.
+            std::uint32_t after = middle;
+            for (bool moved = true; moved;) {
+                moved = false;
+                for (const TapExclusion& span : exclusions) {
+                    if (span.begin < after && after < span.end) {
+                        after = span.end;
+                        moved = true;
+                    }
+                }
+            }
+            for (const std::uint32_t at : {outside_exclusions(middle, exclusions), after}) {
+                if (at <= left || at >= right) { continue; }
+                const std::uint32_t clearance = std::min(at - left, right - at);
+                if (clearance >= gap && clearance > best_clearance) {
+                    best           = at;
+                    best_clearance = clearance;
+                }
+            }
+        };
+        for (const PlannedTap& tap : taps) {
+            consider(tap.position);
+            left = tap.position;
+        }
+        consider(prompt.tokens);
+        if (best == 0) { break; }
+        insert({.position = best, .placement = TapPlacement::Flexible});
+    }
+    return taps;
+}
+
+void retry_paged_tap(std::vector<PlannedTap>& remaining, std::uint32_t end, std::uint32_t prompt_tokens,
+                     std::uint32_t step, bool successors, std::span<const TapExclusion> exclusions) {
+    if (end >= prompt_tokens || step == 0 || step >= prompt_tokens - end) { return; }
+    auto at = end + step;
+    if (successors && at % kBlockTokens == 0) { --at; }
+    const auto stop = remaining.empty() ? prompt_tokens : remaining.front().position;
+    if (at <= end || at >= stop || stop - at < kMinimumTapSeparation || outside_exclusions(at, exclusions) != at) { return; }
+    remaining.insert(remaining.begin(), PlannedTap{.position = at, .placement = TapPlacement::Flexible, .retry = true});
 }
 
 } // namespace infernix::runtime::prefix_cache

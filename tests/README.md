@@ -904,7 +904,8 @@ the Engine conformance suite: the same scenarios on every model family through t
 route. `withdrawal` reports a row as non-finite (`runtime::testing::set_nonfinite_fault`) in a request's prefill, in its
 decode and beside another lane, requires the prefix cache and its file to hold what they held before, and checks the
 `cache_created_prompt_tokens` the retries report; `requests` checks concurrent requests, a cancellation inside the decode
-rounds and a thinking budget's forced tokens under penalties; `paused` and `paused_prompt` fail a request after a pause
+rounds and a thinking budget's forced tokens under penalties; `branch` requires a prompt that shares a long beginning with two others to
+start where the second parted from the first, with an uncached run's tokens (Nano and Muse Glimmer); `paused` and `paused_prompt` fail a request after a pause
 (in its decode, in its prompt) and a resume; `memory` sweeps device memory shortages over a request's work
 (Inkling 2, Nano and Muse Glimmer; the Qwen families' own tests run the same steps); `reply` requires a next turn that repeats
 a reply to resume at its end and to go on as the reply would have, on the default route, and where replies are kept on the

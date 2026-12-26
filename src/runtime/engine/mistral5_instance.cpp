@@ -45,12 +45,12 @@ bool prompt_path_applies(const EngineOptions& o, FastPath path) {
 }
 
 // The head screen is qualified for generation in the same one, with
-// one lane. Several lanes measured no gain, and there one sampled
-// row sends a greedy row's call to the full head. It also needs the
+// one lane or two. More lanes measured no gain, and with several one
+// row of another kind sends the round to the full head. It also needs the
 // artifact's stored screen (select_target_screen).
 bool target_screen_registered(const EngineOptions& o) {
     return prompt_paths_registered(o) && o.purpose == EnginePurpose::Generation && o.head_screens &&
-           o.max_concurrency == 1;
+           o.max_concurrency <= 2;
 }
 
 void select_target_screen(EngineOptions& o, const artifact::Reader& reader) {

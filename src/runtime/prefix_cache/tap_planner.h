@@ -1,6 +1,10 @@
 #pragma once
 
+#include "runtime/prefix_cache/cost.h"
+
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -75,6 +79,8 @@ struct PlannedTap {
     // marker of its cluster that is tapped in its place. A cluster that begins with an older boundary (the system
     // block's end before a short first turn) has none: other conversations resume there too.
     bool opener = false;
+    // The one replacement of a Flexible tap the Host store refused (retry_paged_tap); refused too, it gets none.
+    bool retry = false;
 
     [[nodiscard]] friend bool operator==(PlannedTap, PlannedTap) noexcept = default;
 };
@@ -110,5 +116,35 @@ struct TapPlannerConfig {
                                                 std::span<const std::uint32_t> existing_frontiers,
                                                 std::span<const TapExclusion> exclusions,
                                                 const TapPlannerConfig& config, bool opener_near_base = false);
+
+// A snapshot where a prompt leaves the cached blocks lies at least this far past what the prompt starts from.
+inline constexpr std::uint32_t kMinimumBranchTokens = 1024;
+
+// A prompt of a model whose cache block is one KV page and whose snapshot is one lane image (lane_cache.h).
+struct PagedPrompt {
+    std::uint32_t tokens   = 0;
+    std::uint32_t base     = 0; // the snapshot it starts from
+    std::uint32_t computed = 0; // a resumed request computes the prompt up to here again and takes no snapshot of it
+    std::uint32_t cached   = 0; // the prefix held as cached blocks, reusable or not (0: no snapshot wanted at its end)
+};
+
+// plan_taps' snapshots past `computed`, and within the same budget:
+// - an exact boundary where the prompt leaves the cached blocks, when the next prompt that leaves them there saves more than
+//   the prompt call it ends early costs (`cost`). When the budget is full the history tap farthest from the prompt's end
+//   makes way.
+// - with 131,072 tokens or more to compute and a history ladder, flexible taps that halve the widest gaps with the budget
+//   that is left. None of plan_taps' own makes way for them.
+// `taken`: how many snapshots the model takes for a plan, where it serves several flexible taps with one (none: each has its
+// own). The budget counts those, so the plan may hold more taps.
+[[nodiscard]] std::vector<PlannedTap> plan_paged_taps(const PagedPrompt& prompt, std::span<const TapHint> hints,
+                                                      std::span<const TapExclusion> exclusions, const TapPlannerConfig& config,
+                                                      const CacheCostModel& cost,
+                                                      const std::function<std::size_t(std::span<const PlannedTap>)>& taken = {});
+
+// After the Host store refused a Flexible tap at a call that ended at `end`: plans one replacement where the next call of
+// `step` tokens ends, unless another tap or the prompt's end lies within kMinimumTapSeparation behind it. `successors`: a
+// snapshot may not end a block.
+void retry_paged_tap(std::vector<PlannedTap>& remaining, std::uint32_t end, std::uint32_t prompt_tokens,
+                     std::uint32_t step, bool successors, std::span<const TapExclusion> exclusions);
 
 } // namespace infernix::runtime::prefix_cache

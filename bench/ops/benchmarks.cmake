@@ -63,6 +63,8 @@ infernix_add_op_bench(infernix_context_softmax_attention_bench
 infernix_add_op_bench(infernix_sliding_window_attention_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/sliding_window_attention_bench.cu")
 infernix_add_op_bench(infernix_qsa_attention_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/qsa_attention_bench.cu")
+infernix_add_op_bench(infernix_qsa_index_select_fp8_bench
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/qsa_index_select_fp8_bench.cu")
 infernix_add_op_bench(infernix_kv_cache_append_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/kv_cache_append_bench.cu")
 infernix_add_op_bench(infernix_prepare_masked_block_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/prepare_masked_block_bench.cu")

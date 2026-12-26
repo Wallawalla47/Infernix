@@ -1132,9 +1132,23 @@ Candidates, in priority order:
   the same pictures or clip resumes past them, and the Vision pass encodes no item that ends inside the reused
   prefix. (Flash-Next measured by Basalt before it: the same 30 s clip in a new chat 2.2 s against 0.37 s.)
 - At most `max_new_taps` (default 8 with a Host tier, 2 without) taps are kept per request.
+- **Mistral 5 Nano and Muse Glimmer plan two more kinds** within that budget (`plan_paged_taps`, GitHub #126):
+  - *The branch*: an exact boundary where the prompt leaves the cached blocks, at least 1,024 tokens past what it starts from
+    (Qwen4 plans one too, beyond its budget, but not yet for a prompt that starts from the root). It cuts a call, so on the model's cost figures the next prompt that parts there must save
+    more than that call costs, and the Host store must take a snapshot of its value, asked for on the matched path
+    (`offer_sources`). On Nano that is from about 8,200 tokens on in calls of 16,384 (INT8 KV) and 3,300 in calls of 4,096, on Muse always. Measured on Nano (2026-12-26, RTX 5090, `dense8`,
+    INT8 KV, medians of three): where prompts share 9,400, 12,500 and 21,000 tokens, the cut costs the second one 0.32, 0.46 and
+    0.42 s and saves the third 0.58, 0.70 and 1.30 s. In a full budget the history tap farthest from the prompt's end makes way.
+  - *The spread*: with 131,072 tokens or more to compute, flexible taps halve the widest gaps with the budget the ladder leaves.
+    None of the taps above makes way for one. The budget counts the snapshots a model takes: Nano serves the history taps of
+    one call with one (`plan_prompt_taps`), so its default of 8 leaves some for the gaps, and Muse's leaves none. Taking the ladder's places on
+    Muse was tried and not kept: on a prompt of 378,669 tokens an edit in its last tenth would compute 40,200 unchanged tokens
+    again in place of 9,200, though over edits anywhere 35,000 in place of 88,700. With 32 taps both are 6,800. On Nano, at the
+    default, edits in the last tenth stay at 16,300 and those anywhere go from 98,300 to 30,200, with 16 taps to 16,000.
+    (Means, computed from the plans and each model's calls, 2026-12-26.)
 
-Tap placement is a function of the prompt, so it is deterministic. Endpoint snapshots are exact
-(§7.7).
+Tap placement is a function of the prompt and, for the branch, of the blocks the cache holds; it changes no token of the
+reproducible route (the conformance suite's `branch` scenario). Endpoint snapshots are exact (§7.7).
 
 Exact taps are the only prefill splits of a cached lane. The chat template's rewrite execution
 frontiers (after each assistant header, after `<think>`, after the reasoning close) split Legacy
@@ -1223,7 +1237,8 @@ is retried at the next chunk boundary, deeper, as flexible taps may move (after 
 until one is taken or the prompt ends; an exact tap is not, since its value is its position. Staying
 planned keeps it a read YE-01 projects the DFlash2 ring for, so the ring is whole at the retry (a
 separate retry flag would have found it incomplete past the window). A retry counts no second skip;
-one taken is counted in `taps_retried`.
+one taken is counted in `taps_retried`. Mistral 5 Nano and Muse Glimmer plan one replacement, where the next call ends
+(`retry_paged_tap`); refused too, it counts as a second skip and gets none.
 
 ### 7.5 Recomputed region
 

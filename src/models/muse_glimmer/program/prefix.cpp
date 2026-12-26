@@ -195,7 +195,8 @@ bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) {
 
 bool Program::make_room(std::uint32_t pages) { return paged::make_room(prefix_.get(), *pool_, pages); }
 
-void Program::plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target) {
+void Program::plan_prefix(Lane& next, const SourceCandidate& source, std::uint32_t target) {
+    const auto reused = source.reused_tokens;
     next.prefix = {};
     const bool prompt_left = target < next.prompt;
     if (!prefix_ || !ledger_.usable() || !next.source->reusable || !next.options.allow_prefix_reuse || (!prompt_left && !plan_.spec.replies)) { return; }
@@ -203,14 +204,18 @@ void Program::plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target
     p.identity    = next.source;
     p.path.reserve(next.prompt / pc::kBlockTokens);
     if (!prompt_left) { return; } // a resume takes snapshots only of what its prompt still has to compute, and of its reply
-    p.taps = pc::plan_taps(next.prompt, reused, next.source->tap_hints, {}, next.source->media_exclusions, prefix_->taps());
-    std::erase_if(p.taps, [&](const pc::PlannedTap& tap) { return tap.position <= target; });
+    p.taps = pc::plan_paged_taps({.tokens = next.prompt, .base = reused, .computed = target, .cached = source.branch_tokens},
+                                 next.source->tap_hints, next.source->media_exclusions, prefix_->taps(), prefix_->index().config().cost);
     // Cutting the prompt for a snapshot takes a call more: only for one the Host store has room for or values above what it holds.
     std::uint32_t last = reused;
     std::erase_if(p.taps, [&](const pc::PlannedTap& tap) {
         const bool cuts = tap.placement == pc::TapPlacement::Exact && tap.position + capture_reach() < next.prompt;
         const bool tail = tap.position % pc::kBlockTokens != 0;
-        if (cuts && !prefix_->index().has_host_image_room(tail, prefix_->index().estimate_priority(last, tap.position, tail, {}))) { return true; }
+        // offer_sources asked for the branch, on its path.
+        if (cuts && tap.position != source.branch_tokens &&
+            !prefix_->index().has_host_image_room(tail, prefix_->index().estimate_priority(last, tap.position, tail, {}))) {
+            return true;
+        }
         last = std::max(last, tap.position);
         return false;
     });
@@ -261,15 +266,23 @@ void Program::publish_prefix(Lane& l, std::uint32_t slot) {
     while (!p.taps.empty() && p.taps.front().position <= end) {
         const pc::PlannedTap tap = p.taps.front();
         p.taps.erase(p.taps.begin());
+        // Taken at the call's end it would leave no room for a later one the call also passed, such as the opener.
+        if (tap.placement == pc::TapPlacement::Flexible && !p.taps.empty() && p.taps.front().position <= end) { continue; }
         const std::uint32_t at = std::min(tap.position + capture_reach() >= end ? tap.position : end, l.prompt - 1);
         if (at <= p.deepest() || !p.identity->can_restore(at) ||
             (l.gate.cut() && at < pc::kBlockTokens)) { // keyed by its tokens alone
             continue;
         }
         const auto kind = tap.boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap;
-        (void)paged::capture_lane(*prefix_, p,
-                                  {.id = ++next_capture_, .lane = slot, .frontier = at, .kind = kind, .background = l.options.background},
-                                  l.tokens, l.pages, device_.stream);
+        const bool saved = paged::capture_lane(*prefix_, p,
+                                               {.id = ++next_capture_, .lane = slot, .frontier = at, .kind = kind,
+                                                .background = l.options.background},
+                                               l.tokens, l.pages, device_.stream);
+        if (saved) {
+            taps_retried_ += tap.retry ? 1U : 0U;
+        } else if (tap.placement == pc::TapPlacement::Flexible && !tap.retry) {
+            pc::retry_paged_tap(p.taps, end, l.prompt, plan_.spec.chunk, false, p.identity->media_exclusions);
+        }
     }
 }
 
@@ -321,7 +334,7 @@ void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexce
 
 CacheStats Program::hybrid_stats() const noexcept {
     if (!prefix_) { return {}; }
-    CacheStats out      = paged::cache_stats(*prefix_);
+    CacheStats out{paged::cache_stats(*prefix_), taps_retried_};
     out.tool_call_holds = tool_holds_.placed();
     return out;
 }

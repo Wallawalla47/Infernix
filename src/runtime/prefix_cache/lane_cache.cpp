@@ -73,6 +73,13 @@ std::vector<SourceCandidate> offer_sources(PrefixCache& cache, pc::MatchResult m
                                            std::uint32_t prompt_tokens, bool& waiting) {
     SourceCandidate root;
     root.cached_block_tokens = static_cast<std::uint32_t>(match.path.size()) * pc::kBlockTokens;
+    // Valued on the whole matched path: the blocks other conversations keep are not charged to it.
+    const auto branch = [&](std::uint32_t from) -> std::uint32_t {
+        const std::uint32_t at = root.cached_block_tokens;
+        if (at < from + pc::kMinimumBranchTokens) { return 0; }
+        return cache.index().has_host_image_room(true, cache.index().estimate_priority(from, at, true, match.path)) ? at : 0U;
+    };
+    root.branch_tokens = branch(0);
     if (!chosen) { return {root}; }
     if (match.candidates[*chosen].ssd_bytes != 0) {
         const pc::SsdTier::Promotion promotion = cache.promote(match.candidates[*chosen].snapshot);
@@ -95,6 +102,7 @@ std::vector<SourceCandidate> offer_sources(PrefixCache& cache, pc::MatchResult m
     SourceCandidate cached{.reused_tokens       = c.frontier,
                            .reuse_path          = PrefixReusePath::HybridSnapshot,
                            .cached_block_tokens = root.cached_block_tokens,
+                           .branch_tokens       = branch(c.frontier),
                            .quote               = std::move(quote)};
     return {std::move(cached), std::move(root)};
 }

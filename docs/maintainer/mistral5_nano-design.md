@@ -272,6 +272,9 @@ norm. The coefficients are folded at load.
 - **Selection.** The visible keys are cut into shards of 8,192. Each shard keeps its best 2,048 by score, then lower id, and the winners
   are merged. A key its shard drops already has 2,048 better ones, so the result is the exact top 2,048. Wide prompts score several
   queries in one launch. With at most 2,048 visible keys no scoring is needed.
+- **Calls of up to 16 columns** score 512 keys a block into device memory first and select the shards from there. One block a shard left most
+  of the GPU idle, and each pair of keys waited for its own loads. Every warp now has eight pairs on their way. The scores, and so the
+  keys, are the same (section 16.8).
 
 ### 9.6 Sparse MQA attention
 
@@ -322,9 +325,12 @@ do not depend on where its experts are or on the draft beside it. Longer calls s
 - The checkpoint-scaled matrices run as Q8, as MXFP8 with the stored scales (`--reference`, `--a8-activations`) or as BF16. The default
   inputs are BF16.
 - The shared and dense feed-forwards apply the clamped square to the FP32 sum.
-- The head gives FP32 logits. In decode and verification rounds of one lane its 2-bit screen finds the candidates and the full head scores
-  them (`screened-lm-head`). A sampled request with min-p takes the screen too: the kernel scores every row inside the bound of what could
-  be drawn, and the whole head for a column with more than 256 such rows.
+- The head gives FP32 logits. In decode and verification rounds of an Engine with one or two lanes its 2-bit screen finds the candidates and the
+  full head scores them (`screened-lm-head`). What a draw needs decides how many: with min-p alone every row inside the bound of what could
+  be drawn, and the whole head for a column with more than 256 such rows; with top-k, of whose tokens the sampler takes 20 at most, the
+  128 best rows. Penalties, and top-p without top-k, read the whole head.
+- Under a grammar the screen sees only the tokens the grammar allows, so the masks are made before the head runs. A column with fewer rows than
+  its draw needs, though the grammar allows more, draws again from the whole head.
 - The proposal head has a screen of its own for drafts.
 
 ### 9.10 Vision tower
@@ -685,6 +691,32 @@ top choices that differ (limit +0.15 points), clipped KL (+2 %) and the KL witho
 
 `mixed8` misses two limits on the first eight texts. The second eight were added for that reason, for every set. It keeps the limits on them and on
 all sixteen, but its clipped KL is probably a little worse (95 % interval +0.3 to +3.6 %).
+
+### 16.8 Replies behind long prompts (26 December)
+
+Until then every decode figure had been measured with short prompts. Behind more than 2,048 tokens a round took 2 ms longer, because the sparse
+attention then scores every key (section 9.5): 1.65 of the 2.1 ms a node trace showed were `score_shards`, in the eight sparse blocks and
+the draft block. Milliseconds a round by prompt length, one lane, replies of 400 tokens, release
+windows-2026.12.25 (two replies a cell) and this change with the screen below (four):
+
+| Prompt tokens | 314 | 1,508 | 2,603 | 6,321 | 20,093 | 62,296 |
+|---|---:|---:|---:|---:|---:|---:|
+| Before | 5.6 | 5.3 | 6.4 | 7.3 | 7.7 | 7.7 |
+| After | 5.0 | 4.9 | 5.2 | 5.2 | 5.1 | 5.3 |
+
+The selection alone, four columns in a graph for 160,000 tokens, cold L2: 79 → 19 µs behind 2,560 tokens, 236 → 33 behind 20,000 and 246 → 68
+behind 160,000, with the same ids in all 15 cases.
+
+With the head's screen on two lanes, under tool constraints and with top-k: agent conversations of 19,000 to 67,000 tokens, two lanes, `dense8`,
+36 replies of up to 250 tokens (four kinds of sampling with tool constraints, two of them also without), main before the change and after it in both orders:
+
+| | Before | The selection | And the screen |
+|---|---:|---:|---:|
+| One request decoding | 8.01 ms a round, 270 tok/s | 5.98, 359 | 5.62, 381 |
+| Two requests decoding | 8.24 ms a round | 6.41 | 6.07 |
+
+Every reply had the same tokens in all three builds and both passes. A round was 27.6 to 31.4 % faster by reply. The screen takes 67 of 7,672
+expert frames with two lanes. First tokens of fresh prompts of 9,000 to 67,000 tokens were between 1.6 % sooner and 0.6 % later (one pass).
 
 ## 17. Tried and left out
 

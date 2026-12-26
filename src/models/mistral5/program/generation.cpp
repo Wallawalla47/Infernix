@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
@@ -311,7 +312,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
 // constraints. Never feed estimates into a sampled distribution,
 // a forced-history observation or a masked/penalized argmax.
 void Program::decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks,
-                          int batch, const Tensor& selectors) {
+                          int batch, const Tensor& selectors, const Tensor* allowed) {
     const int n = batch * width;
     const auto stream = device_.stream;
     const auto hidden = plan_.hidden.bind(backing_).slice(1, 0, n);
@@ -321,23 +322,16 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
     const bool gated = gated_round(rows), adapted = model_.call_lora(gated).head.present();
     const auto lanes = head_lanes(selectors, width);
     bool eligible = n <= ops::kScreenedHeadMaxColumns;
-    bool banned = false;
-    bool sampled = !adapted && plan_.support.region.bytes && n <= kSupportColumns && !plan_.sampled_drafts;
-    float margin = 0;
-    for (std::size_t i = 0; (eligible || sampled) && i < rows.size(); ++i) {
+    bool banned = false, grammar = false;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
         const auto& request = lane(rows[i]).options;
         const auto& s = request.sampling;
-        const bool held  = masks && masks->reasoning_ban(i).active();
-        const bool plain = !s.presence_penalty && !s.frequency_penalty && request.constraint.empty() &&
-                           !(masks && masks->constrained(i));
-        banned |= held;
-        eligible &= plain && s.temperature == 0;
-        sampled &= plain && s.temperature > 0 && !s.top_k && s.top_p >= 1 && s.min_p > 0;
-        // The rows min_p keeps lie within T log(1 / min_p) of the best logit. The rest is for the screen's error.
-        const float wanted = sampled ? s.temperature * std::log(1 / s.min_p) + 3.0F : 0.0F;
-        sampled &= wanted <= 12.0F && (!i || wanted == margin);
-        margin = wanted;
+        const bool constrained = masks && masks->constrained(i);
+        banned |= masks && masks->reasoning_ban(i).active();
+        grammar |= constrained;
+        eligible &= !s.presence_penalty && !s.frequency_penalty && request.constraint.empty() && !constrained && s.temperature == 0;
     }
+    const auto sampled = grammar && !allowed ? std::nullopt : round_draw(rows, n, masks);
     eligible &= !(adapted && banned);
     // The draw takes a banned token out itself, but the screen's rows reach only so far below it (banned_lead).
     const auto read_leads = [&] {
@@ -353,10 +347,12 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
         const bool rows_bf16 = head.qtype == QType::BF16;
         const Tensor matrix = rows_bf16 ? Tensor(const_cast<void*>(head.qdata), DType::BF16, {head.k, head.n}) : Tensor{};
         ops::screened_head_support(hidden, matrix, rows_bf16 ? Weight{} : head, *model_.target_screen, head.n,
-                                   {margin, kSupportRows}, logits, counts, work, stream);
+                                   {sampled->margin, sampled->rescored}, logits, counts, work, stream, sampled->ranks, allowed);
         if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
         support_ = n;
-        read_leads();
+        need_ = sampled->need;
+        // A top_k draw keeps rows enough beside the withheld ones.
+        if (sampled->ranks == 1) { read_leads(); }
         return;
     }
     if (!eligible) {
@@ -379,6 +375,35 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
     }
     if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
     read_leads();
+}
+
+std::optional<ScreenedDraw> Program::round_draw(std::span<const SequenceHandle> rows, int n, const runtime::TokenMaskProvider* masks) {
+    if (!model_.target_screen || !plan_.support.region.bytes || n > kSupportColumns || plan_.sampled_drafts ||
+        model_.call_lora(gated_round(rows)).head.present()) {
+        return {};
+    }
+    std::optional<ScreenedDraw> all;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto& request = lane(rows[i]).options;
+        const auto own = request.constraint.empty() ? screened_draw(request.sampling, masks && masks->constrained(i)) : std::nullopt;
+        if (!own || (i && *own != *all)) { return {}; }
+        all = own;
+    }
+    return all;
+}
+
+bool Program::grammar_screen(std::span<const SequenceHandle> rows, int n, const runtime::TokenMaskProvider* masks) {
+    bool grammar = false;
+    for (std::size_t i = 0; masks && i < rows.size(); ++i) { grammar |= masks->constrained(i); }
+    return grammar && round_draw(rows, n, masks);
+}
+
+int Program::allowed_tokens(int c, bool constrained) const noexcept {
+    const int vocab = model_.head.n, stride = (vocab + 31) / 32;
+    if (!constrained) { return vocab; }
+    int count = 0;
+    for (const auto word : std::span(masks_).subspan(static_cast<std::size_t>(c) * stride, stride)) { count += std::popcount(word); }
+    return count;
 }
 
 bool Program::gated_round(std::span<const SequenceHandle> rows) {
@@ -595,7 +620,10 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         }
     }
     support_ = leads_ = 0;
-    if (decode && head && model_.target_screen) { decode_head(rows, width, masks, batch, sparse.batch.table_rows); }
+    // A grammar advances over the round's drafts, so a verification's masks come first where the screen reads them (chain.cpp).
+    if (decode && head && model_.target_screen && !(verify && grammar_screen(rows, n, masks))) {
+        decode_head(rows, width, masks, batch, sparse.batch.table_rows);
+    }
     if (plan_.drafts && !verify && !segments.empty()) {
         for (const auto& part : segments) {
             record_history(rows[0], part.first, part.columns, false,
@@ -784,7 +812,7 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
                                             {drawn + 3 * n, leads_ ? plan_.leads.bind(backing_).data : nullptr,
                                              leads_ * sizeof(int)}}};
     read_results(told);
-    bool cut = support_ && std::any_of(drawn + 2 * n, drawn + 3 * n, [](int kept) { return kept >= kSupportRows; });
+    bool cut = support_ && std::any_of(drawn + 2 * n, drawn + 3 * n, [&](int kept) { return screened_short(kept, need_, vocab); });
     for (int i = 0; i < leads_; ++i) { cut |= banned_lead(provider->reasoning_ban(i), {drawn + 3 * n + i, 1}, {drawn + i, 1}); }
     if (cut) {
         // A support may have been cut: the round draws again from the whole head.

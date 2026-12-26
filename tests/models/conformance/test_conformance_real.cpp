@@ -12,6 +12,7 @@
 //
 // In every scenario a Program foresees each prefill unit that completes a prompt (Program::prefill_may_complete).
 
+#include "models/conformance/branch.h"
 #include "models/conformance/family_record.h"
 #include "models/conformance/memory.h"
 #include "models/conformance/paused.h"
@@ -41,7 +42,7 @@ struct Scenario {
     std::string_view name;
     int (*run)(const FamilyRecord&, const char* artifact);
 };
-constexpr Scenario kScenarios[] = {{"withdrawal", withdrawal}, {"requests", requests}, {"paused", paused}, {"paused_prompt", paused_prompt},
+constexpr Scenario kScenarios[] = {{"withdrawal", withdrawal}, {"requests", requests}, {"branch", branch}, {"paused", paused}, {"paused_prompt", paused_prompt},
                                    {"memory", memory},         {"reply", reply},       {"next_turn", next_turn},
                                    {"tool_hold", tool_hold},   {"waiting", waiting},   {"paused_counts", paused_counts},
                                    {"turn_start", turn_start}, {"turn_start_pass", turn_start_pass}, {"turn_start_paused", turn_start_paused},

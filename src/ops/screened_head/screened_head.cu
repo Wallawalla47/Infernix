@@ -124,6 +124,8 @@ struct ScreenParams {
     float2* partials;           // [T][grid]: (max, sum of exp(score - max)) (the top form)
     const std::int32_t* draw = nullptr; // ScreenedHeadDraw::word (the logits form)
     const float* terms = nullptr;       // [logit_rows, T]: added to every score (the Terms instances)
+    const std::uint32_t* allowed = nullptr; // [allowed_words, T]: the rows that exist (the Terms instances without logits)
+    std::int32_t allowed_words   = 0;
 };
 
 // The column's quantized int8 copy in the MMA's K order. Inside each 16-weight word of a code row,
@@ -245,7 +247,13 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
 #pragma unroll
             for (int nt = 0; nt < Tiles; ++nt) {
                 const int e = tid + nt * kScreenThreads, column = e % C, row = (first + k * stride) * kItemRows + e / C;
-                term[nt]    = column < p.columns && row < p.logit_rows ? __ldcg(p.terms + static_cast<std::size_t>(column) * p.logit_rows + row) : 0.0f;
+                if constexpr (Logits) {
+                    term[nt] = column < p.columns && row < p.logit_rows ? __ldcg(p.terms + static_cast<std::size_t>(column) * p.logit_rows + row) : 0.0f;
+                } else {
+                    const bool exists = column < p.columns && row < p.valid_rows &&
+                                        (__ldcg(p.allowed + static_cast<std::size_t>(column) * p.allowed_words + row / 32) >> (row % 32) & 1U) != 0;
+                    term[nt] = exists ? 0.0f : negative_infinity();
+                }
             }
         }
         const std::uint8_t* stage = stages + (k % kStages) * kStageBytes;
@@ -305,8 +313,11 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
             const int e = tid + nt * kScreenThreads, column = e % C, row = row0 + e / C;
             float v = ((partial[e] + partial[kItemRows * C + e]) + partial[2 * kItemRows * C + e]) +
                       partial[3 * kItemRows * C + e];
-            if constexpr (Terms) { v = __fadd_rn(v, term[nt]); }
+            if constexpr (Terms && Logits) { v = __fadd_rn(v, term[nt]); }
             if (column >= p.columns) { continue; }
+            if constexpr (Terms && !Logits) {
+                if (term[nt] != 0.0f) { continue; }
+            }
             if constexpr (Logits) {
                 if (row < p.logit_rows) { p.logits[static_cast<std::size_t>(column) * p.logit_rows + row] = drawing ? negative_infinity() : v; }
             }
@@ -1045,8 +1056,10 @@ namespace {
 // screened_head_logits, or with `support` (its counts) screened_head_support.
 void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                      std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits, const Tensor* support,
-                     WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw = nullptr, const Tensor* terms = nullptr) {
+                     WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw = nullptr, const Tensor* terms = nullptr,
+                     std::int32_t ranks = 1, const Tensor* allowed = nullptr) {
     validate_policy(policy);
+    require(ranks >= 1 && ranks <= policy.rescored, "ranks must be in [1, policy.rescored]");
     const std::int32_t cap = draw != nullptr ? draw->policy.rescored : policy.rescored;
     if (draw != nullptr) {
         validate_policy(draw->policy);
@@ -1086,6 +1099,10 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
     require(terms == nullptr || (terms->data != nullptr && terms->dtype == DType::FP32 && terms->is_contiguous() && terms->ne[0] == R && terms->ne[1] == T &&
                                  terms->numel() == static_cast<std::int64_t>(R) * T && support == nullptr),
             "an adapter's terms must be contiguous FP32 [R, T] beside logits");
+    require(allowed == nullptr || (support != nullptr && hidden == Width3072::kHidden && allowed->data != nullptr && allowed->dtype == DType::I32 &&
+                                   allowed->is_contiguous() && allowed->ne[0] >= (R + 31) / 32 && allowed->ne[1] == T &&
+                                   allowed->numel() == static_cast<std::int64_t>(allowed->ne[0]) * T),
+            "the allowed rows must be contiguous I32 [at least R / 32, T] beside a support at 3,072");
     auto scope            = workspace.scope();
     const Scratch scratch = allocate_scratch(workspace, T, cap);
     const int grid        = screen_grid(items_rows / kItemRows);
@@ -1097,7 +1114,13 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
         // Before the screen, which waits for it: the rescore's stores come after both.
         nothing_kernel<<<512, 256, 0, stream>>>(static_cast<float*>(logits.data), logits.numel());
         CUDA_CHECK(cudaGetLastError());
-        with_width(hidden, [&](auto width) { run_screen<decltype(width), false, false>(params, grid, stream); });
+        if (allowed != nullptr) {
+            params.allowed       = static_cast<const std::uint32_t*>(allowed->data);
+            params.allowed_words = allowed->ne[0];
+            run_screen<Width3072, false, false, true>(params, grid, stream);
+        } else {
+            with_width(hidden, [&](auto width) { run_screen<decltype(width), false, false>(params, grid, stream); });
+        }
     } else {
         params.logits = static_cast<float*>(logits.data);
         params.terms  = terms != nullptr ? static_cast<const float*>(terms->data) : nullptr;
@@ -1115,7 +1138,7 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
                           .cap     = cap,
                           .entries = static_cast<std::int32_t*>(scratch.entries.data),
                           .counts  = static_cast<std::int32_t*>(support ? support->data : scratch.counts.data),
-                          .ranks   = 1,
+                          .ranks   = ranks,
                           .draw    = params.draw,
                           .own_cap = policy.rescored,
                           .draw_margin = draw != nullptr ? draw->policy.margin : 0.0F,
@@ -1184,8 +1207,8 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
 
 void screened_head_support(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                            std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits, Tensor& counts,
-                           WorkspaceArena& workspace, cudaStream_t stream) {
-    rescored_logits(x, bf16_head, head, screen, valid_rows, policy, logits, &counts, workspace, stream);
+                           WorkspaceArena& workspace, cudaStream_t stream, std::int32_t ranks, const Tensor* allowed) {
+    rescored_logits(x, bf16_head, head, screen, valid_rows, policy, logits, &counts, workspace, stream, nullptr, nullptr, ranks, allowed);
 }
 
 void screened_head_rows(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,

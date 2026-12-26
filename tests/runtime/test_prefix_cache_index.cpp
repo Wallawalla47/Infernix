@@ -3127,6 +3127,142 @@ void test_block_writes_keep_resume_state() {
     index.check_invariants();
 }
 
+// A prompt call with a large fixed cost (Nano's offloaded experts), and one with almost none (Muse).
+constexpr CacheCostModel kDearCalls{.chunk_seconds = 0.75, .chunk_tokens = 16384, .token_seconds = 4.6e-5, .call_route_fraction = 10.0 / 512};
+constexpr CacheCostModel kCheapCalls{.chunk_seconds = 5.0e-3, .token_seconds = 1.0 / 16'700, .attention_pair_seconds = 1.0e-9};
+
+bool has_branch(const std::vector<PlannedTap>& taps, std::uint32_t at) {
+    return std::any_of(taps.begin(), taps.end(), [&](const PlannedTap& tap) {
+        return tap.position == at && tap.boundary && tap.placement == TapPlacement::Exact;
+    });
+}
+
+// What the budget leaves after plan_taps, spread over a long prompt (plan_paged_taps).
+void test_paged_history() {
+    constexpr std::uint32_t n = 379000;
+    const std::array hints{TapHint{146, TapHintKind::Structural}, TapHint{n - 7, TapHintKind::Automatic}};
+    // The default budget is spent by plan_taps: a late edit finds the ladder's snapshots as before.
+    require(plan_paged_taps({.tokens = n}, hints, {}, {}, kCheapCalls) == plan_taps(n, 0, hints, {}, {}, {}),
+            "the spread took a snapshot from plan_taps");
+    for (const std::uint32_t budget : {16U, 32U, 64U}) {
+        const TapPlannerConfig config{budget, 2688, 1024};
+        const auto plan = plan_paged_taps({.tokens = n}, hints, {}, config, kCheapCalls);
+        require(plan.size() == budget, "a long prompt left some of its budget");
+        for (const PlannedTap& tap : plan_taps(n, 0, hints, {}, {}, config)) {
+            require(std::find(plan.begin(), plan.end(), tap) != plan.end(), "the spread moved a tap of plan_taps");
+        }
+        std::uint32_t before = 0, widest = 0;
+        for (const PlannedTap& tap : plan) {
+            require(tap.position > before && tap.position < n, "taps out of order");
+            require(tap.placement == TapPlacement::Exact || tap.position - before >= config.min_gap_tokens, "a tap closer than the minimum gap");
+            widest = std::max(widest, tap.position - before);
+            before = tap.position;
+        }
+        // Halving leaves no gap wider than twice an even share.
+        require(widest <= 2 * n / (budget - 8), "a wide gap was left while budget remained");
+    }
+    // Neither a shorter prompt, a prompt without a ladder nor a wide minimum gap is filled up.
+    const TapPlannerConfig dense{64, 2688, 1024};
+    require(plan_paged_taps({.tokens = 131071}, {}, {}, dense, kCheapCalls) == plan_taps(131071, 0, {}, {}, {}, dense), "a shorter prompt was filled");
+    require(plan_paged_taps({.tokens = n}, hints, {}, {64, 0, 1024}, kCheapCalls) == plan_taps(n, 0, hints, {}, {}, {64, 0, 1024}),
+            "a prompt without a ladder was filled");
+    require(plan_paged_taps({.tokens = n}, hints, {}, {64, 2688, 50000}, kCheapCalls).size() < 12, "the minimum gap was ignored");
+    require(plan_paged_taps({.tokens = n, .cached = 32768}, hints, {}, {.max_new_taps = 0}, kCheapCalls).empty(), "a budget of none");
+    // Overlapping media items: no tap inside, one at an edge where the middle of a gap falls into them.
+    const std::array media{TapExclusion{50000, 175000}, TapExclusion{140000, 225000}};
+    const auto around = plan_paged_taps({.tokens = n, .base = 12000, .cached = 32768}, hints, media, dense, kCheapCalls);
+    require(around.size() <= 64 && has_branch(around, 32768), "a prompt with media lost its branch or passed its budget");
+    for (const PlannedTap& tap : around) {
+        require(tap.position > 12000 && (tap.position <= 50000 || tap.position >= 225000), "a tap inside a media item");
+    }
+    // A resumed request takes no snapshot of what it computes again (the ladder's at 4,960), but keeps an opener just past it.
+    const std::array opener{TapHint{9050, TapHintKind::GenerationOpener}};
+    require(plan_paged_taps({.tokens = 9056, .base = 1000}, opener, {}, {}, kCheapCalls).size() == 2, "a history tap and the opener");
+    const auto resumed = plan_paged_taps({.tokens = 9056, .base = 1000, .computed = 9040}, opener, {}, {}, kCheapCalls);
+    require(resumed.size() == 1 && resumed.front().position == 9050, "a resumed request's opener");
+    require(plan_paged_taps({.tokens = 9056, .base = 1000, .computed = 9056}, opener, {}, {}, kCheapCalls).empty(), "a prompt already computed");
+}
+
+// The snapshot where a prompt leaves the cached blocks.
+void test_paged_branch() {
+    const auto plan = [](const PagedPrompt& prompt, const CacheCostModel& cost, std::span<const TapHint> hints = {},
+                         std::span<const TapExclusion> media = {}, const TapPlannerConfig& config = {}) {
+        return plan_paged_taps(prompt, hints, media, config, cost);
+    };
+    require(has_branch(plan({.tokens = 8192, .cached = 1024}, kCheapCalls), 1024), "no branch at the least gain");
+    require(!has_branch(plan({.tokens = 8192, .cached = 960}, kCheapCalls), 960), "a branch for too little");
+    require(!has_branch(plan({.tokens = 8192, .base = 4096, .cached = 4096}, kCheapCalls), 4096), "a branch at the source");
+    require(!has_branch(plan({.tokens = 8192, .base = 1024, .computed = 4000, .cached = 4096}, kCheapCalls), 4096),
+            "a branch just past what a resumed request computes again");
+    require(!has_branch(plan({.tokens = 8192, .cached = 8128}, kCheapCalls), 8128), "the same prompt again is no branch");
+    const std::array media{TapExclusion{3000, 5000}};
+    require(!has_branch(plan({.tokens = 8192, .cached = 4096}, kCheapCalls, {}, media), 4096), "a branch inside a media item");
+    // Where a call costs as much as 8,000 tokens with their share of the calls, a branch must save as much, whatever the length.
+    for (const std::uint32_t tokens : {15000U, 17000U, 33000U, 40000U}) { // 17,000 and 33,000: a call less behind the branch
+        require(!has_branch(plan({.tokens = tokens, .cached = 6016}, kDearCalls), 6016), "a call cut for less than it costs");
+        require(has_branch(plan({.tokens = tokens, .cached = 9024}, kDearCalls), 9024), "a branch worth its call, whatever the length");
+    }
+    require(has_branch(plan({.tokens = 391126, .base = 131071, .cached = 156352}, kDearCalls), 156352), "a branch worth its call");
+    // A tap a later prompt resumes from anyway serves the branch just behind it. A flexible one does not: it moves past it.
+    const std::array marker{TapHint{4090, TapHintKind::Explicit}};
+    require(!has_branch(plan({.tokens = 8192, .cached = 4096}, kCheapCalls, marker), 4096), "two exact taps six tokens apart");
+    const auto beside = plan({.tokens = 8200, .cached = 4160}, kCheapCalls); // the ladder's lies at 4,104
+    require(has_branch(beside, 4160) && std::none_of(beside.begin(), beside.end(), [](const PlannedTap& tap) { return tap.position == 4104; }),
+            "a flexible tap beside the branch");
+    // A full budget: the farthest history tap makes way, nothing else, and with no history tap the branch does not come.
+    constexpr std::uint32_t n = 379000;
+    const std::array hints{TapHint{146, TapHintKind::Structural}, TapHint{n - 7, TapHintKind::Automatic}};
+    const auto normal = plan_taps(n, 0, hints, {}, {}, {});
+    const auto full   = plan({.tokens = n, .cached = 64000}, kCheapCalls, hints);
+    require(normal.size() == 8 && full.size() == 8 && has_branch(full, 64000) &&
+                std::equal(normal.begin() + 2, normal.end(), full.begin() + 2),
+            "a branch took more than the farthest history tap");
+    const TapPlannerConfig one{.max_new_taps = 1};
+    require(plan({.tokens = n, .cached = 64000}, kCheapCalls, hints, {}, one) == plan_taps(n, 0, hints, {}, {}, one), "a branch displaced a semantic tap");
+
+    // The second request shares blocks but no deep snapshot. The one it leaves at its branch serves a third with another
+    // suffix, never one that differs before the branch.
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(), backend);
+    auto tokens     = make_tokens(8192, 41);
+    const auto path = insert_sequence(index, backend, tokens);
+    publish_at(index, backend, path, tokens, 146, SnapshotKind::Boundary);
+    const auto match = [&] { return index.match(tokens, block_lookup_hashes(tokens, {}), {}, 8192); };
+    ++tokens[3081];
+    const auto before = match();
+    const auto blocks = static_cast<std::uint32_t>(before.path.size()) * kBlockTokens;
+    require(blocks == 3072 && !before.candidates.empty() && before.candidates.front().frontier == 146, "unexpected cold branch");
+    require(has_branch(plan({.tokens = 8192, .base = 146, .cached = blocks}, kCheapCalls), blocks), "no branch where the prompts part");
+    publish_at(index, backend, path, tokens, blocks, SnapshotKind::Boundary);
+    ++tokens[3081];
+    const auto after  = match();
+    const auto choice = index.choose(after, 8192).candidate;
+    require(choice && after.candidates[*choice].frontier == blocks, "the next suffix missed the branch");
+    ++tokens[3071];
+    const auto earlier = match();
+    require(!earlier.candidates.empty() && earlier.candidates.front().frontier == 146, "reused a branch after an earlier edit");
+    index.release_path(path);
+    index.check_invariants();
+}
+
+void test_paged_retry() {
+    constexpr std::uint32_t n = 379000;
+    std::vector<PlannedTap> pending;
+    retry_paged_tap(pending, 8192, n, 16384, true, {});
+    require(pending.size() == 1 && pending.front().retry && !pending.front().boundary && pending.front().position == 24575,
+            "a retry where a snapshot may not end a block");
+    retry_paged_tap(pending, 8192, n, 16384, true, {});
+    require(pending.size() == 1, "a second retry at the same place");
+    pending.assign(1, PlannedTap{.position = 24600});
+    retry_paged_tap(pending, 8192, n, 16384, false, {});
+    require(pending.size() == 1, "a retry just before a planned tap");
+    pending.clear();
+    const std::array media{TapExclusion{30000, 38000}};
+    retry_paged_tap(pending, 16384, n, 16384, false, media);
+    retry_paged_tap(pending, 16384, 18000, 2048, false, {});
+    require(pending.empty(), "a retry inside a media item or past the prompt");
+}
+
 void test_tap_planner() {
     TapPlannerConfig config;
     config.max_new_taps   = 8;
@@ -3960,6 +4096,9 @@ int main() {
         test_publish_refusals_consume();
         test_block_writes_keep_resume_state();
         test_tap_planner();
+        test_paged_history();
+        test_paged_branch();
+        test_paged_retry();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

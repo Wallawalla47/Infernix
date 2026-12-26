@@ -108,6 +108,38 @@ void test_taps() {
     }
 }
 
+// The budget counts the snapshots that are taken, not the history taps that share one.
+void test_planned_taps() {
+    using V = std::vector<std::uint32_t>;
+    constexpr std::uint32_t kStep = 32768; // two chunks of a lone request
+    const auto any = [](std::uint32_t) { return true; };
+    const pc::CacheCostModel cost{.chunk_seconds = 0.75, .chunk_tokens = 16384, .token_seconds = 4.6e-5, .call_route_fraction = 10.0 / 512};
+    const auto taken = [](const std::vector<pc::PlannedTap>& taps) {
+        V at;
+        for (const auto& tap : taps) { at.push_back(tap.position); }
+        return at;
+    };
+    const auto hints = [](std::uint32_t n) {
+        return std::vector<pc::TapHint>{{146, pc::TapHintKind::Structural}, {n - 7, pc::TapHintKind::GenerationOpener}};
+    };
+    const auto plan = [&](std::uint32_t n, std::uint32_t budget, std::uint32_t cached = 0) {
+        return taken(m::plan_prompt_taps({.tokens = n, .cached = cached}, hints(n), {}, {.max_new_taps = budget}, cost, kStep, true, any));
+    };
+    const auto usual = [&](std::uint32_t n) { return taken(m::place_taps(pc::plan_taps(n, 0, hints(n), {}, {}, {}), 0, n, kStep, true, any).taps); };
+    // Three of the eight planned share the last call's end: as many more snapshots go into the gaps before them.
+    constexpr std::uint32_t n = 378669;
+    const V before = usual(n), now = plan(n, 8);
+    require(before.size() == 5 && now.size() == 8 && std::ranges::includes(now, before), "the default budget of a long prompt");
+    require(std::ranges::none_of(now, [](std::uint32_t at) { return at % pc::kBlockTokens == 0; }), "a snapshot that ends a page");
+    // More than the calls can take: one at each end, and no call more.
+    const V all = plan(n, 64);
+    require(all.size() == 13 && all[1] == 146 + kStep, "a snapshot at every call's end");
+    for (const std::uint32_t shorter : {5000U, 40000U, 131071U}) { require(plan(shorter, 8) == usual(shorter), "a shorter prompt's snapshots changed"); }
+    // The branch ends its call, one token before the page's end.
+    const V parted = plan(n, 8, 156352);
+    require(parted.size() == 8 && std::ranges::count(parted, 156351U) == 1, "the branch of a long prompt");
+}
+
 // A screened round keeps the rows near each column's best one. While reasoning is open its end-of-turn token may not be
 // drawn, so where that token leads a column the draw reached, the kept rows may miss an allowed one.
 void test_banned_lead() {
@@ -128,12 +160,52 @@ void test_banned_lead() {
     require(!again(open, {}, {}), "a row that reached no column");
 }
 
+// Which draws a screened head serves, and when a column draws again from the whole one.
+void test_screened_draw() {
+    using Sampling = infernix::ResolvedSamplingParameters;
+    const auto with = [](float temperature, int top_k, float top_p, float min_p) {
+        Sampling s;
+        s.temperature = temperature;
+        s.top_k = top_k;
+        s.top_p = top_p;
+        s.min_p = min_p;
+        return s;
+    };
+    for (const bool grammar : {false, true}) {
+        for (const float min_p : {0.0F, 0.005F}) {
+            const auto top = m::screened_draw(with(1.0F, 20, 0.95F, min_p), grammar);
+            require(top && top->need == 23 && top->ranks >= top->need && top->rescored > top->ranks, "top_k keeps the draw's tokens and three withheld ones");
+        }
+        require(m::screened_draw(with(1.0F, 50, 1.0F, 0.0F), grammar)->need == 23, "sample() draws among twenty at most");
+        require(m::screened_draw(with(1.0F, 1, 1.0F, 0.0F), grammar)->need == 4, "a small top_k");
+        const auto bounded = m::screened_draw(with(1.0F, 0, 1.0F, 0.005F), grammar);
+        require(bounded && bounded->margin > 5.3F && bounded->margin < 12.0F && bounded->rescored == m::kSupportRows, "min_p bounds the draw");
+        require(!m::screened_draw(with(1.0F, 0, 0.95F, 0.005F), grammar), "top_p without top_k weighs every token");
+        require(!m::screened_draw(with(1.0F, 0, 1.0F, 0.0F), grammar), "an unbounded draw");
+        require(!m::screened_draw(with(2.0F, 0, 1.0F, 0.005F), grammar), "a margin beyond the screen's rows");
+        auto penalised = with(1.0F, 20, 0.95F, 0.0F);
+        penalised.presence_penalty = 0.5F;
+        require(!m::screened_draw(penalised, grammar), "a penalty may lift a token the screen left out");
+    }
+    require(!m::screened_draw(with(0.0F, 0, 1.0F, 0.0F), false), "a plain argmax has its own route");
+    require(m::screened_draw(with(0.0F, 0, 1.0F, 0.0F), true).has_value(), "a grammar's argmax is a draw of one");
+
+    require(!m::screened_short(128, 23, 262144), "rows enough");
+    require(m::screened_short(22, 23, 262144), "one token short");
+    require(!m::screened_short(5, 23, 5), "a grammar that leaves five tokens, all kept");
+    require(m::screened_short(4, 23, 5), "one of the five is missing");
+    require(m::screened_short(0, 1, 262144), "no finite score: the whole head reports it");
+    require(m::screened_short(m::kSupportRows, 1, 262144), "a support that may have been cut");
+}
+
 } // namespace
 
 int main() {
     try {
         test_taps();
+        test_planned_taps();
         test_banned_lead();
+        test_screened_draw();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;
