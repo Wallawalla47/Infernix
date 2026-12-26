@@ -164,7 +164,6 @@ constexpr std::array kRules = {
     OptionRule{"--kv-dtype", kAll, 0, "", nullptr},
     OptionRule{"--logits-dtype", kAll, 0, "", nullptr},
     OptionRule{"--lossless", kAll, 0, "", nullptr},
-    // Muse Glimmer: of an artifact with 8-bit weights (normalize_muse_glimmer_options).
     OptionRule{"--a8-activations", kAll, 0, "", nullptr},
     OptionRule{"--chat-template", kAll, 0, "", nullptr},
     // The Qwen4 family runs its decode rounds as CUDA graphs (validate_engine_options).

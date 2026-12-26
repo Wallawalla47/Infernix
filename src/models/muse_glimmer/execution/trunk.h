@@ -86,6 +86,10 @@ struct TrunkCall {
     bool int8_scores        = false;   // prompt-int8-scores and prompt-pv8: the global layers' attention over an INT8 history on
     bool pv8                = false;   // integer tensor cores (target_attention_mma.h); another history ignores them
     bool a8                 = false;   // --a8-activations, of an 8-bit text: the layers' matrices take 8-bit inputs instead of 16-bit ones
+    // --a8-activations and --a16-activations, of the NVFP4 weights and every call: the MLP's inputs as two or three 4-bit terms
+    // (rounded_mlp_terms_nvfp4) instead of the release's one under its calibrated scale; 0: that one.
+    std::uint32_t mlp_terms = 0;
+    bool fine_terms         = false; // --a16-activations: `terms` are three, not two
     // Called once the rows' text embeddings are enqueued, to overlay media rows on them (BF16 [H, rows]).
     const std::function<void(const Tensor&)>* embedded = nullptr;
     Tensor logits;                     // FP32 [V, n], the call's last n rows; no data: none
@@ -121,8 +125,10 @@ public:
     TextTrunk(const TextBindings& binding, const artifact::MaterializedArtifact& storage,
               const LoraBinding* lora = nullptr, const AblateSidecarBinding* ablate = nullptr, TrunkRoute route = {}, const LoraBinding* always_lora = nullptr);
 
-    // Workspace of calls of up to `rows` rows over all lanes; `split_rows`: the widest decode or verification call.
-    [[nodiscard]] static std::size_t workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora, WeightPrecision weights);
+    // Workspace of calls of up to `rows` rows over all lanes; `split_rows`: the widest decode or verification call; `mlp_terms`:
+    // TrunkCall's, of any of them.
+    [[nodiscard]] static std::size_t workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora, WeightPrecision weights,
+                                                     std::uint32_t mlp_terms);
 
     // A lossless trunk's, of lanes of up to `context` positions; with an adapter of rank `lora` (0: none) and heads of up to
     // `bf16_rows` rows of BF16 logits (0: FP32 ones).

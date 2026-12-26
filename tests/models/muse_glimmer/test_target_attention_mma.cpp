@@ -181,25 +181,27 @@ double decoded(Form form, const std::uint8_t* codes, const Word* side, int d) {
 struct EncodedOutput {
     static constexpr int kWidth   = 4096;
     static constexpr float kScale = 0x1p5F;
-    enum class Kind { Rows, Tiles, Fixed16, Fixed8 };
+    enum class Kind { Rows, Tiles, Fixed16, Fixed8, FineRows, FineTiles };
     int rows;
     Kind kind;
     bool tiled, fixed;
+    int count; // of terms
     infernix::ops::Q8G128Input input;
     DeviceBuffer written, expected;
 
     // `choice`: any number not below zero, whose remainder picks the kind.
-    EncodedOutput(int count, int choice)
-        : rows(count), kind(static_cast<Kind>(choice % 4)), tiled(kind == Kind::Tiles), fixed(kind == Kind::Fixed16 || kind == Kind::Fixed8),
+    EncodedOutput(int columns, int choice)
+        : rows(columns), kind(static_cast<Kind>(choice % 6)), tiled(kind == Kind::Tiles || kind == Kind::FineTiles), fixed(kind == Kind::Fixed16 || kind == Kind::Fixed8),
+          count(kind == Kind::FineRows || kind == Kind::FineTiles ? infernix::ops::detail::kNvfp4FineTerms : infernix::ops::detail::kNvfp4ColumnTerms),
           input(kind == Kind::Fixed8 ? infernix::ops::Q8G128Input::Bits8 : infernix::ops::Q8G128Input::Bits16),
-          written(std::max(infernix::ops::detail::nvfp4_column_terms_bytes(count, kWidth), infernix::ops::q8_g128_planes_bytes(kWidth, count, input))),
+          written(std::max(infernix::ops::detail::nvfp4_column_terms_bytes(columns, kWidth, count), infernix::ops::q8_g128_planes_bytes(kWidth, columns, input))),
           expected(written.bytes) {
         CUDA_CHECK(cudaMemset(written.p, 0, written.bytes));
         CUDA_CHECK(cudaMemset(expected.p, 0, expected.bytes));
     }
     [[nodiscard]] infernix::ops::detail::Nvfp4ColumnTerms planes(const DeviceBuffer& in) const {
         infernix::WorkspaceArena arena(infernix::DeviceSpan{in.p, in.bytes});
-        return infernix::ops::detail::allocate_nvfp4_column_terms(arena, rows, kWidth);
+        return infernix::ops::detail::allocate_nvfp4_column_terms(arena, rows, kWidth, count);
     }
     [[nodiscard]] infernix::ops::Q8G128Planes fixed_planes(const DeviceBuffer& in) const {
         infernix::WorkspaceArena arena(infernix::DeviceSpan{in.p, in.bytes});
@@ -656,7 +658,7 @@ void lanes_campaign(const World& world, const std::vector<int>& firsts, int rows
     for (const bool replayed : {true, false}) {
         call.replayed = replayed;
         CUDA_CHECK(cudaMemset(out.p, 0xFF, out.bytes));
-        const EncodedOutput terms(batch * rows, (replayed ? 1 : 0) + 2 * (batch % 2));
+        const EncodedOutput terms(batch * rows, (replayed ? 1 : 0) + 2 * (batch % 3));
         terms.ask(call);
         terms.compare(target_attention(call, scratch.p, scratch.bytes, nullptr), out, name);
         std::vector<Word> got(q.size());
@@ -750,7 +752,7 @@ void nodes_campaign(const World& world, const std::vector<std::pair<int, int>>& 
     call.history_ks = word(dks), call.history_vs = word(dvs);
     call.nodes = ints(dnodes), call.lasts = ints(dlasts), call.ancestors = static_cast<const std::uint8_t*>(dancestors.p);
     CUDA_CHECK(cudaMemset(out.p, 0xFF, out.bytes));
-    const EncodedOutput terms(static_cast<int>(call.batch) * kBlock, static_cast<int>(seed % 4));
+    const EncodedOutput terms(static_cast<int>(call.batch) * kBlock, static_cast<int>(seed % 6));
     terms.ask(call);
     const bool wrote = target_attention(call, scratch.p, scratch.bytes, nullptr);
     check(wrote, name + ": a node call's output is encoded");

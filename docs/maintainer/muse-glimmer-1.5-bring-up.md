@@ -84,6 +84,18 @@ projection's tile applies the SwiGLU, with the model's own BF16 roundings, and w
 activations (`ops::rounded_mlp_fused_nvfp4`). With an adapter its three steps stay apart. Calls of more than 128 columns run on tensor-map
 (TMA) tiles of 128 or 256 tokens. A tile size is chosen for how full the last round of blocks over the SMs is.
 
+**`--a8-activations` and `--a16-activations`** give the MLP's two inputs two or three terms in every call (`ops::detail::rounded_mlp_terms_nvfp4`),
+and with three the attention projections take three as well (`TrunkCall::mlp_terms`, `fine_terms`). The gate and up projection's input has a
+scale of its own for each column, as the attention's has. The product's cannot: a tile of that projection holds 32 to 64 of a column's 19,968
+values when it encodes them. All its columns share a power of two from the release's calibration, under which a term holds 4 to 8 times the
+largest value the calibration saw; what passes that goes to the next term. The product's planes lie over the attention's finished rows, so a call
+needs no more memory. Every call of a start with one of the options uses the same count, so a column has the same bits in a prompt, a reply, a draft
+round and a replay.
+
+**By default** (fast path `reply-mlp-a4-residual`, 26 December, the owner's choice for quality) decoding, verification and recomputed replies take two
+terms in the MLP and prompts the release's one (`ProgramSpec::reply_terms`). A cached reply then holds other bits than a prompt that repeats it, with
+every KV format, so the start counts as one whose prompts differ (`prompts_differ`) and the cache keeps replies as `free-cache-resume`.
+
 **Attention.** A row's keys are folded in segments, always in the same order, so a thread block can do all of a row's segments or a
 few of them with the same result. A call of up to 16 tokens cuts every block over the SMs. A wider one does so with the blocks that do
 not fill a round (`cut_blocks`), such as all 32 of a 64-token turn after a long cached conversation. None of this changes a bit, so one
@@ -127,10 +139,10 @@ logits constrained and its record written on the GPU as well. It verifies no dra
 
 **Tokens do not depend on scheduling.** Every call computes a column with the same bits at any width and batch, in prompts and
 decoding alike: the terms' tiles add up a column in one order, and its scale comes from that column or its layer. So drafting, other lanes,
-preemption and how a prompt was cut or grouped do not change a request's tokens, nor does what the prefix cache holds with
-`--kv-dtype bf16`. With INT8 KV a prompt's attention adds in integers and decoding's does not, so a cached answer's tokens can differ
+preemption and how a prompt was cut or grouped do not change a request's tokens. What the prefix cache holds can: with INT8 KV a prompt's attention adds
+in integers and decoding's does not, and with the NVFP4 weights replies take two terms in the MLP and prompts one, so a cached answer's tokens can differ
 from the same tokens in a prompt. `--reproducible` computes the attention projections and the head with 16-bit activations and leaves the
-integer attention out. When a paused request is recomputed, the positions after its prompt use the decode kernels again, so it continues
+integer attention and the replies' second term out. When a paused request is recomputed, the positions after its prompt use the decode kernels again, so it continues
 as it would have without the pause.
 
 **Prefix cache.** The shared paged cache (`runtime::paged_prefix`) with its Host and SSD tiers, and pressure relief when the
@@ -142,8 +154,8 @@ has room for or values above what it holds (`has_host_image_room`); a nearer one
 of the 2,048 rows it conditions on may then be newer ones, which can change a draft and never a token.
 
 A finished reply leaves a snapshot too (`Program::capture_reply`), under the keys a later prompt that holds the reply has, and so does a
-pause inside a reply, whose resume then computes nothing again. The state is the one a prompt would compute, bit for bit, but with INT8
-K/V on the default route, where prompts add their attention in integers: there it is the fast path `free-cache-resume`. The
+pause inside a reply, whose resume then computes nothing again. The state is the one a prompt would compute, bit for bit, under `--reproducible`; on
+the default route prompts use other arithmetic than replies, and it is the fast path `free-cache-resume`. The
 idle next-turn prefill (`--cache-next-turn-ms`) stays off by default: it renders the reply with its reasoning, which is what the snapshot
 already holds. A client that leaves the reasoning out finds neither (2026-12-23: 143 of 3,021 tokens to compute with it and without it).
 After a tool call the last two snapshots of the request are held for the client's return
@@ -407,6 +419,9 @@ Tried and left out:
   way.
 - The 128-token tile for the MLP's down projection above 1,152 columns: slower than the 256-token one.
 - 8-bit activations for the drafter's MLP, and a third 4-bit term for the prompts' projections: no gain.
+- For the MLP's terms (25 December): adding all first terms of a step before the second ones, no change; four or sixteen warps a block in place
+  of eight, 3 to 20 % slower in most calls; for the gate and up projection a tile of 256 tokens, which fits a block's shared memory only when the
+  consumers read the weight scales from memory: about 2 % less of its time at 2,048 tokens, none at 1,024 or fewer.
 - The last two prompt calls cut evenly where the last one would be short: 2 to 5 % slower.
 - The drafter's two candidate tables in host memory (197 MiB of VRAM saved): 282.5 tok/s against 292.6.
 - A round's price by the sum of its lanes' contexts instead of the longest one: a round of eight takes 34.4 ms after 2,048 tokens and 34.7 after
@@ -544,7 +559,89 @@ at 17 to 32 (16 to 22 % slower), and power-of-two scales for the 8-bit inputs (K
 drafter's own inputs UBTree loses 0.1 % of that. In the engine it decoded 12 raw texts at 241 tok/s against 250 greedy and 133.5 against 134.0 sampled, and
 chat, JSON, essay and code requests at the same rate on average, so the NVFP4 drafter stays.
 
-### 5.6 Not measured
+### 5.6 More than 4 bits in the MLP
+
+25 December 2026, the NVFP4 weights, INT8 KV. **Quality** on the 300 passages of the README's comparison (74,054 positions of encyclopedia text, chat,
+code and reasoning; mean KL from the BF16 release's weights in FP32, the mean of the four kinds; `infernix-certify prefill` and `decode`):
+
+| | Prompts | Replies | Same top token |
+|---|---:|---:|---:|
+| the release's 4 bits: one term in the MLP, two in the attention projections (the default until 26 December) | 0.0302 | 0.0306 | 94.5 % |
+| `--a8-activations`: two and two | 0.0192 | 0.0192 | 95.7 % |
+| `--a16-activations`: three and three | 0.0191 | 0.0191 | 95.7 % |
+
+Against the release's 4 bits the options gain 0.011 (95 % intervals 0.0102 to 0.0122, passages resampled); between them the difference is 0.0001 (−0.0001 to
+0.0002). By kind, prompts, default and `--a8-activations`: encyclopedia 0.0545 and 0.0352, chat 0.0391 and 0.0245, code 0.0119 and 0.0078, reasoning
+0.0151 and 0.0095.
+
+**More in replies only** (26 December; prompts on the release's 4 bits; the replies' column above, each passage's first 256 tokens as the
+prompt and the next 255 as the reply):
+
+| Replies | Mean KL | Same top token | Plain tok/s against 4 bits, 1 to 8 requests |
+|---|---:|---:|---:|
+| 4 bits | 0.0306 | 94.5 % | |
+| two terms: the default since | 0.0204 | 95.6 % | −0.4 to −0.9 % |
+| three terms, the attention's too | 0.0203 | 95.5 % | −5 % |
+
+The first token takes as long as before. Two terms in replies keep 89 % (87 to 91) of what two terms everywhere gain, and 82 to 86 % in a reply's first 32
+tokens, whose context is almost all 4-bit. A third term adds 0.0001.
+
+**After longer prompts** (26 December; drafted replies of four requests at a time, mean KL and the same top token against the artifact with 8-bit weights in
+`--lossless`, itself 0.0008 from the BF16 weights; 95 % intervals over documents):
+
+| Prompt tokens | Replies on 4 bits | Default | `--a8-activations` | Share of the `--a8-activations` gain the default keeps |
+|---|---:|---:|---:|---:|
+| 256 | 0.0768, 90.8 % | 0.0513, 92.3 % | 0.0493, 92.6 % | 93 % (86 to 100) |
+| 1,024 | 0.0481, 92.3 % | 0.0321, 93.7 % | 0.0318, 93.5 % | 98 % (93 to 106) |
+| 2,048 | 0.0529, 91.7 % | 0.0357, 93.4 % | 0.0346, 93.4 % | 94 % (88 to 100) |
+| 3,840 | 0.0673, 91.3 % | 0.0458, 92.5 % | 0.0447, 92.5 % | 95 % (92 to 99) |
+| 8,192 to 32,512, seven lengths | 0.0398, 92.3 % | 0.0273, 93.4 % | 0.0249, 93.5 % | 84 % |
+
+The first four rows are 48 documents of six kinds with 128 reply tokens each. The last is only four documents, 256 reply tokens at each length, too few for an
+interval; by length the share there is 61 % (16,384 tokens) to 97 % (8,192).
+
+**The default against the release's 4 bits**, tok/s and ms a round, the mean of a start forwards and one backwards after prompts of 1,024 tokens:
+
+| Requests | Plain | DFlash2, tok/s | DFlash2, ms a round |
+|---:|---:|---:|---:|
+| 1 | 97.9 → 97.4 (−0.5 %) | 359 → 373 (+3.9 %) | 13.22 → 13.40 (+1.4 %) |
+| 2 | 193.6 → 192.9 (−0.4 %) | 580 → 574 (−0.9 %) | 15.36 → 15.82 (+3.0 %) |
+| 4 | 384.1 → 382.4 (−0.4 %) | 971 → 959 (−1.3 %) | 19.02 → 18.83 (−1.0 %) |
+| 8 | 762.0 → 755.0 (−0.9 %) | 1,539 → 1,499 (−2.6 %) | 20.53 → 21.36 (+4.0 %) |
+
+The drafted texts differ between the two (16, 8, 6 and 4 of them), so their tok/s depends on the drafter's hits as well.
+
+**Memory**: `--plan` gives every setting the same bytes with one and with four requests, and the full 1,048,576 tokens of context.
+
+**First token**, ms, nothing cached, INT8 KV, chunks of 2,048, one start for each setting forwards and one backwards (RTX 5090, memory at the stock 13,801 MHz; "4 bits" is the default):
+
+| Prompt tokens | 4 bits | `--a8-activations` | `--a16-activations` |
+|---:|---:|---:|---:|
+| 1,024 | 59.6 | 89.7 (+50 %) | 122.1 (+105 %) |
+| 4,096 | 243.6 | 376.5 (+55 %) | 516.1 (+112 %) |
+| 16,384 | 1,109 | 1,647 (+49 %) | 2,202 (+99 %) |
+| 32,768 | 2,419 | 3,512 (+45 %) | 4,612 (+91 %) |
+| 131,072 | 14,101 | 18,559 (+32 %) | 22,917 (+63 %) |
+
+**Replies**, tok/s of all requests together after prompts of 1,024 tokens, the same two starts. Drafted replies differ in text between the settings, so
+their tok/s also depends on how much of each text the drafter guesses; the time of a round is the engine's part:
+
+| Requests | Plain: 4 bits | 8-bit class | 16-bit class | DFlash2: 4 bits | 8-bit class | 16-bit class | ms a round against 4 bits |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | 97.9 | 97.5 | 92.9 | 359 | 387 | 371 | +1.5 %, +6 % |
+| 2 | 194.0 | 192.9 | 183.6 | 579 | 608 | 590 | +4 %, +4 % |
+| 4 | 384.2 | 382.6 | 364.8 | 973 | 993 | 925 | 0 %, −2 % |
+| 8 | 760.9 | 756.7 | 719.8 | 1,541 | 1,490 | 1,305 | +10 %, +16 % |
+
+With three terms in the MLP and two in the attention projections plain replies are 3.2 % slower than with the release's 4 bits, so the attention's third term costs
+2 %. (The 16-bit class' reply figures are from a run before the last kernel change, which left the other two settings' within 0.3 % plain.)
+
+**Where a prompt's time goes.** A call of 2,048 tokens, median µs of a kernel with one, two and three terms: gate and up projection 970, 1,917, 2,687; down
+projection 489, 877, 1,218; QKV 394, 411, 570 (two terms by default); attention output 161, 175, 248. A further term runs at 84 to 95 % of the
+card's FP4 rate, taken as 838 T multiply-adds a second at 2.4 GHz. All that the two-term gate and up projection does after its matrix product (the sums
+to shared memory, SwiGLU, the next input's codes) takes 5 to 6 % of its time, spread over the steps.
+
+### 5.7 Not measured
 
 - Another engine's quality on this release.
 - Drafted decoding with `--kv-dtype bf16` since the trees.

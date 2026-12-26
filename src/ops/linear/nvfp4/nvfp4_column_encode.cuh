@@ -35,7 +35,7 @@ __device__ __forceinline__ void store_nvfp4_column_group(const Nvfp4ColumnTerms&
 // A column, by the CTA's 256 threads: load(group, words) gives a group's 16 BF16 values, two a word, and store(term, group, code,
 // scale) takes its encoding. `fixed` as encode_nvfp4_column_terms has it. Returns 1 / p; `top` takes the largest magnitude's BF16
 // bits where the column's own scale is taken.
-template <int K, int Terms, class Load, class Store>
+template <int K, int Terms, bool Reciprocal = false, class Load, class Store>
 __device__ __forceinline__ float encode_nvfp4_column_with(float fixed, const Load& load, const Store& store, std::uint32_t& top) {
     constexpr int kGroups = K / 16, kMine = (kGroups + 255) / 256;
     __shared__ std::uint32_t tops[8];
@@ -68,7 +68,7 @@ __device__ __forceinline__ float encode_nvfp4_column_with(float fixed, const Loa
         const int group = tid + g * 256;
         if (group >= kGroups) { continue; }
         Nvfp4QuantizedK16 terms[Terms];
-        quantize_nvfp4_terms_words(words[g], scale, terms);
+        quantize_nvfp4_terms_words<Terms, Reciprocal>(words[g], scale, terms);
 #pragma unroll
         for (int term = 0; term < Terms; ++term) { store(term, group, make_uint2(terms[term].codes_lo, terms[term].codes_hi), terms[term].scale); }
     }
@@ -76,10 +76,10 @@ __device__ __forceinline__ float encode_nvfp4_column_with(float fixed, const Loa
 }
 
 // Column `token` into the planes of nvfp4_column_terms.h.
-template <int K, int Terms, Nvfp4ScaleLayout Layout, class Load>
+template <int K, int Terms, Nvfp4ScaleLayout Layout, bool Reciprocal = false, class Load>
 __device__ __forceinline__ void encode_nvfp4_column(const Nvfp4ColumnTerms& to, int token, float fixed, const Load& load) {
     std::uint32_t top;
-    const float inverse = encode_nvfp4_column_with<K, Terms>(
+    const float inverse = encode_nvfp4_column_with<K, Terms, Reciprocal>(
         fixed, load,
         [&](int term, int group, uint2 code, std::uint8_t scale) { store_nvfp4_column_group<K, Layout>(to, term, token, group, code, scale); }, top);
     if (threadIdx.x == 0) { to.inverse[token] = inverse; }

@@ -131,10 +131,12 @@ int main(int argc, char** argv) {
             }
             steps.constraint.capture_logits = true;
             constexpr int kMade = 25;
+            std::uint32_t mlp_terms = 0, reply_terms = 0; // --a8-activations and --a16-activations, of the NVFP4 weights; reply-mlp-a4-residual
             const auto generate = [&](bool terms, std::uint32_t chunk, int pause, KvCacheStorage kv = KvCacheStorage::BFloat16, bool integers = false,
                                       const Request* made = nullptr) {
                 ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = chunk, .terms = terms, .head_terms = terms, .int8_scores = integers, .pv8 = integers, .kv = kv};
                 spec.a8    = eight_bit && !terms; // the 8-bit weights' other route: --a8-activations
+                spec.mlp_terms = mlp_terms, spec.reply_terms = reply_terms;
                 spec.pages = minimum_pages(spec) * 2;
                 Program program(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
                 if (program.memory_summary().kv_cache != kv) { throw std::runtime_error("the memory summary names another KV format"); }
@@ -195,6 +197,35 @@ int main(int argc, char** argv) {
                 if (plain_rows != all || coded_rows != all) { throw std::runtime_error("generated tokens have other bits in a prompt"); }
                 if (summed_rows == all) { throw std::runtime_error("the comparison does not see a prompt's integer attention"); }
             }
+            if (!eight_bit) { // The default: a prompt's 4-bit MLP and two terms in replies, wherever these are computed; a prompt that repeats a reply has other bits.
+                reply_terms = 2;
+                const Request finer = generate(true, 640, 0), again = generate(true, 77, 25), after = generate(true, 640, 0, KvCacheStorage::BFloat16, false, &finer);
+                reply_terms = 0;
+                std::size_t same = 0, repeated = 0, release = 0;
+                for (std::size_t i = 0; i < steps.tokens; ++i) {
+                    same += finer.draws.at(i).logits == again.draws.at(i).logits ? 1U : 0U;
+                    release += finer.draws[i].logits == whole.draws[i].logits ? 1U : 0U;
+                }
+                for (std::size_t i = 0; i < after.draws.size(); ++i) { repeated += after.draws[i].logits == finer.draws[kMade + i].logits ? 1U : 0U; }
+                std::cout << "replies alone in two terms: " << same << " of " << steps.tokens << " draws alike after a pause and in other prompt calls, " << release
+                          << " as with the release's MLP, " << repeated << " of " << steps.tokens - kMade << " after the reply in a prompt\n";
+                if (same != steps.tokens) { throw std::runtime_error("a reply's two terms depend on the call"); }
+                if (release != 1 || finer.draws[0].logits != whole.draws[0].logits) { throw std::runtime_error("the prompt's own draw, and no other, has the release's MLP"); }
+                if (repeated == steps.tokens - kMade) { throw std::runtime_error("the comparison does not see a prompt's 4-bit MLP"); }
+            }
+            for (mlp_terms = eight_bit ? 0U : 2U; mlp_terms != 0;) { // more than the release's 4 bits: in every call, so nothing else changes a bit
+                reply_terms = mlp_terms;
+                const Request finer = generate(true, 640, 0), again = generate(true, 77, 25), after = generate(true, 640, 0, KvCacheStorage::BFloat16, false, &finer);
+                std::size_t same = 0, cached = 0;
+                for (std::size_t i = 0; i < steps.tokens; ++i) { same += finer.draws.at(i).logits == again.draws.at(i).logits ? 1U : 0U; }
+                for (std::size_t i = 0; i < after.draws.size(); ++i) { cached += after.draws[i].logits == finer.draws[kMade + i].logits ? 1U : 0U; }
+                std::cout << "the MLP in " << mlp_terms << " terms: " << same << " of " << steps.tokens << " draws alike after a pause and in other calls, " << cached << " of "
+                          << steps.tokens - kMade << " after a cached reply\n";
+                if (same != steps.tokens || cached != steps.tokens - kMade) { throw std::runtime_error("the MLP's terms depend on the call"); }
+                if (finer.draws[0].logits == whole.draws[0].logits || finer.draws[1].logits == whole.draws[1].logits) { throw std::runtime_error("the MLP's terms did not run"); }
+                mlp_terms = mlp_terms == 2 ? 3 : 0;
+            }
+            reply_terms = 0;
             { // The same steps recorded on the device, with tokens observed, against the host's records of the same logits.
                 ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .terms = true, .head_terms = true};
                 spec.pages = minimum_pages(spec) * 2;
@@ -746,7 +777,8 @@ int main(int argc, char** argv) {
             std::vector<Request> want{requests[0], requests[1], requests[2], copying[0], copying[1]}, got = want;
             {
                 ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640, .terms = true, .head_terms = true, .int8_scores = true, .pv8 = true, .kv = KvCacheStorage::Int8Group64};
-                spec.pages = minimum_pages(spec);
+                spec.reply_terms = eight_bit ? 0U : 2U;
+                spec.pages       = minimum_pages(spec);
                 Program eager(shipped.instance->trunk, plan_program(fitted(shipped.instance->trunk, spec)), device);
                 Driver one(eager, shipped.instance->frontend);
                 for (Request& r : want) {

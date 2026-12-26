@@ -38,8 +38,9 @@ void launch_a16(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream
     select_a16(x.ne[1])(x, w, y, stream);
 }
 
-// AllowA4Residual (nvfp4_column_terms.h): the DFlash2 drafter's blocks of several lanes.
+// AllowA4Residual (nvfp4_column_terms.h): the DFlash2 drafter's blocks of several lanes. Three terms are the target's.
 void launch_terms(const Weight& w, const Nvfp4ColumnTerms& x, Tensor& y, cudaStream_t stream) {
+    if (x.terms == kNvfp4FineTerms) return launch_nvfp4_n6656_k19968_terms(x, w, y, stream); // of at most 64 columns, row-major in both
     launch_nvfp4_column_terms_tile<Geometry::kInputRows, 64, 64, 256, 4, 2, 2, 1>(w, x, y, stream);
 }
 
@@ -65,6 +66,26 @@ void launch_nvfp4_n6656_k19968(const Nvfp4A4Workspace& x, const Weight& w, Tenso
     route.launch(w, y, x, y.ne[1], stream);
 }
 
+void launch_nvfp4_n6656_k19968_terms(const Nvfp4ColumnTerms& x, const Weight& w, Tensor& y, cudaStream_t stream) {
+    constexpr int K = Geometry::kInputRows, kTwo = kNvfp4ColumnTerms, kThree = kNvfp4FineTerms;
+    const int tokens = y.ne[1];
+    if (x.terms != kTwo && x.terms != kThree) throw std::invalid_argument("nvfp4 [6656,19968]: two terms or three");
+    if (tokens > kNvfp4N6656K19968TermsRowMajor) return launch_nvfp4_column_terms_tma(w, x, y, stream);
+    // Blocks of 32 columns and 128 rows up to 96, of 64 and 128 past them: 156 and 104 of them on 170 SMs (RTX 5090, 2026-12-25: 67 and
+    // 98 us in two terms, 84 and 139 in three, where the tensor-map tile takes 118 and 120, 173 and 174).
+    if (x.terms == kTwo) {
+        if (tokens <= 16) return launch_nvfp4_column_terms_tile<K, 16, 64, 256, 1, 4, 3, 2, kTwo>(w, x, y, stream);
+        if (tokens <= 32) return launch_nvfp4_column_terms_tile<K, 32, 64, 256, 2, 4, 3, 2, kTwo>(w, x, y, stream);
+        if (tokens <= 64) return launch_nvfp4_column_terms_tile<K, 64, 64, 256, 4, 2, 3, 1, kTwo>(w, x, y, stream);
+        if (tokens <= 96) return launch_nvfp4_column_terms_tile<K, 32, 128, 256, 2, 4, 2, 1, kTwo>(w, x, y, stream);
+        return launch_nvfp4_column_terms_tile<K, 64, 128, 256, 4, 2, 2, 1, kTwo>(w, x, y, stream);
+    }
+    if (tokens <= 16) return launch_nvfp4_column_terms_tile<K, 16, 64, 256, 1, 4, 3, 2, kThree>(w, x, y, stream);
+    if (tokens <= 32) return launch_nvfp4_column_terms_tile<K, 32, 64, 256, 2, 4, 3, 1, kThree>(w, x, y, stream);
+    if (tokens <= 96) return launch_nvfp4_column_terms_tile<K, 32, 128, 256, 2, 4, 2, 1, kThree>(w, x, y, stream);
+    launch_nvfp4_column_terms_tile<K, 64, 128, 256, 4, 2, 2, 1, kThree>(w, x, y, stream);
+}
+
 const Nvfp4LinearShape kNvfp4N6656K19968{6656, 19968, launch_a16, launch_nvfp4_a4<select_a4>,
-                                         nvfp4_static_a4_every_width, nullptr, false, launch_terms, 64};
+                                         nvfp4_static_a4_every_width, nullptr, false, launch_terms, 64, 1, kNvfp4ColumnTerms, true};
 } // namespace infernix::ops::detail

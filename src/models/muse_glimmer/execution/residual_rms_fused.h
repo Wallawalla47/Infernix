@@ -26,7 +26,13 @@ struct NextPlanes {
         Codes,      // a calibrated matrix's 4-bit activations, row-major (ops::detail::launch_nvfp4_a4_quantize, reciprocal)
         Fixed16,    // an 8-bit matrix's fixed-point ones, ops::q8_g128_encode with Bits16
         Fixed8,     // and with Bits8
+        FineTerms,  // Terms and TiledTerms with three terms instead of two
+        TiledFineTerms,
     } form = Form::None;
+    [[nodiscard]] static constexpr Form terms_form(int terms, bool tiled) noexcept {
+        if (terms == ops::detail::kNvfp4FineTerms) { return tiled ? Form::TiledFineTerms : Form::FineTerms; }
+        return tiled ? Form::TiledTerms : Form::Terms;
+    }
     ops::detail::Nvfp4ColumnTerms terms;
     ops::detail::Nvfp4A4Workspace codes;
     float divisor = 0.F; // of `codes`: the matrix's Weight::input_scale_divisor

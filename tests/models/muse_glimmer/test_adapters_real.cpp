@@ -1,7 +1,8 @@
 // --lora, --ablate and the scored hidden states on the real Muse Glimmer 1.5 artifact through the public Engine. On generated
 // adapters over all eight projections of every layer:
 //  1. a zero adapter (B = 0, A nonzero) leaves every logit's bits; a nonzero one changes them, finite;
-//  2. an adapted prompt's logits do not depend on the prefill chunk (24 and 640);
+//  2. an adapted prompt's logits do not depend on the prefill chunk (24 and 640); of an NVFP4 artifact 1 and 2 hold with
+//     --a8-activations and --a16-activations too, whose MLP an adapter splits into its projections;
 //  3. adapted generation gives the same tokens with the DFlash2 drafter as without it, greedy and sampled.
 //     The same on --lossless, where the adapter's effect on the logits is the default route's to within a tenth of it; the design
 //     reference (--reference) and BF16 logits each change the values, the reference by less than the adapter.
@@ -88,6 +89,7 @@ struct Start {
     std::filesystem::path adapter, sidecar;
     bool lossless = false, reference = false;
     LogitsDtype logits = LogitsDtype::FP32;
+    int bits = 0; // 8, 16: --a8-activations, --a16-activations
 };
 
 EngineOptions base(const char* target, const Start& start, std::uint32_t context) {
@@ -98,6 +100,8 @@ EngineOptions base(const char* target, const Start& start, std::uint32_t context
     options.lossless = start.lossless;
     options.reference = start.reference;
     options.logits_dtype = start.logits;
+    options.a8_activations = start.bits == 8;
+    options.expert_a16_activations = start.bits == 16;
     if (start.lossless) { options.fast_paths = false; }
     options.max_context   = context;
     options.kv_capacity   = KvCapacityPolicy::explicit_capacity(context);
@@ -137,6 +141,17 @@ bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
     return !a.empty() && a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
 }
 bool same_bits(const Scored& a, const Scored& b) { return same_bits(a.logits, b.logits) && same_bits(a.hidden, b.hidden); }
+
+// Whether the artifact's weights are the 8-bit ones, whose inputs have 16 bits by themselves.
+bool refuses_more_bits(const char* target) {
+    try {
+        (void)score(target, {.bits = 16}, 640);
+    } catch (const std::invalid_argument& refusal) {
+        if (std::string_view(refusal.what()).find("8-bit weights take 16-bit activations") == std::string_view::npos) { throw; }
+        return true;
+    }
+    return false;
+}
 
 // Check 4: what the cut did to layer `layer`'s output.
 void cut_moves_along(const Scored& plain, const Scored& cut, int layer, const std::vector<float>& direction) {
@@ -211,6 +226,13 @@ int main() {
         require(!same_bits(plain.logits, adapted.logits), "the adapter changed nothing");
         require(same_bits(adapted, score(target, {.adapter = adapter.path}, 24)), "the adapted values depend on the prefill chunk");
 
+        for (const int bits : refuses_more_bits(target) ? std::vector<int>{} : std::vector<int>{8, 16}) {
+            const auto finer = score(target, {.bits = bits}, 640), moved = score(target, {.adapter = adapter.path, .bits = bits}, 640);
+            require(!same_bits(finer.logits, plain.logits), "more activation bits changed nothing");
+            require(same_bits(finer, score(target, {.adapter = zero.path, .bits = bits}, 24)), "a zero adapter changed a value of finer activations");
+            require(!same_bits(finer.logits, moved.logits) && same_bits(moved, score(target, {.adapter = adapter.path, .bits = bits}, 24)),
+                    "the adapted values of finer activations depend on the prefill chunk");
+        }
         { // --lossless
             const auto exact = score(target, {.lossless = true}, 640);
             require(same_bits(exact.logits, score(target, {.adapter = zero.path, .lossless = true}, 640).logits), "a zero adapter changed a lossless value");

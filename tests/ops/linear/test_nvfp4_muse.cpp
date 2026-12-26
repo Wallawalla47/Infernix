@@ -11,6 +11,8 @@
 //     of the terms this file encodes itself, at the criterion above, which the first term alone and the unquantized
 //     activations must both miss; with every column's bits the same at every width and in any company; the drafter's MLP
 //     problems the same way;
+//   - the calibrated MLP problems in two terms the same way, all four of the target's problems in three, whose criterion two terms
+//     miss and the unquantized activations meet, and the fused MLP of either count against its projections;
 //   - the calibrated MLP problems refuse a policy that does not admit 4-bit activations, and the DFlash2 drafter's
 //     uncalibrated matrices of those shapes, with its feature projection [6656,33280], run 16-bit ones.
 #include "ops/linear/column_terms_oracle.h"
@@ -23,6 +25,7 @@
 #include "core/device.h"
 #include "infernix/ops/linear_swiglu.h"
 #include "ops/linear/nvfp4/nvfp4_column_terms.h"
+#include "ops/linear/nvfp4/nvfp4_static_a4.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_rounded_mlp_fused.h"
 
 #include <cuda_runtime.h>
@@ -130,7 +133,7 @@ int run_static_a4(std::int32_t n, std::int32_t k, std::uint32_t seed) {
     const std::string label = "muse static W4A4 [" + std::to_string(n) + "," + std::to_string(k) + "]";
 
     int failures = 0;
-    for (const auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::A16ColumnInvariant, ops::LinearPolicy::AllowA4Residual}) {
+    for (const auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::A16ColumnInvariant}) {
         const Tensor x(input.p, DType::BF16, {k, 1});
         Tensor y(output.p, DType::BF16, {n, 1});
         arena.reset();
@@ -293,6 +296,138 @@ int run_terms(std::int32_t n, std::int32_t k, std::uint32_t seed, WeightGenerato
     return failures + check_widths(label, p.weight, input, output, arena, policy, widths, widest);
 }
 
+constexpr std::array kTermWidths{1, 2, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 127, 128, 129, 192, 256, 257, 511, 1024, 1025};
+
+// Columns `first` on of `input` as `terms` terms, each column under its own scale (`scale` 0) or a fixed one, times w.
+std::vector<std::uint16_t> run_encoded(const Weight& w, const DeviceBuffer& input, DeviceBuffer& output, DeviceArena& arena, int terms, float scale, int first, int columns, bool reciprocal = false) {
+    namespace od = ops::detail;
+    const Tensor x(static_cast<std::uint16_t*>(input.p) + static_cast<std::size_t>(first) * w.k, DType::BF16, {w.k, columns});
+    Tensor y(output.p, DType::BF16, {w.n, columns});
+    cuda_check(cudaMemset(output.p, 0xff, output.bytes), "poison");
+    arena.reset();
+    const auto planes = od::allocate_nvfp4_column_terms(arena, columns, w.k, terms);
+    cuda_check(cudaMemset(planes.codes, 0xff, static_cast<std::size_t>(planes.code_plane) * terms), "poison"); // a padded tile's rest must not matter
+    od::encode_nvfp4_column_terms(x, planes, columns > od::nvfp4_column_terms_row_major(w) ? od::kNvfp4ColumnTermsTiled : od::Nvfp4ScaleLayout::RowMajor, scale, nullptr, reciprocal);
+    od::linear_nvfp4_column_terms(planes, w, y, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "terms");
+    std::vector<std::uint16_t> got(static_cast<std::size_t>(w.n) * columns);
+    cuda_check(cudaMemcpy(got.data(), output.p, got.size() * 2, cudaMemcpyDeviceToHost), "read");
+    return got;
+}
+
+// Three terms: the 16-bit class.
+int run_fine_terms(std::int32_t n, std::int32_t k, std::uint32_t seed) {
+    constexpr int kWidest = 1040, kThree = ops::detail::kNvfp4FineTerms;
+    Problem p(n, k, seed);
+    const auto bits = activations(k, kWidest, seed + 1);
+    DeviceBuffer input(bits.size() * 2), output(static_cast<std::size_t>(n) * kWidest * 2);
+    input.copy_from_host(bits.data(), input.bytes);
+    DeviceArena arena(ops::detail::nvfp4_column_terms_bytes(kWidest, k, kThree));
+    const std::string label = "muse three A4 terms [" + std::to_string(n) + "," + std::to_string(k) + "]";
+    const auto widest = run_encoded(p.weight, input, output, arena, kThree, 0.F, 0, kWidest);
+    const auto rows   = sampled_rows(n);
+    const auto weight = quantized_weight::materialize_rows_fp32(p.host, rows);
+    const auto m      = static_cast<std::int32_t>(rows.size());
+    constexpr int kOracle = 48;
+    std::array<std::vector<float>, 4> x; // the terms, then the unquantized column
+    for (auto& v : x) { v.resize(static_cast<std::size_t>(k) * kOracle); }
+    const auto column_of = [](int c) { return static_cast<std::size_t>(c) * (kWidest - 1) / (kOracle - 1); };
+    for (int c = 0; c < kOracle; ++c) {
+        const auto at = static_cast<std::size_t>(c) * k;
+        for (int i = 0; i < k; ++i) { x[3][at + i] = bf16_to_f32(bits[column_of(c) * k + i]); }
+        represented_terms<3>(&x[3][at], k, {&x[0][at], &x[1][at], &x[2][at]});
+    }
+    std::array<std::vector<double>, 4> y;
+    std::vector<double> two(static_cast<std::size_t>(m) * kOracle), three(two.size()), got(two.size());
+    for (std::size_t i = 0; i < 4; ++i) {
+        y[i].resize(two.size());
+        cpu_linear_gemm_fp64(weight.data(), x[i].data(), y[i].data(), m, k, kOracle);
+    }
+    for (std::size_t i = 0; i < two.size(); ++i) { two[i] = y[0][i] + y[1][i], three[i] = two[i] + y[2][i]; }
+    for (int c = 0; c < kOracle; ++c) {
+        for (int r = 0; r < m; ++r) { got[static_cast<std::size_t>(c) * m + r] = bf16_to_f32(widest[column_of(c) * n + rows[r]]); }
+    }
+    int failures    = verify_reduction(label, got, three, kRepresented);
+    const auto size = static_cast<std::int64_t>(got.size());
+    const auto less = compute_reduction_stats(two.data(), three.data(), size), whole = compute_reduction_stats(got.data(), y[3].data(), size);
+    std::cout << label << ": two terms are " << less.relative_l2 << " from three, the kernel " << whole.relative_l2 << " from the unquantized activations\n";
+    if (reduction_passes(less, size, kRepresented) || !reduction_passes(whole, size, kRepresented)) {
+        std::cerr << "FAIL: " << label << ": not the 16-bit class, or the criterion cannot tell two terms from three\n";
+        ++failures;
+    }
+    for (const int t : kTermWidths) {
+        const int first = t < 64 ? 5 : 0;
+        const auto part = run_encoded(p.weight, input, output, arena, kThree, 0.F, first, t);
+        if (std::memcmp(part.data(), widest.data() + static_cast<std::size_t>(first) * n, part.size() * 2) != 0) {
+            std::cerr << "FAIL: " << label << " T=" << t << ": a column depends on the call's width\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+// rounded_mlp_terms_nvfp4 against its projections as separate launches, the SwiGLU between them computed here, at every width.
+int run_terms_mlp(int terms, std::uint32_t seed) {
+    namespace od = ops::detail;
+    constexpr int kH = 6656, kI = 19968, kWidest = 1040;
+    Problem gate_up(2 * kI, kH, seed), down(kH, kI, seed + 1);
+    const float scale = od::nvfp4_static_terms_scale(down.weight), most = 6.F * 448.F * down.weight.input_scale;
+    int exponent      = 0;
+    if (std::frexp(scale, &exponent) != 0.5F || !(6.F * 448.F / scale >= 4.F * most) || !(6.F * 448.F / scale <= 8.F * most)) {
+        std::cerr << "FAIL: the product's scale\n";
+        return 1;
+    }
+    const auto bits = activations(kH, kWidest, seed + 2);
+    DeviceBuffer input(bits.size() * 2), wide(std::size_t{2} * kI * kWidest * 2), product(std::size_t{kI} * kWidest * 2), output(std::size_t{kH} * kWidest * 2);
+    input.copy_from_host(bits.data(), input.bytes);
+    DeviceArena arena(od::nvfp4_column_terms_bytes(kWidest, kH, terms) + od::nvfp4_column_terms_bytes(kWidest, kI, terms) + 1024);
+    const auto packed = run_encoded(gate_up.weight, input, wide, arena, terms, 0.F, 0, kWidest);
+    const auto round  = [](float v) { return bf16_to_f32(f32_to_bf16(v)); };
+    std::vector<std::uint16_t> activated(std::size_t{kI} * kWidest);
+    for (std::size_t t = 0; t < kWidest; ++t) {
+        for (std::size_t i = 0; i < kI; ++i) {
+            const float gate = bf16_to_f32(packed[t * 2 * kI + i]), up = bf16_to_f32(packed[t * 2 * kI + kI + i]);
+            activated[t * kI + i] = f32_to_bf16(round(gate / (1.F + std::exp(-gate))) * up);
+        }
+    }
+    product.copy_from_host(activated.data(), product.bytes);
+    const auto want = run_encoded(down.weight, product, output, arena, terms, scale, 0, kWidest, true);
+    std::vector<std::uint16_t> widest;
+    int failures = 0;
+    for (int i = static_cast<int>(kTermWidths.size()); i >= 0; --i) { // the widest first
+        const int t = i == static_cast<int>(kTermWidths.size()) ? kWidest : kTermWidths[static_cast<std::size_t>(i)];
+        const Tensor x(input.p, DType::BF16, {kH, t});
+        Tensor y(output.p, DType::BF16, {kH, t});
+        cuda_check(cudaMemset(output.p, 0xff, output.bytes), "poison");
+        arena.reset();
+        const auto in = od::allocate_nvfp4_column_terms(arena, t, kH, terms), room = od::allocate_nvfp4_column_terms(arena, t, kI, terms);
+        cuda_check(cudaMemset(room.codes, 0xff, static_cast<std::size_t>(room.code_plane) * terms), "poison");
+        od::encode_nvfp4_column_terms(x, in, t > od::kRoundedMlpTermsRowMajor ? od::kNvfp4ColumnTermsTiled : od::Nvfp4ScaleLayout::RowMajor, 0.F, nullptr);
+        od::rounded_mlp_terms_nvfp4(in, gate_up.weight, down.weight, room, y, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "fused MLP in terms");
+        std::vector<std::uint16_t> got(std::size_t{kH} * t);
+        cuda_check(cudaMemcpy(got.data(), output.p, got.size() * 2, cudaMemcpyDeviceToHost), "read");
+        if (widest.empty()) {
+            widest = got;
+            double difference = 0, size = 0;
+            for (std::size_t v = 0; v < got.size(); ++v) {
+                const double a = bf16_to_f32(got[v]), b = bf16_to_f32(want[v]);
+                difference += (a - b) * (a - b), size += b * b;
+            }
+            const double distance = std::sqrt(difference / size);
+            std::cout << "muse fused MLP in " << terms << " terms: relative L2 " << distance << " from its projections\n";
+            if (!(distance < 1.0e-3)) {
+                std::cerr << "FAIL: the fused MLP in terms differs from its projections\n";
+                ++failures;
+            }
+        } else if (!std::equal(got.begin(), got.end(), widest.begin())) {
+            std::cerr << "FAIL: the fused MLP's bits in " << terms << " terms at T=" << t << " depend on the call's width\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 // rounded_mlp_fused_nvfp4 against the two projections as separate calls, with the SwiGLU between them computed here. The host's
 // exponential may round a value differently, so the comparison has a bound; the model's real test compares bits.
 int run_fused_mlp(std::uint32_t seed) {
@@ -397,7 +532,14 @@ INFERNIX_OP_TEST(linear_nvfp4_muse) {
         failures += run_terms(8704, 6656, 1581U);
         failures += run_terms(6656, 4096, 1591U);
         failures += run_terms(6656, 33280, 1611U);
-        // The drafter's MLP in its blocks of several lanes; the target's, whose quantizer is static, takes no such call.
+        for (const int terms : {2, 3}) { failures += run_terms_mlp(terms, 1700U + static_cast<std::uint32_t>(terms)); }
+        failures += run_terms(39936, 6656, 1711U);
+        failures += run_terms(6656, 19968, 1721U);
+        failures += run_fine_terms(39936, 6656, 1731U);
+        failures += run_fine_terms(6656, 19968, 1741U);
+        failures += run_fine_terms(8704, 6656, 1751U);
+        failures += run_fine_terms(6656, 4096, 1761U);
+        // The drafter's MLP in its blocks of several lanes.
         const std::vector<int> blocks{16, 33, 48, 64, 65, 112, 128};
         failures += run_terms(39936, 6656, 1621U, make_uncalibrated, blocks);
         failures += run_terms(6656, 19968, 1631U, make_uncalibrated, blocks);

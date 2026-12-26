@@ -56,6 +56,13 @@ void launch_invariant(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t 
 // AllowA4Residual (nvfp4_column_terms.h).
 void launch_terms(const Weight& w, const Nvfp4ColumnTerms& x, Tensor& y, cudaStream_t stream) {
     constexpr int K = Geometry::kInputRows;
+    if (x.terms == kNvfp4FineTerms) { // stages and blocks an SM as their planes leave room for
+        constexpr int kThree = kNvfp4FineTerms;
+        if (y.ne[1] <= 16) return launch_nvfp4_column_terms_tile<K, 16, 64, 256, 1, 4, 3, 2, kThree>(w, x, y, stream);
+        if (y.ne[1] <= 32) return launch_nvfp4_column_terms_tile<K, 32, 64, 256, 2, 4, 3, 1, kThree>(w, x, y, stream);
+        if (y.ne[1] <= 64) return launch_nvfp4_column_terms_tile<K, 32, 128, 256, 2, 4, 2, 1, kThree>(w, x, y, stream);
+        return launch_nvfp4_column_terms_tile<K, 64, 128, 256, 4, 2, 2, 1, kThree>(w, x, y, stream);
+    }
     if (y.ne[1] <= 16) return launch_nvfp4_column_terms_tile<K, 16, 64, 256, 1, 4, 3, 2>(w, x, y, stream);
     if (y.ne[1] <= 32) return launch_nvfp4_column_terms_tile<K, 32, 64, 256, 2, 4, 3, 2>(w, x, y, stream);
     if (y.ne[1] <= 64) return launch_nvfp4_column_terms_tile<K, 64, 64, 256, 4, 2, 3, 1>(w, x, y, stream);
@@ -66,5 +73,5 @@ bool uses_a4(std::int32_t, std::int32_t) { return false; }
 } // namespace
 
 const Nvfp4LinearShape kNvfp4N8704K6656{8704, 6656, launch_a16, nullptr, uses_a4, launch_invariant, false,
-                                        launch_terms, 128};
+                                        launch_terms, 128, 1, kNvfp4ColumnTerms, true};
 } // namespace infernix::ops::detail

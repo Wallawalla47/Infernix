@@ -57,7 +57,8 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     if (spec.lanes == 0 || spec.lanes > kMaxLanes || spec.context == 0 || spec.context > kTargetMaxContext ||
         spec.chunk == 0 || spec.chunk > spec.context || spec.drafts >= kMaxDraftWidth ||
         ((spec.int8_scores || spec.pv8) && spec.kv != KvCacheStorage::Int8Group64) ||
-        (spec.weights == WeightPrecision::Q8G128 ? spec.terms || spec.head_terms || (spec.a8 && spec.lossless) : spec.a8) ||
+        (spec.weights == WeightPrecision::Q8G128 ? spec.terms || spec.head_terms || spec.most_terms() != 0 || (spec.a8 && spec.lossless) : spec.a8) ||
+        spec.mlp_terms == 1 || spec.reply_terms == 1 || spec.most_terms() > 3 || (spec.most_terms() != 0 && spec.lossless) ||
         (spec.lossless && (spec.drafts != 0 || spec.copies != 0 || spec.terms || spec.head_terms || spec.gated ||
                            spec.kv != KvCacheStorage::BFloat16)) ||
         spec.copies > kMaxCopies || (spec.copies != 0 && spec.drafts != 0 && !spec.adaptive) || spec.pages < minimum_pages(spec) ||
@@ -75,7 +76,7 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     plan.state     = plan_target_state(layout, spec.lanes, spec.context + spec.overhang(), spec.pages, spec.kv, rows.empty() ? 0 : columns);
     plan.workspace = layout.add(spec.lossless ? TextTrunk::lossless_workspace_bytes(std::max(spec.chunk, columns), spec.context, spec.lora,
                                                                                     spec.bf16_logits ? std::max(columns, spec.score_rows) : 0, spec.weights)
-                                              : TextTrunk::workspace_bytes(spec.chunk, columns, spec.lora != 0, spec.weights),
+                                              : TextTrunk::workspace_bytes(spec.chunk, columns, spec.lora != 0, spec.weights, spec.most_terms()),
                                 256, "Muse trunk workspace");
     plan.sample    = layout.add(ops::sampling_workspace_capacity_bytes(kVocab, 1, sampled), 256, "Muse sampling workspace");
     plan.sample_top = layout.add(ops::sample_top_k_workspace_bytes(kVocab, sampled), 256, "Muse top-k workspace");
