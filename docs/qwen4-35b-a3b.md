@@ -116,8 +116,8 @@ py -3.11 -m tools.convert --model Qwen4-35B-A3B-FP8 --recipe qwen4_35b_a3b_fp8 ^
 ```
 
 - `qwen4_35b_a3b_fp8` converts [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) bit-exact: the
-  routed experts keep their E4M3FN codes and 128 x 128 tile scales (`fp8_e4m3fn_b128`, run with 16-bit activations and
-  exact sums), and every BF16 tensor keeps its dtype. The checkpoint stores the tile scales as F32 values that are all
+  routed experts keep their E4M3FN codes and 128 x 128 tile scales (`fp8_e4m3fn_b128`, run with 16-bit activations,
+  [their sums](#routes-and-precision) by route), and every BF16 tensor keeps its dtype. The checkpoint stores the tile scales as F32 values that are all
   BF16 values; the import takes each as its BF16 word and refuses any that is not.
 - Only the drafters are re-quantized, as in the RadixArk artifacts: the MTP drafter's experts in Q4 and its
   projections in Q8, and RadixArk's DFlash2 drafter with its MLP in NVFP4 and its other projections in Q8.
@@ -128,6 +128,35 @@ py -3.11 -m tools.convert --model Qwen4-35B-A3B-FP8 --recipe qwen4_35b_a3b_fp8 ^
   n-gram volume.
   `tools.flash_next.verify_artifact` checks a conversion word for word against the checkpoint: all 10,240 experts,
   1,469 tensors and 160,003,584 n-gram rows matched (2026-12-05).
+
+### Dense8 at load (`--weights dense8`)
+
+The FP8 and bit-exact artifacts keep the layers beside the routed experts in the 16 bits Qwen released them in, for the
+answers closest to Qwen's model. `--weights dense8` runs a Dense8 version of the same file: while it loads, the engine
+converts those layers to 8 bits and frees the 16-bit copies. Decode reads them whole in every round, so rounds take less
+time, and the VRAM they leave goes to the expert cache or the KV cache. The answers are slightly less exact. It is off by
+default (`--weights exact`).
+
+- Converted: the matrices a Dense8 artifact stores in Q8 (above), in the converter's own rounding, and the QSA input group,
+  which a Dense8 artifact keeps in BF16 and reads through an 8-bit copy. The bit-exact artifact's converted matrices
+  are the words of the Dense8 artifact made from the same checkpoint; its QSA input group may round a few values another
+  way than that artifact's copy. The GDN control projections, the router and the embedding stay BF16, and the
+  routed experts, the drafters and the n-gram table are untouched. The matrices take 3.3 GiB in BF16 and 1.8 GiB in Q8, and
+  the head 0.95 and 0.50 GiB; without the option most of them are packed without loss to about 12 bits a value.
+- What it costs on the FP8 artifact: mean KL divergence from Qwen's BF16 model rises from 0.0238 to 0.0255 in decode (+0.0017,
+  95 % interval 0.0010 to 0.0024; the same top token at 95.7 % of positions against 95.8 %). Basalt 0.11.0's 8-bit pack, whose
+  dense layers are 8-bit too, measures 0.0268 there. (283 texts of 512 tokens: WikiText, chat, code and reasoning, the mean of
+  the four kinds; INT8 KV, one request with DFlash2, 2026-12-25.)
+- What it brings on the FP8 artifact (without copies of repeated text, else at its defaults, INT8 KV, DFlash2, RTX 5090, 2026-12-26): 577 -> 741 tok/s with one
+  request over conversation, JSON, prose and edits of files (+22 to +30 % by kind), 595 -> 705 with two; the first token of
+  uncached prompts of 16K to 96K tokens 8.5 to 9.4 % sooner; about 630 more experts in VRAM.
+- The routes are a Dense8 artifact's. On the bit-exact artifact that includes its 8-bit-class prompt activations by
+  default (`--a16-activations` keeps the 16-bit class); the FP8 artifact keeps its own, 16-bit ones.
+- `--reproducible` takes it (the conversion is the same at every start). `--lossless` refuses it, and so does an artifact
+  whose dense layers are neither BF16 nor Q8. On a Dense8 artifact it changes nothing. A saved prefix cache is not shared
+  between a start with the option and one without.
+- The launcher offers it as **Dense layers** in the model's launch parameters; `infernix-perplexity` and `infernix-certify`
+  take the option too, and `infernix_bench` as `--weight-set`.
 
 ## N-gram tables
 
@@ -172,6 +201,10 @@ infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Q
 
 - `--max-context auto` takes the largest context one request can hold in the free VRAM; the lanes share that pool.
 - `--kv-dtype int8` stores the KV cache in 8 bits, about half the memory of `bf16`.
+- `--max-concurrency` is 1 unless given. For agents that start subagents take 4: in an agent replay (three sessions at once and eleven subagents, 130 requests, two
+  seeds; Dense8, 160,000 tokens of context, RTX 5090, 2026-12-26) the first token came after 0.23 s on average with four lanes and
+  0.42 s with two (the median 0.09 and 0.13 s), as fewer requests wait for a lane. A reply is written more slowly beside others: 426
+  against 508 tok/s. From its request to its end one took 1.9 against 2.1 s.
 - `--spec dflash2` drafts with the bundled DFlash2 drafter (`--spec auto` takes it too). It reads each of its five
   tapped layers' input as the next layer's attention sees it (the hyper-connection mix); the artifact records that
   (`feature_tap: mixer_input`). `--draft-tokens auto` verifies as many of its 7 drafts as their calibrated
@@ -193,9 +226,10 @@ infernix-serve.exe Qwen4-35B-A3B-FP8-Infernix-00001-of-00002.infernix --ngram-vo
 
 Every expert-offload option of the Flash-Next guide applies, with the same defaults:
 
-- `--expert-ram-layout exclusive` (the default) keeps in RAM only the experts VRAM does not hold, plus copies of the
-  ones a prefill borrows from VRAM; `full` keeps a RAM copy of every expert (31.1 GiB with the page-locking overhead).
-  Outputs are the same bits in both.
+- `--expert-ram-layout exclusive` keeps in RAM only the experts VRAM does not hold, plus copies of the ones a prefill borrows
+  from VRAM; `full` keeps a RAM copy of every expert (31.1 GiB with the page-locking overhead), which decode's fastest form
+  needs (`expert-fp8-decode`, [below](#routes-and-precision)). Without the option the engine takes `full` where RAM holds it
+  beside the n-gram table and the prefix cache, else `exclusive`. With `--reproducible` outputs are the same bits in both.
 - `--expert-ram-mib N` caps the experts' RAM; the rest are read from the artifact when used.
 - `--ngram-residency auto|ram|volume` places the n-gram table, as on Flash-Next: `auto` takes it into RAM while the
   experts keep their planned RAM beside it.
@@ -374,8 +408,7 @@ so greedy output differs from the engine before (the FP8 artifact's plain decodi
 bit-exact artifact runs the same projection, not measured; Dense8 stores it in Q8); the other steps keep every bit.
 `--reproducible` takes the same tiles in its prompt chunks, so its prompt bits change too (its outputs not measured);
 it stays deterministic and request-invariant, and its decode and verification calls, at most 8 columns a row, keep
-theirs. With the exclusive expert layout (RAM holds every expert VRAM does not; the default where it fits, as
-in the Run command) the staging also covers the rows rounds' verify calls, which then keep the fork route, and rounds
+theirs. With the exclusive expert layout (RAM holds every expert VRAM does not) the staging also covers the rows rounds' verify calls, which then keep the fork route, and rounds
 of eight requests draft. Each step against the one before it on one build (the same workload, wall seconds for the
 4,096 tokens, A B B A, temporary switches for the arms):
 
@@ -401,8 +434,9 @@ requests as the batch drains, at the seven-lane saving a round (0.6-0.9 ms over 
 and the cost check at one and four requests with 113 slots (eight lanes take 128). The time of every step in one A/B
 against the engine before 2026-12-06 was not measured.
 
-N-gram copies (`--ngram-draft-tokens`, alone or beside DFlash2; with the experts in VRAM `--spec auto` and `auto` copy up to
-15 tokens, [measurements](ngram.md#automatic-window)) and their trees (`--ngram-tree-nodes`) run as on
+N-gram copies (`--ngram-draft-tokens`, alone or beside DFlash2; with every expert in RAM or VRAM `--spec auto` and `auto` copy up to
+15 tokens, [measurements](ngram.md#automatic-window); on the FP8 artifact edits of files run 71 % and reprinted listings 31 % faster
+with them, code 0.6 % slower and other text 2 to 7 % faster: INT8 KV, RTX 5090, 105 prompts twice, 2026-12-26) and their trees (`--ngram-tree-nodes`) run as on
 Qwen3.8-Flash-Next ([n-gram trees](ngram.md#n-gram-trees)); with the experts in VRAM their tree rounds replay CUDA
 Graphs captured at startup, as DFlash2 trees' do. `--draft-tree-nodes N` (with `--spec dflash2`, `N` from
 `draft tokens + 2` to 32) or `auto` lets a one-request round verify a tree of DFlash2 drafts in place of its chain: the
@@ -475,8 +509,8 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   the 8 columns and rounds of five to seven take one draft a request (up to 14 columns), which measured faster there
   than plain rounds of five to seven, while a single 16-column cap for every row count (more drafts a request at four
   or fewer) lost 1.3 % at four lanes. Since 2026-12-06 its experts' narrow kernels take calls of up to 16 columns, and
-  with the exclusive expert layout (the default where it fits) the staging covers those calls' jobs, so they keep the
-  fork route and rounds of eight requests take one draft a request too (16 columns; 6.9 % less time at eight lanes
+  with the exclusive expert layout the staging covers those calls' jobs (with every expert in RAM they stage none, since 2026-12-26), so
+  rounds of eight requests take one draft a request too (16 columns; 6.9 % less time at eight lanes
   than plain rounds of eight). With the SSD tier's layout (RAM short of the experts VRAM does not hold) the staging
   keeps 64 slots and rounds of eight requests decode plain (a 16-column eight-row round there measured 0.6 % slower
   than plain, before the 16-column narrow calls). Rounds of five to eight requests verify past 8 columns on other kernels
@@ -569,7 +603,18 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   arms X P P X). On the perplexity quick set (INT8 KV) it scores 4.7109 against the exact route's 4.7094, KL 1.14e-2
   and the same top token at 96.1 % of positions; two precise routes differ by a KL of about 1.8e-2 on these
   4,096-token windows (the bit-exact NVFP4 artifact's default against its lossless route: 0.0184). Decode and
-  verification keep the exact route.
+  verification run `expert-fp8-decode`.
+- `expert-fp8-decode` (the FP8 artifact, since 2026-12-26): decode and verification calls of at most 16 columns run the experts
+  that lie in VRAM on BF16 tensor cores (each weight exact, x and h in BF16, one FP32 sum) instead of exact integer
+  sums. The CPU engine computes the others exactly, so an expert's rounding follows where it lies, which the requests before
+  decided: a request-coupling path, which `--reproducible` leaves out and `--no-fast-path expert-fp8-decode` turns off. With
+  every expert in RAM such a call copies none to the GPU, and up to eight columns the router's kernel plans it. A round of
+  one request with DFlash2 takes 5.90 ms instead of 6.93 (seven replies, INT8 KV, RTX 5090, 2026-12-26). Mean KL divergence
+  of decode from the artifact's own lossless route 0.0256 either way (paired difference -0.0001, 95 % interval -0.0006 to
+  +0.0005; the 283 texts of [Dense8 at load](#dense8-at-load---weights-dense8)).
+- `--fast-path expert-fp8-pair-2h1` (the FP8 artifact, opt-in): `expert-fp8-pair` with h as one term beside x's two. The first token of
+  uncached prompts of 16K to 96K tokens comes 8.6 to 9.4 % sooner; mean KL divergence of prompts from the artifact's lossless
+  route 0.0273 against 0.0257 (+0.0016, 95 % interval 0.0009 to 0.0023; 2026-12-26). `--a8-activations` (below) takes one term for both.
 - The bit-exact artifact's BF16 projections and hyper-connection mixers run on tensor-core tiles chosen by call width
   (since 2026-12-05; the mixers took the runtime-shape GEMM before, 1,976 us a mix at 4,096 columns against 365):
   its prompts read pp4096 18,734-18,741 tok/s and pp16384 18,240-18,264 against 11,728 and 11,544-11,547 (+59.8 %,
@@ -686,7 +731,9 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   19,377-19,386 against the exact limbs' 4,810-4,819 and 11,116-11,123 (+2.5 %, +74 %) and two terms' 4,872-4,873
   and 16,402-16,404 (+1.2 %, +18 %; INT8 KV, a fresh process and expert state a run, 2026-12-05). Perplexity quick set
   (INT8 KV): 4.7053 against the exact route's 4.7094, KL 0.0182 from it and top-1 agreement 95.0 % (two terms 0.0114
-  and 96.1 %; the bit-exact artifact's `--a8-activations` 0.0125 and 95.9 % from its default). On both NVFP4
+  and 96.1 %; the bit-exact artifact's `--a8-activations` 0.0125 and 95.9 % from its default). Mean KL divergence of its prompts
+  from Qwen's BF16 model, on the 283 texts of [Dense8 at load](#dense8-at-load---weights-dense8), is 0.0285 against 0.0238 with
+  two terms (+0.0047, 95 % interval 0.0039 to 0.0055; with `--weights dense8` 0.0254; 2026-12-26). On both NVFP4
   artifacts: the routed experts' prompt calls on `expert-a4-residual`'s two A4 terms in place of the 16-bit class's three
   (above). Three terms there measured 6.0 % slower than two at ~8K tokens (0 of 12 prompts faster; KL from the lossless
   route 0.0229 against 0.0235), three x terms with two h terms 4.3 % slower (KL 0.0232); a `--fast-path` request for

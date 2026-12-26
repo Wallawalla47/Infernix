@@ -217,8 +217,8 @@ __global__ void __launch_bounds__(256) encode_x_fp8_a8(const bf16* __restrict__ 
 
 // Gate/up of a wide pass's tiles on 8-bit activations: CTA (x, y) takes intermediates 32 x .. 32 x + 31 (their gate
 // rows, then their up rows) of the pass's planned tile y (64 columns), and writes each entry's h for them as one
-// MXFP8 group of every term into the entry's h row.
-template <class G, int Terms, bool kLora>
+// MXFP8 group of every one of HTerms terms into the entry's h row.
+template <class G, int Terms, int HTerms, bool kLora>
 __global__ void __launch_bounds__(fp8m::kThreads, Terms == 1 ? 3 : 2)
     gate_up_tile_fp8_a8(const std::uint8_t* __restrict__ x_mx, MoeDispatch dispatch, int top_k,
                         const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ tiles,
@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(fp8m::kThreads, Terms == 1 ? 3 : 2)
         float v[32];
 #pragma unroll
         for (int j = 0; j < 32; ++j) { v[j] = canon::bf16_to_f32(yh[j][tid]); }
-        fp8m::encode_group<G::kIntermediate, Terms>(
+        fp8m::encode_group<G::kIntermediate, HTerms>(
             v, h_rows + static_cast<std::size_t>(tl.first + tl.column0 + tid) * moe::wide::A16Planes<G>::kHRowBytes,
             i0 / 32);
     }
@@ -357,28 +357,30 @@ void launch_encode_x_fp8_a8(const Tensor& x, const MoeExpertSource& source, cons
 }
 
 // The wide jobs of a pass of a block-FP8 bank's MXFP8 wide call (planned by launch_plan_ggml; `tile_bound` bounds
-// the pass's tiles), on `terms` MXFP8 terms per activation (moe::wide::fp8_a8_terms): gate/up with SwiGLU and h's
-// MXFP8 terms, then down into `outputs`.
+// the pass's tiles), on the route's MXFP8 terms of x and h (moe::wide::fp8_a8_terms, fp8_a8_h_terms): gate/up with SwiGLU
+// and h's MXFP8 terms, then down into `outputs`.
 template <class G, bool kLora>
-void launch_tiles_fp8_a8(int terms, const ExpertLoraHook& lora, const MoeDispatch& dispatch, int top_k, const std::uint8_t* const* job_records,
+void launch_tiles_fp8_a8(moe::WideA16 route, const ExpertLoraHook& lora, const MoeDispatch& dispatch, int top_k, const std::uint8_t* const* job_records,
                          int base, int jobs, const moe::wide::ExpertsWorkspace& layout, bf16* outputs,
                          unsigned tile_bound, cudaStream_t stream) {
     static_assert(G::kIntermediate % fp8m::kGateUnits == 0 && G::kHidden % fp8m::kRows == 0);
     static_assert(moe::wide::fp8_a8_term_bytes(G::kIntermediate) * moe::wide::kFp8A8MaxTerms <=
                       moe::wide::A16Planes<G>::kHRowBytes,
                   "a wide entry's h terms fit its h row");
-    const auto run = [&]<int Terms>() {
-        gate_up_tile_fp8_a8<G, Terms, kLora><<<dim3(G::kIntermediate / fp8m::kGateUnits, tile_bound), fp8m::kThreads, 0, stream>>>(
+    const auto run = [&]<int Terms, int HTerms>() {
+        gate_up_tile_fp8_a8<G, Terms, HTerms, kLora><<<dim3(G::kIntermediate / fp8m::kGateUnits, tile_bound), fp8m::kThreads, 0, stream>>>(
             layout.x_terms_plane, dispatch, top_k, job_records, layout.tiles, layout.pass_tiles, base, jobs, layout.h_rows, lora);
         check_launch("fp8 a8 gate/up tiles");
-        down_tile_fp8_a8<G, Terms><<<dim3(G::kHidden / fp8m::kRows, tile_bound), fp8m::kThreads, 0, stream>>>(
+        down_tile_fp8_a8<G, HTerms><<<dim3(G::kHidden / fp8m::kRows, tile_bound), fp8m::kThreads, 0, stream>>>(
             dispatch, static_cast<int>(G::kHidden), job_records, layout.tiles, layout.pass_tiles, base, jobs, layout.h_rows,
             outputs);
         check_launch("fp8 a8 down tiles");
     };
-    if (terms == 1) {
-        run.template operator()<1>();
+    if (moe::wide::fp8_a8_terms(route) == 1) {
+        run.template operator()<1, 1>();
+    } else if (moe::wide::fp8_a8_h_terms(route) == 1) {
+        run.template operator()<2, 1>();
     } else {
-        run.template operator()<2>();
+        run.template operator()<2, 2>();
     }
 }

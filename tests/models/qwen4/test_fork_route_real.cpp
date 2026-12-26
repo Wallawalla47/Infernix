@@ -13,7 +13,10 @@
 // The rows case (Qwen4-35B-A3B's FP8 artifact and its bundled DFlash2 drafter, dflash2-rows by default) runs eight
 // lanes and eight requests: its rounds verify up to eight rows in one call of up to 16 columns, which a block-FP8 bank
 // takes on its narrow kernels (ops::moe_narrow_call_columns), so every call of 1-16 columns must keep the fork and a
-// 16-column call (an eight-row round's) must have; a bank whose narrow calls stop at 8 columns is skipped, reported.
+// 16-column call (an eight-row round's) must have; a bank whose narrow calls stop at 8 columns is skipped, reported. It asks for the
+// exclusive layout: with every expert in RAM such a bank's decode stages nothing (expert-fp8-decode). There its staged misses must land in
+// the expert cache, which keeps frames free for them: of a lone request's misses 6.5 % did, and 1.8 % when the calls' link shares were taken
+// away in every layout (its hits 74 and 62 %, 26 December 2026).
 // Skips (77) without INFERNIX_QWEN4_ARTIFACT or when every case is skipped; dflash2 and rows skip without
 // INFERNIX_QWEN4_DFLASH2.
 //
@@ -73,6 +76,7 @@ infernix::EngineOptions engine_options(const Setup& setup, std::string_view draf
     options.max_concurrency       = rows ? kRowsLanes : kLanes;
     options.max_pending_requests  = rows ? kRowsLanes : kLanes;
     options.context_cache.enabled = false;
+    if (rows) { options.expert_ram_layout = infernix::ExpertRamLayout::Exclusive; }
     // The rows case as the bench's `auto` runs it: the drafter's whole block, --draft-tokens auto.
     options.speculative.draft_tokens      = rows ? 0U : kDrafts;
     options.speculative.draft_tokens_auto = true;
@@ -163,6 +167,17 @@ Outcome run(const Setup& setup, std::string_view drafter) {
         }
         std::printf("%s: %d staging slots, every routed expert in RAM or VRAM\n", name.c_str(), slots);
         engine.generate(engine.prepare(prompt_input(kPrompts[0])), request_options());
+        if (rows) {
+            const auto cache = engine.runtime_stats().expert_cache;
+            check(cache.has_value(), "the Engine reports no expert cache");
+            if (cache) {
+                std::printf("rows: a lone request: %llu uses of experts, %llu hits, %llu landed, %llu served by the CPU\n",
+                            static_cast<unsigned long long>(cache->routed), static_cast<unsigned long long>(cache->hits),
+                            static_cast<unsigned long long>(cache->landed), static_cast<unsigned long long>(cache->cpu_served));
+                const double misses = static_cast<double>(cache->landed + cache->cpu_served);
+                check(static_cast<double>(cache->landed) > 0.035 * misses, "a lone request's decode landed too few of its misses in the expert cache");
+            }
+        }
         std::vector<infernix::GenerationHandle> handles;
         for (std::uint32_t i = 0; i < lanes; ++i) {
             handles.push_back(engine.submit(engine.prepare(prompt_input(kPrompts[i % 2])), request_options()));

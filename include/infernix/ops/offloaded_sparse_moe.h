@@ -160,12 +160,15 @@ void moe_dispatch(const MoeRouting& routing, std::int32_t experts, MoeDispatch& 
 /// that the caller keeps between calls and fills with 0xFF bytes before the first; two calls may not use it at once. The call's moe_experts
 /// follows on the same stream with x_prepared. A call of more than eight columns must split its larger experts (moe_split_columns, set in
 /// `dispatch`): a job's line holds eight entries.
+/// It also takes a call of at most eight columns on the block-FP8 bank whose misses the CPU serves and whose passes read the others in place
+/// (MoeExpertSource::misses_in_place, no fetch channel). It then makes moe_route_dispatch_plan's plan too and returns true: moe_experts follows
+/// with cpu_planned.
 struct MoeExpertSource;
 inline constexpr std::int32_t kMoeFrontColumns = 16;
 [[nodiscard]] std::size_t moe_front_exchange_bytes() noexcept;
 [[nodiscard]] bool moe_front_admits(const Tensor& x, const Tensor& router, const Tensor& score, const MoeExpertSource& source, std::int32_t top_k,
                                     std::int32_t max_jobs, void* workspace, const Tensor& outputs);
-void moe_front(const Tensor& x, const Tensor& router, const Tensor& score, std::int32_t top_k, void* exchange, MoeRouting& routing,
+bool moe_front(const Tensor& x, const Tensor& router, const Tensor& score, std::int32_t top_k, void* exchange, MoeRouting& routing,
                MoeDispatch& dispatch, std::int32_t* route_log, const MoeExpertSource& source, std::int32_t max_jobs, void* workspace,
                const Tensor& outputs, cudaStream_t stream);
 /// moe_route then moe_dispatch (experts = E of the logits), in one kernel for decode and
@@ -248,7 +251,8 @@ struct MoeCpuChannel {
     std::int32_t assist_share_wide      = 0;
     std::int32_t assist_ramp_from       = 0;
     // The arithmetic the service computes W4A16 jobs with (CpuMissService::Options::narrow_a16);
-    // moe_experts requires it to equal the source's narrow_a16, so a CPU-served miss keeps the GPU's bits.
+    // moe_experts requires it to equal the source's narrow_a16, so a CPU-served miss keeps the GPU's bits (but beside a block-FP8 bank's
+    // kBf16 passes, whose misses stay exact).
     offloaded_moe::NarrowA16 narrow_a16 = offloaded_moe::NarrowA16::kExact;
     // Whether the service computes 8-bit activation requests (CpuMissService::Options::ggml_a8); moe_experts
     // requires it to equal the source's MoeGgmlBank::a8 for a GGUF bank.
@@ -410,8 +414,13 @@ struct MoeExpertSource {
     // on neither its placement nor its column count; wider calls keep wide_a16's routes (WideA16::kA8: the 8-bit
     // wide route). The workspace is
     // the one wide_a16 sizes; a CPU channel must carry the same choice. W4A4 experts ignore it. kBf16: a call of at most
-    // kMaxColumns columns, or one whose dispatch splits its larger experts (moe_split_columns), on a bank that lies in VRAM.
+    // kMaxColumns columns, or one whose dispatch splits its larger experts (moe_split_columns), on an NVFP4 bank that lies in VRAM; or a
+    // call of at most 16 columns on a block-FP8 bank of Qwen4-35B-A3B's geometry, whose CPU channel computes its misses exactly (so an
+    // entry's rounding depends on where its expert lies).
     offloaded_moe::NarrowA16 narrow_a16 = offloaded_moe::NarrowA16::kExact;
+    // Such a block-FP8 call without a fetch channel reads the records of the misses that its CPU plan leaves to the GPU where they lie in
+    // host memory, in the resident experts' pass: nothing is staged, so none lands in a frame, and the fork is not used.
+    bool misses_in_place = false;
     // The reference call's column count (with MoeDispatch::route_offsets): every route choice made from the call's
     // width (a wide call, ggml-bf16-prefill's BF16 tiles, the 8-bit wide route) takes it instead of this call's. The
     // narrow kernels, the workspace and the CPU channel's width stay this call's. 0: this call's.

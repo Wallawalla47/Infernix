@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -63,6 +65,66 @@ void run() {
     CUDA_CHECK(cudaMemcpyAsync(table.data(), cache.table(0), sizeof(table), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     check(table[1] == frames[0] && table[2] == -1 && table[3] == frames[2], "wrong published landing frames");
+}
+
+// Returned frames stay free: for the landings, or where decode stages no miss (ExpertLayout::decode_lands false) for what its rounds miss, two
+// experts a layer at a time and none while the last ones are under way.
+void run_refill() {
+    DeviceContext device(0);
+    const auto stream = device.stream;
+    auto budget = open_vram_budget_source(0);
+    constexpr std::size_t stride = 128 * 1024;
+    constexpr std::uint32_t experts = 64;
+    RegisteredHostBuffer bank(experts * stride);
+    bank.pin();
+    for (const bool lands : {true, false}) {
+        const ExpertLayout layout{.layers = 1, .experts = experts, .top_k = 2, .decode_lands = lands};
+        ExpertResidency cache(layout, {reinterpret_cast<const std::uint8_t*>(bank.device_data())}, stride, 2, 0);
+        check(cache.resize(32, stream, *budget).frames == 32, "no frames for the refill");
+        ExpertResidency::SavedState state{.counts = std::vector<std::uint32_t>(experts, 1), .ranked = {}};
+        for (std::uint32_t e = 0; e < 32; ++e) { state.ranked.push_back(e); }
+        check(cache.warm_start(state, 16, 32, stream) == 32, "the warm start did not fill the frames");
+        const auto held = [&] {
+            int count = 0;
+            for (std::uint32_t e = 0; e < experts; ++e) { count += cache.host_table()[e] >= 0 ? 1 : 0; }
+            return count;
+        };
+        auto lease = cache.lend(8 * cache.frame_pitch(0), stream, {});
+        check(lease.valid() && held() <= 24, "the loan displaced no expert");
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        cache.give_back(lease, stream);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        cache.before_round(stream, true); // publishes what has loaded
+        check((cache.reserved_per_layer() > 0) == lands, "landing frames held where none lands, or none where they do");
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const int kept = held();
+        check(kept <= 24, "a returned loan loaded its victims at once");
+        const std::array<int, 4> missed{40, 41, 42, 43};
+        CUDA_CHECK(cudaMemcpyAsync(cache.route_log(), missed.data(), sizeof(missed), cudaMemcpyHostToDevice, stream));
+        cache.enqueue_route_download(stream, 2);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        // The loads wait for the table on `stream`, which waits here: they are under way until it goes on.
+        std::atomic<bool> go{false};
+        CUDA_CHECK(cudaLaunchHostFunc(stream, [](void* flag) {
+            while (!static_cast<std::atomic<bool>*>(flag)->load()) { std::this_thread::yield(); }
+        }, &go));
+        const auto loads = [&] { return cache.stats().promotions; };
+        const auto before = loads();
+        std::array<std::uint64_t, 2> seen{};
+        for (auto& count : seen) {
+            cache.after_round(stream, 2, 0);
+            count = loads() - before;
+        }
+        go = true;
+        CUDA_CHECK(cudaDeviceSynchronize());
+        cache.after_round(stream, 2, 0);
+        const auto all = loads() - before;
+        CUDA_CHECK(cudaDeviceSynchronize());
+        cache.before_round(stream, true);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        check(lands ? all == 0 : seen[0] == 2 && seen[1] == 2 && all == 4, "a round's misses fill the room, two a layer behind each other");
+        check(held() == kept + (lands ? 0 : 4), "the filled frames were not published");
+    }
 }
 
 // A warm start copies registered records from their device address. The
@@ -134,8 +196,9 @@ int main() {
     try {
         run();
         run_registered();
+        run_refill();
         run_shortages();
-        std::puts("PASS abandoned, rejected, shared and accepted expert landings, registered banks");
+        std::puts("PASS abandoned, rejected, shared and accepted expert landings, registered banks, refills without landings");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

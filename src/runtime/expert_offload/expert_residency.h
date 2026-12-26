@@ -73,6 +73,9 @@ struct ExpertLayout {
     // Serial passes may use additional free frames on prefill.
     // Zero keeps landing exclusive to decode and verification.
     std::uint32_t prefill_landing_slots = 0;
+    // Whether decode's staged misses land in free frames (S4). False where its calls stage none (MoeExpertSource::
+    // misses_in_place): no frame is held for them, and its rounds fill the cache's room with what they missed (kFillPerLayer).
+    bool decode_lands = true;
 };
 
 class ExpertResidency {
@@ -106,6 +109,11 @@ public:
     static constexpr std::uint32_t landing_stride(const ExpertLayout& layout) noexcept {
         return layout.prefill_landing_slots > kLandingSlots ? layout.prefill_landing_slots : kLandingSlots;
     }
+    // Where decode lands nothing (ExpertLayout::decode_lands), a decode round admits up to this many of a layer's missed experts while the cache
+    // has room, even on a smaller budget of its caller's, once the last loads have landed. A budget admits its own beside loads under way. So a
+    // few a layer are under way, and the next loan, which waits for them, waits a few ms. A loan's victims all at once were a queue of 140 ms before the next prompt call (Qwen4-35B-A3B FP8 behind a
+    // prompt of 96K tokens, 26 December 2026).
+    static constexpr std::size_t kFillPerLayer = 2;
     // LFRU counts halve every this many ticks (layer calls, ~170 plain rounds; design §9.3): on
     // greedy decode traces of 14 mixed requests, 9-12 % fewer misses than never halving. A pool
     // ticks once per call of its layers, so its period is this share of its layers.
@@ -479,6 +487,8 @@ private:
     void release_reservations();
     // Publishes the promotions whose copies have completed.
     void publish_landed();
+    // Whether every load issued so far has landed (published or not).
+    [[nodiscard]] bool loads_landed() const;
     // TEMPORARY (INFERNIX_TMP_REPLAY_BENCH): waits for and publishes every issued load, then holds
     // the residency fixed (no admission, eviction, landing or prompt seed; hits and routes still count).
     void freeze(cudaStream_t compute);

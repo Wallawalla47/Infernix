@@ -49,6 +49,8 @@ struct HostMemoryDemand {
     // --expert-ram-mib: at most this much RAM for the experts (less than full mode needs selects the
     // SSD tier even when more is free). Empty: what the ledger leaves.
     std::optional<std::uint64_t> expert_cap;
+    // expert_cap is the exclusive RAM layout's, not the user's: RAM and VRAM hold every expert between them.
+    bool exclusive_cap = false;
     // What this process may still page-lock for the device (pin_room()); empty: no limit beyond
     // RAM. Every pinned allocation draws on it; experts past it are kept resident in pageable RAM
     // for the CPU (the SSD tier's resident records).

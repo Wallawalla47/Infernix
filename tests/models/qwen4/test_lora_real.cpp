@@ -60,7 +60,8 @@
 //  11. --dynamic-lora alone, one kind of module gated at a time: a request that the gate leaves alone gives the outcome
 //      without any adapter, alone and beside selected ones. An adapter of several kinds can hide a site that forgets the
 //      mask: the shared expert's gate_proj and up_proj reached every request of a decode round, but only in an adapter
-//      without the router and the shared expert's score (IC-D165). `lora kinds` runs it alone.
+//      without the router and the shared expert's score (IC-D165). An artifact with BF16 dense layers refuses that kind
+//      on this route. `lora kinds` runs it alone.
 //
 // Runs on a resident-expert artifact (Dense8) and an offloaded one (FP8) alike. Skips (77) without
 // INFERNIX_QWEN4_ARTIFACT or when the artifact is not Qwen4-35B-A3B; INFERNIX_QWEN4_NGRAM names the n-gram volume.
@@ -74,6 +75,9 @@
 #include "models/resume_cold_probe.h"
 #include "models/engine_host.h"
 #include "infernix/engine.h"
+#include "artifact/reader.h"
+#include "models/load_options.h"
+#include "models/qwen4/load.h"
 
 #include <nlohmann/json.hpp>
 
@@ -675,7 +679,25 @@ void more_kinds_section() {
     }
 }
 
+// Whether the artifact stores its dense layers in BF16 (Qwen's FP8 and BF16 repositories): the plan names their format without loading them.
+bool dense_bf16() {
+    infernix::models::LoadOptions load;
+    load.stream_experts = true;
+    load.pack_bf16      = false;
+    const infernix::artifact::Reader reader{std::filesystem::path(g_artifact)};
+    return infernix::models::qwen4::plan_load(reader, load).config().text.dense_format == infernix::QType::BF16;
+}
+
+// What the Engine says when it does not start; empty when it does.
+std::string refusal(const Setup& setup) {
+    try {
+        const infernix::Engine engine(generation(setup), infernix::test::engine_host());
+    } catch (const std::exception& error) { return error.what(); }
+    return {};
+}
+
 void kinds_section() {
+    const bool bf16 = dense_bf16();
     const Outcomes stock = play("11. no adapter", {}).first;
     struct Kind {
         const char* name;
@@ -689,7 +711,15 @@ void kinds_section() {
     for (const Kind& kind : kinds) {
         const std::filesystem::path dir = g_dir / (std::string("kind_") + kind.name);
         write_adapter(dir, false, true, kind.modules);
-        check_gated_kind(stock, std::string("11. ") + kind.name + " gated alone", dir);
+        const std::string name = std::string("11. ") + kind.name + " gated alone";
+        if (bf16 && std::string(kind.name) == "shared_gate_up") {
+            // Unadapted, a BF16 shared expert never rounds these two; for an adapter's terms it does, for every request of a round.
+            const std::string said = refusal({.sidecar = g_dir / "gated.safetensors", .gated_lora = dir, .dynamic = true});
+            check(said.find("takes no adapter on the shared expert's gate_proj or up_proj") != std::string::npos,
+                  name + ": refused on the reproducible route where the artifact stores them in BF16" + (said.empty() ? " (the Engine started)" : ""));
+            continue;
+        }
+        check_gated_kind(stock, name, dir);
     }
 }
 

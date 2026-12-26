@@ -316,7 +316,7 @@ void ProgramImpl::commit_body(std::int32_t batch, std::int32_t W, std::span<cons
     // tokens). Resident experts only: the offloaded expert cache's configurations (Flash-Next, FP4-Local) were not
     // measured and keep the serial commit.
     const bool context    = rows.empty() && dflash2_ && !mtp_;
-    const bool fork       = context && options_.resident_experts;
+    const bool fork       = context && overlap_.commit_stream != nullptr;
     const cudaStream_t cs = fork ? overlap_.commit_stream : s;
     if (fork) {
         CUDA_CHECK(cudaEventRecord(overlap_.commit_events[0], s));

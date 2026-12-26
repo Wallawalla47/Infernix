@@ -450,9 +450,12 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
                           kMaxStagingSlots);
     };
     const std::int32_t rows_width = row_rounds(o, d, lanes) ? std::min(d.round_columns, d.fork_columns) : 0;
+    // Decode that reads its misses in place stages none: the slots serve prompt calls alone.
+    const bool in_place = o.fast_paths.expert_fp8_decode && o.expert_ram_bytes == 0 && !o.expert_ram_exclusive &&
+                          c.expert_format == QType::FP8_E4M3FN_B128;
     d.staging_slots               = o.resident_experts                                   ? 0
                                     : fixed_slots > 0                                     ? fixed_slots
-                                    : o.expert_ram_bytes != 0 && !o.expert_ram_exclusive ? kStagingSlots
+                                    : in_place || (o.expert_ram_bytes != 0 && !o.expert_ram_exclusive) ? kStagingSlots
                                                                                          : fork_slots(std::max(d.max_width, rows_width));
     d.staging       = static_cast<std::size_t>(d.staging_slots) * d.record_stride;
 
@@ -524,7 +527,9 @@ std::vector<std::uint8_t> ProgramImpl::kv_chunks(const DeviceLayout& d, std::uin
 
 ops::offloaded_moe::WideA16 ProgramImpl::wide_a16(const ProgramOptions& o) noexcept {
     if (o.fast_paths.a8_experts_wide || o.fast_paths.fp8_a8_experts_wide) { return ops::offloaded_moe::WideA16::kA8; }
-    if (o.fast_paths.expert_fp8_pair) { return ops::offloaded_moe::WideA16::kFp8Pair; }
+    if (o.fast_paths.expert_fp8_pair) {
+        return o.fast_paths.expert_fp8_2h1 ? ops::offloaded_moe::WideA16::kFp8Pair2H1 : ops::offloaded_moe::WideA16::kFp8Pair;
+    }
     if (o.fast_paths.expert_a4_terms == 3) {
         return o.fast_paths.expert_a4_h_terms == 2 ? ops::offloaded_moe::WideA16::kA4Residual3H2
                                                    : ops::offloaded_moe::WideA16::kA4Residual3;
@@ -882,8 +887,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         const auto policy = experts_format != QType::NVFP4_MUL && experts_format != QType::FP8_E4M3FN_B128
                                 ? ExpertResidency::VramPolicy::Adaptive
                                 : ExpertResidency::VramPolicy::Lfru;
-        residency_ = std::make_unique<ExpertResidency>(expert_layout(c_), std::move(banks), record_stride,
-                                                       plan_.route_columns, device_.device, host_strides, policy);
+        auto layout         = expert_layout(c_);
+        layout.decode_lands = !misses_in_place();
+        if (options_.fast_paths.expert_fp8_decode && !misses_in_place()) {
+            diagnostic("8-bit experts: decode stages its misses, since not every expert is kept in RAM (the exclusive layout or the SSD tier); "
+                       "--expert-ram-layout full keeps them all where RAM allows");
+        }
+        residency_ = std::make_unique<ExpertResidency>(layout, std::move(banks), record_stride, plan_.route_columns, device_.device,
+                                                       host_strides, policy);
         if (!csf_banks.empty()) { residency_->set_csf(csf_banks, parameters_.layers.front().moe.bank->shape()); }
     }
     frames_ = std::make_unique<runtime::expert_offload::ElasticFrames>(
@@ -919,15 +930,16 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     experts.shared_stream = overlap_.shared_stream;
     experts.shared_events = overlap_.shared_events;
     experts.shared_early  = options_.shared_expert_early;
-    if (options_.resident_experts) {
+    if (options_.resident_experts || misses_in_place()) {
         const std::size_t bytes = ops::moe_front_exchange_bytes();
         CUDA_CHECK(cudaMalloc(&overlap_.front_exchange, bytes));
         clear_front_exchange();
         experts.front_exchange = overlap_.front_exchange;
     }
-    // Resident experts only. An offloaded model's uploads push the lines out again and its rounds wait for the link: Flash-Next's next
-    // parent took 25 to 28 us instead of 18.6 behind the same requests.
-    if (options_.resident_experts) {
+    // An offloaded model's uploads push the lines out again and its rounds wait for the link: Flash-Next's next parent took 25 to 28 us instead of
+    // 18.6 behind the same requests. Qwen4-35B-A3B FP8 with every expert in RAM or VRAM uploads a tenth of that and gains: 466.4 -> 517.0 tok/s with one request, a round 6.24 ->
+    // 5.71 ms (INT8 KV, DFlash2, six replies a start, two starts an arm, RTX 5090, 26 December 2026).
+    if (options_.resident_experts || fp8_in_memory()) {
         CUDA_CHECK(cudaStreamCreateWithPriority(&overlap_.ahead_stream, cudaStreamNonBlocking, least_priority));
         for (auto& event : overlap_.ahead_events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
         experts.ahead_stream = overlap_.ahead_stream;
@@ -944,7 +956,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         experts.split_events = overlap_.split_events;
     }
     // The branch a graphed DFlash2 commit runs its fold, tails and PLE commit on, beside the drafter's context
-    // (commit_body; resident experts only).
+    // (commit_body; resident experts only: Qwen4-35B-A3B FP8 was level with it, 517.0 and 516.9 tok/s, 26 December 2026).
     if (options_.resident_experts) {
         CUDA_CHECK(cudaStreamCreateWithPriority(&overlap_.commit_stream, cudaStreamNonBlocking, side_priority));
         for (auto& event : overlap_.commit_events) {
@@ -1359,6 +1371,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     experts.landing       = residency_->landing_table();
     experts.landed        = residency_->landed_log();
     experts.landing_slots = static_cast<std::int32_t>(ExpertResidency::kLandingSlots);
+    experts.misses_in_place = misses_in_place();
     experts.tail_skip_rank = static_cast<std::int32_t>(options_.expert_tail_skip);
     if (tier_) {
         for (std::uint32_t l = 0; l < c_.num_hidden_layers; ++l) {

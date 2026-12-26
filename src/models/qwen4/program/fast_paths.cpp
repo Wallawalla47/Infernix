@@ -795,6 +795,32 @@ constexpr std::array kQualified{
     Qualification{FastPath::ExpertFp8Pair,
                   {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // The same with its dense layers in 8 bits (--weights dense8): the expert tiles read neither the dense weights nor the
+    // KV, so the kernels that were timed are the ones that run.
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair,
+                  {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen4-35B-A3B FP8's decode experts on BF16 tensor cores (expert-fp8-decode), the misses on the CPU alone where every expert is in RAM, the
+    // call planned in the router's kernel. Op level: infernix_offloaded_moe_fp8_b16_test. infernix-serve, INT8 KV, one request, DFlash2, seven
+    // replies a start, two starts an arm (RTX 5090, 26 December 2026): a round 6.93 -> 5.90 ms, of which 6.93 -> 6.32 is the arithmetic, 6.09 the
+    // misses, 5.90 the plan; every kind of text faster. Decode KL from the artifact's own lossless route on 283 texts .0256 -> .0256, paired
+    // difference -.0001 [-.0006, +.0005]. Every KV format and both dense formats: the experts' kernels read neither.
+    Qualification{FastPath::ExpertFp8Decode, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Decode, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Decode, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Decode, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Decode, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Decode, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Decode, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Decode, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Decode, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Decode, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Decode, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Decode, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
     // Qwen4-35B-A3B's kernel fast-path sweep (the owner's decision 7 and fast-path rule, 2026-12-04/05; Dense8, INT8 KV,
     // RTX 5090, arms D X X D). router-mma (the prefill router [257, 2048] on BF16 tensor cores: products exact in FP32,
     // another summation order), infernix_bench with production drafting, 3 repetitions after a warm-up: pp4096
@@ -865,7 +891,8 @@ const char* kv_name(KvCacheStorage kv) {
 DenseKernels dense_kernels(QType qtype) noexcept {
     switch (qtype) {
     case QType::Q8_G32_FP16: return DenseKernels::Q8;
-    // bf16_p12 decodes to the BF16 weights and runs the BF16 kernels' arithmetic on them.
+    // bf16_p12 decodes to the BF16 weights and runs the BF16 kernels' arithmetic on them, but for the hyper-connection mixers'
+    // decode calls (hyper_connection_mix_mma.cu), whose criteria are the fused route's.
     case QType::BF16:
     case QType::BF16_P12: return DenseKernels::Bf16;
     case QType::FP8_E4M3FN_ROW_BF16: return DenseKernels::Fp8Row;
@@ -1007,7 +1034,9 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Block-FP8 experts' prompt jobs on two MXFP8 terms (ops::offloaded_moe::WideA16::kFp8Pair): the geometry
     // fp8_expert_a8.cuh's tiles are built for, Qwen4-35B-A3B FP8's 2,048 / 512. Flash-Next's official FP8 import
     // (2,560 / 512) has no such tiles.
-    case FastPath::ExpertFp8Pair: return configuration.fp8_experts && configuration.hidden == kQwen4MoeHidden;
+    case FastPath::ExpertFp8Pair:
+    case FastPath::ExpertFp8Pair2H1: // opt-in only: 9 % more prompt speed, KL .0273 against .0257 from the lossless route (26 December 2026)
+    case FastPath::ExpertFp8Decode: return configuration.fp8_experts && configuration.hidden == kQwen4MoeHidden;
     case FastPath::AttentionA4Residual:
     case FastPath::HeadA4Residual3:
     case FastPath::ReplyMlpA4Residual: return false; // Muse Glimmer 1.5's
@@ -1079,7 +1108,8 @@ bool FastPathSelection::request_invariant() const noexcept {
         // and grouped prompts share between requests. ggml-bf16-prefill routes a prompt's GGUF projections by its calls' widths, whose
         // boundaries prefix-cache resumes move; f16-accumulate-prefill likewise its FP8 and MXFP8 projections,
         // and router-mma the router. screened-lm-head screens a round only when every row of it may be screened.
-        // prefill-groups gives a grouped prompt's expert jobs the other prompts' entries.
+        // prefill-groups gives a grouped prompt's expert jobs the other prompts' entries. expert-fp8-decode rounds an expert by where it
+        // lies, which the requests before decided.
         // q8-dual-int8 couples nothing: it routes by the projection's shape, not the call's width, so every prefill
         // call of an admitted problem takes it, grouped or resumed (its qualification above).
         // gdn-f16-accumulate couples nothing: without free-cache-resume a prompt's calls start on the prefill chunk
@@ -1090,7 +1120,7 @@ bool FastPathSelection::request_invariant() const noexcept {
                path == FastPath::FreeCacheResume || path == FastPath::Preemption || path == FastPath::Q8SlicedK ||
                path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3 ||
                path == FastPath::ExpertA4Residual3H2 || path == FastPath::ExpertA4ResidualDecode ||
-               path == FastPath::ExpertFp8Pair ||
+               path == FastPath::ExpertFp8Pair || path == FastPath::ExpertFp8Pair2H1 || path == FastPath::ExpertFp8Decode ||
                path == FastPath::Fp8A8Pair || path == FastPath::Fp8A8PairBlock32 ||
                path == FastPath::GgmlBf16Prefill || path == FastPath::F16AccumulatePrefill ||
                path == FastPath::RouterMma || path == FastPath::ScreenedLmHead || path == FastPath::PrefillGroups;
@@ -1120,7 +1150,9 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
                                   : selected(FastPath::ExpertA4Residual)  ? 2
                                                                           : 0,
             .expert_a4_narrow   = selected(FastPath::ExpertA4ResidualDecode),
-            .expert_fp8_pair    = selected(FastPath::ExpertFp8Pair),
+            .expert_fp8_pair    = selected(FastPath::ExpertFp8Pair) || selected(FastPath::ExpertFp8Pair2H1),
+            .expert_fp8_2h1     = selected(FastPath::ExpertFp8Pair2H1),
+            .expert_fp8_decode  = selected(FastPath::ExpertFp8Decode),
             .gdn_arithmetic    = selected(FastPath::GdnF16Accumulate) ? ops::GdnChunkArithmetic::Fp16Accumulate
                                                                        : ops::GdnChunkArithmetic::Compensated,
             .router_mma        = selected(FastPath::RouterMma)};
@@ -1140,6 +1172,10 @@ FastPathSelection select_fast_paths(const Config& config, bool output_head_scree
                                         "(three A4 terms, or 16-bit activations with --no-fast-path "
                                         "expert-a4-residual-3)");
         }
+        if (path == FastPath::ExpertFp8Pair2H1 && options.a8_activations) {
+            throw std::invalid_argument("fast path expert-fp8-pair-2h1: --a8-activations runs the prompt experts on one term for both activations; "
+                                        "give one of the two");
+        }
         if (!fast_path_applies(path, out.configuration, options)) {
             throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
                                         " does not apply to " + describe(out.configuration));
@@ -1154,14 +1190,15 @@ FastPathSelection select_fast_paths(const Config& config, bool output_head_scree
         // prompt experts step aside where an option gives the prompt experts its own route: --a8-activations' two
         // terms (A8Routes), --expert-a4-activations' W4A4 prompt calls (MoeConfig::a4_prompts), a `--fast-path
         // expert-a4-residual` or `expert-a4-residual-3h2` request for another A4 route. A candidate keeps the three
-        // terms.
+        // terms. expert-fp8-pair steps aside for `expert-fp8-pair-2h1` alike.
         const auto asked = [&](FastPath other) {
             return std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(), other) !=
                    options.fast_path_candidates.end();
         };
-        const bool own_prompt_experts = path == FastPath::ExpertA4Residual3 && out.configuration.hidden == kQwen4MoeHidden &&
+        const bool own_prompt_experts = (path == FastPath::ExpertA4Residual3 && out.configuration.hidden == kQwen4MoeHidden &&
                                         (options.a8_activations || config.text.moe.a4_prompts ||
-                                         asked(FastPath::ExpertA4Residual) || asked(FastPath::ExpertA4Residual3H2));
+                                         asked(FastPath::ExpertA4Residual) || asked(FastPath::ExpertA4Residual3H2))) ||
+                                        (path == FastPath::ExpertFp8Pair && asked(FastPath::ExpertFp8Pair2H1));
         const bool qualified = options.fast_paths && !own_prompt_experts &&
                                fast_path_applies(path, out.configuration, options) &&
                                fast_path_qualified(path, out.configuration) &&

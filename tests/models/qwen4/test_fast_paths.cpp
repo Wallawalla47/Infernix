@@ -949,15 +949,49 @@ int main() {
             failures += check(fp8_paths.configuration.fp8_experts && fp8_paths.selected(FastPath::ExpertFp8Pair) &&
                                   fp8_paths.forward().expert_fp8_pair && !fp8_paths.request_invariant(),
                               "expert-fp8-pair runs by default on the FP8 35B and couples requests");
+            // expert-fp8-decode: on by default there alone, coupling requests; off on its own, and with --reproducible.
+            infernix::EngineOptions plain_decode = int8, exact_decode = int8;
+            plain_decode.fast_path_exclusions = {FastPath::ExpertFp8Decode, FastPath::ExpertFp8Pair};
+            exact_decode.fast_paths           = false;
+            failures += check(fp8_paths.selected(FastPath::ExpertFp8Decode) && fp8_paths.forward().expert_fp8_decode &&
+                                  !q::select_fast_paths(q35_fp8, false, plain_decode).forward().expert_fp8_decode &&
+                                  !q::select_fast_paths(q35_fp8, false, exact_decode).forward().expert_fp8_decode &&
+                                  !q::select_fast_paths(bitexact, false, int8).selected(FastPath::ExpertFp8Decode) &&
+                                  !q::select_fast_paths(fp8_import, false, int8).selected(FastPath::ExpertFp8Decode),
+                              "expert-fp8-decode runs by default on the FP8 35B alone");
+            plain_decode.fast_path_exclusions = {FastPath::ExpertFp8Pair};
+            const auto decode_alone           = q::select_fast_paths(q35_fp8, false, plain_decode);
+            failures += check(decode_alone.selected(FastPath::ExpertFp8Decode) && !decode_alone.request_invariant(), "expert-fp8-decode alone couples requests");
             // It shares the bit-exact NVFP4 artifact's registry key, whose three A4 terms do not reach its banks.
             failures += check(!fp8_paths.selected(FastPath::ExpertA4Residual3) && fp8_paths.forward().expert_a4_terms == 0,
                               "the FP8 35B selects no A4 prompt-expert path");
+            // --weights dense8: 8-bit dense layers beside the same expert tiles, whose route must not be lost with the
+            // dense format; its own prompt activations stay 16-bit (Dense8's 8-bit default is the NVFP4 experts').
+            q::Config q35_dense8         = q35_fp8;
+            q35_dense8.text.dense_format = QType::Q8_G32_FP16;
+            const q::FastPathSelection dense8_paths = q::select_fast_paths(q35_dense8, true, int8);
+            failures += check(dense8_paths.selected(FastPath::ExpertFp8Pair) && dense8_paths.selected(FastPath::ExpertFp8Decode) && dense8_paths.selected(FastPath::Q8DualInt8) &&
+                                  dense8_paths.selected(FastPath::ScreenedLmHead) && dense8_paths.selected(FastPath::RouterMma) &&
+                                  !dense8_paths.selected(FastPath::ExpertA4Residual3) && !q::a8_activations_by_default(q35_dense8),
+                              "the FP8 35B with 8-bit dense layers keeps expert-fp8-pair and takes Dense8's dense paths");
             failures += check(q::select_fast_paths(q35_fp8, true, int8).selected(FastPath::ScreenedLmHead) &&
                                   !fp8_paths.selected(FastPath::ScreenedLmHead),
                               "the FP8 35B's BF16 head takes screened-lm-head where the loader bound its screen");
             failures += check(!q::select_fast_paths(bitexact, false, int8).selected(FastPath::ExpertFp8Pair) &&
                                   !q::select_fast_paths(fp8_import, false, int8).selected(FastPath::ExpertFp8Pair),
                               "expert-fp8-pair: neither the bit-exact NVFP4 35B nor Flash-Next's FP8 import");
+            // expert-fp8-pair-2h1: only where asked for, then in place of expert-fp8-pair.
+            infernix::EngineOptions one_h = int8;
+            one_h.fast_path_candidates    = {FastPath::ExpertFp8Pair2H1};
+            const auto two_and_one        = q::select_fast_paths(q35_fp8, false, one_h);
+            failures += check(!fp8_paths.selected(FastPath::ExpertFp8Pair2H1) && !fp8_paths.forward().expert_fp8_2h1 &&
+                                  two_and_one.selected(FastPath::ExpertFp8Pair2H1) && !two_and_one.selected(FastPath::ExpertFp8Pair) &&
+                                  two_and_one.forward().expert_fp8_pair && two_and_one.forward().expert_fp8_2h1 &&
+                                  refusal(bitexact, one_h).find("does not apply") != std::string::npos,
+                              "expert-fp8-pair-2h1 is an opt-in that takes expert-fp8-pair's place");
+            one_h.a8_activations = true;
+            failures += check(refusal(q35_fp8, one_h).find("--a8-activations") != std::string::npos,
+                              "--a8-activations refuses expert-fp8-pair-2h1");
             infernix::EngineOptions asked = int8;
             asked.fast_path_candidates    = {FastPath::ExpertFp8Pair};
             failures += check(refusal(bitexact, asked).find("does not apply") != std::string::npos &&

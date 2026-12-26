@@ -420,8 +420,28 @@ Outside Phase A:
     decode plain; the bit-exact artifact's +2.0 % and +2.7 % at seven and eight lanes with eight rows are given up for
     one ceiling ([Drafting](../qwen4-35b-a3b.md#drafting)). A fixed `--draft-tokens` and mtp-rows keep rounds within
     8 columns.
+  - **Decode on tensor cores (`expert-fp8-decode`, 2026-12-26; measurements in the [registry](model-quality.md#67-fast-path-registry)).**
+    Calls of up to 16 columns run the jobs whose records lie in a frame on BF16 tensor cores (`narrow_b16_fp8.cuh`). The CPU
+    service computes the others, exactly. Where every expert is in RAM (`ProgramImpl::misses_in_place`) such a call has neither
+    link share nor staging nor landing: a miss read over the link inside a kernel holds its blocks while they wait. Up to
+    eight columns the router's kernel plans it (`moe_front`, as resident experts' calls). The cache fills by the policy's
+    admissions, two a layer a round while it has room (`ExpertResidency::kFillPerLayer`), and a returned loan reloads nothing:
+    its victims all at once were a queue of 140 ms before the next prompt call. With the exclusive layout or
+    the SSD tier a call keeps its fetch channel, its shares, the fork and the landings. Unless an expert may be on the SSD alone, a
+    drafted column is priced at 0.12 of a plain round and the next layer's dense weights are asked for ahead (`fp8_in_memory`).
 - BF16 experts on the offloaded Program would need BF16 expert kernels at 2048/512; not planned. The NVIDIA NVFP4
   artifact would follow if NVIDIA publishes one.
+
+**Dense8 at load (`--weights dense8`, 2026-12-25).** Nano's option on this model: opt-in, since the FP8 and bit-exact
+artifacts are the ones chosen for quality (owner). `models/qwen4/load.cpp dense8_objects` names the set, a Dense8
+artifact's Q8 classes and the QSA input parent; `quantize_q8_objects` converts them on the GPU from their transient BF16
+copies with `q8_g32_canonical_v1`, the converter's rounding, before BF16 packing takes the rest. Everything that follows the
+dense format reads it as loaded (`LoadPlan::Impl::loaded_form`): the fast paths' configuration, the head's screen, the
+drafter's head kernel and the VRAM plan, so the routes are Dense8's. The parent is converted rather than copied (`parent_q8`):
+no route of the option reads its BF16 words. `expert-fp8-pair` is registered for Q8 dense layers too, or the FP8
+artifact's prompts would fall back to the exact limbs. The option was asked for after the comparison with Basalt, whose
+8-bit pack also rounds its dense layers. `infernix_qwen4_dense8_weights_real_test` holds the bit-exact artifact's converted
+matrices to the Dense8 artifact's words.
 
 ### 6.2 Converter work (`tools/convert/qwen4.py`)
 
@@ -637,14 +657,15 @@ bounds.
   plain inject's bits (§15A). The cost is measured in P2.
 - **Template.** Flash-Next's fused 2560 mixer (`hyper_connection_mix_fused.cu`), templated on H, chunk count and
   shared bytes. It is instantiated at 2048/256 and its tests are extended from 2560/320 (`test_hyper_connection.cpp:64`).
-- **Decode on tensor cores (Q8 matrices, one to sixteen columns; `hyper_connection_mix_mma.cu`, 2026-12-22).** Dense8's
+- **Decode on tensor cores (one to sixteen columns; `hyper_connection_mix_mma.cu`; Q8 matrices 2026-12-22, `bf16_p12` 2026-12-26).** Dense8's
   mixers, here and on Flash-Next. The fused route held Rn in 64 to 80 KB of shared memory and up to 184 registers a thread,
   so no block of the next kernel fitted beside one of its own. Now every value is formed where it is read, a block holds
   21 to 37 KB, and the weights leave for it before the wait. x and m are BF16 pairs, a group of 32 codes is two exact products
   an operand, and a cluster of eight blocks sums W_down's rows over all of K, so the second kernel reads 8 KB at 8 columns, not
   33. A column's bits are the same in every call of 1 to 16 columns. The fused route's criteria against the FP64 oracle hold
   (`infernix_hyper_connection_test`, both widths). In a drafted round the mixers' own time on the critical path fell from 711 to
-  440 µs of 4.4 ms (node trace, RTX 5090). BF16 and `bf16_p12` matrices keep the fused route.
+  440 µs of 4.4 ms (node trace, RTX 5090). `bf16_p12` matrices take the same kernels: eight weights are eight code bytes and a word of
+  exponent nibbles, decoded to the checkpoint's BF16 words. Plain BF16 matrices (a mixer that `--lora` merged into) keep the fused route.
 - **Oracle.** An FP64 mixer reference with the BF16 rounding points of Flash-Next §16.5.
 - **Bench.** `infernix_hyper_connection_bench` at 2048/256, T = 1-8 and the prefill widths. The target is ≤ 4 µs of
   non-bandwidth time a mixer at T = 1. Above that, §8's predictions drop by up to 0.13 ms a token.

@@ -116,7 +116,7 @@ std::string HostMemoryLedger::describe() const {
                   gib(demand.pageable), gib(demand.load_staging), gib(demand.process_growth), gib(expert_ram),
                   gib(full_need), gib(demand.expert_banks), gib(demand.full_margin), gib(expert_pinned),
                   gib(expert_pageable), commit_limited ? ", limited by the page file" : "",
-                  capped ? ", capped by --expert-ram-mib" : "",
+                  !capped ? "" : demand.exclusive_cap ? ", the exclusive layout's share" : ", capped by --expert-ram-mib",
                   pin_capped ? ", pinned share capped by --expert-pin-mib" : pin_limited ? ", pinned share limited by the pin room" : "",
                   placement == ExpertPlacement::Full ? "full mode (every expert in RAM)"
                                                      : "SSD tier (experts not in RAM are read from the artifact)");
@@ -140,6 +140,11 @@ std::string HostMemoryLedger::summary() const {
     if (expert_ram >= full_need) {
         std::snprintf(line, sizeof(line), "RAM: %.1f of %.1f GiB free; every expert fits in RAM (%.1f GiB)%s",
                       gib(snapshot.available_physical), gib(snapshot.total_physical), gib(demand.expert_banks), split);
+    } else if (capped && demand.exclusive_cap) {
+        std::snprintf(line, sizeof(line),
+                      "RAM: %.1f of %.1f GiB free; %.1f GiB for the experts VRAM does not hold (%.1f GiB would keep a copy of "
+                      "every one: --expert-ram-layout full)%s",
+                      gib(snapshot.available_physical), gib(snapshot.total_physical), gib(expert_ram), gib(full_need), split);
     } else {
         // Against what every expert needs in RAM (full_need: the records and the full mode's margin): the records
         // alone can fit while the margin does not ("63.5 of the experts' 63.3 GiB fit in RAM, the rest are read from

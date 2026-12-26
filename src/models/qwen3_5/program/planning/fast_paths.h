@@ -117,6 +117,8 @@ struct ConfigurationWeights {
     case FastPath::HeadA4Residual3:
     case FastPath::ReplyMlpA4Residual:
     case FastPath::ExpertFp8Pair:
+    case FastPath::ExpertFp8Pair2H1:
+    case FastPath::ExpertFp8Decode:
     case FastPath::GumbelSampling: return false;
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3:

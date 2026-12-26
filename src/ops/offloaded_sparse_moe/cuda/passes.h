@@ -103,6 +103,11 @@ void launch_expert_pass_fp8(const MoeDispatch& dispatch, const MoeExpertSource& 
                             cudaStream_t stream, moe_pass::PassPhase phase, int entries, moe_pass::PassPart part);
 void launch_encode_x_fp8_a8(const Tensor& x, const MoeExpertSource& source, const offloaded_moe::wide::ExpertsWorkspace& layout,
                             cudaStream_t stream);
+// Every job of a call on BF16 tensor cores (fp8_b16_call; narrow_b16_fp8.cuh), x read as given.
+void launch_expert_pass_fp8_b16(const __nv_bfloat16* x, int columns, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
+                                const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
+                                const offloaded_moe::wide::ExpertsWorkspace& layout, __nv_bfloat16* outputs, cudaStream_t stream,
+                                moe_pass::PassPhase phase, moe_pass::PassPart part);
 } // namespace moe_tile
 
 } // namespace infernix::ops

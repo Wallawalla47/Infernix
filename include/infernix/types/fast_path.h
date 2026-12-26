@@ -279,6 +279,12 @@ enum class FastPath : std::uint8_t {
     // stay exact, so a column's bits depend on its expert's column count in the call, which grouped prompts share;
     // decode and verification keep the exact route.
     ExpertFp8Pair,
+    // The same with one MXFP8 term for h beside two for x, in place of expert-fp8-pair where asked for; never selected by default.
+    ExpertFp8Pair2H1,
+    // Qwen4-35B-A3B FP8: decode and verification calls of at most 16 columns run the block-FP8 experts that lie in VRAM on BF16 tensor cores
+    // (weights exact, x and h in BF16, one FP32 sum) instead of exact integer sums. The CPU service computes the others exactly, so an entry's
+    // rounding depends on where its expert lies, and with it on earlier requests. With every expert in RAM such calls copy none to the GPU.
+    ExpertFp8Decode,
     // Qwen3.6-35B-A3B (Q8 dense weights): the prompt calls' input projections (GDN [12288,2048], attention [9216,2048]) on
     // q8-dual-int8's int8 tensor cores as Q8DualInt8 takes the output projections ([2048,4096]); the same arithmetic,
     // its own switch so the two arms measure apart. Prompt calls only; the prefix-cache signature names it.
@@ -304,7 +310,7 @@ enum class FastPath : std::uint8_t {
     ReplyMlpA4Residual,
 };
 
-inline constexpr std::array<FastPath, 53> kFastPaths{
+inline constexpr std::array<FastPath, 55> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -317,7 +323,8 @@ inline constexpr std::array<FastPath, 53> kFastPaths{
     FastPath::SingleColumnDecode,
     FastPath::ExpertA4Residual,    FastPath::ExpertA4Residual3,
     FastPath::ExpertA4Residual3H2, FastPath::ExpertA4ResidualDecode,
-    FastPath::ExpertFp8Pair,
+    FastPath::ExpertFp8Pair,       FastPath::ExpertFp8Pair2H1,
+    FastPath::ExpertFp8Decode,
     FastPath::BatchSplitAttention, FastPath::AdaptiveSpeculation,
     FastPath::AdaptiveMtp,         FastPath::AdaptiveDFlash,
     FastPath::DFlash2Pairs,        FastPath::DFlash2Rows,
@@ -384,6 +391,8 @@ inline constexpr std::array<FastPath, 53> kFastPaths{
     case FastPath::PromptInt8Scores: return "prompt-int8-scores";
     case FastPath::Q8DualInt8: return "q8-dual-int8";
     case FastPath::ExpertFp8Pair: return "expert-fp8-pair";
+    case FastPath::ExpertFp8Pair2H1: return "expert-fp8-pair-2h1";
+    case FastPath::ExpertFp8Decode: return "expert-fp8-decode";
     case FastPath::Q8DualInt8Input: return "q8-dual-int8-input";
     case FastPath::Bf16PromptMma: return "bf16-prompt-mma";
     case FastPath::Mxfp4Bf16Prompt: return "mxfp4-bf16-prompt";

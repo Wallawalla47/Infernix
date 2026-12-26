@@ -1428,8 +1428,9 @@ private:
     // runtime/expert_offload/mult_miss_controller.h) and the settled CPU rates (no VRAM scratch, no host feeder
     // thread).
     // Whether generation rounds split their misses by the multiplicity planner: by default on NVFP4 W4A4 banks (the
-    // Dense8 and NVFP4-QAD artifacts and recipe A, whose CPU route the planner was measured on), the divisor/share
-    // plan elsewhere; INFERNIX_TMP_MULT_MISS_PLAN=off (or 0) keeps the divisor/share plan, =on (or 1) runs the planner
+    // Dense8 and NVFP4-QAD artifacts and recipe A, whose CPU route the planner was measured on) and on Flash-Next's
+    // NVFP4 W4A16 ones (FP4-Local, one and two requests, 26 December 2026: 115.2 -> 118.6 tok/s) and IQ3_S (80 drawn replies
+    // twice: 242.8 -> 246.0 tok/s, +1.3 % [+0.6, +2.1]), the divisor/share plan elsewhere; INFERNIX_TMP_MULT_MISS_PLAN=off (or 0) keeps the divisor/share plan, =on (or 1) runs the planner
     // on every bank; another value is reported and ignored.
     [[nodiscard]] bool mult_miss_plan();
 
@@ -4026,8 +4027,25 @@ private:
     // than with Flash-Next's and 0.2-7.8 % faster than fixed 7 drafts (A B B A, fixed 7 repeating its earlier runs).
     static constexpr double kResidentDFlashDraftCost    = 0.09;
     static constexpr double kResidentDFlashProposalCost = 0.13;
+    // Its FP8 artifact with every expert in RAM or VRAM (fp8_in_memory; 99 % of their uses hit the cache): 0.12 against 0.31, 80 drawn replies of four kinds of text
+    // twice (INT8 KV, one request, RTX 5090, 26 December 2026): 411.3 -> 419.7 tok/s, +2.0 % [+0.9, +3.3], no kind slower; 0.09 lost 1.6 % on
+    // seven prompts. Two of three edits of files were 3 to 4 % slower, one 9 % faster. In the exclusive layout, together with the weights asked for
+    // ahead: 413.6 -> 449.5 tok/s, two requests at once +6.1 %, every kind of text faster.
+    static constexpr double kFp8ExpertsDFlashDraftCost = 0.12;
+    [[nodiscard]] bool offloaded_35b() const noexcept { return !options_.resident_experts && c_.hidden_size == 2048; }
+    [[nodiscard]] bool fp8_35b() const noexcept { return offloaded_35b() && c_.expert_format == QType::FP8_E4M3FN_B128; }
+    // Whether decode computes its misses where they lie (MoeExpertSource::misses_in_place: every expert in RAM, so no fetch channel): none
+    // lands in the expert cache.
+    [[nodiscard]] bool misses_in_place() const noexcept {
+        return options_.fast_paths.expert_fp8_decode && fp8_35b() && !parameters_.model.expert_store().has_value();
+    }
+    // That decode with no expert on the SSD alone: every one in RAM, or the exclusive layout.
+    [[nodiscard]] bool fp8_in_memory() const noexcept {
+        return misses_in_place() || (options_.fast_paths.expert_fp8_decode && fp8_35b() && options_.expert_ram_exclusive);
+    }
     [[nodiscard]] double dflash_draft_cost() const noexcept {
-        return options_.resident_experts ? kResidentDFlashDraftCost : kDFlashDraftCost;
+        if (options_.resident_experts) { return kResidentDFlashDraftCost; }
+        return fp8_in_memory() ? kFp8ExpertsDFlashDraftCost : kDFlashDraftCost;
     }
     // The DSpine2 drafter's proposal (five layers over the target's state, four bridge hops and a seven-step tail) is
     // dearer: its graph took 1.28 ms a one-row round on Qwen4-35B-A3B (NVFP4 Dense8, INT8 KV, the NVFP4 drafter,

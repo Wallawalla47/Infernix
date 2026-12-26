@@ -397,7 +397,8 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
     const bool a8_call = eager_chunk_ || !fast_.a8_experts_prompts_only;
     return (fast_.a8_experts_wide && a8_call && (ggml_bank || nvfp4_a16)) || (fast_.fp8_a8_experts_wide && fp8_prompt)
                ? ops::offloaded_moe::WideA16::kA8
-           : fast_.expert_fp8_pair && fp8_prompt ? ops::offloaded_moe::WideA16::kFp8Pair
+           : fast_.expert_fp8_pair && fp8_prompt
+               ? (fast_.expert_fp8_2h1 ? ops::offloaded_moe::WideA16::kFp8Pair2H1 : ops::offloaded_moe::WideA16::kFp8Pair)
            : a4_residual
                ? (fast_.expert_a4_terms != 3     ? ops::offloaded_moe::WideA16::kA4Residual
                   : fast_.expert_a4_h_terms == 2 ? ops::offloaded_moe::WideA16::kA4Residual3H2
@@ -416,7 +417,10 @@ ops::offloaded_moe::NarrowA16 Forward::expert_narrow_a16(const MoeParameters& p)
     // NVIDIA's W4A4 banks under --a8-activations take the 8-bit route in prompt calls alone (a8_experts_prompts_only).
     const bool a8_call = eager_chunk_ || !fast_.a8_experts_prompts_only;
     const bool b16_call = !eager_chunk_ && fast_.expert_b16_decode && p.bank->shape() == ops::offloaded_moe::kQwen4_35BShape;
-    return nvfp4_a16 && fast_.expert_a4_narrow  ? ops::offloaded_moe::NarrowA16::kA4Residual
+    const bool fp8_b16  = !eager_chunk_ && fast_.expert_fp8_decode && p.bank->planes.gate_up_format == QType::FP8_E4M3FN_B128 &&
+                         p.bank->shape() == ops::offloaded_moe::kQwen4_35BShape;
+    return fp8_b16                                    ? ops::offloaded_moe::NarrowA16::kBf16
+           : nvfp4_a16 && fast_.expert_a4_narrow  ? ops::offloaded_moe::NarrowA16::kA4Residual
            : nvfp4_a16 && fast_.a8_experts && a8_call ? ops::offloaded_moe::NarrowA16::kA8
            : nvfp4_a16 && b16_call                    ? ops::offloaded_moe::NarrowA16::kBf16
                                                       : ops::offloaded_moe::NarrowA16::kExact;
@@ -3088,11 +3092,24 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     source.wide_a16   = expert_wide_a16(p);
     source.narrow_a16 = expert_narrow_a16(p);
     // The BF16 passes hold at most eight columns a job: a wider call takes them only where its dispatch splits its larger experts below,
-    // else its narrow and wide jobs are exact.
+    // else its narrow and wide jobs are exact. A block-FP8 bank's take the calls that have no wide jobs, whole.
+    const QType bank_format = source.ggml.gate_up_format;
+    const bool split_passes = T <= ops::offloaded_moe::kMaxColumns ||
+                              (route_plans && max_jobs >= K * T && ops::moe_split_columns(source, T, K * T) != 0);
     if (source.narrow_a16 == ops::offloaded_moe::NarrowA16::kBf16 &&
-        (shared_job || (T > ops::offloaded_moe::kMaxColumns &&
-                        (!route_plans || max_jobs < K * T || ops::moe_split_columns(source, T, K * T) == 0)))) {
+        (shared_job || (bank_format == QType::FP8_E4M3FN_B128 ? T > ops::moe_narrow_call_columns(bank_format, source.wide_a16) : !split_passes))) {
         source.narrow_a16 = ops::offloaded_moe::NarrowA16::kExact;
+    }
+    // Where an expert may be on the SSD alone (the exclusive layout, the SSD tier) the calls keep their fetch channel, stage and land.
+    source.misses_in_place = experts_.misses_in_place && source.narrow_a16 == ops::offloaded_moe::NarrowA16::kBf16;
+    if (source.misses_in_place) {
+        // The CPU service takes every miss it has room for. One left to the GPU is read over the link inside its kernel: with the staged
+        // calls' shares (a third, 51/256 from eight columns) a miss cost 70 to 190 us of a round, with none 12 to 40 (Qwen4-35B-A3B FP8,
+        // 26 December 2026).
+        source.cpu.pcie_divisor    = 0;
+        source.cpu.pcie_share      = 0;
+        source.cpu.wide_share_from = 0;
+        source.cpu.assist_share    = 0;
     }
     // expert_source keeps MoeExpertSource's shape; a plan's source is the default too.
     const DeviceSpan expert_ws = a.alloc_bytes(ops::moe_experts_workspace_bytes(source.shape, max_jobs, (K + SJ) * T, T,
@@ -3576,8 +3593,9 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     if (route_plans && !eager_chunk_ && !shared_job && max_jobs >= K * T) {
         dispatch.split_columns = ops::moe_split_columns(source, T, K * T);
     }
+    bool front_planned = false; // the front made the CPU plan too
     if (front) {
-        ops::moe_front(x, p.router, p.shared_score, K, experts_.front_exchange, routing, dispatch, route_log, source, max_jobs, expert_ws.data,
+        front_planned = ops::moe_front(x, p.router, p.shared_score, K, experts_.front_exchange, routing, dispatch, route_log, source, max_jobs, expert_ws.data,
                        outputs, s);
     }
     const bool planned = !front && route_plans &&
@@ -3593,7 +3611,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[0], 0));
         shared_s = experts_.shared_stream;
     }
-    ops::moe_experts(x, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/false, planned,
+    ops::moe_experts(x, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/false, planned || front_planned,
                      /*x_prepared=*/early || front);
     if (experts_.ahead_stream != nullptr && !eager_chunk_) { // weights_ahead's start: the memory is free once these have ended
         CUDA_CHECK(cudaEventRecord(experts_.ahead_events[0], s));

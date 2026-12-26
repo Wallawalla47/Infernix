@@ -14063,7 +14063,7 @@ and INT8 KV: QAD Dense8's configuration (model-quality 6.7), where INT8 KV's mak
 sixteen cell-rounds (plain C4 P200 3272 → 3026 / 3267 → 3019 ms). `--prefill-groups off` (EngineOptions::
 prefill_groups) turns every group off, the exact ones included.
 
-### 19.3.58 The multiplicity miss planner and its link factor (PR #97; 2026-12-04; same bits; default on NVFP4 W4A4 banks)
+### 19.3.58 The multiplicity miss planner and its link factor (PR #97; 2026-12-04; same bits; default on NVFP4 and IQ3_S banks)
 
 **What it does.** PR #97 (young-developer) replaces, in generation rounds (decode and verification calls of at most the
 CPU channel's max_columns), the divisor/share split of a call's host-memory misses between the link and the CPU team
@@ -14209,6 +14209,13 @@ prefill nearly stops on every arm, planner off included (the prefill holds the G
 **Unmeasured:** PCIe 5.0 x16 in the default layout; the fast-link floor above 47.9 GB/s; recipe A and NVIDIA Dense8 (on by kernel class: the same NVFP4 W4A4
 banks and CPU route as QAD Dense8); PCIe 4.0 x8; other banks keep the divisor plan (`INFERNIX_TMP_MULT_MISS_PLAN=on`
 runs the planner on them, `=off` keeps the divisor plan everywhere).
+
+**FP4-Local (2026-12-26, default since).** NVFP4 experts on 16-bit activations, DFlash2, INT8 KV, PCIe 5.0 x8, RTX 5090, two starts an arm: over
+one and two requests 115.2 → 118.6 tok/s (+3.0 %): conversation +0.2 %, JSON +13.1 %, prose +4.8 %, two requests at once +2.3 %.
+
+**IQ3_S (2026-12-26, default since).** One request, 80 drawn replies of four kinds, two starts an arm: 242.8 → 246.0 tok/s, +1.3 % (95 % interval +0.6 to
++2.1): talk +1.6 %, code +2.4 %, lists and JSON +2.9 %, prose −0.9 % (−2.0 to +0.4). In a shorter row before it (six replies, two lanes) two requests at
+once gained 3.0 % and two replies of conversation lost 6.1 %, on other texts with fewer accepted drafts and rounds 4 % shorter.
 
 ### 19.3.59 The miss request without a fence, and a plan that waits for nothing twice (2026-12-22; same bits; default)
 

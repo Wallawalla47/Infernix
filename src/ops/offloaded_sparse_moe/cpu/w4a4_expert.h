@@ -219,10 +219,10 @@ enum class ExpertActivation : std::uint8_t { kA4, kA16 };
 // stored (BF16), each weight exactly c * S in BF16, one FP32 chain per output over K's 16-element blocks in order, then
 // y = bf16(acc * 2^10 * alpha). A column's bits depend on neither the call's width, its other columns nor placement,
 // but are not the narrow kernels' (decode and verification keep kExact); its workspace is smaller than kExact's.
-// kA8 and kFp8Pair on a block-FP8 bank at Qwen4-35B-A3B's geometry (wide::fp8_shape; cuda/fp8_expert_a8.cuh): a call
+// kA8, kFp8Pair and kFp8Pair2H1 on a block-FP8 bank at Qwen4-35B-A3B's geometry (wide::fp8_shape; cuda/fp8_expert_a8.cuh): a call
 // of more than kMaxColumns columns runs its jobs of more than kMaxColumns columns on block-scaled FP8 tensor-core tiles
 // with each x and h value as MXFP8 terms (one under kA8, --a8-activations; two under kFp8Pair, the expert-fp8-pair
-// fast path), its narrower jobs and CPU-served misses exact; the workspace is kExact's plus the x term plane.
+// fast path; two for x and one for h under kFp8Pair2H1, expert-fp8-pair-2h1), its narrower jobs and CPU-served misses exact; the workspace is kExact's plus the x term plane.
 enum class WideA16 : std::uint8_t {
     kExact,
     kA4Residual,
@@ -232,6 +232,7 @@ enum class WideA16 : std::uint8_t {
     kA8,
     kBf16,
     kFp8Pair,
+    kFp8Pair2H1,
     kA4Residual3H2
 };
 
@@ -246,7 +247,8 @@ enum class WideA16 : std::uint8_t {
 // 8-bit activation kernels (../nvfp4_a8.h; the CPU engine's w4a8_expert.h for its misses, MissRequest::a8),
 // whatever its column count; wider calls keep kExact's routes, or WideA16::kA8's. kBf16 (NVFP4 W4A16 banks at Qwen4-35B-A3B's
 // geometry, every record in VRAM, WideA16::kExact): x and h as their BF16 rows on BF16 tensor cores (cuda/narrow_b16_mma.cuh), in
-// calls whose every job holds at most kMaxColumns columns; no CPU form.
+// calls whose every job holds at most kMaxColumns columns; no CPU form. On a block-FP8 bank of that geometry: calls of at most 16 columns
+// (cuda/narrow_b16_fp8.cuh), in VRAM or not; the CPU computes its misses as kExact.
 enum class NarrowA16 : std::uint8_t { kExact, kA4Residual, kA8, kBf16 };
 
 // The design reference's routed-expert activations (kLossless only; docs/maintainer/lossless-route.md §3b):

@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace infernix::models::qwen4::execution {
@@ -86,6 +87,8 @@ public:
     DFlash2(const Parameters& parameters, const DFlash2Config& config, ProposalHead head, DeviceContext& device,
             WorkspaceArena& work, std::vector<CyclicKVCacheLayerView> ring, std::uint32_t max_context,
             std::uint32_t* error);
+    DFlash2(const DFlash2&)            = delete;
+    DFlash2& operator=(const DFlash2&) = delete;
 
     void materialize(const DFlash2ContextCall& call);
     void propose(const DFlash2ProposalCall& call);
@@ -109,7 +112,6 @@ private:
     // FP32 logits and their top log-probabilities (a per-column shift of the logits, to which the
     // selector's softmax and argmax are invariant).
     void head_candidates(const Tensor& hidden, Tensor& ids, Tensor& scores);
-
     const Parameters& parameters_;
     const models::dflash2::Operands& p_;
     const DFlash2Config& config_;
