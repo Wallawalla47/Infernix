@@ -643,6 +643,71 @@ void test_changing_resolution_budget() {
     }
 }
 
+// A processor's size for the frames (VideoFit): they come resized, as resizing them afterwards gives them, and the pixel limit
+// counts them so. A clip that ends before its planned frames, or whose count was an estimate, has the size of the frames kept.
+void test_video_fit() {
+    namespace md    = infernix::media::decode;
+    const auto fail = [](const std::string& what) { throw std::runtime_error("video fit: " + what); };
+    const auto same = [&](const std::string& what, const std::vector<std::uint8_t>& clip, double fps, int least, int most, auto&& size) {
+        const md::Video plain = md::decode_video(clip, {}, fps, least, most);
+        int asked             = 0;
+        const md::VideoFit fit{.size   = [&](int frames, const md::ImageInfo& first) { asked = frames; return size(frames, first); },
+                               .resize = [](md::Image& frame, const md::ImageInfo& to) {
+                                   if (frame.width != to.width || frame.height != to.height) { frame = md::resize_bicubic(frame, to.width, to.height, {}); }
+                               }};
+        const int kept            = static_cast<int>(plain.frames.size());
+        const md::ImageInfo wants = size(kept, {plain.width, plain.height});
+        const md::Video fitted    = md::decode_video(clip, {}, fps, least, most, &fit);
+        if (asked != kept) { fail(what + ": the size was taken for " + std::to_string(asked) + " frames, not " + std::to_string(kept)); }
+        if (fitted.frames.size() != plain.frames.size() || fitted.indices != plain.indices || fitted.timestamps != plain.timestamps ||
+            fitted.width != plain.width || fitted.height != plain.height) {
+            fail(what + ": other frames than without it");
+        }
+        for (std::size_t i = 0; i < fitted.frames.size(); ++i) {
+            const md::Image after = md::resize_bicubic(plain.frames[i], wants.width, wants.height, {});
+            if (fitted.frames[i].width != wants.width || fitted.frames[i].height != wants.height || fitted.frames[i].rgb != after.rgb) {
+                fail(what + ": frame " + std::to_string(i) + " is not the resized one");
+            }
+        }
+        // The limit holds the kept pixels, or the source's where a fit made a frame larger, for the decode and the probe.
+        std::uint64_t pixels = 0;
+        for (const md::Image& frame : plain.frames) {
+            pixels += static_cast<std::uint64_t>(std::min(frame.width * frame.height, wants.width * wants.height));
+        }
+        const md::VideoFit probe{.size = size, .resize = {}};
+        for (const bool enough : {true, false}) {
+            md::Policy policy;
+            policy.max_decoded_video_pixels = enough ? pixels : pixels - 1;
+            for (const bool decode : {true, false}) {
+                bool taken = true;
+                try {
+                    if (decode) {
+                        (void)md::decode_video(clip, policy, fps, least, most, &fit);
+                    } else if (md::inspect_video(clip, policy, fps, least, most, &probe).sampled_frames != kept) {
+                        fail(what + ": the probe counts other frames");
+                    }
+                } catch (const md::Error& error) {
+                    if (error.kind() != md::ErrorKind::BudgetExceeded) { throw; }
+                    taken = false;
+                }
+                if (taken != enough) { fail(what + (enough ? ": refused at its own size" : ": one pixel too many was taken")); }
+            }
+        }
+    };
+    const auto fixed     = [](int, const md::ImageInfo&) { return md::ImageInfo{8, 8}; };
+    const auto by_number = [](int frames, const md::ImageInfo& first) { return md::ImageInfo{first.width / 2, 4 * frames}; };
+    const auto larger    = [](int, const md::ImageInfo& first) { return md::ImageInfo{first.width + 8, first.height + 6}; };
+    same("mixed resolutions", decode_base64(video_extra_fixtures::mixed_resolution_mp4), 1.0, 2, 2, fixed);
+    same("a size above the source's", decode_base64(short_video_long_audio_base64), 2.0, 2, 768, larger);
+    same("five of seven planned frames", decode_base64(short_video_long_audio_base64), 2.0, 2, 768, by_number);
+    same("an estimated count", decode_base64(video_png_fixtures::vfr_mkv), 2.0, 4, 768, by_number);
+    // A size the estimate's many frames cannot have and the real ones can: only the real count is judged.
+    same("a size refused for the estimate", decode_base64(video_png_fixtures::vfr_mkv), 2.0, 4, 768, [](int frames, const md::ImageInfo&) {
+        if (frames > 5) { throw std::invalid_argument("too many frames for any size"); }
+        return md::ImageInfo{8, 8};
+    });
+}
+
 // DR-193: a WebP's EXIF orientation is read from its RIFF container, for the probe and the decode.
 void test_webp_exif_orientation() {
     namespace md = infernix::media::decode;
@@ -1846,6 +1911,7 @@ int main() {
         attempt("trimmed_frame_count", test_trimmed_frame_count);
         attempt("audio_does_not_extend_video_duration", test_audio_does_not_extend_video_duration);
         attempt("changing_resolution_budget", test_changing_resolution_budget);
+        attempt("video_fit", test_video_fit);
         attempt("unrepresentable_media_and_frame_orientation", test_unrepresentable_media_and_frame_orientation);
         for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{{"rx827", test_media_rx827}, {"rx882", test_media_rx882}, {"rx883", test_media_rx883}, {"rx1371", test_media_rx1371}, {"rx1426", test_media_rx1426}, {"rx1416", test_media_rx1416}, {"rx1414", test_media_rx1414}, {"rx921", test_media_rx921}, {"rx1171", test_media_rx1171}, {"rx1410", test_media_rx1410}}) { attempt(name, test); }
         if (failures != 0) { return 1; }

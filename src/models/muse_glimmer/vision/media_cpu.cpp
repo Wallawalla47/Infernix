@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 namespace infernix::models::muse_glimmer::vision {
 namespace {
@@ -55,16 +56,31 @@ PreparedMedia prepare_encoded_image(std::span<const std::uint8_t> bytes, media::
     return prepare_rgb_image(frame, limits, decode_policy.checkpoint);
 }
 
+void fit_video_frame(media::decode::Image& frame, const Layout& layout, Rgb24LanczosLimits limits,
+                     const std::function<void()>& checkpoint) {
+    FrameRef pixels = pixels_for(frame, layout, limits, checkpoint);
+    if (pixels.resized.empty()) { return; }
+    frame.rgb    = std::move(pixels.resized);
+    frame.width  = static_cast<int>(layout.target_width);
+    frame.height = static_cast<int>(layout.target_height);
+}
+
 PreparedMedia prepare_sampled_video(std::span<const media::decode::Image* const> frames, const VideoSamples& samples,
-                                    CpuMediaLimits limits, const std::function<void()>& checkpoint) {
+                                    CpuMediaLimits limits, const std::function<void()>& checkpoint,
+                                    std::optional<media::decode::ImageInfo> source) {
     if (frames.empty() || !frames.front() || frames.size() != samples.frame_indices.size() || frames.size() != samples.timestamps.size() ||
             frames.size() > kMaxSampledVideoFrames || !std::all_of(frames.begin(), frames.end(),
                 [&](auto* frame) { return frame && frame->height > 0 && frame->width > 0 &&
                                          frame->height == frames.front()->height && frame->width == frames.front()->width; })) {
         throw std::invalid_argument("Muse needs one same-sized decoded RGB frame per selected video index");
     }
-    const auto layout = plan(Kind::Video, static_cast<std::uint32_t>(frames.front()->height),
-                             static_cast<std::uint32_t>(frames.front()->width), static_cast<std::uint32_t>(frames.size()));
+    const media::decode::ImageInfo size = source.value_or(media::decode::ImageInfo{frames.front()->width, frames.front()->height});
+    const auto layout = plan(Kind::Video, static_cast<std::uint32_t>(size.height), static_cast<std::uint32_t>(size.width),
+                             static_cast<std::uint32_t>(frames.size()));
+    if (source && (frames.front()->height != static_cast<int>(layout.target_height) ||
+                   frames.front()->width != static_cast<int>(layout.target_width))) {
+        throw std::invalid_argument("Muse video frames do not have their layout's size");
+    }
     check_patch_budget(layout, limits.max_patch_bytes);
     if (!std::isfinite(samples.nominal_source_fps) || samples.nominal_source_fps <= 0 ||
             !std::is_sorted(samples.frame_indices.begin(), samples.frame_indices.end())) {

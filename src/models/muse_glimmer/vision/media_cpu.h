@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -35,7 +36,12 @@ struct PreparedMedia {
 
 // Needs actual frames at the *Muse* sample indices; common rounded/PTS video sampling
 // is not equivalent. Pointers allow a repeated frame without copying its source bytes.
+// `source`: the clip's own frame size, when `frames` already have the layout's (fit_video_frame).
 [[nodiscard]] PreparedMedia prepare_sampled_video(std::span<const media::decode::Image* const> frames,
-    const VideoSamples& samples, CpuMediaLimits limits = {}, const std::function<void()>& checkpoint = {});
+    const VideoSamples& samples, CpuMediaLimits limits = {}, const std::function<void()>& checkpoint = {},
+    std::optional<media::decode::ImageInfo> source = std::nullopt);
+// Resizes a decoded frame to the layout's size, as prepare_sampled_video would.
+void fit_video_frame(media::decode::Image& frame, const Layout& layout, Rgb24LanczosLimits limits,
+                     const std::function<void()>& checkpoint = {});
 
 } // namespace infernix::models::muse_glimmer::vision

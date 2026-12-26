@@ -354,11 +354,28 @@ std::vector<double> video_timestamps(std::span<const double> times, int temporal
     return timestamps;
 }
 
+// The frames' size under the release's rule, applied as they are decoded.
+media::decode::VideoFit video_fit(const ProcessorOptions& options, const PreparationControl* control) {
+    media::decode::VideoFit fit;
+    fit.size = [&options](int frames, const media::decode::ImageInfo& first) {
+        const Size size = smart_resize_video(frames, first.height, first.width, options.video_min_pixels,
+                                             options.video_max_pixels, options.max_item_tokens);
+        return media::decode::ImageInfo{.width = size.w, .height = size.h};
+    };
+    if (control != nullptr) {
+        fit.resize = [control](media::decode::Image& frame, const media::decode::ImageInfo& size) {
+            resize_bicubic(frame, {size.height, size.width}, *control);
+        };
+    }
+    return fit;
+}
+
 Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptions& options,
                        const media::decode::Policy& policy, MediaPreprocessCache& cache,
                        ConcurrentMediaBudget& request_budget, const PreparationControl& control) {
-    media::decode::Video video = media::decode::decode_video(
-        bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames);
+    const media::decode::VideoFit fit = video_fit(options, &control);
+    media::decode::Video video        = media::decode::decode_video(
+        bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames, &fit);
     const Size size =
         smart_resize_video(static_cast<int>(video.frames.size()), video.height, video.width,
                            options.video_min_pixels, options.video_max_pixels, options.max_item_tokens);
@@ -376,7 +393,10 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
     request_budget.claim(out.item);
     const std::size_t elements = static_cast<std::size_t>(gt) * gh * gw * kPatchFeatures;
     out.payload                = cache.allocate_payload(elements, control);
-    for (media::decode::Image& frame : video.frames) { resize_bicubic(frame, size, control); }
+    if (std::any_of(video.frames.begin(), video.frames.end(),
+                    [&](const media::decode::Image& frame) { return frame.width != size.w || frame.height != size.h; })) {
+        throw std::logic_error("a video's frames do not have the size its patches are cut from");
+    }
     if (pad_temporal) { video.frames.push_back(video.frames.back()); }
     out.item.timestamps = video_timestamps(video.timestamps, gt);
     std::size_t cursor  = 0;
@@ -482,8 +502,9 @@ void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& o
 
 VisionItem inspect_video_item(std::span<const std::uint8_t> bytes, const ProcessorOptions& options,
                               const media::decode::Policy& policy) {
+    const media::decode::VideoFit fit    = video_fit(options, nullptr);
     const media::decode::VideoInfo video = media::decode::inspect_video(
-        bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames);
+        bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames, &fit);
     const Size size = smart_resize_video(video.sampled_frames, video.height, video.width,
                                          options.video_min_pixels, options.video_max_pixels, options.max_item_tokens);
     const int gt    = (video.sampled_frames + kTemporal - 1) / kTemporal;
