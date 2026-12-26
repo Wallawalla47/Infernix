@@ -227,4 +227,123 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
     return accepted;
 }
 
+std::vector<PlannedTap> plan_paged_taps(std::uint32_t prompt_tokens, std::uint32_t base,
+                                         std::uint32_t cached_tokens, std::span<const TapHint> hints,
+                                         std::span<const TapExclusion> exclusions, const TapPlannerConfig& config) {
+    auto taps = plan_taps(prompt_tokens, base, hints, {}, exclusions, config);
+    if (prompt_tokens <= base || config.max_new_taps == 0) { return taps; }
+    const auto span = prompt_tokens - base;
+    // As on Qwen4, capture the last shared block on the way through. A match covering all
+    // searchable blocks (the final token is always computed) is no evidence of a branch.
+    constexpr std::uint32_t kBranchGain = 1024;
+    const bool branch = cached_tokens > base && cached_tokens - base >= kBranchGain &&
+                        cached_tokens / kBlockTokens < (prompt_tokens - 1) / kBlockTokens &&
+                        outside_exclusions(cached_tokens, exclusions) == cached_tokens;
+    constexpr std::uint32_t kLongPrefill = 131072;
+    const bool spread = span >= kLongPrefill && config.ladder_tokens != 0;
+    if (!branch && !spread) { return taps; }
+
+    // Only the history ladder competes for these slots. Keep every selected explicit, system,
+    // opener and prompt-tail tap, including a tail that is the only tap of a raw prompt.
+    std::vector<std::uint32_t> ladder;
+    const auto tail = outside_exclusions(prompt_tokens - 1, exclusions);
+    const auto is_history = [&](const PlannedTap& tap) {
+        return tap.placement == TapPlacement::Flexible && tap.position != tail;
+    };
+    for (const auto& tap : taps) {
+        if (is_history(tap)) { ladder.push_back(tap.position); }
+    }
+    std::erase_if(taps, is_history);
+    const auto room = [&] { return taps.size() < config.max_new_taps; };
+    if (branch && room()) {
+        const auto covers = [&](const PlannedTap& tap) {
+            return tap.position <= cached_tokens && cached_tokens - tap.position < kMinimumTapSeparation;
+        };
+        if (std::none_of(taps.begin(), taps.end(), covers)) {
+            taps.push_back({.position = cached_tokens, .placement = TapPlacement::Exact, .boundary = true});
+        }
+    }
+
+    const auto gap = std::max(config.min_gap_tokens, kMinimumTapSeparation);
+    const auto history = [&](std::uint32_t at) {
+        if (!room() || at <= base || at - base < gap || outside_exclusions(at, exclusions) != at) { return; }
+        if (std::none_of(taps.begin(), taps.end(), [&](const PlannedTap& tap) { return distance(tap.position, at) < gap; })) {
+            taps.push_back({.position = at, .placement = TapPlacement::Flexible});
+        }
+    };
+    if (spread) {
+        // Keep the nearest ladder point for late edits. Leave headroom before the quarter
+        // marks because both models can move flexible taps forward to a call end.
+        if (!ladder.empty()) { history(ladder.back()); }
+        // Prioritize an early anchor, then the middle and last quarters, then refine
+        // the first and last. Use document-relative positions so a shallow restore
+        // keeps the same targets. Prefer nearby earlier points on the normal ladder.
+        const auto unit = prompt_tokens / 16;
+        for (const auto i : {1U, 7U, 11U, 3U, 14U}) {
+            const auto target = i * unit;
+            if (target <= base) { continue; }
+            const auto it = std::upper_bound(ladder.begin(), ladder.end(), target);
+            if (it != ladder.begin() && target - *std::prev(it) < unit) {
+                history(*std::prev(it));
+            } else {
+                history(target);
+            }
+        }
+    }
+    for (auto it = ladder.rbegin(); it != ladder.rend() && room(); ++it) { history(*it); }
+    const auto by_position = [](const PlannedTap& a, const PlannedTap& b) { return a.position < b.position; };
+    std::sort(taps.begin(), taps.end(), by_position);
+    // The geometric ladder grows only logarithmically with prompt length. Use spare
+    // budget to bisect the largest uncovered intervals, without displacing existing
+    // semantic, branch or history taps. This remains a flexible (no split) capture.
+    while (spread && room()) {
+        std::uint32_t best = 0;
+        std::uint32_t best_distance = 0;
+        auto left = base;
+        const auto consider = [&](std::uint32_t right) {
+            if (right <= left || (right - left) / 2 < gap) { return; }
+            const auto middle = left + (right - left) / 2;
+            auto before = outside_exclusions(middle, exclusions);
+            auto after = middle;
+            // Project to both legal edges, including chains of overlapping exclusions.
+            for (bool moved = true; moved;) {
+                moved = false;
+                for (const auto& exclusion : exclusions) {
+                    if (exclusion.begin < after && after < exclusion.end) {
+                        after = exclusion.end;
+                        moved = true;
+                    }
+                }
+            }
+            for (const auto at : {before, after}) {
+                if (at <= left || at >= right) { continue; }
+                const auto clearance = std::min(at - left, right - at);
+                if (clearance >= gap && clearance > best_distance) {
+                    best = at;
+                    best_distance = clearance;
+                }
+            }
+        };
+        for (const auto& tap : taps) {
+            consider(tap.position);
+            left = tap.position;
+        }
+        consider(prompt_tokens);
+        if (best == 0) { break; }
+        const PlannedTap tap{.position = best, .placement = TapPlacement::Flexible};
+        taps.insert(std::lower_bound(taps.begin(), taps.end(), tap, by_position), tap);
+    }
+    return taps;
+}
+
+void retry_paged_tap(std::vector<PlannedTap>& remaining, std::uint32_t end, std::uint32_t prompt_tokens,
+                     std::uint32_t step, bool successors, std::span<const TapExclusion> exclusions) {
+    if (end >= prompt_tokens || step == 0 || step >= prompt_tokens - end) { return; }
+    auto at = end + step;
+    if (successors && at % kBlockTokens == 0) { --at; }
+    const auto stop = remaining.empty() ? prompt_tokens : remaining.front().position;
+    if (at <= end || at >= stop || stop - at < kMinimumTapSeparation || outside_exclusions(at, exclusions) != at) { return; }
+    remaining.insert(remaining.begin(), PlannedTap{.position = at, .placement = TapPlacement::Flexible, .retry = true});
+}
+
 } // namespace infernix::runtime::prefix_cache

@@ -191,8 +191,10 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         auto& p = next.prefix;
         p.identity = base.prompt;
         p.path.reserve(next.prompt / pc::kBlockTokens);
-        if (target < next.prompt) { p.taps = pc::plan_taps(next.prompt, source.reused_tokens, base.prompt->tap_hints, {},
-                               base.prompt->media_exclusions, prefix_->taps()); }
+        if (target < next.prompt) {
+            p.taps = pc::plan_paged_taps(next.prompt, std::max(source.reused_tokens, target), source.cached_block_tokens,
+                                         base.prompt->tap_hints, base.prompt->media_exclusions, prefix_->taps());
+        }
         // A full-page MTP snapshot at F would share an unwritten
         // draft position F-1. Leave that last page private instead.
         if (plan_.mtp) {

@@ -218,6 +218,8 @@ struct PhysicalUsage {
     runtime::ContextResourceUsage occupied, capacity;
 };
 
-using CacheStats = runtime::paged_prefix::CacheStats;
+struct CacheStats : runtime::paged_prefix::CacheStats {
+    std::uint64_t taps_retried = 0;
+};
 
 } // namespace infernix::models::muse_glimmer

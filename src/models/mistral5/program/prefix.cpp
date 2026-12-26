@@ -234,7 +234,7 @@ void Program::capture_prefix(Lane& l, std::uint32_t slot) {
     if (!p.identity || p.taps.empty() || p.taps.front().position != l.processed) { return; }
     const auto tap = p.taps.front();
     p.taps.erase(p.taps.begin());
-    capture_state(l, slot, tap.boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap);
+    capture_state(l, slot, tap.boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap, false, tap.retry);
 }
 
 bool Program::captures_generated(const Lane& l, std::uint32_t gain) const noexcept {
@@ -254,12 +254,12 @@ void Program::capture_generated(Lane& l, std::uint32_t slot, std::uint32_t gain,
     capture_state(l, slot, pc::SnapshotKind::Endpoint, pausing);
 }
 
-void Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind, bool pausing) {
+void Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind, bool pausing, bool retry) {
     auto& p = l.prefix;
     if (!ledger_.usable() || (flags_ && static_cast<int*>(flags_->data())[slot])) { return; }
     const pc::PromptKeys keys{l.tokens, p.cut_hashes.empty() ? p.identity->block_hashes : p.cut_hashes,
                               p.cut_extras.empty() ? p.identity->block_extras : p.cut_extras};
-    (void)paged::capture_ledger(*prefix_, p, keys, l.pages,
+    const bool saved = paged::capture_ledger(*prefix_, p, keys, l.pages,
                                 {.id = ++next_capture_, .lane = slot, .frontier = l.processed, .kind = kind, .ends = kind == pc::SnapshotKind::Endpoint,
                                  .prompt = l.prompt, .background = l.options.background, .resume_point = pausing},
                                 device_.stream, [&](std::size_t i, DeviceKVPageHandle shared) {
@@ -267,6 +267,11 @@ void Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind, 
         auto* row = static_cast<int*>(plan_.pages.bind(backing_).data) + slot * plan_.pages_per_lane;
         upload_pinned(row + i, &page, sizeof(page), device_.stream);
     });
+    if (saved && retry) { ++taps_retried_; }
+    if (!saved && !retry && kind != pc::SnapshotKind::Endpoint) {
+        pc::retry_paged_tap(p.taps, l.processed, l.prompt, static_cast<std::uint32_t>(plan_.prompt_step()),
+                            plan_.mtp, p.identity->media_exclusions);
+    }
 }
 
 void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexcept {
@@ -285,7 +290,7 @@ void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexce
 
 CacheStats Program::hybrid_stats() const noexcept {
     if (!prefix_) { return {}; }
-    CacheStats out      = paged::cache_stats(*prefix_);
+    CacheStats out{paged::cache_stats(*prefix_), taps_retried_};
     out.tool_call_holds = tool_holds_.placed();
     return out;
 }
