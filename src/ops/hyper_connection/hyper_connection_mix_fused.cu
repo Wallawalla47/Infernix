@@ -965,11 +965,6 @@ Q8Codec::Params q8_params(const Weight& w) {
 
 Bf16Codec::Params bf16_params(const Weight& w) { return {static_cast<const bf16*>(w.qdata), bf16_stride(w)}; }
 
-bool bf16_p12(const Weight& w) noexcept {
-    return w.qtype == QType::BF16_P12 && w.layout == QuantLayout::P12Rows && w.qdata != nullptr && w.qhigh != nullptr &&
-           w.scales != nullptr && w.escapes != nullptr && w.k % 8 == 0;
-}
-
 P12Codec::Params p12_params(const Weight& w) {
     return {static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.qhigh),
             static_cast<const unsigned*>(w.scales), static_cast<const unsigned*>(w.escapes), w.k};

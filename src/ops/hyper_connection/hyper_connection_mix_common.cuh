@@ -133,4 +133,10 @@ inline bool q8_rowsplit(const Weight& w) noexcept {
            w.scales != nullptr && w.padded_shape[1] % 128 == 0 && w.padded_shape[1] >= w.k;
 }
 
+// BF16 packed at load (core/weight.h P12Rows).
+inline bool bf16_p12(const Weight& w) noexcept {
+    return w.qtype == QType::BF16_P12 && w.layout == QuantLayout::P12Rows && w.qdata != nullptr && w.qhigh != nullptr &&
+           w.scales != nullptr && w.escapes != nullptr && w.k % 8 == 0;
+}
+
 } // namespace infernix::ops::detail::hc_mix

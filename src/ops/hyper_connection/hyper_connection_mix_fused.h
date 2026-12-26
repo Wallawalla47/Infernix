@@ -38,13 +38,14 @@ struct HcMixA8Columns {
 // weights are 16-byte aligned.
 [[nodiscard]] bool hc_mix_fused_a8_supported(const Tensor& norm_weight, std::int32_t columns) noexcept;
 
-// The tensor-core route of these calls (hyper_connection_mix_mma.cu): both matrices Q8_G32_FP16 RowSplit, rank H / 8, the norm
-// weight and the matrices 16-byte aligned. hc_mix_fused takes it wherever it serves, so a model's calls of 1 to 16 columns all
-// run one arithmetic. Workspace, operands and `a8` as hc_mix_fused's.
+// The tensor-core route of these calls (hyper_connection_mix_mma.cu): both matrices Q8_G32_FP16 RowSplit or both bf16_p12, rank H / 8, the
+// norm weight and the matrices 16-byte aligned. hc_mix_fused takes it wherever it serves, so a model's calls of 1 to 16 columns all
+// run one arithmetic. Workspace, operands and `a8` as hc_mix_fused's (`a8` with Q8 matrices only). `inject_rows`: bf16_p12 injection rows
+// of their own (hyper_connection_mix_split's; down then holds the rank rows).
 [[nodiscard]] bool hc_mix_mma_supported(const Tensor& norm_weight, const Weight& down, const Weight& up, std::int32_t hidden,
-                                        std::int32_t rank) noexcept;
+                                        std::int32_t rank, const Weight* inject_rows = nullptr) noexcept;
 void hc_mix_mma(const Tensor& residual, const Tensor& norm_weight, const Weight& down, const Weight& up, float eps, Tensor& x,
-                Tensor* inject, void* workspace, cudaStream_t stream, HcMixA8Columns a8);
+                Tensor* inject, void* workspace, cudaStream_t stream, HcMixA8Columns a8, const Weight* inject_rows = nullptr);
 
 // K1a then K1b. `partials` holds hc_mix_fused_workspace_bytes; inject (FP32 [S, T]) may be null; `a8` (words set)
 // only where hc_mix_fused_a8_supported.

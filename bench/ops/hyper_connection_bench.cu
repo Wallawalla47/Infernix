@@ -1,8 +1,8 @@
 // Benchmark of hyper_connection_mix, the block mixer of Qwen4's hyper-connection residual, at
 // Flash-Next's geometry: S = 4 streams of H = 2560, rank 320, the down projection with its 4
 // injection rows. Weights are row-split Q8_G32_FP16 (Dense8) with K padded to 128, BF16
-// contiguous (the bit-exact artifact), or those BF16 values packed at load (bf16_p12: the same output bits as
-// --codec bf16 with the same seed). Each point times one CUDA graph of --layers back-to-back calls
+// contiguous (a mixer --lora merged into), or those BF16 values packed at load (bf16_p12, the bit-exact artifact: up to 16
+// columns on tensor cores, other output bits than --codec bf16 with the same seed). Each point times one CUDA graph of --layers back-to-back calls
 // at T columns, each with its own weights (48 layers' weights far exceed the L2, so every call reads
 // its weights from DRAM, as decode does; the graph, as decode's, keeps host launch time out), and
 // reports the time per call. The bandwidth figure counts one call's weights once. The FNV-1a hash of
