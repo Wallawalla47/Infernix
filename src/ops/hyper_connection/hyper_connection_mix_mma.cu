@@ -1,7 +1,7 @@
-// The tensor-core route of hyper_connection_mix for one to sixteen columns and Q8_G32_FP16 RowSplit matrices (Dense8) at the
-// registered geometries (4 streams of H = 2048 at rank 256, or 2560 at rank 320). Two kernels, as the fused route has
-// (hyper_connection_mix_fused.cu, whose BF16 and bf16_p12 matrices keep it), with the same semantics and criteria: only x is
-// rounded to BF16.
+// The tensor-core route of hyper_connection_mix for one to sixteen columns and Q8_G32_FP16 RowSplit matrices (Dense8) or bf16_p12 ones
+// (BF16 packed at load: the artifacts that keep their checkpoint's BF16) at the registered geometries (4 streams of H = 2048 at rank 256,
+// or 2560 at rank 320). Two kernels, as the fused route has (hyper_connection_mix_fused.cu, whose plain BF16 matrices keep it), with the
+// same semantics and criteria: only x is rounded to BF16.
 //
 // Why. The fused route keeps Rn in FP32 shared memory (64 or 80 KB a CTA) and up to 184 registers a thread, so no CTA of the
 // next kernel fits beside one of its own and fetches its weights early, each down CTA reads its eight rows' products out of
@@ -26,6 +26,9 @@
 // hc_up_collapse: a CTA takes 16 features d, a warp the 16 rows s * H + d of one stream over half of the rank. The products are
 // formed in the same way from m's pairs, and x[d] = bf16((1/S) sum_s sigmoid(u_s) Rn_s) as in the fused route, Rn_s = R inv_s (1 + w).
 //
+// bf16_p12 matrices: eight weights are eight code bytes and a word of exponent nibbles, which decode to the checkpoint's BF16 words (the
+// rare escapes are read from the row's list), so a group of 32 has no scale. Their injection rows may be a matrix of their own.
+//
 // A column's operands, products and sums do not depend on the other columns or on which column of a product it takes, and the
 // orders above are fixed, so its bits are the same in every call of 1 to 16 columns. Calls of up to 4 columns put a column's two
 // operands beside each other in one product; wider ones take two products a pass of 8 columns.
@@ -34,6 +37,7 @@
 
 #include "core/pdl.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/linear/bf16_p12/bf16_p12_kernels.cuh"
 
 #include <algorithm>
 #include <cstddef>
@@ -57,15 +61,28 @@ template <int Columns>
 inline constexpr int kMinBlocks = Columns > kPassColumns ? 1 : 2;
 
 struct Q8Rows {
+    static constexpr bool kPacked = false;
     const std::uint8_t* codes;  // [rows][padded_k]
     const std::uint8_t* scales; // [rows][padded_k / 32] FP16
     int padded_k;
+};
+struct P12Rows {
+    static constexpr bool kPacked = true;
+    const std::uint8_t* codes;   // [rows][padded_k]
+    const std::uint8_t* nibbles; // [rows][padded_k / 2]
+    const unsigned* words;       // [rows + 1]: a row's exponent base | its first escape << 8
+    const unsigned* escapes;
+    int padded_k; // K
 };
 
 // A tile's rows of K codes in shared memory. Each row starts 32 bytes further from a 128-byte boundary than the one before (96
 // at K = 320), so the eight rows a warp's 8-byte reads take at once fall on all 32 banks evenly.
 template <int K>
 inline constexpr int kCodeStride = K + 32;
+// The same rows' exponent nibbles: a warp's 4-byte reads of eight rows fall on 32 banks.
+template <int K>
+inline constexpr int kNibbleStride = K / 2 + 16;
+static_assert(kNibbleStride<1024> / 4 % 32 == 4 && kNibbleStride<1280> / 4 % 32 == 4 && kNibbleStride<256> / 4 % 32 == 4 && kNibbleStride<320> / 4 % 8 == 4);
 
 // Eight consecutive int8 codes as four BF16 pairs, exactly: a code has at most eight significant bits.
 __device__ __forceinline__ void code_pairs(uint2 codes, unsigned (&pairs)[4]) {
@@ -76,6 +93,16 @@ __device__ __forceinline__ void code_pairs(uint2 codes, unsigned (&pairs)[4]) {
         const float second  = static_cast<float>(static_cast<signed char>((word >> 8) & 0xFFU));
         pairs[i]            = (__float_as_uint(first) >> 16) | (__float_as_uint(second) & 0xFFFF0000U);
     }
+}
+
+// Eight consecutive packed weights as four BF16 pairs: elements k .. k + 7 of row `row` of `rows`, their codes and nibbles staged.
+__device__ __forceinline__ void packed_pairs(const P12Rows& rows, std::int64_t row, unsigned base2, int k, const std::uint8_t* codes,
+                                             const std::uint8_t* nibbles, unsigned (&pairs)[4]) {
+    const unsigned nibble = load_vec<unsigned>(nibbles);
+    P12Row state{base2, 0U, 0U};
+    if (p12_has_escape(nibble)) { state = p12_row(rows.words, row); }
+    const uint4 w = p12_decode_chunk(load_vec<uint2>(codes), nibble, state, k / 8, rows.escapes);
+    pairs[0] = w.x, pairs[1] = w.y, pairs[2] = w.z, pairs[3] = w.w;
 }
 
 __device__ __forceinline__ unsigned bf16_pair(float first, float second) {
@@ -138,18 +165,20 @@ __device__ __forceinline__ void store_totals(float (&out)[kTileRows][Columns], i
 }
 
 // gates: BF16 [T][2][rank], m's high and low parts; inverses: FP32 [T][S]; inject: FP32 [T][S], or null with rows = rank.
-template <int Hidden, class Norm, int Columns>
+// `injects`: packed matrices' rows from `rank` on (down's own, or another matrix's).
+template <int Hidden, class Norm, int Columns, class Rows>
 __global__ __launch_bounds__(kThreads, kMinBlocks<Columns>) void hc_down_gates_mma_kernel(
-    const bf16* residual, const Norm* __restrict__ norm_weight, Q8Rows down, int rows, int columns, float eps,
+    const bf16* residual, const Norm* __restrict__ norm_weight, Rows down, Rows injects, int rows, int columns, float eps,
     bf16* __restrict__ gates, float* __restrict__ inverses, float* __restrict__ inject) {
     constexpr int kRank   = kRankOf<Hidden>;
     constexpr int kK      = Hidden / 2;        // the CTA's K range
     constexpr int kGroups = kK / 32 / kWarps;  // groups of 32 codes a warp takes
     constexpr int kPasses = Columns > kPassColumns ? 2 : 1;
     constexpr int kStride = kCodeStride<kK>;
-    static_assert(kK % kThreads == 0 && kK % (32 * kWarps) == 0);
+    static_assert(kK % kThreads == 0 && kK % (32 * kWarps) == 0 && kRank % kTileRows == 0);
     __shared__ __align__(16) std::uint8_t codes[kTileRows * kStride];
-    __shared__ __align__(16) std::uint16_t scales[kTileRows][kK / 32];
+    __shared__ __align__(16) std::uint16_t scales[Rows::kPacked ? 1 : kTileRows][kK / 32];
+    __shared__ __align__(16) std::uint8_t nibbles[Rows::kPacked ? kTileRows * kNibbleStride<kK> : 1];
     __shared__ __align__(16) float factors[kK];      // 1 + w
     __shared__ float totals[kWarps][kTileRows][Columns];
     __shared__ float squares[kWarps][Columns];
@@ -164,6 +193,10 @@ __global__ __launch_bounds__(kThreads, kMinBlocks<Columns>) void hc_down_gates_m
     const int part      = static_cast<int>(cluster.block_rank());
     const int first_row = static_cast<int>(blockIdx.y) * kTileRows;
     const int k0        = (part >> 1) * Hidden + (part & 1) * kK;
+    // The tile's matrix and its first row there.
+    const bool of_injects  = Rows::kPacked && first_row >= kRank;
+    const Rows source      = of_injects ? injects : down;
+    const int source_row   = of_injects ? first_row - kRank : first_row;
 
     // 1. The weights, before anything that waits: the CTA's codes and scales (a row past the matrix: zeros) and norm weights.
     constexpr int kRowChunks = kK / 16;
@@ -173,16 +206,33 @@ __global__ __launch_bounds__(kThreads, kMinBlocks<Columns>) void hc_down_gates_m
         const bool live = first_row + r < rows;
         cp_async_zfill<16, Cache::cg>(
             codes + r * kStride + at,
-            down.codes + static_cast<std::int64_t>(live ? first_row + r : 0) * down.padded_k + k0 + at, live ? 16 : 0);
+            source.codes + static_cast<std::int64_t>(live ? source_row + r : 0) * source.padded_k + k0 + at, live ? 16 : 0);
     }
-    constexpr int kScaleChunks = kK / 256; // 16-byte chunks of a row's kK / 32 scales
-    if (tid < kTileRows * kScaleChunks) {
-        const int r = tid / kScaleChunks, at = 16 * (tid % kScaleChunks);
-        const bool live = first_row + r < rows;
-        cp_async_zfill<16, Cache::cg>(
-            reinterpret_cast<std::uint8_t*>(scales[r]) + at,
-            down.scales + static_cast<std::int64_t>(live ? first_row + r : 0) * (down.padded_k / 16) + k0 / 16 + at,
-            live ? 16 : 0);
+    [[maybe_unused]] unsigned base[2]; // the lane's rows' exponent bases, in both halves
+    if constexpr (Rows::kPacked) {
+        constexpr int kNibbleChunks = kK / 32;
+        for (int chunk = tid; chunk < kTileRows * kNibbleChunks; chunk += kThreads) {
+            const int r = chunk / kNibbleChunks, at = 16 * (chunk % kNibbleChunks);
+            const bool live = first_row + r < rows;
+            cp_async_zfill<16, Cache::cg>(nibbles + r * kNibbleStride<kK> + at,
+                                          source.nibbles + static_cast<std::int64_t>(live ? source_row + r : 0) * (source.padded_k / 2) + k0 / 2 + at,
+                                          live ? 16 : 0);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int r = row0 + 8 * i;
+            base[i]     = (__ldg(source.words + (first_row + r < rows ? source_row + r : 0)) & 0xFFU) * 0x10001U;
+        }
+    } else {
+        constexpr int kScaleChunks = kK / 256; // 16-byte chunks of a row's kK / 32 scales
+        if (tid < kTileRows * kScaleChunks) {
+            const int r = tid / kScaleChunks, at = 16 * (tid % kScaleChunks);
+            const bool live = first_row + r < rows;
+            cp_async_zfill<16, Cache::cg>(
+                reinterpret_cast<std::uint8_t*>(scales[r]) + at,
+                source.scales + static_cast<std::int64_t>(live ? source_row + r : 0) * (source.padded_k / 16) + k0 / 16 + at,
+                live ? 16 : 0);
+        }
     }
     cp_commit();
     const bool holds_norm = tid < kK / 8;
@@ -230,9 +280,15 @@ __global__ __launch_bounds__(kThreads, kMinBlocks<Columns>) void hc_down_gates_m
     for (int g = 0; g < kGroups; ++g) {
         const int group = kGroups * warp + g, at = 32 * group + 8 * quad;
         unsigned a0[4], a1[4];
-        code_pairs(load_vec<uint2>(codes + row0 * kStride + at), a0);
-        code_pairs(load_vec<uint2>(codes + (row0 + 8) * kStride + at), a1);
-        const float scale0 = half_bits_to_float(scales[row0][group]), scale1 = half_bits_to_float(scales[row0 + 8][group]);
+        float scale0 = 1.0F, scale1 = 1.0F;
+        if constexpr (Rows::kPacked) {
+            packed_pairs(source, source_row + row0, base[0], k0 + at, codes + row0 * kStride + at, nibbles + row0 * kNibbleStride<kK> + at / 2, a0);
+            packed_pairs(source, source_row + row0 + 8, base[1], k0 + at, codes + (row0 + 8) * kStride + at, nibbles + (row0 + 8) * kNibbleStride<kK> + at / 2, a1);
+        } else {
+            code_pairs(load_vec<uint2>(codes + row0 * kStride + at), a0);
+            code_pairs(load_vec<uint2>(codes + (row0 + 8) * kStride + at), a1);
+            scale0 = half_bits_to_float(scales[row0][group]), scale1 = half_bits_to_float(scales[row0 + 8][group]);
+        }
         const float4 f0 = load_vec<float4>(factors + at), f1 = load_vec<float4>(factors + at + 4);
         const float factor[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
 #pragma unroll
@@ -307,9 +363,9 @@ __global__ __launch_bounds__(kThreads, kMinBlocks<Columns>) void hc_down_gates_m
 }
 
 // A8: also writes x's 8-bit copy (write_a8_copy; CTAs 2c and 2c + 1 a cluster).
-template <int Hidden, class Norm, int Columns, bool A8>
+template <int Hidden, class Norm, int Columns, bool A8, class Rows>
 __global__ __launch_bounds__(kThreads, kMinBlocks<Columns>) void hc_up_collapse_mma_kernel(
-    const bf16* gates, const float* inverses, const bf16* residual, const Norm* __restrict__ norm_weight, Q8Rows up, int columns,
+    const bf16* gates, const float* inverses, const bf16* residual, const Norm* __restrict__ norm_weight, Rows up, int columns,
     bf16* __restrict__ x, UpA8Columns a8_columns) {
     constexpr int kRank    = kRankOf<Hidden>;
     constexpr int kK       = kRank / 2;                // a warp's K range
@@ -320,7 +376,8 @@ __global__ __launch_bounds__(kThreads, kMinBlocks<Columns>) void hc_up_collapse_
     constexpr int kRowsCta = kStreams * kTileRows;
     static_assert(kRowsCta * kRank / 16 % kThreads == 0 && Hidden % kTileRows == 0);
     __shared__ __align__(16) std::uint8_t codes[kRowsCta * kStride];
-    __shared__ __align__(16) std::uint16_t scales[kStreams][kTileRows][kScales];
+    __shared__ __align__(16) std::uint16_t scales[Rows::kPacked ? 1 : kStreams][kTileRows][kScales];
+    __shared__ __align__(16) std::uint8_t nibbles[Rows::kPacked ? kRowsCta * kNibbleStride<kRank> : 1];
     __shared__ float totals[kWarps][kTileRows][Columns];
     // write_a8_copy's first wait pairs with this arrival.
     if constexpr (A8) { asm volatile("barrier.cluster.arrive.relaxed.aligned;" : : : "memory"); }
@@ -337,11 +394,24 @@ __global__ __launch_bounds__(kThreads, kMinBlocks<Columns>) void hc_up_collapse_
         const std::int64_t row = static_cast<std::int64_t>(r / kTileRows) * Hidden + d0 + r % kTileRows;
         cp_async<16, Cache::cg>(codes + r * kStride + at, up.codes + row * up.padded_k + at);
     }
-    constexpr int kScaleChunks = kTileRows * kScales * 2 / 16; // 16-byte chunks of a stream's 16 rows of scales
-    if (tid < kStreams * kScaleChunks) {
-        const int s = tid / kScaleChunks, at = 16 * (tid % kScaleChunks);
-        cp_async<16, Cache::cg>(reinterpret_cast<std::uint8_t*>(scales[s]) + at,
-                                up.scales + (static_cast<std::int64_t>(s) * Hidden + d0) * (2 * kScales) + at);
+    const std::int64_t lane_row = static_cast<std::int64_t>(warp >> 1) * Hidden + d0 + row0; // the lane's rows of W_up: this and 8 further
+    [[maybe_unused]] unsigned base[2];
+    if constexpr (Rows::kPacked) {
+        constexpr int kNibbleChunks = kRank / 32;
+        for (int chunk = tid; chunk < kRowsCta * kNibbleChunks; chunk += kThreads) {
+            const int r = chunk / kNibbleChunks, at = 16 * (chunk % kNibbleChunks);
+            const std::int64_t row = static_cast<std::int64_t>(r / kTileRows) * Hidden + d0 + r % kTileRows;
+            cp_async<16, Cache::cg>(nibbles + r * kNibbleStride<kRank> + at, up.nibbles + row * (up.padded_k / 2) + at);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) { base[i] = (__ldg(up.words + lane_row + 8 * i) & 0xFFU) * 0x10001U; }
+    } else {
+        constexpr int kScaleChunks = kTileRows * kScales * 2 / 16; // 16-byte chunks of a stream's 16 rows of scales
+        if (tid < kStreams * kScaleChunks) {
+            const int s = tid / kScaleChunks, at = 16 * (tid % kScaleChunks);
+            cp_async<16, Cache::cg>(reinterpret_cast<std::uint8_t*>(scales[s]) + at,
+                                    up.scales + (static_cast<std::int64_t>(s) * Hidden + d0) * (2 * kScales) + at);
+        }
     }
     cp_commit();
     const int fe = tid & 15, te = tid >> 4, d = d0 + fe;
@@ -396,10 +466,16 @@ __global__ __launch_bounds__(kThreads, kMinBlocks<Columns>) void hc_up_collapse_
     for (int g = 0; g < kGroups; ++g) {
         const int group = (warp & 1) * kGroups + g, row = stream * kTileRows + row0;
         unsigned a0[4], a1[4];
-        code_pairs(load_vec<uint2>(codes + row * kStride + k + 32 * g), a0);
-        code_pairs(load_vec<uint2>(codes + (row + 8) * kStride + k + 32 * g), a1);
-        const float scale0 = half_bits_to_float(scales[stream][row0][group]),
-                    scale1 = half_bits_to_float(scales[stream][row0 + 8][group]);
+        float scale0 = 1.0F, scale1 = 1.0F;
+        if constexpr (Rows::kPacked) {
+            const int at = k + 32 * g;
+            packed_pairs(up, lane_row, base[0], at, codes + row * kStride + at, nibbles + row * kNibbleStride<kRank> + at / 2, a0);
+            packed_pairs(up, lane_row + 8, base[1], at, codes + (row + 8) * kStride + at, nibbles + (row + 8) * kNibbleStride<kRank> + at / 2, a1);
+        } else {
+            code_pairs(load_vec<uint2>(codes + row * kStride + k + 32 * g), a0);
+            code_pairs(load_vec<uint2>(codes + (row + 8) * kStride + k + 32 * g), a1);
+            scale0 = half_bits_to_float(scales[stream][row0][group]), scale1 = half_bits_to_float(scales[stream][row0 + 8][group]);
+        }
 #pragma unroll
         for (int p = 0; p < kPasses; ++p) {
             const unsigned h[4] = {high[p][g].x, high[p][g].y, high[p][g].z, high[p][g].w};
@@ -467,11 +543,12 @@ void launch_grid(dim3 grid, unsigned ranks, cudaStream_t stream, const char* wha
     check_launch(cudaLaunchKernelEx(&config, kernel, std::forward<CallArgs>(args)...), what);
 }
 
+template <class Rows>
 struct MmaMix {
     const Tensor& residual;
     const Tensor& norm_weight;
-    Q8Rows down, up;
-    int down_rows;
+    Rows down, injects, up;
+    int down_rows; // the injection rows among them
     float eps;
     Tensor& x;
     Tensor* inject;
@@ -480,8 +557,8 @@ struct MmaMix {
     UpA8Columns a8_columns;
 };
 
-template <int Hidden, class Norm, int Columns>
-void launch(const MmaMix& mix) {
+template <int Hidden, class Norm, int Columns, class Rows>
+void launch(const MmaMix<Rows>& mix) {
     constexpr int kRank = kRankOf<Hidden>;
     const int columns   = mix.residual.ne[1];
     // The gates' parts [T][2][rank] BF16, then the inverse norms [T][S] FP32.
@@ -492,27 +569,32 @@ void launch(const MmaMix& mix) {
     const int rows               = inject != nullptr ? mix.down_rows : kRank;
     const auto* const residual   = static_cast<const bf16*>(mix.residual.data);
     const auto* const norm       = static_cast<const Norm*>(mix.norm_weight.data);
-    static const bool configured = set_partition(hc_down_gates_mma_kernel<Hidden, Norm, Columns>) &&
-                                   set_partition(hc_up_collapse_mma_kernel<Hidden, Norm, Columns, false>) &&
-                                   set_partition(hc_up_collapse_mma_kernel<Hidden, Norm, Columns, true>);
+    static const bool configured = [] {
+        bool done = set_partition(hc_down_gates_mma_kernel<Hidden, Norm, Columns, Rows>) &&
+                    set_partition(hc_up_collapse_mma_kernel<Hidden, Norm, Columns, false, Rows>);
+        if constexpr (!Rows::kPacked) { done = done && set_partition(hc_up_collapse_mma_kernel<Hidden, Norm, Columns, true, Rows>); }
+        return done;
+    }();
     (void)configured;
     launch_grid(dim3(kParts, static_cast<unsigned>((rows + kTileRows - 1) / kTileRows)), kParts, mix.stream, "down gates",
-                hc_down_gates_mma_kernel<Hidden, Norm, Columns>, residual, norm, mix.down, rows, columns, mix.eps, gates, inverses,
-                inject);
+                hc_down_gates_mma_kernel<Hidden, Norm, Columns, Rows>, residual, norm, mix.down, mix.injects, rows, columns, mix.eps, gates,
+                inverses, inject);
     const dim3 grid(Hidden / kTileRows);
     if (mix.a8_columns.words == nullptr) {
-        launch_grid(grid, 1, mix.stream, "up collapse", hc_up_collapse_mma_kernel<Hidden, Norm, Columns, false>,
+        launch_grid(grid, 1, mix.stream, "up collapse", hc_up_collapse_mma_kernel<Hidden, Norm, Columns, false, Rows>,
+                    static_cast<const bf16*>(gates), static_cast<const float*>(inverses), residual, norm, mix.up, columns,
+                    static_cast<bf16*>(mix.x.data), mix.a8_columns);
+    } else if constexpr (!Rows::kPacked) {
+        launch_grid(grid, 2, mix.stream, "up collapse (8-bit copy)", hc_up_collapse_mma_kernel<Hidden, Norm, Columns, true, Rows>,
                     static_cast<const bf16*>(gates), static_cast<const float*>(inverses), residual, norm, mix.up, columns,
                     static_cast<bf16*>(mix.x.data), mix.a8_columns);
     } else {
-        launch_grid(grid, 2, mix.stream, "up collapse (8-bit copy)", hc_up_collapse_mma_kernel<Hidden, Norm, Columns, true>,
-                    static_cast<const bf16*>(gates), static_cast<const float*>(inverses), residual, norm, mix.up, columns,
-                    static_cast<bf16*>(mix.x.data), mix.a8_columns);
+        throw std::logic_error("hyper_connection_mix: x's 8-bit copy is not built for packed BF16 matrices");
     }
 }
 
-template <int Hidden, class Norm>
-void launch_columns(const MmaMix& mix) {
+template <int Hidden, class Norm, class Rows>
+void launch_columns(const MmaMix<Rows>& mix) {
     if (mix.residual.ne[1] <= 4) {
         launch<Hidden, Norm, 4>(mix);
     } else if (mix.residual.ne[1] <= kPassColumns) {
@@ -526,21 +608,43 @@ bool aligned16(const void* p) noexcept { return reinterpret_cast<std::uintptr_t>
 
 } // namespace
 
-bool hc_mix_mma_supported(const Tensor& norm_weight, const Weight& down, const Weight& up, std::int32_t hidden,
+// The packed matrices' route.
+static bool packed_mix_supported(const Tensor& norm_weight, const Weight& down, const Weight* inject_rows, const Weight& up, std::int32_t hidden,
                           std::int32_t rank) noexcept {
-    return q8_rowsplit(down) && q8_rowsplit(up) && registered_hidden(hidden) && rank == hidden / 8 &&
+    const auto rows = [](const Weight& w) { return bf16_p12(w) && aligned16(w.qdata) && aligned16(w.qhigh); };
+    return rows(down) && rows(up) && (inject_rows == nullptr || (rows(*inject_rows) && inject_rows->k == down.k)) &&
+           registered_hidden(hidden) && rank == hidden / 8 && down.k == kStreams * hidden && up.k == rank &&
+           norm_weight.dtype == DType::BF16 && aligned16(norm_weight.data);
+}
+
+bool hc_mix_mma_supported(const Tensor& norm_weight, const Weight& down, const Weight& up, std::int32_t hidden,
+                          std::int32_t rank, const Weight* inject_rows) noexcept {
+    if (packed_mix_supported(norm_weight, down, inject_rows, up, hidden, rank)) { return true; }
+    return inject_rows == nullptr && q8_rowsplit(down) && q8_rowsplit(up) && registered_hidden(hidden) && rank == hidden / 8 &&
            up.padded_shape[1] == (rank + 127) / 128 * 128 && aligned16(norm_weight.data) && aligned16(down.qdata) &&
            aligned16(down.scales) && aligned16(up.qdata) && aligned16(up.scales);
 }
 
 void hc_mix_mma(const Tensor& residual, const Tensor& norm_weight, const Weight& down, const Weight& up, float eps, Tensor& x,
-                Tensor* inject, void* workspace, cudaStream_t stream, HcMixA8Columns a8_columns) {
-    const auto rows = [](const Weight& w) {
-        return Q8Rows{static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales), w.padded_shape[1]};
-    };
-    const MmaMix mix{residual, norm_weight, rows(down), rows(up), down.n,    eps,
-                     x,        inject,      workspace,  stream,   {a8_columns.words, a8_columns.stride, a8_columns.sums ? 1 : 0}};
+                Tensor* inject, void* workspace, cudaStream_t stream, HcMixA8Columns a8_columns, const Weight* inject_rows) {
+    const UpA8Columns copy{a8_columns.words, a8_columns.stride, a8_columns.sums ? 1 : 0};
     const auto run = [&]<int Hidden>() {
+        if (bf16_p12(down)) {
+            constexpr int kRank = kRankOf<Hidden>;
+            const auto rows     = [](const Weight& w, int from) {
+                return P12Rows{static_cast<const std::uint8_t*>(w.qdata) + static_cast<std::int64_t>(from) * w.k,
+                               static_cast<const std::uint8_t*>(w.qhigh) + static_cast<std::int64_t>(from) * (w.k / 2),
+                               static_cast<const unsigned*>(w.scales) + from, static_cast<const unsigned*>(w.escapes), w.k};
+            };
+            const P12Rows injects = inject_rows != nullptr ? rows(*inject_rows, 0) : rows(down, down.n > kRank ? kRank : 0);
+            launch_columns<Hidden, bf16>(MmaMix<P12Rows>{residual, norm_weight, rows(down, 0), injects, rows(up, 0), kRank + kStreams, eps, x, inject,
+                                                         workspace, stream, copy});
+            return;
+        }
+        const auto rows = [](const Weight& w) {
+            return Q8Rows{static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales), w.padded_shape[1]};
+        };
+        const MmaMix<Q8Rows> mix{residual, norm_weight, rows(down), rows(down), rows(up), down.n, eps, x, inject, workspace, stream, copy};
         if (norm_weight.dtype == DType::FP32) {
             launch_columns<Hidden, float>(mix);
         } else {

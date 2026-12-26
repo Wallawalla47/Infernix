@@ -34,6 +34,7 @@
 #include <map>
 #include <random>
 #include <regex>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -90,6 +91,9 @@ struct Costs {
 struct Walk {
     std::string reasoning, content;
     std::vector<infernix::GeneratedToolCall> calls;
+    std::vector<infernix::ToolCallDelta> calls_sent; // the calls as a stream received them, one entry a call
+    std::vector<TokenId> tokens;
+    std::size_t named = 0; // how many of them had the first call's name out
     FinishReason finish = FinishReason::None;
     std::size_t steps   = 0;
     bool applied        = false; // a thinking budget's control was applied
@@ -153,8 +157,8 @@ Walk walk(Context& c, ink::OutputSession& session, std::mt19937& rng, std::size_
         const double u = unit(rng);
         const std::vector<TokenId>& pool = u < 0.35 && !special.empty() ? special : u < 0.75 && !single.empty() ? single : legal;
         const TokenId token = pool[std::uniform_int_distribution<std::size_t>(0, pool.size() - 1)(rng)];
-        // A token outside the mask is refused, and the session goes on from its committed state.
-        if (step == 3) {
+        // A token outside the mask is refused, also inside a call, and the session goes on from its committed state.
+        if (step % 5 == 3) {
             TokenId outside = -1;
             for (const TokenId candidate : {c.stop, c.message_model, c.markers[6], TokenId{0}, TokenId{17}}) {
                 if (!allowed(mask, candidate)) {
@@ -174,9 +178,23 @@ Walk walk(Context& c, ink::OutputSession& session, std::mt19937& rng, std::size_
         const auto decision =
             session.preview_model({&token, 1}, static_cast<std::uint32_t>(limit - step), FinishReason::OutputLimit);
         ink::PublishedOutput published = session.commit_preview();
+        out.tokens.push_back(token);
         for (const auto& delta : published) {
             (delta.channel == OutputChannel::Reasoning ? out.reasoning : out.content) += delta.text;
         }
+        for (const auto& step : published.tool_calls()) {
+            const bool opens = step.index == out.calls_sent.size();
+            check(opens ? !step.name.empty() : step.name.empty() && step.index + 1U == out.calls_sent.size() && !out.calls_sent.back().complete,
+                  name + ": a call's steps come in order, the name first");
+            check(!throws([&] { (void)nlohmann::json(step.arguments).dump(); }), name + ": a step's arguments are whole characters");
+            if (opens) {
+                out.calls_sent.push_back(step);
+            } else if (!out.calls_sent.empty()) {
+                out.calls_sent.back().arguments += step.arguments;
+                out.calls_sent.back().complete = step.complete;
+            }
+        }
+        if (out.named == 0 && !out.calls_sent.empty()) { out.named = out.tokens.size(); }
         ++out.steps;
         if (decision.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl) {
             const std::vector<TokenId> control(session.pending_control_tokens().begin(), session.pending_control_tokens().end());
@@ -194,6 +212,14 @@ Walk walk(Context& c, ink::OutputSession& session, std::mt19937& rng, std::size_
         }
     }
     out.calls = session.take_tool_calls();
+    // A stream has every call the turn made, as it made it, and at most one more that the limit cut.
+    check(out.calls_sent.size() == out.calls.size() || (out.calls_sent.size() == out.calls.size() + 1 && !out.calls_sent.back().complete &&
+                                                        out.finish != FinishReason::StopToken),
+          name + ": the stream's calls are the turn's");
+    for (std::size_t i = 0; i < std::min(out.calls.size(), out.calls_sent.size()); ++i) {
+        check(out.calls_sent[i].complete && out.calls_sent[i].name == out.calls[i].name && out.calls_sent[i].arguments == out.calls[i].arguments_json,
+              name + ": a call is what its steps say");
+    }
     return out;
 }
 
@@ -459,10 +485,39 @@ int main() {
                  }
              }},
         };
+        // A walk's turn cut by its limit behind its first call's name: the calls whole by then are the turn's, and nothing of
+        // the open one becomes text. Returns the cuts that fell inside a later call.
+        const auto cut = [&](const ink::PreparedPrompt& prompt, const Case& test, const Walk& whole) {
+            std::size_t later = 0;
+            const std::size_t stride = std::max<std::size_t>(1, (whole.tokens.size() - whole.named) / 64);
+            for (std::size_t n = whole.named; n < whole.tokens.size(); n += stride) {
+                ink::OutputSession session = frontend.make_output_session(prompt, {}, {}, test.thinking, test.constraint, test.choice);
+                (void)session.preview_model(std::span(whole.tokens).first(n), static_cast<std::uint32_t>(n), FinishReason::OutputLimit);
+                const ink::PublishedOutput sent = session.commit_preview();
+                std::string content;
+                for (const auto& delta : sent) { content += delta.channel == OutputChannel::Content ? delta.text : std::string(); }
+                std::size_t opened = 0, closed = 0;
+                for (const auto& step : sent.tool_calls()) {
+                    opened += step.name.empty() ? 0U : 1U;
+                    closed += step.complete ? 1U : 0U;
+                }
+                const auto kept = session.take_tool_calls();
+                check(content == whole.content, test.name + ": a cut call became text: " + content);
+                check(kept.size() == closed && opened - closed <= 1 && closed <= whole.calls.size(), test.name + ": a cut turn's calls");
+                for (std::size_t i = 0; i < std::min(kept.size(), whole.calls.size()); ++i) {
+                    check(kept[i].name == whole.calls[i].name && kept[i].arguments_json == whole.calls[i].arguments_json,
+                          test.name + ": a call before the cut changed");
+                }
+                later += closed > 0 && opened > closed ? 1U : 0U;
+            }
+            return later;
+        };
+        std::size_t cut_later = 0;
         std::mt19937 rng(20261124);
         for (const Case& test : cases) {
             const ink::PreparedPrompt prompt = frontend.prepare(question(test.tools));
             std::size_t ended = 0, walks = 0, steps = 0, applied = 0;
+            bool was_cut = false;
             for (int seed = 0; seed < 24; ++seed) {
                 ink::OutputSession session =
                     frontend.make_output_session(prompt, {}, {}, test.thinking, test.constraint, test.choice);
@@ -477,6 +532,10 @@ int main() {
                 if (w.finish == FinishReason::StopToken) {
                     ++ended;
                     test.ended(w, test.name);
+                    if (!was_cut && w.calls.size() > 1 && w.tokens.size() <= 600 && !test.thinking.budget) {
+                        was_cut = true;
+                        cut_later += cut(prompt, test, w);
+                    }
                     const auto observed = session.constraint_observation();
                     check(observed && observed->complete && observed->terminated, test.name + ": the matcher terminated");
                 }
@@ -486,6 +545,8 @@ int main() {
                       << '\n';
             check(ended * 2 >= walks, test.name + ": most walks end");
         }
+        std::cout << cut_later << " cuts inside a later call\n";
+        check(cut_later > 0, "a limit falls inside a turn's later call");
 
         // The free route: an auto choice of non-strict tools under Automatic, and no tools.
         {

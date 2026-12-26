@@ -794,7 +794,7 @@ void ExpertResidency::before_round(cudaStream_t compute, bool landing, bool walk
     release_reservations(); // a discarded round's
     std::uint32_t per_layer = 0;
     const auto stride = landing_stride(layout_);
-    const auto limit = landing ? kLandingSlots : layout_.prefill_landing_slots;
+    const auto limit = !landing ? layout_.prefill_landing_slots : layout_.decode_lands ? kLandingSlots : 0U;
     if (!frozen_ && limit && frames() > 0) {
         // The same count for every layer: what the scarcest pool allows.
         std::uint32_t want = limit;
@@ -882,6 +882,14 @@ void ExpertResidency::publish_landed() {
         spare_events_.push_back(it->done);
         it = in_flight_.erase(it);
     }
+}
+
+bool ExpertResidency::loads_landed() const {
+    if (in_flight_.empty()) { return true; }
+    const cudaError_t status = cudaEventQuery(in_flight_.back().done); // one stream copies them in order
+    if (status == cudaErrorNotReady) { return false; }
+    CUDA_CHECK(status);
+    return true;
 }
 
 void ExpertResidency::enqueue_route_download(cudaStream_t compute, std::int32_t columns) {
@@ -973,6 +981,7 @@ void ExpertResidency::route_round(std::int32_t first_column, std::int32_t column
     ++round_;
     if (predictor_) { predictor_->observe(routes, route_stride_, columns, lanes, live); }
     if (tier_ != nullptr) { uses_.clear(); }
+    const bool fills = decode_round_ && !layout_.decode_lands && !frozen_ && loads_landed();
     for (std::uint32_t layer = 0; layer < layers_; ++layer) {
         Pool& pool = pools_[pool_of_layer_[layer]];
         group_.clear();
@@ -1002,6 +1011,9 @@ void ExpertResidency::route_round(std::int32_t first_column, std::int32_t column
         // The layer's landed experts become resident in their frames; the rest of its reserved
         // frames return to the pool. With the adaptive tier the LFRU only counts.
         std::size_t budget = adaptive_ ? 0 : per_layer_budget;
+        if (fills && !adaptive_ && pool.controller->policy().resident_count() < pool.controller->policy().capacity()) {
+            budget = std::max(budget, kFillPerLayer);
+        }
         if (landing_per_layer_ > 0) {
             const auto* landed = static_cast<const std::int32_t*>(landed_host_.data()) + layer * landing_stride(layout_);
             std::size_t adopted = 0;
@@ -1535,8 +1547,10 @@ void ExpertResidency::give_back(FrameLease& lease, cudaStream_t compute) {
     }
     // In the exclusive layout frames that can take landings stay free for them as without the tier: every lent
     // victim with a RAM copy keeps it there, and the refill left Dense8 no landings (0 a request against ~1,000 with
-    // every expert in RAM; decode 0.892x with it, 0.920x without, 2026-10-27).
-    pool.controller->give_back(lease.first, lease.count, pool.commands, landing == 0 || (tier_ != nullptr && !exclusive_),
+    // every expert in RAM; decode 0.892x with it, 0.920x without, 2026-10-27). Nor does a loan's victims' reload pay where decode lands nothing:
+    // its rounds fill the room themselves (kFillPerLayer).
+    pool.controller->give_back(lease.first, lease.count, pool.commands,
+                               (layout_.decode_lands && landing == 0) || (tier_ != nullptr && !exclusive_),
                                tier_ != nullptr ? &admissible_ : nullptr);
     stats_.lent_frames -= lease.count;
     lease = {};

@@ -186,6 +186,54 @@ def test_several_artifacts_and_routes_report_each_run(tmp_path, monkeypatch, cap
     assert rd.main() == 2
 
 
+def test_a_saved_baseline_is_compared_only_with_the_same_run(tmp_path, monkeypatch, capsys):
+    model = tiny_artifact(tmp_path / "m.infernix", "Inkling2LoopForCausalLM")
+    volume = tmp_path / "v.ngram"
+    volume.write_bytes(b"v")
+    requests = tmp_path / "requests.json"
+    requests.write_text(json.dumps([{"label": "greedy", "body": {"messages": []}}]), encoding="utf-8")
+    saved = tmp_path / "base.json"
+    ids, tags = [1, 2, 3], []
+
+    def fake(tag, args, out, model, route, serve, extra, port, warmup, reqs, at_once, cold):
+        tags.append(tag)
+        write_log(out / f"{tag}.jsonl", [done("greedy", ids)])
+        return out / f"{tag}.jsonl"
+
+    monkeypatch.setattr(rd, "run_process", fake)
+
+    def run(*extra, artifact=model):
+        monkeypatch.setattr("sys.argv", ["reproducible_digest.py", "--serve", "s", "--model", artifact, "--requests", str(requests),
+                                         "--out", str(tmp_path / "out"), "--route", "lossless", *extra])
+        return rd.main()
+
+    with_volume = ["--a=--ngram-volume", "--a", str(volume)]
+    assert run("--against", str(saved), *with_volume) == 2  # no such file
+    assert run("--record", str(saved), *with_volume) == 0 and tags == ["a"]  # one process
+    assert run("--record", str(saved), *with_volume) == 2  # never written over
+    assert run("--against", str(saved), *with_volume) == 0
+    assert "1 of 1 requests as saved" in capsys.readouterr().out
+    moved = tmp_path / "elsewhere"
+    moved.mkdir()
+    (moved / "v.ngram").write_bytes(b"v")
+    assert run("--against", str(saved), "--a=--ngram-volume", "--a", str(moved / "v.ngram")) == 0  # a file may move
+    ids = [1, 2, 4]
+    assert run("--against", str(saved), *with_volume) == 1
+    ids = [1, 2, 3]
+    tags.clear()
+    assert run("--against", str(saved), *with_volume, "--a=--kv-dtype", "--a", "int8") == 2  # other options
+    other = ArtifactWriter(tmp_path / "o.infernix", [ResourceSpec("data", 32)],
+                           components={"text": {"config": {"architectures": ["Inkling2LoopForCausalLM"]}, "resources": {"data": "data"}}},
+                           bindings={})
+    with other as writer:
+        writer.write_object("data", bytes(32))
+    assert run("--against", str(saved), *with_volume, artifact=str(tmp_path / "o.infernix")) == 2  # another artifact
+    requests.write_text(json.dumps([{"label": "greedy", "body": {"messages": [], "seed": 1}}]), encoding="utf-8")
+    assert run("--against", str(saved), *with_volume) == 2 and tags == []  # other requests: refused before anything runs
+    with pytest.raises(SystemExit):
+        run("--against", str(saved), "--b-serve", "new")
+
+
 def test_a_warm_up_that_gave_no_warm_prefix_is_reported_and_can_fail_the_run(tmp_path, monkeypatch, capsys):
     # RX-1402: identical digests from requests that restored nothing did not check the warm-prefix case.
     requests = tmp_path / "requests.json"

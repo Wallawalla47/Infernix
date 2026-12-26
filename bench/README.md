@@ -23,6 +23,53 @@ under [`ab/`](ab/README.md) predates the `e31bc99b` merge.
 engines' logits patches and the vLLM checkpoint script; [Quality](../docs/quality.md) describes the
 method and how to repeat it.
 
+## Served A/B of two builds or option sets
+
+[`serve_ab.py`](serve_ab.py) compares two `infernix-serve` builds, or two option sets, on a fixed
+served workload. Use it to tell a change of 1 to 3 percent from noise. It runs on Windows.
+
+```bat
+py -3.11 bench\serve_ab.py --arms arms.json --workload requests.json --starts 8 ^
+  --expect-difference engine.max_concurrency --lock E:\locks\gpu.lock --out profiles\bench\serve_ab\run1
+```
+
+`arms.json` names the base A and the change B. C is a second run of A, the control.
+
+```json
+{"A": {"exe": "D:\\base\\infernix-serve.exe",
+       "args": ["D:\\models\\m.infernix", "--max-concurrency", "4"]},
+ "B": {"exe": "D:\\new\\infernix-serve.exe", "args": ["D:\\models\\m.infernix", "--max-concurrency", "8"],
+       "env": {"NAME": "value"}}}
+```
+
+`requests.json` holds OpenAI chat bodies. Consecutive requests with one `group` are sent at once.
+Each entry of `loops` is a closed loop: each client asks again when it is answered. A request with a
+temperature other than 0 needs a `seed`. `warmup` (optional) replaces the first, unmeasured request.
+
+```json
+{"requests": [{"label": "a", "body": {"messages": [{"role": "user", "content": "Hi"}], "temperature": 0}}],
+ "loops": [{"clients": 4, "requests": [{"label": "b", "body": {"messages": [], "temperature": 0.7, "seed": 1}}]}]}
+```
+
+- Every start is a fresh server. Blocks run A B C, then C B A, and so on.
+- All numbers except the request rate come from the server's request log. Decode milliseconds a
+  round is the engine's cost. Tokens a round, `completion_tokens / rounds`, follows the text.
+  Output tokens a second is all output tokens over the client's wall time for the workload.
+- Requests are paired by label within a block. The 95 % intervals resample blocks, not requests.
+- A metric is `not resolved` with fewer than 5 complete blocks, when C differs from A, when C's
+  spread is wider than the effect, or when B's interval includes zero. Start with 8 blocks or more.
+- The run is refused if the requests, prompt token counts, GPU or memory clock under load differ,
+  or if the logged options differ other than in the `--expect-difference` fields. Those are
+  `server_start` fields, and A and B must differ in each. The capacity that `--kv-capacity auto`
+  picks can differ from start to start. It is not compared; the report lists it for each start.
+- Expert state is reset before each start as in the agentic runner (`AB_EXPERT_STATE_RESET`), so
+  the tool restores or removes `<model>.expert-state`.
+- A start is disturbed when other processes use more than `--max-other-cpu` percent of the CPU for
+  two samples in a row. It is kept in the report and repeated at most `--retries` times.
+- `--lock FILE` (repeatable) is held for the run. `--yield-seconds` frees the locks between blocks.
+- `DIR/<block>-<arm>/` holds each start's logs. `runs.jsonl`, `summary.json` and `report.md` list
+  every start. The same command resumes a stopped run at the next missing start.
+
 ## Benchmark inputs
 
 Synthetic numerical inputs use reproducible pseudorandom values with distinct operand seeds,

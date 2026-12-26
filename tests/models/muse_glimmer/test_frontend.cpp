@@ -1,5 +1,6 @@
 
 #include "models/muse_glimmer/frontend/frontend.h"
+#include "runtime/contract/execution.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
@@ -122,9 +123,12 @@ struct Walk {
     bool finished = false;
     std::string content, reasoning;
     std::vector<GeneratedToolCall> calls;
+    std::vector<ToolCallDelta> steps; // the calls as a stream received them, one entry a call
+    std::size_t pieces = 0;           // the steps that brought them
 };
 
-// Feeds a turn token by token, each checked against its position's mask. `strays`: tokens no mask may hold.
+// Feeds a turn token by token, each checked against its position's mask. `strays`: tokens no mask may hold. At every position
+// of a constrained turn an end the mask does not hold is refused, and the session goes on from its committed state.
 Walk walk(const muse::Frontend& f, muse::OutputSession& session, std::string_view turn, std::span<const TokenId> strays = {}) {
     Walk out;
     const auto ids = generated(f, turn);
@@ -138,6 +142,15 @@ Walk walk(const muse::Frontend& f, muse::OutputSession& session, std::string_vie
                 out.legal = false, out.refused = i;
                 return out;
             }
+            for (const TokenId end : {muse::kEndTurn, muse::kEndMessage, muse::kMessageBody}) {
+                if (held(end)) { continue; }
+                bool refused = false;
+                try {
+                    (void)session.preview_model({&end, 1}, 4096, FinishReason::OutputLimit);
+                } catch (const runtime::RequestOutputError&) { refused = true; }
+                require(refused, "an end outside the mask was not refused");
+                session.discard_preview();
+            }
         }
         const auto step = [&] {
             try {
@@ -147,12 +160,32 @@ Walk walk(const muse::Frontend& f, muse::OutputSession& session, std::string_vie
                                          std::to_string(ids[i]) + ") of " + std::string(turn));
             }
         }();
-        for (const auto& delta : session.commit_preview()) {
+        const auto published = session.commit_preview();
+        for (const auto& delta : published) {
             (delta.channel == OutputChannel::Reasoning ? out.reasoning : out.content) += delta.text;
+        }
+        for (const auto& piece : published.tool_calls()) {
+            ++out.pieces;
+            const bool opens = piece.index == out.steps.size();
+            require(opens ? !piece.name.empty() : piece.name.empty() && piece.index + 1U == out.steps.size() && !out.steps.back().complete,
+                    "a call's steps come in order, the name first");
+            if (opens) {
+                out.steps.push_back(piece);
+            } else {
+                out.steps.back().arguments += piece.arguments;
+                out.steps.back().complete = piece.complete;
+            }
         }
         out.finished = step.finished();
     }
     out.calls = session.take_tool_calls();
+    if (session.constrained() && out.finished) {
+        require(out.steps.size() == out.calls.size(), "the stream's calls are the turn's");
+        for (std::size_t i = 0; i < out.calls.size(); ++i) {
+            require(out.steps[i].complete && out.steps[i].name == out.calls[i].name && out.steps[i].arguments == out.calls[i].arguments_json,
+                    "a call is what its steps say");
+        }
+    }
     return out;
 }
 
@@ -191,7 +224,23 @@ void constrained_turns(const muse::Frontend& f) {
     auto one = session({.mode = ToolChoiceMode::Required});
     got      = walk(f, one, turn(call("weather", city + days)), strays);
     require(got.legal && got.calls.size() == 1 && got.calls[0].name == "weather" &&
-            Json::parse(got.calls[0].arguments_json) == Json({{"city", "Z\xC3\xBCrich <b>&"}, {"days", 3}}), "required strict call");
+            Json::parse(got.calls[0].arguments_json) == Json({{"city", "Z\xC3\xBCrich <b>&"}, {"days", 3}}) && got.pieces > 5,
+            "required strict call, as it is written");
+    // A client that keeps its own tools: any name it can send back is one, if the message's recipient and its invocation agree.
+    {
+        PromptInput open = input;
+        open.options.open_tool_names = true;
+        const auto prompt  = f.prepare(open);
+        const auto invoked = [&](std::string_view to, std::string_view name) {
+            auto s = f.make_output_session(prompt, {}, {}, {}, {}, ToolChoice{.mode = ToolChoiceMode::Required});
+            return walk(f, s, turn(" to=" + std::string(to) + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + std::string(name) +
+                                   "\">\n</atem:invoke>\n</atem:function_calls>"));
+        };
+        const auto same = invoked("mcp__a", "mcp__a"), other = invoked("mcp__a", "mcp__b");
+        require(same.legal && same.calls.size() == 1 && same.calls[0].name == "mcp__a" && same.steps.size() == 1, "a call to a tool the client keeps");
+        require(other.legal && other.calls.empty() && other.steps.empty() && other.content.find("mcp__b") != std::string::npos,
+                "a call whose invocation names another tool is text");
+    }
     {
         // Without a grammar: a call that leaves out a property its tool requires is published, and counted (IC-D327).
         auto loose_calls = session({.constraints = ToolConstraintMode::Automatic});
@@ -206,10 +255,32 @@ void constrained_turns(const muse::Frontend& f) {
         require(bare_call.calls.size() == 1 && counted.tool_call_parse_diagnostics().required_arguments_missing == 1,
                 "a missing required argument was not counted");
     }
-    auto two = session({.mode = ToolChoiceMode::Required});
-    got      = walk(f, two, turn(call("weather", city + days) + "<|eom|><|start|>assistant" +
-                                 call("note", "<atem:parameter name=\"any\">[1, 2]</atem:parameter>\n")));
+    auto two                = session({.mode = ToolChoiceMode::Required});
+    const std::string calls = turn(call("weather", city + days) + "<|eom|><|start|>assistant" +
+                                   call("note", "<atem:parameter name=\"any\">[1, 2]</atem:parameter>\n"));
+    got                     = walk(f, two, calls);
     require(got.legal && got.calls.size() == 2 && got.calls[1].arguments_json == R"({"any":[1, 2]})", "parallel calls");
+    // Wherever the output's limit falls, the calls whole by then are the turn's and nothing of the open one becomes text.
+    const auto ids         = generated(f, calls);
+    std::size_t second_cut = 0;
+    for (std::size_t n = 1; n < ids.size(); ++n) {
+        auto cut        = session({.mode = ToolChoiceMode::Required});
+        const auto end  = cut.preview_model(std::span(ids).first(n), static_cast<std::uint32_t>(n), FinishReason::OutputLimit);
+        const auto sent = cut.commit_preview();
+        std::size_t opened = 0, closed = 0;
+        for (const auto& piece : sent.tool_calls()) {
+            opened += piece.name.empty() ? 0U : 1U;
+            closed += piece.complete ? 1U : 0U;
+        }
+        const auto kept = cut.take_tool_calls();
+        require(end.finish_reason == FinishReason::OutputLimit && kept.size() == closed && opened - closed <= 1, "a cut turn's calls");
+        for (const auto& delta : sent) { require(delta.channel != OutputChannel::Content, "a cut call became text: " + delta.text); }
+        for (std::size_t i = 0; i < kept.size(); ++i) {
+            require(kept[i].name == got.calls[i].name && kept[i].arguments_json == got.calls[i].arguments_json, "a call before the cut changed");
+        }
+        second_cut += closed == 1 && opened == 2 ? 1U : 0U;
+    }
+    require(second_cut > 0, "no cut fell inside the second call");
     auto single = session({.mode = ToolChoiceMode::Required, .parallel = false});
     require(!walk(f, single, turn(call("weather", city + days) + "<|eom|><|start|>assistant" + call("note", ""))).legal,
             "parallel false took two calls");
@@ -1553,7 +1624,9 @@ void repeated_call_text(const muse::Frontend& f) {
         for (;;) {
             require(used < ids.size(), "a call that repeats itself went on");
             const auto step = session.preview_model(std::span(ids).subspan(used, std::min(width, ids.size() - used)), 64000, FinishReason::OutputLimit);
-            (void)session.commit_preview();
+            const auto sent = session.commit_preview();
+            for (const auto& delta : sent) { require(tolerant || delta.channel != OutputChannel::Content, "a constrained call that repeats itself became text"); }
+            for (const auto& piece : sent.tool_calls()) { require(!piece.complete || piece.index == 0, "a call that repeats itself was closed"); }
             used += step.accepted_tokens;
             if (!step.finished()) { continue; }
             const auto calls = session.take_tool_calls();

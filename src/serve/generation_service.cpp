@@ -4,6 +4,7 @@
 
 #include "product/media_acquire/acquire.h"
 #include "serve/documents.h"
+#include "serve/output_overlap.h"
 #include "serve/request_validation.h"
 #include "serve/translate.h"
 
@@ -426,16 +427,6 @@ private:
     bool disconnected_      = false;
 };
 
-// A token 4-gram's 64-bit hash (a request-log measurement: collisions are negligible at prompt sizes).
-std::uint64_t token_4gram_hash(const infernix::TokenId* tokens) {
-    std::uint64_t hash = 0x9E3779B97F4A7C15ULL;
-    for (int i = 0; i < 4; ++i) {
-        hash ^= static_cast<std::uint32_t>(tokens[i]) + 0x9E3779B97F4A7C15ULL + (hash << 6) + (hash >> 2);
-        hash *= 0xBF58476D1CE4E5B9ULL;
-    }
-    return hash;
-}
-
 } // namespace
 
 infernix::EngineOptions make_engine_options(const ServeOptions& options, StartupObserver startup_observer,
@@ -476,7 +467,7 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.expert_a16_activations   = options.expert_a16_activations;
     engine_options.a8_activations           = options.a8_activations;
     engine_options.q8_weights               = options.q8_weights;
-    engine_options.mistral5_weights         = options.weights;
+    engine_options.dense_weights            = options.weights;
     engine_options.embedding_host           = options.embedding_host;
     engine_options.head_screens             = options.head_screens;
     engine_options.max_concurrency          = options.max_concurrency + options.decision_lanes;
@@ -761,24 +752,11 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         prepared.reasoning_effort           = thinking.effort;
         prepared.prompt_tokens           = static_cast<int>(prompt.summary().prompt_tokens);
         // The prompt's ids for the prefix-miss diagnosis (CF-08), which the console line reports with or
-        // without the request log (RX-29); and the request log's output-overlap figure (CF-07): the prompt's
-        // 4-grams before the Engine takes the prompt.
+        // without the request log (RX-29), and for the request log's output-overlap figure (CF-07).
         const auto ids = prompt.token_ids();
         prepared.prompt_ids.assign(ids.begin(), ids.end());
         prepared.prompt_media = prompt.media_items();
         prepared.prefix_cache_participates = cache_participation == CacheParticipation::ReadWrite;
-        if (!options_.request_log_jsonl.empty()) {
-            if (ids.size() >= 4) {
-                prepared.prompt_4grams.reserve(ids.size() - 3);
-                for (std::size_t i = 0; i + 4 <= ids.size(); ++i) {
-                    prepared.prompt_4grams.push_back(token_4gram_hash(ids.data() + i));
-                }
-                std::sort(prepared.prompt_4grams.begin(), prepared.prompt_4grams.end());
-                prepared.prompt_4grams.erase(
-                    std::unique(prepared.prompt_4grams.begin(), prepared.prompt_4grams.end()),
-                    prepared.prompt_4grams.end());
-            }
-        }
         prepared.preparation             = prompt.preparation_stats();
         prepared.service_prepare_seconds = std::max(
             0.0, std::chrono::duration<double>(Clock::now() - prepared.lifetime->started).count() -
@@ -912,17 +890,11 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.prompt_tokens       = static_cast<int>(result.prompt.prompt_tokens);
     outcome.completion_tokens   = static_cast<int>(result.generated_token_ids.size());
     outcome.generated_token_ids = std::move(result.generated_token_ids);
-    if (!prepared.prompt_4grams.empty() && outcome.generated_token_ids.size() >= 4) {
-        std::uint64_t total = 0, found = 0;
-        for (std::size_t i = 0; i + 4 <= outcome.generated_token_ids.size(); ++i) {
-            ++total;
-            found += std::binary_search(prepared.prompt_4grams.begin(), prepared.prompt_4grams.end(),
-                                        token_4gram_hash(outcome.generated_token_ids.data() + i))
-                         ? 1U
-                         : 0U;
+    if (!options_.request_log_jsonl.empty()) {
+        if (const auto overlap = output_overlap(prepared.prompt_ids, outcome.generated_token_ids)) {
+            outcome.output_4grams           = overlap->total;
+            outcome.output_4grams_in_prompt = overlap->found;
         }
-        outcome.output_4grams           = total;
-        outcome.output_4grams_in_prompt = found;
     }
     outcome.reasoning_tokens    = static_cast<int>(result.reasoning_tokens);
     outcome.thinking            = result.thinking;

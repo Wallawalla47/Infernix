@@ -13,6 +13,11 @@
 // the name, a missing [ARGS] (arguments `{}`), and the first JSON object of arguments followed by other text.
 // Without callable tools, [TOOL_CALLS] and the rest of the turn are text.
 //
+// On the constrained route (ReplyRules::constrained) the turn's grammar writes every call whole and well formed, so a call
+// is published while it is written: its name at [ARGS], then its arguments (models/json_argument_stream.h). It can no
+// longer become text: one that a limit or a cancellation cuts is left out of the turn's calls and its text, and a stream
+// keeps what it was sent.
+//
 // Whitespace (Python's str.isspace): reasoning's trailing whitespace is dropped at each block's end; content's
 // trailing whitespace is held until more content comes, published at the turn's end, and dropped when a published
 // call follows (so whitespace-only content before a call is dropped).
@@ -22,6 +27,7 @@
 #include "infernix/types/generation.h"
 #include "infernix/types/prompt.h"
 #include "infernix/types/request.h"
+#include "models/json_argument_stream.h"
 
 #include <cstdint>
 #include <memory>
@@ -43,12 +49,15 @@ struct ReplyRules {
     std::size_t name_max_length = 128;  // of an undeclared one (OutputOptions::tool_name_max_length)
     bool tolerant = false;              // --tolerant-tool-calls
     bool reasoning_opened = false;      // the prompt left [THINK] open: the turn starts in reasoning
+    bool constrained = false;           // the turn's grammar writes the calls: they are published as they are written
     std::unordered_map<std::string, std::vector<std::string>> required; // of a declared tool, the properties its schema requires
 };
 
-// The reply's text in order; consecutive pieces of one channel join.
+// The reply's text in order; consecutive pieces of one channel join. A constrained call's steps follow the text: nothing
+// returns to content after a call.
 struct ReplyText {
     std::vector<OutputDelta> deltas;
+    std::vector<ToolCallDelta> calls;
     void append(OutputChannel channel, std::string_view text);
 };
 
@@ -69,6 +78,9 @@ public:
     [[nodiscard]] const std::vector<GeneratedToolCall>& calls() const noexcept { return calls_; }
     [[nodiscard]] std::vector<GeneratedToolCall> take_calls() noexcept { return std::move(calls_); }
     [[nodiscard]] const ToolCallParseDiagnostics& diagnostics() const noexcept { return diagnostics_; }
+    // A constrained call ended before its arguments did. The turn's grammar refuses the token that did it; the parser reads
+    // it first.
+    [[nodiscard]] bool cut_short() const noexcept { return cut_short_; }
 
     // The open channel's trailing white space, read but not published yet (text() holds it: what follows decides).
     [[nodiscard]] std::string_view held() const noexcept {
@@ -84,13 +96,21 @@ private:
         bool separator = false; // [ARGS] (or, tolerant, a `{`) ended the name
         bool brace     = false; // the separator was a `{` (a tolerant recovery)
         bool marker    = false; // a marker with no meaning inside a call
+        bool whole = false;     // the constrained route's, read when it closes as on the others: its name cannot go out
+        JsonArgumentStream stream; // the constrained route's: `arguments` is what it published
     };
+    // Whether the open call goes out as it is written.
+    [[nodiscard]] bool streams() const noexcept { return rules_->constrained && !call_.whole; }
 
     void text(OutputChannel channel, std::string_view bytes, ReplyText& out);
     void close_text(ReplyText& out);
     void end_reasoning(ReplyText& out);
     void open_call(std::string_view spelling, ReplyText& out);
+    void step_constrained_call(ReplyToken kind, std::string_view bytes, ReplyText& out);
+    void close_constrained_call(ReplyText& out);
+    [[nodiscard]] ToolCallDelta& call_step(ReplyText& out) const;
     void close_call(ReplyText& out);
+    void publish_call(std::string name, std::string arguments);
     void fall_back(Call call, ToolCallParseFallbackReason reason, ReplyText& out);
 
     std::shared_ptr<const ReplyRules> rules_;
@@ -101,6 +121,7 @@ private:
     Call call_;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
+    bool cut_short_ = false;
 };
 
 // Python's str.strip() on UTF-8 text (str.isspace's characters); the text must be valid UTF-8.

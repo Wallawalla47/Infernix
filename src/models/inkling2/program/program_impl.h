@@ -9,6 +9,7 @@
 #include "core/arena.h"
 #include "core/content_hash.h"
 #include "models/ablate/gate.h"
+#include "models/encoded_runs.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/layout.h"
@@ -468,6 +469,9 @@ struct Lane {
     // before a pause copies the lane, so a ResumeState holds none).
     std::uint64_t prefill_device_ns = 0;
     std::vector<std::array<cudaEvent_t, 2>> prefill_events;
+    // The part of it that encoded images (vision_seconds), kept the same way.
+    std::uint64_t vision_device_ns = 0;
+    std::vector<std::array<cudaEvent_t, 2>> vision_events;
     // DSpark: the drafts' acceptance by probability decile (draft_length.h) and the request's counters.
     runtime::speculative::DraftCalibration calibration;
     std::uint64_t policy_rounds = 0;
@@ -744,19 +748,21 @@ public:
     // tokens in chunks of 4,096, 4,096 and 59 beside decoding lanes timed 99 ms, the 59-token call's wait, for 84K tok/s).
     std::array<cudaEvent_t, 2> take_timing_pair();
 
-    // Adds the durations of the lane's calls whose end has been reached to its device prefill time and returns their
-    // events to the pool; `all`: every call (the caller synchronized the stream).
+    // Adds the durations of the lane's calls whose end has been reached to its device prefill time, and those of its image
+    // encodes to its vision time, and returns their events to the pool; `all`: every one (the caller synchronized the stream).
     void settle_prefill_events(Lane& lane, bool all);
 
     // A released lane's pairs go back unread (re-recording an event is allowed while its last record is pending).
     void drop_prefill_events(Lane& lane) noexcept {
-        for (const std::array<cudaEvent_t, 2>& pair : lane.prefill_events) {
-            try {
-                timing_events_.push_back(pair[0]);
-                timing_events_.push_back(pair[1]);
-            } catch (...) {}
+        for (auto* events : {&lane.prefill_events, &lane.vision_events}) {
+            for (const std::array<cudaEvent_t, 2>& pair : *events) {
+                try {
+                    timing_events_.push_back(pair[0]);
+                    timing_events_.push_back(pair[1]);
+                } catch (...) {}
+            }
+            events->clear();
         }
-        lane.prefill_events.clear();
     }
 
     // ---------------------------------------------------------------- execution
@@ -1059,7 +1065,9 @@ private:
         GenerationTimings out;
         // The prompt calls' device time (settle_prefill_events); host time only for a request with none timed (one
         // resumed past its prompt, whose first binding's time the ResumeState kept).
-        out.prefill_seconds = static_cast<double>(lane.prefill_device_ns != 0 ? lane.prefill_device_ns : lane.prefill_ns) * 1e-9;
+        const std::uint64_t prefill_ns = lane.prefill_device_ns != 0 ? lane.prefill_device_ns : lane.prefill_ns;
+        out.vision_seconds       = static_cast<double>(lane.vision_device_ns) * 1e-9;
+        out.prefill_seconds      = static_cast<double>(prefill_ns - std::min(prefill_ns, lane.vision_device_ns)) * 1e-9;
         out.decode_seconds       = static_cast<double>(lane.decode_ns) * 1e-9;
         out.decode_share_seconds = static_cast<double>(lane.decode_share_ns) * 1e-9;
         return out;
@@ -1256,11 +1264,20 @@ private:
 
     // The image rows of a prompt chunk [first, first + count) over its embedding columns (after the embedding norm,
     // as the reference scatters them; the chunk's first column `column` of the call): each overlapping image encoded,
-    // unless the tower still holds its rows (an image across chunks encodes once), and its overlapping rows copied.
-    // `encoded_set_` is a weak reference to the encoded image's prompt: its control block (not the CPU patches) stays,
-    // so its identity names the prompt until another image is encoded, and a settled request's patches are freed.
+    // unless encoded_images_ still has its rows (an image across chunks encodes once), and its overlapping rows copied.
+    // `timed`: the lane whose timed call it is; its vision time takes the encodes.
     void overlay_images(const std::shared_ptr<const std::vector<PromptImage>>& images, std::uint32_t first,
-                        std::uint32_t count, std::uint32_t column = 0);
+                        std::uint32_t count, std::uint32_t column = 0, Lane* timed = nullptr);
+    using ImageRuns = EncodedRuns<PromptImage>;
+    struct ImageEncoder; // what encoded_images_ takes of the tower
+    [[nodiscard]] static std::vector<ImageRuns::Slice> image_slices(const std::vector<PromptImage>& images, std::uint32_t first,
+                                                                    std::uint32_t count);
+    // An image's encode takes the stream every lane's rounds run on. While another lane writes, the images of a lane's next
+    // prompt call of `count` tokens are therefore encoded ahead of it, a step a unit. True: a step was enqueued, the unit's
+    // whole work; false: the call may run.
+    [[nodiscard]] bool encode_ahead(std::uint32_t index, std::uint32_t count);
+    // The progress of a lane whose unit was such a step.
+    [[nodiscard]] static PrefillProgress encoding_progress(const Lane& lane);
 
     // The lossless route's call (lossless-route.md §3a): one lane's columns through LosslessForward's cache form, which
     // continues the lane's state (its conv rings, window rings and pages) and leaves the call's in it; with `head`,
@@ -2005,9 +2022,7 @@ private:
     std::unique_ptr<Drafter> drafter_; // --spec dspark
     std::unique_ptr<DFlash2Drafter> dflash2_; // --spec dflash2
     std::unique_ptr<VisionTower> vision_; // --vision
-    std::weak_ptr<const std::vector<PromptImage>> encoded_set_; // the prompt whose image the tower last encoded
-    std::size_t encoded_index_          = 0;
-    const std::uint16_t* encoded_rows_  = nullptr;
+    ImageRuns encoded_images_;            // which image the tower holds
     std::map<std::int32_t, DecodeGraphExecutable> draft_graphs_;
     std::map<std::int32_t, DecodeGraphExecutable> commit_graphs_; // DFlash2's commit context by row count
     PendingDraft pending_draft_;

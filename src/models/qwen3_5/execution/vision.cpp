@@ -15,8 +15,10 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace infernix::models::qwen3_5::execution {
 namespace {
@@ -301,6 +303,24 @@ Tensor VisionContext::bind_output(DeviceSpan backing, const VisionWorkspacePlan&
 
 void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpan backing,
                            const VisionWorkspacePlan& plan, VisionWeightStream* weight_stream) const {
+    VisionProgress whole;
+    (void)run(item, output, backing, plan, weight_stream, whole, parameters_.layers.size());
+}
+
+bool VisionContext::step(const VisionItemView& item, Tensor& output, DeviceSpan backing, const VisionWorkspacePlan& plan,
+                         VisionProgress& progress, std::size_t layers) const {
+    return run(item, output, backing, plan, nullptr, progress, layers);
+}
+
+std::size_t VisionContext::step_layers(const qwen3_5::VisionItemControl& control) const noexcept {
+    // Over P patches in frames of S a layer's attention is 4 H P S operations, its projections and MLP some 24 H^2 P.
+    const auto work = [&](double patches, double frame) { return patches * (frame + 6.0 * static_cast<double>(config_.hidden_size)); };
+    const double patches = static_cast<double>(control.patch_count), most = static_cast<double>(kStepPatches);
+    return static_cast<std::size_t>(std::max(1.0, 2.0 * work(most, most) / work(patches, static_cast<double>(control.segment_length))));
+}
+
+bool VisionContext::run(const VisionItemView& item, Tensor& output, DeviceSpan backing, const VisionWorkspacePlan& plan,
+                        VisionWeightStream* weight_stream, VisionProgress& progress, std::size_t layers) const {
     if (item.control == nullptr) { throw std::invalid_argument("Vision item control is null"); }
     const qwen3_5::VisionItemControl& control = *item.control;
     const auto patches64                      = control.patch_count;
@@ -332,7 +352,14 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                                    .pos_indices   = layout.pos_indices.bind(backing),
                                    .pos_weights   = layout.pos_weights.bind(backing),
                                    .patch_scratch = layout.patch_scratch.bind(backing)};
-    vision_embed(stream, config_, parameters_, control, item.patches, embed, x, weight_stream);
+    const std::size_t begin = progress.layers, end = std::min(parameters_.layers.size(), begin + layers);
+    if (begin == 0) {
+        vision_embed(stream, config_, parameters_, control, item.patches, embed, x, weight_stream);
+    } else {
+        const auto* saved = static_cast<const std::byte*>(progress.rows.value().data());
+        CUDA_CHECK(cudaMemcpyAsync(x.data, saved, x.bytes(), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(embed.position_ids.data, saved + x.bytes(), embed.position_ids.bytes(), cudaMemcpyHostToDevice, stream));
+    }
     const VisionLayerBuffers buffers{.qkv                = layout.qkv.bind(backing),
                                      .attention_norm     = layout.attention_norm.bind(backing),
                                      .mlp_up             = layout.mlp_up.bind(backing),
@@ -341,7 +368,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                                      .projection_scratch = layout.projection_scratch.bind(backing),
                                      .up_scratch         = layout.up_scratch.bind(backing),
                                      .down_scratch       = layout.down_scratch.bind(backing)};
-    for (std::size_t layer = 0; layer < parameters_.layers.size(); ++layer) {
+    for (std::size_t layer = begin; layer < end; ++layer) {
         nvtx::ScopedRange layer_range(nvtx::Name::VisionLayer, nvtx::Category::Vision,
                                       static_cast<std::uint64_t>(layer));
         if (weight_stream != nullptr) {
@@ -350,12 +377,22 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         vision_layer(ctx_.execution_view().on_stream(stream), config_, parameters_.layers[layer], embed.position_ids,
                      control.segment_length, buffers, x);
     }
+    progress.layers = end;
+    if (end < parameters_.layers.size()) {
+        const std::size_t bytes = x.bytes() + embed.position_ids.bytes();
+        if (!progress.rows || progress.rows->size() < bytes) { progress.rows.emplace(bytes); }
+        auto* saved = static_cast<std::byte*>(progress.rows->data());
+        CUDA_CHECK(cudaMemcpyAsync(saved, x.data, x.bytes(), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(saved + x.bytes(), embed.position_ids.data, embed.position_ids.bytes(), cudaMemcpyDeviceToHost, stream));
+        return false;
+    }
     if (weight_stream != nullptr) { weight_stream->merger_ready(stream); }
     const VisionMergerBuffers merger{.normalized     = layout.normalized.bind(backing),
                                      .hidden         = layout.merger_hidden.bind(backing),
                                      .first_scratch  = layout.merger_first_scratch.bind(backing),
                                      .second_scratch = layout.merger_second_scratch.bind(backing)};
     vision_merge(stream, config_, parameters_, x, merger, output);
+    return true;
 }
 
 VisionPrefillSession::VisionPrefillSession(
@@ -421,7 +458,61 @@ VisionPrefillSession::VisionPrefillSession(
     timers_.reserve(plan_.uses.size());
 }
 
-VisionPrefillSession::~VisionPrefillSession() { retire_handoff(); }
+VisionPrefillSession::~VisionPrefillSession() {
+    if (progress_.rows) { (void)cudaStreamSynchronize(device_.stream); } // a step's copies into host memory
+    retire_handoff();
+}
+
+std::span<const VisionUseSpan>::iterator VisionPrefillSession::use_behind(std::uint32_t position) const noexcept {
+    const std::span<const VisionUseSpan> uses(plan_.uses);
+    return std::lower_bound(uses.begin(), uses.end(), position,
+                            [](const VisionUseSpan& use, std::uint32_t at) { return use.end <= at; });
+}
+
+bool VisionPrefillSession::encode(const VisionUseSpan& use, std::size_t layers) {
+    if (handoff_.generation_ == std::numeric_limits<std::uint64_t>::max()) {
+        throw std::overflow_error("Vision handoff generation exhausted");
+    }
+    const qwen3_5::VisionItemControl& control = plan_.control->items[use.control_index];
+    const auto& payload                       = prompt_.media_payloads[use.prepared_item_index];
+    if (!payload) { throw std::logic_error("Vision replay lost its prepared media payload"); }
+    Tensor output = VisionContext::bind_output(workspace_, workspace_plan_, control.merged_count);
+    if (std::exchange(encoding_, std::nullopt) != use.prepared_item_index) { progress_.layers = 0; } // a failed step begins again
+    timers_.emplace_back(device_);
+    timers_.back().start();
+    // Encoding scratch can overwrite the prior handoff before the final projection.
+    // Revoke that binding before enqueueing any work, including a failed encode.
+    handoff_.owner_ = nullptr;
+    ++handoff_.generation_;
+    const bool whole = context_.step(VisionItemView{payload->data(), &control}, output, workspace_, workspace_plan_, progress_, layers);
+    timers_.back().record_stop();
+    if (whole) {
+        progress_.layers = 0;
+        take_handoff(use, output.bytes());
+    } else {
+        encoding_ = use.prepared_item_index;
+    }
+    return whole;
+}
+
+void VisionPrefillSession::take_handoff(const VisionUseSpan& use, std::size_t bytes) noexcept {
+    handoff_.owner_       = this;
+    active_generation_    = handoff_.generation_;
+    active_item_          = use.prepared_item_index;
+    active_end_           = use.end;
+    active_handoff_bytes_ = bytes;
+    handoff_peak_bytes_   = std::max(handoff_peak_bytes_, active_handoff_bytes_);
+}
+
+bool VisionPrefillSession::encode_ahead(std::uint32_t begin, std::uint32_t nominal_length) {
+    const auto use = use_behind(begin);
+    if (use == std::span<const VisionUseSpan>(plan_.uses).end() || use->begin >= std::uint64_t{begin} + nominal_length || holds(*use) ||
+        !preencoded_.empty() || (handoff_.owner_ != nullptr && handoff_.owner_ != this)) {
+        return false;
+    }
+    (void)encode(*use, context_.step_layers(plan_.control->items[use->control_index]));
+    return true;
+}
 
 VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length) {
     if (nominal_length == 0 || begin >= prompt_.token_ids.size()) {
@@ -433,13 +524,12 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
         std::min<std::uint64_t>(nominal_end64, prompt_.token_ids.size()));
 
     // Replay can revisit an earlier item, including after the last item was consumed.
-    const auto next_use = std::lower_bound(
-        plan_.uses.begin(), plan_.uses.end(), begin,
-        [](const VisionUseSpan& use, std::uint32_t position) { return use.end <= position; });
+    const auto next_use         = use_behind(begin);
+    const auto last_use         = std::span<const VisionUseSpan>(plan_.uses).end();
     const VisionUseSpan* active = nullptr;
-    if (next_use != plan_.uses.end() && next_use->begin < end) {
+    if (next_use != last_use && next_use->begin < end) {
         active = &*next_use;
-        if (next_use + 1 != plan_.uses.end()) { end = std::min(end, (next_use + 1)->begin); }
+        if (next_use + 1 != last_use) { end = std::min(end, (next_use + 1)->begin); }
     }
     if (end <= begin) { throw std::logic_error("Vision chunk cap made no forward progress"); }
     if (active == nullptr) {
@@ -448,11 +538,13 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
     const qwen3_5::VisionItemControl& control = plan_.control->items[active->control_index];
     Tensor output = VisionContext::bind_output(workspace_, workspace_plan_, control.merged_count);
 
-    if (!owns_handoff() || !active_item_ || *active_item_ != active->prepared_item_index) {
-        if (handoff_.generation_ == std::numeric_limits<std::uint64_t>::max()) {
-            throw std::overflow_error("Vision handoff generation exhausted");
-        }
-        if (!preencoded_.empty()) {
+    if (!holds(*active)) {
+        if (preencoded_.empty()) {
+            (void)encode(*active, context_.layers());
+        } else {
+            if (handoff_.generation_ == std::numeric_limits<std::uint64_t>::max()) {
+                throw std::overflow_error("Vision handoff generation exhausted");
+            }
             if (active->prepared_item_index >= preencoded_.size()) {
                 throw std::logic_error("Vision item has no preencoded overlay embeddings");
             }
@@ -470,26 +562,8 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(output.data, ready.pageable.get(), ready.bytes, cudaMemcpyHostToDevice, device_.stream));
             }
-        } else {
-            const auto& payload = prompt_.media_payloads[active->prepared_item_index];
-            if (!payload) {
-                throw std::logic_error("Vision replay lost its prepared media payload");
-            }
-            timers_.emplace_back(device_);
-            timers_.back().start();
-            // Encoding scratch can overwrite the prior handoff before the final projection.
-            // Revoke that binding before enqueueing any work, including a failed encode.
-            handoff_.owner_ = nullptr;
-            ++handoff_.generation_;
-            context_.encode(VisionItemView{payload->data(), &control}, output, workspace_,
-                            workspace_plan_);
-            timers_.back().record_stop();
+            take_handoff(*active, output.bytes());
         }
-        handoff_.owner_       = this;
-        active_generation_    = handoff_.generation_;
-        active_item_          = active->prepared_item_index;
-        active_handoff_bytes_ = output.bytes();
-        handoff_peak_bytes_   = std::max(handoff_peak_bytes_, active_handoff_bytes_);
     }
     return VisionChunk{static_cast<std::int32_t>(end - begin), &control, output};
 }

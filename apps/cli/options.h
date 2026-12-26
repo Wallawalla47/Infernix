@@ -59,7 +59,7 @@ struct Options {
     bool expert_a16_activations    = false; // EngineOptions::expert_a16_activations (--a16-activations)
     bool a8_activations            = false; // EngineOptions::a8_activations
     bool q8_weights                = false; // EngineOptions::q8_weights
-    Mistral5Weights weights        = Mistral5Weights::Automatic;
+    DenseWeights weights        = DenseWeights::Automatic;
     bool reference = false;
     std::optional<Mistral5ReferenceExperts> reference_experts;
     bool embedding_host            = false; // EngineOptions::embedding_host

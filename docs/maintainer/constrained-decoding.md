@@ -658,9 +658,10 @@ markers are the compiler's reserved ids (`GrammarCompiler`'s `reserved`): a requ
 `Token()`/`ExcludeToken()`, and its `ExcludeToken` free text excludes them too, so a content constraint never
 writes the framing. Every other special token has no spelling and no rule admits it. A content constraint is
 compiled under `GrammarCompiler::compile_framed(constraint, ContentFraming)`, which keeps the content's validation and
-error kinds; tool grammars go through `compile_model`. The calls are parsed by the free route's parser from the
-committed blocks and arrive whole when their block closes (no argument streaming). The parser reads a call's JSON for
-its syntax alone and publishes the `args` object's text as the model wrote it: a grammar admits any JSON number, and a
+error kinds; tool grammars go through `compile_model`. A turn under a tool policy publishes each call while it is written:
+its name once its arguments begin, then their bytes (`models/json_argument_stream.h`: whole characters and escapes). It
+can no longer become text, so a call that a limit cuts is neither a call nor text. Free calls are parsed when their block
+closes. The parser reads a call's JSON for its syntax alone and publishes the `args` object's text as the model wrote it: a grammar admits any JSON number, and a
 JSON library would round a 20-digit integer or refuse `1e400`, turning a strict call's arguments into something its
 schema refuses or the call into text.
 

@@ -69,7 +69,7 @@ constexpr Registration kSwitches[] = {
     // mult_miss_plan): it splits generation rounds' misses (decode and verification, up to the CPU
     // channel's max_columns) by its cost cut instead of the divisor/share plan, and raises those rounds'
     // CPU job cap to their column budget. Same bits (thin experts give the same bits on either device).
-    // Unset: on for NVFP4 W4A4 banks (where it was measured), off elsewhere; =off: the divisor/share
+    // Unset: on for NVFP4 W4A4 banks and Flash-Next's NVFP4 W4A16 and IQ3_S ones (where it was measured), off elsewhere; =off: the divisor/share
     // plan everywhere; any other value: the planner on every bank.
     {"INFERNIX_TMP_MULT_MISS_PLAN", Scope::Qwen4, Kind::Value, "2026-12-03"},
     // The planner's link factor (runtime/expert_offload/mult_miss_controller.h mult_link_factor):

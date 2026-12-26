@@ -372,6 +372,40 @@ int main() {
                 "discontinuous runs remain separate");
         require(ngram_numbered_sources("1: a\n2\tb\n3: c\n").empty(),
                 "mixed display styles rejected");
+        {
+            std::string plain;
+            require(ngram_numbered_sources("$ cat x\n1: a\n2: b\n3: c\nend\n7: d\n8: e\nlast", &plain) == std::vector<std::string>{"a\nb\nc\n"} &&
+                        plain == "$ cat x\nend\n7: d\n8: e\nlast",
+                    "the lines outside the listings stay as they are");
+        }
+        {
+            // A family that writes JSON calls copies plain results in their spelling; one that writes text has them already.
+            using infernix::runtime::speculative::ListingText;
+            infernix::ChatMessage result;
+            result.role = infernix::ChatRole::Tool;
+            const std::string pad(64, 'x');
+            for (const std::string& text : {"int x;\n\treturn \"a\";" + pad, "one line without anything to spell otherwise, however long it goes on " + pad,
+                                            std::string("short\n"), "1: a\n2: b\n3: c\n" + pad + "\n"}) {
+                result.parts.push_back({.kind = infernix::MessagePartKind::Text, .text = text, .media = {}});
+            }
+            const auto bytes = [](std::string_view text, std::size_t most) {
+                std::vector<infernix::TokenId> ids(text.begin(), text.end());
+                ids.resize(std::min(ids.size(), most));
+                return ids;
+            };
+            const auto spelled = [&](ListingText spelling, std::size_t most) {
+                std::vector<std::string> out;
+                for (const auto& ids : infernix::runtime::speculative::tool_listings({&result, 1}, most, spelling, bytes)) {
+                    out.emplace_back(ids.begin(), ids.end());
+                }
+                return out;
+            };
+            require(spelled(ListingText::JsonString, 1000) ==
+                        std::vector<std::string>{"int x;\\n\\treturn \\\"a\\\";" + pad, pad + "\\n", "a\\nb\\nc\\n"},
+                    "plain results in a call's spelling");
+            require(spelled(ListingText::Raw, 1000) == std::vector<std::string>{"a\nb\nc\n"}, "text calls: listings alone");
+            require(spelled(ListingText::JsonString, 10) == std::vector<std::string>{"int x;\\n\\t"}, "at most so many tokens");
+        }
         require(ngram_numbered_sources("18446744073709551615: a\n0: b\n1: c\n").empty(),
                 "line numbering cannot wrap uint64");
         require(ngram_numbered_sources("18446744073709551616: a\n0: b\n1: c\n").empty(),

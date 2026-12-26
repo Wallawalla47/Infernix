@@ -451,10 +451,13 @@ std::string serve_usage_text(const char* argv0) {
            "                             Nano experiment uses MXFP8 inputs on checkpoint-scaled\n"
            "                             dense and routed expert products at all widths.\n"
            "                             Expert misses run on the GPU. Use explicit MTP.\n"
-           "  --weights SET              Mistral 5 dense matrices: dense8 (the default, all large ones in 8 bits),\n"
-           "                             mixed8 (attention and feed-forward in 8 bits) or exact (as stored)\n"
-           "                             Lossless uses exact. Reference uses mixed8 if omitted.\n"
-           "                             (--lossless requires exact and selects it if omitted)\n"
+           "  --weights SET              Precision of the dense layers, converted while loading.\n"
+           "                             Qwen4-35B-A3B: exact (the default, as stored) or dense8, which\n"
+           "                             runs an artifact with 16-bit dense layers as a Dense8 version\n"
+           "                             of it: faster, slightly less exact, less VRAM.\n"
+           "                             Mistral 5: dense8 (the default, all large ones in 8 bits),\n"
+           "                             mixed8 (attention and feed-forward in 8 bits) or exact.\n"
+           "                             --lossless takes exact, and uses it if omitted\n"
            "  --q8-weights               8-bit weights where they measured faster: Inkling 2's\n"
            "                             attention input and output projections and head become\n"
            "                             int8 with an FP16 scale per 32 values at load\n"
@@ -1111,7 +1114,7 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
             continue;
         }
         if (arg == "--weights") {
-            options.weights = product::parse_mistral5_weights(require_value("--weights"));
+            options.weights = product::parse_dense_weights(require_value("--weights"));
             continue;
         }
         if (arg == "--gpu-step-trace") {

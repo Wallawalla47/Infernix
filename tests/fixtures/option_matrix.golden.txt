@@ -62,22 +62,30 @@ qwen4-moe	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
 inkling2	--q8-weights	ok
 mistral5	--q8-weights	refused: Mistral 5: --q8-weights applies to Inkling 2 artifacts only
 muse-glimmer	--q8-weights	refused: Muse Glimmer 1.5: --q8-weights applies to Inkling 2 artifacts only
-qwen35-dense	--weights mixed8	refused: --weights requires Mistral 5
-qwen35-moe	--weights mixed8	refused: --weights requires Mistral 5
-qwen35-moe-offloaded	--weights mixed8	refused: --weights requires Mistral 5
-flash-next	--weights mixed8	refused: --weights requires Mistral 5
-qwen4-moe	--weights mixed8	refused: --weights requires Mistral 5
-inkling2	--weights mixed8	refused: Inkling 2: --weights requires Mistral 5
+qwen35-dense	--weights dense8	refused: --weights requires Mistral 5 or Qwen4-35B-A3B
+qwen35-moe	--weights dense8	refused: --weights requires Mistral 5 or Qwen4-35B-A3B
+qwen35-moe-offloaded	--weights dense8	refused: --weights requires Mistral 5 or Qwen4-35B-A3B
+flash-next	--weights dense8	ok
+qwen4-moe	--weights dense8	ok
+inkling2	--weights dense8	refused: Inkling 2: --weights requires Mistral 5 or Qwen4-35B-A3B
+mistral5	--weights dense8	ok
+muse-glimmer	--weights dense8	refused: Muse Glimmer 1.5: --weights requires Mistral 5 or Qwen4-35B-A3B
+qwen35-dense	--weights mixed8	refused: --weights requires Mistral 5 or Qwen4-35B-A3B
+qwen35-moe	--weights mixed8	refused: --weights requires Mistral 5 or Qwen4-35B-A3B
+qwen35-moe-offloaded	--weights mixed8	refused: --weights requires Mistral 5 or Qwen4-35B-A3B
+flash-next	--weights mixed8	ok
+qwen4-moe	--weights mixed8	ok
+inkling2	--weights mixed8	refused: Inkling 2: --weights requires Mistral 5 or Qwen4-35B-A3B
 mistral5	--weights mixed8	ok
-muse-glimmer	--weights mixed8	refused: Muse Glimmer 1.5: --weights requires Mistral 5
-qwen35-dense	--weights exact	refused: --weights requires Mistral 5
-qwen35-moe	--weights exact	refused: --weights requires Mistral 5
-qwen35-moe-offloaded	--weights exact	refused: --weights requires Mistral 5
-flash-next	--weights exact	refused: --weights requires Mistral 5
-qwen4-moe	--weights exact	refused: --weights requires Mistral 5
-inkling2	--weights exact	refused: Inkling 2: --weights requires Mistral 5
+muse-glimmer	--weights mixed8	refused: Muse Glimmer 1.5: --weights requires Mistral 5 or Qwen4-35B-A3B
+qwen35-dense	--weights exact	refused: --weights requires Mistral 5 or Qwen4-35B-A3B
+qwen35-moe	--weights exact	refused: --weights requires Mistral 5 or Qwen4-35B-A3B
+qwen35-moe-offloaded	--weights exact	refused: --weights requires Mistral 5 or Qwen4-35B-A3B
+flash-next	--weights exact	ok
+qwen4-moe	--weights exact	ok
+inkling2	--weights exact	refused: Inkling 2: --weights requires Mistral 5 or Qwen4-35B-A3B
 mistral5	--weights exact	ok
-muse-glimmer	--weights exact	refused: Muse Glimmer 1.5: --weights requires Mistral 5
+muse-glimmer	--weights exact	refused: Muse Glimmer 1.5: --weights requires Mistral 5 or Qwen4-35B-A3B
 qwen35-dense	--expert-ram-mib 1024	ok
 qwen35-moe	--expert-ram-mib 1024	ok
 qwen35-moe-offloaded	--expert-ram-mib 1024	ok

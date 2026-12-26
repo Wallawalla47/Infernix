@@ -226,6 +226,10 @@ The shared expert always executes and is outside top-k. Logical expert id e iden
 and the corresponding expert matrices. Physical bank ordering and fused dispatch preserve that
 relationship. Router loss coefficients and training-only outputs add no inference term.
 
+Where every layer's experts lie in VRAM, decode and verification calls ask for the projections of this layer's output and the next layer's input
+while the experts compute (`models/weights_ahead.h`: L2 hints on a stream of their own; no output depends on them). Qwen3.6-35B-A3B:
+659.3 to 705.2 tok/s, +7.0 % (95 % interval +5.8 to +8.2; 80 drawn replies twice an arm, INT8 KV, one request, RTX 5090, 2026-12-26).
+
 ## Prefill, decode and MTP
 
 Text prefill gathers embedding columns, replaces media placeholders with Vision outputs, and runs

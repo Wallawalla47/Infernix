@@ -27,6 +27,9 @@ struct State {
     std::string header = "assistant";
     std::string recipient;
     std::string tool_body;
+    std::optional<CallStream> call; // a constrained turn's open call
+    bool call_named     = false;    // it went out: tool_body is what was published of its arguments (its text before that)
+    bool call_cut_short = false;    // it ended before its arguments did: the grammar refuses the token that did it, read here first
     std::string utf8;
     StopChannels channels;
     std::optional<std::string> matched_stop;
@@ -151,8 +154,8 @@ struct OutputSession::Impl {
     }
 
     // Whether the client can send a call of this name back.
-    bool callable(const GeneratedToolCall& call) const {
-        return settings.declarations->schemas.contains(call.name) || returnable_tool_name(call.name, settings.output.tool_name_max_length);
+    bool callable(const std::string& name) const {
+        return settings.declarations->schemas.contains(name) || returnable_tool_name(name, settings.output.tool_name_max_length);
     }
 
     // Reads the message to a tool that ends here; `cut`: at the output's limit. False: it was published as text.
@@ -160,7 +163,7 @@ struct OutputSession::Impl {
         auto& s           = p.next;
         ToolCallRead read = tolerant() ? recover_tool_calls(s.recipient, s.tool_body, *settings.declarations, cut)
                                        : read_tool_call(s.recipient, s.tool_body, *settings.declarations);
-        if (!std::ranges::all_of(read.calls, [&](const GeneratedToolCall& call) { return callable(call); })) {
+        if (!std::ranges::all_of(read.calls, [&](const GeneratedToolCall& call) { return callable(call.name); })) {
             read = {.reason = ToolCallParseFallbackReason::InvalidToolName};
         }
         if (read.calls.empty()) {
@@ -172,6 +175,55 @@ struct OutputSession::Impl {
         s.tool_body.clear();
         s.recipient.clear();
         return true;
+    }
+
+    // The constrained route's call (Settings::grammar): published as it is written once its invocation has named the recipient,
+    // so it can no longer become text. One that a limit or a cancellation cuts inside its arguments is neither a call nor text.
+    void publish_step(Preview& p, std::string name, std::string arguments, bool complete) const {
+        p.output.append(ToolCallDelta{.index     = static_cast<std::uint32_t>(calls.size() + p.calls.size()),
+                                      .name      = std::move(name),
+                                      .arguments = std::move(arguments),
+                                      .complete  = complete});
+    }
+    void open_constrained_call(Preview& p) const {
+        p.next.call.emplace(p.next.recipient, *settings.declarations);
+        p.next.call_named = false;
+    }
+    void feed_constrained_call(Preview& p, std::string_view bytes) const {
+        auto& s           = p.next;
+        std::string piece = s.call->feed(bytes);
+        if (!s.call_named) {
+            s.tool_body.append(bytes);
+            const auto& name = s.call->invocation();
+            if (!name) { return; }
+            if (*name != s.recipient || !callable(*name)) {
+                s.call.reset(); // text, as read_calls finds when it ends
+                return;
+            }
+            s.call_named = true;
+            s.tool_body.clear();
+            publish_step(p, s.recipient, {}, false);
+        }
+        if (piece.empty()) { return; }
+        p.next.tool_body.append(piece); // its arguments so far
+        publish_step(p, {}, std::move(piece), false);
+    }
+    void close_constrained_call(Preview& p) const {
+        auto& s          = p.next;
+        std::string rest = s.call->end();
+        if (!s.call->complete()) {
+            s.call_cut_short = true;
+            s.recipient.clear();
+            s.tool_body.clear();
+            s.call.reset();
+            return;
+        }
+        s.tool_body.append(rest);
+        publish_step(p, {}, std::move(rest), true);
+        std::vector<GeneratedToolCall> one;
+        one.push_back({.name = std::exchange(s.recipient, {}), .arguments_json = std::exchange(s.tool_body, {})});
+        publish_calls(p, std::move(one), false);
+        s.call.reset();
     }
 
     // A call that cannot be read, or that the output's limit cut, is published as text.
@@ -191,7 +243,9 @@ struct OutputSession::Impl {
             s.phase = Phase::Between;
             return false;
         }
-        if (s.phase == Phase::Tool) {
+        if (s.phase == Phase::Tool && s.call) {
+            close_constrained_call(p);
+        } else if (s.phase == Phase::Tool) {
             if (!read_calls(p, false)) { (void)flush(p, {}); }
         } else if (flush(p, settings.stop)) {
             return true;
@@ -240,6 +294,7 @@ struct OutputSession::Impl {
         }
         if (id == kMessageBody && s.phase == Phase::Header) {
             finish_header(p);
+            if (settings.grammar && s.phase == Phase::Tool) { open_constrained_call(p); }
             return FinishReason::None;
         }
         if (settings.tokenizer->is_special_token(id)) { return FinishReason::None; } // no body's text
@@ -250,9 +305,13 @@ struct OutputSession::Impl {
             s.phase = Phase::User; // no header is this long
             return feed(p, std::exchange(s.header, {}), settings.stop) ? FinishReason::StopString : FinishReason::None;
         }
+        if (s.phase == Phase::Tool) { s.call_loop.read(bytes); }
+        if (s.phase == Phase::Tool && s.call) {
+            feed_constrained_call(p, bytes);
+            return FinishReason::None;
+        }
         if (s.phase == Phase::Tool) {
             s.tool_body.append(bytes);
-            s.call_loop.read(bytes);
             if (s.tool_body.size() > (1U << 20)) { publish_call_text(p); }
             return FinishReason::None;
         }
@@ -269,6 +328,13 @@ struct OutputSession::Impl {
     }
 
     void end(Preview& p, FinishReason reason) const {
+        if (p.next.call) { // cut
+            if (p.next.call->complete()) { close_constrained_call(p); } // behind its arguments
+            p.next.call.reset();
+            p.next.tool_body.clear();
+            p.next.recipient.clear();
+            p.next.phase = Phase::Between;
+        }
         // A limit inside a message's header publishes nothing of it.
         if (reason != FinishReason::Cancelled && p.next.phase != Phase::Between && p.next.phase != Phase::Header) {
             const bool cut = reason == FinishReason::OutputLimit || reason == FinishReason::ContextCapacity;
@@ -319,8 +385,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     for (const auto id : tokens.first(count)) {
         ++decision.accepted_tokens;
         decision.finish_reason = i.token(p, id);
-        if (!decision.finished() && p.next.call_loop.detected()) { // its call is text, whatever a tolerant read makes of a cut one
-            if (p.next.phase == Phase::Tool) { i.publish_call_text(p); }
+        if (!decision.finished() && p.next.call_loop.detected()) {
+            // Its call is text, whatever a tolerant read makes of a cut one; what went out of a constrained call stays open (end).
+            if (p.next.phase == Phase::Tool && !p.next.call) { i.publish_call_text(p); }
             p.next.diagnostics.repeated_call_text = true;
             decision.finish_reason                = FinishReason::OutputLimit;
             i.end(p, decision.finish_reason);
@@ -348,6 +415,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     }
     if (decision.finished()) { p.next.finished = true; }
     i.grammar.accept(tokens.first(decision.accepted_tokens));
+    if (p.next.call_cut_short) { throw std::logic_error("Muse Glimmer: the turn's grammar let a call end inside its arguments"); }
     i.pending = std::move(p);
     return decision;
 }

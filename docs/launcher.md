@@ -293,7 +293,11 @@ and INT8 KV. With bundled MTP it requests automatic drafting. The model
 can also use **FP8 blocked** for its unrotated reference KV format.
 **Mistral 5 weights** chooses how many of the dense matrices run in 8
 bits: all large ones (Dense 8-bit, the default), attention and
-feed-forward (Mixed), or none (Exact, which lossless needs). Automatic drafting
+feed-forward (Mixed), or none (Exact, which lossless needs). On a Qwen4-35B-A3B
+artifact with 16-bit dense layers (the FP8 or bit-exact one) the same option is
+**Dense layers**: as released (the default), or
+[a Dense8 version](qwen4-35b-a3b.md#dense8-at-load---weights-dense8) of the model,
+faster and slightly less exact. Automatic drafting
 runs on one to four lanes. Artifacts with Pixtral expose experimental image
 input under **Vision**. Automatic vision offload keeps the tower in RAM.
 

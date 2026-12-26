@@ -1086,6 +1086,7 @@ struct VideoPlan {
     int min_frames             = 0;
     int max_frames             = 0;
     const VideoFrameSelection* exact_selection = nullptr;
+    const VideoFit* fit                        = nullptr;
     std::vector<int> indices;
     // Presentation time in seconds of each retained frame, from the first decoded one; filled by the scan.
     std::vector<double> timestamps;
@@ -1149,6 +1150,7 @@ VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& pol
 
 struct VideoScan {
     ImageInfo first_frame;
+    ImageInfo fitted; // the kept frames' size under the plan's fit
     int sampled_frames = 0;
     int decoded_frames = 0;
     // Frames the stream holds and the container hides (an MP4 trimmed by a stream copy keeps them behind its edit list);
@@ -1176,6 +1178,7 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
     std::int64_t origin           = AV_NOPTS_VALUE;
     bool real_times               = true;
     bool over_budget              = false;
+    std::exception_ptr unfit; // the fit refused an estimated number of frames
     std::vector<double> times;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
@@ -1194,8 +1197,19 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
             // The frame's own display matrix where it has one (DR-834): its size, budget and pixels all follow it.
             const int orientation = frame_orientation(frame, plan.orientation);
             const ImageInfo info  = decoder.oriented_size(frame, orientation);
-            const std::uint64_t pixels =
-                static_cast<std::uint64_t>(info.width) * static_cast<std::uint64_t>(info.height);
+            if (plan.fit != nullptr && wanted == 0) {
+                try {
+                    scan.fitted = plan.fit->size(static_cast<int>(plan.indices.size()), info);
+                } catch (...) {
+                    if (!plan.estimated) { throw; }
+                    unfit = std::current_exception(); // as over_budget: the replan on the real count decides
+                    return true;
+                }
+            }
+            const ImageInfo& kept = plan.fit != nullptr ? scan.fitted : info;
+            // A fit that rounds a small frame up costs it no more of the budget than the frame itself.
+            const auto area = [](const ImageInfo& size) { return static_cast<std::uint64_t>(size.width) * static_cast<std::uint64_t>(size.height); };
+            const std::uint64_t pixels = std::min(area(info), area(kept));
             if (retained_pixels > policy.max_decoded_video_pixels ||
                 pixels > policy.max_decoded_video_pixels - retained_pixels) {
                 if (!plan.estimated) {
@@ -1215,7 +1229,7 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
             const double seconds = stamped ? static_cast<double>(pts - origin) * decoder.time_base_seconds() : 0.0;
             if (!stamped || (!times.empty() && seconds < times.back())) { real_times = false; }
             times.push_back(seconds);
-            retain(decoder, frame, orientation);
+            retain(decoder, frame, orientation, kept);
             ++wanted;
         }
         // An estimated count is verified against the real one: the scan continues past the last wanted frame to the end
@@ -1227,6 +1241,7 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
     // An estimated count the stream fell short of, or a stored one that counts hidden frames, is replanned by scan_video,
     // not judged here.
     if (replans(plan, scan)) { return scan; }
+    if (unfit) { std::rethrow_exception(unfit); }
     if (over_budget) {
         throw Error(ErrorKind::BudgetExceeded, "sampled source video pixels exceed processor limit");
     }
@@ -1269,6 +1284,15 @@ VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy, 
         plan_indices(plan);
         reset();
         scan = scan_once(bytes, policy, plan, retain);
+    }
+    // The stream ended before the planned frames, and fewer of them have another size: once more, for the kept ones.
+    if (plan.fit != nullptr && scan.sampled_frames != 0) {
+        const ImageInfo size = plan.fit->size(scan.sampled_frames, scan.first_frame);
+        if (size.width != scan.fitted.width || size.height != scan.fitted.height) {
+            plan.minimum_frames = scan.sampled_frames;
+            reset();
+            scan = scan_once(bytes, policy, plan, retain);
+        }
     }
     return scan;
 }
@@ -1455,13 +1479,14 @@ std::optional<ImageInfo> read_image_size(std::span<const std::uint8_t> bytes) {
 }
 
 VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
-                        double target_fps, int min_frames, int max_frames) {
+                        double target_fps, int min_frames, int max_frames, const VideoFit* fit) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
     VideoPlan plan       = make_video_plan(bytes, policy, target_fps, min_frames, max_frames);
-    const VideoScan scan =
-        scan_video(bytes, policy, plan,
-                   [](Decoder&, const AVFrame* frame, int) { Decoder::require_supported_colorspace(frame); }, [] {});
+    plan.fit             = fit;
+    const VideoScan scan = scan_video(
+        bytes, policy, plan,
+        [](Decoder&, const AVFrame* frame, int, const ImageInfo&) { Decoder::require_supported_colorspace(frame); }, [] {});
     VideoInfo out;
     out.width          = scan.first_frame.width;
     out.height         = scan.first_frame.height;
@@ -1520,16 +1545,20 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
 namespace {
 
 Video decode_video_with_plan(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
-                             int min_frames, int max_frames, const VideoFrameSelection* exact_selection) {
+                             int min_frames, int max_frames, const VideoFrameSelection* exact_selection,
+                             const VideoFit* fit) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
     VideoPlan plan = make_video_plan(bytes, policy, target_fps, min_frames, max_frames, exact_selection);
+    plan.fit       = fit;
     Video out;
     out.frames.reserve(plan.indices.size());
     const VideoScan scan = scan_video(
         bytes, policy, plan,
-        [&](Decoder& decoder, const AVFrame* frame, int orientation) {
-            out.frames.push_back(decoder.rgb(frame, orientation, true, false, policy.checkpoint));
+        [&](Decoder& decoder, const AVFrame* frame, int orientation, const ImageInfo& size) {
+            Image image = decoder.rgb(frame, orientation, true, false, policy.checkpoint);
+            if (fit != nullptr) { fit->resize(image, size); }
+            out.frames.push_back(std::move(image));
         },
         [&] { out.frames.clear(); });
     out.total_frames = plan.total_frames;
@@ -1545,16 +1574,16 @@ Video decode_video_with_plan(std::span<const std::uint8_t> bytes, const Policy& 
 } // namespace
 
 Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
-                   int min_frames, int max_frames) {
-    return decode_video_with_plan(bytes, policy, target_fps, min_frames, max_frames, nullptr);
+                   int min_frames, int max_frames, const VideoFit* fit) {
+    return decode_video_with_plan(bytes, policy, target_fps, min_frames, max_frames, nullptr, fit);
 }
 
 Video decode_selected_video(std::span<const std::uint8_t> bytes, const Policy& policy,
-                            const VideoFrameSelection& select, int max_frames) {
+                            const VideoFrameSelection& select, int max_frames, const VideoFit* fit) {
     if (!select || max_frames < 1 || max_frames > policy.max_video_source_frames) {
         throw std::invalid_argument("invalid custom video frame-selection budget");
     }
-    return decode_video_with_plan(bytes, policy, 0.0, 1, max_frames, &select);
+    return decode_video_with_plan(bytes, policy, 0.0, 1, max_frames, &select, fit);
 }
 
 std::vector<std::uint8_t> encode_raw_rgb(int width, int height, std::span<const std::uint8_t> rgb) {

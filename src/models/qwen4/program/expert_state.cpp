@@ -21,7 +21,9 @@ void ProgramImpl::warm_start_experts() {
 bool ProgramImpl::mult_miss_plan() {
     if (!mult_miss_plan_) {
         const auto& bank = *parameters_.layers.front().moe.bank;
-        mult_miss_plan_  = bank.planes.gate_up_format == QType::NVFP4_MUL && a4_bank() && !c_.moe.a16_decode;
+        const bool flash = bank.shape() == ops::offloaded_moe::kFlashNextShape;
+        mult_miss_plan_  = (bank.planes.gate_up_format == QType::NVFP4_MUL && (a4_bank() || flash) && !c_.moe.a16_decode) ||
+                          (bank.planes.gate_up_format == QType::GGML_IQ3_S && flash);
         if (const auto value = temporary_switches::value("INFERNIX_TMP_MULT_MISS_PLAN")) {
             if (*value == "off" || *value == "0") {
                 mult_miss_plan_ = false;
@@ -212,7 +214,9 @@ std::uint32_t ProgramImpl::warm_start_frames(const expert_cache::ExpertStateLoad
         return 0;
     }
     const auto start           = std::chrono::steady_clock::now();
-    const auto max_keys = static_cast<std::uint32_t>(options_.expert_seed_share * residency_->frames());
+    // Frames left free for landings would stay empty where none lands.
+    const double share  = misses_in_place() ? 1.0 : options_.expert_seed_share;
+    const auto max_keys = static_cast<std::uint32_t>(share * residency_->frames());
     const std::uint32_t loaded = residency_->warm_start(*load.state, kSeedCountCap, max_keys, device_.stream);
     device_.synchronize();
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

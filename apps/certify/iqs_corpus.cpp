@@ -1,6 +1,7 @@
 #include "iqs_corpus.h"
 
 #include "distribution.h"
+#include "infernix/model_kinds.h"
 
 #include <nlohmann/json.hpp>
 
@@ -176,7 +177,7 @@ std::vector<Window> load_windows(const Engine& engine, const Corpus& corpus) {
             generated.assign(tokens.size(), 1);
         } else {
             auto input = chat_input(text, document.path);
-            if (engine.load_summary().weights_converted_at_load) { prepare_nano_chat(input); }
+            if (engine.load_summary().architecture == model_kind(OptionModel::Mistral5).architecture) { prepare_nano_chat(input); }
             ChatTokens chat = engine.tokenize_chat(std::move(input));
             if (!chat.generated_marked) {
                 throw std::runtime_error(document.id + ": the artifact's chat template does not show where its "

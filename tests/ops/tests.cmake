@@ -108,6 +108,12 @@ set_tests_properties(infernix_offloaded_moe_a8_wide_test PROPERTIES TIMEOUT 900)
 infernix_add_family_op_test(infernix_offloaded_moe_fp8_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_fp8.cu"
   LIBRARIES infernix_ops)
+# The same banks' decode passes on BF16 tensor cores at Qwen4-35B-A3B's geometry, 1 to 16 columns: h and outputs against the FP64 expert
+# oracle, RMS against the exact route's, one set of bits in every placement (in place over the link, staged, forked), CPU-served misses
+# exact beside them, planned in the route's kernel and replayed as a graph, sub-calls and a non-finite column.
+infernix_add_family_op_test(infernix_offloaded_moe_fp8_b16_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_fp8_b16.cu"
+  LIBRARIES infernix_ops)
 # The expert geometries beside Flash-Next's, Qwen3.5-122B-A10B's (H 3072, I 1024) and Qwen4-35B-A3B's (H 2048,
 # I 512), through the layer route (resident in a device bank, frames, zero-copy, staged, forked and CPU-served
 # misses; narrow and wide widths) against the exact host expert, bit for bit, and its combine against the FP64

@@ -45,9 +45,11 @@ VisionLayer stage(Arena& work, const VisionLayer& layer, cudaStream_t stream) {
             norm(layer.ffn_norm), weight(layer.gate_up), weight(layer.down)};
 }
 
+// Blocks [progress->blocks, end), after the patch embedding or the rows a step before left, and with the last one the projector.
 template<class Arena>
 void encode(const VisionTower& tower, int cells, const Tensor& rope, const ProcessedImage* image,
-            Tensor& out, Arena& work, VisionEvents* events, DeviceContext* device, Tensor trace = {}) {
+            Tensor& out, Arena& work, VisionEvents* events, DeviceContext* device, VisionProgress* progress, int end,
+            Tensor trace = {}) {
     constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
     const auto stream = device ? device->stream : nullptr;
     const int n = cells * 4;
@@ -59,6 +61,7 @@ void encode(const VisionTower& tower, int cells, const Tensor& rope, const Proce
     auto frame = work.scope();
     Tensor positions = work.alloc(DType::I32, {2, n});
     Tensor x = work.alloc(DType::BF16, {H, n});
+    const int first = progress ? progress->blocks : 0;
     const auto project = [&](const Tensor& input, const Weight& w, Tensor& output, int count) {
         project_columns(input, w, output, count, ops::LinearPolicy::A16Only, false, work, stream);
     };
@@ -73,7 +76,13 @@ void encode(const VisionTower& tower, int cells, const Tensor& rope, const Proce
         }
         if constexpr (run) { ops::pixtral_rmsnorm(input, weights, epsilon, output, stream); }
     };
-    {
+    if (first) {
+        if constexpr (run) {
+            const auto* saved = static_cast<const std::byte*>(progress->rows.value().data());
+            CUDA_CHECK(cudaMemcpyAsync(x.data, saved, x.bytes(), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(positions.data, saved + x.bytes(), positions.bytes(), cudaMemcpyHostToDevice, stream));
+        }
+    } else {
         auto patch = work.scope();
         Tensor patches = work.alloc(DType::BF16, {640, n});
         {
@@ -116,7 +125,7 @@ void encode(const VisionTower& tower, int cells, const Tensor& rope, const Proce
                 events->odd_free.record(stream);
             }
         }
-        for (int i = 0; i < (run ? kPixtralLayers : 1); ++i) {
+        for (int i = first; i < (run ? end : 1); ++i) {
             auto body = work.scope();
             auto layer = tower.layers[i];
             CudaCompletionEvent* released = nullptr;
@@ -181,6 +190,16 @@ void encode(const VisionTower& tower, int cells, const Tensor& rope, const Proce
             }
         }
     }
+    if constexpr (run) {
+        progress->blocks = end;
+        if (end < kPixtralLayers) {
+            if (!progress->rows) { progress->rows.emplace(x.bytes() + positions.bytes()); }
+            auto* saved = static_cast<std::byte*>(progress->rows->data());
+            CUDA_CHECK(cudaMemcpyAsync(saved, x.data, x.bytes(), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(saved + x.bytes(), positions.data, positions.bytes(), cudaMemcpyDeviceToHost, stream));
+            return;
+        }
+    }
     Tensor hidden = work.alloc(DType::BF16, {H, cells});
     const auto adapter = [&](const Tensor& input, Weight matrix, Tensor& result) {
         auto local = work.scope();
@@ -223,12 +242,24 @@ std::size_t vision_workspace_bytes(const VisionTower& tower, int max_cells) {
     if (max_cells < 1 || max_cells > 55 * 55) { throw std::invalid_argument("Pixtral grid capacity"); }
     WorkspaceLayoutBuilder plan;
     Tensor out;
-    encode(tower, max_cells, {}, nullptr, out, plan, nullptr, nullptr);
+    encode(tower, max_cells, {}, nullptr, out, plan, nullptr, nullptr, nullptr, kPixtralLayers);
     return plan.peak_bytes();
+}
+
+int vision_step_blocks(std::int64_t cells) noexcept {
+    // Over T patches a block's attention is 4 H T^2 operations, its projections 26 H^2 T.
+    const auto work = [](double patches) { return patches * (patches + 6.5 * H); };
+    return static_cast<int>(std::max(1.0, work(4.0 * 55 * 55) / work(4.0 * static_cast<double>(cells))));
 }
 
 void vision_forward(const VisionTower& tower, const Tensor& rope, const ProcessedImage& image, Tensor& out,
                     WorkspaceArena& work, VisionEvents& events, DeviceContext& device, Tensor trace) {
+    VisionProgress whole;
+    (void)vision_step(tower, rope, image, out, work, events, device, whole, kPixtralLayers, trace);
+}
+
+bool vision_step(const VisionTower& tower, const Tensor& rope, const ProcessedImage& image, Tensor& out, WorkspaceArena& work,
+                 VisionEvents& events, DeviceContext& device, VisionProgress& progress, int blocks, Tensor trace) {
     const auto& grid = image.grid;
     if (grid.rows < 1 || grid.rows > 55 || grid.cols < 1 || grid.cols > 55 || grid.cell != 28 ||
         image.pixels.size() != 3ULL * grid.width() * grid.height() || out.dtype != DType::BF16 ||
@@ -239,7 +270,10 @@ void vision_forward(const VisionTower& tower, const Tensor& rope, const Processe
                        trace.ne[2] != 43 || trace.ne[3] != 1 || !trace.is_contiguous())) {
         throw std::invalid_argument("Pixtral trace extent");
     }
-    encode(tower, static_cast<int>(grid.cells()), rope, &image, out, work, &events, &device, trace);
+    if (progress.blocks < 0 || progress.blocks >= kPixtralLayers || blocks < 1) { throw std::invalid_argument("Pixtral step"); }
+    const int end = std::min(kPixtralLayers, progress.blocks + blocks);
+    encode(tower, static_cast<int>(grid.cells()), rope, &image, out, work, &events, &device, &progress, end, trace);
+    return end == kPixtralLayers;
 }
 
 } // namespace infernix::models::mistral5

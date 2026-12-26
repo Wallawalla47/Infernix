@@ -783,11 +783,11 @@ tables, registrations, tile plans and tests in the census. All new fast-path reg
 
 | Item | On the 35B | Where |
 |---|---|---|
-| Default route | the NVFP4 artifacts:<br>- three-term A4 prompt experts (`expert-a4-residual-3`)<br>- exact A16 decode and verification<br>- `q8-dual-int8` dense prompt projections on Dense8<br><br>The FP8 artifact: `expert-fp8-pair` prompts | §3.3 decides |
+| Default route | the NVFP4 artifacts:<br>- three-term A4 prompt experts (`expert-a4-residual-3`)<br>- exact A16 decode and verification<br>- `q8-dual-int8` dense prompt projections on Dense8<br><br>The FP8 artifact: `expert-fp8-pair` prompts, `expert-fp8-decode` decode and verification | §3.3 decides |
 | `--reproducible` | deterministic and request-invariant; column-invariant decode and verify schedules up to 16 columns; checked by the forward test's `--decode-widths` | Phase 4/5 |
 | `--lossless` | correctly rounded kernels at the model's K values; `lossless_real` and `lossless_generation_real` | instantiate |
 | Opt-ins | `--a16-activations`, `--a8-activations` (two A4 terms for the experts, one int8 limb for Dense8's dense), `--expert-a4-activations` (canonical W4A4 on the static scales, prompt calls only), `--fast-path` / `--no-fast-path`, `--logits-dtype` | §3.3 decides; Phase 4 |
-| Registered fast paths | `screened-lm-head`, `router-mma`, `qsa-prepare-fused`, `q8-dual-int8`, `expert-a4-residual` (-3, -3h2 opt-in), `expert-fp8-pair`, `dflash2-rows`, `dflash2-pairs`, `mtp-rows`, `adaptive-speculation`, `free-cache-resume`. Each is keyed on geometry and qualified on every KV storage ([model quality §6](model-quality.md#6-numerical-acceptance-policy-and-fast-paths)) | Phase 4 |
+| Registered fast paths | `screened-lm-head`, `router-mma`, `qsa-prepare-fused`, `q8-dual-int8`, `expert-a4-residual` (-3, -3h2 opt-in), `expert-fp8-pair` (-2h1 opt-in), `expert-fp8-decode`, `dflash2-rows`, `dflash2-pairs`, `mtp-rows`, `adaptive-speculation`, `free-cache-resume`. Each is keyed on geometry and qualified on every KV storage ([model quality §6](model-quality.md#6-numerical-acceptance-policy-and-fast-paths)) | Phase 4 |
 | Quality | KLD against the agreed reference for every route; the official-checkpoint quality rows (as multiples of SGLang's) | Phase 7 |
 
 ### 10.4 Speculation

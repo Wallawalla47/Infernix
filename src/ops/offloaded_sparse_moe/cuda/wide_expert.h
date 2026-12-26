@@ -155,17 +155,18 @@ inline constexpr int kRingCounterSlots = 5; // one per pass phase (moe_pass::Pas
 // prompt route; another registered geometry for NVFP4 W4A16 banks on the exact, A4 residual, lossless and 8-bit wide
 // routes, and Qwen4-35B-A3B's (a4_shape) for NVFP4 W4A4 banks off the lossless route (the design reference's A4 inputs
 // are qualified at Flash-Next's geometry only); Qwen4-35B-A3B's (fp8_shape) for block-FP8 banks (`fp8`) on the exact,
-// lossless and MXFP8 wide routes (kA8, kFp8Pair); the BF16 prompt route for NVFP4 W4A16 banks at its own geometries (b16_shape). `ggml` is a GGUF
+// lossless and MXFP8 wide routes (kA8, kFp8Pair, kFp8Pair2H1); the BF16 prompt route for NVFP4 W4A16 banks at its own geometries (b16_shape). `ggml` is a GGUF
 // bank, at Flash-Next's geometry only.
+INFERNIX_WIDE_HD constexpr bool fp8_pair_route(WideA16 route) { return route == WideA16::kFp8Pair || route == WideA16::kFp8Pair2H1; }
 [[nodiscard]] inline bool shape_supported(const ExpertShape& shape, ExpertActivation activation, WideA16 wide_a16,
                                           bool ggml, bool fp8) {
     if (wide_a16 == WideA16::kBf16) { return b16_shape(shape) && activation == ExpertActivation::kA16 && !ggml && !fp8; }
-    if (wide_a16 == WideA16::kFp8Pair && (!fp8 || activation != ExpertActivation::kA16)) { return false; }
+    if (fp8_pair_route(wide_a16) && (!fp8 || activation != ExpertActivation::kA16)) { return false; }
     if (shape == kFlashNextShape) { return true; }
     if (fp8) {
         return fp8_shape(shape) && activation == ExpertActivation::kA16 &&
                (wide_a16 == WideA16::kExact || wide_a16 == WideA16::kLossless || wide_a16 == WideA16::kA8 ||
-                wide_a16 == WideA16::kFp8Pair);
+                fp8_pair_route(wide_a16));
     }
     if (!registered_shape(shape) || ggml) { return false; }
     if (activation == ExpertActivation::kA4) { return a4_shape(shape) && wide_a16 != WideA16::kLossless; }
@@ -185,14 +186,15 @@ inline constexpr int kRingCounterSlots = 5; // one per pass phase (moe_pass::Pas
 }
 
 // A block-FP8 bank's MXFP8 wide routes (tile_pass.cu's fp8_expert_a8.cuh): its wide jobs read every token's x and
-// write every wide entry's h as fp8_a8_terms(route) MXFP8 terms per 32 values, each term K E4M3 codes then K / 32
+// write every wide entry's h as MXFP8 terms per 32 values (fp8_a8_terms(route) for x, fp8_a8_h_terms(route) for h), each term K E4M3 codes then K / 32
 // UE8M0 words, padded to 16 bytes: one under WideA16::kA8 (--a8-activations: an E4M3 code per value, the 8-bit
 // class), two under WideA16::kFp8Pair (expert-fp8-pair: the second term encodes what the first left). The workspace
 // sizes kFp8A8MaxTerms terms: x in the x term plane (a token's terms fp8_a8_x_row_bytes apart; its exact x limbs,
 // which the narrow jobs read, stay in x_limbs) and h inside the entry's h row.
 inline constexpr int kFp8A8MaxTerms = 2;
-INFERNIX_WIDE_HD constexpr bool fp8_a8_route(WideA16 route) { return route == WideA16::kA8 || route == WideA16::kFp8Pair; }
-INFERNIX_WIDE_HD constexpr int fp8_a8_terms(WideA16 route) { return route == WideA16::kFp8Pair ? 2 : 1; }
+INFERNIX_WIDE_HD constexpr bool fp8_a8_route(WideA16 route) { return route == WideA16::kA8 || fp8_pair_route(route); }
+INFERNIX_WIDE_HD constexpr int fp8_a8_terms(WideA16 route) { return fp8_pair_route(route) ? 2 : 1; }
+INFERNIX_WIDE_HD constexpr int fp8_a8_h_terms(WideA16 route) { return route == WideA16::kFp8Pair ? 2 : 1; }
 INFERNIX_WIDE_HD constexpr int fp8_a8_term_bytes(int k) { return (k + k / 32 + 15) / 16 * 16; }
 INFERNIX_WIDE_HD constexpr int fp8_a8_x_row_bytes(int hidden) { return kFp8A8MaxTerms * fp8_a8_term_bytes(hidden); }
 

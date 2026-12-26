@@ -25,8 +25,10 @@
 // bits of the separate linear and collapse, so it is compared with them exactly at T = 97, 128, 129, 192,
 // 256, 300 and 1025 (each tile width, full and partial token tiles). A BF16 W_up takes the separate steps.
 //
-// The BF16 problem's matrices packed at load (bf16_p12) give the BF16 matrices' x and inject bits, exactly, on the
-// fused route (its codec decodes the same chunks) and the composed route (the matrices decoded into the workspace).
+// The BF16 problem's matrices packed at load (bf16_p12): past 16 columns they give the BF16 matrices' x and inject bits, exactly, on the
+// composed route (the matrices decoded into the workspace). In calls of 1 to 16 columns they take the tensor-core route
+// (hyper_connection_mix_mma.cu), held to the fused route's criteria against the oracle, column invariance and a captured graph, at both
+// geometries, with the injection rows under down and as a packed matrix of their own (hyper_connection_mix_split), which give the same bits.
 //
 // hyper_connection_mix_split (a GGUF import's Q8_0 down beside its injection rows stored as BF16, their own
 // projection): the composed route against the same oracle over down's rows then the injection rows, at T = 1, 5, 16,
@@ -490,16 +492,71 @@ void packed_bit_identity(bool inject, cudaStream_t stream) {
     const std::size_t capacity = infernix::ops::hyper_connection_mix_workspace_capacity_bytes(
         down->weight, up->weight, infernix::ops::LinearPolicy::A16Only, kS, kRank, 193);
     infernix::WorkspaceArena ws(capacity);
+    std::size_t differ = 0; // values of the narrow calls that round apart on the two routes: at one column there may be none
     for (const int T : {1, 5, 16, 17, 64, 193}) {
         const auto r = residual(T, 5000U + static_cast<std::uint32_t>(T));
         p.down_w = bf16_down, p.up_w = bf16_up;
         const Result want = run(p, r, T, inject, ws, stream);
         p.down_w = down->weight, p.up_w = up->weight;
         const Result got = run(p, r, T, inject, ws, stream);
-        check(got.x == want.x && got.inject == want.inject,
-              tag + " T=" + std::to_string(T) + ": the packed matrices give the BF16 matrices' bits");
+        if (T <= 16) {
+            compare(got, oracle(r, p.norm_values(false), p.down_values, p.down_rows, p.up_values, T), true, inject, tag + " T=" + std::to_string(T));
+            for (std::size_t i = 0; i < got.x.size(); ++i) { differ += got.x[i] != want.x[i] ? 1 : 0; }
+        } else {
+            check(got.x == want.x && got.inject == want.inject,
+                  tag + " T=" + std::to_string(T) + ": the packed matrices give the BF16 matrices' bits");
+        }
         check(ws.peak_used() <= capacity, tag + ": the workspace capacity covers T=" + std::to_string(T));
     }
+    check(differ > 0, tag + ": the packed matrices take a route of their own up to 16 columns");
+}
+
+// The packed matrices' tensor-core route: every width against the oracle, a column's bits at every width, a captured graph, and the same bits
+// with the injection rows as a matrix of their own.
+void packed_tensor_cores(cudaStream_t stream) {
+    const std::string tag = "H=" + std::to_string(kH) + " bf16_p12 tensor cores";
+    Problem p             = make_problem(true, Codec::Bf16);
+    const auto down = pack_matrix(p.down_w, stream), up = pack_matrix(p.up_w, stream);
+    // The same rows as two matrices.
+    infernix::Weight rank_rows = p.down_w, own_rows = p.down_w;
+    rank_rows.n = kRank, own_rows.n = kS;
+    own_rows.qdata      = static_cast<const std::byte*>(p.down_w.qdata) + static_cast<std::size_t>(kRank) * kW * 2;
+    const auto split    = pack_matrix(rank_rows, stream), injects = pack_matrix(own_rows, stream);
+    const auto policy   = infernix::ops::LinearPolicy::A16Only;
+    p.down_w = down->weight, p.up_w = up->weight;
+    infernix::WorkspaceArena ws(std::max(
+        infernix::ops::hyper_connection_mix_workspace_capacity_bytes(down->weight, up->weight, policy, kS, kRank, 16),
+        infernix::ops::hyper_connection_mix_split_workspace_capacity_bytes(split->weight, injects->weight, up->weight, policy, policy, kS, kRank, 16)));
+    const auto r16   = residual(16, 6161U);
+    const Result all = run(p, r16, 16, true, ws, stream);
+    for (const int T : {1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16}) {
+        const std::string label = tag + " T=" + std::to_string(T);
+        const std::vector<std::uint16_t> r(r16.begin(), r16.begin() + static_cast<std::ptrdiff_t>(T) * kW);
+        const Result got = run(p, r, T, true, ws, stream);
+        compare(got, oracle(r, p.norm_values(false), p.down_values, p.down_rows, p.up_values, T), true, true, label);
+        check(std::equal(got.x.begin(), got.x.end(), all.x.begin()) && std::equal(got.inject.begin(), got.inject.end(), all.inject.begin()),
+              label + ": the first columns of the 16-column call");
+        Device rd(r.size() * 2), xd(static_cast<std::size_t>(kH) * T * 2), id(static_cast<std::size_t>(kS) * T * 4);
+        t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
+        const Tensor R(rd.p, DType::BF16, {kW, T}), w(p.norm_device->p, DType::BF16, {kW});
+        Tensor x(xd.p, DType::BF16, {kH, T}), inj(id.p, DType::FP32, {kS, T});
+        infernix::ops::hyper_connection_mix_split(R, w, split->weight, injects->weight, up->weight, policy, policy, kS, kRank, kEps, x, inj, ws, stream);
+        t::cuda_check(cudaStreamSynchronize(stream), "sync");
+        Result apart;
+        apart.x.resize(got.x.size()), apart.inject.resize(got.inject.size());
+        t::cuda_check(cudaMemcpy(apart.x.data(), xd.p, apart.x.size() * 2, cudaMemcpyDeviceToHost), "x");
+        t::cuda_check(cudaMemcpy(apart.inject.data(), id.p, apart.inject.size() * 4, cudaMemcpyDeviceToHost), "inject");
+        check(apart.x == got.x && apart.inject == got.inject, label + ": injection rows of their own give the same bits");
+    }
+    for (int c = 0; c < 16; c += 5) {
+        const std::vector<std::uint16_t> one(r16.begin() + static_cast<std::ptrdiff_t>(c) * kW, r16.begin() + static_cast<std::ptrdiff_t>(c + 1) * kW);
+        const Result alone = run(p, one, 1, true, ws, stream);
+        check(std::equal(alone.x.begin(), alone.x.end(), all.x.begin() + static_cast<std::ptrdiff_t>(c) * kH), tag + ": column " + std::to_string(c) + " alone");
+    }
+    const std::vector<std::uint16_t> r5(r16.begin(), r16.begin() + 5 * kW);
+    const Result captured = run(p, r5, 5, true, ws, stream, true);
+    check(std::equal(captured.x.begin(), captured.x.end(), all.x.begin()), tag + ": a graph-captured call equals the eager one");
+    check(ws.peak_used() <= ws.capacity(), tag + ": the workspace capacity covers the calls");
 }
 
 // The fused up + collapse against the separate linear (A16Only) and collapse, bit for bit. m is of a
@@ -1136,6 +1193,10 @@ INFERNIX_OP_TEST(hyper_connection) {
             const Result captured = run(p, r5, 5, inject, ws, stream, true, fp32_norm);
             check(captured.x == five.x && captured.inject == five.inject, tag + ": a graph-captured call equals the eager call");
         }
+        }
+        for (const auto [hidden, rank] : {std::pair{2560, 320}, std::pair{2048, 256}}) {
+            kH = hidden, kRank = rank, kW = kS * hidden;
+            packed_tensor_cores(stream);
         }
         kH = 2048, kRank = 256, kW = kS * kH; // the prefill route: Qwen4-35B-A3B's geometry
         for (const bool inject : {true, false}) {

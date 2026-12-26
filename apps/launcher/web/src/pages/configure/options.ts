@@ -128,9 +128,30 @@ const MODEL_LIMITS: Record<string, Record<string, ModelLimits>> = {
   },
 };
 
+type SelectText = Partial<Pick<Extract<Control, { kind: "select" }>, "label" | "help" | "usage" | "options" | "unsetLabel">>;
+
+// A model's own words for a list whose choices mean something else there, over the control's, by its model_type.
+const MODEL_CHOICES: Record<string, Record<string, SelectText>> = {
+  qwen4_moe_text: {
+    "--weights": {
+      label: "Dense layers",
+      help: "The precision of the layers beside the routed experts (attention, Gated DeltaNet, the shared expert, hyper-connections, output head). As released (the default) keeps their 16 bits. Dense8 runs a Dense8 version of this model: the same file, those layers converted to 8 bits while it loads.",
+      usage: "Leave as released for the closest answers to Qwen's model. Choose Dense8 for faster replies and more free VRAM, slightly less exact. The experts keep their precision either way. The lossless route takes the released weights only.",
+      // As released is the unset item; a saved --weights exact is shown as it is.
+      options: [{ value: "dense8", label: "Dense8 version (8-bit, faster)" }],
+      unsetLabel: "As released, 16-bit (default)",
+    },
+  },
+};
+
 /** The control as a model takes it. */
 export function controlFor(control: Control, modelType: string): Control {
-  const own = control.kind === "number" || control.kind === "auto" ? MODEL_LIMITS[modelType]?.[control.flag] : undefined;
+  const own =
+    control.kind === "number" || control.kind === "auto"
+      ? MODEL_LIMITS[modelType]?.[control.flag]
+      : control.kind === "select"
+        ? MODEL_CHOICES[modelType]?.[control.flag]
+        : undefined;
   return own ? ({ ...control, ...own } as Control) : control;
 }
 
@@ -557,7 +578,7 @@ const SPECULATION: FormSection = {
       flag: "--ngram-draft-tokens",
       label: "N-gram copy drafts",
       help: "Beside the drafter, proposes copies of earlier text when the output starts repeating it (code, files read, quoted text), and verifies them. 1-63 tokens a round (1-15 on Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 and Mistral 5 Nano), 0 off; auto takes the configuration's measured window. Left empty (the default), Speculative decoding Auto takes that window too, and any other choice copies nothing.",
-      usage: "Helps most on agent and coding work that repeats text; other text decodes as fast. Auto copies up to 63 tokens on the Qwen3.8-27B (31 with several requests) and on Muse Glimmer 1.5, 15 on Qwen4-35B-A3B with its experts in VRAM and 7 on Mistral 5 Nano with one request and INT8 KV. Elsewhere it keeps copies off (Inkling 2 refuses auto: name a window). Give 0 to turn copies off.",
+      usage: "Helps most on agent and coding work that repeats text; other text decodes as fast. Auto copies up to 63 tokens on the Qwen3.8-27B (31 with several requests) and on Muse Glimmer 1.5, 15 on Qwen4-35B-A3B unless some of its experts are read from the SSD, 15 on Inkling 2 beside a drafter and 7 on Mistral 5 Nano with one request and INT8 KV. Elsewhere it keeps copies off. Give 0 to turn copies off.",
       placeholder: "with Auto: measured",
       min: 0,
       max: 63,

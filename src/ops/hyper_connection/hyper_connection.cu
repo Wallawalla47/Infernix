@@ -527,8 +527,12 @@ void hyper_connection_mix_split(const Tensor& residual, const Tensor& norm_weigh
     require(eps > 0, "split mix epsilon must be positive");
     const bool prefill = policy == inject_policy &&
                          hyper_connection_mix_takes_inject(down, &inject_rows, up, policy, streams, rank, T);
-    (void)hidden;
     auto scope = workspace.scope();
+    if (T <= detail::kHcMixFusedMaxColumns && streams == 4 && detail::hc_mix_mma_supported(norm_weight, down, up, hidden, rank, &inject_rows)) {
+        const DeviceSpan partials = workspace.alloc_bytes(detail::hc_mix_fused_workspace_bytes(down.n, streams, T));
+        detail::hc_mix_mma(residual, norm_weight, down, up, eps, x, &inject, partials.data, stream, {}, &inject_rows);
+        return;
+    }
     if (prefill) {
         Tensor r = residual; // the prefill route reads it (no pending inject)
         detail::hc_prefill(r, norm_weight, eps, nullptr, nullptr, nullptr, down, &inject_rows, up, x, &inject, routes, workspace,
@@ -593,7 +597,8 @@ bool hyper_connection_mix_a8_encoded(const Tensor& residual, const Tensor& norm_
                                      Tensor* inject, Tensor& encoded, bool sums, WorkspaceArena& workspace,
                                      cudaStream_t stream) {
     const std::int32_t T = residual.ne[1], hidden = x.ne[0];
-    if (!contiguous_2d(residual, DType::BF16) || !contiguous_2d(x, DType::BF16) || x.ne[1] != T ||
+    // Packed BF16 matrices: no artifact has them beside GGUF projections, and their tensor-core kernels write no copy.
+    if (!contiguous_2d(residual, DType::BF16) || !contiguous_2d(x, DType::BF16) || x.ne[1] != T || down.qtype == QType::BF16_P12 ||
         residual.ne[0] != streams * hidden || !detail::hc_mix_fused_supported(down, up, hidden, streams, rank, T) ||
         !detail::hc_mix_fused_a8_supported(norm_weight, T)) {
         return false;

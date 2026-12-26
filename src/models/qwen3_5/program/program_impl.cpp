@@ -423,6 +423,13 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         spill_guard.reset();
         spill_source.reset();
     }
+    // The memory rests while a layer's experts compute, long enough for the next layer's projections: Qwen3.6-35B-A3B 659.3 -> 705.2 tok/s
+    // (+7.0 % [+5.8, +8.2], 80 drawn replies of four kinds twice; a round 4.01 -> 3.58 ms; INT8 KV, one request, RTX 5090, 26 December 2026).
+    // The dense models read their weights without a pause, and offloaded experts' uploads would push the lines out again.
+    if (std::ranges::all_of(parameters.text.layers, [](const auto& block) { return std::holds_alternative<ops::SparseMoeWeights>(block.ffn); })) {
+        weights_ahead    = std::make_unique<WeightsAhead>();
+        io.weights_ahead = weights_ahead.get();
+    }
     if (offload_options != nullptr) {
         // Offloaded experts (design §9.2): the engine after every fixed allocation, its frames sized
         // from what they leave less the graphs' allowance, started before the graphs capture the

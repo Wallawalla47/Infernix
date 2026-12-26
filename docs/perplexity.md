@@ -33,7 +33,8 @@ loaded as MXFP8. Routed expert inputs default to MXFP8. Use
 `--weights mixed8 --reference-experts bf16` with `--reference` for
 the pinned Mistral fork's SM120 arithmetic. The report includes the
 resolved `reference_experts` choice for this route.
-The report's `weights` field records the selection. The offline Engine
+The report's `weights` field records the selection (on Qwen4-35B-A3B too, where `--weights dense8` scores
+[a Dense8 version](qwen4-35b-a3b.md#dense8-at-load---weights-dense8) of a 16-bit artifact). The offline Engine
 accepts one text window at a time, with a prefill chunk of up to 4,096.
 That is the default with every KV format but `fp8-blocked` when the context
 is at least that long and the workspace fits; where it does not fit,

@@ -1121,10 +1121,15 @@ export function ModelConfigurePage() {
   const shown = (flag: string) => available(flag) && !model.option_support.unsupported.includes(flag);
   const formSections = FORM_SECTIONS.map((section) => {
       const controls = section.controls.filter((control) => shown(control.flag)).map((control) => {
-        if (control.flag !== "--kv-dtype" || control.kind !== "select" || model.option_support.fp8_blocked) {
-          return controlFor(control, model.model_type);
+        const own = controlFor(control, model.model_type);
+        if (own.kind !== "select") return own;
+        if (own.flag === "--weights") {
+          return { ...own, options: own.options.filter((option) => model.option_support.weight_sets.includes(option.value)) };
         }
-        return { ...control, options: control.options.filter((option) => option.value !== "fp8-blocked") };
+        if (own.flag === "--kv-dtype" && !model.option_support.fp8_blocked) {
+          return { ...own, options: own.options.filter((option) => option.value !== "fp8-blocked") };
+        }
+        return own;
       });
       const fields = (section.fields ?? []).filter(shown);
       const flags = [...fields, ...controls.map((control) => control.flag)];

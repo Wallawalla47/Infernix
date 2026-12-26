@@ -1920,6 +1920,45 @@ int test_streamed_function_calls() {
                           text_then_cut_output[0].at("status") == "completed" &&
                           text_then_cut_output[1].at("status") == "incomplete",
                       "a message closed before a cut call was reported incomplete");
+
+    // A call the limit cut behind a whole one: the first stays completed and is the history's, the second ends incomplete,
+    // and no event names an Item that is not open.
+    OpenAIResponsesEventStream second_cut("resp_second_cut", 1, request, {});
+    std::vector<std::string> second_wire = second_cut.start();
+    const auto send = [&](const std::vector<std::string>& next) { second_wire.insert(second_wire.end(), next.begin(), next.end()); };
+    send(second_cut.tool_call_delta({.index = 0, .name = "weather", .arguments = R"({"city":"Paris"})"}));
+    send(second_cut.tool_call_delta({.index = 0, .complete = true}));
+    send(second_cut.tool_call_delta({.index = 1, .name = "weather", .arguments = R"({"city":"Ro)"}));
+    GenerationOutcome second_cut_outcome;
+    second_cut_outcome.finish_reason                     = infernix::FinishReason::OutputLimit;
+    second_cut_outcome.tool_calls                        = {{.name = "weather", .arguments_json = R"({"city":"Paris"})"}};
+    const OpenAIResponsesStreamFinish second_cut_finish  = second_cut.finish(second_cut_outcome);
+    send(second_cut_finish.events_before_terminal);
+    std::string open_item;
+    int items = 0;
+    for (const std::string& event_wire : second_wire) {
+        const Json event       = parse_event(event_wire);
+        const std::string type = event.at("type").get<std::string>();
+        if (type == "response.output_item.added") {
+            failures += check(open_item.empty(), "a call's Item was added while another was open");
+            open_item = event.at("item").at("id").get<std::string>();
+            ++items;
+        } else if (type == "response.output_item.done") {
+            failures += check(event.at("item").at("id") == open_item, "an Item that was not open was done");
+            open_item.clear();
+        } else if (event.contains("item_id")) {
+            failures += check(event.at("item_id") == open_item, "an event named an Item that was not open");
+        }
+    }
+    const Json& second_cut_output = second_cut_finish.response.body.at("output");
+    failures += check(items == 2 && open_item.empty() && second_cut_finish.response.body.at("status") == "incomplete" &&
+                          second_cut_output.size() == 2 && second_cut_output[0].at("status") == "completed" &&
+                          second_cut_output[0].at("arguments") == R"({"city":"Paris"})" &&
+                          second_cut_output[1].at("type") == "function_call" && second_cut_output[1].at("status") == "incomplete" &&
+                          second_cut_output[1].at("arguments") == R"({"city":"Ro)" &&
+                          second_cut_finish.response.output_history.size() == 1 &&
+                          second_cut_finish.response.output_history[0].tool_calls.size() == 1,
+                      "a call cut behind a whole one was dropped, completed or stored");
     return failures;
 }
 

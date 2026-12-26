@@ -185,9 +185,7 @@ struct PreparedRequest {
     std::optional<infernix::ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
     std::shared_ptr<RequestLifetime> lifetime;
-    // With the request JSONL: the prompt's token 4-grams (hashed, sorted, unique), for the outcome's
-    // output-overlap figure, and its token ids, for the prefix-miss record; empty otherwise.
-    std::vector<std::uint64_t> prompt_4grams;
+    // The prompt's token ids, for the prefix-miss record and the request log's output-overlap figure.
     std::vector<infernix::TokenId> prompt_ids;
     std::vector<infernix::PromptMediaItem> prompt_media;
     // Whether the request read and wrote the prefix cache (not --no-prefix-reuse, not the warm-up): only

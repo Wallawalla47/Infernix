@@ -88,6 +88,19 @@ void run(const char* file, const char* trace, bool chart) {
             auto values = t::from_device<Word>(y.data, y.numel());
             check(!result.verify_guards("vision output") && !scratch.verify_guards("vision workspace") &&
                   arena.used() == 0 && arena.peak_used() <= bytes, "vision arena bounds");
+            // The same bits in steps, the workspace overwritten between them.
+            m::VisionProgress progress;
+            int steps = 1;
+            CUDA_CHECK(cudaMemsetAsync(y.data, 0xff, y.bytes(), device.stream));
+            while (!m::vision_step(tower, rope, image, y, arena, events, device, progress, m::vision_step_blocks(n))) {
+                CUDA_CHECK(cudaMemsetAsync(scratch.data(), 0xff, bytes, device.stream));
+                ++steps;
+            }
+            device.synchronize();
+            check(t::from_device<Word>(y.data, y.numel()) == values && arena.used() == 0 && arena.peak_used() <= bytes,
+                  "an image encoded in steps has other features");
+            check(steps > 1 || n < 1000, "a large image took one step");
+            std::printf("%dx%d in %d steps\n", grid.cols, grid.rows, steps);
             check(std::all_of(values.begin(), values.end(), [](Word w) { return (w & 0x7f80) != 0x7f80; }) &&
                   std::any_of(values.begin(), values.end(), [](Word w) { return w & 0x7fff; }),
                   "nonfinite or empty vision output");

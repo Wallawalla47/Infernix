@@ -22,6 +22,14 @@ infernix_add_test(infernix_mistral5_program_rules_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_program_rules.cpp"
   LIBRARIES infernix_model_runtime)
 # The output session on a synthetic tokenizer: transactions, stops, limits, budget, bans, raw (CPU only).
+infernix_add_test(infernix_json_argument_stream_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_json_argument_stream.cpp"
+  LIBRARIES infernix_model_runtime infernix_text infernix::json)
+# Which image a vision tower's buffers hold, with a stand-in tower: prompts that take turns encode each image once.
+infernix_add_test(infernix_encoded_runs_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_encoded_runs.cpp"
+  LIBRARIES infernix_model_runtime infernix_core)
+set_tests_properties(infernix_encoded_runs_test PROPERTIES SKIP_RETURN_CODE 77)
 infernix_add_test(infernix_mistral5_output_session_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_output_session.cpp"
   LIBRARIES infernix_model_runtime infernix_text infernix::json)
@@ -214,7 +222,8 @@ set(mistral5_prefill_a4 "INFERNIX_TEST_MISTRAL5_GRAPHS=1;INFERNIX_TEST_MISTRAL5_
 set(mistral5_prefill_blocked "INFERNIX_TEST_MISTRAL5_GRAPHS=1;INFERNIX_TEST_MISTRAL5_BLOCKED=1")
 set(mistral5_prefill_lent "INFERNIX_TEST_MISTRAL5_LENT=1")
 set(mistral5_prefill_wide "INFERNIX_TEST_MISTRAL5_WIDE=1")
-foreach(mode fast graphs a8 a4 blocked lent wide)
+set(mistral5_prefill_chunks "INFERNIX_TEST_MISTRAL5_WIDE=2")
+foreach(mode fast graphs a8 a4 blocked lent wide chunks)
   add_test(NAME infernix_mistral5_prefill_${mode}_real_test COMMAND infernix_mistral5_prefill_real_test)
   set_tests_properties(infernix_mistral5_prefill_${mode}_real_test PROPERTIES ENVIRONMENT "${mistral5_prefill_${mode}}"
     LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)

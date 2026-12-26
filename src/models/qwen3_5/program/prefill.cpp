@@ -891,6 +891,15 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
     std::uint32_t processed_prompt_tokens = 0;
     const auto started                    = Clock::now();
     try {
+        if (staged.vision && workspace_plan.vision && staged.cursor < staged.prompt_tokens && other_lane_generating(sequence.lane) &&
+            staged.vision->encode_ahead(staged.cursor, std::min(idle_prefill_width, staged.prompt_tokens - staged.cursor))) {
+            mark_workspace_usage(workspace_plan.vision->capacity_bytes);
+            timing.begin_wait();
+            device.synchronize();
+            timing.end_wait();
+            staged.elapsed_seconds += std::chrono::duration<double>(Clock::now() - started).count();
+            return runtime::PrefillStepResult{.summary = summary, .timing = timing.finish()};
+        }
         // The prompt's last position samples output step 0 (descriptor column 0).
         const ConstraintRow constraint = constraint_row(sequence.lane);
         stage_constraint_columns(std::span<const ConstraintRow>(&constraint, 1), 1);
@@ -1178,6 +1187,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                                            "messages' ends");
                 }
                 staged.cursor += result.processed_tokens;
+                if (staged.vision) { staged.vision->release_read(staged.cursor); }
                 processed_prompt_tokens += result.processed_tokens;
                 remaining -= result.processed_tokens;
                 if (request.ablation.cut()) { request.ablation.cut_tokens += result.processed_tokens; }

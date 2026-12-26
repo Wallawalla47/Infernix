@@ -83,7 +83,7 @@ struct Options {
     bool expert_a16_activations         = false;
     bool a8_activations                 = false; // EngineOptions::a8_activations
     bool q8_weights                     = false; // EngineOptions::q8_weights
-    infernix::Mistral5Weights weights    = infernix::Mistral5Weights::Automatic;
+    infernix::DenseWeights weights    = infernix::DenseWeights::Automatic;
     std::optional<infernix::Mistral5ReferenceExperts> reference_experts;
     bool fast_paths                     = true;
     std::vector<infernix::FastPath> fast_path_candidates;
@@ -133,7 +133,7 @@ std::string usage_text() {
            "       [--a8-activations] (8-bit activations where infernix-serve's option takes them;\n"
            "        not on the reproducible or lossless route)\n"
            "       [--weights dense8|mixed8|exact] (Mistral 5 uses dense8 when omitted, mixed8 for --reference and\n"
-           "        --a8-activations, exact for --lossless)\n"
+           "        --a8-activations, exact for --lossless; Qwen4-35B-A3B takes dense8 or exact, its default)\n"
            "       [--reference-experts mxfp8|bf16] (Mistral 5 --reference, default mxfp8)\n"
            "       [--q8-weights] (8-bit weights where infernix-serve's option takes them: Inkling 2;\n"
            "        not on the reproducible or lossless route)\n"
@@ -220,7 +220,7 @@ Options parse_options(int argc, char** argv) {
         } else if (option == "--q8-weights") {
             out.q8_weights = true;
         } else if (option == "--weights") {
-            out.weights = infernix::product::parse_mistral5_weights(value("--weights"));
+            out.weights = infernix::product::parse_dense_weights(value("--weights"));
         } else if (option == "--reference-experts") {
             out.reference_experts = infernix::product::parse_mistral5_reference_experts(value("--reference-experts"));
         } else if (option == "--ngram-volume") {
@@ -497,7 +497,7 @@ int run(Options options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.expert_a16_activations        = options.expert_a16_activations;
     engine_options.a8_activations                = options.a8_activations;
     engine_options.q8_weights                    = options.q8_weights;
-    engine_options.mistral5_weights              = options.weights;
+    engine_options.dense_weights                 = options.weights;
     engine_options.mistral5_reference_experts    = options.reference_experts;
     // The lossless route runs no fast path.
     engine_options.fast_paths           = options.fast_paths && !options.lossless;

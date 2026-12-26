@@ -122,11 +122,22 @@ void test_refused_options() {
     refused({"--spec", "mtp", "--draft-tokens", "auto"}, "--spec");
     refused({"--draft-tree-paths", "4"}, "--draft-tree-paths");
     refused({"--ngram-residency", "ram"}, "--ngram-residency");
-    refused({"--ngram-min-match", "8"}, "--ngram-min-match"); // tunes copies this start does not draft
+    // It tunes the copies --spec auto takes beside its drafter; a start without copies refuses it.
+    check(start({"--ngram-min-match", "8"}, true).error.empty(), "--ngram-min-match is refused beside --spec auto's copies");
+    refused({"--ngram-min-match", "8"}, "--ngram-min-match", false);
+    refused({"--ngram-draft-tokens", "0", "--ngram-min-match", "8"}, "--ngram-min-match");
     refused({"--ngram-session-mib", "64"}, "--ngram-session-mib");
     // N-gram copies: 1-15 drafts from the request's own history, verified as a chain, for generation only.
     refused({"--ngram-draft-tokens", "16"}, "--ngram-draft-tokens");
-    refused({"--ngram-draft-tokens", "auto"}, "--ngram-draft-tokens auto");
+    const Start copies = start({"--ngram-draft-tokens", "auto"}, true);
+    check(copies.error.empty() && copies.speculative.ngram_draft_tokens == 15 && !copies.speculative.ngram_draft_tokens_auto,
+          "--ngram-draft-tokens auto does not take copies of 15: " + copies.error);
+    // --spec auto copies beside the drafter it finds, and not where there is none or --ngram-draft-tokens 0 says so.
+    check(start({}, true).speculative.ngram_draft_tokens == 15, "--spec auto does not copy beside the bundled drafter");
+    check(start({}, false).speculative.ngram_draft_tokens == 0, "--spec auto copies without a drafter");
+    check(start({"--ngram-draft-tokens", "0"}, true).speculative.ngram_draft_tokens == 0, "--ngram-draft-tokens 0 does not turn copies off");
+    check(start({"--spec", "dspark", "--draft-tokens", "auto"}, true).speculative.ngram_draft_tokens == 0, "a named drafter copies unasked");
+    refused({"--lossless", "--ngram-draft-tokens", "auto"}, "--ngram-draft-tokens");
     refused({"--lossless", "--ngram-draft-tokens", "8"}, "--ngram-draft-tokens");
     // Trees: one-row rounds, each path on a lane of its own (a shadow lane past --max-concurrency), DFlash2's drafts or
     // n-gram copies, on a storage whose rows the shadow lanes copy. (The serve parser's shared checks refuse sizes out of

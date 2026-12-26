@@ -29,7 +29,8 @@ public:
     [[nodiscard]] const_iterator end() const noexcept { return values_.end(); }
     [[nodiscard]] OutputDelta& back() noexcept { return values_.back(); }
     [[nodiscard]] const OutputDelta& back() const noexcept { return values_.back(); }
-    // Constrained calls' steps. These families' calls arrive whole (OutputSession::take_tool_calls), so it stays empty.
+    // Constrained calls' steps: such a call is published while it is written. Free ones arrive whole at the turn's end
+    // (OutputSession::take_tool_calls).
     [[nodiscard]] std::vector<ToolCallDelta>& tool_calls() noexcept { return tool_calls_; }
     [[nodiscard]] const std::vector<ToolCallDelta>& tool_calls() const noexcept { return tool_calls_; }
 
@@ -39,6 +40,8 @@ public:
     }
     // Appends `text` to the last delta when it is the channel's, else as a new delta.
     void append(OutputChannel channel, std::string_view text);
+    // Joins a step to the last one when it goes on with the same call.
+    void append(ToolCallDelta step);
 
 private:
     std::vector<OutputDelta> values_;

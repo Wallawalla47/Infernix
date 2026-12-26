@@ -315,6 +315,7 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
     // Offloaded experts: decode and verification rounds take their graphed route; a prefill pass sets
     // its own (set_offloaded_experts).
     offloaded_experts_ = io_.offloaded_experts;
+    ahead_ = io_.weights_ahead;
     embed_      = &parameters_.text.token_embedding;
     final_norm_ = &parameters_.text.final_norm;
     lm_head_    = &parameters_.text.output_head;
@@ -1616,6 +1617,26 @@ std::optional<BlockParameters> TextContext::call_operands(const BlockParameters&
     return selected;
 }
 
+// At a layer's start, behind the experts of the one before: this layer's output projection and the next one's input projection.
+// Its own input projection was asked for a layer ago. The first 8 MiB of the next one lie in the expert kernels' own hint
+// (SparseMoeHints) as well.
+void TextContext::weights_ahead(const TextParameters& text, std::size_t layer) {
+    std::vector<ops::L2Span> spans;
+    std::visit([&](const auto& mixer) { ops::append_weight(spans, mixer.output.weight); }, text.layers[layer].mixer);
+    if (layer + 1 < text.layers.size()) {
+        std::visit([&](const auto& mixer) {
+            if (const auto* single = std::get_if<LinearParameters>(&mixer.projection)) {
+                ops::append_weight(spans, single->weight);
+            } else {
+                const auto& pair = std::get<ops::PairedProjectionWeights>(mixer.projection);
+                ops::append_weight(spans, pair.first);
+                ops::append_weight(spans, pair.second);
+            }
+        }, text.layers[layer + 1].mixer);
+    }
+    ahead_->ask(spans, ctx_.stream);
+}
+
 template <class Tap>
 void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     const bool prefill = ph == Phase::Prefill;
@@ -1683,6 +1704,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             if (layer < layer_ready_.size()) {
                 CUDA_CHECK(cudaStreamWaitEvent(ctx_.stream, layer_ready_[layer], 0));
             }
+            if (ahead_ && !prefill && step == nullptr) { weights_ahead(text, layer); }
             if (step != nullptr && step->ops.acts()) {
                 const LoopVisitParameters& visit = step->ops;
                 if (visit.anchor) { copy_residual(loop_anchor); }
@@ -1793,6 +1815,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                           " columns=" + std::to_string(x.ne[1]) + ": ");
         }
     }
+    if (ahead_) { ahead_->join(ctx_.stream); }
     // Later passes are stream-ordered behind this one.
     layer_ready_ = {};
 }

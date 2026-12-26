@@ -399,7 +399,10 @@ struct EngineOptions {
     // Every route stays column- and request-invariant. Other artifacts, the reproducible route and the lossless route
     // refuse it.
     bool q8_weights                    = false;
-    Mistral5Weights mistral5_weights   = Mistral5Weights::Automatic;
+    // --weights (Mistral 5, Qwen4-35B-A3B): which dense matrices the load converts to Q8 (DenseWeights). On Qwen4-35B-A3B
+    // Dense8 is approximate and opt-in: the matrices a Dense8 artifact stores in Q8 and the attention input projections
+    // (models/qwen4/load.cpp dense8_objects), for artifacts whose dense layers are BF16. The lossless route refuses it.
+    DenseWeights dense_weights         = DenseWeights::Automatic;
     // Explicit only with reference. The pinned SM120 fork uses BF16
     // expert inputs. The declared Blackwell arithmetic uses MXFP8.
     std::optional<Mistral5ReferenceExperts> mistral5_reference_experts;

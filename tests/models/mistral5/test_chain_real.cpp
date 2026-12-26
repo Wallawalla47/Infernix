@@ -746,16 +746,16 @@ void draft_rows(const char* path) {
 }
 
 // The paths the default route selects beside a trial's candidate.
-std::vector<std::string> with_prompt_paths(Mistral5Weights weights, std::vector<std::string> candidates = {}) {
-    if (weights != Mistral5Weights::Exact) { candidates.insert(candidates.begin(), "q8-dual-int8"); }
+std::vector<std::string> with_prompt_paths(DenseWeights weights, std::vector<std::string> candidates = {}) {
+    if (weights != DenseWeights::Exact) { candidates.insert(candidates.begin(), "q8-dual-int8"); }
     candidates.insert(candidates.begin(), {"mxfp4-bf16-prompt", "bf16-prompt-mma"});
     return candidates;
 }
 
-void target_trial(const char* path, Mistral5Weights weights) {
+void target_trial(const char* path, DenseWeights weights) {
     EngineOptions control;
     control.artifact_path = path;
-    control.mistral5_weights = weights;
+    control.dense_weights = weights;
     control.max_context = 192;
     control.prefill_chunk = 128;
     control.expert_state_off = true;
@@ -880,7 +880,7 @@ void target_trial(const char* path, Mistral5Weights weights) {
 void sampled_trial(const char* path) {
     EngineOptions o;
     o.artifact_path = path;
-    o.mistral5_weights = Mistral5Weights::Mixed8;
+    o.dense_weights = DenseWeights::Mixed8;
     o.max_context = 192;
     o.prefill_chunk = 128;
     o.expert_state_off = true;
@@ -936,7 +936,7 @@ void sampled_trial(const char* path) {
         const auto& report = engine.load_summary();
         std::vector<std::string> paths{"sampled-mtp-drafts"};
         if (o.head_screens && o.max_concurrency <= 2) { paths.emplace_back("screened-lm-head"); }
-        check(report.fast_paths == with_prompt_paths(o.mistral5_weights, paths) &&
+        check(report.fast_paths == with_prompt_paths(o.dense_weights, paths) &&
               report.draft_head_screen == o.head_screens && !report.request_invariant, "sampled path selection");
         std::vector<GenerationHandle> handles;
         for (const auto& t : trials) { handles.push_back(engine.submit(engine.prepare_tokens(t.input), t.request)); }
@@ -1253,9 +1253,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (target) {
-            target_trial(path, Mistral5Weights::Mixed8);
-            target_trial(path, Mistral5Weights::Dense8);
-            target_trial(path, Mistral5Weights::Exact);
+            target_trial(path, DenseWeights::Mixed8);
+            target_trial(path, DenseWeights::Dense8);
+            target_trial(path, DenseWeights::Exact);
             return 0;
         }
         chains(path, indexed);

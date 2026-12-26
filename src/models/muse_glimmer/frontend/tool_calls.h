@@ -23,6 +23,8 @@
 #include "infernix/types/generation.h"
 #include "infernix/types/prompt.h"
 
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -60,5 +62,30 @@ struct ToolCallRead {
 [[nodiscard]] std::vector<GeneratedToolCall> calls_at_end(std::string_view reasoning, const ToolDeclarations& tools);
 inline constexpr std::string_view kCallsOpener = "<atem:function_calls>";
 inline constexpr std::string_view kCallClosing = "\n</atem:invoke>\n</atem:function_calls>"; // after a call's last parameter
+
+// A constrained call's arguments while the model writes its body, whose framing the turn's grammar has: read_tool_call's
+// arguments for the same body, in pieces. A property that takes text alone goes out as it comes, but for bytes that may begin
+// its closing tag; a value whose JSON depends on all of it when it closes. A value: a round's preview feeds a copy.
+class CallStream {
+public:
+    CallStream(std::string_view tool, const ToolDeclarations& tools);
+    // The next bytes of the body; returns what they publish.
+    [[nodiscard]] std::string feed(std::string_view bytes);
+    // The model ended the message: what is left to publish of a call that lacks closing tags alone (kCallClosing), which is
+    // whole then. Any other open call stays open.
+    [[nodiscard]] std::string end();
+    [[nodiscard]] bool complete() const noexcept { return at_ == At::Closed; }
+    // The name the body calls, once it has said it: a call to another tool than the message's recipient is text.
+    [[nodiscard]] const std::optional<std::string>& invocation() const noexcept { return invocation_; }
+
+private:
+    enum class At : std::uint8_t { Opener, Invocation, Tags, Text, Value, Closed };
+    std::shared_ptr<const class Schema> schema_; // the tool's
+    std::optional<std::string> invocation_;
+    std::string pending_;                        // bytes not read yet
+    std::string key_;                            // the open value's
+    std::size_t values_ = 0;
+    At at_              = At::Opener;
+};
 
 } // namespace infernix::models::muse_glimmer

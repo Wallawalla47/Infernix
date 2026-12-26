@@ -578,6 +578,25 @@ ParsedEntry parse_artifact_directory(const std::filesystem::path& path,
     model.num_layers     = json_or<std::uint64_t>(text, "num_hidden_layers", 0);
     model.vocab_size     = json_or<std::uint64_t>(text, "vocab_size", 0);
     if (text.contains("num_experts")) { model.num_experts = json_or<std::uint64_t>(text, "num_experts", 0); }
+    if (model.model_type == "qwen4_moe_text") {
+        // The Gated DeltaNet projections stand for the dense layers, as for the Engine (TextConfig::dense_format).
+        const Json bindings = directory.value("bindings", Json::object());
+        std::string object;
+        for (const auto& [name, binding] : bindings.items()) {
+            if (!name.starts_with("text/layers/") || !name.ends_with("/gdn/query") || !binding.is_object()) { continue; }
+            const auto parts = binding.find("parts");
+            if (parts != binding.end() && parts->is_array() && !parts->empty() && parts->front().is_object()) {
+                object = json_or<std::string>(parts->front(), "object", "");
+            }
+            break;
+        }
+        for (const Json& stored : directory.value("objects", Json::array())) {
+            if (!object.empty() && json_or<std::string>(stored, "id", "") == object) {
+                model.bf16_dense = json_or<std::string>(stored, "format", "") == "bf16";
+                break;
+            }
+        }
+    }
     if (model.model_type == "mistral_large5") {
         const auto& params = text.at("params");
         const auto pattern = params.at("hybrid_layer_pattern").get<std::string>();

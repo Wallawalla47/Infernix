@@ -6,6 +6,7 @@
 #include "infernix/ops/context_kv_materialize.h"
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/ggml_rows.h"
+#include "infernix/ops/l2_prefetch.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/linear_topk.h"
 #include "infernix/ops/ggml_linear.h"
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <functional>
 #include <stdexcept>
 #include <string>
 

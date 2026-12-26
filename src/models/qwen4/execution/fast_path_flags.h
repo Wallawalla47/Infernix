@@ -48,6 +48,14 @@ struct ForwardFastPaths {
     // fp8_a8_experts_wide takes them; their narrow jobs and CPU-served misses stay exact. Decode and verification keep
     // the exact route.
     bool expert_fp8_pair = false;
+    // expert-fp8-pair-2h1, set with it: one term for h (ops::offloaded_moe::WideA16::kFp8Pair2H1).
+    bool expert_fp8_2h1 = false;
+    // expert-fp8-decode: decode and verification calls of at most 16 columns run Qwen4-35B-A3B's block-FP8 experts on BF16 tensor cores
+    // (ops::offloaded_moe::NarrowA16::kBf16, narrow_b16_fp8.cuh); the CPU-served misses stay exact, so an entry's rounding depends on where
+    // its expert lies. With every expert in RAM such calls stage no miss (ops::MoeExpertSource::misses_in_place): the CPU service computes them,
+    // and the GPU reads over the link what that has no room for; those of at most eight columns make their route, dispatch and CPU plan in the
+    // router's kernel (ops::moe_front).
+    bool expert_fp8_decode = false;
     // gdn-f16-accumulate: the chunked GDN calls' arithmetic.
     ops::GdnChunkArithmetic gdn_arithmetic = ops::GdnChunkArithmetic::Compensated;
     // router-mma: prefill calls of at least kRouterMmaMinColumns take the tensor-core router.

@@ -469,7 +469,8 @@ std::string usage_text(std::string_view program) {
         << "Qualification telemetry: committed token IDs and measured TTFT (v1).\n\n"
         << "Options:\n"
         << "  --weights <path>            required .infernix or .ninfer artifact\n"
-        << "  --weight-set <set>          Mistral 5 weights: dense8 (if omitted), mixed8 or exact\n"
+        << "  --weight-set <set>          Dense layers: Mistral 5 dense8 (if omitted), mixed8 or exact;\n"
+        << "                              Qwen4-35B-A3B exact (if omitted) or dense8\n"
         << "  --corpus <path>             token-id corpus (default: " << kDefaultCorpusPath << ")\n"
         << "  --corpus-offset <n>         prompts start n tokens into the corpus, wrapping (default: 0)\n"
         << "  --prompt-ids <path>         one exact prompt (comma- or space-separated token ids, e.g. a\n"
@@ -710,7 +711,7 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
         } else if (arg == "--q8-weights") {
             options.q8_weights = true;
         } else if (arg == "--weight-set") {
-            options.weight_set = product::parse_mistral5_weights(value("--weight-set"), "--weight-set");
+            options.weight_set = product::parse_dense_weights(value("--weight-set"), "--weight-set");
         } else if (arg == "--embedding-host") {
             options.embedding_host = true;
         } else if (arg == "--expert-ram-mib") {

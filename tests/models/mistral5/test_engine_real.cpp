@@ -41,12 +41,12 @@ Planned plan_run(EngineOptions options) {
 ScoreResult run(const Planned& planned_run) {
     const auto& [options, plan] = planned_run;
     Engine engine = infernix::test::start_engine(options);
-    if (!options.lossless && options.mistral5_weights == Mistral5Weights::Automatic) {
-        check(engine.options().mistral5_weights == Mistral5Weights::Dense8 &&
+    if (!options.lossless && options.dense_weights == DenseWeights::Automatic) {
+        check(engine.options().dense_weights == DenseWeights::Dense8 &&
               engine.load_summary().weights_converted_at_load->weight_set == "dense8", "automatic Nano weights");
     }
     if (options.lossless) {
-        check(engine.options().mistral5_weights == Mistral5Weights::Exact &&
+        check(engine.options().dense_weights == DenseWeights::Exact &&
               engine.load_summary().prefill_signature == "mistral5-lossless" &&
               engine.load_summary().weights_converted_at_load->matrices == 0, "lossless weights and arithmetic");
     }
@@ -56,7 +56,7 @@ ScoreResult run(const Planned& planned_run) {
     check(meta.vocab_size == vocab && meta.embedding_size == 3072 && engine.load_summary().request_invariant,
           "Mistral metadata");
     // Packed BF16 matrices take what their escapes need, at most the plan's estimate.
-    const bool packed = !options.lossless && engine.options().mistral5_weights != Mistral5Weights::Dense8;
+    const bool packed = !options.lossless && engine.options().dense_weights != DenseWeights::Dense8;
     const auto held = mem.weights.capacity_bytes, planned = plan.vram.weights_bytes;
     check(packed ? held <= planned && held + (64ULL << 20) >= planned : held == planned, "weight capacity");
     check(mem.kv_payload_bytes == plan.vram.kv_bytes && mem.kv_capacity == 128, "KV capacity");
@@ -131,7 +131,7 @@ ScoreResult run(const Planned& planned_run) {
         check(tail.logits.size() == 2 * vocab && std::isfinite(tail.logprobs.at(1)), "page crossing");
         check(engine.score_tokens(ids, 2, query).logits == result.logits, "stale second page");
     }
-    std::printf("PASS Engine set %d chunk %u max error %.9g\n", static_cast<int>(options.mistral5_weights),
+    std::printf("PASS Engine set %d chunk %u max error %.9g\n", static_cast<int>(options.dense_weights),
                 options.prefill_chunk, worst);
     return result;
 }
@@ -246,15 +246,15 @@ int main(int argc, char** argv) {
         const auto narrow = plan_run(options);
         options.prefill_chunk = 5;
         const auto wider = plan_run(options);
-        options.mistral5_weights = Mistral5Weights::Dense8;
+        options.dense_weights = DenseWeights::Dense8;
         const auto named = plan_run(options);
-        options.mistral5_weights = Mistral5Weights::Exact;
+        options.dense_weights = DenseWeights::Exact;
         const auto stored = plan_run(options);
-        options.mistral5_weights = Mistral5Weights::Mixed8;
+        options.dense_weights = DenseWeights::Mixed8;
         const auto mixed = plan_run(options);
         options.kv_cache = KvCacheStorage::Fp8E4M3Row256;
         options.max_context = 67;
-        options.mistral5_weights = Mistral5Weights::Dense8;
+        options.dense_weights = DenseWeights::Dense8;
         options.prefill_chunk = 32;
         const auto paged = plan_run(options);
         options.lossless = true;
@@ -264,17 +264,17 @@ int main(int argc, char** argv) {
             catch (const std::invalid_argument&) { return; }
             throw std::runtime_error("incompatible lossless options accepted");
         };
-        options.mistral5_weights = Mistral5Weights::Automatic;
+        options.dense_weights = DenseWeights::Automatic;
         reject(options); // FP8 KV
         options.kv_cache = KvCacheStorage::BFloat16;
-        options.mistral5_weights = Mistral5Weights::Dense8;
+        options.dense_weights = DenseWeights::Dense8;
         reject(options);
-        options.mistral5_weights = Mistral5Weights::Mixed8;
+        options.dense_weights = DenseWeights::Mixed8;
         reject(options);
-        options.mistral5_weights = Mistral5Weights::Automatic;
+        options.dense_weights = DenseWeights::Automatic;
         options.prefill_chunk = 5;
         const auto lossless = plan_run(options);
-        options.mistral5_weights = Mistral5Weights::Exact;
+        options.dense_weights = DenseWeights::Exact;
         options.prefill_chunk = 2;
         const auto lossless_split = plan_run(options);
         options.purpose = EnginePurpose::Generation;

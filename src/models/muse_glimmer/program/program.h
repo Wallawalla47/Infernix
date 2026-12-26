@@ -284,6 +284,10 @@ private:
     void prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t logit_rows, void* hidden = nullptr,
                      void* columns = nullptr, const TrunkProbe* probe = nullptr, ContextFill* later = nullptr);
     void fill_context(const ContextFill& fill);
+    // A prompt call's time, which has waited for the device: its images' encodes are vision time, the rest prompt time.
+    void count_prompt_time(Lane& l, const runtime::ExecutionTiming& timing);
+    // The GPU time of the image encodes since the last call of this; 0 for a text request.
+    [[nodiscard]] double take_encode_seconds(const Lane& l);
     void fill_contexts(std::span<const ContextFill> fills);
     bool filling_ = false; // a fill nothing has waited for: the next round's time holds it too
     // The round's rows in the drafter's batch, which holds only those that can verify drafts.

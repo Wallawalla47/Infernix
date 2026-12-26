@@ -510,6 +510,14 @@ infernix_add_real_case(infernix_qwen4_head_screen_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_head_screen_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 
+# --weights dense8: the bit-exact artifact's dense matrices as the Dense8 artifact stores them, word for word
+# (INFERNIX_QWEN4_ARTIFACT the Dense8 one, INFERNIX_QWEN4_BF16_ARTIFACT the bit-exact one, INFERNIX_QWEN4_FP8_ARTIFACT too when set).
+infernix_add_real_case(infernix_qwen4_dense8_weights_real_test
+  FAMILY qwen4
+  SOLO
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dense8_weights_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+
 infernix_add_real_case(infernix_qwen4_decide_real_test
   FAMILY qwen4
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decide_real.cpp"

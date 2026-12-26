@@ -149,6 +149,47 @@ void ReplyParser::open_call(std::string_view spelling, ReplyText& out) {
     phase_       = Phase::Name;
 }
 
+// The open call's step in `out`; its first one carries the name.
+ToolCallDelta& ReplyParser::call_step(ReplyText& out) const {
+    const auto index = static_cast<std::uint32_t>(calls_.size());
+    if (out.calls.empty() || out.calls.back().index != index) { out.calls.push_back(ToolCallDelta{.index = index}); }
+    return out.calls.back();
+}
+
+void ReplyParser::step_constrained_call(ReplyToken kind, std::string_view bytes, ReplyText& out) {
+    if (phase_ == Phase::Name) {
+        call_.text.append(bytes);
+        if (kind != ReplyToken::Args) {
+            call_.name.append(bytes);
+            return;
+        }
+        if (!rules_->names.contains(call_.name) && (!rules_->any_name || !returnable_tool_name(call_.name, rules_->name_max_length))) {
+            call_.whole = call_.separator = true;
+            phase_      = Phase::Args;
+            return;
+        }
+        call_.before.clear(); // white space before a published call is dropped
+        call_step(out).name = call_.name;
+        phase_              = Phase::Args;
+        return;
+    }
+    const std::string piece = call_.stream.feed(bytes);
+    if (piece.empty()) { return; }
+    call_.arguments.append(piece);
+    call_step(out).arguments.append(piece);
+}
+
+void ReplyParser::close_constrained_call(ReplyText& out) {
+    if (phase_ != Phase::Args || !call_.stream.complete()) {
+        cut_short_ = true;
+        call_      = Call{};
+        return;
+    }
+    call_step(out).complete = true;
+    Call call               = std::exchange(call_, Call{});
+    publish_call(std::move(call.name), std::move(call.arguments));
+}
+
 void ReplyParser::fall_back(Call call, ToolCallParseFallbackReason reason, ReplyText& out) {
     if (diagnostics_.fallback_reason == ToolCallParseFallbackReason::None) { diagnostics_.fallback_reason = reason; }
     content_hold_ = std::move(call.before) + content_hold_;
@@ -201,10 +242,14 @@ void ReplyParser::close_call(ReplyText& out) {
         }
     }
     if (recovered) { diagnostics_.tolerant_recovered = true; }
+    publish_call(name, std::move(arguments));
+}
+
+void ReplyParser::publish_call(std::string name, std::string arguments) {
     if (const auto needs = rules_->required.find(name); needs != rules_->required.end() && omits_required(arguments, needs->second)) {
         ++diagnostics_.required_arguments_missing; // published as it is
     }
-    calls_.push_back(GeneratedToolCall{.name = name, .arguments_json = std::move(arguments)});
+    calls_.push_back(GeneratedToolCall{.name = std::move(name), .arguments_json = std::move(arguments)});
     ++diagnostics_.structured_call_count;
 }
 
@@ -242,8 +287,16 @@ void ReplyParser::step(ReplyToken kind, std::string_view bytes, ReplyText& out) 
     case Phase::Name:
     case Phase::Args:
         if (kind == ReplyToken::ToolCalls) {
-            close_call(out);
+            if (streams()) {
+                close_constrained_call(out);
+            } else {
+                close_call(out);
+            }
             open_call(bytes, out);
+            return;
+        }
+        if (streams()) {
+            step_constrained_call(kind, bytes, out);
             return;
         }
         call_.text.append(bytes);
@@ -285,7 +338,10 @@ void ReplyParser::finish(ReplyText& out, bool turn_ended) {
         break;
     case Phase::Name:
     case Phase::Args:
-        if (turn_ended) {
+        if (streams()) {
+            if (turn_ended || call_.stream.complete()) { close_constrained_call(out); }
+            call_ = Call{}; // a cut call is neither a call nor text
+        } else if (turn_ended) {
             close_call(out);
         } else {
             fall_back(std::exchange(call_, Call{}), ToolCallParseFallbackReason::MalformedStructure, out);

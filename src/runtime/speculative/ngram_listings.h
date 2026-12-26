@@ -2,7 +2,8 @@
 
 // A file read through an agent's tool usually comes back with its lines numbered, and what the model then writes (an edit's
 // old and new text) copies the lines without the numbers: a copy from the prompt ends at every line. The listings without
-// their numbers are copy sources of their own, never part of the prompt.
+// their numbers are copy sources of their own, never part of the prompt. Where a call's arguments are JSON, the text of a
+// plain result (cat, grep, a diff) is spelled otherwise in them, a line break as `\n`: it is a source in that spelling.
 
 #include "infernix/types/basic.h"
 #include "infernix/types/prompt.h"
@@ -23,7 +24,8 @@ namespace infernix::runtime::speculative {
 
 // Called only for tool-result text. Recognize consecutive numbered runs, never
 // rewrite target messages. Preserve code indentation after exactly one separator.
-inline std::vector<std::string> ngram_numbered_sources(std::string_view text) {
+// `plain`, when given, receives the lines outside those runs, as they stand.
+inline std::vector<std::string> ngram_numbered_sources(std::string_view text, std::string* plain = nullptr) {
     struct Line {
         std::uint64_t number;
         std::string_view body;
@@ -46,21 +48,29 @@ inline std::vector<std::string> ngram_numbered_sources(std::string_view text) {
     };
     std::vector<std::string> sources;
     std::string run;
+    std::string_view lines; // the run's lines as they stand
     std::uint64_t previous = 0;
     std::string_view style;
     std::size_t count = 0;
     const auto flush  = [&] {
-        if (count >= 3) { sources.push_back(std::move(run)); }
+        if (count >= 3) {
+            sources.push_back(std::move(run));
+        } else if (count != 0 && plain != nullptr) {
+            plain->append(lines);
+        }
         run.clear();
+        lines = {};
         count = 0;
     };
     while (!text.empty()) {
         auto length        = text.find('\n');
         const bool newline = length != std::string_view::npos;
         if (!newline) { length = text.size(); }
-        const auto parsed = parse(text.substr(0, length));
+        const auto parsed           = parse(text.substr(0, length));
+        const std::string_view line = text.substr(0, length + (newline ? 1 : 0));
         if (!parsed) {
             flush();
+            if (plain != nullptr) { plain->append(line); }
         } else {
             if (count != 0 && (previous == std::numeric_limits<std::uint64_t>::max() ||
                                parsed->number != previous + 1 || parsed->style != style)) {
@@ -70,6 +80,7 @@ inline std::vector<std::string> ngram_numbered_sources(std::string_view text) {
             if (newline) { run.push_back('\n'); }
             previous = parsed->number;
             style    = parsed->style;
+            lines    = count == 0 ? line : std::string_view(lines.data(), lines.size() + line.size());
             ++count;
         }
         text.remove_prefix(length + (newline ? 1 : 0));
@@ -81,8 +92,8 @@ inline std::vector<std::string> ngram_numbered_sources(std::string_view text) {
 // How the model writes a tool call's text arguments, which the sources must spell alike.
 enum class ListingText : std::uint8_t { Raw, JsonString };
 
-// The numbered listings of a conversation's tool messages, tokenized by `encode(text, most)` (at most `most` tokens), at
-// most `most` tokens in all.
+// The copy sources of a conversation's tool messages: the numbered listings and, for JsonString, the rest of each result
+// where its spelling differs. Tokenized by `encode(text, most)` (at most `most` tokens), at most `most` tokens in all.
 template <class Encode>
 [[nodiscard]] std::vector<std::vector<TokenId>> tool_listings(std::span<const ChatMessage> messages, std::size_t most,
                                                               ListingText spelling, Encode&& encode) {
@@ -91,7 +102,14 @@ template <class Encode>
         if (message.role != ChatRole::Tool) { continue; }
         for (const MessagePart& part : message.parts) {
             if (part.kind != MessagePartKind::Text) { continue; }
-            for (std::string& text : ngram_numbered_sources(part.text)) {
+            std::string plain;
+            std::vector<std::string> sources = ngram_numbered_sources(part.text, spelling == ListingText::JsonString ? &plain : nullptr);
+            // A copy starts behind a match of some tokens: a listing's heading or a one-line answer is too short for one.
+            constexpr std::size_t kPlainSource = 64;
+            if (plain.size() >= kPlainSource && plain.find_first_of("\n\"\\\t") != std::string::npos) {
+                sources.insert(sources.begin(), std::move(plain));
+            }
+            for (std::string& text : sources) {
                 if (most == 0) { return out; }
                 if (spelling == ListingText::JsonString) {
                     // The string's inside; bytes that are not UTF-8 have no JSON spelling to copy.

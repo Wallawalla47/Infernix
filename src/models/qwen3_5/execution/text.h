@@ -17,12 +17,14 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/execution/offloaded_moe.h"
+#include "models/weights_ahead.h"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -584,6 +586,10 @@ private:
     Tensor* rewrite_checkpoint_hidden_output_ = nullptr;
     std::uint32_t mtp_proposal_extent_        = 0;
     std::span<const cudaEvent_t> layer_ready_;
+    // Decode and verification calls ask for the weights the next two layers read while the memory rests (weights_ahead);
+    // null: they do not.
+    WeightsAhead* ahead_ = nullptr;
+    void weights_ahead(const TextParameters& text, std::size_t layer);
     OffloadedExperts* offloaded_experts_ = nullptr;
     OffloadedCall offloaded_prefill_;
 

@@ -101,6 +101,10 @@ public:
         // arguments must be its schema's, which only its call block's grammar guarantees).
         std::vector<DeclaredTool> notation_tools;
         bool parallel_calls = true; // ToolChoice::parallel: false, a turn of more than one call keeps such a block text
+        // The turn's grammar writes its call blocks whole and well formed (a tool policy): a call is published while it is
+        // written, its name once its arguments begin, and can no longer become text. One that a limit or a cancellation
+        // cuts is left out of the turn's calls and its text.
+        bool constrained_calls = false;
     };
 
     OutputSession() noexcept;

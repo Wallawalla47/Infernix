@@ -1,6 +1,7 @@
 #pragma once
 
-// Load-time 8-bit weights (LOSSY, EngineOptions::q8_weights; Inkling 2's DSpark drafter): BF16 matrices converted to
+// Load-time 8-bit weights (LOSSY, EngineOptions::q8_weights; EngineOptions::dense_weights on Qwen4-35B-A3B; Inkling 2's
+// DSpark drafter): BF16 matrices converted to
 // Q8_G32_FP16 RowSplit or q8_tiles16 (include/infernix/ops/q8_g32.h) for a family whose Ops read that form. As for
 // bf16_packing.h: the artifact objects
 // marked transient at planning (artifact::Binder::mark_device_transient) are converted into one device block, each
@@ -30,8 +31,10 @@ struct Q8Weights {
 
 // The order an object's codes and scales take: RowSplit (row_split_k128_v1, every Op reading Q8), or q8_tiles16 (core/
 // weight.h QuantLayout::Q8Tiles16: the same values for an object only inkling2 projections_dmma reads, n a multiple
-// of 16).
-enum class Q8Order { Rows, Tiles16 };
+// of 16). ConverterRows: RowSplit in the converter's own rounding (ops::q8_g32_canonical_v1; Rows divides by the scale
+// where the converter multiplies by its reciprocal, so a few codes differ by one), the words an artifact converted with
+// these matrices in q8_g32_fp16 stores.
+enum class Q8Order { Rows, Tiles16, ConverterRows };
 
 struct Q8Object {
     artifact::ObjectHandle handle;

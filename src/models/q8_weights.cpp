@@ -54,6 +54,8 @@ Q8Weights quantize_q8_objects(const artifact::MaterializedArtifact& backing, con
         out.source_bytes += g.bytes;
     }
     out.storage = DeviceBuffer(total);
+    DeviceBuffer invalid(sizeof(std::uint32_t)); // the converter's rounding: a value that is not finite, a scale past FP16
+    invalid.fill();
     for (const auto& item : items) {
         const WeightGeometry& g = item.source->geometry;
         Weight source;
@@ -64,7 +66,12 @@ Q8Weights quantize_q8_objects(const artifact::MaterializedArtifact& backing, con
         source.n = source.shape[0] = source.padded_shape[0] = static_cast<std::int32_t>(g.shape[0]);
         source.k = source.shape[1] = source.padded_shape[1] = static_cast<std::int32_t>(g.shape[1]);
         auto* at = static_cast<std::byte*>(out.storage.p) + item.offset;
-        if (item.order == Q8Order::Tiles16) {
+        if (item.order == Q8Order::ConverterRows) {
+            ops::q8_g32_canonical_v1(static_cast<const std::uint16_t*>(source.qdata), source.n, source.k,
+                                     reinterpret_cast<std::int8_t*>(at),
+                                     reinterpret_cast<std::uint16_t*>(at + item.geometry.scale_offset),
+                                     static_cast<std::uint32_t*>(invalid.p), device.stream);
+        } else if (item.order == Q8Order::Tiles16) {
             (void)ops::quantize_bf16_q8_g32_tiles16(source, at, at + item.geometry.scale_offset, device.stream);
         } else {
             (void)ops::quantize_bf16_q8_g32(source, at, at + item.geometry.scale_offset, device.stream);
@@ -77,6 +84,9 @@ Q8Weights quantize_q8_objects(const artifact::MaterializedArtifact& backing, con
         out.parents.push_back(std::move(parent));
     }
     CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    std::uint32_t error = 0;
+    invalid.copy_to_host(&error, sizeof(error));
+    if (error != 0) { throw artifact::ArtifactError("8-bit weights: a matrix holds values that do not convert"); }
     out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return out;
 }

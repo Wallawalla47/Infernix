@@ -108,6 +108,7 @@ public:
             state.channels.feed(delta.channel, delta.text, call_text ? kNoStops : s.policy, emitted, committed_tokens,
                          call_text ? nullptr : best);
         }
+        for (ToolCallDelta& step : out.calls) { emitted.append(std::move(step)); }
         // The parser holds the text's trailing white space, but the model has written it: a stop string that ends in it ends
         // the text here, before a tool call or more white space can follow. Read on a copy: the hold is fed when it publishes.
         if (best != nullptr && !call_text && !s.policy.strings.empty()) {
@@ -144,6 +145,7 @@ public:
             for (const OutputDelta& delta : out.deltas) {
                 state.channels.feed(delta.channel, delta.text, s.policy, emitted, 0, stops ? &match : nullptr);
             }
+            for (ToolCallDelta& step : out.calls) { emitted.append(std::move(step)); }
         }
         state.terminal = true;
         if (match.found) {
@@ -220,6 +222,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     const auto complete = [&](std::uint32_t count, FinishReason reason,
                               runtime::ContinuationAction continuation = runtime::ContinuationAction::Decode) {
         m.grammar.accept(tokens.first(count));
+        if (state.parser.cut_short()) { throw std::logic_error("Mistral 5: the turn's grammar let a call end before its arguments"); }
         m.preview_finish_reason = reason;
         m.preview_ready         = true;
         return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = reason, .continuation = continuation};

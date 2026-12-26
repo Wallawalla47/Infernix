@@ -98,7 +98,7 @@ ModelKey model_key(models::Architecture architecture, const EngineOptions& optio
     };
     add_artifact(reader);
     if (architecture == models::Architecture::Mistral5) {
-        key.nano_weights = options.mistral5_weights;
+        key.nano_weights = options.dense_weights;
         key.nano_experts = options.mistral5_reference_experts;
         key.nano_logits = options.logits_dtype;
         key.nano_a8 = options.a8_activations;

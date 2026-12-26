@@ -149,8 +149,18 @@ void test_expert_cap() {
     d.expert_cap             = 32 * kGiB;
     const HostMemoryLedger capped = plan_host_memory(snapshot(need + kGiB, 200 * kGiB), d);
     require(capped.placement == ExpertPlacement::Tier && capped.expert_ram == 32 * kGiB && capped.capped &&
-                !capped.cap_too_large && capped.describe().find("capped by --expert-ram-mib") != std::string::npos,
+                !capped.cap_too_large && capped.describe().find("capped by --expert-ram-mib") != std::string::npos &&
+                capped.summary().find("read from the model files") != std::string::npos,
             "a 32 GiB cap on a full-mode machine gives the SSD tier with 32 GiB");
+    // The exclusive layout's own cap: nobody passed --expert-ram-mib, and no expert is read from the model files.
+    d.exclusive_cap = true;
+    const HostMemoryLedger shared = plan_host_memory(snapshot(need + kGiB, 200 * kGiB), d);
+    require(shared.expert_ram == 32 * kGiB && shared.summary().find("the experts VRAM does not hold") != std::string::npos &&
+                shared.summary().find("--expert-ram-mib") == std::string::npos &&
+                shared.summary().find("model files") == std::string::npos &&
+                shared.describe().find("--expert-ram-mib") == std::string::npos,
+            "the exclusive layout's share is named as such: " + shared.summary());
+    d.exclusive_cap = false;
     d.expert_cap = 100 * kGiB;
     const HostMemoryLedger above = plan_host_memory(snapshot(need + kGiB, 200 * kGiB), d);
     require(above.placement == ExpertPlacement::Full && !above.capped && !above.cap_too_large,

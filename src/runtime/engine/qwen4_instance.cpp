@@ -351,6 +351,9 @@ void validate(const EngineOptions& options, const std::string& label) {
             (options.expert_a4_activations && !options.reference) || options.a8_activations) {
             throw std::invalid_argument("the lossless route runs no fast path: disable fast paths");
         }
+        if (options.dense_weights == DenseWeights::Dense8) {
+            throw std::invalid_argument("the lossless route computes the artifact's own weights: leave --weights dense8 out");
+        }
         if (options.purpose == EnginePurpose::CausalScoring && options.prefill_chunk != 0 &&
             options.prefill_chunk < options.max_context) {
             throw std::invalid_argument("the lossless route scores each window in one call: --prefill-chunk must cover "
@@ -485,6 +488,15 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // Refusals and memory checks name the model the artifact holds; the options are checked before any weight is read.
     const std::string label = model_label(reader);
     validate(options, label);
+    if (options.dense_weights != DenseWeights::Automatic) {
+        if (label != "Qwen4-35B-A3B") {
+            throw std::invalid_argument("--weights " + std::string(option_rule("--weights")->why));
+        }
+        if (options.dense_weights == DenseWeights::Mixed8) {
+            throw std::invalid_argument("--weights mixed8 is Mistral 5's: " + label + " takes dense8 (its dense layers in 8 bits, a "
+                                        "Dense8 version of the artifact) or exact (as stored)");
+        }
+    }
     inspect.complete();
     // The stored formats a plan binds (TextConfig::dense_format and the experts', which config.json does not say): the
     // fast paths' configuration reads them, so the LM head's fit below waits for a first plan.
@@ -537,13 +549,18 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = resident_allowed && resident_expert_banks(options, plan, device);
     if (resident_experts) { plan = models::qwen4::plan_load(reader, qwen4_load(false, true)); }
-    // --ngram-draft-tokens auto, and --spec auto without that option: copies of up to kAutoCopies tokens. Resident experts only:
-    // on Dense8 (INT8 KV, RTX 5090, 2026-12-22) edits of a file the request holds decode 3 to 113 % faster than without copies
+    // --ngram-draft-tokens auto, and --spec auto without that option: copies of up to kAutoCopies tokens. Resident experts: on Dense8 (INT8 KV, RTX 5090, 2026-12-22) edits of a file the request holds decode 3 to 113 % faster than without copies
     // (28 to 35 % faster than with copies of seven) and other text as fast. Rounds of several requests copy no more than they
-    // draft. Offloaded experts pay a wrong copy's columns over the link, and no other drafter was measured: no copies there.
+    // draft. Qwen4-35B-A3B's FP8 experts in RAM (2026-12-26, either RAM layout): edits of files +71 %, reprinted listings +31 %, other text -0.6 to
+    // +6.6 %; not where some experts are read from the SSD (below, once the RAM plan is made). Other offloaded experts pay a wrong copy's
+    // columns over the link, and no other drafter was measured: no copies there.
+    bool copies_in_ram = false;
     if (options.speculative.ngram_draft_tokens_auto) {
-        const bool copies = resident_experts && options.purpose == EnginePurpose::Generation &&
+        copies_in_ram     = !resident_experts && options.purpose == EnginePurpose::Generation && plan.config().text.hidden_size == 2048 &&
+                            plan.config().text.expert_format == QType::FP8_E4M3FN_B128 && options.speculative.ngram_tree_nodes == 0 &&
                             options.speculative.backend == SpeculativeBackend::DFlash2;
+        const bool copies = copies_in_ram || (resident_experts && options.purpose == EnginePurpose::Generation &&
+                                              options.speculative.backend == SpeculativeBackend::DFlash2);
         if (!copies && options.speculative.ngram_tree_nodes != 0) {
             throw std::invalid_argument("--ngram-tree-nodes needs n-gram copies, and --ngram-draft-tokens auto takes none with this artifact and "
                                         "drafter: name their length (1 to 15)");
@@ -694,6 +711,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // (which a refusal below still reports).
     if (plan_only) {
         planned->architecture = plan.config().text.architecture_name;
+        planned->weights_converted_at_load = plan.dense8_conversion();
         plan_readings(*planned, device.props.name, vram->query(), host_memory_snapshot(), options);
         planned->vram.weights_bytes =
             plan.device_bytes() + plan.parent_q8_bytes() + plan.fitted_head_screen_bytes() + plan.dspine2_table_bytes();
@@ -990,9 +1008,24 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     snapshot.available_physical += pooled + shelf_lease.memory().host_bytes;
     snapshot.available_commit += pooled + shelf_lease.memory().host_bytes;
     bool exclusive = false;
-    if (!resident_experts && options.expert_ram_layout.value_or(ExpertRamLayout::Exclusive) == ExpertRamLayout::Exclusive &&
-        !options.expert_ram_bytes) {
-        const auto estimate = models::qwen4::Program::plan_device(program_options, plan.config(), plan.public_token_count());
+    // Decode that reads its misses where they lie (expert-fp8-decode) needs every expert in RAM: with the exclusive layout an
+    // expert may be on the SSD alone, so its calls keep a fetch channel and stage. Unless a layout is named, such a start takes the full one
+    // where the RAM plan holds it beside the n-gram table and the prefix cache's floor.
+    bool full_for_in_place = false;
+    if (program_options.fast_paths.expert_fp8_decode && !resident_experts && !options.expert_ram_layout && !options.expert_ram_bytes) {
+        auto whole = demand;
+        if (options.ngram_residency != NgramResidency::Volume) {
+            whole.pageable = models::qwen4::NgramVolume::resident_bytes(table) + frontend_cache_bytes(options);
+        }
+        const auto trial  = expert_offload::plan_host_memory(snapshot, whole);
+        full_for_in_place = trial.placement == expert_offload::ExpertPlacement::Full &&
+                            ledger_left_bytes(trial) >= (prefix_auto ? kMinAutoHostContextBytes : 0);
+    }
+    if (!resident_experts && !full_for_in_place &&
+        options.expert_ram_layout.value_or(ExpertRamLayout::Exclusive) == ExpertRamLayout::Exclusive && !options.expert_ram_bytes) {
+        auto exclusive_options                 = program_options; // the layout decides the staging slots
+        exclusive_options.expert_ram_exclusive = true;
+        const auto estimate = models::qwen4::Program::plan_device(exclusive_options, plan.config(), plan.public_token_count());
         expert_offload::VramDemand frames_demand;
         frames_demand.headroom    = options.vram_headroom_bytes;
         frames_demand.elastic     = elastic_frames;
@@ -1033,7 +1066,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         // pinned, leaving 217 experts SSD-only at the warm start).
         const std::uint64_t cap = bytes + bytes / 50;
         if (frames > reserve && cap + expert_offload::kLedgerGiB < demand.expert_banks) {
-            demand.expert_cap = cap;
+            demand.expert_cap    = cap;
+            demand.exclusive_cap = true;
             exclusive         = !expert_offload::plan_host_memory(snapshot, demand).cap_too_large;
             if (exclusive) {
                 // The warm start seeds the full layout's share of the frames (never the loan reserve): the free
@@ -1048,6 +1082,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                 program_options.expert_ram_exclusive = true;
             } else {
                 demand.expert_cap.reset(); // a machine too small for it: the ledger's own share (the SSD tier)
+                demand.exclusive_cap = false;
             }
         }
     }
@@ -1106,6 +1141,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
             prefix_bytes            = tier.bytes;
             if (!tier.keeps_cap) {
                 demand.expert_cap.reset();
+                demand.exclusive_cap                 = false;
                 exclusive                            = false;
                 program_options.expert_ram_exclusive = false;
                 program_options.expert_shadow_share  = 0.0;
@@ -1174,6 +1210,12 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         program_options.expert_unpinned_bytes = ram.expert_unpinned_bytes;
         program_options.later_pinned_bytes    = ram.later_pinned_bytes;
         program_options.expert_slot_pool      = slot_pool;
+        if (copies_in_ram && !program_options.expert_ram_exclusive) {
+            options.speculative.ngram_draft_tokens = program_options.ngram_draft_tokens = 0;
+            report(options, DiagnosticLevel::Info,
+                   "--ngram-draft-tokens auto: no copies after all, since some experts are read from the SSD; "
+                   "--ngram-draft-tokens N copies all the same");
+        }
     } else if (slot_pool && !plan_only) {
         // Every expert in the model's own pinned banks: the kept chunks go before the weights are read and pinned.
         slot_pool->release_idle();
@@ -1380,11 +1422,13 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     ops::KernelImagesLoad kernel_images(device.device);
     // The dense arena must land in device memory (WDDM can place it in system memory silently).
     SpillGuard guard(*vram);
+    std::optional<WeightConversionSummary> conversion = plan.dense8_conversion();
     if (reused) {
         report_weights_reused(options, "", model->device_weight_bytes());
     } else {
         guard.begin();
         model = models::qwen4::materialize_model(std::move(plan), device, &options.startup_observer);
+        if (conversion) { conversion->seconds = model->dense8().seconds; }
     }
     device.synchronize();
     report_kernel_images(options, kernel_images.finish());
@@ -1398,6 +1442,16 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         throw std::runtime_error(std::to_string(mib(spilled)) +
                                  " MiB of the dense weights were placed in shared system memory by the driver's "
                                  "sysmem fallback: free VRAM and start again (" + guard.readings(loaded) + ")");
+    }
+    if (options.dense_weights == DenseWeights::Dense8 && !conversion) {
+        report(options, DiagnosticLevel::Info, "--weights dense8 changes nothing: this artifact stores its dense layers in 8 bits already");
+    }
+    if (conversion) {
+        report(options, DiagnosticLevel::Info,
+               "--weights dense8: the dense layers run in 8 bits, a Dense8 version of this artifact: " +
+                   std::to_string(conversion->matrices) + " matrices, " + std::to_string(mib(conversion->bf16_bytes)) + " MiB -> " +
+                   std::to_string(mib(conversion->encoded_bytes)) + " MiB; faster and slightly less exact (--weights exact, the "
+                   "default, keeps them as stored)");
     }
     if (const auto& packed = model->packed(); packed.source_bytes != 0) {
         char line[384];
@@ -1711,6 +1765,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         const bool a4_prompts = instance->model->config().text.moe.a4_prompts;
         signature += a4_prompts                    ? ";prompt_experts=w4a4"
                      : routes.a8_experts_wide || routes.fp8_a8_experts_wide ? ";prompt_experts=a8"
+                     : routes.expert_fp8_2h1       ? ";prompt_experts=fp8pair2h1"
                      : routes.expert_fp8_pair      ? ";prompt_experts=fp8pair"
                      : routes.expert_a4_terms != 0 ? ";prompt_experts=a4r" + std::to_string(routes.expert_a4_terms) +
                                                          (routes.expert_a4_h_terms != routes.expert_a4_terms
@@ -1723,6 +1778,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         signature += ops::has_route(routes.prefill_routes, ops::LinearRoutes::Q8Int8)       ? ";prompt_dense=q8i8"
                      : ops::has_route(routes.prefill_routes, ops::LinearRoutes::Q8DualInt8) ? ";prompt_dense=q8dual"
                                                                                              : ";prompt_dense=exact";
+        if (!instance->model->dense8().parents.empty()) { signature += ";weights=dense8"; }
         // The grid this Program's resumes sit on: 1 with free cache resume, else the prefill chunk it fitted to its
         // expert cache at this launch (EngineOptions::prefill_chunk is only the request). A file saved under another
         // grid holds taps whose state came from calls of another width, which this launch's cold prefill would not
@@ -1756,6 +1812,10 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     }
     fill_load_stats(summary, stats, reused, start, instance->model->draft_storage_stats());
     summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul"};
+    if (conversion) {
+        summary.weight_formats.push_back("q8_g32_fp16");
+        summary.weights_converted_at_load = std::move(conversion);
+    }
     summary.prefix_cache         = std::move(restore);
     summary.fast_path_configuration = models::qwen4::describe(fast.configuration);
     for (const FastPath path : fast.paths) { summary.fast_paths.emplace_back(fast_path_name(path)); }

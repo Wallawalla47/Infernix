@@ -110,6 +110,9 @@ struct ForwardExperts {
     // TEMPORARY (INFERNIX_TMP_REPLAY_BENCH): device word the CPU waits add their nanoseconds to
     // (ops::MoeExpertSource::wait_ns). Null: not counted.
     unsigned long long* wait_ns = nullptr;
+    // Decode and verification calls of expert-fp8-decode leave their misses where they lie (ops::MoeExpertSource::misses_in_place). The Program
+    // decides it with the cache's own rule (ExpertLayout::decode_lands), which keeps frames free where they land.
+    bool misses_in_place = false;
     // Prefill chunks stage their next pass of misses on this stream while one pass computes.
     cudaStream_t overlap_stream = nullptr;
     std::array<cudaEvent_t, 5> overlap_events{};

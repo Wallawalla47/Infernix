@@ -332,6 +332,7 @@ public:
         source.scales = bank_.scales.empty() ? nullptr : dscales.p;
         source.shape = shape, source.activation = bank_.activation();
         source.narrow_a16 = route_of.narrow, source.wide_a16 = route_of.wide;
+        source.misses_in_place = bank_.family.kind == Kind::Fp8 && route_of.narrow == moe::NarrowA16::kBf16;
         source.a4_shared_input = bank_.family.kind == Kind::A4Shared;
         if (place == Place::Staged || place == Place::Mixed) { source.staging_base = staging.p, source.staging_slots = 8; }
         if (bank_.family.kind == Kind::Ggml) {
@@ -498,6 +499,7 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
     }
     if (family.kind == Kind::A16 && family.shape == moe::kQwen4_35BShape) { routes.push_back({"BF16 narrow", moe::NarrowA16::kBf16, moe::WideA16::kExact, false}); }
     if (family.kind == Kind::Fp8) { routes.push_back({"MXFP8 tiles", moe::NarrowA16::kExact, moe::WideA16::kA8, false}); }
+    if (family.kind == Kind::Fp8 && family.shape == moe::kQwen4_35BShape) { routes.push_back({"BF16 narrow", moe::NarrowA16::kBf16, moe::WideA16::kExact, false}); }
     if (family.kind == Kind::Ggml && !family.tiles) { routes.push_back({"8-bit activations", moe::NarrowA16::kExact, moe::WideA16::kA8, false, true}); }
     if (family.tiles) { routes = {{"BF16 prefill tiles", moe::NarrowA16::kExact, moe::WideA16::kGgmlBf16, false}}; }
     if (family.kind == Kind::Mxfp4 && !family.rounded) {
@@ -597,7 +599,8 @@ void test_family(const Family& family, const std::vector<int>& widths, unsigned 
                             split += call.was_split;
                             if (route.narrow == moe::NarrowA16::kBf16 && ranks.down > 0) {
                                 const Halves again = call.run(route, place, &device, lanes ? ops::LoraLaneMask{don.p, dslots.p, 1} : ops::LoraLaneMask{}, service.get(), captured, true);
-                                check(call.took_inside == (columns <= moe::kMaxColumns || call.was_split), at + ": the down pass takes its terms in calls of at most eight columns, or split into jobs of eight");
+                                check(call.took_inside == ((columns <= moe::kMaxColumns || call.was_split) && family.kind != Kind::Fp8),
+                                      at + ": the down pass takes its terms in calls of at most eight columns, or split into jobs of eight, a block-FP8 bank's never");
                                 check(again == got, at + ": the down pass's own terms differ from the separate step" + difference(again, got));
                                 inside += call.took_inside;
                             }

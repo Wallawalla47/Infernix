@@ -551,7 +551,7 @@ void launch_expert_pass_fp8(const MoeDispatch& dispatch, const MoeExpertSource& 
         if (entries == 0) { return; }
         const unsigned tile_bound = static_cast<unsigned>(jobs + (entries + kGgmlTileColumns - 1) / kGgmlTileColumns);
         if (moe::wide::fp8_a8_route(source.wide_a16)) {
-            launch_tiles_fp8_a8<G, kLora>(moe::wide::fp8_a8_terms(source.wide_a16), source.lora, dispatch, top_k, job_records, base, jobs,
+            launch_tiles_fp8_a8<G, kLora>(source.wide_a16, source.lora, dispatch, top_k, job_records, base, jobs,
                                    layout, outputs, tile_bound, stream);
             return;
         }

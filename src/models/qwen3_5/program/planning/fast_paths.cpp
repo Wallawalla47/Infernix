@@ -697,7 +697,9 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::Q8DualInt8Input: return options.fast_paths && q8_dual_int8_geometry(configuration);
     case FastPath::Bf16PromptMma:
     case FastPath::Mxfp4Bf16Prompt: return false; // Mistral 5 only
-    case FastPath::ExpertFp8Pair: return false;    // Qwen4-35B-A3B FP8's block-FP8 experts only
+    case FastPath::ExpertFp8Pair:
+    case FastPath::ExpertFp8Pair2H1:
+    case FastPath::ExpertFp8Decode: return false;  // Qwen4-35B-A3B FP8's block-FP8 experts only
     // It is --draft-tokens auto's policy, and runs only where speculation is adaptive
     // (adaptive-speculation selected), see ExecutionSchedule::adaptive_mtp. A fixed --draft-tokens N
     // drafts N.

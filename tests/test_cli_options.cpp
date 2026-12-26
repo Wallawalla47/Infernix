@@ -97,7 +97,7 @@ int run_tests() {
                           !parse({"infernix", "model.ninfer", "--prompt", "hello"}).q8_weights,
                       "--q8-weights did not parse (default off)");
     failures += check(parse({"infernix", "model.infernix", "--prompt", "hello", "--weights", "exact"}).weights ==
-                          infernix::Mistral5Weights::Exact &&
+                          infernix::DenseWeights::Exact &&
                           rejects([] { (void)parse({"infernix", "model.infernix", "--prompt", "hi", "--weights", "bad"}); }),
                       "Mistral 5 weight selection");
     const auto reference = parse({"infernix", "model.infernix", "--prompt", "a", "--reference-experts", "bf16",
@@ -109,13 +109,13 @@ int run_tests() {
                       parse({"infernix", "model.infernix", "--prompt", "a", "--kv-dtype", "fp8-blocked"})
                           .kv_cache == infernix::KvCacheStorage::Fp8Blocked &&
                       reference.reference_experts == infernix::Mistral5ReferenceExperts::Bf16 &&
-                      reference.weights == infernix::Mistral5Weights::Mixed8 &&
+                      reference.weights == infernix::DenseWeights::Mixed8 &&
                       rejects([] { (void)parse({"infernix", "model.infernix", "--prompt", "a",
                                                 "--reference-experts", "bad"}); }), "Mistral 5 reference options");
     failures += check(parse({"infernix", "model.infernix", "--prompt", "hello", "--lossless"}).weights ==
-                          infernix::Mistral5Weights::Automatic &&
+                          infernix::DenseWeights::Automatic &&
                       parse({"infernix", "model.infernix", "--prompt", "hello", "--weights", "dense8"}).weights ==
-                          infernix::Mistral5Weights::Dense8, "omitted versus explicit Mistral weights");
+                          infernix::DenseWeights::Dense8, "omitted versus explicit Mistral weights");
     const auto gated = parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "mtp",
                               "--draft-tokens", "3", "--spec-min-p", "0.7"});
     failures += check(gated.speculative.draft_min_p && *gated.speculative.draft_min_p == 0.7F,

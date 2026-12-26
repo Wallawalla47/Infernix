@@ -32,7 +32,7 @@ private:
 struct Policy {
     std::size_t max_bytes                  = 256ULL << 20;
     std::uint64_t max_decoded_pixels       = 64ULL * 1024ULL * 1024ULL;
-    std::uint64_t max_decoded_video_pixels = 128ULL * 1024ULL * 1024ULL;
+    std::uint64_t max_decoded_video_pixels = 128ULL * 1024ULL * 1024ULL; // of a video's kept frames, each at the smaller of its own size and its VideoFit's
     int max_video_source_frames            = 100'000;
     double max_video_duration_seconds      = 600.0;
     // decode_image: also return the alpha plane of an image that carries transparency (an alpha channel, or PNG
@@ -79,6 +79,14 @@ struct VideoInfo {
     std::vector<double> timestamps;
 };
 
+// The size a processor gives a video's sampled frames: from how many are kept and the first one's displayed size. With one,
+// each frame is resized as it is decoded, so a clip's length is bounded by the frames the caller keeps, not by their source
+// size. A clip that ends before its planned frames is read again when the smaller number changes the size.
+struct VideoFit {
+    std::function<ImageInfo(int frames, const ImageInfo& first)> size;
+    std::function<void(Image& frame, const ImageInfo& size)> resize; // the probe needs none
+};
+
 // Exact display geometry without RGB conversion; width and height are the displayed size: oriented by the stream's
 // display matrix (rotation and reflection) and stretched by its sample aspect ratio. Image probing decodes the first displayed frame
 // so codec crop and orientation match decode_image(). Video probing walks the selected frame
@@ -86,7 +94,7 @@ struct VideoInfo {
 // decode_video(), but it does not materialize RGB frames.
 ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& policy);
 VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
-                        double target_fps, int min_frames, int max_frames);
+                        double target_fps, int min_frames, int max_frames, const VideoFit* fit = nullptr);
 
 Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy);
 
@@ -102,8 +110,9 @@ inline constexpr std::size_t kRawRgbHeaderBytes = 16;
 // Whether this build's FFmpeg decodes animated WebP (FFmpeg 8: libavcodec 62+). Without it inspect_image and
 // decode_image refuse an animated WebP as InvalidInput with a message naming the version it needs.
 [[nodiscard]] bool animated_webp_supported() noexcept;
+// With a fit the frames have its size; width and height stay the first frame's own.
 Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
-                   int min_frames, int max_frames);
+                   int min_frames, int max_frames, const VideoFit* fit = nullptr);
 
 
 // A model-specific ordinal picker. The decoder still owns size, duration, timestamp,
@@ -113,7 +122,7 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
 // Exact ordinal routes do not accept truncation that loses one of the selected frames.
 using VideoFrameSelection = std::function<std::vector<int>(int total_frames, double nominal_fps)>;
 Video decode_selected_video(std::span<const std::uint8_t> bytes, const Policy& policy,
-                            const VideoFrameSelection& select, int max_frames);
+                            const VideoFrameSelection& select, int max_frames, const VideoFit* fit = nullptr);
 
 enum class LibraryLogSeverity {
     Error,

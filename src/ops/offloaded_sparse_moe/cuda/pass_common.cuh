@@ -191,12 +191,35 @@ __device__ __forceinline__ const std::uint8_t* host_record(const MoeExpertSource
     return moe_narrow_call_columns(source.ggml.gate_up_format, source.wide_a16);
 }
 
+// Whether a block-FP8 bank's call runs its jobs on BF16 tensor cores (NarrowA16::kBf16, narrow_b16_fp8.cuh), one arithmetic at every width
+// the route takes: every job of it, so no wide tiles. The misses that the CPU computes stay exact.
+inline constexpr int kFp8B16Columns = 16;
+inline bool fp8_b16_call(const MoeExpertSource& source, int columns) {
+    return source.narrow_a16 == moe::NarrowA16::kBf16 && source.activation == moe::ExpertActivation::kA16 &&
+           source.ggml.gate_up_format == QType::FP8_E4M3FN_B128 && source.wide_a16 == moe::WideA16::kExact &&
+           source.shape == moe::kQwen4_35BShape && source.shared_record == nullptr &&
+           moe::route_width(source, columns) <= kFp8B16Columns;
+}
+
+// Such a call whose passes read every record where it lies (MoeExpertSource::misses_in_place): a frame, or for a miss that the CPU leaves to
+// the GPU its host record, over the link. It stages nothing and forks nothing. A call with a fetch channel (an expert may be on the SSD
+// alone) or streamed records stages them.
+inline bool fp8_b16_in_place(const MoeExpertSource& source, int columns) {
+    return source.misses_in_place && fp8_b16_call(source, columns) && source.fetch.request == nullptr && source.prefetched == nullptr;
+}
+
+// Such a call whose jobs' lines (kScaledLineVectors a job, in the workspace's unused x rows) and cleared counts come from the kernel that
+// routes and plans it (route_dispatch_plan_kernel<.., true>): a line holds eight entries.
+inline bool fp8_b16_lined(const MoeExpertSource& source, int columns, int max_jobs) {
+    return fp8_b16_in_place(source, columns) && columns <= 8 && max_jobs <= kThreads;
+}
+
 // A call takes the fork route when it has a fork stream, fits one staging pass and is narrow (every job on the
 // narrow kernels, narrow_call_columns); moe_experts and moe_experts_cpu_wait decide it identically.
 inline bool forked(const MoeExpertSource& source, std::int32_t max_jobs, std::int32_t columns) {
     // The BF16 prompt route runs its own serial passes (moe_experts).
     return source.fork_stream != nullptr && source.staging_slots > 0 && source.wide_a16 != moe::WideA16::kBf16 &&
-           max_jobs <= std::min(source.staging_slots, 512) && moe::route_width(source, columns) <= narrow_call_columns(source);
+           !fp8_b16_in_place(source, columns) && max_jobs <= std::min(source.staging_slots, 512) && moe::route_width(source, columns) <= narrow_call_columns(source);
 }
 
 
@@ -569,6 +592,7 @@ constexpr int kFp8Tile = fp8b128::kTile;
 // rounds of Qwen4-35B-A3B FP8 at eight rows spent ~0.73 ms a round in them (plan, gate/up tiles, h encode and down
 // tiles at 2.6-4.8 us a launch; nsys node trace, RTX 5090, 2026-12-06).
 inline constexpr int kFp8NarrowCallColumns = 16;
+static_assert(kFp8B16Columns == kFp8NarrowCallColumns, "a block-FP8 call without wide tiles takes either narrow route whole");
 
 // Whether a block-FP8 bank's call plans the wide tiles for its jobs of more than kMaxColumns columns: past
 // kFp8NarrowCallColumns columns on the exact route, past kMaxColumns on the MXFP8 wide routes (WideA16::kA8,

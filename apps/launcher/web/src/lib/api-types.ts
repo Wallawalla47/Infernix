@@ -217,6 +217,9 @@ export interface ModelArtifact {
     unsupported: string[];
     /** The --spec values it takes. */
     spec_values: string[];
+    /** The --weights sets it takes, its default first: Mistral 5's, or as released and Dense8 on a Qwen4-35B-A3B artifact
+     * with 16-bit dense layers. */
+    weight_sets: string[];
     /** The Mistral sparse cache with four scales per key/value pair. */
     fp8_blocked: boolean;
     /** Whether it takes --max-context auto. */

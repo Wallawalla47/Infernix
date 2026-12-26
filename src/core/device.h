@@ -139,6 +139,7 @@ class CudaEventTimer {
 public:
     explicit CudaEventTimer(const DeviceContext& ctx);
     CudaEventTimer(const DeviceContext& ctx, cudaStream_t stream);
+    explicit CudaEventTimer(cudaStream_t stream); // the calling thread is bound to the stream's device
     ~CudaEventTimer();
 
     CudaEventTimer(const CudaEventTimer&)            = delete;

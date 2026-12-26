@@ -1,5 +1,6 @@
 // moe_front (offloaded_sparse_moe.h): a short call's way from its MoE input to its experts in one grid, for a bank whose experts all
-// lie in VRAM (Qwen4-35B-A3B). Included by moe_layer.cu after latent_front.cuh, which hands values between blocks the same way.
+// lie in VRAM (Qwen4-35B-A3B), or one whose BF16 passes read their records in place beside a CPU service (fp8_b16_lined; Served below:
+// the planning block then also makes the CPU plan, from its own copies, and no block encodes x). Included by moe_layer.cu after latent_front.cuh, which hands values between blocks the same way.
 //
 // As kernels of their own the router's projection, the route with its dispatch and the launch behind them put 6.4 to 8.1 us between
 // the MoE's input and the first expert's weights, in each of the 40 layers of a drafted round (RTX 5090, node timeline of
@@ -44,6 +45,8 @@ struct MoeFrontArgs {
     std::uint8_t* x_rows;      // [columns][A16Planes::kXRowBytes]
     std::int32_t* x_emax;      // [columns]
     int columns, max_jobs;
+    std::int32_t* cpu_flags;   // Served: [max_jobs]
+    CpuCall* call;             // Served
 };
 
 // The sums of a warp's row over its columns, each the tree 16, 8, 4, 2, 1 of its lanes' parts, by one fold: at each of the first levels a
@@ -128,16 +131,58 @@ struct MoeFrontShared {
     std::int32_t failed;
 };
 
-template <int Columns>
-__device__ __forceinline__ void moe_front_planner(const MoeFrontArgs& a, MoeFrontShared<Columns>& sm) {
+// What the CPU plan reads of the call, in the planning block.
+struct MoeFrontServed {
+    std::int32_t first[kMoeFrontExperts], count[kMoeFrontExperts], jobs[kMoeFrontEntries], job_count;
+    std::uint8_t framed[kMoeFrontExperts];
+    CpuPlanShared<true> plan;
+    alignas(16) uint4 x[moe::kMaxColumns * kMoeFrontHidden / 8];
+};
+struct MoeFrontTables {
+    static constexpr bool kGuess = false;
+    __device__ __forceinline__ bool guessed(int) const { return false; }
+    const MoeFrontServed& served;
+    const std::int32_t* entries;
+    const MoeExpertSource& source;
+    std::uint32_t last; // the last request's sequence
+    __device__ __forceinline__ offloaded_moe::MissCostParams costs() const { return *source.plan_cost_params; }
+    // Every column at its own index.
+    __device__ __forceinline__ void send_columns(const MoeCpuChannel& channel, std::uint32_t sequence, int columns) const {
+        uint4* const to = message_x(channel, sequence, kMoeFrontHidden);
+        for (int i = static_cast<int>(threadIdx.x); i < columns * (kMoeFrontHidden / 8); i += kThreads) { send_x(to + i, served.x[i]); }
+    }
+    __device__ __forceinline__ int job_count() const { return served.job_count; }
+    __device__ __forceinline__ int job(int j) const { return served.jobs[j]; }
+    __device__ __forceinline__ int offset(int expert) const { return served.first[expert]; }
+    __device__ __forceinline__ int count(int expert) const { return served.count[expert]; }
+    __device__ __forceinline__ int entry(int i) const { return entries[i]; }
+    __device__ __forceinline__ int route_count(int expert) const { return count(expert); }
+    __device__ __forceinline__ bool resident(int expert) const { return served.framed[expert] != 0; }
+};
+
+// `served`: null (every expert in VRAM), or the CPU plan's tables, in a call of at most kJobLineColumns columns.
+template <int Columns, bool Served = false>
+__device__ __forceinline__ void moe_front_planner(const MoeFrontArgs& a, MoeFrontShared<Columns>& sm, MoeFrontServed* served = nullptr) {
+    static_assert(!Served || Columns <= kJobLineColumns, "an expert of a served call has one job");
     const int t = static_cast<int>(threadIdx.x), lane = t % 32, warp = t / 32;
     const int columns = a.columns, entries = kMoeFrontTop * columns;
     if (t == 0) { sm.failed = 0; }
     // Thread t's own expert t: neither its record nor its scales change while the engine generates.
     const std::uint8_t* record     = a.source.frame_base == nullptr ? host_record(a.source, t) : resident_record(a.source, t);
-    const moe::ExpertScales scales = a.source.scales[t];
+    [[maybe_unused]] const bool home = a.source.frame_base != nullptr && record != nullptr;
+    moe::ExpertScales scales{};
+    if constexpr (!Served) { scales = a.source.scales[t]; }
     if (record == nullptr) { record = host_record(a.source, t); }
     pdl::wait_for_dependencies();
+    [[maybe_unused]] std::uint32_t last = 0;
+    if constexpr (Served) { // x for the CPU, on its way while the logits are awaited
+        last = *a.source.cpu.sequence;
+        for (int i = t; i < columns * (kMoeFrontHidden / 8); i += kThreads) {
+            ggml::tile::cp_async16(served->x + i, reinterpret_cast<const uint4*>(a.x) + i, 16);
+        }
+        ggml::tile::cp_async_commit();
+        served->framed[t] = home ? 1 : 0;
+    }
     for (int j = t; j < a.max_jobs; j += kThreads) { a.job_counts[j] = 0U; }
     // The logits of expert t in every column, and the shared expert's in column t.
     std::uint32_t v[Columns] = {}, score = 0;
@@ -167,6 +212,9 @@ __device__ __forceinline__ void moe_front_planner(const MoeFrontArgs& a, MoeFron
     if (sm.failed != 0) { // the error word ends the round: no job
         for (int j = t; j < a.max_jobs; j += kThreads) { a.job_lines[kScaledLineVectors * j] = make_uint4(0U, 0U, 0U, 0U); }
         if (t == 0) { *a.dispatch.job_count = 0; }
+        if constexpr (Served) {
+            if (t == 0) { a.call->pending = 0, a.call->jobs = 0; }
+        }
         return;
     }
 #pragma unroll
@@ -222,24 +270,56 @@ __device__ __forceinline__ void moe_front_planner(const MoeFrontArgs& a, MoeFron
         jobs += sm.listed[w];
     }
     static_assert(Columns <= 2 * kJobLineColumns);
-    for (int part = 0; part * kJobLineColumns < count; ++part) {
-        const int from = first + part * kJobLineColumns, held = min(count - part * kJobLineColumns, kJobLineColumns);
-        a.dispatch.jobs[job + part] = t | part << 16;
-        std::uint64_t low = 0, high = 0;
-        std::int32_t entry[kJobLineColumns];
-#pragma unroll
-        for (int k = 0; k < kJobLineColumns; ++k) { entry[k] = k < held ? sm.entries[from + k] : 0; }
-#pragma unroll
-        for (int k = 0; k < kJobLineColumns; ++k) {
-            const std::uint64_t placed = static_cast<std::uint64_t>(entry[k]) << (16 * (k & 3));
-            if (k < 4) { low |= placed; } else { high |= placed; }
+    if constexpr (Served) {
+        served->first[t] = first, served->count[t] = count;
+        if (count > 0) {
+            served->jobs[job]    = t;
+            a.dispatch.jobs[job] = t;
         }
-        store_scaled_line(a.job_lines, job + part, record, t, from, held, low, high, scales);
+        if (t == 0) {
+            served->job_count     = jobs;
+            *a.dispatch.job_count = jobs;
+        }
+        ggml::tile::cp_async_wait<0>();
+        __syncthreads();
+        cpu_plan_body<true>(MoeFrontTables{*served, sm.entries, a.source, last}, a.dispatch.shared_first, a.source, static_cast<const bf16*>(nullptr), columns,
+                            kMoeFrontTop, a.max_jobs, a.cpu_flags, a.call, served->plan);
+        __syncthreads(); // the plan's flags
+        if (count > 0) {
+            // No flag is set where the plan chose no CPU job and skipped none.
+            const bool flagged = (served->plan.chosen != 0 || a.source.tail_skip_rank > 0) && a.cpu_flags[job] != 0;
+            if (!flagged && record == nullptr) { report_error(a.source, offloaded_moe::kErrorUnservedRecord); }
+            std::uint64_t low = 0, high = 0;
+#pragma unroll
+            for (int k = 0; k < kJobLineColumns; ++k) {
+                const std::uint64_t placed = static_cast<std::uint64_t>(k < count ? sm.entries[first + k] : 0) << (16 * (k & 3));
+                if (k < 4) { low |= placed; } else { high |= placed; }
+            }
+            store_scaled_line(a.job_lines, job, flagged ? nullptr : record, t, first, count, low, high, scales);
+        }
+        for (int j = t; j < a.max_jobs; j += kThreads) {
+            if (j >= jobs) { a.job_lines[kScaledLineVectors * j] = make_uint4(0U, 0U, 0U, 0U); }
+        }
+    } else {
+        for (int part = 0; part * kJobLineColumns < count; ++part) {
+            const int from = first + part * kJobLineColumns, held = min(count - part * kJobLineColumns, kJobLineColumns);
+            a.dispatch.jobs[job + part] = t | part << 16;
+            std::uint64_t low = 0, high = 0;
+            std::int32_t entry[kJobLineColumns];
+#pragma unroll
+            for (int k = 0; k < kJobLineColumns; ++k) { entry[k] = k < held ? sm.entries[from + k] : 0; }
+#pragma unroll
+            for (int k = 0; k < kJobLineColumns; ++k) {
+                const std::uint64_t placed = static_cast<std::uint64_t>(entry[k]) << (16 * (k & 3));
+                if (k < 4) { low |= placed; } else { high |= placed; }
+            }
+            store_scaled_line(a.job_lines, job + part, record, t, from, held, low, high, scales);
+        }
+        for (int j = t; j < a.max_jobs; j += kThreads) {
+            if (j >= jobs) { a.job_lines[kScaledLineVectors * j] = make_uint4(0U, 0U, 0U, 0U); }
+        }
+        if (t == 0) { *a.dispatch.job_count = jobs; }
     }
-    for (int j = t; j < a.max_jobs; j += kThreads) {
-        if (j >= jobs) { a.job_lines[kScaledLineVectors * j] = make_uint4(0U, 0U, 0U, 0U); }
-    }
-    if (t == 0) { *a.dispatch.job_count = jobs; }
 }
 
 // The experts' input of one column as moe_experts_prepare writes it, a thread eight elements: the row pairs' blocks (Rows) or the limb
@@ -288,22 +368,43 @@ __device__ __forceinline__ void moe_front_encoder(const MoeFrontArgs& a, int col
     }
 }
 
+template <int Columns>
+__device__ __forceinline__ void moe_front_row_block(const MoeFrontArgs& a, int block, uint4* staged) {
+    const int part = block % kMoeFrontRowCtas, from = block / kMoeFrontRowCtas * moe::kMaxColumns, live = min(a.columns - from, moe::kMaxColumns);
+    if (live > 4) {
+        moe_front_rows<8>(a, part, from, live, staged);
+    } else if (live > 2) {
+        moe_front_rows<4>(a, part, from, live, staged);
+    } else if (live > 1) {
+        moe_front_rows<2>(a, part, from, live, staged);
+    } else {
+        moe_front_rows<1>(a, part, from, live, staged);
+    }
+}
+
+// The served form: the row blocks, then the planning block.
+struct MoeFrontServedShared {
+    MoeFrontShared<moe::kMaxColumns> route;
+    MoeFrontServed served;
+};
+__global__ void __launch_bounds__(kThreads, 1) moe_front_served_kernel(MoeFrontArgs a) {
+    extern __shared__ __align__(16) unsigned char front_bytes[];
+    const int block = static_cast<int>(blockIdx.x);
+    if (block < kMoeFrontRowCtas) {
+        moe_front_row_block<moe::kMaxColumns>(a, block, reinterpret_cast<uint4*>(front_bytes));
+    } else {
+        static_assert(sizeof(MoeFrontServedShared) <= 48 * 1024, "the launch does not raise the kernel's shared-memory limit");
+        auto& sm = *reinterpret_cast<MoeFrontServedShared*>(front_bytes);
+        moe_front_planner<moe::kMaxColumns, true>(a, sm.route, &sm.served);
+    }
+}
+
 template <bool Rows, int Columns>
 __global__ void __launch_bounds__(kThreads, 1) moe_front_kernel(MoeFrontArgs a) {
     extern __shared__ __align__(16) unsigned char front_bytes[];
     const int block = static_cast<int>(blockIdx.x), role = block - Columns / moe::kMaxColumns * kMoeFrontRowCtas;
     if (role < 0) {
-        const int part = block % kMoeFrontRowCtas, from = block / kMoeFrontRowCtas * moe::kMaxColumns, live = min(a.columns - from, moe::kMaxColumns);
-        auto* staged = reinterpret_cast<uint4*>(front_bytes);
-        if (live > 4) {
-            moe_front_rows<8>(a, part, from, live, staged);
-        } else if (live > 2) {
-            moe_front_rows<4>(a, part, from, live, staged);
-        } else if (live > 1) {
-            moe_front_rows<2>(a, part, from, live, staged);
-        } else {
-            moe_front_rows<1>(a, part, from, live, staged);
-        }
+        moe_front_row_block<Columns>(a, block, reinterpret_cast<uint4*>(front_bytes));
     } else if (role == 0) {
         moe_front_planner(a, *reinterpret_cast<MoeFrontShared<Columns>*>(front_bytes));
     } else {

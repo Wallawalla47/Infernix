@@ -86,7 +86,7 @@ void check_engine(const char* file) {
     o.fast_paths = false;
     // Scoring and decoding give the same bits only where a matrix sums every width in one order: Q8 matrices (dense8,
     // mixed8) take other tiles for a prompt call than for a generated token, so this compares the exact set.
-    o.mistral5_weights = Mistral5Weights::Exact;
+    o.dense_weights = DenseWeights::Exact;
     std::vector<TokenId> ids{1};
     for (int i = 0; i < 17; ++i) { ids.push_back(2999 + 7321 * i); }
     auto original = score(o, ids);

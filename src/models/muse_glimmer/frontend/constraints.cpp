@@ -337,7 +337,7 @@ private:
         }
         if (policy.open) {
             // Any other name but the channels'. A grammar cannot hold the invocation to the recipient's name: a call that
-            // gives another is published as text.
+            // gives another is published as text (OutputSession).
             std::vector<std::string> taken{"self", "commentary", "user"};
             for (const DeclaredTool& tool : policy.tools) { taken.push_back(tool.name); }
             const std::int32_t name  = text::open_tool_name(b_, std::move(taken));

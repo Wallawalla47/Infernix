@@ -36,12 +36,15 @@ public:
     [[nodiscard]] std::uint64_t pinned_drafter_bytes() const;
     // Device bytes of the dense weights, and the tokenizer's public token count.
     [[nodiscard]] std::uint64_t device_bytes() const;
-    // The same bytes as the load allocates them, each apart: the artifact's device arena, the packed bf16_p12 block
-    // (an upper bound: its escapes depend on the weights) and the DFlash2 companion's arena (absent ones omitted).
+    // The same bytes as the load allocates them, each apart: the artifact's device arena, the matrices --weights dense8
+    // converts, the packed bf16_p12 block (an upper bound: its escapes depend on the weights) and the DFlash2 companion's
+    // arena (absent ones omitted).
     [[nodiscard]] std::vector<std::uint64_t> device_allocations() const;
     // Device bytes of the attention parents' 8-bit copies the load makes beside the weights (LoadOptions::
     // parent_q8 on an artifact with Q8 GDN projections: execution::Parameters' parent_q8), so a plan counts them.
     [[nodiscard]] std::uint64_t parent_q8_bytes() const;
+    // What --weights dense8 converts at load (LoadOptions::dense8), its time unset; none without the option or on a Dense8 artifact.
+    [[nodiscard]] std::optional<WeightConversionSummary> dense8_conversion() const;
     [[nodiscard]] std::uint32_t public_token_count() const;
     // Whether the LM head has its 2-bit screen: bound from the artifact (LoadOptions::lm_head_screen, screened_lm_head)
     // or fitted at load (fits_head_screen).

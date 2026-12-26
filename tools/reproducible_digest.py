@@ -21,11 +21,16 @@ both on each in turn. --models FILE compares several artifacts in one run, each 
 of {"label": str, "model": str, "args": [str, ...]}, args (optional) both processes' arguments for that artifact,
 one list item per argument. --a and --b are repeatable, one argument each (--a=--draft-model --a "E:/My Models/d.ninfer").
 
+A saved baseline: --record FILE runs process A alone and writes its digests, --against FILE runs process A alone, of a later
+build, and compares it with them. Only for --route lossless, whose bits no build may change, or to explain a difference on
+--reproducible. The file names what they were made from (the requests' digest, the arguments, the artifact's parts by size):
+against another set it is refused, not compared. An artifact or route it does not hold is a failure to run.
+
 Requests file: a JSON list of {"label": str, "body": {...}}, each body an OpenAI Chat Completions request (give
 sampled requests a "seed"); "stream" is forced off and "model" set to the server's own id (GET /v1/models). Exit
 status: 0 when every digest matches, 1 on a difference (in any run), else 2 on a failure to run.
 
-py -3.11 -I tools/reproducible_digest.py --serve <infernix-serve> (--model <artifact> | --models <file.json>)
+py -3.11 -I tools/reproducible_digest.py --serve <infernix-serve> [--record FILE | --against FILE] (--model <artifact> | --models <file.json>)
     --requests <file.json> --out <dir> [--a=ARG ...] [--b=ARG ...] [--b-serve <infernix-serve>]
     [--route reproducible|lossless|both] [--b-warmup <file.json>] [--b-concurrent] [--expert-state FILE] [--b-cold]
     [--port 18431] [--timeout 1800]
@@ -315,6 +320,22 @@ def run_process(tag: str, args: argparse.Namespace, out: Path, model: str, route
     return log
 
 
+def baseline_key(entry: dict, route: str, extra: Sequence[str]) -> dict:
+    """What a saved run's digests depend on besides the requests and the build. Paths are left out: an artifact may move."""
+    with Artifact(entry["model"]) as artifact:
+        content = [[file.payload_bytes for file in artifact.directory.files], len(artifact.directory.objects)]
+    return {"route": route, "artifact": content, "args": [Path(token).name if Path(token).exists() else token for token in extra]}
+
+
+def read_baseline(path: Path, requests: str) -> dict:
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(saved, dict) or saved.get("kind") != "infernix_digest_baseline" or not isinstance(saved.get("runs"), dict):
+        raise ValueError(f"{path}: not a baseline of this tool (--record)")
+    if saved.get("requests_sha256") != requests:
+        raise ValueError(f"{path}: recorded with another requests file")
+    return saved
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--serve", required=True, help="the infernix-serve executable")
@@ -337,12 +358,18 @@ def main() -> int:
     ap.add_argument("--b-concurrent", action="store_true", help="B sends the compared requests at once")
     ap.add_argument("--expert-state", help="a state file each process starts from (a copy); default off")
     ap.add_argument("--b-cold", action="store_true", help="process B starts without the expert state")
+    saved = ap.add_mutually_exclusive_group()
+    saved.add_argument("--record", type=Path, metavar="FILE", help="run process A alone and save its digests")
+    saved.add_argument("--against", type=Path, metavar="FILE", help="run process A alone and compare it with saved digests")
     ap.add_argument("--port", type=int, default=18431,
                     help="the first of two ports, this and the next (never 8080 or 8081, the servers' own)")
     ap.add_argument("--timeout", type=float, default=1800.0, help="seconds for start-up and each request")
     args = ap.parse_args()
     if {args.port, args.port + 1} & {8080, 8081}:
         ap.error("--port must leave 8080 and 8081 alone (the tool uses --port and --port + 1)")
+    alone = args.record or args.against
+    if alone and (args.b or args.b_serve or args.b_warmup or args.b_concurrent or args.b_cold):
+        ap.error("--record and --against run process A alone: no --b option applies")
     if args.b_require_warm_prefix and not args.b_warmup:
         ap.error("--b-require-warm-prefix needs --b-warmup (the requests that warm B's prefix cache)")
     try:
@@ -357,11 +384,16 @@ def main() -> int:
         for entry in models:
             for extra in (args.a, args.b, entry.get("args", [])):
                 check_owned_options(extra)
+        sent = hashlib.sha256(args.requests.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        baseline = read_baseline(args.against, sent) if args.against else {}
+        if args.record and args.record.exists():
+            raise ValueError(f"{args.record}: exists already (a baseline is not written over)")
     except (OSError, ValueError) as error:
         print(f"reproducible_digest: {error}", file=sys.stderr)
         return 2
     routes = ("reproducible", "lossless") if args.route == "both" else (args.route,)
     differed, failed = [], []
+    recorded: dict[str, dict] = {}
     for entry in models:
         for route in routes:
             title = " ".join(part for part in (entry["label"], route) if part)
@@ -370,8 +402,27 @@ def main() -> int:
             both = entry.get("args", [])
             try:
                 out.mkdir(parents=True, exist_ok=True)
+                if alone:
+                    key = baseline_key(entry, route, [*both, *args.a])
+                    kept = baseline.get("runs", {}).get(title)
+                    if args.against and (kept is None or kept["key"] != key):
+                        raise ValueError("the baseline holds no such run" if kept is None else
+                                         f"the baseline is of {kept['key']}, this run of {key}")
                 log_a = run_process("a", args, out, entry["model"], route, args.serve, [*both, *args.a], args.port,
                                     [], requests, False, False)
+                if alone:
+                    now = digests_from_log(log_a, labels)
+                    recorded[title] = {"key": key, "digests": {label: list(now[label]) for label in labels}}
+                    if args.against:
+                        before = {label: tuple(kept["digests"][label]) for label in labels}
+                        changed = compare(before, now, labels)
+                        differed += [title] if changed else []
+                        for label in labels:
+                            print(f"{title}  {label:24s} {before[label][1]:5d} / {now[label][1]:5d} tokens  {before[label][0][:16]}  "
+                                  f"{now[label][0][:16]}  {'DIFFERENT' if label in changed else 'same'}")
+                    print(f"{title}: {len(labels) - len(changed)} of {len(labels)} requests as saved" if args.against else
+                          f"{title}: {len(labels)} digests")
+                    continue
                 log_b = run_process("b", args, out, entry["model"], route, args.b_serve or args.serve,
                                     [*both, *args.b], args.port + 1, warmup, requests, args.b_concurrent, args.b_cold)
                 a = digests_from_log(log_a, labels)
@@ -405,6 +456,10 @@ def main() -> int:
                       "(request_start to request_done in its log): --b-concurrent was not exercised",
                       file=sys.stderr)
                 failed.append(title or "run")
+    if args.record and not failed:
+        args.record.write_text(json.dumps({"kind": "infernix_digest_baseline", "requests_sha256": sent, "runs": recorded}, indent=1) + "\n",
+                               encoding="utf-8")
+        print(f"saved {args.record}")
     runs = len(models) * len(routes)
     if runs > 1:
         print(f"{runs - len(differed) - len(failed)} of {runs} runs the same; different: {', '.join(differed) or '-'}; "
