@@ -17,6 +17,7 @@
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/execution/workspace.h"
 #include "core/device.h"
+#include "core/gpu_steps.h"
 #include "core/vmm_arena.h"
 #include "infernix/ops/loop.h"
 #include "infernix/ops/argmax.h"
@@ -1808,9 +1809,10 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             impl->execution_schedule.column_invariant_decode ? kGraphExecutableAllowanceColumnInvariant
                                                              : kGraphExecutableAllowance;
         const std::size_t per_executable = static_cast<std::size_t>(
-            layers_share * forward.visits / std::max<std::uint64_t>(forward.layers, 1U) +
-            lora_per_site * forward.lora_sites + (forward.loop_steps != 0 ? kGraphLoopExecutableAllowance : 0U) +
-            kGraphCutLaneAllowance * forward.cut_lanes);
+            (layers_share * forward.visits / std::max<std::uint64_t>(forward.layers, 1U) +
+             lora_per_site * forward.lora_sites + (forward.loop_steps != 0 ? kGraphLoopExecutableAllowance : 0U) +
+             kGraphCutLaneAllowance * forward.cut_lanes) *
+            gpu_steps::graph_memory_share());
         impl->graph_allowance_bytes = checked_add(
             kGraphDriverAllowance, checked_mul(per_executable, executables, "CUDA Graph executable allowance"),
             "CUDA Graph allowance");

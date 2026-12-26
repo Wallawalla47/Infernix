@@ -1,6 +1,7 @@
 #include "infernix/engine.h"
 
 #include "core/device.h"
+#include "core/gpu_steps.h"
 #include "core/host_memory.h"
 #include "core/nvtx.h"
 #include "core/io_priority.h"
@@ -642,6 +643,7 @@ void check_preparation_control(const PreparationControl& control) {
 
 // Process settings every start applies first.
 void prepare_process(const EngineOptions& options) {
+    if (options.gpu_step_trace) { gpu_steps::enable(); } // before the device is opened
     // Before any host thread starts: a throttled process runs every one of them slower.
     if (const auto refused = exempt_process_from_power_throttling()) {
         runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
@@ -716,6 +718,7 @@ std::string Engine::artifact_architecture(const std::filesystem::path& artifact)
 }
 
 EnginePlan Engine::plan(EngineOptions engine_options) {
+    if (engine_options.gpu_step_trace) { gpu_steps::enable(); } // its counts and the graphs' room, as a start takes them
     // Destroyed last, after the plan's device context: the caller's device is its own again, whether the plan
     // succeeds or throws.
     const CallerDevice caller;

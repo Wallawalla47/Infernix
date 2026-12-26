@@ -1,5 +1,7 @@
 #include "runtime/expert_offload/memory_plan.h"
 
+#include "core/gpu_steps.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -158,6 +160,8 @@ std::uint64_t display_headroom(DisplayState display, bool elastic, std::optional
     if (display == DisplayState::Headless) { return 256 * kLedgerMiB; }
     return (elastic ? 512 : 1024) * kLedgerMiB;
 }
+
+std::uint64_t graph_executable_bytes(std::uint32_t traced) noexcept { return 4 * kLedgerMiB * gpu_steps::graph_memory_share(traced); }
 
 std::uint64_t internal_reserve(std::uint32_t graphs, std::uint64_t graph_bytes, bool elastic) {
     // An elastic pool reserves 128 MiB (candidates §22 VM-04, adopted 2026-10-27): the rule a fixed pool keeps,

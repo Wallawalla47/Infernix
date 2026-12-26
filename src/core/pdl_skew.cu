@@ -4,9 +4,9 @@
 #include "core/pdl_skew.h"
 
 #include "core/device.h"
+#include "core/graph_node_name.h"
 #include "core/pdl.cuh"
 
-#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -53,35 +53,6 @@ __global__ void skew_delay_kernel(unsigned long long nanoseconds) {
         if (now - start >= nanoseconds) { break; }
         __nanosleep(500);
     }
-}
-
-cudaGraphNodeType node_type(cudaGraphNode_t node) {
-    cudaGraphNodeType type{};
-    CUDA_CHECK(cudaGraphNodeGetType(node, &type));
-    return type;
-}
-
-// A kernel node's symbol, or empty (a node of another type, or a name the driver cannot give).
-std::string kernel_name(cudaGraphNode_t node) {
-    if (node_type(node) != cudaGraphNodeTypeKernel) { return {}; } // params.kernel is valid for kernel nodes only
-    cudaGraphNodeParams params{};
-    CUDA_CHECK(cudaGraphNodeGetParams(node, &params));
-    const cudaKernelNodeParamsV2& kernel = params.kernel;
-    const char* symbol = nullptr;
-    bool named         = false;
-    switch (kernel.functionType) {
-    case cudaKernelFunctionTypeKernel:
-        named = cuKernelGetName(&symbol, reinterpret_cast<CUkernel>(kernel.kern)) == CUDA_SUCCESS;
-        break;
-    case cudaKernelFunctionTypeFunction:
-        named = cuFuncGetName(&symbol, reinterpret_cast<CUfunction>(kernel.cuFunc)) == CUDA_SUCCESS;
-        break;
-    default: // a device entry (a __global__ function pointer), or unspecified
-        named = cudaFuncGetName(&symbol, kernel.func) == cudaSuccess;
-        if (!named) { (void)cudaGetLastError(); }
-        break;
-    }
-    return named && symbol != nullptr ? std::string(symbol) : std::string();
 }
 
 } // namespace
@@ -132,7 +103,7 @@ void skew_graph(cudaGraph_t graph, bool conditional_bodies_listed) {
     std::vector<cudaGraphNode_t> nodes(node_count);
     CUDA_CHECK(cudaGraphGetNodes(graph, nodes.data(), &node_count));
     for (cudaGraphNode_t node : nodes) {
-        const cudaGraphNodeType type = node_type(node);
+        const cudaGraphNodeType type = graph_node_type(node);
         if (type == cudaGraphNodeTypeGraph || (type == cudaGraphNodeTypeConditional && !conditional_bodies_listed)) {
             throw std::logic_error("PDL skew: a captured graph holds a child or conditional graph whose kernels the "
                                    "skew does not reach");
@@ -169,7 +140,7 @@ void skew_graph(cudaGraph_t graph, bool conditional_bodies_listed) {
     if (delay > 0) {
         for (cudaGraphNode_t producer : producers) {
             bool waits             = false;
-            const std::string name = kernel_name(producer);
+            const std::string name = graph_kernel_symbol(producer);
             {
                 const std::lock_guard lock(registry_mutex());
                 waits = !name.empty() && waiters().contains(name);

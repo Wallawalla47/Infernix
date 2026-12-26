@@ -10,6 +10,7 @@
 // loan, a sixteenth of the frames and the KV growth, the seeds never take the frames they cover, and RAM holds
 // every other expert.
 
+#include "core/gpu_steps.h"
 #include "runtime/engine/expert_memory.h"
 #include "runtime/expert_offload/memory_plan.h"
 #include "runtime/expert_offload/ram_monitor.h"
@@ -358,6 +359,14 @@ VramDemand demand(std::uint64_t fixed, std::uint32_t graphs) {
     return d;
 }
 
+// Last: the trace stays on for the process.
+void test_step_trace_reserve() {
+    const std::uint64_t without = internal_reserve(40, VramDemand{}.graph_bytes, false);
+    gpu_steps::enable();
+    require(internal_reserve(40, VramDemand{}.graph_bytes, false) > without,
+            "--gpu-step-trace: a fixed pool keeps room for the graphs' notes");
+}
+
 void test_display_headroom() {
     require(display_headroom(DisplayState::Headless, false, std::nullopt) == 256 * kMiB, "headless: 256 MiB");
     require(display_headroom(DisplayState::Attached, false, std::nullopt) == 1024 * kMiB,
@@ -372,11 +381,11 @@ void test_display_headroom() {
 }
 
 void test_internal_reserve() {
-    require(internal_reserve(1, kGraphExecutableBytes, false) == 256 * kMiB, "a fixed pool, few graphs: the 256 MiB floor");
-    require(internal_reserve(40, kGraphExecutableBytes, false) == 128 * kMiB + 160 * kMiB,
+    require(internal_reserve(1, graph_executable_bytes(), false) == 256 * kMiB, "a fixed pool, few graphs: the 256 MiB floor");
+    require(internal_reserve(40, graph_executable_bytes(), false) == 128 * kMiB + 160 * kMiB,
             "a fixed pool reserves for every graph");
-    require(internal_reserve(1, kGraphExecutableBytes, true) == 128 * kMiB &&
-                internal_reserve(320, kGraphExecutableBytes, true) == 128 * kMiB,
+    require(internal_reserve(1, graph_executable_bytes(), true) == 128 * kMiB &&
+                internal_reserve(320, graph_executable_bytes(), true) == 128 * kMiB,
             "an elastic pool reserves 128 MiB at any graph count (its shrinks absorb the executables)");
 }
 
@@ -1361,6 +1370,7 @@ int main() {
         test_control_law_sizing_and_spill();
         test_growth_room();
         test_exclusive_tier();
+        test_step_trace_reserve();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

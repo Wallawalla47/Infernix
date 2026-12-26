@@ -280,6 +280,10 @@ struct EngineOptions {
     // free VRAM count it). That memory may be moved to system memory when another program needs
     // VRAM: an expert cache shrinks then, a KV pool stays (slower until the VRAM frees).
     bool vram_past_budget = false;
+    // Diagnosis (--gpu-step-trace): the GPU notes every finished step in host memory, and a warning names the steps that
+    // stand still once nothing has finished for a second. It costs a little speed and some VRAM and leaves the model's
+    // kernels as they are. For the whole process, from the first Engine or plan that asks for it.
+    bool gpu_step_trace = false;
     // Qwen3.8-Flash-Next and Mistral 5 Nano, approximate (--expert-tail-skip R, 1..9, 0 off).
     // Nano needs CPU assistance and limits skips to jobs of at most eight entries. In decode and verification
     // rounds, a routed expert not resident in VRAM that every token of the round routes at top-10

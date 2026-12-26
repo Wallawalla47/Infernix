@@ -44,6 +44,9 @@ add_library(infernix_core STATIC
   weight_view.cpp
   decode_graph.cpp
   decode_graph_gate.cu
+  gpu_steps.cu
+  gpu_steps_report.cpp
+  graph_node_name.cpp
 )
 if(INFERNIX_PDL_SKEW)
   target_sources(infernix_core PRIVATE pdl_skew.cu)

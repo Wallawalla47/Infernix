@@ -733,6 +733,8 @@ private:
                                            const Tensor& xm, const Tensor& inject, Tensor& residual,
                                            std::int32_t route_columns, std::int32_t route_skipped, const CallChunks& chunks,
                                            TrimmedCall trimmed = {});
+    // --gpu-step-trace: `part` of visit `layer` is launched. For work outside a graph (core/gpu_steps.h mark).
+    void note_step(std::uint32_t layer, const char* part) const;
     // A lane's output injected into the residual streams: hyper_connection_inject, or with an --ablate cut on this
     // layer's lane (Parameters::ablate_cut) its cut inject. Without --ablate it is the plain inject, unchanged.
     // `batch`: the call whose columns `y` holds (all of them), for --dynamic-ablation's lane switch.
