@@ -1567,6 +1567,7 @@
   "_ZN8infernix3ops_GLOBAL__N__qsa_cu16attention_kernelILNS_14KvCacheStorageE3ELi8ELb1ELi1ELi1ELi512EEEvPK13__nv_bfloat16iiNS_16PagedKVLayerViewENS0_13QsaPageSpacesEPKiiSA_SA_iiSA_SA_iifPfPS4_NS0_6detail11QsaVqWindowE": {"stack": 8, "local": 0, "stl": 1, "ldl": 1},
   "_ZN8infernix3ops_GLOBAL__N__qsa_cu16attention_kernelILNS_14KvCacheStorageE5ELi16ELb1ELi1ELi1ELi512EEEvPK13__nv_bfloat16iiNS_16PagedKVLayerViewENS0_13QsaPageSpacesEPKiiSA_SA_iiSA_SA_iifPfPS4_NS0_6detail11QsaVqWindowE": {"stack": 176, "local": 0, "stl": 47, "ldl": 60},
   "_ZN8infernix3ops_GLOBAL__N__qsa_cu16attention_kernelILNS_14KvCacheStorageE6ELi16ELb1ELi1ELi1ELi512EEEvPK13__nv_bfloat16iiNS_16PagedKVLayerViewENS0_13QsaPageSpacesEPKiiSA_SA_iiSA_SA_iifPfPS4_NS0_6detail11QsaVqWindowE": {"stack": 152, "local": 0, "stl": 38, "ldl": 59},
+  "_ZN8infernix3ops_GLOBAL__N__qsa_index_select_fp8_cu11score_tilesILb1EEEvNS1_6InputsEiPji": {"stack": 128, "local": 0, "stl": 50, "ldl": 63},
   "_ZN8infernix3ops_GLOBAL__N__qsa_index_select_fp8_cu12score_shardsILb1EEEvNS1_6InputsEiPNS1_6WinnerEPiS6_": {"stack": 128, "local": 0, "stl": 50, "ldl": 63},
   "_ZN8infernix3ops_GLOBAL__N__qsa_prepare_cu18qsa_prepare_kernelILNS_14KvCacheStorageE0ENS0_25KVCacheAppendFullGeometryILi2EEEEEvNS1_11PrepareArgsE": {"stack": 32, "local": 0, "stl": 20, "ldl": 15},
   "_ZN8infernix3ops_GLOBAL__N__qsa_prepare_cu18qsa_prepare_kernelILNS_14KvCacheStorageE0ENS0_25KVCacheAppendFullGeometryILi4EEEEEvNS1_11PrepareArgsE": {"stack": 32, "local": 0, "stl": 20, "ldl": 15},
