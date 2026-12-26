@@ -73,6 +73,9 @@ inline constexpr std::uint32_t kMaxTreeNodes = 32;
 inline constexpr std::uint64_t kGraphDriverBytes     = 16ULL << 20;
 inline constexpr std::uint64_t kGraphLaneBytes       = 10ULL << 20;
 inline constexpr std::uint64_t kGraphExecutableBytes = 2ULL << 20;
+// With --gpu-step-trace the lanes' and the executables' share of it is this many times as much: the 133 graphs of DSpark at
+// 4 lanes took 1,658 MiB (RTX 5090, 2026-12-26), 6.3 times their 264.
+inline constexpr std::uint32_t kGraphTracedShare = 7;
 // The widest prefill chunk: the forward's call capacity, bounded by the routed experts' dispatch.
 inline constexpr std::int32_t kMaxPrefillChunk = 8191;
 // The default chunk: the fastest measured (every chunk gives the same bits).

@@ -2,6 +2,7 @@
 #include "core/pinned_upload.h"
 
 #include "core/cuda_diagnostics.h"
+#include "core/gpu_steps.h"
 
 #include <algorithm>
 #include <atomic>
@@ -59,9 +60,22 @@ std::shared_ptr<const DiagnosticObserver>& cuda_diagnostic_observer() {
     return observer;
 }
 
-// Whether the installed observer shows the record (its callback, at a level it shows): the caller then writes no bare
-// stderr line of its own, so a stderr that stops taking output (a pipe nobody reads) cannot hold a fatal record's
-// abort; the observer's own route (serve's console queue, its log file) is never blocked by it (RX-1239).
+void destroy_stream(cudaStream_t& stream) noexcept {
+    if (stream != nullptr) {
+        report_cuda_cleanup_failure("cudaStreamDestroy", cudaStreamDestroy(stream));
+        stream = nullptr;
+    }
+}
+
+void destroy_event(cudaEvent_t& event) noexcept {
+    if (event != nullptr) {
+        report_cuda_cleanup_failure("cudaEventDestroy", cudaEventDestroy(event));
+        event = nullptr;
+    }
+}
+
+} // namespace
+
 bool publish_cuda_diagnostic(DiagnosticLevel level, const char* text) noexcept {
     std::shared_ptr<const DiagnosticObserver> observer;
     {
@@ -78,22 +92,6 @@ bool publish_cuda_diagnostic(DiagnosticLevel level, const char* text) noexcept {
     } catch (...) { return false; }
     return shown;
 }
-
-void destroy_stream(cudaStream_t& stream) noexcept {
-    if (stream != nullptr) {
-        report_cuda_cleanup_failure("cudaStreamDestroy", cudaStreamDestroy(stream));
-        stream = nullptr;
-    }
-}
-
-void destroy_event(cudaEvent_t& event) noexcept {
-    if (event != nullptr) {
-        report_cuda_cleanup_failure("cudaEventDestroy", cudaEventDestroy(event));
-        event = nullptr;
-    }
-}
-
-} // namespace
 
 DiagnosticObserver set_cuda_diagnostic_observer(DiagnosticObserver observer) {
     std::shared_ptr<const DiagnosticObserver> installed;
@@ -164,6 +162,13 @@ void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
         // Not sticky: the thread's last error is cleared so that the next launch check does not read it.
         (void)cudaGetLastError();
         throw_memory_exhausted(expr, file, line, false);
+    }
+    // --gpu-step-trace: the steps that stand still. Host memory, readable after the driver has reset the GPU.
+    for (const std::string& step : gpu_steps::unfinished()) {
+        const std::string record = "GPU step trace: " + step;
+        if (!publish_cuda_diagnostic(DiagnosticLevel::Error, record.c_str())) {
+            std::fprintf(stderr, "%s\n", record.c_str());
+        }
     }
     std::abort();
 }
@@ -240,6 +245,7 @@ DeviceContext::DeviceContext(int device_id) : device(device_id) {
     transfer_stream = load;
     try {
         prepare_upload_staging(); // while the device is idle (upload_pinned's staging ring)
+        gpu_steps::context_opened(); // likewise (--gpu-step-trace's counts)
     } catch (...) {
         // No destructor runs for a constructor that throws: the streams go back here (pinned memory pressure
         // makes the ring's allocation throw DeviceMemoryExhausted).
@@ -252,7 +258,10 @@ DeviceContext::DeviceContext(int device_id) : device(device_id) {
 }
 
 DeviceContext::~DeviceContext() {
-    if (stream != nullptr || transfer_stream != nullptr) { bind_to_current_thread_noexcept(); }
+    if (stream != nullptr || transfer_stream != nullptr) {
+        gpu_steps::context_closed();
+        bind_to_current_thread_noexcept();
+    }
     destroy_stream(transfer_stream);
     destroy_stream(stream);
 }
@@ -267,7 +276,10 @@ DeviceContext::DeviceContext(DeviceContext&& other) noexcept
 DeviceContext& DeviceContext::operator=(DeviceContext&& other) noexcept {
     if (this == &other) { return *this; }
 
-    if (stream != nullptr || transfer_stream != nullptr) { bind_to_current_thread_noexcept(); }
+    if (stream != nullptr || transfer_stream != nullptr) {
+        gpu_steps::context_closed();
+        bind_to_current_thread_noexcept();
+    }
     destroy_stream(transfer_stream);
     destroy_stream(stream);
 

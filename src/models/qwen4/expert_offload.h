@@ -38,7 +38,7 @@ using runtime::expert_offload::HostExpertTier;
 using runtime::expert_offload::HostMemoryDemand;
 using runtime::expert_offload::HostMemoryLedger;
 using runtime::expert_offload::internal_reserve;
-using runtime::expert_offload::kGraphExecutableBytes;
+using runtime::expert_offload::graph_executable_bytes;
 using runtime::expert_offload::kLedgerGiB;
 using runtime::expert_offload::kLedgerMiB;
 using runtime::expert_offload::internal_reserve;

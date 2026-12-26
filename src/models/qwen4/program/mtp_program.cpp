@@ -1,6 +1,7 @@
 // The MTP drafter (design 11.2): ProgramImpl's members declared in program_impl.h.
 
 #include "models/qwen4/program/program_impl.h"
+#include "core/gpu_steps.h"
 #include "core/pinned_upload.h"
 
 #include <array>
@@ -597,6 +598,7 @@ void ProgramImpl::sample(std::span<const std::uint32_t> lanes, std::span<const s
     }
     const PinnedResult sampled{host_sampled_.data(), sampled_.p, 4ULL * batch};
     store_pinned_group({&sampled, 1}, s);
+    if (gpu_steps::enabled()) { gpu_steps::mark(s, "the output head and the sampler"); }
     if (prompts) { // the device has all its work: a short prompt's last call may already be done, and then waited for its sampler
         for (const std::uint32_t lane : lanes) { build_proposer(lanes_[lane]); }
     }

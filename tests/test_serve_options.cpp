@@ -1153,6 +1153,9 @@ int main() {
                       "an empty --log-file path must be refused");
     failures += check(!parse_error({"infernix-serve", "model.ninfer", "--log-file"}).empty(),
                       "a missing --log-file value must be refused");
+    failures += check(!parse({"infernix-serve", "model.ninfer"}).gpu_step_trace &&
+                          parse({"infernix-serve", "model.ninfer", "--gpu-step-trace"}).gpu_step_trace,
+                      "--gpu-step-trace is off unless given");
     failures += check(serve_usage_text("infernix-serve").find("--log-file") != std::string::npos,
                       "serving help must list --log-file");
 

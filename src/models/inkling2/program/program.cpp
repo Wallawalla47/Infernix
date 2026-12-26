@@ -1,5 +1,7 @@
 #include "models/inkling2/program/program_impl.h"
 
+#include "core/gpu_steps.h"
+
 namespace infernix::models::inkling2 {
 
 std::optional<ops::inkling2::KvCodec> kv_codec(KvCacheStorage storage) {
@@ -180,7 +182,8 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
         if (tree_shadow_lanes(options) != 0 && lanes < 2) {
             executables += static_cast<std::uint64_t>(detail::kRowsGraphs);
         }
-        out.graphs = kGraphDriverBytes + lanes * kGraphLaneBytes + executables * kGraphExecutableBytes;
+        out.graphs = kGraphDriverBytes + (lanes * kGraphLaneBytes + executables * kGraphExecutableBytes) *
+                                             gpu_steps::graph_memory_share(kGraphTracedShare);
     }
     return out;
 }

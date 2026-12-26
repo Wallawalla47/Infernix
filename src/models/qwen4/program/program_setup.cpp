@@ -19,7 +19,7 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     std::uint64_t page_bytes = 0;
     for (const auto& plane : d.pool.planes) { page_bytes += plane.storage.region.bytes / d.pool.spec.page_group_count; }
     const std::uint64_t reserve =
-        internal_reserve(d.bytes.graph_bound, runtime::expert_offload::kGraphExecutableBytes, false);
+        internal_reserve(d.bytes.graph_bound, runtime::expert_offload::graph_executable_bytes(), false);
     const std::uint64_t spare = reserve - std::min(reserve, kTopUpKeptBytes);
     const auto extra = static_cast<std::uint32_t>(std::min<std::uint64_t>(
         (spare + page_bytes - 1) / std::max<std::uint64_t>(1, page_bytes), std::uint64_t{0x7FFF0000} / kPagedKVPageSize));

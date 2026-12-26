@@ -6,9 +6,15 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <stdexcept>
+#include <string>
 
 namespace infernix {
+
+namespace gpu_steps {
+class GraphTrace;
+}
 
 // Enqueues on `stream` a one-thread kernel that sets the CUDA Graph conditional `handle` to 0 when
 // `*value < threshold` and to 1 otherwise (NaN included), the float widened to binary64 as a host
@@ -132,6 +138,7 @@ public:
 private:
     friend class DecodeGraphExecutable;
     cudaGraph_t graph_ = nullptr;
+    std::shared_ptr<gpu_steps::GraphTrace> trace_; // --gpu-step-trace (core/gpu_steps.h); null while it is off
 };
 
 class DecodeGraphExecutable {
@@ -150,9 +157,12 @@ public:
     void launch(cudaStream_t stream);
     [[nodiscard]] bool ready() const noexcept;
     void reset() noexcept;
+    // What --gpu-step-trace calls this graph ("decode 1x1"); a number otherwise. Nothing while the trace is off.
+    void label_trace(const std::string& label);
 
 private:
     cudaGraphExec_t exec_ = nullptr;
+    std::shared_ptr<gpu_steps::GraphTrace> trace_; // the installed definition's
 };
 
 } // namespace infernix

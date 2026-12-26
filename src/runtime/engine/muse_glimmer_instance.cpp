@@ -1,6 +1,7 @@
 #include "runtime/engine/muse_glimmer_instance.h"
 
 #include "core/device.h"
+#include "core/gpu_steps.h"
 #include "core/host_memory.h"
 #include "core/startup.h"
 #include "models/lora_pair.h"
@@ -410,7 +411,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
         return drafted ? DFlash2Drafter::device_bytes(spec.context, spec.lanes, spec.chunk, call_widths(spec).back(), options.head_screens, spec.trees()) : 0;
     };
     const auto graph_bytes = [&](const ProgramSpec& spec) -> std::uint64_t {
-        return graphs ? kFirstGraphExtra + kGraphAllowance * graph_count(spec) : 0;
+        return graphs ? kFirstGraphExtra + kGraphAllowance * graph_count(spec) * gpu_steps::graph_memory_share() : 0;
     };
     // Everything beside the weights with the smallest pool.
     const auto floor_bytes = [&](const ProgramSpec& spec) -> std::uint64_t {

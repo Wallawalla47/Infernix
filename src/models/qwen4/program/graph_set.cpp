@@ -369,6 +369,7 @@ void ProgramImpl::prepare_graph(DecodeGraph& graph, const std::function<void()>&
     const std::size_t free_before = trace_ ? trace_free() : 0;
     capture();
     graph.executable.instantiate(graph.definition);
+    graph.executable.label_trace(graph_label(graph));
     if (graph_set_.capturing) {
         graph.executable.upload(s);
         ++graph_set_.captured;

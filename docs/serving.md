@@ -2762,6 +2762,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--log-colours on\|off` | colour the console statistics lines; never applies to file logs | `off` |
 | `--log-level trace\|debug\|info\|warning\|error\|critical\|off` | pretty stderr verbosity | `info` |
 | `--log-file PATH` | duplicate the console log records to a plain timestamped file (appended, each record written through as it is logged, so a crash leaves every earlier record in it, including records a console that stopped taking output dropped) beside, never instead of, the console; the file carries no logger-added colour or cursor control, and records that colour their own message under `--log-colours` (the serve panels) keep those escapes; a file that cannot be opened leaves the console logging, with a warning. `PATH` may not be the model artifact or another output file (`--request-log-jsonl`, `--route-trace`, `--prefix-cache-file`) | none |
+| `--gpu-step-trace` | diagnosis: when the GPU finishes nothing for a second, log which steps stand still ([GPU step trace](#gpu-step-trace)). It costs a little speed and some VRAM (over 1 GiB on Inkling 2 with several lanes) and does not change the model's arithmetic | off |
 | `--device N` | CUDA device index | `0` |
 | `--ram-free-mib N` | physical Host RAM in MiB that everything Infernix keeps in RAM (weights, offloaded experts, the n-gram table, the prefix cache's Host tier) leaves free for other programs; startup refuses a lock that would take it, and Qwen3.8-Flash-Next plans every allocation against it in its RAM ledger. Inkling 2: it sizes only the automatic Host tier, so a start without a prefix cache (`--no-prefix-reuse`, the CLI), or with `--host-context-mib N` and `--ram-resize off`, refuses it | `4096` |
 | `--ram-resize auto\|off` | `auto`: the RAM tiers follow the RAM other programs need, while requests run as well as between them. With R = `--ram-free-mib`, once less than max(R / 2, 2 GiB) of physical RAM is available they give memory back in whole 1 GiB steps until R (at least 1 GiB above that point) is available again: the prefix cache's Host tier first (its least valuable entries go; the rest, a running request's cached blocks included, are copied below the cut; down to one chunk), then the offloaded experts' RAM copies when the [SSD expert tier](qwen3_8-flash-next.md#ssd-expert-tier) serves them (the `exclusive` layout, or less RAM than every expert needs; the experts given back are read from the artifact meanwhile). Once more than R plus 1 GiB has stayed available for 10 s they take back what stays above that, up to their startup sizes (an automatic prefix cache Host tier also past its startup size, see `--host-context-mib`), one piece of 1 GiB or one pinned expert chunk at a time, the experts first: rounds refill their slots and records with the experts they read from the artifact (a record by a background copy of what a round read and no slot took), and what is still empty once the Engine is idle is read from the artifact then. Between the two thresholds (R = 4 GiB, the default: 2 to 5 GiB available) nothing changes, so ordinary swings of other programs do not cycle the tiers. The copies, page-locking and releases run on a thread of their own (a hybrid CPU's slow cores); a round waits only for the bookkeeping between rounds, the driver's own stall of 1-3 ms per 64 MiB chunk the Host tier locks or unlocks, and, for the experts, the round in flight before a release and about 0.1 s per GiB of expert chunk locked again (while requests run, one chunk at most every 2 s). Each release and each completed growth is logged. "Available" is the lesser of the physical RAM and the commit the OS can still hand out (Windows with a small page file runs out of commit first), read once a second and ten times a second while less than twice the release point is available; a growth the OS refuses (its page-lock or commit limit) is tried again after 20 s, then 40 s, doubling to about ten minutes. Under WSL2 these readings are the Linux VM's, not the Windows host's (startup warns). `off`: every tier keeps its startup size. Inkling 2: its prefix cache's Host tier (it has no expert RAM) | `auto` |
@@ -3252,6 +3253,53 @@ polls; they include the request's pauses and the other lanes' work between its u
 
 A request that fails with an internal error is logged at Error severity with the exception's text, on one line and
 at most 240 bytes (a cut never splits a UTF-8 sequence); the client's error event carries the same text.
+
+## GPU step trace
+
+`--gpu-step-trace` finds the place where the GPU stops: for a server that hangs with the GPU busy, or that ends with a
+CUDA error such as `cudaErrorIllegalAddress` after Windows has reset the GPU. Add `--log-file` so that the record
+survives the process.
+
+The GPU then notes every step it finishes in host memory, which stays readable while it stands still and after a reset.
+When work is unfinished and nothing has finished for a second, the log names what stands still, again after about 3, 9 and
+27 seconds, and once more if the GPU goes on. A CUDA error that ends the server adds the same lines:
+
+```text
+GPU step trace: no step has finished for 1.0 s
+GPU step trace: decode 1x1, launch 81233: 1102 of 1480 steps finished; not finished, with everything before them finished: moe_nvfp4::gate_up_kernel (17 of 40); next behind them: moe_nvfp4::down_rows_kernel (17 of 40)
+```
+
+- `decode 1x1` is the CUDA graph (on Qwen3.8-Flash-Next and Qwen4-35B-A3B its kind, requests and tokens; a number on the
+  other models), and `17 of 40` counts the graph's steps of that name, so it is about the layer.
+- Suspect the steps `next behind them` as well: a kernel may start before the one ahead of it ends, and if it then fills
+  the GPU, the note of the step ahead of it finds no room, so that step looks unfinished.
+  A kernel that ends without waiting for the one ahead of it is listed there too: the GPU counts it as finished only
+  after that one.
+- `finished although a step before them has not` names steps whose note came although the one ahead of them has none.
+- Prompt work runs outside a graph. The Qwen4 family notes it after each layer's attention or recurrence and after its
+  experts (`outside a graph: layer 12 experts has not finished`); the other models note their graphs only. On a looped
+  model the number counts the layers as they run, passes included.
+- A GPU that waits for the host shows here too: the n-gram rows' step of a slow drive, for example.
+
+The trace adds a small kernel behind every step of every graph. In a graph the links between the model's own steps stay as
+they are. Outside one, a noted place is a launch of its own, so the kernel after it no longer starts before the one ahead
+of it ends. Either way the timing changes a little: a fault that depends on it may come more or less often. The model's own
+kernels are the same. A conditional part of a graph (the later steps of the Qwen3.5 family's MTP proposal chain) counts as
+one step; what runs inside it is not named. The log says `GPU step trace: on` at the start.
+
+What it costs, measured on an RTX 5090 (2026-12-26, stock memory clock, one request at a time):
+
+| Model | Decoding | 8.5K-token prompts |
+|---|---|---|
+| Qwen4-35B-A3B NVFP4 Dense8, plain decode | 0.5 % slower (386.9 to 385.0 tok/s) | 0.4 % slower |
+| the same with `--spec auto` | 0.6 % slower (616.7 to 613.0 tok/s) | 0.8 % slower |
+| Qwen3.8-27B NVFP4 with `--spec auto`, two lanes | 1.5 % slower (234.2 to 230.7 tok/s) | not measured |
+| the same model with `--spec mtp --draft-tokens auto --spec-min-p 0.3` | about 1 % slower (13.70 to 13.84 ms a round; three replies, one untimed start each) | not measured |
+
+The graphs take more VRAM: 322 instead of 114 MiB on that 27B with `--spec auto`, 164 MiB more on the 35B with `--spec auto` and
+26 MiB more in plain decode, but 1,658 MiB on Inkling 2 Mini with DSpark and four lanes, whose 133 graphs took 264 MiB without it on 2026-12-11. The start
+reserves three times the usual room for them while the trace is on, five times on Mistral 5 Nano and seven times on Inkling 2, so an
+automatic KV capacity (151,488 instead of 155,584 tokens on that 27B) or the expert cache comes out smaller.
 
 ## Structured request log
 

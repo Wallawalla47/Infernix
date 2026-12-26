@@ -1461,6 +1461,14 @@ const LOGGING: FormSection = {
       more: true,
     },
     {
+      kind: "switch",
+      flag: "--gpu-step-trace",
+      label: "GPU step trace",
+      help: "Diagnosis. The GPU notes every step it finishes; when nothing finishes for a second, the server log names the steps that stand still. It costs a little speed and some VRAM (over 1 GiB on Inkling 2 with several lanes) and does not change the model's arithmetic. Off by default.",
+      usage: "Turn it on only to find out where the GPU stops, for example before a driver reset. Leave it off otherwise.",
+      more: true,
+    },
+    {
       kind: "number",
       flag: "--log-stats-interval-ms",
       label: "Throughput interval (ms)",
