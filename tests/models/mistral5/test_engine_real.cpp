@@ -1,5 +1,6 @@
-// Opt-in. Each Engine pins the real MXFP4 banks and token embedding.
+// Opt-in. The real MXFP4 banks and token embedding are pinned once for the starts on the same weights that follow each other.
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 
 #include <algorithm>
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -20,14 +22,25 @@ void check(bool value, const char* why) {
     if (!value) { throw std::runtime_error(why); }
 }
 
-ScoreResult run(EngineOptions options) {
-    const auto plan = Engine::plan(options);
+// The plans come before the first start: they read the free memory, and after it the process keeps a loaded model.
+struct Planned {
+    EngineOptions options;
+    EnginePlan plan;
+};
+
+Planned plan_run(EngineOptions options) {
+    auto plan = Engine::plan(options);
     std::printf("plan %s fits %d weights %llu kv %llu workspace %llu\n", plan.architecture.c_str(), plan.fits,
                 static_cast<unsigned long long>(plan.vram.weights_bytes),
                 static_cast<unsigned long long>(plan.vram.kv_bytes),
                 static_cast<unsigned long long>(plan.vram.workspace_bytes.value()));
     check(plan.fits && plan.architecture == "MistralLarge5ForCausalLM", "Mistral plan");
-    Engine engine(options);
+    return {std::move(options), std::move(plan)};
+}
+
+ScoreResult run(const Planned& planned_run) {
+    const auto& [options, plan] = planned_run;
+    Engine engine = infernix::test::start_engine(options);
     if (!options.lossless && options.mistral5_weights == Mistral5Weights::Automatic) {
         check(engine.options().mistral5_weights == Mistral5Weights::Dense8 &&
               engine.load_summary().weights_converted_at_load->weight_set == "dense8", "automatic Nano weights");
@@ -136,7 +149,7 @@ void run_shared(EngineOptions options, const char* name) {
     if (!int8) { options.prefill_chunk = 1024; } // the default is 128 there
     // Lossless scoring is many times slower, so its beginnings are shorter (one of 1,024 tokens is worth keeping).
     const int whole_beginning = options.lossless ? 2048 : 6000, short_beginning = options.lossless ? 1280 : 3000;
-    Engine engine(options);
+    Engine engine = infernix::test::start_engine(options);
     check(engine.options().prefill_chunk == (int8 ? 4096U : 1024U), "scoring chunk");
     const auto seed = engine.tokenize_text("The harbour kept its lights on while the last of the boats came in from the cold sea. ");
     const auto window = [&](int shared, int tail, int salt) {
@@ -230,25 +243,20 @@ int main(int argc, char** argv) {
         }
         options.max_context = 65;
         options.prefill_chunk = 2;
-        const auto a = run(options);
+        const auto narrow = plan_run(options);
         options.prefill_chunk = 5;
-        const auto b = run(options);
-        check(a.logits == b.logits && a.hidden_states == b.hidden_states && a.logprobs == b.logprobs,
-              "chunk dependence");
+        const auto wider = plan_run(options);
         options.mistral5_weights = Mistral5Weights::Dense8;
-        const auto dense = run(options);
-        check(dense.logits == b.logits && dense.hidden_states == b.hidden_states &&
-              dense.logprobs == b.logprobs, "implicit and dense8 disagree");
+        const auto named = plan_run(options);
         options.mistral5_weights = Mistral5Weights::Exact;
-        (void)run(options);
-        auto mixed = options;
-        mixed.mistral5_weights = Mistral5Weights::Mixed8;
-        check(run(mixed).logits != dense.logits, "mixed8 and dense8 hold the same weights");
+        const auto stored = plan_run(options);
+        options.mistral5_weights = Mistral5Weights::Mixed8;
+        const auto mixed = plan_run(options);
         options.kv_cache = KvCacheStorage::Fp8E4M3Row256;
         options.max_context = 67;
         options.mistral5_weights = Mistral5Weights::Dense8;
         options.prefill_chunk = 32;
-        (void)run(options);
+        const auto paged = plan_run(options);
         options.lossless = true;
         options.fast_paths = false;
         const auto reject = [](const EngineOptions& o) {
@@ -265,21 +273,32 @@ int main(int argc, char** argv) {
         reject(options);
         options.mistral5_weights = Mistral5Weights::Automatic;
         options.prefill_chunk = 5;
-        const auto exact = run(options);
+        const auto lossless = plan_run(options);
         options.mistral5_weights = Mistral5Weights::Exact;
         options.prefill_chunk = 2;
-        const auto split = run(options);
-        check(exact.logits == split.logits && exact.top_ids == split.top_ids &&
-              exact.logprobs == split.logprobs, "lossless chunk dependence");
+        const auto lossless_split = plan_run(options);
         options.purpose = EnginePurpose::Generation;
         options.speculative.backend = SpeculativeBackend::Mtp;
         reject(options);
+
+        // The four starts on dense8 follow each other, then the other weights, then the three lossless starts.
+        const auto a = run(narrow), b = run(wider), dense = run(named);
+        check(a.logits == b.logits && a.hidden_states == b.hidden_states && a.logprobs == b.logprobs,
+              "chunk dependence");
+        check(dense.logits == b.logits && dense.hidden_states == b.hidden_states &&
+              dense.logprobs == b.logprobs, "implicit and dense8 disagree");
+        (void)run(paged);
+        (void)run(stored);
+        check(run(mixed).logits != dense.logits, "mixed8 and dense8 hold the same weights");
+        const auto exact = run(lossless), split = run(lossless_split);
+        check(exact.logits == split.logits && exact.top_ids == split.top_ids &&
+              exact.logprobs == split.logprobs, "lossless chunk dependence");
         options.speculative = {};
         options.kv_capacity = KvCapacityPolicy::automatic();
         options.max_concurrency = 1;
         options.context_cache.enabled = false;
         options.use_cuda_graph = false;
-        Engine engine(options);
+        Engine engine = infernix::test::start_engine(options);
         const auto ids = engine.tokenize_text("A short test of causal scoring. Continue here.");
         const std::vector<TokenId> prefix(ids.begin(), ids.begin() + 2);
         RequestOptions request;

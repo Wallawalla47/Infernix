@@ -1,12 +1,14 @@
 // Public generation, with greedy teacher forcing on a separate scoring
 // Engine. Two requests share no state except immutable model resources.
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "runtime/contract/execution.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -17,7 +19,8 @@ void check(bool ok, const char* why) {
     if (!ok) { throw std::runtime_error(why); }
 }
 
-void test_pool(EngineOptions opts, const std::vector<TokenId>& prompt) {
+// Before the first start: the plans read the free memory, and after it the process keeps the loaded model.
+std::pair<EngineOptions, EnginePlan> plan_pool(EngineOptions opts) {
     opts.prefill_chunk = 67;
     opts.max_concurrency = 8;
     opts.kv_cache = KvCacheStorage::Fp8E4M3Row256;
@@ -39,10 +42,14 @@ void test_pool(EngineOptions opts, const std::vector<TokenId>& prompt) {
     const auto headroom = automatic.vram.headroom_bytes + automatic.vram.left_bytes +
                           automatic.vram.expert_cache_bytes.value_or(0);
     if (headroom > allowance) { opts.vram_headroom_bytes = headroom - allowance; }
-    const auto plan = Engine::plan(opts);
+    auto plan = Engine::plan(opts);
     check(plan.fits && plan.vram.kv_tokens == 576 && plan.vram.kv_bytes * 16 == automatic.vram.kv_bytes * 9,
           "odd FP8 page count");
-    Engine engine(opts);
+    return {std::move(opts), std::move(plan)};
+}
+
+void test_pool(const EngineOptions& opts, const EnginePlan& plan, const std::vector<TokenId>& prompt) {
+    Engine engine = infernix::test::start_engine(opts);
     const auto memory = engine.memory_summary();
     check(memory.kv_capacity == 576 && memory.kv_capacity_max_page_groups == 16 &&
           memory.kv_payload_bytes == plan.vram.kv_bytes,
@@ -84,7 +91,7 @@ void test_pool(EngineOptions opts, const std::vector<TokenId>& prompt) {
     std::puts("PASS shared FP8 KV, eight lanes, odd pool, page crossing and serial comparison");
 }
 
-void test(const char* path) {
+void generation(const char* path) {
     EngineOptions opts;
     opts.artifact_path = path;
     opts.max_context = 128;
@@ -98,11 +105,12 @@ void test(const char* path) {
     std::vector<TokenId> prompt, generated;
     std::vector<float> cached_logits;
     float readout = 0;
+    const auto [pool, pool_plan] = plan_pool(opts);
     {
         const auto plan = Engine::plan(opts);
         check(plan.fits && plan.vram.kv_tokens == 256, "generation plan");
         opts.kv_capacity = KvCapacityPolicy::explicit_capacity(128);
-        Engine engine(opts);
+        Engine engine = infernix::test::start_engine(opts);
         const auto loaded = engine.load_summary().weights_converted_at_load;
         const auto& cache = engine.options().context_cache;
         check(!cache.enabled && cache.host_capacity_bytes == 0 && cache.hybrid.device_snapshot_slots == 0,
@@ -233,11 +241,11 @@ void test(const char* path) {
     }
 
     opts.kv_capacity = KvCapacityPolicy::automatic();
-    test_pool(opts, prompt);
+    test_pool(pool, pool_plan, prompt);
     {
-        // A cold engine stages every miss or serves it on the CPU. Its
+        // An engine with a cold expert cache stages every miss or serves it on the CPU. Its
         // first run must give the logits the resident experts gave.
-        Engine cold(opts);
+        Engine cold = infernix::test::start_engine(opts);
         RequestOptions capture;
         capture.execution.requested_output_tokens = 6;
         capture.execution.sampling.temperature = 0.0F;
@@ -253,7 +261,7 @@ void test(const char* path) {
         check(staged.size() == 6 * 262144 && staged == cached_logits, "frame vs staged logits");
     }
     opts.purpose = EnginePurpose::CausalScoring;
-    Engine scoring(opts);
+    Engine scoring = infernix::test::start_engine(opts);
     auto ids = prompt;
     ids.insert(ids.end(), generated.begin(), generated.end());
     ScoreOptions query;
@@ -276,7 +284,7 @@ int main() {
     try {
         const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_FULL");
         if (!path || !*path) { return 77; }
-        test(path);
+        generation(path);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

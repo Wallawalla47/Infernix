@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -88,7 +89,7 @@ void confidence_cut(EngineOptions options, const std::vector<Trial>& cases) {
     auto run = [&](float p, bool graph) {
         options.speculative.draft_min_p = p;
         options.use_cuda_graph = graph;
-        Engine engine(options);
+        Engine engine = infernix::test::start_engine(options);
         check(engine.options().speculative.draft_min_p == p && engine.options().use_cuda_graph == graph,
               "confidence gate discarded at startup");
         if (options.speculative.proposal_head == ProposalHead::Optimized) {
@@ -125,7 +126,21 @@ void confidence_cut(EngineOptions options, const std::vector<Trial>& cases) {
     std::puts("PASS confidence cuts and uncapped target draws");
 }
 
-void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, bool indexed_test = false) {
+// The two comparisons below run in steps, so that starts on the same weights follow each other and take the model the last one
+// kept (models/engine_host.h): the plans, which read the free memory, before the first start of the process; the plain
+// replies; then the drafted ones.
+struct AutomaticDepth {
+    struct History {
+        RequestOptions request;
+        std::vector<ConstrainedDraw> observed;
+    };
+    EngineOptions plain, automatic;
+    EnginePlan captured;
+    std::vector<std::vector<TokenId>> expected;
+    std::array<History, 2> histories;
+};
+
+AutomaticDepth plan_automatic_depth(EngineOptions options) {
     options.kv_cache = KvCacheStorage::Int8Group64;
     options.max_concurrency = 1;
     options.speculative = {};
@@ -162,51 +177,56 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
     bool refused = false;
     try { (void)Engine::plan(invalid); } catch (const std::invalid_argument&) { refused = true; }
     check(refused, "automatic backend accepted fixed depth");
-    std::vector<std::vector<TokenId>> expected;
-    struct History {
-        RequestOptions request;
-        std::vector<ConstrainedDraw> observed;
-    };
-    std::array<History, 2> histories;
-    {
-        Engine engine(options);
-        check(engine.options().speculative.backend == SpeculativeBackend::None, "disabled drafter");
-        check(!engine.options().speculative.ngram_draft_tokens, "copies without a drafter or a window");
-        for (const auto& t : cases) {
-            expected.push_back(engine.generate(engine.prepare_tokens(t.input), t.request).generated_token_ids);
-        }
-        // K1 can put step 10 on a bonus, which is never compared
-        // to a proposal. Keep that trajectory and change a run of
-        // consecutive positions too, so it must reach a draft slot.
-        check(expected[1].size() > 15, "short observation history");
-        for (std::size_t h = 0; h < histories.size(); ++h) {
-            auto& [forced, observed] = histories[h];
-            forced.output.raw = true;
-            forced.stop.include_model_defaults = false;
-            forced.execution.sampling.temperature = 0.0F;
-            forced.execution.requested_output_tokens = 16;
-            auto& trajectory = forced.execution.constraint;
-            trajectory.capture_logits = true;
-            for (int i = 0; i < 16; ++i) {
-                const auto id = expected[1][i];
-                const bool change = h == 0 ? i == 10 : i >= 9 && i < 13;
-                trajectory.steps.push_back({change ? (id + 1) % 262144 : id});
-                trajectory.observe.push_back({0, 77, 1223, 262143});
-            }
-            auto run = engine.generate(engine.prepare_tokens(cases[1].input), forced);
-            observed = std::move(run.constrained_draws);
-            check(observed.size() == 16 && !run.speculative.rounds, "plain observation length");
-        }
-    }
     automatic.use_cuda_graph = true;
-    const auto captured = Engine::plan(automatic);
-    Engine engine(automatic);
+    AutomaticDepth out;
+    out.captured = Engine::plan(automatic);
+    out.plain = std::move(options);
+    out.automatic = std::move(automatic);
+    return out;
+}
+
+void plain_replies(AutomaticDepth& depth, const std::vector<Trial>& cases) {
+    auto& expected = depth.expected;
+    Engine engine = infernix::test::start_engine(depth.plain);
+    check(engine.options().speculative.backend == SpeculativeBackend::None, "disabled drafter");
+    check(!engine.options().speculative.ngram_draft_tokens, "copies without a drafter or a window");
+    for (const auto& t : cases) {
+        expected.push_back(engine.generate(engine.prepare_tokens(t.input), t.request).generated_token_ids);
+    }
+    // K1 can put step 10 on a bonus, which is never compared
+    // to a proposal. Keep that trajectory and change a run of
+    // consecutive positions too, so it must reach a draft slot.
+    check(expected[1].size() > 15, "short observation history");
+    for (std::size_t h = 0; h < depth.histories.size(); ++h) {
+        auto& [forced, observed] = depth.histories[h];
+        forced.output.raw = true;
+        forced.stop.include_model_defaults = false;
+        forced.execution.sampling.temperature = 0.0F;
+        forced.execution.requested_output_tokens = 16;
+        auto& trajectory = forced.execution.constraint;
+        trajectory.capture_logits = true;
+        for (int i = 0; i < 16; ++i) {
+            const auto id = expected[1][i];
+            const bool change = h == 0 ? i == 10 : i >= 9 && i < 13;
+            trajectory.steps.push_back({change ? (id + 1) % 262144 : id});
+            trajectory.observe.push_back({0, 77, 1223, 262143});
+        }
+        auto run = engine.generate(engine.prepare_tokens(cases[1].input), forced);
+        observed = std::move(run.constrained_draws);
+        check(observed.size() == 16 && !run.speculative.rounds, "plain observation length");
+    }
+}
+
+void automatic_depth(AutomaticDepth& depth, const std::vector<Trial>& cases, bool indexed_test = false) {
+    using History = AutomaticDepth::History;
+    const auto& captured = depth.captured;
+    Engine engine = infernix::test::start_engine(depth.automatic);
     check(engine.options().use_cuda_graph && captured.vram.graph_allowance_bytes.value_or(0) &&
           captured.vram.graph_allowance_bytes == engine.memory_summary().cuda_graph_allowance_bytes,
           "startup graph budget for automatic MTP");
     const auto& spec = engine.options().speculative;
     if (indexed_test) {
-        const bool selected = options.logits_dtype == LogitsDtype::FP32;
+        const bool selected = depth.plain.logits_dtype == LogitsDtype::FP32;
         check(spec.proposal_head == (selected ? ProposalHead::Optimized : ProposalHead::Full),
               "wrong automatic proposal head");
         const bool screened = std::getenv("INFERNIX_TEST_MISTRAL5_SCREENED") != nullptr;
@@ -218,7 +238,7 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
     for (std::size_t i = 0; i < cases.size(); ++i) {
         const auto& t = cases[i];
         const auto got = engine.generate(engine.prepare_tokens(t.input), t.request);
-        check(got.generated_token_ids == expected[i], "automatic chain changed greedy or sampled IDs");
+        check(got.generated_token_ids == depth.expected[i], "automatic chain changed greedy or sampled IDs");
     }
     check(engine.runtime_stats().speculative_accepted_tokens > 0, "auto never accepted");
     auto replay = [&](History& history, bool capture) {
@@ -245,14 +265,12 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
         return stats.accepted_tokens > 0 && stats.accepted_tokens < stats.drafted_tokens;
     };
     for (bool capture : {true, false}) {
-        const auto single = replay(histories[0], capture);
-        const auto span = replay(histories[1], capture);
+        const auto single = replay(depth.histories[0], capture);
+        const auto span = replay(depth.histories[1], capture);
         check(single || span, "no history exercised both a matching draft and a correction");
     }
 }
 
-// The nine-page pool fills with one crossing row and seven one-page
-// rows. A ninth request needs two pages as the earlier rows retire.
 void check_packed_failures() {
     using namespace models::mistral5;
     for (int width = 2; width <= kMaxDrafts + 1; ++width) {
@@ -270,72 +288,99 @@ void check_packed_failures() {
     }
 }
 
-void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned depth) {
+struct ConcurrentChain {
+    EngineOptions plain, drafted;
+    EnginePlan plan;
+    KvCacheStorage storage{};
+    unsigned depth = 0;
+    bool window = false; // the ring wraps
+    struct Replies {
+        Trial wrap;
+        std::vector<ConstrainedDraw> reference;
+        std::vector<Trial> jobs;
+    } replies;
+};
+
+ConcurrentChain plan_concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned depth) {
     const auto head = options.speculative.proposal_head;
     options.speculative = {};
     options.kv_cache = storage;
     options.max_concurrency = 1;
     options.prefill_chunk = 128;
-    const bool window = kv_storage_has_exact_window(storage); // the ring wraps
-    if (window) { options.max_context = 1152; }
-    Trial wrap;
-    std::vector<ConstrainedDraw> reference;
-    std::vector<Trial> jobs;
-    {
-        Engine plain(options);
-        const auto text = plain.tokenize_text("Paris is the capital of France. The capital of Italy is Rome. ");
-        if (window) {
-            // The first non-sink slot (64) wraps at position 1088.
-            // Force improbable continuations across it and observe
-            // all logits, including those after rejected writes.
-            for (int j = 0; j < 1084; ++j) { wrap.input.push_back(text[j % text.size()]); }
-            auto& r = wrap.request;
-            r.output.raw = true;
-            r.stop.include_model_defaults = false;
-            r.execution.requested_output_tokens = 14;
-            r.execution.sampling.temperature = 0.0F;
-            r.execution.constraint.capture_logits = true;
-            for (int j = 0; j < 14; ++j) { r.execution.constraint.steps.push_back({1200 + j * 881}); }
-            reference = plain.generate(plain.prepare_tokens(wrap.input), r).constrained_draws;
-            check(reference.size() == 14, "missing plain wrap history");
-        }
-        for (int i = 0; i < 9; ++i) {
-            Trial t;
-            const int n = i == 0 ? 60 : i == 8 ? 67 : i + 5;
-            for (int j = 0; j < n; ++j) { t.input.push_back(text[(j + 2 * i) % text.size()]); }
-            t.request.output.raw = true;
-            t.request.stop.include_model_defaults = false;
-            t.request.execution.requested_output_tokens = i == 0 ? 44 : 26 + i;
-            auto& sample = t.request.execution.sampling;
-            sample.temperature = (i % 2) ? 0.8F : 0.0F;
-            sample.top_k = (i == 1 || i == 5) ? 0 : 16;
-            if (i == 1) { sample.min_p = 0.005F; }
-            if (i == 5) { sample.top_p = 0.84F; }
-            sample.seed = 317 + i;
-            sample.presence_penalty = i % 3 == 0 ? 0.0F : 0.625F;
-            sample.frequency_penalty = i % 3 == 0 ? 0.0F : 0.25F;
-            const auto result = plain.generate(plain.prepare_tokens(t.input), t.request);
-            t.plain = result.generated_token_ids;
-            t.reason = result.finish_reason;
-            check(t.plain.size() == t.request.execution.requested_output_tokens, "concurrency baseline");
-            jobs.push_back(std::move(t));
-        }
-    }
+    ConcurrentChain out;
+    out.storage = storage;
+    out.depth = depth;
+    out.window = kv_storage_has_exact_window(storage);
+    if (out.window) { options.max_context = 1152; }
+    out.plain = options;
     options.max_concurrency = 8;
     options.use_cuda_graph = depth != 3;
     options.speculative.backend = SpeculativeBackend::Mtp;
     options.speculative.proposal_head = head;
     options.speculative.draft_tokens = depth;
     const auto full = Engine::plan(options);
-    options.kv_capacity = KvCapacityPolicy::explicit_capacity(window ? 1152 : 513);
+    options.kv_capacity = KvCapacityPolicy::explicit_capacity(out.window ? 1152 : 513);
     if (storage == KvCacheStorage::Fp8E4M3Row256) {
         const auto room = full.vram.headroom_bytes + full.vram.left_bytes + full.vram.expert_cache_bytes.value_or(0);
         constexpr auto allowance = 1536ULL << 20;
         if (room > allowance) { options.vram_headroom_bytes = room - allowance; }
     }
-    const auto plan = Engine::plan(options);
-    check(full.fits && plan.fits && plan.vram.kv_tokens == (window ? 1152 : 576), "shared MTP pool");
-    Engine engine(options);
+    out.plan = Engine::plan(options);
+    check(full.fits && out.plan.fits && out.plan.vram.kv_tokens == (out.window ? 1152 : 576), "shared MTP pool");
+    out.drafted = std::move(options);
+    return out;
+}
+
+void plain_replies(ConcurrentChain& chain) {
+    auto& [wrap, reference, jobs] = chain.replies;
+    Engine plain = infernix::test::start_engine(chain.plain);
+    const auto text = plain.tokenize_text("Paris is the capital of France. The capital of Italy is Rome. ");
+    if (chain.window) {
+        // The first non-sink slot (64) wraps at position 1088.
+        // Force improbable continuations across it and observe
+        // all logits, including those after rejected writes.
+        for (int j = 0; j < 1084; ++j) { wrap.input.push_back(text[j % text.size()]); }
+        auto& r = wrap.request;
+        r.output.raw = true;
+        r.stop.include_model_defaults = false;
+        r.execution.requested_output_tokens = 14;
+        r.execution.sampling.temperature = 0.0F;
+        r.execution.constraint.capture_logits = true;
+        for (int j = 0; j < 14; ++j) { r.execution.constraint.steps.push_back({1200 + j * 881}); }
+        reference = plain.generate(plain.prepare_tokens(wrap.input), r).constrained_draws;
+        check(reference.size() == 14, "missing plain wrap history");
+    }
+    for (int i = 0; i < 9; ++i) {
+        Trial t;
+        const int n = i == 0 ? 60 : i == 8 ? 67 : i + 5;
+        for (int j = 0; j < n; ++j) { t.input.push_back(text[(j + 2 * i) % text.size()]); }
+        t.request.output.raw = true;
+        t.request.stop.include_model_defaults = false;
+        t.request.execution.requested_output_tokens = i == 0 ? 44 : 26 + i;
+        auto& sample = t.request.execution.sampling;
+        sample.temperature = (i % 2) ? 0.8F : 0.0F;
+        sample.top_k = (i == 1 || i == 5) ? 0 : 16;
+        if (i == 1) { sample.min_p = 0.005F; }
+        if (i == 5) { sample.top_p = 0.84F; }
+        sample.seed = 317 + i;
+        sample.presence_penalty = i % 3 == 0 ? 0.0F : 0.625F;
+        sample.frequency_penalty = i % 3 == 0 ? 0.0F : 0.25F;
+        const auto result = plain.generate(plain.prepare_tokens(t.input), t.request);
+        t.plain = result.generated_token_ids;
+        t.reason = result.finish_reason;
+        check(t.plain.size() == t.request.execution.requested_output_tokens, "concurrency baseline");
+        jobs.push_back(std::move(t));
+    }
+}
+
+// The nine-page pool fills with one crossing row and seven one-page
+// rows. A ninth request needs two pages as the earlier rows retire.
+void concurrent_chain(const ConcurrentChain& chain) {
+    const auto& [wrap, reference, jobs] = chain.replies;
+    const auto& options = chain.drafted;
+    const auto& plan = chain.plan;
+    const auto depth = chain.depth;
+    Engine engine = infernix::test::start_engine(options);
     const auto memory = engine.memory_summary();
     check(engine.options().use_cuda_graph == options.use_cuda_graph &&
           plan.vram.graph_allowance_bytes == memory.cuda_graph_allowance_bytes &&
@@ -365,7 +410,7 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     check(verification > stats.execution.decode_by_batch[0].count, "verified only solo rows");
     check(rounds && accepted && accepted < drafted && !stats.device_main_kv_occupied_pages &&
           stats.memory.device.mtp_kv, "missing concurrent verification or leaked pages");
-    if (storage == KvCacheStorage::Fp8E4M3Row256) {
+    if (chain.storage == KvCacheStorage::Fp8E4M3Row256) {
         check(stats.expert_cache && stats.expert_cache->promotions > stats.expert_cache->frames,
               "missing cache replacement under pressure");
     }
@@ -398,7 +443,7 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     check(survivor.wait().generated_token_ids == jobs[3].plain, "MTP cancellation damaged sibling");
     check(submit(jobs[4]).wait().generated_token_ids == jobs[4].plain, "MTP slot reuse after cancellation");
     check(!engine.runtime_stats().device_main_kv_occupied_pages, "MTP pages leaked");
-    if (window) {
+    if (chain.window) {
         const auto probe = submit(wrap).wait();
         check(probe.constrained_draws.size() == reference.size() &&
               probe.speculative.drafted_tokens > probe.speculative.accepted_tokens, "wrap missing rejections");
@@ -408,6 +453,12 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
         }
         std::printf("PASS window wrap K%u 14 x 262144 logits\n", depth);
     }
+}
+
+void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned depth) {
+    auto chain = plan_concurrent_chain(std::move(options), storage, depth);
+    plain_replies(chain);
+    concurrent_chain(chain);
 }
 
 // Rows of one round with different depths, grammar rows that draft, and
@@ -966,8 +1017,64 @@ void chains(const char* path, bool indexed_test) {
     }
     std::vector<Trial> cases;
     const auto plain_plan = Engine::plan(opts);
+    const bool gate = !indexed_test && std::getenv("INFERNIX_TEST_MISTRAL5_GATE");
+    auto mtp = opts;
+    mtp.speculative.backend = SpeculativeBackend::Mtp;
+    mtp.max_concurrency = 1;
+    constexpr std::array kDepths{1U, 3U, 7U};
+    std::optional<AutomaticDepth> automatic_plan;
+    std::vector<ConcurrentChain> lanes;
+    if (indexed_test) {
+        mtp.speculative.draft_tokens = 3;
+        mtp.speculative.proposal_head = ProposalHead::Full;
+        const auto full = Engine::plan(mtp);
+        mtp.speculative.proposal_head = ProposalHead::Optimized;
+        const auto indexed = Engine::plan(mtp);
+        auto unscreened = mtp;
+        unscreened.head_screens = false;
+        const auto direct = Engine::plan(unscreened);
+        const bool screened = std::getenv("INFERNIX_TEST_MISTRAL5_SCREENED") != nullptr;
+        const auto plane = 131072ULL * (3072 / 4 + 3072 / 64 * 2);
+        check(direct.fits && indexed.vram.weights_bytes == direct.vram.weights_bytes + (screened ? plane : 0),
+              "proposal screen plan");
+        if (screened) {
+            auto cut = mtp;
+            cut.speculative.draft_min_p = 0.5F;
+            check(Engine::plan(cut).vram.weights_bytes == direct.vram.weights_bytes,
+                  "cut must use the complete indexed head");
+        }
+        check(full.fits && indexed.fits && indexed.vram.weights_bytes >=
+              full.vram.weights_bytes + 131072ULL * (3072 / 2 + 3072 / 64 * 2 + 4), "missing indexed weight cost");
+        auto automatic = mtp;
+        automatic.kv_cache = KvCacheStorage::Int8Group64;
+        automatic.speculative = {};
+        automatic.speculative.backend_auto = automatic.speculative.draft_tokens_auto = true;
+        const auto selected = Engine::plan(automatic);
+        check(selected.fits && selected.vram.weights_bytes ==
+              (mtp.logits_dtype == LogitsDtype::FP32 ? indexed : full).vram.weights_bytes, "auto Q4 plan");
+        automatic.speculative.backend_auto = automatic.speculative.draft_tokens_auto = false;
+        automatic.speculative.backend = SpeculativeBackend::Mtp;
+        automatic.speculative.draft_tokens = 1;
+        automatic.speculative.draft_min_p = 0.5F;
+        check(Engine::plan(automatic).vram.weights_bytes == full.vram.weights_bytes, "implicit changed denominator");
+        automatic.speculative.draft_min_p.reset();
+        automatic.speculative.proposal_head = ProposalHead::Full;
+        check(Engine::plan(automatic).vram.weights_bytes == full.vram.weights_bytes, "full head override");
+        lanes.push_back(plan_concurrent_chain(mtp, KvCacheStorage::Int8Group64, 2));
+    } else if (!gate) {
+        for (const auto depth : kDepths) {
+            mtp.speculative.draft_tokens = depth;
+            const auto plan = Engine::plan(mtp);
+            check(plan.fits && plan.vram.weights_bytes > plain_plan.vram.weights_bytes &&
+                  plan.vram.minimum_reservation_bytes > plain_plan.vram.minimum_reservation_bytes, "missing draft cost");
+        }
+        lanes.push_back(plan_concurrent_chain(mtp, KvCacheStorage::BFloat16, 1));
+        lanes.push_back(plan_concurrent_chain(mtp, KvCacheStorage::Int8Group64, 3));
+        lanes.push_back(plan_concurrent_chain(mtp, KvCacheStorage::Fp8E4M3Row256, 7));
+    }
+    if (!gate) { automatic_plan = plan_automatic_depth(mtp); }
     {
-        Engine plain(opts);
+        Engine plain = infernix::test::start_engine(opts);
         const auto text = plain.tokenize_text("The capital of France is Paris. The capital of Italy is Rome. ");
         RequestOptions greedy;
         greedy.output.raw = true;
@@ -1025,60 +1132,22 @@ void chains(const char* path, bool indexed_test) {
         check(result.finish_reason == FinishReason::StopToken, "plain stop");
         cases.push_back({cases[1].input, stop, std::move(result.generated_token_ids), result.finish_reason});
     }
-    opts.speculative.backend = SpeculativeBackend::Mtp;
-    opts.max_concurrency = 1;
+    if (automatic_plan) { plain_replies(*automatic_plan, cases); }
+    for (auto& chain : lanes) { plain_replies(chain); }
     if (indexed_test) {
-        opts.speculative.draft_tokens = 3;
-        opts.speculative.proposal_head = ProposalHead::Full;
-        const auto full = Engine::plan(opts);
-        opts.speculative.proposal_head = ProposalHead::Optimized;
-        const auto indexed = Engine::plan(opts);
-        auto unscreened = opts;
-        unscreened.head_screens = false;
-        const auto direct = Engine::plan(unscreened);
-        const bool screened = std::getenv("INFERNIX_TEST_MISTRAL5_SCREENED") != nullptr;
-        const auto plane = 131072ULL * (3072 / 4 + 3072 / 64 * 2);
-        check(direct.fits && indexed.vram.weights_bytes == direct.vram.weights_bytes + (screened ? plane : 0),
-              "proposal screen plan");
-        if (screened) {
-            auto cut = opts;
-            cut.speculative.draft_min_p = 0.5F;
-            check(Engine::plan(cut).vram.weights_bytes == direct.vram.weights_bytes,
-                  "cut must use the complete indexed head");
-        }
-        check(full.fits && indexed.fits && indexed.vram.weights_bytes >=
-              full.vram.weights_bytes + 131072ULL * (3072 / 2 + 3072 / 64 * 2 + 4), "missing indexed weight cost");
-        auto automatic = opts;
-        automatic.kv_cache = KvCacheStorage::Int8Group64;
-        automatic.speculative = {};
-        automatic.speculative.backend_auto = automatic.speculative.draft_tokens_auto = true;
-        const auto selected = Engine::plan(automatic);
-        check(selected.fits && selected.vram.weights_bytes ==
-              (opts.logits_dtype == LogitsDtype::FP32 ? indexed : full).vram.weights_bytes, "auto Q4 plan");
-        automatic.speculative.backend_auto = automatic.speculative.draft_tokens_auto = false;
-        automatic.speculative.backend = SpeculativeBackend::Mtp;
-        automatic.speculative.draft_tokens = 1;
-        automatic.speculative.draft_min_p = 0.5F;
-        check(Engine::plan(automatic).vram.weights_bytes == full.vram.weights_bytes, "implicit changed denominator");
-        automatic.speculative.draft_min_p.reset();
-        automatic.speculative.proposal_head = ProposalHead::Full;
-        check(Engine::plan(automatic).vram.weights_bytes == full.vram.weights_bytes, "full head override");
-        automatic_depth(opts, cases, true);
-        confidence_cut(opts, cases);
-        concurrent_chain(opts, KvCacheStorage::Int8Group64, 2);
+        confidence_cut(mtp, cases); // on the complete indexed head, the two after it on its screen too
+        automatic_depth(*automatic_plan, cases, true);
+        concurrent_chain(lanes.front());
         std::puts("PASS Q4 indexed MTP, single and concurrent draft IDs");
         return;
     }
-    if (std::getenv("INFERNIX_TEST_MISTRAL5_GATE")) {
-        confidence_cut(opts, cases);
+    if (gate) {
+        confidence_cut(mtp, cases);
         return;
     }
-    for (const auto depth : {1U, 3U, 7U}) {
-        opts.speculative.draft_tokens = depth;
-        const auto plan = Engine::plan(opts);
-        check(plan.fits && plan.vram.weights_bytes > plain_plan.vram.weights_bytes &&
-              plan.vram.minimum_reservation_bytes > plain_plan.vram.minimum_reservation_bytes, "missing draft cost");
-        Engine engine(opts);
+    for (const auto depth : kDepths) {
+        mtp.speculative.draft_tokens = depth;
+        Engine engine = infernix::test::start_engine(mtp);
         check(engine.options().speculative.backend == SpeculativeBackend::Mtp &&
               engine.options().speculative.draft_tokens == depth, "MTP not resolved");
         std::size_t accepted = 0, drafted = 0;
@@ -1132,10 +1201,8 @@ void chains(const char* path, bool indexed_test) {
         check(stats.memory.device.mtp_kv && !stats.device_main_kv_occupied_pages &&
               stats.speculative_accepted_tokens >= accepted, "chain resource and acceptance counters");
     }
-    automatic_depth(opts, cases);
-    concurrent_chain(opts, KvCacheStorage::BFloat16, 1);
-    concurrent_chain(opts, KvCacheStorage::Int8Group64, 3);
-    concurrent_chain(opts, KvCacheStorage::Fp8E4M3Row256, 7);
+    for (const auto& chain : lanes) { concurrent_chain(chain); }
+    automatic_depth(*automatic_plan, cases);
     std::puts("PASS greedy and sampled MTP, termination, frontier, fault recovery and automatic INT8 depth");
 }
 } // namespace
