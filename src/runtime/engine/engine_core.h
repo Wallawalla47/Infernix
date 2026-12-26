@@ -1871,8 +1871,9 @@ private:
         }
         setup.finish();
         RoundMasks masks;
-        masks.outputs[0] = &request->output;
-        auto* provider   = masks.needed(0) ? &masks : nullptr;
+        masks.outputs[0]    = &request->output;
+        auto* provider      = masks.needed(0) ? &masks : nullptr;
+        const bool foreseen = instance_.program->prefill_may_complete(*request->sequence);
         ProgramCallScope program_call(*this);
         auto progress = instance_.program->advance_prefill(*request->sequence,
                                                            &program_call.failed_timing(), provider);
@@ -1881,14 +1882,11 @@ private:
             record_execution_work(request->prefill_work, progress.timing);
         }
         const bool complete = progress.complete;
+        if (complete && !foreseen) { testing::unforeseen_prompt_ends().fetch_add(1, std::memory_order_relaxed); }
         resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
         publish_runtime_stats();
         return complete;
     }
-
-    // The most prompt tokens one prefill unit computes in any family (Qwen4's layer-walk span, kWalkMaxTokens): with more left, the
-    // next unit does not end the prompt.
-    static constexpr std::uint32_t kLargestPrefillUnit = 65536;
 
     // Whether the lane's request may be in a prefill group: prefilling its own prompt (not a Replay), a client's (not
     // the idle next-turn pass), live and runnable (not cancelled, pausing, held by a context transaction or waiting
@@ -2819,8 +2817,8 @@ private:
         // A lane whose grammar still compiles beside its prefill would wait for it at the mask of
         // its prompt's last position, holding this thread. While another lane has work it yields
         // the prefill turn instead, so that wait never stalls the others (constrained-decoding §3.2). Alone it goes on, and a
-        // compile about to end is waited for in that last call, beside the GPU's work; but for a slow one it stays off the call,
-        // and this thread goes on admitting, cancelling and stopping (IC-D269).
+        // compile about to end is waited for in the prompt's last unit, beside the GPU's work; but for a slow one it stays off
+        // that unit, and that one only, and this thread goes on admitting, cancelling and stopping (IC-D269).
         const auto has_work = [&](std::uint32_t lane) {
             const auto& request = slots_[lane];
             return request && request->sequence &&
@@ -2832,8 +2830,9 @@ private:
         };
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (!prefill_view[lane] || !prefill_view[lane]->output.constraint_pending()) { continue; }
-            bool yields = prefill_view[lane]->prefill_remaining_tokens() <= kLargestPrefillUnit &&
-                          prefill_view[lane]->output.constraint_slow();
+            const auto& waiting = prefill_view[lane];
+            bool yields = waiting->sequence && waiting->is_prefilling() && waiting->output.constraint_slow() &&
+                          instance_.program->prefill_may_complete(*waiting->sequence);
             for (std::uint32_t other = 0; other < max_concurrency_ && !yields; ++other) { yields = other != lane && has_work(other); }
             if (yields) { prefill_view[lane].reset(); }
         }

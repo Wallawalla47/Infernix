@@ -112,8 +112,8 @@ resuming can acquire a different lane.
 EngineCore requires one contract of every family's Program beyond its rounds and transactions,
 `runtime::EngineProgramContract` (`src/runtime/contract/program.h`), and `static_assert`s it: maintenance
 outside rounds and its waker, the round thread's CPU placement, the prefix cache's SSD polling, idle
-write-back and resume grid, the periodic save, the expert cache's totals, prefill groups, and what a finished
-or refused request reports. A family without a feature implements its member as a no-op (Flash-Next places no round
+write-back and resume grid, the periodic save, the expert cache's totals, whether a prefill unit may complete its
+prompt, prefill groups, and what a finished or refused request reports. A family without a feature implements its member as a no-op (Flash-Next places no round
 thread, which then runs on a hybrid CPU's fast cores like every round thread its Program does not place;
 Qwen3.5's binding never refuses on its own), so a new family's Program that lacks one fails
 to compile instead of silently losing SSD polling, resizes or a periodic save.
