@@ -307,9 +307,11 @@ void dspine2_pick(const Tensor& scores, const Tensor& candidates, std::int32_t s
 ///   Add:    out = bf16(a + y) (dspine2_add);
 ///   Clsm:   out = bf16(out + bf16(a (base_scale + 0.5 tanh(y)))) in place (dspine2_clsm_apply, a its gated values);
 ///   SwiGlu: out[d, n] = bf16(silu(y[d, n]) y[D + d, n]) over W's 2 D rows (dspine2_silu_mul_halves).
-/// Bit for bit ops::linear followed by that Op. dspine2_linear_fused says whether a weight, width and finish have a
-/// fused route (the drafter's Q8 and NVFP4 shapes at one to eight lanes; weights' data is not read); dspine2_linear
-/// throws without one. x BF16 [K, N], 16-byte aligned; out must not alias x or a. No workspace.
+/// Bit for bit ops::linear followed by that Op, but for NVFP4 [4096, 6144] at one column: its schedule adds a row's
+/// products in another order, so a projected value next to a tie of its BF16 rounding may round to the other side.
+/// dspine2_linear_fused says whether a weight, width and finish have a fused route (the drafter's Q8 and NVFP4 shapes
+/// at one to eight lanes; weights' data is not read); dspine2_linear throws without one. x BF16 [K, N], 16-byte
+/// aligned; out must not alias x or a. No workspace.
 struct DSpine2Finish {
     enum class Kind : std::uint8_t { Silu, Add, Clsm, SwiGlu };
     Kind kind;
