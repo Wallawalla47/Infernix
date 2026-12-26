@@ -4,6 +4,7 @@
 #include "artifact/materializer.h"
 #include "core/host_memory.h"
 #include "models/bf16_packing.h"
+#include "models/q8_weights.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/load/vision_overlay.h"
 #include "models/qwen4/config.h"
@@ -79,15 +80,17 @@ public:
         return draft_backing_ ? &draft_backing_->stats() : nullptr;
     }
     [[nodiscard]] const PackedWeights& packed() const noexcept { return packed_; }
+    // The matrices --weights dense8 converted (LoadOptions::dense8; empty without it).
+    [[nodiscard]] const Q8Weights& dense8() const noexcept { return dense8_; }
     // Whether execution::Parameters' hc_q8 repack (LoadOptions::hc_q8_repack) has rewritten the hyper-connection
     // matrices' bytes as Q8: the first Parameters converts them, and a kept Model's later Parameters take them as they
     // are (RX-1211: a second repack read the Q8 bytes as BF16). Set once, by the Parameters that converted them.
     [[nodiscard]] bool hc_q8_converted() const noexcept { return hc_q8_converted_; }
     void mark_hc_q8_converted() const noexcept { hc_q8_converted_ = true; }
-    // The device bytes the dense weights hold once loaded: the artifact's device arena, the packed block and the
-    // DFlash2 companion's arena.
+    // The device bytes the dense weights hold once loaded: the artifact's device arena, the converted and packed blocks
+    // and the DFlash2 companion's arena.
     [[nodiscard]] std::uint64_t device_weight_bytes() const noexcept {
-        return backing_.stats().device_capacity_bytes + packed_.storage.bytes + draft_device_bytes();
+        return backing_.stats().device_capacity_bytes + dense8_.storage.bytes + packed_.storage.bytes + draft_device_bytes();
     }
     // Of device_weight_bytes, the DFlash2 companion's arena.
     [[nodiscard]] std::uint64_t draft_device_bytes() const noexcept {
@@ -144,6 +147,7 @@ private:
     artifact::MaterializedArtifact backing_;
     std::optional<artifact::MaterializedArtifact> draft_backing_; // the DFlash2 companion's weights
     PackedWeights packed_;
+    Q8Weights dense8_;
     mutable bool hc_q8_converted_ = false;
     std::optional<ExpertStore> expert_store_; // the streamed banks' multipliers back banks_
     Config config_;

@@ -47,6 +47,10 @@ enum class ModelKind {
 // The --spec values this model takes (off and auto always; each drafter it bundles or, on Flash-Next, can be given).
 [[nodiscard]] std::vector<std::string> spec_values(const ScannedModel& model);
 
+// The --weights sets this model takes, its default first: Mistral 5's three; a Qwen4-35B-A3B artifact with 16-bit dense
+// layers runs as stored or as a Dense8 version of it. Empty where it takes none (a Dense8 artifact, any other model).
+[[nodiscard]] std::vector<std::string> weight_sets(const ScannedModel& model);
+
 // Whether an option keeps a model's routed experts offloaded where they would otherwise stay resident (Qwen4-35B-A3B's
 // NVFP4 artifacts): --expert-csf, a non-zero --expert-tail-skip, --expert-stripe or an --expert-ram-mib size.
 [[nodiscard]] bool keeps_experts_offloaded(const Args& args);

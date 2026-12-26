@@ -69,7 +69,7 @@ struct ModelKey {
     // the file's size and time is still another adapter (candidates RX-314).
     std::string lora_config_sha256;
     models::LoadOptions load;
-    Mistral5Weights nano_weights = Mistral5Weights::Automatic;
+    DenseWeights nano_weights = DenseWeights::Automatic;
     std::optional<Mistral5ReferenceExperts> nano_experts;
     LogitsDtype nano_logits = LogitsDtype::FP32;
     bool nano_a8 = false;

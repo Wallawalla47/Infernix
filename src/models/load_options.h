@@ -107,6 +107,10 @@ struct LoadOptions {
     // Inkling 2 --q8-weights (EngineOptions::q8_weights): the fused attention input projections and the head become
     // Q8 at load (models/q8_weights.h), and the head is not packed.
     bool q8_weights = false;
+    // Qwen4-35B-A3B --weights dense8 (EngineOptions::dense_weights): the BF16 dense matrices a Dense8 artifact stores in
+    // Q8, and the attention input parents its default route reads through 8-bit copies, become Q8 at load
+    // (models/q8_weights.h), and their BF16 copies are freed.
+    bool dense8 = false;
 
     bool operator==(const LoadOptions&) const = default;
 
@@ -225,7 +229,9 @@ struct LoadOptions {
                          (options.a8_activations || options.expert_a4_activations) && !options.lossless &&
                          options.fast_paths,
             .q8_weights = architecture == Architecture::Inkling2Loop && options.q8_weights && !options.lossless &&
-                          options.fast_paths};
+                          options.fast_paths,
+            .dense8     = architecture == Architecture::Qwen4 && options.dense_weights == DenseWeights::Dense8 &&
+                      !options.lossless};
 }
 
 } // namespace infernix::models

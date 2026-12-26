@@ -171,7 +171,7 @@ void prefix_trace(const fs::path& file, const fs::path& capture, const fs::path&
     opts.purpose = EnginePurpose::CausalScoring;
     opts.max_context = chunk + 1;
     opts.prefill_chunk = chunk;
-    opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Mixed8;
+    opts.dense_weights = exact ? DenseWeights::Exact : DenseWeights::Mixed8;
     opts.lossless = exact || served;
     opts.reference = served;
     opts.a8_activations = opts.fast_paths = mode == "a8";
@@ -193,7 +193,7 @@ void prefix_trace(const fs::path& file, const fs::path& capture, const fs::path&
         check(logits.size() == chunk * V && std::all_of(logits.begin(), logits.end(),
               [](float x) { return std::isfinite(x); }), "invalid prefix scores");
     }
-    trace(file, out, tokens, query.logits_positions, logits, opts.mistral5_weights, opts, 0, false, true);
+    trace(file, out, tokens, query.logits_positions, logits, opts.dense_weights, opts, 0, false, true);
     save(out / "logits.f32", logits);
     std::ofstream marker(out / "engine.json");
     marker.exceptions(std::ios::failbit | std::ios::badbit);
@@ -231,7 +231,7 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     opts.max_context = static_cast<unsigned>(tokens.size());
     opts.kv_capacity = KvCapacityPolicy::automatic();
     opts.prefill_chunk = chunk;
-    opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Mixed8;
+    opts.dense_weights = exact ? DenseWeights::Exact : DenseWeights::Mixed8;
     opts.lossless = lossless || serving;
     opts.reference = serving;
     if (serving) { opts.mistral5_reference_experts = Mistral5ReferenceExperts::Bf16; }
@@ -242,7 +242,7 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
         plain.kv_cache = KvCacheStorage::Int8Group64;
         plain.lossless = plain.reference = false;
         plain.mistral5_reference_experts.reset();
-        plain.mistral5_weights = Mistral5Weights::Dense8;
+        plain.dense_weights = DenseWeights::Dense8;
         auto automatic = plain;
         automatic.speculative.backend_auto = automatic.speculative.draft_tokens_auto = true;
         check(Engine::plan(automatic).vram.weights_bytes == Engine::plan(plain).vram.weights_bytes,
@@ -403,7 +403,7 @@ void native_histories(const fs::path& file, const fs::path& capture, const fs::p
     check(fs::create_directories(out), "fresh native capture directory required");
     EngineOptions opts;
     opts.artifact_path = file;
-    opts.mistral5_weights = exact ? Mistral5Weights::Exact : profile == "dense8" ? Mistral5Weights::Dense8 : Mistral5Weights::Mixed8;
+    opts.dense_weights = exact ? DenseWeights::Exact : profile == "dense8" ? DenseWeights::Dense8 : DenseWeights::Mixed8;
     opts.kv_cache = bf16_kv ? KvCacheStorage::BFloat16 : KvCacheStorage::Int8Group64;
     opts.max_context = chunk + 1;
     opts.prefill_chunk = chunk;
@@ -446,7 +446,7 @@ void native_histories(const fs::path& file, const fs::path& capture, const fs::p
         }
         Engine engine(opts);
         const auto& resolved = engine.options();
-        check(resolved.use_cuda_graph && resolved.mistral5_weights == opts.mistral5_weights &&
+        check(resolved.use_cuda_graph && resolved.dense_weights == opts.dense_weights &&
               resolved.kv_cache == opts.kv_cache && !resolved.lossless &&
               result["signature"] == engine.load_summary().prefill_signature &&
               resolved.speculative.backend == opts.speculative.backend, "native route changed");

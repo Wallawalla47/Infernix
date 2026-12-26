@@ -476,11 +476,11 @@ int main() {
                           !parse({"infernix-serve", "model.ninfer"}).q8_weights,
                       "--q8-weights did not parse (default off)");
     failures += check(make_engine_options(parse({"infernix-serve", "model.infernix", "--weights", "mixed8"}))
-                          .mistral5_weights == infernix::Mistral5Weights::Mixed8, "Mistral 5 mixed8 weight selection");
+                          .dense_weights == infernix::DenseWeights::Mixed8, "Mistral 5 mixed8 weight selection");
     failures += check(make_engine_options(parse({"infernix-serve", "model.infernix", "--lossless"}))
-                          .mistral5_weights == infernix::Mistral5Weights::Automatic &&
+                          .dense_weights == infernix::DenseWeights::Automatic &&
                       make_engine_options(parse({"infernix-serve", "model.infernix", "--weights", "dense8"}))
-                          .mistral5_weights == infernix::Mistral5Weights::Dense8, "omitted versus explicit Mistral weights");
+                          .dense_weights == infernix::DenseWeights::Dense8, "omitted versus explicit Mistral weights");
     failures += check(parse({"infernix-serve", "model.ninfer", "--embedding-host"}).embedding_host &&
                           !parse({"infernix-serve", "model.ninfer"}).embedding_host,
                       "--embedding-host did not parse (default off)");

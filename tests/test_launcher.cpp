@@ -804,6 +804,7 @@ void test_library() {
                 check(supports_option(serve_table(), nano, option), "Nano expert tier options");
             }
             check(!supports_option(serve_table(), nano, "--expert-csf"), "NVFP4-only compression on Nano");
+            check(weight_sets(nano) == std::vector<std::string>{"dense8", "mixed8", "exact"}, "Nano's three weight sets");
             check(flag_value(defaults, "--spec") == "auto" && flag_value(defaults, "--kv-capacity") == "auto" &&
                   flag_value(defaults, "--max-concurrency") == "1" && flag_value(defaults, "--kv-dtype") == "int8" &&
                   flag_value(defaults, "--draft-tokens") == "auto" &&
@@ -952,6 +953,28 @@ void test_library() {
                   !q35.model->offloaded_experts && q35.model->needs_ngram_volume && q35.model->accepts_draft_model &&
                   q35.model->has_dflash2 && q35.model->has_mtp,
               "Qwen4-35B-A3B: its own family, resident experts, bundled drafters, a DSpine2 drafter artifact");
+        // --weights: an artifact whose dense layers are 16-bit runs as released or as a Dense8 version of it; a Dense8
+        // artifact has nothing to convert, and Mistral 5's third set goes from a saved launch.
+        for (const char* format : {"bf16", "q8_g32_fp16"}) {
+            Json dense_directory        = q35_directory;
+            dense_directory["objects"]  = Json::array({{{"id", "e"}, {"kind", "tensor"}, {"format", "nvfp4_mul"}, {"bytes", 3000}},
+                                                       {{"id", "d"}, {"kind", "tensor"}, {"format", format}, {"bytes", 1000}}});
+            dense_directory["bindings"] = {{"text/layers/0/moe/experts", {{"parts", Json::array({{{"object", "e"}}})}}},
+                                           {"text/layers/1/gdn/query", {{"parts", Json::array({{{"object", "d"}}})}}}};
+            const ParsedEntry dense     = parse_artifact_directory("Z:/models/q35-dense.infernix", id, dense_directory, 4096);
+            const bool converts         = std::string_view(format) == "bf16";
+            Args dense8{"--weights", "dense8", "--spec", "auto"}, mixed8{"--weights", "mixed8", "--spec", "auto"};
+            if (dense.model) {
+                (void)strip_unsupported_options(serve_table(), dense8, *dense.model);
+                (void)strip_unsupported_options(serve_table(), mixed8, *dense.model);
+            }
+            check(dense.model && supports_option(serve_table(), *dense.model, "--weights") == converts &&
+                      weight_sets(*dense.model) == (converts ? std::vector<std::string>{"exact", "dense8"} : std::vector<std::string>{}) &&
+                      option_support_json(serve_table(), *dense.model).at("weight_sets").size() == (converts ? 2U : 0U) &&
+                      has_flag(dense8, "--weights") == converts && !has_flag(mixed8, "--weights") && has_flag(mixed8, "--spec") &&
+                      !has_flag(default_args(serve_table(), LibraryScan{}, *dense.model), "--weights"),
+                  (std::string("Qwen4-35B-A3B's Dense8 choice, dense layers in ") + format).c_str());
+        }
         Json bare_directory = q35_directory;
         bare_directory["components"].erase("dflash2");
         const ParsedEntry bare = parse_artifact_directory("Z:/models/q35-bare.infernix", id, bare_directory, 4096);

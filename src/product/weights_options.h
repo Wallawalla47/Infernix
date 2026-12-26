@@ -8,10 +8,10 @@
 
 namespace infernix::product {
 
-inline Mistral5Weights parse_mistral5_weights(std::string_view text, std::string_view flag = "--weights") {
-    if (text == "dense8") { return Mistral5Weights::Dense8; }
-    if (text == "mixed8") { return Mistral5Weights::Mixed8; }
-    if (text == "exact") { return Mistral5Weights::Exact; }
+inline DenseWeights parse_dense_weights(std::string_view text, std::string_view flag = "--weights") {
+    if (text == "dense8") { return DenseWeights::Dense8; }
+    if (text == "mixed8") { return DenseWeights::Mixed8; }
+    if (text == "exact") { return DenseWeights::Exact; }
     throw std::invalid_argument(std::string(flag) + " expects dense8, mixed8 or exact");
 }
 

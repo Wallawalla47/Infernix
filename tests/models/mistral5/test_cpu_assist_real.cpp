@@ -183,7 +183,7 @@ void run(const char* file, const fs::path& dir) {
     auto exact = tail;
     exact.lossless = true;
     exact.kv_cache = KvCacheStorage::BFloat16;
-    exact.mistral5_weights = Mistral5Weights::Exact;
+    exact.dense_weights = DenseWeights::Exact;
     reject(exact);
     tail.fast_paths = true;
     auto invalid_rank = tail;

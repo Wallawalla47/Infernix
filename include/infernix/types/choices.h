@@ -24,12 +24,11 @@ enum class EnginePurpose : std::uint8_t {
     CausalScoring,
 };
 
-// Mistral 5 trunk weight representation. Exact refers to the stored
-// weights and does not select correctly rounded execution. Automatic
-// selects Exact for lossless and Served for ordinary and reference
-// execution. Default names the explicit MXFP8 + Q8 set.
-// Mistral 5's dense matrices: all large ones in Q8, the ones the checkpoint trained for 8 bits in Q8, or as stored.
-enum class Mistral5Weights : std::uint8_t { Dense8, Mixed8, Exact, Automatic };
+// The precision of the dense matrices, converted at load (--weights). Exact is the artifact's own, which does not select
+// correctly rounded execution (--lossless does). Mistral 5: all large ones in Q8 (Automatic, but for the lossless and
+// reference routes and 8-bit activations), the ones the checkpoint trained for 8 bits in Q8, or as stored.
+// Qwen4-35B-A3B: Dense8 runs an artifact with 16-bit dense layers as a Dense8 version of it; Automatic is as stored.
+enum class DenseWeights : std::uint8_t { Dense8, Mixed8, Exact, Automatic };
 enum class Mistral5ReferenceExperts : std::uint8_t { Mxfp8, Bf16 };
 
 enum class KvCapacityMode : std::uint8_t {

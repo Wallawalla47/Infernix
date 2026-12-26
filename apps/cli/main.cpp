@@ -409,7 +409,7 @@ int main(int argc, char** argv) {
         engine_options.expert_a16_activations   = cli.expert_a16_activations;
         engine_options.a8_activations           = cli.a8_activations;
         engine_options.q8_weights               = cli.q8_weights;
-        engine_options.mistral5_weights         = cli.weights;
+        engine_options.dense_weights            = cli.weights;
         engine_options.reference                = cli.reference;
         engine_options.mistral5_reference_experts = cli.reference_experts;
         engine_options.embedding_host           = cli.embedding_host;

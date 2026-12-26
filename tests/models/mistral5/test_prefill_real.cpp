@@ -64,7 +64,7 @@ std::vector<std::uint32_t> capture(Engine& engine, const std::vector<TokenId>& i
 void select_prompt_paths(EngineOptions& options) {
     if (!std::getenv("INFERNIX_TEST_MISTRAL5_FAST")) { return; }
     options.fast_paths = true;
-    options.mistral5_weights = Mistral5Weights::Dense8;
+    options.dense_weights = DenseWeights::Dense8;
     options.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt, FastPath::Q8DualInt8};
 }
 
@@ -73,7 +73,7 @@ void select_prompt_paths(EngineOptions& options) {
 // on BF16 tensor cores (Program::prompt_experts).
 constexpr std::uint32_t kWidestSharedCall = 1024;
 
-void wide_test(const char* path, const char* corpus, bool draft, Mistral5Weights weights) {
+void wide_test(const char* path, const char* corpus, bool draft, DenseWeights weights) {
     std::ifstream input(corpus);
     std::vector<TokenId> ids(16384);
     for (auto& id : ids) {
@@ -82,7 +82,7 @@ void wide_test(const char* path, const char* corpus, bool draft, Mistral5Weights
     EngineOptions opts;
     opts.artifact_path = path;
     opts.max_context = 16388;
-    opts.mistral5_weights = weights;
+    opts.dense_weights = weights;
     opts.expert_state_off = true;
     opts.kv_cache = KvCacheStorage::Int8Group64;
     opts.kv_capacity = KvCapacityPolicy::automatic();
@@ -149,6 +149,56 @@ void wide_test(const char* path, const char* corpus, bool draft, Mistral5Weights
     std::puts("PASS wide call logits and successors");
 }
 
+// A lone prompt of 57,000 tokens in calls of one chunk of 8,192 each, then in the automatic calls of up to two chunks of 16,384:
+// the same logits, and the same drafted reply behind them.
+void paired_chunks_test(const char* path, const char* corpus, DenseWeights weights) {
+    std::ifstream input(corpus);
+    std::vector<TokenId> ids(16384);
+    for (auto& id : ids) {
+        if (!(input >> id)) { throw std::runtime_error("need 16384 Tekken IDs"); }
+    }
+    for (std::size_t i = 0; ids.size() < 57000; ++i) { ids.push_back(ids[(i * 7 + i / 16384) % 16384]); }
+    EngineOptions opts;
+    opts.artifact_path = path;
+    opts.max_context = 57344;
+    opts.dense_weights = weights;
+    opts.expert_state_off = true;
+    opts.kv_cache = KvCacheStorage::Int8Group64;
+    opts.kv_capacity = KvCapacityPolicy::automatic();
+    opts.context_cache.enabled = opts.use_cuda_graph = opts.fast_paths = false;
+    opts.speculative.backend = SpeculativeBackend::Mtp;
+    opts.speculative.draft_tokens = 1;
+    std::vector<std::uint32_t> logits;
+    std::vector<TokenId> reply;
+    std::uint64_t routed = 0;
+    for (const auto width : {8192U, 0U}) {
+        opts.prefill_chunk = width;
+        Engine engine = infernix::test::start_engine(opts);
+        const auto words = capture(engine, ids, 57000, true);
+        RequestOptions request;
+        request.execution.requested_output_tokens = 7;
+        request.execution.sampling.temperature = 0.0F;
+        request.stop.include_model_defaults = false;
+        request.output.raw = true;
+        const auto result = engine.generate(engine.prepare_tokens(ids), request);
+        if (!result.expert_cache || !result.speculative.rounds) { throw std::runtime_error("missing counters of a long prompt"); }
+        const auto seen = result.expert_cache->routed - result.expert_cache->decode_routed;
+        if (width) {
+            logits = words;
+            reply  = result.generated_token_ids;
+            routed = seen;
+            continue;
+        }
+        // Each call counts a layer's experts once: seven calls against one, or against two where the cache cannot lend the four
+        // chunks' memory.
+        std::printf("experts of the prompt's calls: %llu, before %llu; one call is a seventh\n", static_cast<unsigned long long>(seen),
+                    static_cast<unsigned long long>(routed));
+        if (seen * 9 > routed * 4) { throw std::runtime_error("the prompt's chunks did not share calls"); }
+        if (words != logits || result.generated_token_ids != reply) { throw std::runtime_error("chunks in one call change the output"); }
+    }
+    std::puts("PASS two chunks in one call");
+}
+
 void graph_test(const char* path, const char* corpus) {
     std::ifstream input(corpus);
     std::vector<TokenId> ids(4096);
@@ -177,8 +227,8 @@ void graph_test(const char* path, const char* corpus) {
         for (int i = 0; i < 4; ++i) {
             auto invalid = opts;
             if (i == 0) { invalid.fast_paths = false; }
-            if (i == 1) { invalid.mistral5_weights = Mistral5Weights::Dense8; }
-            if (i == 2) { invalid.mistral5_weights = Mistral5Weights::Exact; }
+            if (i == 1) { invalid.dense_weights = DenseWeights::Dense8; }
+            if (i == 2) { invalid.dense_weights = DenseWeights::Exact; }
             if (i == 3) { invalid.fast_path_candidates.push_back(FastPath::Bf16PromptMma); }
             try { (void)Engine::plan(invalid); }
             catch (const std::invalid_argument&) { continue; }
@@ -307,7 +357,7 @@ void lent_test(const char* path, const char* corpus) {
     }
     EngineOptions opts;
     opts.artifact_path = path;
-    opts.mistral5_weights = Mistral5Weights::Dense8;
+    opts.dense_weights = DenseWeights::Dense8;
     opts.max_context = 4160;
     opts.max_concurrency = 2;
     opts.kv_capacity = KvCapacityPolicy::automatic();
@@ -492,8 +542,12 @@ int main() {
             lent_test(path, corpus);
         } else if (const auto* mode = std::getenv("INFERNIX_TEST_MISTRAL5_WIDE")) {
             const auto weights = std::getenv("INFERNIX_TEST_MISTRAL5_WIDE_MIXED8")
-                                     ? Mistral5Weights::Mixed8 : Mistral5Weights::Dense8;
-            wide_test(path, corpus, *mode == '1', weights);
+                                     ? DenseWeights::Mixed8 : DenseWeights::Dense8;
+            if (*mode == '2') {
+                paired_chunks_test(path, corpus, weights);
+            } else {
+                wide_test(path, corpus, *mode == '1', weights);
+            }
         } else {
             prompt_routes(path, corpus);
         }

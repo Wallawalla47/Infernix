@@ -104,6 +104,7 @@ bool supports_option(const OptionTable& table, const ScannedModel& model, std::s
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
+    if (flag == "--weights") { return !weight_sets(model).empty(); }
     // YaRN raises the context ceiling to the native length times its factor, at most the Engine's 1,048,576 positions
     // (qwen4 TextConfig::context_ceiling): a model whose native length is already that (Qwen4-35B-A3B) has nothing to
     // gain from it.
@@ -139,6 +140,13 @@ std::vector<std::string> spec_values(const ScannedModel& model) {
     if (model.has_dspark) { values.emplace_back("dspark"); }
     if (model.accepts_draft_model && dspine_target) { values.emplace_back("dspine"); }
     return values;
+}
+
+std::vector<std::string> weight_sets(const ScannedModel& model) {
+    // A model the launcher does not know is not restricted: infernix-serve is the one to say.
+    if (model_kind(model) == ModelKind::Mistral5 || model_kind(model) == ModelKind::Unknown) { return {"dense8", "mixed8", "exact"}; }
+    if (model.bf16_dense) { return {"exact", "dense8"}; }
+    return {};
 }
 
 bool keeps_experts_offloaded(const Args& args) {
@@ -199,6 +207,10 @@ std::vector<std::string> strip_unsupported_options(const OptionTable& table, Arg
     if (model_kind(model) != ModelKind::Mistral5 && flag_value(args, "--kv-dtype") == "fp8-blocked") {
         drop("--kv-dtype");
     }
+    if (const std::optional<std::string> weights = flag_value(args, "--weights")) {
+        const std::vector<std::string> sets = weight_sets(model);
+        if (std::find(sets.begin(), sets.end(), *weights) == sets.end()) { drop("--weights"); }
+    }
     if (const std::optional<std::string> spec = flag_value(args, "--spec")) {
         const std::vector<std::string> values = spec_values(model);
         if (std::find(values.begin(), values.end(), *spec) == values.end()) { drop("--spec"); }
@@ -221,7 +233,7 @@ nlohmann::json option_support_json(const OptionTable& table, const ScannedModel&
     for (const std::string_view flag : {"--expert-a4-activations", "--a16-activations", "--lm-head-draft"}) {
         note(flag);
     }
-    return {{"unsupported", unsupported}, {"spec_values", spec_values(model)},
+    return {{"unsupported", unsupported}, {"spec_values", spec_values(model)}, {"weight_sets", weight_sets(model)},
             {"fp8_blocked", model_kind(model) == ModelKind::Mistral5},
             {"context_auto", supports_context_auto(model)}};
 }

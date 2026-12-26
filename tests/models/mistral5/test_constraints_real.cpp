@@ -71,6 +71,7 @@ std::string read_file(const char* path) {
 struct Walk {
     std::string reasoning, content;
     std::vector<infernix::GeneratedToolCall> calls;
+    std::vector<infernix::ToolCallDelta> steps; // the calls as a stream received them, one entry a call
     FinishReason finish = FinishReason::None;
     bool applied        = false;
 };
@@ -120,7 +121,7 @@ Walk walk(Context& c, m5::OutputSession& session, std::mt19937& rng, std::size_t
         const double u = unit(rng);
         const std::vector<TokenId>& pool = u < 0.35 && !special.empty() ? special : u < 0.75 && !single.empty() ? single : legal;
         const TokenId token = pool[std::uniform_int_distribution<std::size_t>(0, pool.size() - 1)(rng)];
-        if (step == 3) { // a token outside the mask is refused; the session goes on from its committed state
+        if (step % 5 == 3) { // a token outside the mask is refused, also inside a call; the session goes on from its committed state
             for (const TokenId candidate : {c.t.eos, c.t.think, c.t.tool_calls, c.t.args, TokenId{0}, TokenId{1000}}) {
                 if (allowed(mask, candidate)) { continue; }
                 bool refused = false;
@@ -135,8 +136,21 @@ Walk walk(Context& c, m5::OutputSession& session, std::mt19937& rng, std::size_t
         }
         const auto decision =
             session.preview_model({&token, 1}, static_cast<std::uint32_t>(limit - step), FinishReason::OutputLimit);
-        for (const auto& delta : session.commit_preview()) {
+        const m5::PublishedOutput published = session.commit_preview();
+        for (const auto& delta : published) {
             (delta.channel == OutputChannel::Reasoning ? out.reasoning : out.content) += delta.text;
+        }
+        for (const auto& step : published.tool_calls()) {
+            const bool opens = step.index == out.steps.size();
+            check(opens ? !step.name.empty() : step.name.empty() && step.index + 1U == out.steps.size() && !out.steps.back().complete,
+                  name + ": a call's steps come in order, the name first");
+            check(!throws([&] { (void)Json(step.arguments).dump(); }), name + ": a step's arguments are whole characters");
+            if (opens) {
+                out.steps.push_back(step);
+            } else if (!out.steps.empty()) {
+                out.steps.back().arguments += step.arguments;
+                out.steps.back().complete = step.complete;
+            }
         }
         if (decision.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl) {
             const std::vector<TokenId> control(session.pending_control_tokens().begin(),
@@ -155,6 +169,14 @@ Walk walk(Context& c, m5::OutputSession& session, std::mt19937& rng, std::size_t
         }
     }
     out.calls = session.take_tool_calls();
+    // A stream has every call the turn made, as it made it, and at most one more that the limit cut.
+    check(out.steps.size() == out.calls.size() || (out.steps.size() == out.calls.size() + 1 && !out.steps.back().complete &&
+                                                   out.finish != FinishReason::StopToken),
+          name + ": the stream's calls are the turn's");
+    for (std::size_t i = 0; i < std::min(out.calls.size(), out.steps.size()); ++i) {
+        check(out.steps[i].complete && out.steps[i].name == out.calls[i].name && out.steps[i].arguments == out.calls[i].arguments_json,
+              name + ": a call is what its steps say");
+    }
     return out;
 }
 

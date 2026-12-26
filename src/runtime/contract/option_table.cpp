@@ -24,6 +24,7 @@ constexpr OptionModels kAll      = kQwenModels | kInkling | kMistral5 | kMuse;
 constexpr OptionModels kOffload = kMoeOff | kFlash | kQwen4Moe | kMistral5;
 
 constexpr std::string_view kOffloadedExperts = "applies to models with offloaded experts";
+constexpr std::string_view kDenseWeights     = "requires Mistral 5 or Qwen4-35B-A3B";
 constexpr std::string_view kQwenPromptKernel = "selects a Qwen3.5 prompt-attention kernel";
 constexpr std::string_view kMediaPipeline    = "sizes the media pipeline of the Qwen models, Mistral 5 and Muse Glimmer 1.5";
 constexpr std::string_view kNgramVolume      = "configures the Qwen4 models' n-gram embedding volume";
@@ -37,8 +38,9 @@ constexpr std::string_view kQwenLoop =
 // passes}. Where a kind is in none of the three masks its start refuses the option in its own words, or by another
 // option it needs.
 constexpr std::array kRules = {
-    OptionRule{"--weights", kMistral5, kQwenModels | kInkling | kMuse, "requires Mistral 5",
-               [](const EngineOptions& o) { return o.mistral5_weights != Mistral5Weights::Automatic; }},
+    // Flash-Next refuses it at its start, which first learns there which Qwen4 model the artifact holds (construct_qwen4).
+    OptionRule{"--weights", kMistral5 | kQwen4Moe, kQwen35Models | kInkling | kMuse, kDenseWeights,
+               [](const EngineOptions& o) { return o.dense_weights != DenseWeights::Automatic; }, kFlash},
     OptionRule{"--vision", kAll, 0, "", nullptr},
     OptionRule{"--vision-offload", kAll, 0, "", nullptr},
     OptionRule{"--vision-max-merged", kQwenModels | kInkling | kMistral5, kMuse,

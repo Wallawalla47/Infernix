@@ -348,7 +348,7 @@ int main(int argc, char** argv) {
         engine_options.expert_a16_activations = options.expert_a16_activations;
         engine_options.a8_activations        = options.a8_activations;
         engine_options.q8_weights            = options.q8_weights;
-        engine_options.mistral5_weights      = options.weight_set;
+        engine_options.dense_weights         = options.weight_set;
         engine_options.embedding_host        = options.embedding_host;
         engine_options.head_screens          = options.head_screens;
         engine_options.context_cache.enabled            = false;

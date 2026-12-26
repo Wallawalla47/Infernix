@@ -41,7 +41,7 @@ bool prompt_paths_registered(const EngineOptions& o) {
 
 // The exact set holds no Q8 matrix.
 bool prompt_path_applies(const EngineOptions& o, FastPath path) {
-    return path != FastPath::Q8DualInt8 || o.mistral5_weights != Mistral5Weights::Exact;
+    return path != FastPath::Q8DualInt8 || o.dense_weights != DenseWeights::Exact;
 }
 
 // The head screen is qualified for generation in the same one, with
@@ -157,11 +157,11 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (o.max_context < 2 || o.max_context > 1048576 || o.rope_yarn_factor != 1.0F) {
         throw std::invalid_argument("Mistral 5 requires a native context in [2,1048576] and no YaRN override");
     }
-    if (o.mistral5_weights == Mistral5Weights::Automatic) {
+    if (o.dense_weights == DenseWeights::Automatic) {
         // The design reference and 8-bit activations read the
         // checkpoint's own scales, which leave its other matrices in BF16.
-        o.mistral5_weights = o.reference || o.a8_activations ? Mistral5Weights::Mixed8
-                           : o.lossless ? Mistral5Weights::Exact : Mistral5Weights::Dense8;
+        o.dense_weights = o.reference || o.a8_activations ? DenseWeights::Mixed8
+                           : o.lossless ? DenseWeights::Exact : DenseWeights::Dense8;
     }
     // The profile the bundled Q2 drafter was timed on (design §16.3).
     const bool measured = !scoring && !o.lossless && !o.a8_activations && !o.expert_a4_activations && q2_draft &&
@@ -201,7 +201,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     } else if (o.mistral5_reference_experts) {
         throw std::invalid_argument("--reference-experts requires --reference");
     }
-    if (o.lossless && !o.reference && o.mistral5_weights != Mistral5Weights::Exact) {
+    if (o.lossless && !o.reference && o.dense_weights != DenseWeights::Exact) {
         throw std::invalid_argument("Mistral 5 --lossless requires exact weights");
     }
     const bool reference_cache = o.reference && o.kv_cache == KvCacheStorage::Fp8Blocked;
@@ -270,8 +270,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         o.expert_ram_layout != ExpertRamLayout::Exclusive) {
         throw std::invalid_argument("invalid Mistral 5 expert RAM layout");
     }
-    if (o.mistral5_weights != Mistral5Weights::Dense8 && o.mistral5_weights != Mistral5Weights::Mixed8 &&
-        o.mistral5_weights != Mistral5Weights::Exact) {
+    if (o.dense_weights != DenseWeights::Dense8 && o.dense_weights != DenseWeights::Mixed8 &&
+        o.dense_weights != DenseWeights::Exact) {
         throw std::invalid_argument("invalid Mistral 5 weights");
     }
     if (o.prefill_chunk > m::kMaxPrefillChunk) { throw std::invalid_argument("Mistral 5 chunk exceeds 16384"); }
@@ -442,7 +442,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     artifact::Binder resources(reader);
     const auto token = resources.resource("text", "tekken.json");
     const auto bind = [&](bool streamed) {
-        auto p = m::plan_trunk(reader, o.mistral5_weights, {
+        auto p = m::plan_trunk(reader, o.dense_weights, {
             .lossless = o.lossless, .reference = o.mistral5_reference_experts, .a8 = o.a8_activations,
             .a4_prompt = o.expert_a4_activations,
             .vision = o.enable_vision ? std::optional(o.vision_offload) : std::nullopt,
@@ -466,8 +466,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto adapters = plan.lora_bytes() + plan.cut_bytes();
     const auto weights = plan.device_bytes() - adapters;
     WeightConversionSummary conversion;
-    conversion.weight_set = o.mistral5_weights == Mistral5Weights::Dense8 ? "dense8"
-                          : o.mistral5_weights == Mistral5Weights::Mixed8 ? "mixed8" : "exact";
+    conversion.weight_set = o.dense_weights == DenseWeights::Dense8 ? "dense8"
+                          : o.dense_weights == DenseWeights::Mixed8 ? "mixed8" : "exact";
     conversion.matrices = plan.converted.matrices.size();
     for (const auto& item : plan.converted.matrices) {
         const auto count = item.geometry.elements;
@@ -964,9 +964,9 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     // Part of the saved prefix identity, so it names the actual forms.
     const bool mxfp8 = conversion.mxfp8_parameters != 0;
-    const char* set = o.mistral5_weights == Mistral5Weights::Dense8
+    const char* set = o.dense_weights == DenseWeights::Dense8
                           ? (mxfp8 ? "dense8 (MXFP8 + Q8)" : "dense8 (Q8)")
-                    : o.mistral5_weights == Mistral5Weights::Mixed8
+                    : o.dense_weights == DenseWeights::Mixed8
                           ? (mxfp8 ? "mixed8 (MXFP8 + BF16)" : "mixed8 (Q8 + BF16)") : "exact (BF16)";
     publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                        "Mistral 5 weights %s, %zu converted matrices, %.2f GiB resident on GPU, "

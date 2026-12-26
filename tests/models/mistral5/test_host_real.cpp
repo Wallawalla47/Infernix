@@ -22,7 +22,7 @@ void test(const char* path) {
     o.artifact_path = path;
     o.expert_state_off = true;
     // The reference is mixed8, the set --a8-activations takes; automatic resolves to dense8 without it.
-    o.mistral5_weights = Mistral5Weights::Mixed8;
+    o.dense_weights = DenseWeights::Mixed8;
     o.max_context = 128;
     o.kv_cache = KvCacheStorage::Int8Group64;
     o.kv_capacity = KvCapacityPolicy::automatic();
@@ -94,7 +94,7 @@ void test(const char* path) {
     incompatible = o;
     incompatible.lossless = true;
     incompatible.kv_cache = KvCacheStorage::BFloat16;
-    incompatible.mistral5_weights = Mistral5Weights::Exact;
+    incompatible.dense_weights = DenseWeights::Exact;
     reject(incompatible);
     const auto mx = score(false);
     o.prefill_chunk = 8;
@@ -104,10 +104,10 @@ void test(const char* path) {
     check(reference == score(false), "stale A16 binding");
     o.expert_a16_activations = false;
     o.prefill_chunk = 3;
-    o.mistral5_weights = Mistral5Weights::Dense8;
+    o.dense_weights = DenseWeights::Dense8;
     const auto dense = score(false);
     check(reference != dense && score(true) == dense, "stale Q8 binding");
-    o.mistral5_weights = Mistral5Weights::Mixed8;
+    o.dense_weights = DenseWeights::Mixed8;
     check(reference == score(false), "mixed8 rebind");
     o.logits_dtype = LogitsDtype::BF16;
     const auto bf16 = score(false);

@@ -412,10 +412,14 @@ std::string usage_text(const char* argv0) {
            "                           Nano experiment uses MXFP8 inputs on checkpoint-scaled\n"
            "                           dense and routed expert products at all widths.\n"
            "                           Expert misses run on the GPU. Use explicit MTP.\n"
-           "  --weights SET            Mistral 5 dense matrices: dense8 (the default, all large ones in 8 bits),\n"
-           "                           mixed8 (attention and feed-forward in 8 bits) or exact (as stored).\n"
+           "  --weights SET            Precision of the dense layers, converted while loading.\n"
+           "                           Qwen4-35B-A3B: exact (the default, as stored) or dense8, which\n"
+           "                           runs an artifact with 16-bit dense layers as a Dense8 version\n"
+           "                           of it: faster, slightly less exact, less VRAM.\n"
+           "                           Mistral 5: dense8 (the default, all large ones in 8 bits),\n"
+           "                           mixed8 (attention and feed-forward in 8 bits) or exact. Its\n"
            "                           --reference and --a8-activations use mixed8 if omitted.\n"
-           "                           (--lossless requires exact and selects it if omitted)\n"
+           "                           --lossless takes exact, and uses it if omitted\n"
            "  --reference              Mistral 5 text reference, fp8-blocked KV by default\n"
            "                           or --kv-dtype bf16, no drafts\n"
            "  --reference-experts SET  routed inputs for --reference: mxfp8 (default) or bf16\n"
@@ -828,7 +832,7 @@ Options parse_options(int argc, char** argv, product::ArtifactArchitectureReader
         } else if (arg == "--q8-weights") {
             options.q8_weights = true;
         } else if (arg == "--weights") {
-            options.weights = product::parse_mistral5_weights(value(arg));
+            options.weights = product::parse_dense_weights(value(arg));
         } else if (arg == "--embedding-host") {
             options.embedding_host = true;
         } else if (arg == "--stop-token-id") {

@@ -22,7 +22,7 @@
 //                    [--ngram-draft-tokens N|auto] [--draft-tree-nodes auto|LIST] [--draft-model FILE]
 //                    [--prefix-reuse [--warm-tokens N]] [--kv-tokens N]
 //   route options: [--reproducible] [--fast-path NAME]... [--no-fast-path NAME]... [--kv-dtype K] [--logits-dtype fp32|bf16]
-//   Nano: [--weights dense8|mixed8|exact] [--design --reference-experts mxfp8|bf16]
+//   Nano: [--weights dense8|mixed8|exact] [--design --reference-experts mxfp8|bf16]; Qwen4-35B-A3B: [--weights dense8|exact]
 //                  [--prefill-chunk N] [--ngram-volume FILE] [--expert-a4-activations] [--a16-activations]
 //                  [--a8-activations]
 //
@@ -58,6 +58,7 @@
 #include "iqs_corpus.h"
 #include "llama_kld.h"
 #include "infernix/engine.h"
+#include "infernix/model_kinds.h"
 #include "product/logits_options.h"
 #include "product/speculative_options.h"
 #include "product/weights_options.h"
@@ -130,7 +131,7 @@ struct Options {
     bool noise_scale_named     = false; // --noise-scale given (verify of a reference that lacks the scale)
     std::string kv             = "bf16";
     bool kv_explicit           = false;
-    infernix::Mistral5Weights weights = infernix::Mistral5Weights::Automatic;
+    infernix::DenseWeights weights = infernix::DenseWeights::Automatic;
     std::optional<infernix::Mistral5ReferenceExperts> reference_experts;
     std::string logits         = "fp32"; // --logits-dtype, every route and reference
     bool reproducible          = false;
@@ -257,7 +258,7 @@ Options parse(int argc, char** argv) {
             out.kv = value();
             out.kv_explicit = true;
         } else if (option == "--weights") {
-            out.weights = infernix::product::parse_mistral5_weights(value());
+            out.weights = infernix::product::parse_dense_weights(value());
         } else if (option == "--reference-experts") {
             out.reference_experts = infernix::product::parse_mistral5_reference_experts(value());
         } else if (option == "--logits-dtype") {
@@ -352,7 +353,7 @@ Options parse(int argc, char** argv) {
     if (out.concurrency == 0 || out.concurrency > 8) { throw std::invalid_argument("--concurrency must be 1..8"); }
     if (out.softcap > 0.0 && !out.round_logits) { throw std::invalid_argument("--softcap needs --round-logits bf16"); }
     if (out.stride != 1 && out.command != "llama-rows") { throw std::invalid_argument("--stride is llama-rows' option"); }
-    if ((out.weights != infernix::Mistral5Weights::Automatic || out.reference_experts) &&
+    if ((out.weights != infernix::DenseWeights::Automatic || out.reference_experts) &&
         out.command != "reference" && out.command != "prefill" && out.command != "decode") {
         throw std::invalid_argument("--weights and --reference-experts belong to reference, prefill or decode");
     }
@@ -452,6 +453,10 @@ void refuse_output_collisions(const Options& options, std::initializer_list<cons
 // The same artifact can materialize three different sets of operands.
 // Bind the effective selection, including automatic defaults, to every
 // part and arm. A verifier restores this before loading its Engine.
+bool is_nano(const infernix::LoadSummary& load) {
+    return load.architecture == infernix::model_kind(infernix::OptionModel::Mistral5).architecture;
+}
+
 json nano_settings(const infernix::Engine& engine, const infernix::LoadSummary& load) {
     const auto& options = engine.options();
     const auto& converted = load.weights_converted_at_load;
@@ -479,7 +484,11 @@ json load_json(const infernix::Engine& engine) {
                 {"fast_paths_applicable", load.fast_paths_applicable},
                 {"request_invariant", load.request_invariant},
                 {"load_seconds", load.load_seconds}};
-    if (load.weights_converted_at_load) { result["mistral5"] = nano_settings(engine, load); }
+    if (is_nano(load)) {
+        result["mistral5"] = nano_settings(engine, load);
+    } else if (load.weights_converted_at_load) {
+        result["weights"] = load.weights_converted_at_load->weight_set;
+    }
     return result;
 }
 
@@ -567,7 +576,7 @@ std::string rounding_label(const Options& options) {
 void apply_route(const Options& options, infernix::EngineOptions& engine_options) {
     engine_options.artifact_path         = options.artifact;
     engine_options.kv_cache              = kv_storage(options.kv);
-    engine_options.mistral5_weights      = options.weights;
+    engine_options.dense_weights         = options.weights;
     engine_options.logits_dtype          = infernix::product::parse_logits_dtype(options.logits);
     engine_options.fast_paths            = !options.reproducible;
     engine_options.fast_path_candidates  = options.candidates;
@@ -645,7 +654,7 @@ json reference_identity(const Options& options, const infernix::Engine& engine) 
                 {"noise_scale", options.noise_scale},
                 {"expert_a4_activations", options.expert_a4_activations},
                 {"prefill_signature", load.prefill_signature}};
-    if (load.weights_converted_at_load) { identity["mistral5"] = nano_settings(engine, load); }
+    if (is_nano(load)) { identity["mistral5"] = nano_settings(engine, load); }
     return identity;
 }
 
@@ -840,7 +849,7 @@ infernix::EngineOptions reference_engine(const Options& options, std::uint32_t w
     engine_options.kv_capacity           = infernix::KvCapacityPolicy::explicit_capacity(window_tokens);
     engine_options.kv_cache              = options.design ? kv_storage(options.kv) : infernix::KvCacheStorage::BFloat16;
     engine_options.kv_cache_auto         = options.design && !options.kv_explicit;
-    engine_options.mistral5_weights      = options.weights;
+    engine_options.dense_weights         = options.weights;
     engine_options.mistral5_reference_experts = options.reference_experts;
     engine_options.logits_dtype          = infernix::product::parse_logits_dtype(options.logits);
     engine_options.prefill_chunk         = window_tokens;
@@ -1026,7 +1035,7 @@ int run_verify(Options options) {
     options.kv_explicit = true;
     const auto nano = meta.value("load", json::object()).value("mistral5", json(nullptr));
     if (!nano.is_null()) {
-        options.weights = infernix::product::parse_mistral5_weights(nano.at("weights").get<std::string>());
+        options.weights = infernix::product::parse_dense_weights(nano.at("weights").get<std::string>());
         if (options.design) {
             options.reference_experts = infernix::product::parse_mistral5_reference_experts(
                 nano.at("reference_experts").get<std::string>());
@@ -1255,7 +1264,7 @@ int run_prefill(const Options& options) {
     json baseline;
     const auto references = read_reference(options, corpus, windows, engine_vocabulary(engine), &baseline);
     const json files      = evaluated_files(options);
-    if (options.noise_seed && engine.load_summary().weights_converted_at_load) {
+    if (options.noise_seed && is_nano(engine.load_summary())) {
         Options clean = options;
         clean.noise_seed = 0;
         clean.noise_units = Options{}.noise_units;

@@ -8,7 +8,7 @@
 
 namespace infernix::models::mistral5 {
 
-using WeightSet = Mistral5Weights;
+using WeightSet = DenseWeights;
 enum class ProjectionForm { Stored, Q8, Mxfp8A8, Draft };
 
 struct Member {

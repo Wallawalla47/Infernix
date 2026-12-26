@@ -28,6 +28,15 @@ export function run(): string[] {
   check(limits("--prefill-chunk", "muse_glimmer_text") === "1,2048,1", `Muse's prefill chunk: ${limits("--prefill-chunk", "muse_glimmer_text")}`);
   check(limits("--top-k", "qwen3_5_text") === "0,20," && limits("--prefill-chunk", "qwen3_5_text") === "128,,128", "the other models' limits");
 
+  // --weights: Mistral 5's three sets, and on Qwen4-35B-A3B the released weights or a Dense8 version of them.
+  const sets = (modelType: string) => {
+    const control = FORM_SECTIONS.flatMap((section) => section.controls).find((entry) => entry.flag === "--weights");
+    const own = control ? controlFor(control, modelType) : undefined;
+    return own?.kind === "select" ? `${own.label}: ${own.options.map((option) => option.value).join()}` : "none";
+  };
+  check(sets("mistral_large5") === "Mistral 5 weights: dense8,mixed8,exact", `Nano's weight sets: ${sets("mistral_large5")}`);
+  check(sets("qwen4_moe_text") === "Dense layers: dense8", `Qwen4-35B-A3B's weight sets: ${sets("qwen4_moe_text")}`);
+
   // U-3: rounded to whole seconds before minutes and hours are split, so 59.96 s is never "60.0 s" or "0m 60s".
   const seconds: [number, string][] = [
     [0.25, "250 ms"],

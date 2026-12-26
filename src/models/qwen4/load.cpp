@@ -1,4 +1,5 @@
 #include "models/lora_pair.h"
+#include "models/q8_weights.h"
 #include "models/qwen4/load.h"
 
 #include "artifact/binder.h"
@@ -608,6 +609,69 @@ std::vector<artifact::ObjectHandle> packable_objects(const TextWeights& w, const
     return out;
 }
 
+// The objects --weights dense8 converts to Q8 at load (LoadOptions::dense8): the matrices a Dense8 artifact stores in Q8
+// (tools/convert/official_recipes.py _flash_next_dense8: the GDN query/key/value/z and output projections, the QSA output
+// projection, the shared experts, the hyper-connection mixers, the PLE projections, the final mixer and the text head),
+// and the QSA input parent, which a Dense8 artifact keeps in BF16 and its default route reads through an 8-bit copy
+// (LoadOptions::parent_q8): converted itself, it needs no copy. The GDN a/b projections, the router, the shared expert's
+// score and the embedding stay BF16, and the drafters as stored. The rounding is the converter's (Q8Order::ConverterRows), so
+// the bit-exact NVFP4 artifact's matrices become its Dense8 artifact's words. An artifact that stores the set in Q8 already is a Dense8 one:
+// nothing of it changes, its QSA input parents included. A matrix that is neither BF16 nor Q8, or shares its object with a weight outside the
+// set, refuses the option.
+std::vector<artifact::ObjectHandle> dense8_objects(const TextWeights& w, const std::vector<PendingWeight>& pending,
+                                                   const artifact::Reader& reader) {
+    std::vector<bool> selected(pending.size(), false);
+    const auto mark = [&](std::initializer_list<WeightId> ids) {
+        for (const WeightId id : ids) {
+            if (id.valid()) { selected.at(id.index) = true; }
+        }
+    };
+    const auto mark_mixer = [&](const HyperConnectionWeights& hc) { mark({hc.down, hc.up, hc.inject}); };
+    mark({w.output_head});
+    mark_mixer(w.final_mixer);
+    for (const BlockWeights& block : w.layers) {
+        mark_mixer(block.attn_hc);
+        mark_mixer(block.mlp_hc);
+        if (const auto* a = std::get_if<AttentionWeights>(&block.mixer)) {
+            mark({a->query, a->gate, a->key, a->value, a->index_query, a->index_key, a->output});
+        }
+        if (const auto* g = std::get_if<GdnWeights>(&block.mixer)) { mark({g->query, g->key, g->value, g->z, g->output}); }
+        mark({block.moe.shared_gate, block.moe.shared_up, block.moe.shared_down});
+        if (block.ple) { mark({block.ple->key_projection, block.ple->value_projection}); }
+    }
+    struct Readers {
+        std::string name; // one of its parameters in the set
+        bool all = true;  // every parameter on it is in the set and device-resident
+    };
+    std::map<std::size_t, Readers> objects;
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        for (const auto& part : pending[i].reference.binding.parts) {
+            auto& readers = objects[part.object.index];
+            readers.all   = readers.all && selected[i] && pending[i].reference.residency == Residency::Device;
+            if (selected[i]) { readers.name = pending[i].reference.name; }
+        }
+    }
+    std::vector<artifact::ObjectHandle> out;
+    if (reader.geometry(pending.at(w.output_head.index).reference.binding.parts.front().object).format == QType::Q8_G32_FP16) { return out; }
+    for (const auto& [index, readers] : objects) {
+        if (readers.name.empty()) { continue; }
+        const artifact::ObjectHandle handle{index};
+        const auto& g = reader.geometry(handle);
+        if (g.format == QType::Q8_G32_FP16) { continue; }
+        if (g.format != QType::BF16) {
+            throw ArtifactError("--weights dense8 converts 16-bit dense layers at load, and this artifact stores " + readers.name +
+                                " as " + std::string(artifact::format_name(g.format)) + ": leave --weights out");
+        }
+        if (!readers.all || g.layout != QuantLayout::Contiguous || g.shape.size() != 2 || g.shape[1] % 32 != 0 ||
+            g.shape[0] > std::numeric_limits<std::int32_t>::max() || g.shape[1] > std::numeric_limits<std::int32_t>::max()) {
+            throw ArtifactError("--weights dense8: " + readers.name + " is not a matrix of its own that converts to 8 bits: leave "
+                                "--weights out");
+        }
+        out.push_back(handle);
+    }
+    return out;
+}
+
 // Packs the transient BF16 objects (models/bf16_packing.h: count pass, one block for every plane, pack pass), points
 // the bound views at the packed parents and frees the BF16 copies. `host_objects` are packed through a device staging
 // block into pinned host memory (one block, mapped for the device).
@@ -672,6 +736,18 @@ struct LoadPlan::Impl {
     // device memory, and into pinned host memory (the token embedding: packable_embedding), a pin after the block's.
     std::vector<artifact::ObjectHandle> packed_objects, packed_host_objects;
     std::uint64_t packed_bytes = 0, packed_host_bytes = 0;
+    // LoadOptions::dense8: the transient BF16 objects converted to Q8 at load, and their bytes before and after.
+    std::vector<artifact::ObjectHandle> q8_objects;
+    std::uint64_t q8_source_bytes = 0, q8_bytes = 0;
+
+    // An object's format and layout once loaded, but for bf16_p12 packing: Q8 rows where the load converts it.
+    [[nodiscard]] std::pair<QType, QuantLayout> loaded_form(const artifact::Reader& reader, artifact::ObjectHandle object) const {
+        if (std::find(q8_objects.begin(), q8_objects.end(), object) != q8_objects.end()) {
+            return {QType::Q8_G32_FP16, QuantLayout::RowSplit};
+        }
+        const WeightGeometry& g = reader.geometry(object);
+        return {g.format, g.layout};
+    }
     // LoadOptions::ablate: the sidecar, read at planning so a broken one fails before the weights load.
     std::optional<AblateSidecarBinding> ablate;
     // LoadOptions::loop_adapter: the adapter, read and checked at planning (its config is in config.text.loop).
@@ -813,8 +889,25 @@ std::uint64_t LoadPlan::device_bytes() const {
 
 std::vector<std::uint64_t> LoadPlan::device_allocations() const {
     std::vector<std::uint64_t> out{impl_->materialization.device_capacity_bytes};
+    if (impl_->q8_bytes != 0) { out.push_back(impl_->q8_bytes); }
     if (impl_->packed_bytes != 0) { out.push_back(impl_->packed_bytes); }
     if (impl_->draft_materialization) { out.push_back(impl_->draft_materialization->device_capacity_bytes); }
+    return out;
+}
+
+std::optional<WeightConversionSummary> LoadPlan::dense8_conversion() const {
+    if (impl_->q8_objects.empty()) { return std::nullopt; }
+    WeightConversionSummary out;
+    out.weight_set    = "dense8";
+    out.matrices      = impl_->q8_objects.size();
+    out.bf16_bytes    = impl_->q8_source_bytes; // BF16 matrices, nothing but their words
+    out.encoded_bytes = impl_->q8_bytes;
+    const auto& head  = impl_->pending.at(impl_->weights.output_head.index).reference.binding.parts;
+    for (const artifact::ObjectHandle object : impl_->q8_objects) {
+        const std::uint64_t parameters = impl_->materialization.source->geometry(object).elements;
+        const bool in_head = std::any_of(head.begin(), head.end(), [&](const auto& part) { return part.object == object; });
+        (in_head ? out.q8_head_parameters : out.q8_projection_parameters) += parameters;
+    }
     return out;
 }
 
@@ -844,7 +937,7 @@ std::uint64_t LoadPlan::parent_q8_bytes() const {
     const auto format = [&](artifact::ObjectHandle object) {
         return std::find(impl_->packed_objects.begin(), impl_->packed_objects.end(), object) != impl_->packed_objects.end()
                    ? QType::BF16_P12
-                   : artifact::parse_format(reader.directory().tensor(object).format);
+                   : impl_->loaded_form(reader, object).first;
     };
     // As execution::Parameters makes them: only on an artifact whose GDN projections are Q8 (Dense8), one copy per
     // attention block whose six input projections are one BF16 Contiguous parent with k a multiple of 32, laid out in
@@ -1029,6 +1122,16 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             out->weights.proposal = proposal;
         }
     }
+    if (options.dense8) {
+        // Every weight that could share an object with the set is bound by now; the checks below and the fast paths'
+        // configuration read these objects as they will be loaded (loaded_form).
+        out->q8_objects = dense8_objects(out->weights, bindings.weights, reader);
+        for (const auto object : out->q8_objects) {
+            binder.mark_device_transient(object);
+            out->q8_source_bytes += reader.geometry(object).bytes;
+            out->q8_bytes += q8_bytes(reader.geometry(object), Q8Order::ConverterRows);
+        }
+    }
     // The converter's 2-bit screens (screen/*, --screen-heads): bound when present for their consumer (an
     // artifact without them loads as before); only the screened-lm-head candidate refuses an artifact that
     // lacks its screen.
@@ -1060,27 +1163,21 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         std::string head_format;
         const auto& head_parts = bindings.weights.at(out->weights.output_head.index).reference.binding.parts;
         for (const auto& part : head_parts) {
-            const auto& tensor     = reader.directory().tensor(part.object);
-            const QType format     = artifact::parse_format(tensor.format);
-            const QuantLayout kind = artifact::parse_layout(tensor.layout);
+            const auto [format, kind] = out->loaded_form(reader, part.object);
             if (format != QType::BF16 && !(format == QType::Q8_G32_FP16 && kind == QuantLayout::RowSplit)) {
                 rescored    = false;
-                head_format = tensor.format;
+                head_format = reader.directory().tensor(part.object).format;
             }
         }
         // Without a stored screen, one row-split q8_g32_fp16 head gets one fitted at load (fits_head_screen).
         if (head_parts.size() == 1) {
-            const auto& tensor = reader.directory().tensor(head_parts.front().object);
-            out->fit_head_screen =
-                fits_head_screen(options, stored, artifact::parse_format(tensor.format),
-                                 artifact::parse_layout(tensor.layout), out->config.text.vocab_size,
-                                 out->config.text.hidden_size);
+            const auto [format, layout] = out->loaded_form(reader, head_parts.front().object);
+            out->fit_head_screen = fits_head_screen(options, stored, format, layout, out->config.text.vocab_size,
+                                                    out->config.text.hidden_size);
             LoadOptions fit        = options;
             fit.fit_lm_head_screen = true;
-            out->fittable_head_screen =
-                fits_head_screen(fit, stored, artifact::parse_format(tensor.format),
-                                 artifact::parse_layout(tensor.layout), out->config.text.vocab_size,
-                                 out->config.text.hidden_size);
+            out->fittable_head_screen = fits_head_screen(fit, stored, format, layout, out->config.text.vocab_size,
+                                                         out->config.text.hidden_size);
         }
         if (options.screened_lm_head && !stored && !out->fit_head_screen) {
             throw ArtifactError("--fast-path screened-lm-head needs the LM head's 2-bit screen: an artifact converted "
@@ -1172,16 +1269,23 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     }
     {
         // The dense formats the fast paths and the 8-bit routes read (TextConfig::dense_format, ggml_projections), as
-        // execution::Parameters binds them: a projection is its first parameter's parent, GGUF blocks or native.
-        const auto stored = [&](WeightId id) -> const WeightGeometry& {
-            return reader.geometry(bindings.weights.at(id.index).reference.binding.parts.front().object);
+        // execution::Parameters binds them: a projection is its first parameter's parent, GGUF blocks or native, in the
+        // form the load gives it (--weights dense8).
+        struct Form {
+            QType format;
+            QuantLayout layout;
         };
-        const auto blocks = [&](WeightId id) { return is_ggml_matrix_layout(stored(id).layout) ? 1U : 0U; };
+        const auto loaded = [&](WeightId id) {
+            const auto [format, layout] =
+                out->loaded_form(reader, bindings.weights.at(id.index).reference.binding.parts.front().object);
+            return Form{format, layout};
+        };
+        const auto blocks = [&](WeightId id) { return is_ggml_matrix_layout(loaded(id).layout) ? 1U : 0U; };
         bool gdn_seen = false;
         for (std::size_t index = 0; index < out->weights.layers.size(); ++index) {
             const auto& layer = out->weights.layers[index];
             if (const auto* gdn = std::get_if<GdnWeights>(&layer.mixer)) {
-                if (!gdn_seen) { out->config.text.dense_format = stored(gdn->query).format; }
+                if (!gdn_seen) { out->config.text.dense_format = loaded(gdn->query).format; }
                 gdn_seen = true;
                 out->config.text.ggml_projections += blocks(gdn->query) + blocks(gdn->output);
             } else {
@@ -1193,7 +1297,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
                 // A BF16 shared expert decodes gate_proj and up_proj in a SwiGLU that never rounds them; adapted, they are
                 // rounded for their terms (execution::Forward's shared_swiglu, docs/lora.md).
                 const auto rounds = [&](const std::optional<LoraBinding>& b) { return b && (b->layers[index].shared_gate || b->layers[index].shared_up); };
-                if (options.dynamic_lora_invariant && stored(layer.moe.shared_gate).format == QType::BF16 && rounds(out->lora) && !rounds(out->always_lora)) {
+                if (options.dynamic_lora_invariant && loaded(layer.moe.shared_gate).format == QType::BF16 && rounds(out->lora) && !rounds(out->always_lora)) {
                     throw ArtifactError("--dynamic-lora with --reproducible takes no adapter on the shared expert's gate_proj or "
                                         "up_proj where the artifact stores them in BF16: a request the gate leaves alone would "
                                         "change beside a selected one; use the default route or --lora");
@@ -1224,6 +1328,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     if (options.pack_bf16) {
         out->packed_objects = packable_objects(out->weights, out->pending, reader,
                                                !(options.hc_q8_repack && out->config.text.ggml_weights));
+        std::erase_if(out->packed_objects, [&](artifact::ObjectHandle object) {
+            return std::find(out->q8_objects.begin(), out->q8_objects.end(), object) != out->q8_objects.end();
+        });
         for (const auto object : out->packed_objects) {
             binder.mark_device_transient(object);
             out->packed_bytes += packed_estimate(reader.geometry(object));
@@ -1243,13 +1350,12 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             const bool proposal   = out->config.proposal_rows != 0;
             const WeightId head   = proposal ? out->weights.proposal->head : out->weights.output_head;
             const auto& binding   = out->pending.at(head.index).reference.binding;
-            const auto& tensor    = reader.directory().tensor(binding.parts.front().object);
-            const auto layout     = artifact::parse_layout(tensor.layout);
-            auto& d               = *out->config.dflash2;
+            const auto [format, layout] = out->loaded_form(reader, binding.parts.front().object);
+            auto& d                     = *out->config.dflash2;
             d.head_rows           = proposal ? out->config.proposal_rows : out->config.text.vocab_size;
             d.ggml_head           = is_ggml_matrix_layout(layout);
-            d.fused_head          = !d.ggml_head && (proposal ? tensor.format == "q4_g64_fp16" && d.head_rows == 131072U
-                                                              : tensor.format == "q8_g32_fp16");
+            d.fused_head          = !d.ggml_head && (proposal ? format == QType::Q4_G64_FP16 && d.head_rows == 131072U
+                                                              : format == QType::Q8_G32_FP16);
         }
         Bindings draft(draft_binder, out->pending.size());
         out->draft_first     = out->pending.size();
@@ -1371,7 +1477,15 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         }
         bound.push_back(std::move(weight));
     }
+    // --weights dense8: the converted matrices replace their BF16 copies, which the packing below frees with its own.
+    std::vector<Q8Object> converted;
+    for (const auto object : data->q8_objects) { converted.push_back({object, Q8Order::ConverterRows}); }
+    Q8Weights dense8 = quantize_q8_objects(backing, converted, device);
+    if (!converted.empty()) {
+        for (auto& weight : bound) { repoint(weight.view, dense8); }
+    }
     PackedWeights packed = pack_objects(backing, data->packed_objects, data->packed_host_objects, bound, device);
+    if (!converted.empty()) { backing.release_transient(); } // nothing left where the packing ran
     std::vector<ExpertBank> banks;
     const auto& layers = data->weights.layers;
     // Streamed banks (the SSD tier): the records stay in the artifact; each layer's multipliers
@@ -1549,6 +1663,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                                   std::move(csf_tables), std::move(shared_banks),
                                                   std::move(shared_multipliers),
                                                   resident ? std::move(multipliers) : std::vector<std::vector<float>>{}));
+    model->dense8_ = std::move(dense8);
     model->ablate_ = std::move(data->ablate);
     model->loop_   = std::move(data->loop);
     model->lora_   = std::move(data->lora);

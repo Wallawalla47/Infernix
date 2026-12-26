@@ -274,7 +274,7 @@ struct EnginePlan {
     EnginePlanGpu gpu;
     EnginePlanVram vram;
     EnginePlanRam ram;
-    std::optional<WeightConversionSummary> weights_converted_at_load; // Mistral 5, including zero for exact
+    std::optional<WeightConversionSummary> weights_converted_at_load; // Mistral 5, including zero for exact; Qwen4-35B-A3B with --weights dense8
     // The largest --max-context whose smallest reservation (and for Qwen3.8-Flash-Next, one expert
     // frame) fits beside the weights with the other options as given; empty when not computed.
     std::optional<std::uint32_t> max_context;
