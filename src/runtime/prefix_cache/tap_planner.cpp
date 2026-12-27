@@ -273,6 +273,19 @@ std::vector<PlannedTap> plan_paged_taps(const PagedPrompt& prompt, std::span<con
                 taps.erase(farthest);
             }
             if (count() < config.max_new_taps) {
+                // The branch serves every prompt that parts behind it too, so a structural tap within the separation after it
+                // goes, as plan_taps keeps the earliest of a cluster (the end of a system prompt a few tokens past the cached
+                // blocks). A place that the client marked stays.
+                const auto marked = [&](std::uint32_t position) {
+                    return std::any_of(hints.begin(), hints.end(), [&](const TapHint& hint) {
+                        return hint.kind == TapHintKind::Explicit &&
+                               outside_exclusions(std::min(hint.position, prompt.tokens - 1U), exclusions) == position;
+                    });
+                };
+                std::erase_if(taps, [&](const PlannedTap& tap) {
+                    return tap.placement == TapPlacement::Exact && !tap.opener && !tap.forward && tap.position > branch &&
+                           tap.position - branch < kMinimumTapSeparation && !marked(tap.position);
+                });
                 insert({.position = branch, .placement = TapPlacement::Exact, .boundary = true});
             }
         }

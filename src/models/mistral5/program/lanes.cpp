@@ -195,7 +195,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
             p.taps = plan_prompt_taps(
                 {.tokens = next.prompt, .base = source.reused_tokens, .computed = target, .cached = source.branch_tokens},
                 base.prompt->tap_hints, base.prompt->media_exclusions, prefix_->taps(), prefix_->index().config().cost,
-                static_cast<std::uint32_t>(plan_.prompt_step()), plan_.mtp, [&](std::uint32_t at) {
+                static_cast<std::uint32_t>(plan_.prompt_step(next.media != nullptr)), plan_.mtp, [&](std::uint32_t at) {
                     return p.identity->can_restore(at) && !(next.gate.cut() && at < pc::kBlockTokens);
                 });
         }

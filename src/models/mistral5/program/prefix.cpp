@@ -237,7 +237,7 @@ void Program::capture_prefix(Lane& l, std::uint32_t slot) {
     if (capture_state(l, slot, tap.boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap)) {
         taps_retried_ += tap.retry ? 1U : 0U;
     } else if (tap.placement == pc::TapPlacement::Flexible && !tap.retry) {
-        pc::retry_paged_tap(p.taps, l.processed, l.prompt, static_cast<std::uint32_t>(plan_.prompt_step()), plan_.mtp,
+        pc::retry_paged_tap(p.taps, l.processed, l.prompt, static_cast<std::uint32_t>(plan_.prompt_step(l.media != nullptr)), plan_.mtp,
                             p.identity->media_exclusions);
     }
 }

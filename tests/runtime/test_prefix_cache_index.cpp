@@ -3206,6 +3206,20 @@ void test_paged_branch() {
     // A tap a later prompt resumes from anyway serves the branch just behind it. A flexible one does not: it moves past it.
     const std::array marker{TapHint{4090, TapHintKind::Explicit}};
     require(!has_branch(plan({.tokens = 8192, .cached = 4096}, kCheapCalls, marker), 4096), "two exact taps six tokens apart");
+    // The end of the system prompt a few tokens behind the branch: one snapshot serves both places, and it is the earlier one
+    // (IC-D357), unless the client marked its own.
+    const auto at = [](const std::vector<PlannedTap>& taps, std::uint32_t position) {
+        return std::any_of(taps.begin(), taps.end(), [&](const PlannedTap& tap) { return tap.position == position; });
+    };
+    const std::array header{TapHint{4100, TapHintKind::Structural}};
+    const auto one_place = plan({.tokens = 8192, .cached = 4096}, kCheapCalls, header);
+    require(has_branch(one_place, 4096) && !at(one_place, 4100), "two snapshots for the end of one system prompt");
+    const std::array far{TapHint{4160, TapHintKind::Structural}};
+    const auto two_places = plan({.tokens = 8192, .cached = 4096}, kCheapCalls, far);
+    require(has_branch(two_places, 4096) && at(two_places, 4160), "a system prompt's end a block behind the branch was dropped");
+    const std::array own{TapHint{4100, TapHintKind::Explicit}};
+    const auto client = plan({.tokens = 8192, .cached = 4096}, kCheapCalls, own);
+    require(has_branch(client, 4096) && at(client, 4100), "a client's own marker was dropped");
     const auto beside = plan({.tokens = 8200, .cached = 4160}, kCheapCalls); // the ladder's lies at 4,104
     require(has_branch(beside, 4160) && std::none_of(beside.begin(), beside.end(), [](const PlannedTap& tap) { return tap.position == 4104; }),
             "a flexible tap beside the branch");
