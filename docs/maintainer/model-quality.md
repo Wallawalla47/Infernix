@@ -557,9 +557,10 @@ those laws:
 | one, first token open | 4,100 | 29,000 |
 
 A prompt whose first token decides the string, or whose strings are all different, tests almost nothing.
-The four built-in prompts are far from the shape of the first row: on the NVFP4 27B their samples fell
-into one to three categories (2, 1, 0 and 1 degrees of freedom, 6.7, `gumbel-sampling`), and which
-prompts have that shape can only be seen on a model. The check sends eight requests a
+The four built-in prompts have the shape of the first row since 27 December 2026: 200 samples each on the
+NVFP4 27B gave 27, 76, 43 and 16 different answers behind one settled first token. The ones before them, of
+which the results below up to that day are, gave one to three (2, 1, 0 and 1 degrees of freedom, 6.7,
+`gumbel-sampling`). On another model, look first: it may settle more. The check sends eight requests a
 sample: 3,200 at 400 samples, which with both model loads took about two minutes on the NVFP4 27B on an
 RTX 5090 (2026-11-16 and -25). At that rate the default takes at most 8 minutes a configuration and 10,000
 samples at most 50. `certify.py plan --specdist-samples N` sets the number.

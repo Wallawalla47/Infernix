@@ -419,9 +419,14 @@ def homogeneity(a: list[str], b: list[str], permutations: int = HOMOGENEITY_PERM
     return (at_least + 1) / (permutations + 1), categories - 1
 
 
+# Four prompts that settle the first token and leave the next ones open, so that the samples test drafted tokens: 200 samples on the
+# NVFP4 27B gave 27, 76, 43 and 16 different answers (27 December 2026). The ones before them gave one to three (IC-D191).
+SPECDIST_PROMPTS = ("Finish this line with one word of your own, and write the whole line: I like",
+                    "Write one short sentence that begins with 'The' and that nobody has written before.",
+                    "Write a random password of eight lower-case letters. Begin with x.",
+                    "Write a sentence that starts with the word 'Yesterday'.")
 # Samples a prompt and arm. 400 found an error of 8 % in total variation distance in at most 23 % of simulated runs, 1,600 find it
-# in 98 % or more where all four prompts settle the first token and leave the second open, which the built-in ones do not
-# (docs/maintainer/model-quality.md, section 6).
+# in 98 % or more with prompts of that shape (docs/maintainer/model-quality.md, section 6).
 SPECDIST_SAMPLES = 1600
 
 
@@ -446,8 +451,7 @@ def sample(client: Client, prompts: list[str], samples: int, arm: int, mistral5:
 
 
 def check_specdist(args) -> dict:
-    prompts = ["Write one word that describes the sea.", "Name a colour.",
-               "Continue the story: The door opened and", "Give a random number between 1 and 50."]
+    prompts = list(SPECDIST_PROMPTS)
     if not args.spec_args:
         raise ValueError("specdist needs the speculation arguments (--spec-arg)")
     if args.samples <= 0:

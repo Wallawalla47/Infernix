@@ -52,6 +52,23 @@ if(INFERNIX_PDL_SKEW)
   add_compile_definitions(INFERNIX_PDL_SKEW=1)
 endif()
 
+# Test builds only: the host code under AddressSanitizer and the standard library's own bounds checks, so a test stops at the
+# first access outside a vector, span or string_view or to freed memory (tests/README.md, "Checked builds"). CUDA sources keep
+# their host code as it is. The annotations that would tell the two apart are off: the libraries of vcpkg have none.
+option(INFERNIX_MEMORY_CHECKS "Check every host memory access (a test build; several times slower)" OFF)
+if(INFERNIX_MEMORY_CHECKS)
+  add_compile_definitions(INFERNIX_MEMORY_CHECKS=1)
+  if(MSVC)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/fsanitize=address;/Z7;/Oy-;/bigobj>")
+    add_compile_definitions("$<$<COMPILE_LANGUAGE:C,CXX>:_MSVC_STL_HARDENING=1;_DISABLE_VECTOR_ANNOTATION;_DISABLE_STRING_ANNOTATION;_DISABLE_OPTIONAL_ANNOTATION>")
+    add_link_options("$<HOST_LINK:/INFERASANLIBS;/INCREMENTAL:NO;/DEBUG;/IGNORE:4099>")
+  else()
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=address;-fno-omit-frame-pointer;-g1>")
+    add_compile_definitions("$<$<COMPILE_LANGUAGE:C,CXX>:_GLIBCXX_ASSERTIONS>")
+    add_link_options("$<HOST_LINK:-fsanitize=address>")
+  endif()
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # No C++20 modules: no dependency scan (MSBuild names its output by source file name, so a

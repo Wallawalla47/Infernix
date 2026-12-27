@@ -13,6 +13,7 @@ import jsonschema
 
 ROOT = Path(__file__).resolve().parents[2]
 PROBE = Path(os.environ.get("INFERNIX_SCHEMA_PROBE", ROOT / "build/tests/infernix_json_schema_test"))
+TIMEOUT_SCALE = int(os.environ.get("INFERNIX_TEST_TIMEOUT_SCALE", "1"))  # a checked build's programs are up to 20 times slower
 
 
 def compact(value):
@@ -24,7 +25,7 @@ class SchemaContracts(unittest.TestCase):
         payload = "".join(compact({"schema": schema, "candidates": [compact(v) for v in values]}) + "\n"
                           for schema, values in cases)
         result = subprocess.run([str(PROBE), "--probe"], input=payload, text=True,
-                                capture_output=True, check=True, timeout=90)
+                                capture_output=True, check=True, timeout=90 * TIMEOUT_SCALE)
         reports = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(len(reports), len(cases))
         for (schema, values), report in zip(cases, reports):
@@ -299,7 +300,7 @@ class SchemaContracts(unittest.TestCase):
         ]
         reports = subprocess.run([str(PROBE), "--probe"],
             input="".join(compact({"schema": s, "candidates": v}) + "\n" for s, v in cases),
-            text=True, capture_output=True, check=True, timeout=45)
+            text=True, capture_output=True, check=True, timeout=45 * TIMEOUT_SCALE)
         for (schema, values), line in zip(cases, reports.stdout.splitlines()):
             report = json.loads(line)
             self.assertNotIn("error", report, report)
@@ -327,7 +328,7 @@ class SchemaContracts(unittest.TestCase):
         ]
         result = subprocess.run([str(PROBE), "--probe"],
             input="".join(compact({"schema_source": s, "candidates": []}) + "\n" for s, _ in sources),
-            text=True, capture_output=True, check=True, timeout=30)
+            text=True, capture_output=True, check=True, timeout=30 * TIMEOUT_SCALE)
         for (source, pointer), line in zip(sources, result.stdout.splitlines()):
             with self.subTest(source=source):
                 report = json.loads(line)
@@ -355,7 +356,7 @@ class SchemaContracts(unittest.TestCase):
         result = subprocess.run(
             [str(PROBE), "--probe"],
             input=compact({"schema": schema, "candidates": candidates}) + "\n",
-            text=True, capture_output=True, check=True, timeout=30,
+            text=True, capture_output=True, check=True, timeout=30 * TIMEOUT_SCALE,
         )
         self.assertEqual(json.loads(result.stdout)["accepted"], [False, False, True])
 
@@ -399,7 +400,7 @@ class SchemaContracts(unittest.TestCase):
         result = subprocess.run(
             [str(PROBE), "--probe"],
             input="".join(compact({"schema": s, "candidates": []}) + "\n" for s, _ in cases),
-            text=True, capture_output=True, check=True, timeout=30,
+            text=True, capture_output=True, check=True, timeout=30 * TIMEOUT_SCALE,
         )
         self.assertEqual(len(result.stdout.splitlines()), len(cases))
         for report, (schema, pointer) in zip(result.stdout.splitlines(), cases):
@@ -429,7 +430,7 @@ class SchemaContracts(unittest.TestCase):
         result = subprocess.run(
             [str(PROBE), "--probe"],
             input="".join(compact({"schema": s, "candidates": []}) + "\n" for s in schemas),
-            text=True, capture_output=True, check=True, timeout=30,
+            text=True, capture_output=True, check=True, timeout=30 * TIMEOUT_SCALE,
         )
         self.assertEqual(len(result.stdout.splitlines()), len(schemas))
         for schema, line in zip(schemas, result.stdout.splitlines()):
