@@ -18,6 +18,10 @@
         "DFlash2"
       ],
       "approx_bytes": 24018723361,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 64
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
         "name": "DSpine2",
@@ -66,6 +70,10 @@
         "DFlash2"
       ],
       "approx_bytes": 40110949646,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
         "name": "DSpine2",
@@ -108,6 +116,10 @@
         "DFlash2"
       ],
       "approx_bytes": 25976439940,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 64
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
         "name": "DSpine2",
@@ -156,6 +168,10 @@
         "DFlash2"
       ],
       "approx_bytes": 24018765273,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 64
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
         "name": "DSpine2",
@@ -197,6 +213,10 @@
         "DFlash2"
       ],
       "approx_bytes": 25976481855,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 64
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
         "name": "DSpine2",
@@ -239,6 +259,10 @@
         "DFlash2"
       ],
       "approx_bytes": 40110977681,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
         "name": "DSpine2",
@@ -279,6 +303,7 @@
         "389 MB"
       ],
       "approx_bytes": 388878852,
+      "needs": null,
       "drafter": null,
       "ngram_options": [],
       "notes": "Never used unless you choose it: open the model's Configure page and pick it under Speculative decoding, DSpine2 drafter. It runs in place of DFlash2 and leaves about 3.5 % less KV cache."
@@ -300,6 +325,10 @@
         "262K context"
       ],
       "approx_bytes": 76867265280,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
         "name": "DFlash2",
@@ -348,6 +377,10 @@
         "MTP"
       ],
       "approx_bytes": 80370610944,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
         "name": "DFlash2",
@@ -396,6 +429,10 @@
         "MTP"
       ],
       "approx_bytes": 56755219968,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 64
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
         "name": "DFlash2",
@@ -443,6 +480,7 @@
         "MTP"
       ],
       "approx_bytes": 132689672704,
+      "needs": null,
       "drafter": {
         "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
         "name": "DFlash2",
@@ -483,6 +521,10 @@
         "MoE"
       ],
       "approx_bytes": 77375571200,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
         "name": "DFlash2",
@@ -523,6 +565,10 @@
         "MoE"
       ],
       "approx_bytes": 76536650752,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
         "name": "DFlash2",
@@ -577,6 +623,10 @@
         "MoE"
       ],
       "approx_bytes": 77695446016,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
         "name": "DFlash2",
@@ -630,6 +680,10 @@
         "MoE"
       ],
       "approx_bytes": 76302074624,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
         "name": "DFlash2",
@@ -677,6 +731,10 @@
         "MoE"
       ],
       "approx_bytes": 77375558912,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
         "name": "DFlash2",
@@ -730,6 +788,10 @@
         "MoE"
       ],
       "approx_bytes": 76865512192,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
       "drafter": {
         "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
         "name": "DFlash2",
@@ -762,6 +824,7 @@
         "776 MB"
       ],
       "approx_bytes": 776075776,
+      "needs": null,
       "drafter": null,
       "ngram_options": [],
       "notes": null
@@ -784,6 +847,10 @@
         "vision"
       ],
       "approx_bytes": 22205738944,
+      "needs": {
+        "vram_gb": 32,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": null
@@ -806,6 +873,10 @@
         "vision"
       ],
       "approx_bytes": 20943661216,
+      "needs": {
+        "vram_gb": 24,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": null
@@ -826,6 +897,10 @@
         "vision"
       ],
       "approx_bytes": 22783240452,
+      "needs": {
+        "vram_gb": 32,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": null
@@ -846,6 +921,10 @@
         "DFlash2"
       ],
       "approx_bytes": 21600126976,
+      "needs": {
+        "vram_gb": 32,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": null
@@ -866,6 +945,10 @@
         "DFlash2"
       ],
       "approx_bytes": 23719715844,
+      "needs": {
+        "vram_gb": 32,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": null
@@ -886,6 +969,10 @@
         "DFlash2"
       ],
       "approx_bytes": 22783240704,
+      "needs": {
+        "vram_gb": 32,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": null
@@ -906,6 +993,10 @@
         "DFlash2"
       ],
       "approx_bytes": 23719715844,
+      "needs": {
+        "vram_gb": 32,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": null
@@ -926,6 +1017,10 @@
         "DFlash2"
       ],
       "approx_bytes": 20437521664,
+      "needs": {
+        "vram_gb": 24,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": null
@@ -946,6 +1041,10 @@
         "MTP"
       ],
       "approx_bytes": 17495538688,
+      "needs": {
+        "vram_gb": 24,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": null
@@ -966,6 +1065,10 @@
         "MTP"
       ],
       "approx_bytes": 18324354820,
+      "needs": {
+        "vram_gb": 24,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": null
@@ -986,6 +1089,10 @@
         "DFlash"
       ],
       "approx_bytes": 22790484480,
+      "needs": {
+        "vram_gb": 24,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": null
@@ -1007,6 +1114,10 @@
         "vision"
       ],
       "approx_bytes": 20287047912,
+      "needs": {
+        "vram_gb": 24,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": "Needs a 32 GB GPU. The repository's drafter folder holds an optional DFlash2 drafter (515 MB): faster than the bundled DSpark on short prompts, slower on long contexts and in agentic use. Tick it below the model's files, then choose it on the model's Configure page."
@@ -1027,6 +1138,10 @@
         "vision"
       ],
       "approx_bytes": 62908175616,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 64
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": "Needs a 32 GB GPU and about 46 GiB of free RAM for the experts (64 GB installed)."
@@ -1048,6 +1163,10 @@
         "vision"
       ],
       "approx_bytes": 19300036868,
+      "needs": {
+        "vram_gb": 24,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": "Needs a 32 GB GPU."
@@ -1068,6 +1187,10 @@
         "vision"
       ],
       "approx_bytes": 33244800768,
+      "needs": {
+        "vram_gb": 32,
+        "ram_gb": 16
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": "Needs a 32 GB GPU with little else using it."
@@ -1088,6 +1211,10 @@
         "vision"
       ],
       "approx_bytes": 75331296516,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": "The routed experts need about 70 GiB of system RAM."
@@ -1108,6 +1235,10 @@
         "preliminary"
       ],
       "approx_bytes": 75864907776,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
       "drafter": null,
       "ngram_options": [],
       "notes": "The routed experts need about 70 GiB of system RAM."
