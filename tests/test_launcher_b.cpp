@@ -13,6 +13,7 @@
 #include "launcher/sidecar_convert.h"
 #include "launcher/updates.h"
 #include "launcher/util.h"
+#include "test_temp_path.h"
 
 #include <algorithm>
 #include <atomic>
@@ -210,16 +211,30 @@ void test_script_surroundings() {
         check(commands.size() == 1, ("one server command in: " + text).c_str());
         return commands.empty() ? ScriptCommand{} : commands[0];
     };
-    // A variable built on the computer's own: kept as text, it would replace PATH with "%PATH%;..." for the server.
+    // A variable built on the computer's own keeps naming it, so that each start adds to the value of its day.
     ScriptCommand cmd = one("set PATH=%PATH%;C:\\CUDA\\bin\r\nset A=1\r\ninfernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
-    check(env_value(cmd, "PATH") == "C:\\Windows;C:\\CUDA\\bin" && cmd.inherited == std::vector<std::string>{"PATH"},
-          "a batch script's addition to PATH has the computer's value, and says so");
+    check(env_value(cmd, "PATH") == "%PATH%;C:\\CUDA\\bin" && cmd.follows == std::vector<std::string>{"PATH"} && cmd.inherited.empty(),
+          "a batch script's addition to PATH follows the computer's value, and says so");
+    const std::string again = write_launch_script(ScriptShell::Cmd, "C:\\i\\infernix-serve.exe", "D:\\m.infernix", {}, cmd.env, "m");
+    check(again.find("set \"PATH=%PATH%;C:\\CUDA\\bin\"\r\n") != std::string::npos && one(again, ScriptShell::Cmd).env == cmd.env,
+          "...so does the script it is exported as, which reads back");
+    cmd = one("set PATH=%PATH%;C:\\a\r\nset PATH=C:\\b;%PATH%\r\nset TOOLS=%PATH%\r\ninfernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
+    check(env_value(cmd, "PATH") == "C:\\b;%PATH%;C:\\a" && env_value(cmd, "TOOLS") == "C:\\b;C:\\Windows;C:\\a" &&
+              cmd.follows == std::vector<std::string>{"PATH"} && cmd.inherited == std::vector<std::string>{"TOOLS"},
+          "...added to twice it does, and another variable that takes it in keeps the value of now");
+    cmd = one("set PATH=C:\\Windows;%PATH%\r\ninfernix-serve.exe m.ninfer\r\n", ScriptShell::Cmd);
+    check(env_value(cmd, "PATH") == "C:\\Windows;C:\\Windows" && cmd.inherited == std::vector<std::string>{"PATH"},
+          "...and where the computer's value stands twice, which of the two it is stays open");
     cmd = one("infernix-serve.exe \"%ProgramFiles(x86)%\\m.ninfer\" --chat-template \"50% done, 60%.txt\"\r\n", ScriptShell::Cmd);
     check(cmd.artifact == "C:\\Program Files (x86)\\m.ninfer" && contains(cmd.args, {"--chat-template", "50% done, 60%.txt"}),
           "a computer's variable in the command, and percent signs that name none");
     ScriptCommand sh = one("export LD_LIBRARY_PATH=/opt/cuda/lib64:$LD_LIBRARY_PATH\nexport B=2\ninfernix-serve m.ninfer\n", ScriptShell::Sh);
-    check(env_value(sh, "LD_LIBRARY_PATH") == "/opt/cuda/lib64:/usr/lib" && sh.inherited == std::vector<std::string>{"LD_LIBRARY_PATH"},
+    check(env_value(sh, "LD_LIBRARY_PATH") == "/opt/cuda/lib64:%LD_LIBRARY_PATH%" && sh.follows == std::vector<std::string>{"LD_LIBRARY_PATH"},
           "...and a shell script's");
+    const std::string sh_again = write_launch_script(ScriptShell::Sh, "/i/infernix-serve", "/m.ninfer", {}, sh.env, "m");
+    check(sh_again.find("export LD_LIBRARY_PATH=/opt/cuda/lib64:\"$LD_LIBRARY_PATH\"\n") != std::string::npos &&
+              one(sh_again, ScriptShell::Sh).env == sh.env,
+          "...which is exported and read back too");
     // IC-D242: in a script a variable set nowhere is nothing, as the shell that runs it has it, and is named.
     sh = one("export X=$NOT_SET\ninfernix-serve m.ninfer $EXTRA\n", ScriptShell::Sh);
     check(env_value(sh, "X") == "" && sh.args.empty() && sh.unset == std::vector<std::string>({"EXTRA", "NOT_SET"}),
@@ -1597,6 +1612,7 @@ void test_update_rollback() {
 } // namespace
 
 int main() {
+    const infernix::test::OwnTempDirectory own_temp;
     test_script_quoting_and_operators();
     test_script_environment();
     test_script_surroundings();

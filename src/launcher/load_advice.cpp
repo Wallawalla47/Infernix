@@ -34,6 +34,23 @@ std::optional<std::uint64_t> number_flag(const Args& args, std::string_view flag
     } catch (const std::exception&) { return std::nullopt; }
 }
 
+// The models that keep their routed experts in system RAM, for a card the asked model's weights do not fit: those whose
+// experts this computer's RAM holds (`ram_total` 0: not known, so all). Installed memory reads a little below its size.
+std::string models_with_experts_in_ram(std::uint64_t ram_total) {
+    struct Entry {
+        const char* text;
+        double ram_gib;
+    };
+    constexpr Entry kModels[] = {{"Qwen4-35B-A3B (they go there when the card cannot hold them)", 30.0},
+                                 {"Mistral 5 Nano (about 46 GiB of them)", 60.0},
+                                 {"Qwen3.8-Flash-Next (47 to 63 GiB)", 60.0}};
+    std::string out;
+    for (const Entry& model : kModels) {
+        if (ram_total == 0 || static_cast<double>(ram_total) >= model.ram_gib * kGiB) { out += (out.empty() ? "" : ", ") + std::string(model.text); }
+    }
+    return out;
+}
+
 // The KV reservation figures of infernix-serve's plan (bytes).
 struct KvShortfall {
     double minimum   = 0; // the reservation the start needs at this context
@@ -65,6 +82,11 @@ void vram_suggestions(const ScannedModel& model, const Args& args, const PlanFig
                        "Its weights alone take " + gib(static_cast<double>(figures.weights_bytes)) + " of GPU memory and this "
                        "card has " + gib(static_cast<double>(facts.vram_total)) + ": no launch parameter changes that.",
                        {}});
+        if (const std::string others = models_with_experts_in_ram(facts.ram_total); !others.empty()) {
+            out.push_back({"Choose a model that keeps its experts in RAM",
+                           "It needs less GPU memory: " + others + ". Will it fit? on its page tells whether it runs here.",
+                           {}});
+        }
         return;
     }
     const std::uint64_t context     = context_length(args);

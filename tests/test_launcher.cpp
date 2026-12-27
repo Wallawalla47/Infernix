@@ -32,6 +32,7 @@
 #include "launcher/util.h"
 
 #include "infernix/option_table.h"
+#include "test_temp_path.h"
 
 #include <algorithm>
 #include <atomic>
@@ -189,6 +190,34 @@ void test_batch_spawn() {
 #endif
 }
 
+// A child's variable that names itself as %NAME% has the launcher's own value there, read when the child starts; one that the
+// launcher does not have is nothing, and other text between percent signs stays.
+void test_child_adds_to_the_launchers_variable() {
+    const auto set = [](const char* value) {
+#ifdef _WIN32
+        (void)_putenv_s("INFERNIX_OWN_TEST", value);
+#else
+        (void)setenv("INFERNIX_OWN_TEST", value, 1);
+#endif
+    };
+    const auto seen = [](const EnvOverlay& env) {
+#ifdef _WIN32
+        const auto run = run_capture("C:\\Windows\\System32\\cmd.exe", {"/d", "/c", "set INFERNIX_OWN_TEST"}, 30s, env);
+#else
+        const auto run = run_capture("/bin/sh", {"-c", "echo \"INFERNIX_OWN_TEST=$INFERNIX_OWN_TEST\""}, 30s, env);
+#endif
+        return run ? trim(run->output) : std::string("not run");
+    };
+    const EnvOverlay adds = {{"INFERNIX_OWN_TEST", "%INFERNIX_OWN_TEST%;/opt/tools"}};
+    set("first");
+    check(seen(adds) == "INFERNIX_OWN_TEST=first;/opt/tools", ("a child adds to the launcher's value, got " + seen(adds)).c_str());
+    set("second");
+    check(seen(adds) == "INFERNIX_OWN_TEST=second;/opt/tools", "...of the time it starts");
+    set("");
+    check(seen(adds) == "INFERNIX_OWN_TEST=;/opt/tools", "...which may be none");
+    check(seen({{"INFERNIX_OWN_TEST", "%PATH% 50%"}}) == "INFERNIX_OWN_TEST=%PATH% 50%", "another name between percent signs is text");
+}
+
 // IC-D244: an environment value of an exported batch file is data. A quotation mark in it ended cmd's quotes, and what
 // stood after the next & | < > was run as a command. The export's own SET lines and the line shown for pasting are run
 // by cmd here, and the export is read back.
@@ -209,6 +238,7 @@ void test_batch_environment_is_data() {
         return false;
     };
     check(refused({{"A", "1\necho hit"}}) && refused({{"A\r", "1"}}), "IC-D244: no batch file holds a value with a line break");
+    check(refused({{"A", "\"%A%\""}}), "...nor a quotation mark beside the computer's own value, which would stand outside cmd's quotes");
 #ifdef _WIN32
     const std::filesystem::path folder =
         std::filesystem::temp_directory_path() / ("infernix-d244-" + std::to_string(GetCurrentProcessId()));
@@ -230,18 +260,14 @@ void test_batch_environment_is_data() {
     wchar_t system[MAX_PATH] = {};
     const UINT length        = GetSystemDirectoryW(system, MAX_PATH);
     const std::filesystem::path cmd = std::filesystem::path(std::wstring(system, length)) / L"cmd.exe";
-    const bool spawned =
-        spawn_detached_command_line(cmd, cmd_batch_command_line(path_utf8(cmd), path_utf8(folder / "run.bat")));
-    const auto limit = std::chrono::steady_clock::now() + 60s; // a busy PC; it ends as soon as the file is there
-    while (spawned && !std::filesystem::exists(folder / "done.txt") && std::chrono::steady_clock::now() < limit) {
-        std::this_thread::sleep_for(20ms);
-    }
-    std::this_thread::sleep_for(200ms); // cmd has closed the files
+    // In no console of its own (test_batch_spawn has that): of two copies of this test in step, one's cmd ended there unheard.
+    const std::optional<CaptureResult> run = run_capture(cmd, {"/d", "/c", ".\\run.bat"}, 60s, {}, folder);
     const auto text = [&](const char* name) {
         std::ifstream in(folder / name, std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(in), {});
     };
-    check(spawned && std::filesystem::exists(folder / "done.txt"), "IC-D244: the batch file ran");
+    check(run && std::filesystem::exists(folder / "done.txt"),
+          ("IC-D244: the batch file ran, got " + (run ? std::to_string(run->exit_code) + " " + run->output : std::string("nothing"))).c_str());
     check(!std::filesystem::exists(folder / "pwned.txt"), "IC-D244: a value's text ran as a command");
     for (std::size_t i = 0; i < values.size(); ++i) {
         const std::string expected = "IC_D244_" + std::to_string(i) + "=" + values[i] + "\r\n";
@@ -1877,9 +1903,22 @@ void test_load_advice() {
         small.vram_total = 16ull << 30;
         const std::vector<LoadSuggestion> none =
             suggest_load_fixes("vram", dense_27b, {"--max-context", "auto", "--max-concurrency", "2"}, whole, small);
-        check(none.size() == 1 && none[0].changes.empty() && none[0].title.find("18 GiB") != std::string::npos &&
+        check(none.size() == 2 && none[0].changes.empty() && none[0].title.find("18 GiB") != std::string::npos &&
                   none[0].detail.find("16.0 GiB") != std::string::npos,
               "IC-D241: weights past the card's memory are not said");
+        // ...and which models keep their experts in RAM, as far as this computer's RAM holds them.
+        const auto others = [&](std::uint64_t ram_total) {
+            small.ram_total   = ram_total;
+            const auto advice = suggest_load_fixes("vram", dense_27b, {"--max-context", "auto"}, whole, small);
+            return advice.size() == 2 && advice[1].changes.empty() ? advice[1].detail : std::string();
+        };
+        const std::string all = others(0), some_of_them = others((32ull << 30) - (300ull << 20));
+        check(all.find("Qwen4-35B-A3B") != std::string::npos && all.find("Mistral 5 Nano") != std::string::npos &&
+                  all.find("Qwen3.8-Flash-Next") != std::string::npos && others((64ull << 30) - (300ull << 20)) == all,
+              "IC-D241: models that keep their experts in RAM are named");
+        check(some_of_them.find("Qwen4-35B-A3B") != std::string::npos && some_of_them.find("Nano") == std::string::npos &&
+                  others(16ull << 30).empty(),
+              "IC-D241: ...without those this computer's RAM does not hold");
         small.vram_total = 24ull << 30;
         const std::vector<LoadSuggestion> some =
             suggest_load_fixes("vram", dense_27b, {"--max-context", "auto", "--max-concurrency", "2"}, whole, small);
@@ -3948,6 +3987,7 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
 #endif
+    const infernix::test::OwnTempDirectory own_temp;
     test_leftover_engine_stamp();
     test_gpu_order();
     test_controlled_restart_reads_the_card();
@@ -3962,6 +4002,7 @@ int main(int argc, char** argv) {
     test_session_end_window();
     test_batch_spawn();
     test_batch_environment_is_data();
+    test_child_adds_to_the_launchers_variable();
     test_blob_ids();
     test_chats();
     test_store_durability();

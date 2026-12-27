@@ -26,7 +26,7 @@ struct ProcessUsage {
 };
 
 // Environment variables a child gets on top of the launcher's own (a later name replaces one set
-// earlier; Windows names are case-insensitive).
+// earlier; Windows names are case-insensitive). A value may take in the launcher's own one (args.h around_own_value).
 using EnvOverlay = std::vector<std::pair<std::string, std::string>>;
 
 struct ServerInvocation {

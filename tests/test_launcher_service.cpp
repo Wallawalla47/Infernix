@@ -3,6 +3,7 @@
 // artifact file, and a stand-in HTTP server plays the infernix-serve the launcher attaches to. Complements
 // test_launcher.cpp, which checks the parts one by one.
 
+#include "test_temp_path.h"
 #include "launcher/http_access.h"
 #include "launcher/launcher.h"
 #include "launcher/option_support.h"
@@ -240,6 +241,10 @@ public:
             response.set_content("{}", "application/json");
         });
         server_.Get("/metrics", [this](const httplib::Request&, httplib::Response& response) {
+            if (asks_for_a_key) {
+                response.status = 401;
+                return;
+            }
             {
                 std::lock_guard lock(mutex_);
                 response.set_content(
@@ -306,6 +311,7 @@ public:
 
     std::atomic<int> healthy_answers{-1}; // this many more /health answers say 200, then 503; negative: all do
     std::atomic<int> metrics_reads{0};
+    std::atomic<bool> asks_for_a_key{false}; // as infernix-serve --api-key
 
 private:
     std::mutex mutex_;
@@ -564,6 +570,13 @@ void test_usage_of_an_attached_server() {
             Service service(data, Json::object());
             check(service.post("/launcher/api/attach", {{"port", server.port()}, {"take_control", true}}).status == 400,
                   "health and metrics alone do not confer process control");
+            server.asks_for_a_key = true;
+            for (const bool control : {false, true}) {
+                const Answer refused = service.post("/launcher/api/attach", {{"port", server.port()}, {"take_control", control}});
+                check(refused.status == 400 && refused.body.dump().find("--api-key") != std::string::npos,
+                      "IC-D208: a server that asks for a key is refused with the reason, got " + refused.body.dump());
+            }
+            server.asks_for_a_key = false;
             check(attach(service, server) && server.read_again(), "the launcher attaches and reads the server's rows");
             check(counted(service)["requests"] == 0, "IC-D22: requests served before the attach are not counted, got " +
                                                          counted(service).dump());
@@ -866,14 +879,21 @@ void test_answers_show_the_library_as_it_is_now() {
         spelled = lower(spelled);
 #endif
         check(service.put(model + "/config", {{"args", Json::array({"--ablate", spelled})}}).status == 200, "the configuration is saved");
+        const Answer gated = service.post(model + "/configs", {{"name", "Gated"}});
+        const std::string gated_config = "/launcher/api/models/" + gated.body.value("id", "") + "/config";
+        check(service.put(gated_config, {{"args", Json::array({"--dynamic-lora", "adapter", "--ablation-gate", spelled})}}).status == 200,
+              "a configuration with a gate is saved");
         const Json old = service.get("/launcher/api/library").body["old_sidecars"];
         check(old.size() == 1, "the old sidecar is listed, got " + old.dump());
         if (old.size() == 1) {
             const Answer done = service.post("/launcher/api/old-sidecars/" + old[0]["key"].get<std::string>() + "/convert", Json::object());
             check(done.status == 200 && done.body["library"]["old_sidecars"].empty(), "it is converted and no longer listed, got " + done.body.dump().substr(0, 400));
-            check(done.status == 200 && done.body["configs"] == 1 &&
+            check(done.status == 200 && done.body["configs"] == 2 &&
                       service.get(model + "/config").body["args"] == Json::array({"--ablate", done.body["target"]}),
                   "the configuration that spelled its path differently names the new file");
+            check(done.status == 200 && service.get(gated_config).body["args"] ==
+                                            Json::array({"--dynamic-lora", "adapter", "--ablation-gate", done.body["target"]}),
+                  "...and so does one whose gate it is, got " + service.get(gated_config).body.dump().substr(0, 400));
         }
         const Answer gone = service.erase(model + "/files", {{"confirm", "Service-Test.infernix"}});
         check(gone.status == 200 && gone.body["models"].empty() && gone.body["freed_bytes"].get<std::uint64_t>() > 0,
@@ -1471,6 +1491,7 @@ int main(int argc, char** argv) {
         return std::find(arguments.begin(), arguments.end(), "--plan") != arguments.end() ? plan_stand_in(arguments) : 1;
     }
     g_self = fs::absolute(argv[0]);
+    const infernix::test::OwnTempDirectory own_temp;
     const std::vector<std::pair<const char*, void (*)()>> tests = {
         {"kept prefix cache", test_kept_prefix_cache_needs_a_host_tier},
         {"kept prefix cache everywhere", test_every_command_names_the_kept_prefix_cache},

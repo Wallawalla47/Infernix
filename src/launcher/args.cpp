@@ -1,4 +1,5 @@
 #include "launcher/args.h"
+#include "launcher/util.h"
 
 #include <algorithm>
 #include <charconv>
@@ -217,6 +218,27 @@ std::string batch_command_line(const std::vector<std::string>& argv) {
     return out;
 }
 
+std::vector<std::string> around_own_value(std::string_view name, std::string_view value) {
+    const auto same = [&](std::string_view text) {
+#ifdef _WIN32
+        return iequals(text, name);
+#else
+        return text == name;
+#endif
+    };
+    std::vector<std::string> parts(1);
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        const std::size_t end = i + 1 + name.size();
+        if (!name.empty() && value[i] == '%' && end < value.size() && value[end] == '%' && same(value.substr(i + 1, name.size()))) {
+            parts.emplace_back();
+            i = end;
+        } else {
+            parts.back().push_back(value[i]);
+        }
+    }
+    return parts;
+}
+
 std::string cmd_set_command(std::string_view name, std::string_view value) {
     const std::string pair = std::string(name) + "=" + std::string(value);
     if (pair.find_first_of("\r\n") != std::string::npos) {
@@ -224,6 +246,9 @@ std::string cmd_set_command(std::string_view name, std::string_view value) {
                                     std::string(name));
     }
     if (pair.find('"') == std::string::npos) { return "set \"" + pair + "\""; }
+    if (around_own_value(name, value).size() > 1) {
+        throw std::invalid_argument("a quotation mark beside %" + std::string(name) + "% cannot be written for cmd: " + std::string(name));
+    }
     std::string out = "set ";
     for (const char c : "\"" + pair + "\"") {
         if (std::string_view("\"&|<>^()").find(c) != std::string_view::npos) { out.push_back('^'); }
@@ -239,7 +264,13 @@ std::string runnable_command_line(const std::vector<std::pair<std::string, std::
 #ifdef _WIN32
         out += cmd_set_command(name, value) + " && ";
 #else
-        out += name + "=" + shell_quote(value) + " ";
+        out += name + "=";
+        const std::vector<std::string> parts = around_own_value(name, value);
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            if (i != 0) { out += "\"$" + name + "\""; }
+            if (!parts[i].empty() || parts.size() == 1) { out += shell_quote(parts[i]); }
+        }
+        out += " ";
 #endif
     }
 #ifdef _WIN32

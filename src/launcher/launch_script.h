@@ -30,8 +30,11 @@ struct ScriptCommand {
     bool folder_unknown = false;
     // Words that stand for the script's own arguments (%1, %*, "$@"), left out with the option they are the value of.
     std::vector<std::string> dropped;
-    // Variables of `env` whose value took in one the script did not set (PATH=%PATH%;C:\x), from `inherited`.
+    // Variables of `env` whose value took in another one the script did not set (X=%Y%\x), from `inherited`: as it is now.
     std::vector<std::string> inherited;
+    // Variables of `env` that add to the computer's own value of the same name (PATH=%PATH%;C:\x): the value names it as
+    // %PATH% (args.h around_own_value), so each start adds to what it is then.
+    std::vector<std::string> follows;
     // Names that the command or a variable before it uses and that are set nowhere: empty, as the shell has them.
     std::vector<std::string> unset;
 };

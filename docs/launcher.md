@@ -207,7 +207,8 @@ Omit `take_control` for read-only access. If already attached read-only, detach 
   (same session) or Linux (with /proc and pidfd support). The launcher checks a local, exclusive
   handoff for the server's instance id. A port alone cannot authorize a stop. Older servers and
   servers managed by a different launcher only support read-only attachment. Both modes need
-  direct access to metrics and models, so leave `--api-key` off on the server.
+  direct access to metrics and models, so leave `--api-key` off on the server; one that asks for a key is refused with that
+  reason.
 
 ## Model folders and detection
 
@@ -387,13 +388,16 @@ restored to the defaults. **Restore defaults** returns the launch parameters, en
 its name and model id.
 
 **Environment.** Variables set for the configuration's `infernix-serve` only (`CUDA_VISIBLE_DEVICES`,
-`INFERNIX_*` switches), on top of the launcher's own environment.
+`INFERNIX_*` switches), on top of the launcher's own environment. A value may add to the launcher's own one by naming its
+variable between percent signs, on Linux too: `PATH` set to `%PATH%;C:\tools`. It is read when the server starts; no other name
+is looked up.
 
 **Import and export.** **Import script** reads a `.bat`, `.cmd` or `.sh` that starts `infernix-serve`
 (pasted, dropped or chosen): its `set`/`export` variables become the environment and the options after the
 artifact become the launch parameters (the ones the launcher sets itself are dropped, and options
-this `infernix-serve` lacks are named), and its `--model-id` the model id. A variable the script takes from the
-computer (`set PATH=%PATH%;C:\tools`, `$LD_LIBRARY_PATH`) is kept with the value it has now; one set nowhere is empty,
+this `infernix-serve` lacks are named), and its `--model-id` the model id. Where the script adds to the computer's own value
+of a variable (`set PATH=%PATH%;C:\tools`, `$LD_LIBRARY_PATH`), the configuration does too, as above; any other variable it
+takes from the computer is kept with the value it has now. One set nowhere is empty,
 as when the script runs, and is named in a warning (`${NAME:-word}` gives its word), while a single pasted cmd command
 keeps such a `%NAME%` as typed. Relative paths start at the
 folder the script changes to (`cd`, `pushd`); where that is the script's own folder, which the launcher does not know,

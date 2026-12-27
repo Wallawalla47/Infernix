@@ -55,8 +55,7 @@ constexpr std::array kRules = {
     OptionRule{"--host-context-mib", kAll, 0, "", nullptr},
     OptionRule{"--ram-resize", kAll, 0, "", nullptr},
     OptionRule{"--ngram-min-match", kAll, 0, "", nullptr},
-    // Adapters. LoRA: the dense Qwen3.5 models, Qwen4-35B-A3B, Inkling 2, Nano and Muse Glimmer; the 122B refuses it (offloaded experts,
-    // validate_engine_options), the resident Qwen3.5 MoE and Flash-Next at their binding.
+    // Adapters. What a model cannot adapt is refused at its binding.
     OptionRule{"--dynamic-lora", kAll, 0, "", nullptr},
     OptionRule{"--ablation-gate", kAll, 0, "", nullptr},
     OptionRule{"--lora", kAll, 0, "", nullptr},

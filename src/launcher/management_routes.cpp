@@ -1004,10 +1004,14 @@ void Launcher::register_disk_routes(const std::string& api) {
                      // where the server runs): the file has its new name by now, so the paths are compared.
                      const std::string old_name  = path_identity(json);
                      const std::size_t repointed = store_.rewrite_model_args([&](Args& args) {
-                         const std::optional<std::string> value = flag_value(args, "--ablate");
-                         if (!value || path_identity(options_.data_dir / utf8_path(*value)) != old_name) { return false; }
-                         set_flag(args, "--ablate", path_utf8(done.target));
-                         return true;
+                         bool changed = false;
+                         for (const char* flag : {"--ablate", "--ablation-gate"}) {
+                             const std::optional<std::string> value = flag_value(args, flag);
+                             if (!value || path_identity(options_.data_dir / utf8_path(*value)) != old_name) { continue; }
+                             set_flag(args, flag, path_utf8(done.target));
+                             changed = true;
+                         }
+                         return changed;
                      });
                      event("info", "settings",
                            "Ablation sidecar " + name + " converted to " + path_utf8(done.target) +

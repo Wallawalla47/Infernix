@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -25,6 +26,31 @@ inline std::filesystem::path unique_temp_path(std::string_view name) {
     return std::filesystem::temp_directory_path() /
            ("infernix-" + std::to_string(process) + "-" + std::string(name));
 }
+
+// For its life the process has a temp directory of its own inside the system's (temp_directory_path, and what a child process
+// inherits), deleted with it: a test program of fixed folder names may run twice at once.
+class OwnTempDirectory {
+public:
+    OwnTempDirectory() : path_(unique_temp_path("test")) {
+        std::error_code ignored;
+        std::filesystem::remove_all(path_, ignored);
+        std::filesystem::create_directories(path_);
+#ifdef _WIN32
+        for (const wchar_t* name : {L"TMP", L"TEMP"}) { (void)::_wputenv_s(name, path_.c_str()); }
+#else
+        (void)::setenv("TMPDIR", path_.c_str(), 1);
+#endif
+    }
+    ~OwnTempDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path_, ignored);
+    }
+    OwnTempDirectory(const OwnTempDirectory&)            = delete;
+    OwnTempDirectory& operator=(const OwnTempDirectory&) = delete;
+
+private:
+    std::filesystem::path path_;
+};
 
 // The temporary files a save writes beside `target` before its rename (core/temporary_sibling.h:
 // `<target>.<pid>-<n>.tmp`, never `<target>.tmp`).

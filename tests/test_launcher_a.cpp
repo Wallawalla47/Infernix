@@ -2,6 +2,7 @@
 // recovery, the event log and server log files, chat identity, managed-flag stripping, /proc/stat arithmetic and
 // the telemetry CPU baseline of a restarted server. Complements test_launcher.cpp.
 
+#include "test_temp_path.h"
 #include "launcher/args.h"
 #include "launcher/chats.h"
 #include "launcher/event_log.h"
@@ -1151,6 +1152,7 @@ int main(int argc, char** argv) {
         if (kind == "hang") { std::this_thread::sleep_for(std::chrono::seconds(60)); }
         return kind == "exit139" ? 139 : kind == "exit3" ? 3 : 0;
     }
+    const infernix::test::OwnTempDirectory own_temp;
     test_plan_report_needs_a_finished_run(argv[0]);
     test_stream_ends_decide_the_exchange();
     test_errors_after_a_load();

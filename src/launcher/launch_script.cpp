@@ -165,10 +165,11 @@ bool shell_provides(std::string_view name, bool cmd) {
 // dropped, leaving a path relative to it (`relative` says so). A name set nowhere is nothing, noted in `unset`; without
 // `unset`, and for anything else, the text stays. One pass: what a variable or %% yields is not expanded again.
 // A variable whose value was built from %~dp0 (`relative_vars`, lower-case names) carries that provenance to what uses it.
-// A name the script did not set is looked up in `inherited` (`outside` says that one was found there).
+// A name the script did not set is looked up in `inherited`: `outside` says that one was found there, now or for a variable
+// used here (`outside_vars`).
 std::string expand_cmd(std::string_view line, const std::map<std::string, std::string>& vars,
                        const std::set<std::string>& relative_vars, bool& relative, const EnvLookup& inherited,
-                       bool& outside, std::set<std::string>* unset) {
+                       const std::set<std::string>& outside_vars, bool& outside, std::set<std::string>* unset) {
     std::string out;
     for (std::size_t i = 0; i < line.size(); ++i) {
         if (line[i] != '%') {
@@ -195,6 +196,7 @@ std::string expand_cmd(std::string_view line, const std::map<std::string, std::s
         if (const auto it = vars.find(name); it != vars.end()) {
             out += it->second;
             if (relative_vars.contains(name)) { relative = true; }
+            if (outside_vars.contains(name)) { outside = true; }
             i = end;
         } else if (const std::optional<std::string> value = inherited && cmd_name(name) ? inherited(name) : std::nullopt) {
             out += *value;
@@ -379,7 +381,8 @@ std::size_t cmd_command_position(const std::vector<std::string>& words, std::str
 struct ShNames {
     const std::map<std::string, std::string>& vars;
     const EnvLookup& inherited;
-    std::set<std::string>& unset; // the names found set nowhere
+    const std::set<std::string>& outside; // the script's variables whose value took in one of the environment's
+    std::set<std::string>& unset;         // the names found set nowhere
 };
 
 // At a '$': ${NAME}, $NAME, ${NAME-word} or ${NAME:-word}. A name set nowhere is nothing, as the shell has it (noted in
@@ -388,7 +391,10 @@ struct ShNames {
 std::string expand_sh_name(std::string_view text, std::size_t& i, const ShNames& names, bool& known, bool& outside) {
     known = false;
     const auto value_of = [&](const std::string& name) -> std::optional<std::string> {
-        if (const auto it = names.vars.find(name); it != names.vars.end()) { return it->second; }
+        if (const auto it = names.vars.find(name); it != names.vars.end()) {
+            if (names.outside.contains(name)) { outside = true; }
+            return it->second;
+        }
         std::optional<std::string> value = names.inherited && variable_name(name) ? names.inherited(name) : std::nullopt;
         if (value) { outside = true; }
         return value;
@@ -620,6 +626,22 @@ ScriptCommand make_command(std::string executable, std::vector<std::string> toke
     return command;
 }
 
+// The variables of `command` that took in the computer's own value of the same name, once, name it from here on: kept as text,
+// the value of the day of the import would stand for it on every later one.
+void follow_computer(ScriptCommand& command, const EnvLookup& inherited) {
+    std::erase_if(command.inherited, [&](const std::string& variable) {
+        const auto entry = std::find_if(command.env.begin(), command.env.end(), [&](const auto& pair) { return pair.first == variable; });
+        const std::optional<std::string> own = inherited(variable);
+        if (entry == command.env.end() || !own || own->empty()) { return false; }
+        std::string& value   = entry->second;
+        const std::size_t at = value.find(*own);
+        if (at == std::string::npos || value.find(*own, at + 1) != std::string::npos) { return false; }
+        value.replace(at, own->size(), "%" + variable + "%");
+        command.follows.push_back(variable);
+        return true;
+    });
+}
+
 std::string posix_quote(std::string_view arg) {
     if (!arg.empty() && std::all_of(arg.begin(), arg.end(), [](char c) {
             return std::isalnum(static_cast<unsigned char>(c)) || std::string_view("-_./:=,+@%").find(c) != std::string_view::npos;
@@ -793,6 +815,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
         EnvVars env;
         std::map<std::string, std::string> vars;
         std::set<std::string> relative_vars;
+        std::set<std::string> outside_vars;
     };
     std::vector<Scope> scopes; // batch: setlocal
     ScriptFolder folder;       // batch
@@ -810,7 +833,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
             }
             // Variables set after setlocal are gone after endlocal.
             if (lowered == "setlocal" || lowered.starts_with("setlocal ")) {
-                scopes.push_back({env, vars, relative_vars});
+                scopes.push_back({env, vars, relative_vars, outside_vars});
                 continue;
             }
             if (lowered == "endlocal" || lowered.starts_with("endlocal ")) {
@@ -818,6 +841,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
                     env           = std::move(scopes.back().env);
                     vars          = std::move(scopes.back().vars);
                     relative_vars = std::move(scopes.back().relative_vars);
+                    outside_vars  = std::move(scopes.back().outside_vars);
                     scopes.pop_back();
                 }
                 continue;
@@ -827,6 +851,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
             // on its own text (a SET's value ends at its separator).
             const std::map<std::string, std::string> line_vars = vars;
             const std::set<std::string> line_relative          = relative_vars;
+            const std::set<std::string> line_outside           = outside_vars;
             for (std::string segment : split_cmd_segments(line)) {
                 segment = trim(segment);
                 while (segment.starts_with("@")) { segment.erase(0, 1); }
@@ -840,8 +865,8 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
                     const std::size_t equals = body.find('=');
                     if (equals != std::string::npos && equals > 0) {
                         const std::string name = body.substr(0, equals);
-                        std::string value = expand_cmd(body.substr(equals + 1), line_vars, line_relative, relative, inherited, outside,
-                                                       note_unset);
+                        std::string value = expand_cmd(body.substr(equals + 1), line_vars, line_relative, relative, inherited, line_outside,
+                                                       outside, note_unset);
                         unset_names.insert(segment_unset.begin(), segment_unset.end());
                         if (value.empty()) { // `set X=` removes X: from here %X% is nothing, whatever the environment holds
                             vars[lower(name)].clear();
@@ -865,7 +890,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
                     }
                     continue;
                 }
-                segment = expand_cmd(segment, line_vars, line_relative, relative, inherited, outside, note_unset);
+                segment = expand_cmd(segment, line_vars, line_relative, relative, inherited, line_outside, outside, note_unset);
                 for (const std::vector<std::string>& words : split_commands(tokenize_cmd(segment))) {
                     if (const std::string head = lower(words[0]); head == "cd" || head == "chdir" || head == "pushd" || head == "popd") {
                         std::string target; // cd takes a path with spaces without quotes
@@ -900,7 +925,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
             continue;
         }
         std::set<std::string> outside, line_unset;
-        const std::vector<Token> tokens = tokenize_sh(line, ShNames{sh.vars, inherited, line_unset}, outside);
+        const std::vector<Token> tokens = tokenize_sh(line, ShNames{sh.vars, inherited, sh.outside, line_unset}, outside);
         sh.outside.insert(outside.begin(), outside.end());
         const std::vector<std::vector<std::string>> line_commands = split_commands(tokens);
         if (used_line(line_commands, server_name)) { sh.unset.insert(line_unset.begin(), line_unset.end()); }
@@ -908,6 +933,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
             sh_command(words, sh, takes_value, server_name, commands);
         }
     }
+    for (ScriptCommand& command : commands) { follow_computer(command, inherited); }
     return commands;
 }
 
@@ -956,14 +982,26 @@ std::string write_launch_script(ScriptShell shell, const std::string& executable
         out = "@echo off\r\nchcp 65001>nul\r\nrem " + model_id + ": written by infernix-launcher\r\n";
         // The folder the launcher starts the server in: a relative option (a chat template) means the same file here.
         if (!working_dir.empty()) { out += batch("cd /d \"" + working_dir + "\"") + "\r\n"; }
-        for (const auto& [name, value] : env) { out += batch(cmd_set_command(name, value)) + "\r\n"; }
+        for (const auto& [name, value] : env) {
+            const std::vector<std::string> parts = around_own_value(name, cmd_set_command(name, value));
+            for (std::size_t i = 0; i < parts.size(); ++i) { out += (i == 0 ? "" : "%" + name + "%") + batch(parts[i]); }
+            out += "\r\n";
+        }
         argv.insert(argv.begin(), executable);
         out += batch(batch_command_line(argv)) + "\r\npause\r\n";
         return out;
     }
     out = "#!/usr/bin/env bash\n# " + model_id + ": written by infernix-launcher\n";
     if (!working_dir.empty()) { out += "cd " + posix_quote(working_dir) + " || exit 1\n"; }
-    for (const auto& [name, value] : env) { out += "export " + name + "=" + posix_quote(value) + "\n"; }
+    for (const auto& [name, value] : env) {
+        out += "export " + name + "=";
+        const std::vector<std::string> parts = around_own_value(name, value);
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            if (i != 0) { out += "\"$" + name + "\""; }
+            if (!parts[i].empty() || parts.size() == 1) { out += posix_quote(parts[i]); }
+        }
+        out += "\n";
+    }
     out += "exec " + posix_quote(executable);
     for (const std::string& arg : argv) { out += " " + posix_quote(arg); }
     return out + "\n";

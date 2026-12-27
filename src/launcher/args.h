@@ -72,10 +72,15 @@ std::vector<std::string> strip_managed_flags(Args& args, const TakesValue& takes
 // windows_quote'd, and quoted whenever it holds one of cmd's metacharacters; those the line's
 // inner quotes leave outside cmd's own quote state are caret-escaped. A batch file doubles % itself.
 [[nodiscard]] std::string batch_command_line(const std::vector<std::string>& argv);
+// The parts of an environment variable's value around the places where it names the variable itself as %NAME% (one part:
+// it does not). There the value stands for what the launcher's own environment holds, read when the server starts
+// (PATH=%PATH%;C:\tools); nothing else between percent signs is looked up. Names compare as the system's do (Windows:
+// without case).
+[[nodiscard]] std::vector<std::string> around_own_value(std::string_view name, std::string_view value);
 // cmd's SET command for one variable, as a batch line or a pasted one takes it: set "NAME=VALUE". A quotation mark in
 // either would end cmd's quotes and leave the rest to be read as commands, so such a pair is written with every mark and
-// metacharacter caret-escaped. Throws for a line break, which ends the command whatever is written around it. A batch
-// file doubles % itself.
+// metacharacter caret-escaped. Throws for a line break, which ends the command whatever is written around it, and for a
+// mark beside the variable's own value (%NAME%), which would stand outside cmd's quotes. A batch file doubles % itself.
 [[nodiscard]] std::string cmd_set_command(std::string_view name, std::string_view value);
 // A command line to paste into the host's shell (cmd on Windows, POSIX sh elsewhere): the variables set first, then the
 // program and its arguments quoted for that shell (on Windows with cmd's metacharacters escaped, not only for the

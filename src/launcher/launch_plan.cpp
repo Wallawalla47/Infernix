@@ -73,8 +73,13 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
             warnings.push_back("the script's own arguments are not known here, so dropped: " + joined(command.dropped));
         }
         if (!command.inherited.empty()) {
-            warnings.push_back(joined(command.inherited) + ": the script adds to the value of the computer's own variable; the "
-                               "configuration keeps the whole value as it is now");
+            warnings.push_back(joined(command.inherited) + ": the script takes in the value of another variable of this computer; "
+                               "the configuration keeps it as it is now");
+        }
+        if (!command.follows.empty()) {
+            warnings.push_back(joined(command.follows) + ": the script adds to this computer's own value, which stands as " +
+                               "%" + command.follows.front() + "% in the configuration and is read again at each start (what the "
+                               "script took from other variables stays as it is now)");
         }
         if (!command.unset.empty()) {
             warnings.push_back(joined(command.unset) + ": set nowhere in the script or on this computer (the import does not "

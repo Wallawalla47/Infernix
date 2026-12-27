@@ -1104,6 +1104,10 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
             }
         } catch (const Json::exception&) {}
     }
+    if (metrics && metrics->status == 401) {
+        throw std::invalid_argument("the server on " + where + " asks for an API key: the launcher attaches only to one started "
+                                    "without --api-key (it reads the server's metrics and models without a key)");
+    }
     if (!serve_metrics) {
         throw std::invalid_argument("the server on " + where + " answers /health but gives no infernix-serve metrics "
                                     "(/metrics?format=json): is it infernix-serve?");

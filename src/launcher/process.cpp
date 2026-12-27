@@ -54,6 +54,17 @@ namespace infernix::launcher {
 
 namespace {
 
+// A variable's value for a child: where it names the variable itself (around_own_value), what the launcher's own
+// environment holds, nothing when that has none.
+std::string child_value(const std::string& name, const std::string& value) {
+    const std::vector<std::string> parts = around_own_value(name, value);
+    if (parts.size() == 1) { return value; }
+    const std::string own = environment_variable(name).value_or(std::string());
+    std::string out       = parts.front();
+    for (std::size_t i = 1; i < parts.size(); ++i) { out += own + parts[i]; }
+    return out;
+}
+
 // Set by a child's reader thread once its output pipe reached the end.
 struct OutputEnd {
     std::mutex mutex;
@@ -165,7 +176,7 @@ std::wstring environment_block(const EnvOverlay& env) {
         }
         FreeEnvironmentStringsW(block);
     }
-    for (const auto& [name, value] : env) { named[fold(wide(name))] = {wide(name), wide(value)}; }
+    for (const auto& [name, value] : env) { named[fold(wide(name))] = {wide(name), wide(child_value(name, value))}; }
     std::wstring out;
     for (const std::wstring& entry : hidden) { out += entry + L'\0'; }
     for (const auto& [folded, entry] : named) { out += entry.first + L'=' + entry.second + L'\0'; }
@@ -529,7 +540,7 @@ std::vector<std::string> environment_strings(const EnvOverlay& env) {
         const bool replaced    = std::any_of(env.begin(), env.end(), [&](const auto& pair) { return pair.first == name; });
         if (!replaced) { out.push_back(text); }
     }
-    for (const auto& [name, value] : env) { out.push_back(name + "=" + value); }
+    for (const auto& [name, value] : env) { out.push_back(name + "=" + child_value(name, value)); }
     return out;
 }
 
