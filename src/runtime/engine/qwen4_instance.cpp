@@ -222,7 +222,10 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
     vram.planned_bytes             = start_device_bytes(beside, device_plan) + expert_cache;
     const std::uint64_t used       = vram.planned_bytes + check.sizing.headroom + check.sizing.reserve;
     vram.left_bytes                = before.device_free > used ? before.device_free - used : 0;
-    if (!check.refusal.empty()) { plan_refuse(plan, check.refusal); }
+    if (!check.refusal.empty()) {
+        if (program_options.resident_experts) { throw ResidentExpertsRefused(check.refusal); } // as the start does
+        plan_refuse(plan, check.refusal);
+    }
     // --max-context auto: the start's own answer, which program_options already carries.
     if (options.max_context_auto) {
         plan.max_context = program_options.max_context;
@@ -464,6 +467,21 @@ std::uint64_t resident_vision_window(const models::qwen4::LoadPlan& plan, std::u
     return std::min(bound, single);
 }
 } // namespace
+
+std::string offload_resident_options(EngineOptions& options) {
+    if (!options.fast_paths && options.prefill_chunk == 0) {
+        // The reproducible routes cut prompts on the chunk's grid, and a reply can depend on it (IC-D176): the grid of a start
+        // that fits stays, for some prompt speed.
+        options.prefill_chunk = kResidentPrefillChunk;
+    }
+    if (!options.max_context_auto) { return {}; }
+    options.max_context_auto = false;
+    options.max_context      = kOffloadedContext;
+    if (options.kv_capacity.mode == KvCapacityMode::Explicit) {
+        options.max_context = std::min(options.max_context, options.kv_capacity.explicit_tokens);
+    }
+    return ", with a context of " + std::to_string(options.max_context) + " tokens in place of --max-context auto";
+}
 
 ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& device, EnginePlan* planned,
                                         std::shared_ptr<expert_offload::HostSlotPool> slot_pool,
@@ -1295,14 +1313,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         };
         const auto edge = largest_fitting_context(upper, std::min(options.max_context == 0 ? upper : options.max_context, upper), fits);
         if (!edge) {
-            // Engine::plan reports it as a plan that does not fit (its other memory refusals do); a start throws it.
-            if (plan_only) {
-                plan_refuse(*planned, kMaxContextNoFit);
-                return {};
-            }
             // The card's size chose resident experts: what other programs hold now may leave room for the offloaded route, as below.
-            if (resident_experts) { throw ResidentExpertsRefused(kMaxContextNoFit); }
-            throw std::runtime_error(kMaxContextNoFit);
+            throw ResidentExpertsRefused(kMaxContextNoFit);
         }
         // A topped-up pool's floor maps whole KV chunks, so a few dozen pages past the bisection's edge may fit too.
         const std::optional<std::uint32_t> found = settle_fitting_context(

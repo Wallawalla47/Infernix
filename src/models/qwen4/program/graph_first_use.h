@@ -35,4 +35,9 @@ struct FirstUseRounds {
     return n;
 }
 
+// Whether a round of `rows` x `width` is one of those: its graphs are captured at their first use by design.
+[[nodiscard]] constexpr bool left_to_first_use(const FirstUseRounds& r, std::int32_t rows, std::int32_t width) noexcept {
+    return rows == 1 && width > r.drafter_width && width <= std::min(r.chain_width, r.max_width);
+}
+
 } // namespace infernix::models::qwen4

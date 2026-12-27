@@ -79,8 +79,8 @@ struct ConstructedQwen4 {
 // instance gives its Model back when it ends (a Model with a loop adapter is not kept); any other kept Model is freed
 // before the start reads the free memory.
 // With `resident_allowed` false the routed experts are offloaded even where the card's size would keep them resident.
-// A start whose resident route does not fit the free memory refuses with ResidentExpertsRefused before any weight is
-// read; the Engine then starts again with them offloaded (RX-1076).
+// A start, and a plan, whose resident route does not fit the free memory refuses with ResidentExpertsRefused before any
+// weight is read; the Engine then starts or plans again with them offloaded (RX-1076), after offload_resident_options.
 [[nodiscard]] ConstructedQwen4 construct_qwen4(const EngineOptions& options, DeviceContext& device,
                                                       EnginePlan* plan = nullptr,
                                                       std::shared_ptr<expert_offload::HostSlotPool> slot_pool = nullptr,
@@ -94,5 +94,13 @@ inline constexpr std::uint32_t kResidentPrefillChunk = 4096;
 struct ResidentExpertsRefused : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+// The context --max-context auto becomes when the experts go to RAM after all: offloaded experts have no automatic one,
+// as their expert cache takes what the KV cache leaves (kMaxContextAutoOffloaded). The launcher's own default for them.
+inline constexpr std::uint32_t kOffloadedContext = 262144;
+
+// Rewrites a resident start's options for the offloaded route that takes its place (ResidentExpertsRefused). What it
+// changed that a user would notice, as the end of a sentence, or nothing.
+[[nodiscard]] std::string offload_resident_options(EngineOptions& options);
 
 } // namespace infernix::runtime

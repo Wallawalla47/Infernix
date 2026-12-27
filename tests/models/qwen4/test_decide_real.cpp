@@ -20,7 +20,8 @@
 //   coalesce     (plain) Two requests submitted together share a 1,024-token prefix nothing has
 //                cached: the second waits for the first's snapshot at the divergence, resumes from
 //                it, and generates what an uncached run generates (same call boundaries). The first
-//                ends one token past the divergence, a call no layer walk joins.
+//                ends one token past the divergence, a call no layer walk joins. And two chats with
+//                one system prompt, whose end lies inside the first one's layer walk.
 //   prefetch     (plain) While both lanes decode, the waiting head's Host-only blocks are copied to
 //                the Device; it then resumes at its tap and generates what an uncached run does.
 //
@@ -40,6 +41,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -300,9 +302,9 @@ int cross(infernix::Engine& engine) {
 int coalesce(infernix::Engine& engine) {
     // The leader's prompt ends one token past the divergence. A narrower last call of two or more tokens joins
     // the streamed calls' layer walk on artifacts whose prefill walks it (IQ3_S, FP4-Local; design §30's walk
-    // join), and a sibling cannot coalesce inside a running span (prefix_await_sibling): it then prefills the
-    // shared part itself, the trade that join made. A one-token last call stays its own call, so the span ends
-    // at the divergence on every artifact.
+    // join), and inside a running span a sibling waits only for a snapshot the leader had planned there
+    // (prefix_await_sibling; coalesce_staged below): it else prefills the shared part itself, the trade that join
+    // made. A one-token last call stays its own call, so the span ends at the divergence on every artifact.
     const std::vector<infernix::TokenId> shared = synthetic_tokens(1024, 51);
     const auto first                          = concat(shared, synthetic_tokens(1, 52));
     const auto second                         = concat(shared, synthetic_tokens(40, 53));
@@ -316,6 +318,36 @@ int coalesce(infernix::Engine& engine) {
                              std::to_string(led.reused_prompt_tokens) + ", follower " +
                              std::to_string(followed.reused_prompt_tokens) + ")");
     return failures + check(followed.generated_token_ids == reference, "coalesce: the follower equals an uncached run");
+}
+
+// Two sub-agents that start together: the leader's own part joins the walk's span behind the header they share. The
+// snapshot at the header's end is staged inside that span, and the follower waits for it (IC-D343). Only the reuse is
+// checked: it computes its own part in one call where a cold run's calls lie elsewhere. (coalesce checks the tokens.)
+int coalesce_staged(infernix::Engine& engine) {
+    std::string header = "You keep the records of a small harbour.";
+    for (int berth = 1; berth <= 90; ++berth) {
+        header += " Berth " + std::to_string(berth) + " takes ships of up to " + std::to_string(20 + berth * 7 % 90) + " metres.";
+    }
+    const auto ask = [&](const char* task) {
+        infernix::PromptInput input;
+        for (const auto& [role, text] : {std::pair{infernix::ChatRole::System, header}, std::pair{infernix::ChatRole::User, std::string(task)}}) {
+            infernix::ChatMessage message;
+            message.role = role;
+            message.parts.push_back({.kind = infernix::MessagePartKind::Text, .text = text});
+            input.messages.push_back(std::move(message));
+        }
+        return engine.prepare(std::move(input));
+    };
+    infernix::PreparedPrompt first = ask("Which berths take a ship of eighty metres? Name the three with the most room left.");
+    infernix::PreparedPrompt second = ask("How many berths take no ship longer than thirty metres? Give their numbers in order.");
+    const std::uint32_t tokens = second.summary().prompt_tokens;
+    infernix::GenerationHandle leader   = engine.submit(std::move(first), greedy(1, true));
+    infernix::GenerationHandle follower = engine.submit(std::move(second), greedy(4, true));
+    const auto led      = leader.wait();
+    const auto followed = follower.wait();
+    return check(led.reused_prompt_tokens == 0 && followed.reused_prompt_tokens + 100U >= tokens && tokens > 1200U,
+                 "coalesce: two sub-agents compute their header once (the second reused " +
+                     std::to_string(followed.reused_prompt_tokens) + " of " + std::to_string(tokens) + ")");
 }
 
 int prefetch(infernix::Engine& engine) {
@@ -386,6 +418,7 @@ int run_mode(const char* artifact, const char* ngram, bool mtp, const std::vecto
         failures += cross(engine);
         if (!mtp) {
             failures += coalesce(engine);
+            failures += coalesce_staged(engine);
             failures += prefetch(engine);
         }
     }

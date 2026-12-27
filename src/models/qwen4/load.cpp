@@ -830,9 +830,9 @@ std::uint64_t LoadPlan::merged_lora_bytes() const {
         for (const WeightId id : {hc.down, hc.up, hc.inject}) {
             if (!id.valid()) { continue; }
             const auto& reference = impl_->pending.at(id.index).reference;
-            const QType stored    = artifact::parse_format(reader.directory().tensor(reference.binding.parts.front().object).format);
+            const QType loaded    = impl_->loaded_form(reader, reference.binding.parts.front().object).first; // --weights dense8 converts it
             const auto n = static_cast<std::int32_t>(reference.shape.at(0)), k = static_cast<std::int32_t>(reference.shape.at(1));
-            total += aligned(stored == QType::Q8_G32_FP16 ? ops::q8_g32_bytes(n, k) : std::uint64_t{2} * static_cast<std::uint64_t>(n) * static_cast<std::uint64_t>(k));
+            total += aligned(loaded == QType::Q8_G32_FP16 ? ops::q8_g32_bytes(n, k) : std::uint64_t{2} * static_cast<std::uint64_t>(n) * static_cast<std::uint64_t>(k));
         }
     };
     mix(impl_->weights.final_mixer, binding->final_mixer);

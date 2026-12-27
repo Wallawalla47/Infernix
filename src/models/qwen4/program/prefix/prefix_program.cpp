@@ -687,6 +687,16 @@ bool ProgramImpl::prefix_await_sibling(const qwen3_5::PreparedPromptData& prompt
         const auto realizable = [&](std::uint32_t position) {
             return position > lane.state_tokens && (!walking || position >= walk_end);
         };
+        // Inside the span, the snapshots its walk has staged (walk_plan_taps took their taps off the lane's list) are published
+        // when it ends: sub-agents that start together meet their shared header there (IC-D343). Nothing is cut for them,
+        // and this request's own prompt could not run beside the span anyway.
+        if (walking && 2.0 * cost.prefill_seconds(lane.state_tokens, walk_end - lane.state_tokens) <= options_.prefix_coalesce_wait_seconds) {
+            for (const LayerWalk::Tap& tap : walk_.taps) {
+                if (tap.staged != 0 && tap.frontier > reuse && tap.frontier <= shared && (!grid || tap.frontier % resume_grid() == 0)) {
+                    consider(Wait{.lane = i, .target = tap.frontier, .plan_tap = false});
+                }
+            }
+        }
         // A new tap goes on the block boundary below the divergence (its block publishes with it), on
         // the reproducible route the chunk grid's; inside an image both prompts carry it moves to the
         // image's end, so the waiting request resumes past the whole image and encodes nothing for it.
@@ -753,6 +763,15 @@ bool ProgramImpl::prefix_await_sibling(const qwen3_5::PreparedPromptData& prompt
     // whose call ended there and is enqueued): nothing to plan. Splitting the remaining calls at such
     // a target would plan a call that ends where the lane already is.
     if (lane.phase != Phase::Prefill || best->target <= lane.state_tokens) { return true; }
+    if (walk_.active && walk_.lane == best->lane) {
+        const auto staged = std::find_if(walk_.taps.begin(), walk_.taps.end(), [&](const LayerWalk::Tap& tap) {
+            return tap.staged != 0 && tap.frontier == best->target;
+        });
+        if (staged != walk_.taps.end()) {
+            staged->kind = pc::SnapshotKind::Boundary;
+            return true;
+        }
+    }
     auto& taps = lane.prefix.taps;
     const auto at = std::lower_bound(taps.begin(), taps.end(), best->target,
                                      [](const pc::PlannedTap& tap, std::uint32_t position) { return tap.position < position; });

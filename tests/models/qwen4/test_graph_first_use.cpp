@@ -41,6 +41,17 @@ int main() {
               4U * 4U + 2U, "MTP with DFlash2 and a screened head to 6 columns");
     // No drafter: the startup capture takes every one-row width itself.
     expect_eq(first_use_graphs({.drafter_width = 8, .chain_width = 8, .max_width = 8}), 0U, "no drafter");
+    // Which rounds those are: the log warns of any other shape that a round captures.
+    using infernix::models::qwen4::left_to_first_use;
+    const FirstUseRounds copies{.drafter_width = 5, .chain_width = 16, .max_width = 32};
+    for (std::int32_t rows = 1; rows <= 3; ++rows) {
+        for (std::int32_t width = 1; width <= 32; ++width) {
+            if (left_to_first_use(copies, rows, width) != (rows == 1 && width >= 6 && width <= 16)) {
+                std::fprintf(stderr, "FAIL: %d x %d is judged wrongly\n", rows, width);
+                ++failures;
+            }
+        }
+    }
     if (failures != 0) { return 1; }
     std::printf("qwen4 graph first-use counts OK\n");
     return 0;

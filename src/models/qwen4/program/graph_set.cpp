@@ -42,7 +42,7 @@ std::optional<bool> startup_capture() noexcept {
 
 namespace detail {
 
-std::string ProgramImpl::graph_label(const DecodeGraph& graph) const {
+std::optional<ProgramImpl::GraphSlot> ProgramImpl::graph_slot(const DecodeGraph& graph) const {
     // Each family's slots and its second index's stride: batch x width (decode 1), batch x draft steps.
     struct Family {
         const char* name;
@@ -71,9 +71,14 @@ std::string ProgramImpl::graph_label(const DecodeGraph& graph) const {
         const std::ptrdiff_t at = runtime::expert_offload::route_trace_index(family.slots, &graph);
         if (at < 0 || family.stride <= 0) { continue; }
         const auto stride = static_cast<std::ptrdiff_t>(family.stride);
-        return std::string(family.name) + " " + std::to_string(at / stride + 1) + "x" + std::to_string(at % stride + 1);
+        return GraphSlot{family.name, static_cast<std::int32_t>(at / stride + 1), static_cast<std::int32_t>(at % stride + 1)};
     }
-    return "(unknown slot)";
+    return std::nullopt;
+}
+
+std::string ProgramImpl::graph_label(const DecodeGraph& graph) const {
+    const std::optional<GraphSlot> slot = graph_slot(graph);
+    return slot ? std::string(slot->family) + " " + std::to_string(slot->rows) + "x" + std::to_string(slot->columns) : "(unknown slot)";
 }
 
 std::vector<ProgramImpl::VerifiedShape> ProgramImpl::verified_shapes(const ProgramOptions& o, const DeviceLayout& d,
@@ -249,15 +254,17 @@ void ProgramImpl::capture_graph_set() {
     graph_set_.at_startup = true;
     // The graphs left to their first use: a one-row round's n-gram copy widths past its drafter's (above), up to the
     // chains' widest (graph_first_use.h).
-    graph_set_.first_use = 0;
+    graph_set_.first_use        = 0;
+    graph_set_.first_use_rounds = {};
     if (max_width_ > 1 && !verified.empty() && verified.front().rows == 1) {
-        graph_set_.first_use = first_use_graphs({.drafter_width    = verified.front().widest,
-                                                 .chain_width      = chain_width_,
-                                                 .max_width        = max_width_,
-                                                 .screened         = screened_head_,
-                                                 .screened_columns = ops::kScreenedHeadMaxColumns,
-                                                 .mtp              = mtp_,
-                                                 .dflash2          = dflash2_});
+        graph_set_.first_use_rounds = {.drafter_width    = verified.front().widest,
+                                       .chain_width      = chain_width_,
+                                       .max_width        = max_width_,
+                                       .screened         = screened_head_,
+                                       .screened_columns = ops::kScreenedHeadMaxColumns,
+                                       .mtp              = mtp_,
+                                       .dflash2          = dflash2_};
+        graph_set_.first_use        = first_use_graphs(graph_set_.first_use_rounds);
     }
     // The plan priced exactly these (reachable_graphs): a capture that took another set would leave its executables
     // outside the fixed pool's reserve and the KV top-up's hold-back.
@@ -377,10 +384,16 @@ void ProgramImpl::prepare_graph(DecodeGraph& graph, const std::function<void()>&
         graph.executable.launch(s);
         interrupt_round(); // the cycle that holds it is not a round's (observe_round)
         if (graph_set_.at_startup) {
-            diagnostic("CUDA graph " + graph_label(graph) +
-                           " captured at its first use: the startup capture did not "
-                           "include its shape",
-                       DiagnosticLevel::Warning);
+            // The copy widths left out on purpose are no news; any other shape is one the startup capture forgot.
+            const std::optional<GraphSlot> slot = graph_slot(graph);
+            if (slot && left_to_first_use(graph_set_.first_use_rounds, slot->rows, slot->columns)) {
+                diagnostic("CUDA graph " + graph_label(graph) + " captured at its first use", DiagnosticLevel::Debug);
+            } else {
+                diagnostic("CUDA graph " + graph_label(graph) +
+                               " captured at its first use: the startup capture did not "
+                               "include its shape",
+                           DiagnosticLevel::Warning);
+            }
         }
     }
     if (trace_) { trace_graph(graph, free_before); }

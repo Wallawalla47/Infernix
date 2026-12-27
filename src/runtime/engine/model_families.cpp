@@ -155,32 +155,33 @@ EngineOptions Qwen4Family::normalize(EngineOptions options, const OpenedArtifact
 
 ConstructedFamily<Qwen4Instance> Qwen4Family::construct(EngineOptions& options, DeviceContext& device,
                                                         const StartContext& start) {
-    if (start.plan != nullptr) {
-        (void)construct_qwen4(options, device, start.plan);
-        return {};
-    }
     ConstructedQwen4 made = [&] {
         try {
-            return construct_qwen4(options, device, nullptr, start.slot_pool, start.shelf);
+            return construct_qwen4(options, device, start.plan, start.slot_pool, start.shelf);
         } catch (const ResidentExpertsRefused& resident) {
             // The card's size chose resident experts, but what other programs hold now leaves too little
-            // room: the offloaded route, which needs less VRAM, is tried before refusing (RX-1076).
+            // room: the offloaded route, which needs less VRAM, is tried before refusing (RX-1076), and planned as it starts.
+            const bool automatic      = options.max_context_auto;
+            const std::string context = offload_resident_options(options);
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
                                "the routed experts do not fit in VRAM beside what other programs "
-                               "hold now (%s): starting with them offloaded",
-                               resident.what());
-            if (!options.fast_paths && options.prefill_chunk == 0) {
-                // The reproducible routes cut prompts on the chunk's grid, and a reply can depend on it (IC-D176): the grid of a start
-                // that fits stays, for some prompt speed.
-                options.prefill_chunk = kResidentPrefillChunk;
-            }
+                               "hold now (%s): starting with them offloaded%s",
+                               resident.what(), context.c_str());
+            const auto both = [&](const std::string& offloaded) {
+                return std::string(resident.what()) + "; with the experts offloaded: " + offloaded;
+            };
+            if (start.plan != nullptr) { *start.plan = {}; }
             try {
-                return construct_qwen4(options, device, nullptr, start.slot_pool, start.shelf, false);
-            } catch (const std::exception& offloaded) {
-                throw std::runtime_error(std::string(resident.what()) + "; with the experts offloaded: " + offloaded.what());
-            }
+                ConstructedQwen4 offloaded = construct_qwen4(options, device, start.plan, start.slot_pool, start.shelf, false);
+                if (start.plan != nullptr) {
+                    if (!start.plan->fits) { start.plan->error = both(start.plan->error); }
+                    else if (automatic) { start.plan->max_context = options.max_context; } // what the start takes for auto
+                }
+                return offloaded;
+            } catch (const std::exception& offloaded) { throw std::runtime_error(both(offloaded.what())); }
         }
     }();
+    if (start.plan != nullptr) { return {}; }
     options = std::move(made.options);
     return {std::move(made.instance), std::move(made.load), std::move(made.model_metadata)};
 }
