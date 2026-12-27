@@ -61,7 +61,7 @@ if(INFERNIX_MEMORY_CHECKS)
   if(MSVC)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/fsanitize=address;/Z7;/Oy-;/bigobj>")
     add_compile_definitions("$<$<COMPILE_LANGUAGE:C,CXX>:_MSVC_STL_HARDENING=1;_DISABLE_VECTOR_ANNOTATION;_DISABLE_STRING_ANNOTATION;_DISABLE_OPTIONAL_ANNOTATION>")
-    add_link_options("$<HOST_LINK:/INFERASANLIBS;/INCREMENTAL:NO;/DEBUG;/IGNORE:4099>")
+    add_link_options("$<HOST_LINK:/INFERASANLIBS;/INCREMENTAL:NO;/DEBUG;/IGNORE:4099;/STACK:67108864>") # a checked call's frame is several times larger
   else()
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=address;-fno-omit-frame-pointer;-g1>")
     add_compile_definitions("$<$<COMPILE_LANGUAGE:C,CXX>:_GLIBCXX_ASSERTIONS>")

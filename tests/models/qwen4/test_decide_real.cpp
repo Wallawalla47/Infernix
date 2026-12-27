@@ -343,7 +343,7 @@ int coalesce_staged(infernix::Engine& engine, int delay) {
         return engine.prepare(std::move(input));
     };
     const auto task = [](std::string text, const char* ship, int hours) {
-        for (int day = 1; day <= 90; ++day) {
+        for (int day = 1; day <= 220; ++day) { // more than 4,096 tokens with the header: a walk on the 8-bit experts too
             text += " On day " + std::to_string(day) + " the " + ship + " lay at berth " + std::to_string(day * hours % 90 + 1) + " for " + std::to_string(hours + day % 11) + " hours.";
         }
         return text;

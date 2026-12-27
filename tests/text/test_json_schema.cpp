@@ -1,3 +1,4 @@
+#include "slower.h"
 #include "text/grammar.h"
 #include "text/json_input.h"
 #include <nlohmann/json.hpp>
@@ -255,7 +256,7 @@ void contracts(infernix::text::GrammarCompiler& compiler) {
     const auto started  = std::chrono::steady_clock::now();
     const auto shared   = Constraint::json_schema(Json{{"$defs", defs}, {"$ref", "#/$defs/d0"}}.dump());
     const bool admitted = accepts(compiler, shared, "\"ok\"") && !accepts(compiler, shared, "1");
-    check(admitted && std::chrono::steady_clock::now() - started < std::chrono::seconds(10),
+    check(admitted && std::chrono::steady_clock::now() - started < std::chrono::seconds(10 * infernix::test::kSlower),
           "allOf branches sharing references expanded once per path");
     // A part's own reference is on its target's path, not its allOf siblings': naming the same definition beside
     // it (directly or through an alias) is a repeated conjunct, and only a reference reached from its own target is
@@ -349,7 +350,7 @@ void long_paths(infernix::text::GrammarCompiler& compiler) {
         (void)infernix::text::parse_json_numbers(body);
     } catch (const infernix::text::JsonPathError&) { refused = true; }
     check(refused, "IC-D277: 20,000 numbers below a name of 500,000 characters were not refused");
-    check(std::chrono::steady_clock::now() - started < std::chrono::seconds(5), "...at once");
+    check(std::chrono::steady_clock::now() - started < std::chrono::seconds(5 * infernix::test::kSlower), "...at once");
 
     std::string ordinary = "{\"rows\":[1e-400";
     for (int i = 1; i < 100000; ++i) ordinary += ",1e-400";

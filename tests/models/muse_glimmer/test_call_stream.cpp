@@ -1,6 +1,7 @@
 // A constrained call's arguments as they are written (CallStream) against the whole call's (read_tool_call): the same text
 // however the body's bytes arrive, each piece whole characters, text values before their end and the others at it.
 
+#include "slower.h"
 #include "models/muse_glimmer/frontend/tool_calls.h"
 
 #include <nlohmann/json.hpp>
@@ -91,12 +92,7 @@ int main() {
         const auto began = std::chrono::steady_clock::now();
         const mg::CallStream opened("edit", many);
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
-#ifdef INFERNIX_MEMORY_CHECKS // every access is checked
-        constexpr double kLimit = 40.0;
-#else
-        constexpr double kLimit = 2.0;
-#endif
-        check(seconds < kLimit, "a tool of 100,000 members took " + std::to_string(seconds) + " s to read");
+        check(seconds < 2.0 * infernix::test::kSlower, "a tool of 100,000 members took " + std::to_string(seconds) + " s to read");
     }
     // What a client has while the values are open: text at once, a number when it is whole.
     mg::CallStream stream("edit", tools);

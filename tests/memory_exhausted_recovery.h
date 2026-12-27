@@ -344,7 +344,7 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
             std::printf("   %s: %llu device recoveries\n", label.c_str(),
                         static_cast<unsigned long long>(engine.runtime_stats().device_memory_recoveries - recoveries));
             std::string pinned;
-            const bool unpinned = nothing_pinned(engine, pinned);
+            const bool unpinned = nothing_pinned(engine, pinned, 1U); // the reply that ended has a snapshot
             failures += check(unpinned, label + ": once idle, no cached block stays pinned" +
                                             (pinned.empty() ? std::string() : " (" + pinned + ")"));
             const Outcome extended = run(engine, swept[2].extended, outputs, true);
@@ -400,7 +400,7 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
             std::printf("   %s: %llu device recoveries\n", label.c_str(),
                         static_cast<unsigned long long>(engine.runtime_stats().device_memory_recoveries - recoveries));
             std::string pinned;
-            const bool unpinned = nothing_pinned(engine, pinned);
+            const bool unpinned = nothing_pinned(engine, pinned, 1U); // the reply that ended has a snapshot
             failures += check(unpinned, label + ": once idle, no cached block stays pinned" +
                                             (pinned.empty() ? std::string() : " (" + pinned + ")"));
         }

@@ -1,4 +1,5 @@
 
+#include "slower.h"
 #include "models/muse_glimmer/frontend/frontend.h"
 #include "runtime/contract/execution.h"
 #include "runtime/prefix_cache/block_hash.h"
@@ -929,7 +930,7 @@ void media_prompts(const Path& root, const Json& golden) {
     }
     const auto within = [&](std::size_t cache, std::size_t live) {
         PreparationControl soon;
-        soon.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        soon.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20 * infernix::test::kSlower);
         return assets({.max_context = 4096, .vision = true, .media_cache_bytes = cache, .media_live_bytes = live, .media_preprocess_threads = 1}).prepare(again, soon);
     };
     const auto roomy = within(std::size_t{64} << 20, std::size_t{64} << 20), bare = within(0, bytes);
