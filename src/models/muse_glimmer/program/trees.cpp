@@ -75,8 +75,7 @@ PendingBatch Program::tree_round(std::span<const SequenceHandle> rows, std::span
                                                                  : std::min({budgets[r].generated_tokens_remaining - 1, plan_.spec.context - 1 - l.processed,
                                                                              target_segment_end(l.processed) - 1 - l.processed, kMaxLaneColumns - 1});
         find_copies(l, rows[r].lane, row, std::min(most, plan_.spec.copies));
-        row.source = {.anchor = l.tokens.back(), .copies = row.copies, .nodes = plan_.spec.lane_columns, .depth = most,
-                      .chain = masks != nullptr && masks->constrained(r), .second = l.drafting.second};
+        row.source = {.anchor = l.tokens.back(), .copies = row.copies, .nodes = plan_.spec.lane_columns, .depth = most, .second = l.drafting.second};
         row.tree.build(row.source, l.drafting.laws);
         promised[r] = tree_rows(row.tree);
         lanes[r]    = {.history = drafter_ && most != 0 ? &l.drafting : nullptr, .copied = promised[r], .copies = !row.copies.empty()};

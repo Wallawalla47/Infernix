@@ -117,7 +117,7 @@ public:
     // there: empty, or what each position's slot holds); waits for a grammar compile still running beside the prefill
     // (GrammarCompiler::Compile).
     [[nodiscard]] runtime::MaskFill grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
-                                                  std::span<const std::uint32_t*> held);
+                                                  std::span<const std::uint32_t*> held, std::span<const std::uint8_t> parents = {});
     // Whether the grammar's compile is still running (grammar_masks would wait for it).
     [[nodiscard]] bool constraint_pending() const noexcept;
     // Whether that compile is not about to end (GrammarSession::slow()).

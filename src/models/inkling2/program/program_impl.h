@@ -806,9 +806,9 @@ public:
         [[nodiscard]] runtime::ReasoningBan reasoning_ban(std::size_t row) const noexcept override {
             return base_.reasoning_ban(rows_[row]);
         }
-        runtime::MaskFill fill(std::size_t row, std::span<const TokenId> drafts, std::span<std::uint32_t> words,
-                               std::span<const std::uint32_t*> held) override {
-            return base_.fill(rows_[row], drafts, words, held);
+        runtime::MaskFill fill(std::size_t row, std::span<const TokenId> drafts, std::span<const std::uint8_t> parents,
+                               std::span<std::uint32_t> words, std::span<const std::uint32_t*> held) override {
+            return base_.fill(rows_[row], drafts, parents, words, held);
         }
         void uploaded(std::size_t row, std::size_t bytes) noexcept override { base_.uploaded(rows_[row], bytes); }
 
@@ -1794,7 +1794,7 @@ private:
         }
         auto* host = static_cast<std::uint32_t*>(host_masks_->data()) + slot * words;
         const std::span<std::uint32_t> span(host, (drafts.size() + 1) * words);
-        mask_dead_[row] = masks.fill(row, drafts, span, {}).dead; // every position written (no fixed masks)
+        mask_dead_[row] = masks.fill(row, drafts, {}, span, {}).dead; // every position written (no fixed masks)
         upload_pinned(static_cast<std::uint32_t*>(masks_.p) + slot * words, host, span.size_bytes(), device_.stream);
         masks.uploaded(row, span.size_bytes());
     }

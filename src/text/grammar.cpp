@@ -21,6 +21,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace infernix::text {
 namespace {
@@ -862,11 +863,18 @@ std::uint64_t GrammarSession::masks(std::span<const std::int32_t> drafts,
 }
 
 GrammarSession::Masks GrammarSession::masks(std::span<const std::int32_t> drafts, std::span<std::uint32_t> words,
-                                            std::span<const std::uint32_t*> held) {
+                                            std::span<const std::uint32_t*> held, std::span<const std::uint8_t> parents) {
     if (drafts.size() >= 64 || impl_->tentative ||
         words.size() != (drafts.size() + 1) * impl_->words ||
-        (!held.empty() && held.size() != drafts.size() + 1)) {
+        (!held.empty() && held.size() != drafts.size() + 1) || (!parents.empty() && parents.size() != drafts.size())) {
         throw std::logic_error("invalid grammar lookahead transaction");
+    }
+    // The position each position but the first is reached from, and the positions some draft follows.
+    const auto before = [&](std::size_t position) { return parents.empty() ? position - 1 : std::size_t{parents[position - 1]}; };
+    std::uint64_t followed = 0;
+    for (std::size_t position = 1; position <= drafts.size(); ++position) {
+        if (before(position) >= position) { throw std::logic_error("a draft's parent must stand before it"); }
+        followed |= std::uint64_t{1} << before(position);
     }
     const std::uint64_t every = (std::uint64_t{2} << drafts.size()) - 1U; // drafts.size() < 64
     // A deferred compile is waited for here, outside the mask work's time.
@@ -884,61 +892,78 @@ GrammarSession::Masks GrammarSession::masks(std::span<const std::int32_t> drafts
     }
     // What each slot holds once this call returns (committed to `held` only then).
     std::array<const std::uint32_t*, 64> holds{};
+    // Each filled position's mask (an unwritten position's is the fixed mask its slot holds); null behind a refused draft, a
+    // dead end or the output's end.
+    std::array<const std::uint32_t*, 64> allowed{};
     int advanced          = 0;
-    bool reachable        = true;
     std::uint64_t dead    = 0;
     std::uint64_t written = 0;
-    try {
-        for (std::size_t position = 0; position <= drafts.size(); ++position) {
-            auto mask              = words.subspan(position * impl_->words, impl_->words);
-            const std::uint64_t at = std::uint64_t{1} << position;
-            // The position's mask (an unwritten position's is the fixed mask its slot holds).
-            const std::uint32_t* allowed = mask.data();
-            if (reachable && !impl_->terminated()) {
-                ++impl_->observed.mask_positions;
-                if (const std::uint32_t* fixed = impl_->constant()) {
-                    // A fixed mask (never empty): written only where the slot holds another.
-                    holds[position] = fixed;
-                    allowed         = fixed;
-                    if (held.empty() || held[position] != fixed) {
-                        std::copy_n(fixed, impl_->words, mask.begin());
-                        written |= at;
-                    }
-                } else {
+    std::uint64_t filled  = 0;
+    const auto fill       = [&](std::size_t position, bool reachable) {
+        auto mask              = words.subspan(position * impl_->words, impl_->words);
+        const std::uint64_t at = std::uint64_t{1} << position;
+        filled |= at;
+        if (reachable && !impl_->terminated()) {
+            ++impl_->observed.mask_positions;
+            if (const std::uint32_t* fixed = impl_->constant()) {
+                // A fixed mask (never empty): written only where the slot holds another.
+                holds[position]   = fixed;
+                allowed[position] = fixed;
+                if (held.empty() || held[position] != fixed) {
+                    std::copy_n(fixed, impl_->words, mask.begin());
                     written |= at;
-                    if (!impl_->fill(mask)) {
-                        dead |= at;
-                        reachable = false;
-                        mask[0]   = 1;
-                    }
                 }
-            } else {
-                written |= at;
-                std::fill(mask.begin(), mask.end(), 0);
-                mask[0] = 1;
+                return;
             }
-            if (position == drafts.size()) { break; }
-            // Rejected proposals are expected; advance only through the allowed token set.
-            const auto draft = drafts[position];
-            std::optional<int> moved;
-            if (reachable && !impl_->terminated() && draft >= 0 && draft < impl_->vocabulary &&
-                (allowed[draft / 32] & (1u << (draft % 32))) != 0) {
-                moved = impl_->advance(draft);
+            written |= at;
+            if (impl_->fill(mask)) {
+                allowed[position] = mask.data();
+                return;
             }
-            if (!moved) {
-                reachable = false;
-            } else {
-                advanced += *moved;
+            dead |= at;
+        }
+        written |= at;
+        std::fill(mask.begin(), mask.end(), 0);
+        mask[0] = 1;
+    };
+    // Back to the committed state: no token was tentative on entry, so it is the one the lookahead began at.
+    const auto restart = [&] {
+        impl_->rollback(std::exchange(advanced, 0));
+        if (impl_->companion) { impl_->companion->discard(); }
+    };
+    try {
+        // One line after the other, each from the committed state to a position no draft follows: a companion goes back to that
+        // state only. A position on several lines is filled once.
+        std::array<std::uint8_t, 64> line{};
+        for (std::size_t last = 0; last <= drafts.size(); ++last) {
+            if ((followed >> last & 1U) != 0) { continue; }
+            std::size_t length = 0;
+            for (std::size_t position = last;; position = before(position)) {
+                line[length++] = static_cast<std::uint8_t>(position);
+                if (position == 0) { break; }
             }
+            bool reachable = true;
+            while (length-- != 0) {
+                const std::size_t position = line[length];
+                if (position != 0) {
+                    // Rejected proposals are expected; advance only through the allowed token set.
+                    const auto draft                = drafts[position - 1];
+                    const std::uint32_t* const legal = allowed[before(position)];
+                    std::optional<int> moved;
+                    if (reachable && legal != nullptr && draft >= 0 && draft < impl_->vocabulary && (legal[draft / 32] & (1u << (draft % 32))) != 0) {
+                        moved = impl_->advance(draft);
+                    }
+                    reachable = moved.has_value();
+                    advanced += moved.value_or(0);
+                }
+                if ((filled >> position & 1U) == 0) { fill(position, reachable); }
+            }
+            restart();
         }
     } catch (...) {
-        impl_->rollback(advanced);
-        if (impl_->companion) { impl_->companion->discard(); }
+        restart();
         throw;
     }
-    impl_->rollback(advanced);
-    // No token was tentative on entry, so the committed state is the one the lookahead began at.
-    if (impl_->companion) { impl_->companion->discard(); }
     std::copy_n(holds.begin(), held.size(), held.begin());
     return {dead, written};
 }

@@ -43,9 +43,9 @@ ConstraintObservation TurnGrammar::observation() const {
 }
 
 runtime::MaskFill TurnGrammar::masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
-                                     std::span<const std::uint32_t*> held) const {
+                                     std::span<const std::uint32_t*> held, std::span<const std::uint8_t> parents) const {
     if (!session_) { throw std::logic_error("mask requested for unconstrained output"); }
-    const text::GrammarSession::Masks masks = session_->masks(drafts, words, held);
+    const text::GrammarSession::Masks masks = session_->masks(drafts, words, held, parents);
     return {.dead = masks.dead, .written = masks.written};
 }
 

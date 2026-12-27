@@ -159,8 +159,10 @@ public:
     // (GrammarStateConstraint::constant()) position p's slot holds, or null. A position whose mask is that one is left
     // unwritten; every other position is written, and on return `held` names what each slot holds (null: a request's
     // own mask). A throw leaves `held` unchanged. held.size() == drafts.size() + 1.
+    // `parents` (empty: one line, each draft after the one before): the drafts as a tree. Draft i leads from position
+    // parents[i] <= i to position i + 1, and a position's mask is the one behind the drafts of its own path.
     [[nodiscard]] Masks masks(std::span<const std::int32_t> drafts, std::span<std::uint32_t> words,
-                              std::span<const std::uint32_t*> held);
+                              std::span<const std::uint32_t*> held, std::span<const std::uint8_t> parents = {});
     // Whether a deferred compile is still running (masks() would wait for it).
     [[nodiscard]] bool pending() const noexcept;
     // Whether it runs and is not expected to end within kSoonSeconds, by the token masks it has made so far; a compile that has

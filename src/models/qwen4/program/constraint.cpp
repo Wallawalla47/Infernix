@@ -312,7 +312,7 @@ ops::SamplingMask ProgramImpl::grammar_mask(std::size_t row, std::span<const Tok
     // are written and uploaded.
     const std::span<const std::uint32_t*> held(grammar_held_.data() + row * static_cast<std::size_t>(max_width_),
                                                positions);
-    const runtime::MaskFill fill = grammar_->fill(row, drafts, host, held);
+    const runtime::MaskFill fill = grammar_->fill(row, drafts, {}, host, held);
     grammar_dead_[row]           = fill.dead;
     auto* device_words           = static_cast<std::uint32_t*>(grammar_masks_.p) + offset;
     std::size_t uploaded         = 0;

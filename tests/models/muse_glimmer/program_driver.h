@@ -24,8 +24,34 @@ inline ProgramSpec fitted(const TextTrunk& trunk, ProgramSpec spec) {
     return spec;
 }
 
+// Masks that follow the path, as a grammar's do: no token of the remainder (mod 8) of either token before it.
+class PathMasks final : public runtime::TokenMaskProvider {
+public:
+    struct Row {
+        bool ruled = false;
+        std::array<TokenId, 2> last{}; // the committed text's last two tokens, the last one first
+    };
+    std::vector<Row> rows;
+
+    [[nodiscard]] bool constrained(std::size_t row) const noexcept override { return rows[row].ruled; }
+    [[nodiscard]] runtime::MaskFill fill(std::size_t row, std::span<const TokenId> drafts, std::span<const std::uint8_t> parents,
+                                         std::span<std::uint32_t> words, std::span<const std::uint32_t*>) override {
+        const std::size_t stride = words.size() / (drafts.size() + 1);
+        const auto parent        = [&](std::size_t p) { return parents.empty() ? p - 1 : std::size_t{parents[p - 1]}; };
+        for (std::size_t p = 0; p <= drafts.size(); ++p) {
+            const TokenId first  = p == 0 ? rows[row].last[0] : drafts[p - 1];
+            const TokenId second = p == 0 ? rows[row].last[1] : parent(p) == 0 ? rows[row].last[0] : drafts[parent(p) - 1];
+            const std::uint32_t refused = 0x01010101U << (first % 8) | 0x01010101U << (second % 8);
+            std::fill_n(words.begin() + static_cast<std::ptrdiff_t>(p * stride), stride, ~refused);
+        }
+        return {.written = (std::uint64_t{2} << drafts.size()) - 1U};
+    }
+    void uploaded(std::size_t, std::size_t) noexcept override {}
+};
+
 struct Request {
     std::vector<TokenId> ids;
+    bool ruled = false; // its tokens under PathMasks
     std::uint32_t tokens = 0; // to generate
     ResolvedSamplingParameters sampling;
     TokenConstraint constraint;
@@ -110,7 +136,8 @@ public:
             units.push_back({r->sequence, ExecutionUnitKind::Decode, 1});
         }
         if (!program_.reserve_units(units)) { throw std::runtime_error("no pages for a round"); }
-        commit(program_.decode(sequences, budgets), live);
+        PathMasks masks = rules(live);
+        commit(program_.decode(sequences, budgets, nullptr, ruled(live) ? &masks : nullptr), live);
     }
 
     void finish(Request& r) {
@@ -140,6 +167,17 @@ public:
     }
 
 private:
+    static bool ruled(std::span<Request* const> rows) {
+        return std::ranges::any_of(rows, [](const Request* r) { return r->ruled; });
+    }
+    static PathMasks rules(std::span<Request* const> rows) {
+        PathMasks masks;
+        for (const Request* r : rows) {
+            const auto from_end = [&](std::size_t n) { return n <= r->out.size() ? r->out[r->out.size() - n] : r->ids[r->ids.size() - (n - r->out.size())]; };
+            masks.rows.push_back({r->ruled, {from_end(1), from_end(2)}});
+        }
+        return masks;
+    }
     void bind(Request& r, std::uint32_t lane, const SourceCandidate& source, ResumeState* resume) {
         const auto bound = program_.start_binding(*r.base, {lane}, source, resume, ExecutionUnitKind::Prefill, 1);
         if (!bound) { throw std::runtime_error("the lane could not be bound"); }
@@ -150,9 +188,10 @@ private:
             const std::array<ExecutionUnit, 1> unit{{{r.sequence, ExecutionUnitKind::Prefill, 1}}};
             if (!program_.reserve_units(unit)) { throw std::runtime_error("no pages for a prompt call"); }
             const auto began = std::chrono::steady_clock::now();
-            auto progress    = program_.advance_prefill(r.sequence);
-            if (!progress.complete) { continue; }
             Request* const row = &r;
+            PathMasks masks    = rules({&row, 1});
+            auto progress      = program_.advance_prefill(r.sequence, nullptr, r.ruled ? &masks : nullptr);
+            if (!progress.complete) { continue; }
             commit(std::move(*progress.pending), {&row, 1});
             r.readout   = std::move(progress.readout);
             r.last_call = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();

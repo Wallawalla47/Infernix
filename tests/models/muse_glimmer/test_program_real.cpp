@@ -14,7 +14,8 @@
 //   - after a pause that recomputes its state on another lane;
 //   - when its short prompt shared its call with others;
 //   - while it copies its own text, up to 63 tokens a round: alone, beside requests that do not, paused, and without a drafter;
-//   - while its rounds verify trees of drafts and of copies, side paths winning some, over histories of every kind;
+//   - while its rounds verify trees of drafts and of copies, side paths winning some, over histories of every kind, also under masks that
+//     follow each path;
 //   - beside a request that a grammar's masks, a penalty or another sampling route apart from its own;
 //   - while it copies from an earlier request of its session.
 //
@@ -458,8 +459,37 @@ int main(int argc, char** argv) {
                           << r.copy_sides << ")\n";
                 trees += r.trees, sides += r.sides;
             }
-            drafted.force_trees(0);
             if (trees == 0 || sides == 0) { throw std::runtime_error("no tree was verified, or no side path won"); }
+            // The same under masks that follow the path (a grammar's): greedy and drawn, alone and beside a request without any.
+            trees = sides = 0;
+            for (const std::size_t i : {0, 1, 4}) {
+                Request serial = cases[i], tree = cases[i];
+                serial.ruled = tree.ruled = true;
+                {
+                    ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640};
+                    spec.pages = minimum_pages(spec);
+                    Program eager(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
+                    Driver alone(eager, frontend);
+                    Request* const row = &serial;
+                    alone.start(serial, 0);
+                    alone.run({&row, 1});
+                }
+                Request beside = tree, other = requests[1 - i % 2];
+                Request* const row = &tree;
+                driver.start(tree, 1);
+                driver.run({&row, 1});
+                same(serial, tree, "trees under masks, case " + std::to_string(i));
+                std::vector<Request*> rows{&beside, &other};
+                driver.start(beside, 0), driver.start(other, 2);
+                driver.run(rows);
+                same(serial, beside, "trees under masks beside another, case " + std::to_string(i));
+                same(plain[1 - i % 2], other, "trees under masks, the other");
+                if (serial.out == plain[i == 1 ? 1 : 0].out) { throw std::runtime_error("the masks changed nothing"); }
+                trees += tree.trees, sides += tree.sides;
+                std::cout << "  " << tree.trees << " trees of drafts (" << tree.sides << " won by a side path)\n";
+            }
+            if (trees == 0 || sides == 0) { throw std::runtime_error("no tree was verified under masks, or no side path won"); }
+            drafted.force_trees(0);
             // Trees of copies alone, over each kind of row a settled path moves.
             for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Q4KeyVq2Value, KvCacheStorage::Bf16Packed}) {
                 Request outputs[2];

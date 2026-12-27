@@ -651,8 +651,10 @@ eight requests at once (`models/muse_glimmer/program/trees.cpp`, `draft_tree.h`,
    expected tokens a second from the calls' measured times, the drafter's block at 3, 7 or 15 positions, and leaves a request out of
    the proposal where its drafts are rarely taken.
 
-Every column draws as the request's plain decoding would at its position, and the path equal to those draws commits. A constrained
-request takes a chain. Refused: `--lossless`; a fixed `--draft-tokens` verifies chains.
+Every column draws as the request's plain decoding would at its position, and the path equal to those draws commits. A request with a
+grammar, as every request with tools has, verifies trees too: `TokenMaskProvider::fill` takes the nodes' parents and fills each node's
+mask from the grammar's state behind its own path (`text::GrammarSession::masks`), on the host while the GPU verifies. A
+step-constrained request drafts nothing. Refused: `--lossless`; a fixed `--draft-tokens` verifies chains.
 
 ## Inkling 2 trees
 
