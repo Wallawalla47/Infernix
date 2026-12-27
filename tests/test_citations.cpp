@@ -498,7 +498,7 @@ int test_history_identity() {
 
 // A minimal PDF: one US Letter page per entry, its text in 12-point Helvetica at the top left (an empty entry draws
 // a red box over x 100-400, y 400-600 points, origin bottom left, and no text, as a scanned page would have).
-std::vector<std::uint8_t> make_pdf(const std::vector<std::string>& pages) {
+std::vector<std::uint8_t> make_pdf(const std::vector<std::string>& pages, const std::string& box = "0 0 612 792") {
     std::string pdf = "%PDF-1.4\n";
     std::vector<std::size_t> offsets;
     const auto object = [&](const std::string& body) {
@@ -511,7 +511,7 @@ std::vector<std::uint8_t> make_pdf(const std::vector<std::string>& pages) {
     object("<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(pages.size()) + " >>");
     object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
     for (std::size_t page = 0; page < pages.size(); ++page) {
-        object("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+        object("<< /Type /Page /Parent 2 0 R /MediaBox [" + box + "] /Resources << /Font << /F1 3 0 R >> >> "
                "/Contents " +
                std::to_string(5 + 2 * page) + " 0 R >>");
         const std::string stream = pages[page].empty() ? "1 0 0 rg 100 400 300 200 re f"
@@ -810,6 +810,15 @@ int test_pdf() {
     failures += check(api_code([] { (void)resolve_documents(pdf_request({make_pdf({""})}, false), pdf_options(0, 0)); }) ==
                           "pdf_no_text",
                       "a PDF without a text layer was accepted without vision");
+    {
+        // A label of 60 x 40 points cannot reach the least image: the reason is its size, not the budget.
+        const DocumentResolveOptions least = pdf_options(2'048, 0);
+        std::string said;
+        try {
+            (void)resolve_documents(pdf_request({make_pdf({""}, "0 0 60 40")}, false), least);
+        } catch (const ApiException& refused) { said = refused.error().message; }
+        failures += check(said.find("too small") != std::string::npos, "a page too small to show is refused with: " + said);
+    }
     // A 300-page scan at --max-context 65536: the budget (16,384 tokens) gives the smallest image (64 tokens) to
     // its first 256 pages; the other 44 say they were not read.
     {

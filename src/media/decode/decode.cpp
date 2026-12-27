@@ -562,13 +562,35 @@ public:
         return 0.0;
     }
 
+    // Reads the file to its end and counts the stream's packets that the container does not hide.
+    [[nodiscard]] int shown_packets() {
+        int count = 0;
+        for (;;) {
+            if (checkpoint_ && *checkpoint_) { (*checkpoint_)(); }
+            const int rc = av_read_frame(format_, packet_);
+            throw_if_interrupted();
+            if (rc < 0) { return count; } // the end, or damage that the decoding pass reports
+            if (packet_->stream_index == stream_index_ && (packet_->flags & AV_PKT_FLAG_DISCARD) == 0 &&
+                count < std::numeric_limits<int>::max()) {
+                ++count;
+            }
+            av_packet_unref(packet_);
+        }
+    }
+
     template <typename Callback>
     void frames(Callback&& callback) {
         int index    = 0;
+        // A transport stream cut from a broadcast or a recorder begins anywhere: until its first key frame the decoder has no
+        // parameters and refuses every packet. Players skip them; so does this, for at most ten seconds' worth.
+        const bool cut_anywhere = std::string_view(format_->iformat->name) == "mpegts";
+        int skipped             = 0;
+        const auto before_start = [&](int rc) { return cut_anywhere && index == 0 && rc == AVERROR_INVALIDDATA && ++skipped <= 600; };
         auto receive = [&] {
             while (true) {
                 const int rc = avcodec_receive_frame(codec_, frame_);
                 if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) { return true; }
+                if (before_start(rc)) { continue; }
                 if (rc < 0) {
                     throw_invalid_media("failed to decode media frame: " + av_error(rc));
                 }
@@ -594,7 +616,7 @@ public:
             if (packet_->stream_index == stream_index_) {
                 if ((packet_->flags & AV_PKT_FLAG_DISCARD) != 0) { ++hidden_packets_; }
                 const int send = avcodec_send_packet(codec_, packet_);
-                if (send < 0 && send != AVERROR(EAGAIN)) {
+                if (send < 0 && send != AVERROR(EAGAIN) && !before_start(send)) {
                     av_packet_unref(packet_);
                     throw_invalid_media("failed to submit media packet: " + av_error(send));
                 }
@@ -1063,6 +1085,13 @@ double fps_of(const AVStream* stream) {
     return fps > 0.0 && std::isfinite(fps) ? fps : 24.0;
 }
 
+// The video packets that a container shows, read without decoding any: nearly always the number of frames (Matroska stores
+// none, and with a sound track beside it no duration that is the video's alone). An estimate, which the scan checks.
+int count_packets(std::span<const std::uint8_t> input, const Policy& policy) {
+    Decoder reader(input, policy.max_decoded_pixels, &policy.checkpoint);
+    return reader.shown_packets();
+}
+
 int count_frames(std::span<const std::uint8_t> input, const Policy& policy) {
     Decoder decoder(input, policy.max_decoded_pixels, &policy.checkpoint, video_threads());
     int count = 0;
@@ -1153,6 +1182,10 @@ VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& pol
     // the cast undefined.
     if (plan.duration > policy.max_video_duration_seconds) {
         throw Error(ErrorKind::BudgetExceeded, "video duration exceeds processor limit");
+    }
+    if (plan.total_frames == 0) {
+        plan.total_frames = count_packets(bytes, policy);
+        plan.estimated    = plan.total_frames > 0;
     }
     if (plan.total_frames == 0 && plan.duration > 0.0) {
         const double frames = round_half_even(plan.duration * plan.fps);

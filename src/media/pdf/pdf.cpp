@@ -1,10 +1,13 @@
 #include "media/pdf/pdf.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
+#include <set>
 
 #ifdef INFERNIX_HAVE_PDFIUM
 #include <fpdf_annot.h>
@@ -124,32 +127,61 @@ namespace {
 
 // PDFium allows one call at a time from any thread. Its lock is taken per page and served in arrival order, so a
 // long document's pages interleave with other requests' instead of holding them for the whole document, and each
-// request's checkpoint (deadline, cancellation) runs between its pages, unlocked.
+// request's checkpoint (deadline, cancellation) runs between its pages, unlocked, and while it waits for its turn: one slow
+// page of another document does not hold it past its deadline.
 class LibraryLock {
 public:
-    void lock() {
+    void lock() { lock(nullptr); }
+    // Throws what the checkpoint throws, without the lock.
+    void lock(const std::function<void()>* checkpoint) {
         std::unique_lock guard(mutex_);
         const std::uint64_t ticket = next_++;
-        turn_.wait(guard, [&] { return serving_ == ticket; });
+        const auto mine            = [&] { return serving_ == ticket; };
+        if (checkpoint == nullptr || !*checkpoint) {
+            turn_.wait(guard, mine);
+            return;
+        }
+        while (!turn_.wait_for(guard, std::chrono::milliseconds(50), mine)) {
+            guard.unlock();
+            try {
+                (*checkpoint)();
+            } catch (...) {
+                guard.lock();
+                left_.insert(ticket); // the turn that comes for it is passed on
+                pass_over_left();
+                throw;
+            }
+            guard.lock();
+        }
     }
     void unlock() {
-        {
-            const std::lock_guard guard(mutex_);
-            ++serving_;
-        }
-        turn_.notify_all();
+        const std::lock_guard guard(mutex_);
+        ++serving_;
+        pass_over_left();
     }
 
 private:
+    void pass_over_left() {
+        while (left_.erase(serving_) != 0) { ++serving_; }
+        turn_.notify_all();
+    }
+
     std::mutex mutex_;
     std::condition_variable turn_;
     std::uint64_t next_    = 0;
     std::uint64_t serving_ = 0;
+    std::set<std::uint64_t> left_; // tickets whose holders gave up
 };
 
 LibraryLock& library_mutex() {
     static LibraryLock lock;
     return lock;
+}
+
+// For a request's first turn: nothing is open yet, so it may leave the queue.
+std::unique_lock<LibraryLock> first_turn(const std::function<void()>& checkpoint) {
+    library_mutex().lock(&checkpoint);
+    return std::unique_lock<LibraryLock>(library_mutex(), std::adopt_lock);
 }
 
 // Runs the checkpoint between pages with the library unlocked; the lock is held again when it returns or throws, so
@@ -343,7 +375,7 @@ bool available() noexcept { return true; }
 
 std::vector<PageText> read_text(std::span<const std::uint8_t> bytes, std::uint32_t max_pages,
                                 const std::function<void()>& checkpoint) {
-    std::unique_lock lock(library_mutex());
+    std::unique_lock lock = first_turn(checkpoint);
     DocumentHandle document;
     open(document, bytes);
     const FormHandle form(document.document);
@@ -371,7 +403,7 @@ std::vector<RenderedPage> render(std::span<const std::uint8_t> bytes, std::span<
                                  const std::function<void()>& checkpoint) {
     std::vector<RenderedPage> out;
     if (pages.empty()) { return out; }
-    std::unique_lock lock(library_mutex());
+    std::unique_lock lock = first_turn(checkpoint);
     DocumentHandle document;
     open(document, bytes);
     const FormHandle form(document.document);

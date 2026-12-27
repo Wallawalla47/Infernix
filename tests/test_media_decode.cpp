@@ -593,6 +593,16 @@ void test_underestimated_frame_count() {
     }
 }
 
+// A transport stream that begins between two key frames is read from the first one on, as players do; it was refused whole.
+void test_cut_transport_stream() {
+    namespace md    = infernix::media::decode;
+    const auto clip = decode_base64(video_extra_fixtures::cut_ts);
+    const auto got  = md::decode_video(clip, {}, 4.0, 1, 768);
+    if (got.indices != std::vector<int>{0, 1, 2, 3}) {
+        throw std::runtime_error("a cut transport stream shows " + std::to_string(got.indices.size()) + " frames, not its last four");
+    }
+}
+
 // FD-39: an MP4 trimmed by a stream copy states twelve frames and shows six. It is sampled on the six, by a picker that
 // wants the last one too.
 void test_trimmed_frame_count() {
@@ -1953,6 +1963,7 @@ int main() {
         attempt("frame_sampling_rounding_mode", test_frame_sampling_rounding_mode);
         attempt("underestimated_frame_count", test_underestimated_frame_count);
         attempt("trimmed_frame_count", test_trimmed_frame_count);
+        attempt("cut_transport_stream", test_cut_transport_stream);
         attempt("audio_does_not_extend_video_duration", test_audio_does_not_extend_video_duration);
         attempt("changing_resolution_budget", test_changing_resolution_budget);
         attempt("video_fit", test_video_fit);

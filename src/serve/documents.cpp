@@ -504,6 +504,8 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
                 document_error(options.vision.prompt_tokens == 0
                                    ? "the PDF has no text layer (a scanned document?), and this server has no vision "
                                      "input to read its pages as images (start it with --vision)"
+                               : std::ranges::none_of(*input.text, [&](const media::pdf::PageText& page) { return budget.smallest(page).width != 0; })
+                                   ? "the PDF has no text layer, and its pages are too small for the model to read as images"
                                    : "the PDF has no text layer (a scanned document?), and no room is left in the "
                                      "request's vision budget for its pages as images",
                                "pdf_no_text");
