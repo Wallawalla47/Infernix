@@ -151,7 +151,7 @@ default (`--weights exact`).
   the four kinds; INT8 KV, one request with DFlash2, 2026-12-25.)
 - What it brings on the FP8 artifact (without copies of repeated text, else at its defaults, INT8 KV, DFlash2, RTX 5090, 2026-12-26): 577 -> 741 tok/s with one
   request over conversation, JSON, prose and edits of files (+22 to +30 % by kind), 595 -> 705 with two; the first token of
-  uncached prompts of 16K to 96K tokens 8.5 to 9.4 % sooner; about 630 more experts in VRAM.
+  uncached prompts of 12,000 to 98,000 tokens 9 to 11 % sooner (2026-12-27); about 630 more experts in VRAM.
 - The routes are a Dense8 artifact's. On the bit-exact artifact that includes its 8-bit-class prompt activations by
   default (`--a16-activations` keeps the 16-bit class); the FP8 artifact keeps its own, 16-bit ones.
 - `--reproducible` takes it (the conversion is the same at every start). `--lossless` refuses it, and so does an artifact
@@ -624,8 +624,11 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   of decode from the artifact's own lossless route 0.0256 either way (paired difference -0.0001, 95 % interval -0.0006 to
   +0.0005; the 283 texts of [Dense8 at load](#dense8-at-load---weights-dense8)).
 - `--fast-path expert-fp8-pair-2h1` (the FP8 artifact, opt-in): `expert-fp8-pair` with h as one term beside x's two. The first token of
-  uncached prompts of 16K to 96K tokens comes 8.6 to 9.4 % sooner; mean KL divergence of prompts from the artifact's lossless
-  route 0.0273 against 0.0257 (+0.0016, 95 % interval 0.0009 to 0.0023; 2026-12-26). `--a8-activations` (below) takes one term for both.
+  uncached prompts of 12,000 to 98,000 tokens comes 3 to 5 % sooner (with the tiles of 2026-12-27; 8.6 to 9.4 % with the
+  smaller ones before). Mean KL divergence of prompts from Qwen's BF16 model, on the 283 texts of
+  [Dense8 at load](#dense8-at-load---weights-dense8): 0.0265 against 0.0238 (+0.0026, 95 % interval 0.0020 to 0.0033), and 0.0273
+  together with `--weights dense8`, where Basalt 0.11.0's 8-bit pack measures 0.0268. `--a8-activations` (below) takes one term for both;
+  with `--weights dense8` it measures 0.0344.
 - The bit-exact artifact's BF16 projections and hyper-connection mixers run on tensor-core tiles chosen by call width
   (since 2026-12-05; the mixers took the runtime-shape GEMM before, 1,976 us a mix at 4,096 columns against 365):
   its prompts read pp4096 18,734-18,741 tok/s and pp16384 18,240-18,264 against 11,728 and 11,544-11,547 (+59.8 %,
