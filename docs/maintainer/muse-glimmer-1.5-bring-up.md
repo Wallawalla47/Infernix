@@ -609,7 +609,8 @@ tokens, whose context is almost all 4-bit. A third term adds 0.0001.
 The first four rows are 48 documents of six kinds with 128 reply tokens each. The last is only four documents, 256 reply tokens at each length, too few for an
 interval; by length the share there is 61 % (16,384 tokens) to 97 % (8,192).
 
-**Memory**: `--plan` gives every setting the same bytes with one and with four requests, and the full 1,048,576 tokens of context.
+**Memory**: `--plan` gives every setting but `--a16-activations` the same bytes with one and with four requests, and the full 1,048,576 tokens of context.
+`--a16-activations` takes 10 to 22 MiB more, since replies take 16-bit values in the MLP.
 
 **First token**, ms, nothing cached, INT8 KV, chunks of 2,048, one start for each setting forwards and one backwards (RTX 5090, memory at the stock 13,801 MHz; "4 bits" is the default):
 

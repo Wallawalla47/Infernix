@@ -233,7 +233,7 @@ hf download wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix Muse-Glimmer-1.5-30B
 All its options and answers are as above but for these:
 
 - **Making it yourself.** The text needs the whole BF16 release (59.6 GB). The vision tower and the drafter are those of the NVFP4 release, whose
-  configuration, index and fifth shard, and assistant repository, suffice. Leave out what you do not need of `vision` and `dflash2`,
+  `config.json`, `processor_config.json`, index and fifth shard, and assistant repository, suffice. Leave out what you do not need of `vision` and `dflash2`,
   with its source:
 
   ```sh

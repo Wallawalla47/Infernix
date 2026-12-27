@@ -274,7 +274,8 @@ case (0.9-2.2 % faster than Q8, 0-0.5 % faster than NVFP4-MLP) and leaves the mo
 fewer accepted drafts than Q8 on varied text. The drafter only proposes tokens the model verifies, so its format
 changes acceptance and speed, never output.
 
-Tencent's DSpine2 drafter of Qwen4-35B-A3B ([tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8))
+Tencent's DSpine2 drafter of Qwen4-35B-A3B ([tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8/tree/52c91fbb36fb9e9e6de6300869b931fd9b18c97e), revision
+`52c91fbb`; the repository has held another version since 25 December 2026, which the converter refuses)
 converts from its own checkpoint into a standalone artifact that runs beside any Qwen4-35B-A3B artifact
 (`--spec dspine --draft-model FILE`, [DSpine2](maintainer/dspine2.md)):
 
@@ -609,16 +610,24 @@ so it satisfies the same interface a recipe already expects from `sources["..."]
 `use_gguf_source.py`:
 
 ```python
-from tools.convert.sources.gguf import HFAliasSource, standard_dense_name_map
+from tools.convert.sources.gguf import (HFAliasSource, qwen35_linear_attention_name_map,
+                                        standard_dense_name_map)
 
 
 def configure(model, recipe, sources):
     gguf_source = sources["quantized"]  # opened as a GGUFSource because the path ends in .gguf
+    config = model.config
+    prefix = "model.language_model."  # "model." for a text-only (non-vision) checkpoint
     name_map, transforms, shapes = standard_dense_name_map(
-        model.config["num_hidden_layers"],
-        tie_word_embeddings=model.config["tie_word_embeddings"],
-        text_prefix="model.language_model.",  # "model." for a text-only (non-vision) checkpoint
-    )
+        config["num_hidden_layers"], tie_word_embeddings=config["tie_word_embeddings"], text_prefix=prefix)
+    # The gated delta-net layers of the Qwen3.5 family, three of every four.
+    for index, kind in enumerate(config["layer_types"]):
+        if kind == "linear_attention":
+            maps = qwen35_linear_attention_name_map(
+                index, num_k_heads=config["linear_num_key_heads"], num_v_heads=config["linear_num_value_heads"],
+                head_k_dim=config["linear_key_head_dim"], head_v_dim=config["linear_value_head_dim"], text_prefix=prefix)
+            for whole, layer in zip((name_map, transforms, shapes), maps):
+                whole.update(layer)
     quantized = HFAliasSource(gguf_source, name_map, transforms=transforms, shapes=shapes)
     for name, parameter in model.parameters.items():
         if parameter.source_factory is None:
@@ -629,8 +638,8 @@ def configure(model, recipe, sources):
 Parameters whose HF source name isn't in `name_map` (mixture-of-experts routing,
 MTP, vision, ...) fail with a clear "no GGUF tensor mapped for ..." error rather
 than silently reading the wrong bytes; extend `name_map`/`transforms` for those
-before assigning them too, or leave them assigned to the base recipe's original
-source by only looping over the names you've actually mapped.
+before assigning them too. Where `--model` holds the checkpoint's weights as well,
+you can also leave them with that source, by only looping over the names you've mapped.
 
 ### MTP, vision, and DFlash2 from GGUF
 
@@ -685,13 +694,12 @@ compounds two rounds of quantization error. Prefer the highest-fidelity GGUF you
 have (F16 or `Q8_0`/`Q6_K`) as the source when the target format is more precise
 than the GGUF's own quant level.
 
-`standard_dense_name_map` only covers ordinary attention/MLP/norm tensors. Run
+`standard_dense_name_map` only covers ordinary attention/MLP/norm tensors, and
+`qwen35_linear_attention_name_map` one gated delta-net layer. Run
 `python3 -m tools.convert.sources.gguf /path/to/model.gguf` to list every tensor
 name, shape and ggml type in your file, and extend the map for anything it doesn't
-cover -- mixture-of-experts routing/shared-expert tensors, MTP/nextn tensors, or
-(for Qwen3.5's hybrid linear-attention layers) the GDN tensors handled by
-`qwen35_linear_attention_name_map` and `reorder_linear_attention_v_heads` in the
-same module. Verify a full conversion's outputs (`tools.artifact.inspect`, then the
+cover -- mixture-of-experts routing/shared-expert tensors or MTP/nextn tensors.
+Verify a full conversion's outputs (`tools.artifact.inspect`, then the
 normal CLI/serving smoke test) before relying on it -- name-mapping mistakes for a
 component this map doesn't cover fail as a missing-tensor error, but a wrong
 element ordering for a component it does claim to cover would not.

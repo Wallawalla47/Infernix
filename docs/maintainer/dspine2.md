@@ -1,7 +1,7 @@
 # DSpine2
 
 DSpine2 ([Tencent](https://github.com/Tencent/DSpine), model
-[tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8), Apache-2.0) is
+[tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8/tree/52c91fbb36fb9e9e6de6300869b931fd9b18c97e), revision `52c91fbb`, Apache-2.0) is
 Tencent's drafter for Qwen4-35B-A3B. Unlike [DSpine](dspine.md) (a masked block over a ring of tapped residuals),
 it reads the target's own state at the drafted point: the paged K/V of its attention layers 23, 27, 31, 35 and 39
 at the positions their QSA indexers select (2048 at most, the last 512 always), the Gated DeltaNet states of layers

@@ -460,7 +460,7 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
 
 ### Tencent's DSpine2 drafter
 
-[tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) drafts blocks of seven
+[tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8/tree/52c91fbb36fb9e9e6de6300869b931fd9b18c97e) (the first version, revision `52c91fbb`) drafts blocks of seven
 tokens from the target's own state (its attention K/V at the positions its indexer selects and two Gated DeltaNet
 states) through five layers, a bridge of candidate clusters and a causal tail corrector
 ([DSpine2](maintainer/dspine2.md)). It runs from its own artifact, published as
