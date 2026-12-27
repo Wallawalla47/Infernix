@@ -37,6 +37,32 @@ __device__ __forceinline__ void store_release(int* p, int v) {
     asm volatile("st.release.gpu.global.b32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
 }
 
+// Waits for a chunk's flag; false after two seconds. The flags and the work counter are cleared by a call of their own right before the
+// kernel, and the driver can lose that call without a word when the memory is short, which only a later wait reports (core/device.h). The
+// kernel must then still end, and touch nothing but its own arrays (IC-D384).
+__device__ __forceinline__ bool wait_ready(const int* flag) {
+    std::uint64_t until = 0;
+    for (unsigned polls = 1; load_acquire(flag) == 0; ++polls) {
+        __nanosleep(32);
+        if (polls % 4096 != 0) { continue; }
+        std::uint64_t now;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+        if (until == 0) {
+            until = now + 2'000'000'000ULL;
+        } else if (now >= until) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A lane's part of a chunk that never came, as NaN in every format the stage holds: the call's outputs say so.
+template <int DV>
+__device__ __forceinline__ void poison_stage(typename RecurrenceShared<DV>::Stage& stage, int lane) {
+    auto* const words = reinterpret_cast<uint4*>(&stage);
+    for (int i = lane; i < static_cast<int>(sizeof(stage) / sizeof(uint4)); i += 32) { words[i] = make_uint4(0x7FFF7FFFU, 0x7FFF7FFFU, 0x7FFF7FFFU, 0x7FFF7FFFU); }
+}
+
 // Fp16 selects GdnChunkArithmetic::Fp16Accumulate (launch.h), otherwise Compensated. State is the stored
 // state's element type (float, or __half under fp16-gdn-state). Each of the first value_heads * 128/DV CTAs
 // serves a DV-column stripe of one value head: DV/8 consumer warps and one producer warp. Fused: the CTAs
@@ -59,7 +85,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 64 ? 1 : 2)) void chunk_recurr
                 if (threadIdx.x == 0) item_shared = atomicAdd(ready + total, 1);
                 __syncthreads();
                 const int item = item_shared;
-                if (item >= total) return;
+                if (static_cast<unsigned>(item) >= static_cast<unsigned>(total)) return; // unsigned: a counter that was not cleared
                 prepare_chunk<Normalize>(args, qk_workspace, control_workspace, psm, item % args.qk_heads,
                                          item / args.qk_heads);
                 // prepare_chunk ended with a block barrier after the last control store.
@@ -85,12 +111,17 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 64 ? 1 : 2)) void chunk_recurr
     }
     __syncthreads();
     if (warp == kConsumers<DV>) {
+        [[maybe_unused]] bool lost = false;
         for (int chunk = 0; chunk < chunks; ++chunk) {
             const int slot = chunk % kStages;
             if (chunk >= kStages) cta_mbarrier_wait(&sm.empty[slot], ((chunk / kStages) - 1) & 1);
             if constexpr (Fused) {
-                const int* flag = ready + chunk * args.qk_heads + qh;
-                while (load_acquire(flag) == 0) __nanosleep(32);
+                lost = lost || !wait_ready(ready + chunk * args.qk_heads + qh);
+                if (lost) {
+                    poison_stage<DV>(sm.stage[slot], lane);
+                    cta_mbarrier_arrive(&sm.full[slot]);
+                    continue;
+                }
             }
             load_stage<DV>(sm.stage[slot], args, qk, control, head, value_start, chunk, lane);
             asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" : : "r"(smem_addr(&sm.full[slot]))

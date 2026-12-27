@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1010,6 +1011,60 @@ int contract_rejection_cases() {
     return failures;
 }
 
+// The call that clears the chunked kernel's flags and its work counter is lost, which only a later wait reports (IC-D384). Whatever stands
+// there then, the kernel ends within seconds, keeps to its arrays, and marks a chunk that never came with NaN; the next call is right again.
+int run_lost_clearing() {
+    const Case test_case{"lost clearing", 16, 48, 2048, true};
+    const gdn_ref::Inputs in = make_inputs(test_case, 92048U, InputPattern::Ordinary);
+    DeviceInputs device(in);
+    GuardedDeviceBuffer state(in.state.size() * sizeof(float)), out(in.v.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer scratch(ops::gated_delta_net_workspace_capacity_bytes(16, 48, 1, test_case.tokens));
+    Tensor q(device.q.p, DType::BF16, {kStateDim, 16, test_case.tokens}), k(device.k.p, DType::BF16, {kStateDim, 16, test_case.tokens});
+    Tensor v(device.v.p, DType::BF16, {kStateDim, 48, test_case.tokens}), g(device.g.p, DType::FP32, {48, test_case.tokens});
+    Tensor beta(device.beta.p, DType::FP32, {48, test_case.tokens}), output(out.data(), DType::BF16, {kStateDim, 48, test_case.tokens});
+    Tensor recurrent(state.data(), DType::FP32, {kStateDim, kStateDim, 48});
+    constexpr int kCounterAlone = -1;
+    std::vector<std::uint8_t> flags_clear(scratch.bytes()); // the first chunks' flags are clear, the counter near the end is not
+    std::fill(flags_clear.end() - 4096, flags_clear.end(), std::uint8_t{0x7f}); // past every item, so no block prepares a chunk
+    const auto call = [&](int left) { // `left`: what stands in the workspace before
+        state.copy_from_host(in.state.data(), state.bytes());
+        if (left == kCounterAlone) {
+            scratch.copy_from_host(flags_clear.data(), flags_clear.size());
+        } else {
+            scratch.fill(left);
+        }
+        WorkspaceArena workspace(DeviceSpan{scratch.data(), scratch.bytes()});
+        ops::gated_delta_net(q, k, v, g, beta, 1.0F / std::sqrt(static_cast<float>(kStateDim)), true, workspace, recurrent, output, execution());
+    };
+    call(0xff);
+    cuda_synchronize();
+    const auto want = from_device<std::uint16_t>(out.data(), in.v.size());
+    int failures    = 0;
+    for (const int left : {kCounterAlone, 0x01, 0x7f, 0xff}) {
+        testing::arm_memory_exhausted_here(1, testing::MemoryFault::FillAtWait);
+        const auto begin = std::chrono::steady_clock::now();
+        bool reported    = false;
+        call(left);
+        try {
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        } catch (const DeviceMemoryExhausted&) { reported = true; }
+        testing::disarm_memory_exhausted_everywhere();
+        cuda_synchronize(); // the kernel itself
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        const auto got       = from_device<std::uint16_t>(out.data(), in.v.size());
+        const bool marked    = std::ranges::any_of(got, [](std::uint16_t x) { return (x & 0x7fffU) > 0x7f80U; });
+        call(left);
+        cuda_synchronize();
+        const bool right = from_device<std::uint16_t>(out.data(), in.v.size()) == want;
+        const bool ok    = reported && seconds < 10.0 && (left != kCounterAlone || marked) && right;
+        std::cout << "GDN_LOST_CLEARING left " << left << ": " << (reported ? "reported" : "NOT REPORTED") << ", ended after " << seconds << " s, "
+                  << (marked ? "marked" : "not marked") << ", the next call " << (right ? "right" : "WRONG") << std::endl;
+        failures += ok ? 0 : 1;
+    }
+    failures += state.verify_guards("lost clearing state") + out.verify_guards("lost clearing output") + scratch.verify_guards("lost clearing workspace");
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(gated_delta_net) {
@@ -1039,6 +1094,7 @@ INFERNIX_OP_TEST(gated_delta_net) {
     failures += contract_rejection_cases();
     for (const int batch : {1, 3, 8}) { failures += batch_update_gating_case(batch, 31000U + batch); }
 
+    failures += run_lost_clearing();
     failures += run_case({"27b recurrent", 16, 48, 1, true}, 12001U, InputPattern::Ordinary, true);
     failures += run_case({"27b recurrent", 16, 48, 7, false}, 12007U);
     failures += run_case({"35b recurrent", 16, 32, 15, true}, 12015U);
