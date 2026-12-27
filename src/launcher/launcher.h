@@ -227,6 +227,7 @@ private:
         std::optional<std::string> routed_by; // name, route, pinned, loaded
         bool from_ui = false;                 // the launcher's own page (the chat)
     };
+    [[nodiscard]] static ApiCall api_call(const httplib::Request& request); // when, who and what; no body yet
     void log_api_request(const ApiCall& call, int status, std::optional<std::int64_t> first_byte_ms, std::uint64_t bytes_out);
     void log_request_body(const ApiCall& call, const std::string& request_body, int status,
                           const std::string& response_body, bool truncated);
@@ -426,6 +427,7 @@ private:
     std::thread scanner_;
     std::thread autoloader_; // settings.autoload: loads the model once a scan has found it (autoload)
     bool said_waiting_ = false; // autoloader_'s alone: its wait is in the event log
+    std::string scan_failure_;  // scanner_'s alone: why the last scan failed, as the event log has it
     std::mutex publish_instance_mutex_; // publish_instance (taken with no other launcher lock held)
     std::mutex publish_library_mutex_;  // publish_library (likewise)
     std::mutex install_stopper_mutex_;

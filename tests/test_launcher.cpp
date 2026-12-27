@@ -3655,10 +3655,31 @@ void test_store_follows_artifacts() {
     check(store.follow_artifacts({{new_key, {"m/a.infernix"}, "qwen3.8-27b"}, {old_key, {"n/a.infernix"}, "qwen3.8-27b"}}).empty(),
           "IC-D206: a model that moved elsewhere keeps its settings");
     (void)store.follow_artifacts({{old_key, {"m/a.infernix"}, "qwen3.8-27b"}});
+    using Moves      = std::vector<Store::ArtifactMove>;
     const auto moved = store.follow_artifacts({{new_key, {"m/a.infernix"}, "qwen3.8-27b"}});
-    check(moved == std::vector<std::pair<std::string, std::string>>{{old_key, new_key}} && store.model_config(new_key) &&
+    check(moved == Moves{{old_key, new_key, true}} && store.model_config(new_key) &&
               store.model_config(new_key)->args == config.args && !store.model_config(old_key) && store.last_model() == new_key,
           "IC-D206: the settings move to the new id at their path");
+    // IC-D376: a model that no setting names is reported too, so that its saved prefix cache goes. IC-D375: what still names
+    // an old id, over any number of updates, finds the present one; an id that comes back is none of the old ones.
+    const std::string third(32, 'd'), fourth(32, 'e');
+    (void)store.follow_artifacts({{new_key, {"m/a.infernix"}, "qwen3.8-27b"}, {other, {"m/b.infernix"}, "qwen3.8-27b"}});
+    check(store.follow_artifacts({{third, {"m/a.infernix"}, "qwen3.8-27b"}, {fourth, {"m/b.infernix"}, "qwen3.8-27b"}}) ==
+              Moves{{new_key, third, true}, {other, fourth, false}},
+          "IC-D376: the new id of a model without settings is not reported");
+    check(store.current_id(old_key + "@12345678") == third + "@12345678" && store.current_id(new_key) == third &&
+              store.current_id(other) == fourth && !store.current_id(third),
+          "IC-D375: a former id does not lead to the present one");
+    {
+        const Store again(dir);
+        check(again.former_ids() == store.former_ids() && again.former_ids().size() == 3, "IC-D375: the former ids are not kept");
+    }
+    (void)store.follow_artifacts({{third, {"m/a.infernix"}, "qwen3.8-27b"}, {other, {"m/b.infernix"}, "qwen3.8-27b"}});
+    check(!store.current_id(other) && store.current_id(fourth) == other, "IC-D375: an id that is back is called a former one");
+    // IC-D372: the files of the last model are deleted.
+    check(store.artifact_path(third) == "m/a.infernix" && !store.artifact_path(old_key), "where a model was last seen");
+    check(!store.forget_model(other) && store.last_model() == third && store.forget_model(third) && !store.last_model(),
+          "IC-D372: a deleted model stays the last one");
     std::filesystem::remove_all(dir, ignored);
 }
 

@@ -131,9 +131,24 @@ public:
 
     // After a scan: an update or a new conversion gives the model at a path a new artifact id. When what the settings
     // name is in no folder any more and a model of its family, with no settings of its own, is where it was, the
-    // configurations, the default and last model and the routes move to the new id. Returns the (old, new) artifact
-    // keys moved.
-    std::vector<std::pair<std::string, std::string>> follow_artifacts(const std::vector<ArtifactSeen>& scanned);
+    // configurations, the default and last model and the routes move to the new id. Returns every model that got a new
+    // id at its path, also one that no setting names (`settings` false): what the launcher keeps for the old id, such as a
+    // saved prefix cache, is of weights that are gone.
+    struct ArtifactMove {
+        std::string from, to;
+        bool settings = false;
+        bool operator==(const ArtifactMove&) const = default;
+    };
+    std::vector<ArtifactMove> follow_artifacts(const std::vector<ArtifactSeen>& scanned);
+    // The artifact ids that models had before, each with the one it has now: what still names an old one, a chat or a client,
+    // finds its model by them.
+    [[nodiscard]] std::map<std::string, std::string> former_ids() const;
+    // A configuration id with its artifact's present id in place of a former one; nullopt when its artifact has no newer id.
+    [[nodiscard]] std::optional<std::string> current_id(const std::string& config_id) const;
+    // Where the artifact was last seen; nullopt when no scan has.
+    [[nodiscard]] std::optional<std::string> artifact_path(const std::string& artifact_key) const;
+    // Its files were deleted: it is no longer the default or the last model. True when it was one of them.
+    bool forget_model(const std::string& artifact_key);
 
     // Named API keys (the secrets themselves are never stored).
     // False, with nothing added, when a key of that name (any case) exists.
@@ -173,6 +188,7 @@ private:
     std::map<std::string, StoredModelConfig> models_;
     std::optional<std::string> last_model_;
     std::map<std::string, std::pair<std::string, std::string>> artifacts_; // key -> where it was last seen, family
+    std::map<std::string, std::string> former_; // former_ids()
     Json downloads_ = Json::array();
     mutable std::optional<std::string> save_failure_;
     mutable std::uint64_t generation_ = 0;         // snapshots taken (mutex_)

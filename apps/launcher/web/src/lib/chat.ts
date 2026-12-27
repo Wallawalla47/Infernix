@@ -12,7 +12,7 @@ import { ApiFailure, api, errorMessage } from "./api";
 import type { Chat, ChatMessage, ChatOptions, ChatStats, ChatSummary, InstanceInfo, Library, Settings } from "./api-types";
 import { composerDrafts, imageReads } from "./composer-drafts";
 import { getLive } from "./events";
-import { allConfigs, findConfig } from "./library";
+import { allConfigs, findConfig, presentConfigId } from "./library";
 import { readStorage, writeStorage } from "./utils";
 
 export const CHATS_KEY = ["chats"] as const;
@@ -474,7 +474,7 @@ export function autoTitle(text: string, images: number): string {
  * one deleted since), the model id the server answered as, when known; else "Loaded model" for no configuration. */
 export function modelName(library: Library | null | undefined, configId: string | null, answeredAs?: string | null): string {
   if (configId !== null) {
-    const found = findConfig(library, configId);
+    const found = findConfig(library, presentConfigId(library, configId));
     if (found) return found.config.alias;
   }
   if (answeredAs) return answeredAs;
@@ -485,7 +485,7 @@ export function modelName(library: Library | null | undefined, configId: string 
 /** The model id a request names for a configuration (null: whatever is loaded). */
 function requestModel(library: Library | undefined, configId: string | null): string | null {
   if (configId === null) return null;
-  return findConfig(library, configId)?.config.alias ?? configId;
+  return findConfig(library, presentConfigId(library, configId))?.config.alias ?? configId;
 }
 
 /** The configuration that answered: the one the server answered as (a route can send a request to another model than
@@ -527,7 +527,7 @@ export function imageSupport(
   let found: ReturnType<typeof findConfig>;
   const pinned = instance?.pinned === true && pinnedConfig(configId, instance) === instance.model_key;
   if (configId !== null && !pinned) {
-    found = findConfig(library, configId);
+    found = findConfig(library, presentConfigId(library, configId));
     if (!found) return { allowed: false, note: "This chat's model is no longer in the library" };
   } else {
     const loaded = instance && (instance.state === "ready" || instance.state === "starting") ? instance.model_key : null;

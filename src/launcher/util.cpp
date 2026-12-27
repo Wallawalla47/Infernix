@@ -82,8 +82,19 @@ std::int64_t now_ms() {
 }
 
 std::string path_utf8(const std::filesystem::path& path) {
+#ifdef _WIN32
+    // NTFS takes any 16-bit units for a name; an unpaired surrogate, which the library's conversion throws on, becomes U+FFFD
+    // (IC-D345: one such file ended the launcher at every scan).
+    const std::wstring& wide = path.native();
+    if (wide.empty()) { return {}; }
+    const int length = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    std::string text(static_cast<std::size_t>(std::max(length, 0)), '\0');
+    (void)WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), text.data(), length, nullptr, nullptr);
+    return text;
+#else
     const std::u8string text = path.u8string();
     return {reinterpret_cast<const char*>(text.data()), text.size()};
+#endif
 }
 
 std::string error_text(const std::error_code& error) {

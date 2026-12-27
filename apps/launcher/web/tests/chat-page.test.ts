@@ -9,6 +9,7 @@ import {
   createDraft,
   discardDraft,
   editAndResend,
+  imageSupport,
   keptDraft,
   modelName,
   renameChat,
@@ -18,6 +19,18 @@ import {
   stopReply,
 } from "@/lib/chat";
 import { composerDrafts } from "@/lib/composer-drafts";
+
+/** IC-D375: a chat keeps the id its model had; the library says which one it has now. */
+function followsAnUpdatedModel(check: (ok: boolean, what: string) => void): void {
+  const config = (id: string, alias: string) => ({ id, alias, vision: true });
+  const library = {
+    models: [{ key: "new", name: "M", configs: [config("new", "m-alias"), config("new@1", "m-second")] }],
+    former_ids: { old: "new" },
+  } as unknown as Library;
+  check(modelName(library, "old") === "m-alias" && modelName(library, "old@1") === "m-second", "a chat of an updated model has lost its name");
+  check(modelName(library, "old@2") === "Unavailable model" && modelName(library, "other") === "Unavailable model", "an id that leads nowhere has a name");
+  check(imageSupport(library, "old", null).allowed, "a chat of an updated model takes no images");
+}
 
 interface Stored {
   id: string;
@@ -32,6 +45,7 @@ export async function run(): Promise<string[]> {
     if (!ok) failures.push(what);
   };
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  followsAnUpdatedModel(check);
   const until = async (done: () => boolean, ms = 5000): Promise<void> => {
     const limit = Date.now() + ms;
     while (!done() && Date.now() < limit) await sleep(5);

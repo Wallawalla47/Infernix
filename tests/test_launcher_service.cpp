@@ -932,12 +932,62 @@ void test_deleting_removes_the_launchers_own_files() {
                                                 models / "Service-Test.infernix.expert-state.cpu-rates-decode"};
         for (const fs::path& file : sidecars) { put(file); }
         put(models / "notes.cpu-rates");
+        check(service.put("/launcher/api/settings", {{"default_model", kKey}}).status == 200, "it is the default model");
         const Answer gone = service.erase(model + "/files", {{"confirm", "Service-Test.infernix"}});
         check(gone.status == 200, "the model is deleted, got " + gone.body.dump().substr(0, 300));
+        check(service.get("/launcher/api/settings").body.value("default_model", Json()).is_null(), "IC-D372: a deleted model stays the default one");
         check(!exists(default_cache), "IC-D207: a deleted model leaves its prefix cache");
         check(exists(other_cache), "IC-D207: ...and takes no other one");
         check(!exists(sidecars[0]) && !exists(sidecars[1]), "IC-D246: a deleted model leaves its .cpu-rates files");
         check(exists(models / "notes.cpu-rates"), "IC-D246: ...and takes no other file");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// IC-D380: a model that lies in the library as a link: the link goes, the file stays, and nothing is called freed.
+void test_deleting_a_link_frees_nothing() {
+    const fs::path data   = fresh_dir("infernix-launcher-service-link");
+    const fs::path target = data / "blobs" / "0123";
+    write_artifact(target);
+    {
+        Service service(data, Json::object());
+        const fs::path file = data / "models" / "Service-Test.infernix";
+        std::error_code error;
+        fs::remove(file, error);
+        fs::create_symlink(target, file, error);
+        if (error) {
+            std::cout << "links: this user may not make any here (" << error.message() << ")\n";
+        } else {
+            check(service.post("/launcher/api/library/rescan", Json::object()).status == 200, "the link is scanned");
+            const Answer gone = service.erase(service.model() + "/files", {{"confirm", "Service-Test.infernix"}});
+            check(gone.status == 200 && gone.body.value("freed_bytes", 1) == 0 && gone.body["kept_files"].size() == 1 &&
+                      !fs::exists(fs::symlink_status(file)) && fs::exists(target),
+                  "IC-D380: a deleted link is reported as its file's size: " + gone.body.dump().substr(0, 200));
+        }
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// IC-D345: a file whose name is no valid Unicode, whatever it is, ends neither the launcher nor its library.
+void test_an_odd_file_name_ends_nothing() {
+    const fs::path data = fresh_dir("infernix-launcher-service-odd-name");
+    fs::create_directories(data / "models");
+#ifdef _WIN32
+    const std::wstring odd = std::wstring(L"a") + wchar_t{0xD800};
+    const fs::path note = data / "models" / (odd + L".txt"), model = data / "models" / (odd + L".infernix");
+#else
+    const fs::path note = data / "models" / "a\xE9.txt", model = data / "models" / "a\xE9.infernix";
+#endif
+    std::ofstream(note) << "x";
+    write_artifact(model, 2);
+    {
+        Service service(data, Json::object());
+        check(wait_until([&] { return service.get("/launcher/api/library").body.value("models", Json::array()).size() == 2; }),
+              "IC-D345: the library lacks a model beside an odd file name");
+        check(service.post("/launcher/api/library/rescan", Json::object()).status == 200 && service.get("/health").status == 200,
+              "IC-D345: the launcher does not go on");
     }
     std::error_code ignored;
     fs::remove_all(data, ignored);
@@ -991,6 +1041,23 @@ void test_load_at_start_waits_for_a_late_folder() {
         check(scanned(service), "the library is scanned");
         std::this_thread::sleep_for(2s);
         check(!tried(service), "IC-D201: another model is loaded while the default model's folder is awaited");
+    }
+    // IC-D372: a default model whose file was taken out of a folder that is there does not come back: the last model loads.
+    {
+        const std::string gone(32, 'e');
+        fs::create_directories(late);
+        std::ofstream(late / "notes.txt") << "the folder is there";
+        memory({{"last_model", kKey}, {"artifacts", {{gone, {{"path", path_utf8(late / "gone.infernix")}, {"family", "qwen3.8-27b"}}}}}},
+               {data / "models", late});
+        Json file;
+        {
+            std::ifstream in(data / "infernix-launcher.json", std::ios::binary);
+            file = Json::parse(in);
+        }
+        file["settings"]["default_model"] = gone;
+        std::ofstream(data / "infernix-launcher.json", std::ios::binary | std::ios::trunc) << file.dump();
+        Service service(data, Json::object());
+        check(wait_until([&] { return tried(service); }, 10s), "IC-D372: a deleted default model is waited for");
     }
     std::error_code ignored;
     fs::remove_all(data, ignored);
@@ -1208,6 +1275,16 @@ void test_the_key_is_checked_before_the_body() {
         Wire wire("127.0.0.1", service.port());
         wire.send_text(head(line, remote, 100000000));
         check(wire.status() == 401, std::string("IC-D304: refused before its body: ") + line);
+    }
+    {
+        // IC-D373: the refused requests of the public API stand in the event log all the same.
+        int refused      = 0;
+        const Answer log = service.get("/launcher/api/eventlog?limit=100");
+        for (const Json& record : log.body["lines"]) {
+            const std::string message = record["message"].get<std::string>();
+            if (message.find(" 401 ") != std::string::npos && message.find("invalid API key") != std::string::npos) { ++refused; }
+        }
+        check(refused == 2, "IC-D373: " + std::to_string(refused) + " of 2 refused requests are in the event log");
     }
     {
         Wire wire("127.0.0.1", service.port());
@@ -1475,8 +1552,16 @@ void test_a_server_silent_about_a_request_is_restarted() {
     };
     std::thread score = ask("/v1/score");
     check(!wait_until(stalled, 6s), "a long causal score is not a hang");
+    // A request whose video the server still decodes is no hang either; one that it says nothing about is.
+    const auto preparing = [&](const char* on) {
+        httplib::Client direct("127.0.0.1", port);
+        const auto answer = direct.Post(std::string("/fake/preparing?on=") + on, "", "application/json");
+        return answer && answer->status == 200;
+    };
+    check(preparing("1"), "the stand-in prepares");
     std::thread chat = ask("/v1/chat/completions");
-    check(wait_until(stalled, 15s), "IC-D281: a request the server keeps silent about ends it");
+    check(!wait_until(stalled, 5s), "a request that is still being prepared is taken for a hang");
+    check(preparing("0") && wait_until(stalled, 15s), "IC-D281: a request the server keeps silent about ends it");
     service.post("/launcher/api/unload", Json::object());
     score.join();
     chat.join();
@@ -1510,6 +1595,8 @@ int main(int argc, char** argv) {
         {"rename", test_a_rename_keeps_model_ids_apart},
         {"library answers", test_answers_show_the_library_as_it_is_now},
         {"deletion", test_deleting_removes_the_launchers_own_files},
+        {"link", test_deleting_a_link_frees_nothing},
+        {"odd name", test_an_odd_file_name_ends_nothing},
         {"late folder", test_load_at_start_waits_for_a_late_folder},
         {"new artifact id", test_settings_follow_a_new_artifact_id},
         {"public routes", test_public_routes_follow_the_server},

@@ -360,6 +360,11 @@ void Store::load() {
             }
         }
     }
+    if (const Json former = memory.value("former_ids", Json::object()); former.is_object()) {
+        for (const auto& [key, value] : former.items()) {
+            if (value.is_string()) { former_[key] = value.get<std::string>(); }
+        }
+    }
     downloads_ = memory.value("downloads", Json::array());
     if (!downloads_.is_array()) { downloads_ = Json::array(); }
     // First run: write the file so the user can find and back it up.
@@ -451,7 +456,7 @@ std::vector<std::pair<std::string, StoredModelConfig>> Store::named_configs(cons
     return out;
 }
 
-std::vector<std::pair<std::string, std::string>> Store::follow_artifacts(const std::vector<ArtifactSeen>& scanned) {
+std::vector<Store::ArtifactMove> Store::follow_artifacts(const std::vector<ArtifactSeen>& scanned) {
     std::unique_lock lock(mutex_);
     // The artifact keys the settings name.
     std::set<std::string> named;
@@ -465,17 +470,21 @@ std::vector<std::pair<std::string, std::string>> Store::follow_artifacts(const s
     std::set<std::string> present;
     for (const ArtifactSeen& model : scanned) { present.insert(model.key); }
 
-    std::vector<std::pair<std::string, std::string>> moved;
-    for (const std::string& old_key : named) {
-        const auto was = artifacts_.find(old_key);
-        if (present.contains(old_key) || was == artifacts_.end()) { continue; }
+    std::vector<ArtifactMove> moved;
+    for (const auto& [old_key, was] : artifacts_) {
+        if (present.contains(old_key)) { continue; }
         const auto now = std::find_if(scanned.begin(), scanned.end(), [&](const ArtifactSeen& model) {
-            return model.family == was->second.second && !named.contains(model.key) &&
-                   std::find(model.paths.begin(), model.paths.end(), was->second.first) != model.paths.end();
+            return model.family == was.second && (!named.contains(old_key) || !named.contains(model.key)) &&
+                   std::find(model.paths.begin(), model.paths.end(), was.first) != model.paths.end();
         });
-        if (now != scanned.end()) { moved.emplace_back(old_key, now->key); }
+        if (now != scanned.end()) { moved.push_back({old_key, now->key, named.contains(old_key)}); }
     }
-    for (const auto& [old_key, new_key] : moved) {
+    for (const auto& [old_key, new_key, settings] : moved) {
+        for (auto& [former, current] : former_) {
+            if (current == old_key) { current = new_key; }
+        }
+        former_.insert_or_assign(old_key, new_key);
+        if (!settings) { continue; }
         const auto renamed = [&](const std::string& id) {
             return artifact_key_of(id) == old_key ? new_key + id.substr(old_key.size()) : id;
         };
@@ -496,11 +505,44 @@ std::vector<std::pair<std::string, std::string>> Store::follow_artifacts(const s
     for (const ArtifactSeen& model : scanned) {
         if (!model.paths.empty()) { artifacts.insert_or_assign(model.key, std::pair(model.paths.front(), model.family)); }
     }
+    // An id that is back is no former one.
+    std::erase_if(former_, [&](const auto& ids) { return present.contains(ids.first); });
     if (!moved.empty() || artifacts != artifacts_) {
         artifacts_ = std::move(artifacts);
         save(lock);
     }
     return moved;
+}
+
+std::map<std::string, std::string> Store::former_ids() const {
+    std::lock_guard lock(mutex_);
+    return former_;
+}
+
+std::optional<std::string> Store::current_id(const std::string& config_id) const {
+    std::lock_guard lock(mutex_);
+    const std::string key = artifact_key_of(config_id);
+    const auto now        = former_.find(key);
+    if (now == former_.end()) { return std::nullopt; }
+    return now->second + config_id.substr(key.size());
+}
+
+std::optional<std::string> Store::artifact_path(const std::string& artifact_key) const {
+    std::lock_guard lock(mutex_);
+    const auto seen = artifacts_.find(artifact_key);
+    if (seen == artifacts_.end() || seen->second.first.empty()) { return std::nullopt; }
+    return seen->second.first;
+}
+
+bool Store::forget_model(const std::string& artifact_key) {
+    std::unique_lock lock(mutex_);
+    const auto names = [&](const std::optional<std::string>& id) { return id && artifact_key_of(*id) == artifact_key; };
+    const bool is_default = names(settings_.default_model), is_last = names(last_model_);
+    if (!is_default && !is_last) { return false; }
+    if (is_default) { settings_.default_model.reset(); }
+    if (is_last) { last_model_.reset(); }
+    save(lock);
+    return true;
 }
 
 bool Store::add_api_key(const ApiKey& key) {
@@ -627,6 +669,7 @@ void Store::save(std::unique_lock<std::mutex>& lock) const {
                          {"settings", settings_file_json(settings_)},
                          {"models", models},
                          {"artifacts", artifacts},
+                         {"former_ids", former_},
                          {"last_model", last_model_ ? Json(*last_model_) : Json(nullptr)},
                          {"downloads", downloads_}};
     // The change stays in memory when it cannot be saved (and is saved again by the next change); the launcher's

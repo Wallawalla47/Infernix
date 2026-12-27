@@ -3,6 +3,7 @@
 #include "launcher/util.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <filesystem>
 #include <map>
@@ -167,46 +168,99 @@ bool shell_provides(std::string_view name, bool cmd) {
 // A variable whose value was built from %~dp0 (`relative_vars`, lower-case names) carries that provenance to what uses it.
 // A name the script did not set is looked up in `inherited`: `outside` says that one was found there, now or for a variable
 // used here (`outside_vars`).
+// %NAME:~start,length% and %NAME:old=new%: the part or the change of the value that cmd makes; nullopt for another ending.
+std::optional<std::string> cmd_modified(const std::string& value, std::string_view modifier) {
+    if (modifier.starts_with("~")) {
+        const auto number = [](std::string_view text) -> std::optional<long long> {
+            text = std::string_view(text).substr(std::min(text.find_first_not_of(' '), text.size()));
+            long long parsed  = 0;
+            const auto result = std::from_chars(text.data(), text.data() + text.size(), parsed);
+            if (result.ec != std::errc() || result.ptr != text.data() + text.size()) { return std::nullopt; }
+            return parsed;
+        };
+        const std::string_view range = modifier.substr(1);
+        const std::size_t comma      = range.find(',');
+        const auto size              = static_cast<long long>(value.size());
+        const std::optional<long long> from = comma == 0 ? 0 : number(range.substr(0, comma));
+        if (!from) { return std::nullopt; }
+        const long long begin = std::clamp(*from < 0 ? size + *from : *from, 0LL, size);
+        long long end         = size;
+        if (comma != std::string_view::npos) {
+            const std::optional<long long> count = number(range.substr(comma + 1));
+            if (!count) { return std::nullopt; }
+            end = std::clamp(*count < 0 ? size + *count : begin + *count, 0LL, size);
+        }
+        return end > begin ? value.substr(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)) : std::string();
+    }
+    const std::size_t equals = modifier.find('=');
+    if (equals == std::string_view::npos || equals == 0) { return std::nullopt; }
+    std::string old         = lower(modifier.substr(0, equals));
+    const std::string fresh(modifier.substr(equals + 1));
+    const std::string searched = lower(value);
+    if (old.starts_with("*")) { // everything up to and with the first match
+        old.erase(0, 1);
+        const std::size_t at = old.empty() ? std::string::npos : searched.find(old);
+        return at == std::string::npos ? value : fresh + value.substr(at + old.size());
+    }
+    std::string out;
+    std::size_t from = 0;
+    for (std::size_t at = searched.find(old); at != std::string::npos; at = searched.find(old, from)) {
+        out += value.substr(from, at - from) + fresh;
+        from = at + old.size();
+    }
+    return out + value.substr(from);
+}
+
+// `mark`: %, or ! for the names that delayed expansion reads (setlocal enabledelayedexpansion).
 std::string expand_cmd(std::string_view line, const std::map<std::string, std::string>& vars,
                        const std::set<std::string>& relative_vars, bool& relative, const EnvLookup& inherited,
-                       const std::set<std::string>& outside_vars, bool& outside, std::set<std::string>* unset) {
+                       const std::set<std::string>& outside_vars, bool& outside, std::set<std::string>* unset, char mark = '%') {
     std::string out;
     for (std::size_t i = 0; i < line.size(); ++i) {
-        if (line[i] != '%') {
+        if (line[i] != mark) {
             out.push_back(line[i]);
             continue;
         }
-        if (line.substr(i, 2) == "%%") {
+        if (mark == '%' && line.substr(i, 2) == "%%") {
             out.push_back('%');
             ++i;
             continue;
         }
-        if (line.substr(i, 5) == "%~dp0") {
+        if (mark == '%' && line.substr(i, 5) == "%~dp0") {
             i += 4;
             relative = true;
             continue;
         }
-        const std::size_t end = line.find('%', i + 1);
+        const std::size_t end = line.find(mark, i + 1);
         if (end == std::string_view::npos) {
-            out.push_back('%');
+            out.push_back(mark);
             continue;
         }
-        const std::string_view written = line.substr(i + 1, end - i - 1);
+        const std::string_view whole   = line.substr(i + 1, end - i - 1);
+        const std::size_t colon        = whole.find(':');
+        const std::string_view written = whole.substr(0, colon);
         const std::string name         = lower(written);
+        // The value, or what its ending makes of it; nullopt: the text is no name with an ending cmd knows.
+        const auto changed = [&](const std::string& value) {
+            return colon == std::string_view::npos ? std::optional(value) : cmd_modified(value, whole.substr(colon + 1));
+        };
+        std::optional<std::string> value;
         if (const auto it = vars.find(name); it != vars.end()) {
-            out += it->second;
-            if (relative_vars.contains(name)) { relative = true; }
-            if (outside_vars.contains(name)) { outside = true; }
-            i = end;
-        } else if (const std::optional<std::string> value = inherited && cmd_name(name) ? inherited(name) : std::nullopt) {
-            out += *value;
-            outside = true;
-            i       = end;
-        } else if (unset != nullptr && inherited && cmd_name(name) && !shell_provides(name, true)) {
+            if (value = changed(it->second)) {
+                if (relative_vars.contains(name)) { relative = true; }
+                if (outside_vars.contains(name)) { outside = true; }
+            }
+        } else if (const std::optional<std::string> held = inherited && cmd_name(name) ? inherited(name) : std::nullopt) {
+            if (value = changed(*held)) { outside = true; }
+        } else if (colon == std::string_view::npos && unset != nullptr && inherited && cmd_name(name) && !shell_provides(name, true)) {
             unset->emplace(written);
+            value.emplace();
+        }
+        if (value) {
+            out += *value;
             i = end;
         } else {
-            out.push_back('%');
+            out.push_back(mark);
         }
     }
     return out;
@@ -816,10 +870,12 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
         std::map<std::string, std::string> vars;
         std::set<std::string> relative_vars;
         std::set<std::string> outside_vars;
+        bool delayed = false;
     };
     std::vector<Scope> scopes; // batch: setlocal
     ScriptFolder folder;       // batch
     std::set<std::string> outside_vars; // batch: the variables whose value took in one of the environment's
+    bool delayed = false;               // batch: !NAME! is read too (setlocal enabledelayedexpansion)
     std::set<std::string> unset_names;  // batch: names used that were set nowhere
     ShState sh;
     for (const std::string& raw : lines) {
@@ -833,7 +889,9 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
             }
             // Variables set after setlocal are gone after endlocal.
             if (lowered == "setlocal" || lowered.starts_with("setlocal ")) {
-                scopes.push_back({env, vars, relative_vars, outside_vars});
+                scopes.push_back({env, vars, relative_vars, outside_vars, delayed});
+                if (lowered.find("enabledelayedexpansion") != std::string::npos) { delayed = true; }
+                if (lowered.find("disabledelayedexpansion") != std::string::npos) { delayed = false; }
                 continue;
             }
             if (lowered == "endlocal" || lowered.starts_with("endlocal ")) {
@@ -842,6 +900,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
                     vars          = std::move(scopes.back().vars);
                     relative_vars = std::move(scopes.back().relative_vars);
                     outside_vars  = std::move(scopes.back().outside_vars);
+                    delayed       = scopes.back().delayed;
                     scopes.pop_back();
                 }
                 continue;
@@ -859,18 +918,28 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
                 bool relative = false, outside = false;
                 std::set<std::string> segment_unset;
                 std::set<std::string>* const note_unset = typed ? nullptr : &segment_unset;
+                // %NAME% as the line found it, then !NAME! as it is now.
+                const auto expand = [&](std::string_view text) {
+                    std::string out = expand_cmd(text, line_vars, line_relative, relative, inherited, line_outside, outside, note_unset);
+                    return delayed ? expand_cmd(out, vars, relative_vars, relative, inherited, outside_vars, outside, note_unset, '!') : out;
+                };
                 if (segment_lowered.starts_with("set ") && !segment_lowered.starts_with("set /")) {
                     std::string body = trim(unescape_cmd(std::string_view(segment).substr(4)));
                     if (body.size() >= 2 && body.front() == '"' && body.back() == '"') { body = body.substr(1, body.size() - 2); }
                     const std::size_t equals = body.find('=');
                     if (equals != std::string::npos && equals > 0) {
                         const std::string name = body.substr(0, equals);
-                        std::string value = expand_cmd(body.substr(equals + 1), line_vars, line_relative, relative, inherited, line_outside,
-                                                       outside, note_unset);
+                        std::string value = expand(body.substr(equals + 1));
                         unset_names.insert(segment_unset.begin(), segment_unset.end());
                         if (value.empty()) { // `set X=` removes X: from here %X% is nothing, whatever the environment holds
                             vars[lower(name)].clear();
-                            relative_vars.erase(lower(name));
+                            // `set "HERE=%~dp0"` holds the script's own folder, which is not known here: nothing stands for it,
+                            // and what uses it is marked (IC-D377).
+                            if (relative) {
+                                relative_vars.insert(lower(name));
+                            } else {
+                                relative_vars.erase(lower(name));
+                            }
                             outside_vars.erase(lower(name));
                             unset_env(env, name, true);
                             continue;
@@ -890,7 +959,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
                     }
                     continue;
                 }
-                segment = expand_cmd(segment, line_vars, line_relative, relative, inherited, line_outside, outside, note_unset);
+                segment = expand(segment);
                 for (const std::vector<std::string>& words : split_commands(tokenize_cmd(segment))) {
                     if (const std::string head = lower(words[0]); head == "cd" || head == "chdir" || head == "pushd" || head == "popd") {
                         std::string target; // cd takes a path with spaces without quotes

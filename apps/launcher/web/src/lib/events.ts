@@ -9,7 +9,7 @@ import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
 import { INFERNIX_RELEASE_KEY, MODEL_UPDATES_KEY, isSignInFailure } from "./admin";
-import { api } from "./api";
+import { ApiFailure, api } from "./api";
 import { findConfig } from "./library";
 import type {
   Activity,
@@ -52,6 +52,8 @@ export interface LiveState {
   activity: Activity | null;
   /** The launcher wants an admin key from this browser: the page shows the sign-in card. */
   signInRequired: boolean;
+  /** Why the launcher, which is running, refuses this browser (its own words); null while it does not. */
+  refusal: string | null;
 }
 
 let state: LiveState = {
@@ -67,6 +69,7 @@ let state: LiveState = {
   eventLog: [],
   activity: null,
   signInRequired: false,
+  refusal: null,
 };
 
 const listeners = new Set<() => void>();
@@ -209,7 +212,11 @@ function patchState(qc: QueryClient, patch: Partial<LauncherState>): void {
   if (state.launcher) update({ launcher: { ...state.launcher, ...patch } });
 }
 
-async function seed(qc: QueryClient, hello: number, restarted: boolean): Promise<void> {
+/** Failures that the event log recorded while a hidden tab had no stream, shown as the stream would have shown them:
+ * a toast is sent once (a load that was refused, say, leaves no other sign on the page). The newest few. */
+const MISSED_FAILURES = 3;
+
+async function seed(qc: QueryClient, hello: number, restarted: boolean, missedSince: number | null = null): Promise<void> {
   const lastSeq = state.logs.length > 0 ? state.logs[state.logs.length - 1].seq : -1;
   // Lines up to the one the user cleared the view at are not read again.
   const after = Math.max(lastSeq, clearedLogSeq);
@@ -229,7 +236,16 @@ async function seed(qc: QueryClient, hello: number, restarted: boolean): Promise
   if (metrics.status === "fulfilled" && liveCounts.metrics === before.metrics) update({ metrics: metrics.value });
   if (activity.status === "fulfilled" && liveCounts.activity === before.activity) update({ activity: activity.value });
   // A failed read keeps the history and what the stream has added to it.
-  if (events.status === "fulfilled") update({ eventLog: mergeEvents(events.value.lines, streamedEvents) });
+  if (events.status === "fulfilled") {
+    if (missedSince !== null && !restarted) {
+      const streamed = new Set(streamedEvents.map((record) => record.seq));
+      const failures = events.value.lines.filter(
+        (record) => record.seq > missedSince && record.level === "error" && record.category !== "api" && !streamed.has(record.seq),
+      );
+      for (const record of failures.slice(-MISSED_FAILURES)) showToast("error", record.message);
+    }
+    update({ eventLog: mergeEvents(events.value.lines, streamedEvents) });
+  }
   eventsSynced = true;
   streamedEvents = [];
   void qc.invalidateQueries({ queryKey: ["library"] });
@@ -332,6 +348,7 @@ export function startEvents(qc: QueryClient): () => void {
         connected: true,
         everConnected: true,
         disconnectedAt: null,
+        refusal: null,
         launcher,
         instance: launcher.instance,
         ...(restarted ? { logs: [] } : {}),
@@ -345,7 +362,8 @@ export function startEvents(qc: QueryClient): () => void {
       helloCount += 1;
       eventsSynced = false;
       streamedEvents = [];
-      void seed(qc, helloCount, restarted);
+      const held = state.eventLog;
+      void seed(qc, helloCount, restarted, missed && held.length > 0 ? held[held.length - 1].seq : null);
       if (missed) {
         missed = false;
         void qc.invalidateQueries();
@@ -451,14 +469,17 @@ export function startEvents(qc: QueryClient): () => void {
         update({ connected: false, disconnectedAt: Date.now() });
       }
       if (stopped || state.signInRequired) return;
-      // EventSource hides the HTTP status: ask the session whether a sign-in is what failed.
-      api.session().then(
-        (session) => {
-          if (session.required && !session.signed_in) requireSignIn();
-          else schedule();
-        },
-        () => schedule(),
-      );
+      // EventSource hides the HTTP status: ask the session whether a sign-in is what failed, and the state why a running
+      // launcher refuses this browser (management from other computers is off, or waits for a restart).
+      const refused = (error: unknown): void => {
+        const refusal = error instanceof ApiFailure && error.status === 403 ? error.message : null;
+        if (refusal !== state.refusal) update({ refusal });
+        schedule();
+      };
+      api.session().then((session) => {
+        if (session.required && !session.signed_in) requireSignIn();
+        else api.state().then(() => refused(null), refused);
+      }, refused);
     };
   };
 

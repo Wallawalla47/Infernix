@@ -174,12 +174,12 @@ std::string exit_status_meaning(int code, bool serving) {
     std::snprintf(hex, sizeof(hex), "0x%08X", static_cast<unsigned>(code));
 #ifdef _WIN32
     // Windows' loader statuses: the server never ran (the launcher's error mode keeps the system's dialog away).
-    // The release zip carries every DLL but the Visual C++ runtime (candidates SV-01).
+    // The release zip carries every DLL (candidates SV-01); a build of one's own needs the Visual C++ runtime as well.
     const auto unloadable = [&](const char* problem) {
         return std::string("could not start: ") + problem + " (" + hex +
                "). Download the Windows release zip from https://github.com/Wallawalla47/Infernix/releases/latest "
-               "and keep all its DLLs beside infernix-serve.exe; the Microsoft Visual C++ Redistributable (x64) "
-               "supplies the rest";
+               "and keep all its DLLs beside infernix-serve.exe; a program built here also needs the latest Microsoft "
+               "Visual C++ Redistributable (x64)";
     };
     switch (static_cast<unsigned>(code)) {
     case 0xC0000135u: return unloadable("a DLL it needs is missing");
@@ -883,10 +883,13 @@ void Supervisor::monitor(std::uint32_t instance, const std::filesystem::path& lo
                     // idle server (nothing running or waiting) never stalls.
                     const Json live         = snapshot.value("live", Json::object());
                     // The launcher's own count too: a server hung in the first step after an idle time has not yet
-                    // published the request it took.
-                    const auto busy         = std::max<std::uint64_t>(
+                    // published the request it took. One whose media the server still fetches or decodes is no stall:
+                    // that has a limit of its own (--pending-timeout-ms).
+                    const auto awaiting  = static_cast<std::uint64_t>(std::max(watch.awaiting, 0));
+                    const auto preparing = json_or<std::uint64_t>(live, "preparing", 0);
+                    const auto busy      = std::max<std::uint64_t>(
                         json_or<std::uint64_t>(live, "running", 0) + json_or<std::uint64_t>(live, "waiting", 0),
-                        static_cast<std::uint64_t>(std::max(watch.awaiting, 0)));
+                        awaiting > preparing ? awaiting - preparing : 0);
                     server_busy             = busy > 0;
                     const auto counter      = progress_counter(snapshot);
                     if (busy == 0 || !counter || !progress || *counter != *progress) {

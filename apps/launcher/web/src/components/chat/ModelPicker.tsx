@@ -15,15 +15,16 @@ import { pinnedConfig } from "@/lib/chat";
 import { useLive } from "@/lib/events";
 import { STATE_LABELS } from "@/lib/format";
 import { useLibrary } from "@/lib/hooks";
-import { findConfig } from "@/lib/library";
+import { findConfig, presentConfigId } from "@/lib/library";
 
 /** The Select value of "Loaded model" (Radix items cannot have an empty value). */
 const LOADED = "@loaded";
 
 /** Every configuration of the library by model id, grouped by artifact, and "Loaded model"
  * (null: whatever the launcher has loaded). */
-export function ModelPicker({ value, onChange }: { value: string | null; onChange: (configId: string | null) => void }) {
+export function ModelPicker({ value: chosen, onChange }: { value: string | null; onChange: (configId: string | null) => void }) {
   const { data: library } = useLibrary();
+  const value = chosen === null ? null : presentConfigId(library, chosen);
   const instance = useLive((live) => live.instance);
   const loadedAlias = instance && instance.state !== "idle" ? instance.alias : null;
   const missing = value !== null && findConfig(library, value) === null;

@@ -408,6 +408,8 @@ export interface Library {
   sidecars: AblationSidecar[];
   old_sidecars: OldAblationSidecar[];
   issues: LibraryIssue[];
+  /** Artifact ids that models had before an update or a new conversion, each with the one it has now. */
+  former_ids?: Record<string, string>;
 }
 
 /** PUT /launcher/api/models/{id}/config body (any subset). POST /launcher/api/models/{artifact

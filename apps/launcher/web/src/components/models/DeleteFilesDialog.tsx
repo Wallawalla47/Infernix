@@ -157,8 +157,10 @@ export function DeleteFilesDialog({
       { kind: current.kind, key: current.key, confirm: typed },
       {
         onSuccess: (answer) => {
-          const freed = (answer as { freed_bytes?: number }).freed_bytes;
-          toast.success(`Deleted ${current.fileName} (${formatBytes(freed ?? current.bytes)} freed)`);
+          const { freed_bytes: freed, kept_files: kept = [] } = answer as { freed_bytes?: number; kept_files?: string[] };
+          // A link of a Hugging Face cache goes alone, and the disk stays as full as it was.
+          if (kept.length > 0) toast.warning(`Deleted the link ${current.fileName}: the file itself stays at ${kept[0]}`);
+          else toast.success(`Deleted ${current.fileName} (${formatBytes(freed ?? current.bytes)} freed)`);
           onOpenChange(false);
         },
       },

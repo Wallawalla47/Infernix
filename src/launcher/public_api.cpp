@@ -762,13 +762,8 @@ void Launcher::register_public_routes() {
     using PublicHandler = void (Launcher::*)(const Request&, Response&, ApiCall&);
     const auto logged   = [this](PublicHandler handler) {
         return [this, handler](const Request& q, Response& s) {
-            ApiCall call;
-            call.arrived    = std::chrono::steady_clock::now();
-            call.method     = q.method;
-            call.path       = q.path;
-            call.client     = q.remote_addr;
-            call.user_agent = q.get_header_value("User-Agent");
-            call.bytes_in   = q.body.size();
+            ApiCall call  = api_call(q);
+            call.bytes_in = q.body.size();
             (this->*handler)(q, s, call);
             if (call.proxied) { return; }
             log_api_request(call, s.status, std::nullopt, s.body.size());

@@ -4,6 +4,8 @@
 // caches of other tabs are invalidated by the events (RX-614). Run by `npm test` (scripts/test.mjs).
 import { QueryClient } from "@tanstack/react-query";
 
+import { toast } from "sonner";
+
 import { clearLogView, getLive, startEvents } from "@/lib/events";
 
 type Handler = (event: { data: string }) => void;
@@ -39,9 +41,11 @@ export async function run(): Promise<string[]> {
   // The event stream.
   const handlers = new Map<string, Handler[]>();
   const streams = { opened: 0, open: 0 };
+  let latest: { onerror: (() => void) | null } | null = null;
   class FakeEventSource {
     onerror: (() => void) | null = null;
     constructor() {
+      latest = this;
       handlers.clear();
       streams.opened += 1;
       streams.open += 1;
@@ -62,6 +66,8 @@ export async function run(): Promise<string[]> {
   let serverLogs: { seq: number }[] = [];
   let serverSamples: { t: number }[] = [];
   let serverState: unknown = null;
+  let serverEvents: unknown[] = [];
+  let refusal: string | null = null; // the state's answer to a browser the launcher refuses
   let serverMetrics: unknown = null;
   const held: { resolve: () => void; kind: string }[] = [];
   let hold: string | null = null;
@@ -79,7 +85,11 @@ export async function run(): Promise<string[]> {
         return json({ lines, first_seq: lines[0]?.seq ?? 0, last_seq: lines.at(-1)?.seq ?? 0 });
       }
       if (url.includes("/telemetry")) return json({ interval_ms: 1000, samples: serverSamples.map((sample) => sample) });
-      if (url.includes("/eventlog")) return json({ lines: [] });
+      if (url.includes("/eventlog")) return json({ lines: serverEvents });
+      if (url.endsWith("/session")) return json({ required: true, signed_in: true, key_name: "phone", key_id: "1" });
+      if (url.endsWith("/state") && refusal !== null) {
+        return new Response(JSON.stringify({ error: { message: refusal, code: "forbidden" } }), { status: 403, headers: { "Content-Type": "application/json" } });
+      }
       if (url.endsWith("/state")) return json(serverState);
       if (url.endsWith("/metrics")) return json(serverMetrics);
       return json(null);
@@ -184,6 +194,42 @@ export async function run(): Promise<string[]> {
     emit("hello", hello("run-c")); // another run
     await settle();
     check(qc.getQueryState(["catalog"])?.isInvalidated === true, "a restarted launcher makes the download catalog stale");
+  }
+
+  // IC-D374: the launcher runs and refuses this browser: the page has its reason, until a stream opens.
+  {
+    refusal = "restart the launcher to open remote management";
+    latest?.onerror?.();
+    await settle();
+    check(getLive().refusal === refusal, `a refused browser is not told why (got ${JSON.stringify(getLive().refusal)})`);
+    refusal = null;
+    emit("hello", hello("run-c"));
+    await settle();
+    check(getLive().refusal === null, "a refusal outlives the stream that opened");
+  }
+
+  // IC-D379: what failed while the tab was hidden is said when it is shown again, once, and only that.
+  {
+    const said: string[] = [];
+    const real = toast.error;
+    toast.error = ((message: string) => void said.push(message)) as unknown as typeof toast.error;
+    const record = (seq: number, level: string, category: string, message: string) => ({ seq, t: seq, level, category, message, fields: null });
+    serverEvents = [record(1, "error", "model", "an old failure")];
+    emit("hello", hello("run-c"));
+    await settle();
+    check(said.length === 0, `an old failure is said at a first look (got ${said.join()})`);
+    show("hidden");
+    await sleep(40);
+    serverEvents = serverEvents.concat([record(2, "error", "model", "M was not loaded"), record(3, "error", "api", "POST 500"), record(4, "info", "model", "fine")]);
+    show("visible");
+    emit("hello", hello("run-c"));
+    await settle();
+    check(said.join() === "M was not loaded", `a failure that a hidden tab missed (got ${JSON.stringify(said)})`);
+    emit("hello", hello("run-c"));
+    await settle();
+    check(said.length === 1, "a missed failure is said twice");
+    toast.error = real;
+    serverEvents = [];
   }
 
   // RX-714: a gap's state read that a newer hello superseded (a restarted launcher) is dropped.

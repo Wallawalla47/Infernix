@@ -235,6 +235,26 @@ void test_batch_import_chains_carets_and_provenance() {
         check(commands.size() == 2 && commands[0].script_relative && !commands[1].script_relative,
               "a script-relative value carried through a variable marks the command that uses it, and only that one");
     }
+    // IC-D377: the script's own folder kept in a variable, whole, without its last backslash, and read as !HERE!.
+    for (const std::string head : {"set \"HERE=%~dp0\"\r\n", "set \"HERE=%~dp0\"\r\nset \"HERE=%HERE:~0,-1%\"\r\n",
+                                   "setlocal enabledelayedexpansion\r\nset HERE=%~dp0\r\n"}) {
+        const std::string here = head.starts_with("setlocal") ? "!HERE!" : "%HERE%";
+        const std::vector<ScriptCommand> commands =
+            parse(head + "infernix-serve.exe \"" + here + "m.infernix\" --chat-template \"" + here + "t.jinja\"\r\n");
+        check(commands.size() == 1 && commands[0].script_relative && commands[0].artifact == "m.infernix" &&
+                  commands[0].args == Args{"--chat-template", "t.jinja"} && commands[0].unset.empty(),
+              ("IC-D377: the script's folder in a variable leaves no mark: " + head).c_str());
+    }
+    {
+        const std::vector<ScriptCommand> commands =
+            parse("set \"NAME=model-v1.infernix\"\r\nset \"HERE=\"\r\nset \"NEW=%NAME:v1=v2%\"\r\n"
+                  "infernix-serve.exe \"%HERE%%NEW%\" --alias %NAME:~0,5% --port %NAME:~-1%\r\n");
+        check(commands.size() == 1 && !commands[0].script_relative && commands[0].artifact == "model-v2.infernix" &&
+                  commands[0].args == Args{"--alias", "model", "--port", "x"},
+              "IC-D377: cmd's parts and replacements of a value");
+        const std::vector<ScriptCommand> plain = parse("infernix-serve.exe a.infernix --alias \"50%: half, 60%: more\" --name !x!\r\n");
+        check(plain.size() == 1 && plain[0].args == Args{"--alias", "50%: half, 60%: more", "--name", "!x!"}, "a text with percent signs stays");
+    }
     {
         const std::vector<ScriptCommand> commands =
             parse("set M=a.infernix\r\nset \"X=1\" && infernix-serve.exe %M% --port 1\r\n");

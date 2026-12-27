@@ -291,6 +291,7 @@ function OfflineBanner() {
   const connected = useLive((live) => live.connected);
   const everConnected = useLive((live) => live.everConnected);
   const since = useLive((live) => live.disconnectedAt);
+  const refusal = useLive((live) => live.refusal);
   const now = useNow(1000);
   // Give the first connection (and brief reconnects) a moment before alarming anyone.
   const show = !connected && (everConnected ? since !== null && now - since > 1500 : now - bootTime > 2500);
@@ -298,8 +299,10 @@ function OfflineBanner() {
   return (
     <div role="status" className="flex items-center gap-2 border-b border-critical/40 bg-critical/10 px-4 py-2 text-sm md:px-6">
       <WifiOff className="size-4 shrink-0 text-critical" />
-      <span className="font-medium">Launcher offline</span>
-      <span className="text-muted-foreground">Reconnecting… the page updates again once infernix-launcher is reachable.</span>
+      <span className="font-medium">{refusal === null ? "Launcher offline" : "The launcher refuses this browser"}</span>
+      <span className="text-muted-foreground">
+        {refusal ?? "Reconnecting… the page updates again once infernix-launcher is reachable."}
+      </span>
     </div>
   );
 }

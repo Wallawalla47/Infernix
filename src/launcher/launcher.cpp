@@ -639,8 +639,25 @@ void Launcher::autoload() {
     constexpr auto kWait = std::chrono::minutes(10);
     std::optional<std::chrono::steady_clock::time_point> until;
     std::int64_t seen = 0; // the scan last looked at
+    // Whether the model's file was taken out of a model folder that is there, or out of the folders altogether: no drive that
+    // comes late brings it back, so it is not waited for (IC-D372).
+    const auto deleted = [this](const std::string& config_id) {
+        const std::optional<std::string> where = store_.artifact_path(artifact_key_of(config_id));
+        if (!where) { return false; }
+        const std::filesystem::path file = utf8_path(*where);
+        std::error_code error;
+        if (std::filesystem::exists(file, error)) { return false; }
+        for (const std::string& dir : store_.settings().model_dirs) {
+            const std::filesystem::path folder = utf8_path(dir);
+            if (!same_or_inside(file.parent_path(), folder, 64)) { continue; }
+            // An empty folder may be where a drive is mounted later.
+            const std::filesystem::directory_iterator first(folder, error);
+            return !error && first != std::filesystem::directory_iterator();
+        }
+        return true;
+    };
     for (;;) {
-        std::optional<std::string> key;
+        std::optional<std::string> key, missing, last;
         bool waits = false;
         {
             std::unique_lock lock(library_mutex_);
@@ -663,13 +680,19 @@ void Launcher::autoload() {
             // waited for; one whose configuration was deleted is not.
             const std::optional<std::string> wanted = current.default_model ? current.default_model : store_.last_model();
             if (!wanted) { return; }
+            if (last = store_.last_model(); last && !find_config_locked(*last)) { last.reset(); }
             if (find_config_locked(*wanted)) {
                 key = wanted;
             } else if (library_.model(artifact_key_of(*wanted)) == nullptr && std::chrono::steady_clock::now() < *until) {
-                waits = true;
-            } else if (const std::optional<std::string> last = store_.last_model(); last && find_config_locked(*last)) {
+                waits   = true;
+                missing = wanted;
+            } else {
                 key = last;
             }
+        }
+        if (missing && deleted(*missing)) { // looked up without the library's lock: it reads the drive
+            waits = false;
+            key   = last;
         }
         // Only while nothing was asked for since startup: a model a caller loaded in the meantime (and perhaps unloaded
         // again) is not switched away from.
@@ -693,8 +716,9 @@ void Launcher::follow_new_artifact_ids(const LibraryScan& scan) {
         seen.push_back(std::move(one));
     }
     // The configurations as they were: their prefix caches are of weights that are gone.
-    for (const auto& [old_key, new_key] : store_.follow_artifacts(seen)) {
+    for (const auto& [old_key, new_key, settings_moved] : store_.follow_artifacts(seen)) {
         (void)remove_prefix_cache(old_key);
+        if (!settings_moved) { continue; }
         for (const auto& [id, config] : store_.named_configs(new_key)) {
             (void)remove_prefix_cache(old_key + id.substr(new_key.size()));
         }
@@ -723,7 +747,20 @@ void Launcher::scan_loop() {
         const Settings settings = store_.settings();
         std::vector<std::filesystem::path> dirs;
         for (const std::string& dir : settings.model_dirs) { dirs.push_back(utf8_path(dir)); }
-        LibraryScan scan = scan_library(dirs, settings.scan_depth);
+        LibraryScan scan;
+        try {
+            scan = scan_library(dirs, settings.scan_depth);
+        } catch (const std::exception& error) {
+            // Whatever a folder holds, the launcher goes on with the library it has, and says so once.
+            if (const std::string failure = error.what(); failure != scan_failure_) {
+                scan_failure_ = failure;
+                event("error", "launcher", "the model folders could not be scanned: " + failure);
+            }
+            lock.lock();
+            scanning_ = false;
+            continue;
+        }
+        scan_failure_.clear();
         // The GPU a model's default configuration computes on (its --device under its environment; the inference GPU
         // unless it names another) decides whether a Qwen4-35B-A3B's experts stay resident (DR-935). A device the
         // launcher cannot place leaves the VRAM unknown, which changes nothing (RX-778).
@@ -757,7 +794,8 @@ void Launcher::scan_loop() {
         scan_cv_.notify_all(); // the autoload waits for the first scan
         Json compare = library_json();
         compare.erase("scanned_at");
-        const std::string digest = compare.dump();
+        // A name on Linux is bytes, and need not be UTF-8.
+        const std::string digest = compare.dump(-1, ' ', false, Json::error_handler_t::replace);
         lock.lock();
         const bool changed = digest != library_digest_;
         library_digest_    = digest;
@@ -885,6 +923,7 @@ Json Launcher::library_json() const {
     std::lock_guard lock(library_mutex_);
     Json library        = to_json(library_);
     library["scanning"] = scanning_;
+    library["former_ids"] = store_.former_ids(); // {the id a model had: the one it has since}
     const OptionTable table = option_table();
     for (Json& model : library["models"]) {
         if (const ScannedModel* scanned = library_.model(model["key"].get<std::string>())) {
@@ -983,6 +1022,8 @@ std::optional<std::string> Launcher::resolve_model(const std::string& name) cons
             return model.key;
         }
     }
+    // The id a model had before an update or a new conversion of it.
+    if (const std::optional<std::string> now = store_.current_id(name); now && find_config_locked(*now)) { return now; }
     // Claude Code's spelling of a model id (its model picker lists them so).
     if (const std::optional<std::string> base = strip_claude_code(name)) {
         for (const ScannedModel& model : library_.models) {
@@ -1765,6 +1806,16 @@ void Launcher::handle_incident(const InstanceSnapshot& snapshot) {
     toast("error", std::string(title) + " (" + snapshot.alias + "); " + action);
 }
 
+Launcher::ApiCall Launcher::api_call(const Request& request) {
+    ApiCall call;
+    call.arrived    = std::chrono::steady_clock::now();
+    call.method     = request.method;
+    call.path       = request.path;
+    call.client     = request.remote_addr;
+    call.user_agent = request.get_header_value("User-Agent");
+    return call;
+}
+
 void Launcher::log_api_request(const ApiCall& call, int status, std::optional<std::int64_t> first_byte_ms,
                                std::uint64_t bytes_out) {
     const std::int64_t duration_ms =
@@ -2090,8 +2141,12 @@ httplib::Server::HandlerResponse Launcher::check_before_body(const Request& requ
         } else if (management) {
             if (!admin_allowed(request, response)) { return Result::Handled; }
         } else {
-            ApiCall call;
+            ApiCall call  = api_call(request);
+            call.bytes_in = request.get_header_value_u64("Content-Length");
             if (!client_authorized(request, response, request.path.find("/messages") != std::string::npos, call)) {
+                // No route runs, so its line in the event log is written here (IC-D373).
+                call.error = response.status == 401 ? "invalid API key" : "another web page's request";
+                log_api_request(call, response.status, std::nullopt, response.body.size());
                 return Result::Handled;
             }
         }
@@ -2223,8 +2278,8 @@ void Launcher::register_routes() {
 bool Launcher::keeps_prefix_cache() const {
     if (!supervisor_) { return false; }
     const InstanceSnapshot snapshot = supervisor_->snapshot();
-    // An attached server is not stopped with the launcher.
-    return !snapshot.attached && snapshot.state != InstanceState::Idle && snapshot.state != InstanceState::Failed &&
+    // An attached server is not stopped with the launcher; one it took control of is (IC-D378).
+    return (!snapshot.attached || snapshot.controlled) && snapshot.state != InstanceState::Idle && snapshot.state != InstanceState::Failed &&
            std::find(snapshot.argv.begin(), snapshot.argv.end(), "--prefix-cache-file") != snapshot.argv.end();
 }
 

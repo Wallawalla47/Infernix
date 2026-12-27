@@ -96,6 +96,17 @@ export function findConfig(
   return config ? { model, config } : null;
 }
 
+/** The id a configuration has now: a chat keeps the one it was given, and an update of the model gives it another
+ * (Library.former_ids). An id that leads nowhere is returned as it is. */
+export function presentConfigId(library: Library | null | undefined, configId: string): string {
+  if (!library || findConfig(library, configId) !== null) return configId;
+  const key = artifactKeyOf(configId);
+  const now = library.former_ids?.[key];
+  if (now === undefined) return configId;
+  const present = now + configId.slice(key.length);
+  return findConfig(library, present) !== null ? present : configId;
+}
+
 /** Every configuration in the library, artifact by artifact (defaults first). */
 export function allConfigs(library: Library | null | undefined): { model: ModelArtifact; config: ModelConfig }[] {
   if (!library) return [];

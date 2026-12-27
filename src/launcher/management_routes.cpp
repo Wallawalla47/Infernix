@@ -796,11 +796,25 @@ void Launcher::register_disk_routes(const std::string& api) {
         }
     };
     // Deletes `files`; the bytes actually freed (the page shows them). Throws, naming the first file left, if any is.
-    const auto remove_files = [this](const std::vector<std::filesystem::path>& files, const std::string& what) -> std::uint64_t {
+    // A link goes alone: the file it leads to, which another link of a Hugging Face cache may use, stays (IC-D380).
+    struct Removed {
         std::uint64_t freed = 0;
-        std::vector<std::string> failed;
+        std::vector<std::string> kept; // the files that links led to
+    };
+    const auto remove_files = [this](const std::vector<std::filesystem::path>& files, const std::string& what) -> Removed {
+        std::uint64_t freed = 0;
+        std::vector<std::string> failed, kept;
         for (const std::filesystem::path& file : files) {
             std::error_code error;
+            if (std::filesystem::is_symlink(std::filesystem::symlink_status(file, error))) {
+                const std::string target = path_utf8(std::filesystem::weakly_canonical(file, error));
+                if (std::filesystem::remove(file, error)) {
+                    kept.push_back(target);
+                } else {
+                    failed.push_back(path_utf8(file) + (error ? " (" + error_text(error) + ")" : ""));
+                }
+                continue;
+            }
             const std::uint64_t size = std::filesystem::file_size(file, error);
             if (error) {
                 // Only a file that is not there is already gone; one that cannot be examined (storage that is not
@@ -818,10 +832,11 @@ void Launcher::register_disk_routes(const std::string& api) {
         }
         event(failed.empty() ? "info" : "warn", "settings",
               "deleted " + what + " (" + format_bytes(freed) + " freed)" +
+                  (kept.empty() ? "" : "; it was a link, and the file itself stays at " + kept.front()) +
                   (failed.empty() ? "" : "; could not delete: " + failed.front()));
-        if (freed > 0) { model_updates_->check(); } // an update found for a deleted file is none any more
+        if (freed > 0 || !kept.empty()) { model_updates_->check(); } // an update found for a deleted file is none any more
         if (!failed.empty()) { throw std::runtime_error("could not delete " + failed.front()); }
-        return freed;
+        return {freed, std::move(kept)};
     };
     server_.Delete(api + R"(/models/([0-9a-f]{32})/files)", admin([this, check_confirm, remove_files](const Request& q, Response& s) {
                        std::vector<std::filesystem::path> files;
@@ -859,9 +874,10 @@ void Launcher::register_disk_routes(const std::string& api) {
                            throw std::invalid_argument(file_name + " is loaded or about to load: unload it first");
                        }
                        check_confirm(q, file_name);
-                       std::uint64_t freed = 0;
+                       Removed removed;
+                       std::uint64_t& freed = removed.freed;
                        try {
-                           freed = remove_files(files, file_name);
+                           removed = remove_files(files, file_name);
                        } catch (...) {
                            request_scan(); // some of the files may be gone: the library must say so
                            throw;
@@ -880,6 +896,7 @@ void Launcher::register_disk_routes(const std::string& api) {
                            }
                            store_.erase_model_config(key);
                            freed += remove_prefix_cache(key);
+                           if (store_.forget_model(key)) { publish("settings", settings_to_json(store_.settings())); }
                            // The answer is the library without it, not the one of before the scan that follows.
                            std::lock_guard lock(library_mutex_);
                            std::erase_if(library_.models, [&key](const ScannedModel& model) { return model.key == key; });
@@ -887,6 +904,7 @@ void Launcher::register_disk_routes(const std::string& api) {
                        request_scan();
                        Json answer = library_json();
                        answer["freed_bytes"] = freed;
+                       answer["kept_files"]  = removed.kept;
                        send_json(s, answer);
                    }));
     server_.Delete(api + R"(/(drafters|ngram|adapters|sidecars)/([0-9a-f]{32}))", admin([this, check_confirm, remove_files](const Request& q, Response& s) {
@@ -957,9 +975,10 @@ void Launcher::register_disk_routes(const std::string& api) {
                            }
                        }
                        check_confirm(q, file_name);
-                       std::uint64_t freed = 0;
+                       Removed removed;
+                       std::uint64_t& freed = removed.freed;
                        try {
-                           freed = remove_files(files, file_name);
+                           removed = remove_files(files, file_name);
                        } catch (...) {
                            request_scan();
                            throw;
@@ -981,6 +1000,7 @@ void Launcher::register_disk_routes(const std::string& api) {
                        request_scan();
                        Json answer           = library_json();
                        answer["freed_bytes"] = freed;
+                       answer["kept_files"]  = removed.kept;
                        send_json(s, answer);
                    }));
     // Converts an old-format sidecar (sidecar.json, ablate-direction-v2) to its .safetensors file, and points every

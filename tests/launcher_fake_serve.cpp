@@ -11,6 +11,7 @@
 //   POST /fake/stall          keep answering, but running requests stop producing tokens
 //   POST /fake/silent         as /fake/stall, and the metrics report no request: a server hung in the first step after
 //                             an idle time
+//   POST /fake/preparing?on=1 the metrics report the held requests as still being prepared (on=0: no longer)
 //   --fake-load-ms N          take N ms to "load" (/health answers 503 meanwhile)
 //   --fake-fail-load TEXT     fail the load with TEXT as its fatal record (exit status 1)
 //   --fake-hog-mib N          while loading, take and touch N MiB of RAM (the RAM-floor check)
@@ -149,6 +150,7 @@ struct State {
     bool hung    = false;
     bool stalled = false;
     bool silent  = false; // the metrics report no running request
+    bool preparing = false; // but one that is being prepared for each it holds
     bool experts = false;
     bool memory  = true; // --fake-no-memory: an older server without the memory breakdown
     bool lora    = false; // --lora: a rank-32 adapter's factors on the device
@@ -363,6 +365,7 @@ Json metrics_json() {
              {{"state", running > 0 ? "generating" : "idle"},
               {"running", running},
               {"waiting", 0},
+              {"preparing", g_state.preparing ? g_state.active.size() : 0U},
               {"prefilling", 0},
               {"decode_ready", running},
               {"paused", 0},
@@ -1001,6 +1004,11 @@ int main(int argc, char** argv) {
         response.set_content("{}", "application/json");
     });
 
+    server.Post("/fake/preparing", [](const httplib::Request& request, httplib::Response& response) {
+        std::lock_guard lock(g_state.mutex);
+        g_state.preparing = request.get_param_value("on") == "1";
+        response.set_content("{}", "application/json");
+    });
     server.Post("/fake/silent", [](const httplib::Request&, httplib::Response& response) {
         log("WARN", "fake silence: requests stop, and the metrics report none");
         std::lock_guard lock(g_state.mutex);
