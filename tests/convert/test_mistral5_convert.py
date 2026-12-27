@@ -555,6 +555,39 @@ def test_rebuild_heads_without_reencoding_mtp(tmp_path):
     assert not refused.exists()
 
 
+def test_a_rebuild_onto_a_drive_without_hard_links_is_refused_before_any_work(tmp_path, monkeypatch):
+    # IC-D369: it copied 62 GB first, then could not publish them.
+    import os
+
+    from tools.convert import rebuild
+
+    _checkpoint(tmp_path / "source")
+    start = tmp_path / "start.infernix"
+    _main(tmp_path, start)
+
+    def refused(*_, **__):
+        raise OSError("no hard links here")
+
+    monkeypatch.setattr(os, "link", refused)
+    monkeypatch.setattr(rebuild, "ArtifactWriter", lambda *_, **__: pytest.fail("the rebuild began to write"))
+    with pytest.raises(OSError, match="hard links artifact publication needs"):
+        _main(tmp_path, tmp_path / "rebuilt.infernix", "--rebuild-component", f"mtp={start}")
+
+
+def test_a_rebuild_says_which_options_it_does_not_use(tmp_path, capsys):
+    # IC-D370: another --name was accepted and ignored, and so were the workers.
+    _checkpoint(tmp_path / "source")
+    start = tmp_path / "start.infernix"
+    _main(tmp_path, start, "--name", "The Name")
+    with pytest.raises(ValueError, match="keeps the artifact's name"):
+        _main(tmp_path, tmp_path / "renamed.infernix", "--name", "Another", "--rebuild-component", f"mtp={start}")
+    with pytest.raises(ValueError, match="keeps the artifact's name"):
+        _main(tmp_path, tmp_path / "renamed.infernix", "--name", "Another", "--refresh", f"mtp={start}")
+    capsys.readouterr()
+    _main(tmp_path, tmp_path / "again.infernix", "--name", "The Name", "--workers", "2", "--refresh", f"mtp={start}")
+    assert "not used by a refresh" in capsys.readouterr().out
+
+
 def test_a_rebuild_without_a_device_takes_the_default(tmp_path, monkeypatch):
     # The rebuild gets the device the option's default stands for, as a conversion does, not the unset option.
     import importlib

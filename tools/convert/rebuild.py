@@ -34,7 +34,7 @@ import torch
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import ResourceObject, ResourceSpec
 from tools.artifact.tensor_output import TensorOutput
-from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES
+from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES, require_hard_links
 
 from .model import Model
 from .pipeline import discard_staged, method_record, publish_report, stage_report
@@ -100,6 +100,7 @@ def rebuild_component(
     report_path = Path(str(path) + ".conversion.json")
     if path.exists() or report_path.exists():
         raise FileExistsError(f"rebuild output already exists: {path} or {report_path}")
+    require_hard_links(path.parent)
     old = existing.directory
     heads = component is None
     components = json.loads(json.dumps(model.components, default=_json_default))

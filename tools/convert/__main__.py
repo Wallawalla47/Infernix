@@ -305,6 +305,16 @@ def main(argv=None):
             raise ValueError("--rebuild-component requires COMPONENT=ARTIFACT (one component)")
         if rebuilt not in components or refreshed:
             raise ValueError("--rebuild-component rebuilds a component --components also names, without --refresh")
+    kept = refresh_path if refreshed else rebuild_path if rebuilt is not None else args.rebuild_heads
+    if kept is not None:
+        # A refresh or a rebuild keeps the artifact's name and converts its few objects one after another.
+        if args.name is not None:
+            with Artifact(kept) as artifact:
+                name = artifact.directory.metadata.get("name")
+            if args.name != name:
+                raise ValueError(f"--name {args.name}: a refresh or rebuild keeps the artifact's name ({name!r}); leave the option out")
+        if args.workers != 1 or args.max_buffered_bytes != DEFAULT_MAX_BUFFERED_BYTES:
+            say("--workers and --max-buffered-bytes are not used by a refresh or rebuild: its objects are converted one after another")
     # Do not let the generic source scan arbitrary shard headers when the requested release
     # requires its pinned index. Classify alternate recipes below from their source config.
     muse_recipe = {muse_glimmer.RECIPE: muse_glimmer, muse_glimmer_nvfp4.RECIPE: muse_glimmer_nvfp4}.get(args.recipe)
