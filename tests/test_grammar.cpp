@@ -487,7 +487,7 @@ void check_deferred_enqueue_failure() {
 }
 // Four times the grammar may take little more than four times the time: a union of objects made each state's parser read every rule
 // (IC-D291), and the states of a pattern's automaton were each compared with all before them (IC-D289). The smaller size runs twice,
-// so that a busy moment does not make it the slower one.
+// so that a busy moment does not make it the slower one, and the larger one again when it is over the limit (IC-D339).
 void check_compile_growth() {
     std::vector<std::string> vocab;
     for (int byte = 0; byte < 256; ++byte) { vocab.emplace_back(1, static_cast<char>(byte)); }
@@ -512,7 +512,9 @@ void check_compile_growth() {
                                                      std::to_string(length) + R"(}$"})");
     };
     const auto grows = [&](const char* name, const auto& small, const auto& large, double most) {
-        const double first = std::min(seconds(small), seconds(small)), second = seconds(large);
+        const double first = std::min(seconds(small), seconds(small));
+        double second      = seconds(large);
+        for (int again = 0; again < 2 && second > std::max(1.0, most * first); ++again) { second = std::min(second, seconds(large)); }
         std::cout << name << ": " << first << " s, four times the size " << second << " s\n";
         if (second > std::max(1.0, most * first)) {
             throw std::runtime_error(std::string(name) + ": " + std::to_string(second) + " s for four times the size of " + std::to_string(first) + " s");
