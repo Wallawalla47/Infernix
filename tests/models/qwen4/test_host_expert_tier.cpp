@@ -567,6 +567,44 @@ void test_fetch_round_change_before_poll(const ExpertStore& store) {
     tier.end_round();
 }
 
+// A device that gave up on a request larger than the ring (its bound passed) holds the ring's slots until the next round, whose begin
+// waits for every read in flight: the records that still wait for a slot are given up with their round.
+void test_closed_round_frees_waiting_records(const ExpertStore& store) {
+    infernix::ops::offloaded_moe::FetchChannel channel;
+    auto o  = options();
+    o.fetch = &channel;
+    auto tier = std::make_shared<HostExpertTier>(store, o);
+    DeviceSide device{channel.channel(0)};
+    tier->begin_round(32);
+    std::vector<std::int32_t> experts; // layer 2: none in RAM, 20 reads for 8 ring slots
+    for (std::int32_t e = 0; e < 20; ++e) { experts.push_back(e); }
+    device.publish(2, experts);
+    std::uint32_t status = 0;
+    check(device.wait(7, status) != nullptr && status == 0, "closed round: the ring's 8 records land");
+    tier->end_round(); // the device consumed none
+    std::atomic<bool> begun{false};
+    std::thread next([&] {
+        tier->begin_round(32);
+        begun = true;
+    });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!begun && std::chrono::steady_clock::now() < until) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+    check(begun, "closed round: the next round begins");
+    if (!begun) { // the old fault: the thread spins for ever
+        std::cout << "closed round: the next round never begins\n" << std::flush;
+        std::_Exit(1);
+    }
+    next.join();
+    device.publish(1, {0, 1, 2});
+    bool all = true;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        all = all && matches(device.wait(i, status), kExperts + i);
+        device.consume(i + 1);
+    }
+    check(all && status == 0, "closed round: the next round's request lands");
+    tier->end_round();
+}
+
 // Read-ahead (Options::ahead_min, ahead): a wide request also reads the next layer's first records
 // without a host copy, behind its own; the next request adopts them, so each record is read once
 // and lands whole. A request naming none of them releases their slots, and the round still ends.
@@ -2579,6 +2617,7 @@ int main(int argc, char** argv) {
             test_fetch_stall_report(store);
             test_fetch_cancel_report(store);
             test_fetch_round_change_before_poll(store);
+            test_closed_round_frees_waiting_records(store);
             test_read_ahead(store);
             test_read_ahead_failure(store);
             test_fetch_unpinned(store);

@@ -108,6 +108,10 @@ struct CpuRateReading {
 };
 // A settled reading an earlier start of the same machine and configuration took (load_cpu_rate_reference): it lets a
 // start whose own readings agree with it end without the settling pause. The session always takes its own readings.
+// The CPU expert kernels' version, part of the key of every saved rate: raise it with a change that makes them faster or slower, or
+// starts go on splitting the work by the old speed (1: 27 December 2026; keys without one are older).
+inline constexpr int kCpuKernels = 1;
+
 struct CpuRateReference {
     double experts = 0.0;
     double columns = 0.0;

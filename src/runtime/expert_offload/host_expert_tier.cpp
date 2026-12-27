@@ -2377,7 +2377,9 @@ void HostExpertTier::agent_loop() {
         while (!waiting.empty()) {
             const std::uint32_t t = waiting.front();
             Ticket& ticket        = tickets_[t];
-            if (ticket.fetch >= 0 && fetch_failed) { // its request failed: nothing will read it
+            // Its request failed, or its round is over (a device that gave up takes no more records, and the slots it holds come
+            // back only at the next round, which waits for this ticket): nothing will read it.
+            if (ticket.fetch >= 0 && (fetch_failed || !open)) {
                 waiting.pop_front();
                 fail_ticket(t);
                 continue;
