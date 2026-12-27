@@ -252,6 +252,8 @@ public:
     [[nodiscard]] virtual infernix::ModelMetadata model_metadata() const = 0;
     [[nodiscard]] virtual infernix::MemorySummary memory_summary() const = 0;
     [[nodiscard]] virtual infernix::RuntimeStats runtime_stats() const = 0;
+    // Requests that were taken and have not reached the Engine: their media are fetched and decoded, their prompt built.
+    [[nodiscard]] virtual std::uint32_t preparing_requests() const noexcept { return 0; }
     // One reading of the device's memory and of this process's use of it (infernix::Engine::device_memory); none
     // for a backend without a device.
     [[nodiscard]] virtual infernix::DeviceMemoryReading device_memory() const { return {}; }
@@ -343,6 +345,8 @@ public:
     [[nodiscard]] infernix::RequestMonitor request_monitor() const override {
         return engine_->request_monitor();
     }
+
+    [[nodiscard]] std::uint32_t preparing_requests() const noexcept override { return preparing_.load(std::memory_order_relaxed); }
 
     void reset_execution_maxima() noexcept override { engine_->reset_execution_maxima(); }
 
@@ -437,6 +441,7 @@ private:
 
     ServeOptions options_;
     std::atomic<bool> stopping_{false};
+    mutable std::atomic<std::uint32_t> preparing_{0}; // preparing_requests()
     std::unique_ptr<infernix::Engine> engine_;
     // The recent contexts behind GenerationOutcome::prefix_miss.
     std::unique_ptr<PrefixMissTracker> prefix_misses_;

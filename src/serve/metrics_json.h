@@ -163,6 +163,7 @@ struct MetricsJsonSnapshot {
     double start_time_unix = 0.0;
     std::uint32_t max_context     = 0;
     std::uint32_t max_concurrency = 0;
+    std::uint32_t preparing       = 0; // GenerationBackend::preparing_requests
     MetricsAblationMode ablation  = MetricsAblationMode::None;
     // What decides a reply besides the request: the executable, the artifact's file, the route and the adapters.
     // Constant while the server runs; a client that keeps results by server compares them (infernix-eval).

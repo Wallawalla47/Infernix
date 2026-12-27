@@ -16,6 +16,7 @@
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/progress_stall.h"
+#include "runtime/engine/unit_clock.h"
 #include "runtime/engine/worker_lifecycle.h"
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/submission_guards.h"
@@ -422,19 +423,20 @@ public:
     }
 
     [[nodiscard]] RuntimeStats runtime_stats() const {
-        const double unit = running_unit_seconds();
+        const UnitClock::Running unit = unit_clock_.running();
         std::lock_guard lock(stats_mutex_);
-        RuntimeStats stats         = published_stats_;
-        stats.running_unit_seconds = unit;
-        stats.no_progress_seconds  = without_progress(stats.no_progress_seconds, unit);
+        RuntimeStats stats           = published_stats_;
+        stats.running_unit_seconds   = unit.seconds;
+        stats.running_unit_unbounded = unit.unbounded;
+        stats.no_progress_seconds    = UnitClock::without_progress(stats.no_progress_seconds, unit);
         return stats;
     }
 
     [[nodiscard]] RequestMonitor request_monitor() const {
-        const double unit = running_unit_seconds();
+        const UnitClock::Running unit = unit_clock_.running();
         std::lock_guard lock(stats_mutex_);
         RequestMonitor monitor      = published_monitor_;
-        monitor.no_progress_seconds = without_progress(monitor.no_progress_seconds, unit);
+        monitor.no_progress_seconds = UnitClock::without_progress(monitor.no_progress_seconds, unit);
         return monitor;
     }
 
@@ -571,28 +573,11 @@ private:
         bool active_ = true;
     };
 
-    // The worker publishes its figures between units, so a unit that never returns (IC-D272: a wait in the driver) froze
-    // them all. The start of the unit it is in is stored apart, and read by whoever asks.
-    [[nodiscard]] double running_unit_seconds() const noexcept {
-        const std::int64_t began = unit_began_ns_.load(std::memory_order_relaxed);
-        if (began == 0) { return 0.0; }
-        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
-        return static_cast<double>(std::max<std::int64_t>(now - began, 0)) * 1e-9;
-    }
-    // A unit longer than any ordinary one counts as no progress while it runs.
-    static constexpr double kOrdinaryUnitSeconds = 10.0;
-    [[nodiscard]] static double without_progress(double published, double unit) noexcept {
-        return unit > kOrdinaryUnitSeconds ? std::max(published, unit) : published;
-    }
-
     class ProgramCallScope {
     public:
         explicit ProgramCallScope(EngineCore& owner)
-            : owner_(owner), measurement_(owner.begin_host_phase()) {
-            owner_.unit_began_ns_.store(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(measurement_.started.time_since_epoch()).count(),
-                std::memory_order_relaxed);
-        }
+            : owner_(owner), measurement_(owner.begin_host_phase()),
+              clock_(owner.unit_clock_, UnitClock::Kind::Bounded, measurement_.started) {}
 
         ~ProgramCallScope() noexcept { finish(failed_timing_); }
 
@@ -603,7 +588,7 @@ private:
 
         void finish(runtime::ExecutionTiming timing) noexcept {
             if (!active_) { return; }
-            owner_.unit_began_ns_.store(0, std::memory_order_relaxed);
+            clock_.finish();
             owner_.finish_program_call(measurement_, timing);
             active_ = false;
         }
@@ -611,6 +596,7 @@ private:
     private:
         EngineCore& owner_;
         HostPhaseMeasurement measurement_;
+        UnitClock::Scope clock_;
         runtime::ExecutionTiming failed_timing_;
         bool active_ = true;
     };
@@ -1228,6 +1214,7 @@ private:
     auto with_release_fault(std::atomic<std::uint64_t>& request, Call&& call) {
         const std::uint64_t armed = request.exchange(0, std::memory_order_relaxed);
         if (armed != 0) [[unlikely]] { ::infernix::testing::arm_memory_exhausted_here(armed); }
+        const UnitClock::Scope clock(unit_clock_); // a release waits for the GPU as a round does
         auto result = call();
         if (armed != 0) [[unlikely]] { ::infernix::testing::arm_memory_exhausted_here(0); }
         return result;
@@ -1999,7 +1986,10 @@ private:
         const auto owner = materializing_ ? materializing_->request : context_owner_;
         const auto cancellation =
             owner ? CancellationFlagView{&owner->cancelled} : CancellationFlagView{};
-        auto progress = instance_.program->poll_context(cancellation);
+        auto progress = [&] {
+            const UnitClock::Scope clock(unit_clock_);
+            return instance_.program->poll_context(cancellation);
+        }();
         if (!progress.complete) { return progress.advanced; }
         record_context_work(progress);
         if (owner && progress.request_timings) {
@@ -2555,6 +2545,7 @@ private:
                         }
                     }
                 } observation_ends{*instance_.program};
+                std::optional<UnitClock::Scope> clock(std::in_place, unit_clock_);
                 auto reservation           = instance_.program->start_binding(
                     *request->base_plan, LaneId{*lane}, source,
                     restoring ? &*request->suspended : nullptr,
@@ -2567,6 +2558,7 @@ private:
                                   ? static_cast<std::uint32_t>(
                                     request->output.pending_control_tokens().size())
                                   : 1U);
+                clock.reset();
                 if (!reservation && !reservation.source_valid) {
                     trace_admission(*request, decision, "source no longer valid, next");
                     if (!restoring) {
@@ -2891,7 +2883,10 @@ private:
                                                        request->budget->remaining()))
                     : 0U};
             for (;;) {
-                const auto result = instance_.program->reserve_units({&unit, 1});
+                const auto result = [&] {
+                    const UnitClock::Scope clock(unit_clock_); // it may grow the KV cache, which waits for the GPU
+                    return instance_.program->reserve_units({&unit, 1});
+                }();
                 if (result) {
                     runnable_units_[lane] = true;
                     break;
@@ -3128,7 +3123,10 @@ private:
                 ++failed;
             }
             paused_.clear();
-            if (!instance_.program->recover_after_failure(cause)) { return false; }
+            {
+                const UnitClock::Scope clock(unit_clock_);
+                if (!instance_.program->recover_after_failure(cause)) { return false; }
+            }
             admission_decision_.reset();
             if (materializing_) {
                 // In no list while it binds or restores: answered here, once its transaction is aborted, however its
@@ -3279,6 +3277,7 @@ private:
             }
             instance_.program->shutdown_cleanup();
         } else {
+            const UnitClock::Scope clock(unit_clock_);
             instance_.program->fail_all_cleanup();
         }
         materializing_.reset();
@@ -3310,6 +3309,7 @@ private:
         if (prefix_save_interval_.count() == 0 || Clock::now() < next_prefix_save_) { return; }
         const auto started = Clock::now();
         next_prefix_save_  = started + prefix_save_interval_; // also after a save that throws (IC-D310)
+        const UnitClock::Scope clock(unit_clock_, UnitClock::Kind::Unbounded);
         const auto saved   = instance_.program->save_prefix_cache_now(CancellationView([this] {
             std::lock_guard lock(queue_mutex_);
             return stopping_;
@@ -3570,6 +3570,7 @@ private:
                         {
                             std::scoped_lock execution_lock(execution_mutex_);
                             try {
+                                const UnitClock::Scope clock(unit_clock_, UnitClock::Kind::Unbounded);
                                 hold_queued_sources(); // a hold past its deadline keeps nothing from the resize
                                 instance_.program->maintain();
                                 idle_shortages_in_a_row_ = 0;
@@ -3608,6 +3609,7 @@ private:
             std::unique_lock execution_lock(execution_mutex_);
             if (maintain_busy) {
                 try {
+                    const UnitClock::Scope clock(unit_clock_, UnitClock::Kind::Unbounded);
                     instance_.program->maintain_busy();
                 } catch (const DeviceMemoryExhausted& exhausted) {
                     if (!recover_shortage_locked(exhausted)) { return; }
@@ -4074,7 +4076,7 @@ private:
     // workspace_overflow_recoveries).
     static constexpr std::uint32_t kMaximumUnitRecoveries = 8;
     std::uint32_t unit_recoveries_in_a_row_     = 0;
-    std::atomic<std::int64_t> unit_began_ns_{0};     // ProgramCallScope's: the steady clock at the running unit's start, else 0
+    UnitClock unit_clock_;                           // the Program call the worker is in, for the server's watch
     std::uint32_t idle_shortages_in_a_row_      = 0; // recover_idle_shortage_locked's, since work that succeeded
     // A device failure a Program reported after releasing a lane in place (note_device_error_after_release).
     std::exception_ptr device_error_after_release_;

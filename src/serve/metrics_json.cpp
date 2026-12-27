@@ -479,6 +479,7 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
          Json{{"state", state_name(s.stats)},
               {"running", s.stats.running_requests},
               {"waiting", s.stats.waiting_requests},
+              {"preparing", s.preparing},
               {"prefilling", s.stats.prefilling_requests},
               {"decode_ready", s.stats.decode_ready_requests},
               {"paused", s.stats.paused_requests},

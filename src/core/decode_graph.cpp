@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <fstream>
 #include <mutex>
@@ -19,6 +20,23 @@
 #include <vector>
 
 namespace infernix {
+
+namespace testing {
+namespace {
+std::atomic<std::uint64_t> refused_launch{0};
+} // namespace
+
+void refuse_graph_launch(std::uint64_t after) noexcept { refused_launch.store(after, std::memory_order_relaxed); }
+
+bool take_refused_launch() noexcept {
+    std::uint64_t left = refused_launch.load(std::memory_order_relaxed);
+    while (left != 0) [[unlikely]] {
+        if (refused_launch.compare_exchange_weak(left, left - 1U, std::memory_order_relaxed)) { return left == 1U; }
+    }
+    return false;
+}
+} // namespace testing
+
 namespace {
 
 void destroy_graph_exec(cudaGraphExec_t& exec) noexcept {
@@ -317,7 +335,10 @@ void DecodeGraphExecutable::launch(cudaStream_t stream) {
     nvtx::ScopedRange launch_range(nvtx::Name::CudaGraphLaunch, nvtx::Category::Graph);
     if (!ready()) { throw std::logic_error("cannot launch an empty CUDA Graph executable"); }
     if (trace_) { trace_->launched(); }
-    CUDA_CHECK(cudaGraphLaunch(exec_, stream));
+    const cudaError_t launched =
+        testing::take_refused_launch() ? cudaErrorMemoryAllocation : cudaGraphLaunch(exec_, stream);
+    if (launched != cudaSuccess && trace_) { trace_->refused(); }
+    cuda_check(launched, "cudaGraphLaunch(exec_, stream)", __FILE__, __LINE__);
 }
 
 bool DecodeGraphExecutable::ready() const noexcept { return exec_ != nullptr; }

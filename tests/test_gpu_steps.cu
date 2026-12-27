@@ -209,6 +209,20 @@ void run(Log& log) {
     device.synchronize();
     check(settles(), "an updated executable's launches are counted for the installed definition");
 
+    // A launch the driver refuses for lack of memory runs no step: nothing waits for one afterwards, and the next launch
+    // is noted as before (IC-D353).
+    infernix::testing::refuse_graph_launch(1);
+    bool refused = false;
+    try {
+        graph.launch(device.stream);
+    } catch (const infernix::DeviceMemoryExhausted&) { refused = true; }
+    check(refused, "the launch was refused");
+    check(infernix::settle_after_memory_exhausted(), "the device goes on after the refusal");
+    check(settles(), "a refused launch leaves steps that never finish");
+    graph.launch(device.stream);
+    device.synchronize();
+    check(settles(), "a launch after a refused one is noted");
+
     // A kernel that fills the GPU, launched early behind a short one: whichever of the two stands first in the line,
     // the filling one must be in it (in a skew build the delay kernel between them is, and the filling one is a step further).
     const infernix::pdl::LaunchConfig fill_launch{dim3(8U * static_cast<unsigned>(device.props.multiProcessorCount)),

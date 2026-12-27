@@ -118,8 +118,8 @@ std::string host_name(std::string_view authority) {
 // A web page whose name is changed to this machine's address (DNS rebinding) is the same site to its browser, which then
 // lets it read every answer; its requests give themselves away by the name they send as Host (IC-D316). True for a
 // request from a page (it carries Origin, or Sec-Fetch-Site other than "none", which is an address the user typed)
-// under a host that is neither an IP address nor localhost: the launcher's rule (launcher/http_access.h). Programs,
-// proxies and containers send neither header, whatever name they use.
+// under a host that is neither an IP address nor localhost: the launcher's rule (launcher/http_access.h). Programs and
+// containers send neither header, whatever name they use; a proxy hands on what a page behind it sends.
 bool page_under_foreign_host(const httplib::Request& request) {
     const std::string site = request.get_header_value("Sec-Fetch-Site");
     if (!request.has_header("Origin") && (site.empty() || site == "none")) { return false; }
@@ -475,6 +475,7 @@ std::string HttpServer::metrics_json_body() const {
     snapshot.start_time_unix     = metrics_.start_time_seconds();
     snapshot.max_context         = engine.max_context;
     snapshot.max_concurrency     = engine.max_concurrency;
+    snapshot.preparing           = service_->preparing_requests();
     snapshot.ablation            = engine.ablate_sidecar_path.empty() ? MetricsAblationMode::None
                                    : engine.dynamic_ablation          ? MetricsAblationMode::Dynamic
                                                                       : MetricsAblationMode::Always;
@@ -979,12 +980,13 @@ void HttpServer::run_engine_watch() {
         }
         if (++looks % 4 != 0) { continue; } // a unit's age once a second
         try {
-            const double seconds = service_->runtime_stats().running_unit_seconds;
+            const RuntimeStats stats = service_->runtime_stats();
+            const double seconds     = stats.running_unit_seconds;
             std::optional<std::uint32_t> busy;
             if (seconds >= UnitWatch::kWarnSeconds && gpu) {
                 if (const auto sample = gpu(); sample.has_utilization) { busy = sample.utilization; }
             }
-            switch (units.observe(seconds, busy, UnitWatch::Clock::now())) {
+            switch (units.observe(seconds, stats.running_unit_unbounded, busy, UnitWatch::Clock::now())) {
             case UnitWatch::Verdict::None: break;
             case UnitWatch::Verdict::Warn: operational_log_.unit_overdue(seconds); break;
             case UnitWatch::Verdict::Lost:

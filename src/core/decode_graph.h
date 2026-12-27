@@ -110,6 +110,14 @@ public:
     using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
+namespace testing {
+// The `after`-th later graph launch of the process is refused for lack of device memory before it is made, as the driver
+// refuses one: nothing of it runs. 0 disarms.
+void refuse_graph_launch(std::uint64_t after) noexcept;
+// Whether the launch about to be made is that one (DecodeGraphExecutable::launch).
+[[nodiscard]] bool take_refused_launch() noexcept;
+} // namespace testing
+
 class DecodeGraphDefinition {
 public:
     DecodeGraphDefinition() = default;

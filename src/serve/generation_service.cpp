@@ -627,6 +627,20 @@ void read_media_sources_once(
     }
 }
 
+namespace {
+// Counts one request while it is prepared, on every way out.
+class PreparingScope {
+public:
+    explicit PreparingScope(std::atomic<std::uint32_t>& count) noexcept : count_(count) { count_.fetch_add(1, std::memory_order_relaxed); }
+    ~PreparingScope() { count_.fetch_sub(1, std::memory_order_relaxed); }
+    PreparingScope(const PreparingScope&)            = delete;
+    PreparingScope& operator=(const PreparingScope&) = delete;
+
+private:
+    std::atomic<std::uint32_t>& count_;
+};
+} // namespace
+
 PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request,
                                                 GenerationConsumerMode consumer_mode,
                                                 infernix::GenerationObservationOptions observation,
@@ -690,6 +704,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         }
     }
     prepared.lifetime = acquire_request_lifetime(deadline_policy, admitted, request.pending_deadline);
+    const PreparingScope preparing(preparing_); // until the Engine has it, or it is refused
     prepared.started  = prepared.lifetime->started;
 
     try {

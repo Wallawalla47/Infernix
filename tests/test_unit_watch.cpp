@@ -1,5 +1,6 @@
 // serve/unit_watch.h: when a unit of the Engine that does not return is reported, and when the process gives it up.
 
+#include "runtime/engine/unit_clock.h"
 #include "serve/unit_watch.h"
 
 #include <chrono>
@@ -24,11 +25,11 @@ struct Seen {
     int warnings = 0;
 };
 template <class Gpu>
-Seen watch(UnitWatch& units, int seconds, Gpu&& gpu) {
+Seen watch(UnitWatch& units, int seconds, Gpu&& gpu, bool unbounded = false) {
     Seen seen;
     const auto start = UnitWatch::Clock::time_point{} + std::chrono::hours(1);
     for (int age = 0; age <= seconds; ++age) {
-        switch (units.observe(age, gpu(age), start + std::chrono::seconds(age))) {
+        switch (units.observe(age, unbounded, gpu(age), start + std::chrono::seconds(age))) {
         case Verdict::None: break;
         case Verdict::Warn:
             seen.warned = age;
@@ -69,8 +70,39 @@ void run() {
 
     // A unit that returned after its warning: the next one is judged afresh.
     units = {};
-    require(watch(units, 60, idle).warnings == 1 && units.observe(0.0, 0, {}) == Verdict::None && watch(units, 60, idle).warnings == 1,
+    require(watch(units, 60, idle).warnings == 1 && units.observe(0.0, false, 0, {}) == Verdict::None && watch(units, 60, idle).warnings == 1,
             "a later long unit was not reported");
+
+    // A save on a slow drive: said once, late, and never given up.
+    units = {};
+    seen  = watch(units, 600, idle, true);
+    require(seen.warned == 120 && seen.warnings == 1 && seen.lost < 0, "a long save was judged like a unit of the GPU");
+}
+
+// runtime/engine/unit_clock.h: which call of the Engine is running, and since when, asked from beside it.
+void run_clock() {
+    using infernix::runtime::UnitClock;
+    using Kind = UnitClock::Kind;
+    UnitClock clock;
+    const auto start = UnitClock::Clock::now();
+    const auto at    = [&](int seconds) { return clock.running(start + std::chrono::seconds(seconds)); };
+    require(at(5).seconds == 0.0 && !at(5).unbounded, "a call runs before any began");
+    {
+        UnitClock::Scope release(clock, Kind::Bounded, start);
+        require(at(40).seconds == 40.0 && UnitClock::without_progress(1.0, at(40)) == 40.0, "a release that hangs counts nowhere");
+        require(UnitClock::without_progress(1.0, at(9)) == 1.0, "an ordinary call counts as no progress");
+        {
+            // A call inside another: the outer one's start stays, and stays when the inner one ends.
+            const UnitClock::Scope inner(clock, Kind::Unbounded, start + std::chrono::seconds(30));
+            require(at(40).seconds == 40.0 && !at(40).unbounded, "a call inside a call restarted the clock");
+        }
+        require(at(41).seconds == 41.0, "the inner call's end stopped the outer one's clock");
+        release.finish();
+        require(at(41).seconds == 0.0, "a finished call still runs");
+    }
+    const UnitClock::Scope save(clock, Kind::Unbounded, start);
+    require(at(300).unbounded && at(300).seconds == 300.0 && UnitClock::without_progress(1.0, at(300)) == 1.0,
+            "a long save counts as no progress");
 }
 
 } // namespace
@@ -78,6 +110,7 @@ void run() {
 int main() {
     try {
         run();
+        run_clock();
         std::puts("ok");
         return 0;
     } catch (const std::exception& error) {

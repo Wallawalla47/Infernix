@@ -55,6 +55,8 @@ public:
     void set_label(std::string label);
     // The next launch is about to be enqueued.
     void launched() noexcept { launches_.fetch_add(1, std::memory_order_relaxed); }
+    // That launch was refused: none of its steps will run.
+    void refused() noexcept { launches_.fetch_sub(1, std::memory_order_relaxed); }
     [[nodiscard]] std::uint32_t launches() const noexcept { return launches_.load(std::memory_order_relaxed); }
     // How often each step has finished, as the GPU has written it so far.
     [[nodiscard]] std::vector<std::uint32_t> seen() const;

@@ -6,14 +6,15 @@
 
 namespace infernix::serve {
 
-// Judges a unit of the Engine (a prompt call, a round, a restore) that does not return. Its thread cannot do that itself: it is
+// Judges a unit of the Engine (a prompt call, a round, a restore, a release) that does not return. Its thread cannot do that itself: it is
 // inside the unit, in a wait of the driver that has no limit, and it holds what every repair in the process begins with. The
 // thread that watches the Engine asks once a second.
 //
 // Long is not lost. A failed round of an offloaded model can hold the GPU at full load for minutes, and a process ended then has
 // taken the display driver with it. So a unit is given up only when the GPU has also done nothing for kIdleSeconds: a unit that
 // waits for a GPU at rest waits for nothing. Without readings, or beside another program that keeps the GPU busy, only the
-// warning remains.
+// warning remains. So it does, and later, for an unbounded unit: a save or a change of the memory tiers may take minutes on a
+// slow drive while the GPU rests.
 class UnitWatch {
 public:
     using Clock = std::chrono::steady_clock;
@@ -24,8 +25,9 @@ public:
     enum class Verdict : std::uint8_t { None, Warn, Lost };
 
     // `unit_seconds`: the running unit's age, 0 between units. `gpu_percent`: the GPU's utilization, when it could be read.
-    [[nodiscard]] Verdict observe(double unit_seconds, std::optional<std::uint32_t> gpu_percent, Clock::time_point now) noexcept {
-        if (unit_seconds < kWarnSeconds) {
+    [[nodiscard]] Verdict observe(double unit_seconds, bool unbounded, std::optional<std::uint32_t> gpu_percent,
+                                  Clock::time_point now) noexcept {
+        if (unit_seconds < (unbounded ? kLostSeconds : kWarnSeconds)) {
             warned_ = false;
             idle_since_.reset();
             return Verdict::None;
@@ -35,7 +37,7 @@ public:
         } else if (!idle_since_) {
             idle_since_ = now;
         }
-        if (unit_seconds >= kLostSeconds && idle_since_ && std::chrono::duration<double>(now - *idle_since_).count() >= kIdleSeconds) {
+        if (!unbounded && unit_seconds >= kLostSeconds && idle_since_ && std::chrono::duration<double>(now - *idle_since_).count() >= kIdleSeconds) {
             return Verdict::Lost;
         }
         if (warned_) { return Verdict::None; }
