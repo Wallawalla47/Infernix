@@ -46,6 +46,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -512,7 +513,13 @@ PersistResult save_prefix_cache(const PrefixCacheIndex& index, const PersistBind
         // is closed: the rename is the commit point, and nothing after it stops the save.
         check_abandoned();
         RenameDurability durability(path);
-        temporary.publish();
+        // A backup or a virus scanner may hold the old file for a moment without letting it be replaced (Windows).
+        std::error_code held;
+        for (int tries = 0; tries < 20 && !temporary.publish(held); ++tries) {
+            if (held != std::errc::permission_denied && held != std::errc::device_or_resource_busy && held.value() != 32) { break; } // 32: ERROR_SHARING_VIOLATION
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        if (held) { temporary.publish(); } // once more, for its message
         out.durability_unconfirmed = durability.sync();
         out.bytes     = total;
         out.blocks    = nodes.size();

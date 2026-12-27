@@ -175,6 +175,11 @@ void ProgramImpl::capture_tap(std::uint32_t idx, std::uint32_t F, runtime::prefi
     // image).
     if (prefix_->capture(idx, std::move(c), std::span<const pc::NodeRef>(p.path).first(k), device_.stream)) {
         if (supersedes && !lane.options.background) { p.resume.reset(); } // the idle pass's latest snapshot keeps the source
+        // The lane's next call waits for its last snapshot (order_after_cache); one taken before it in the same call is waited for
+        // here: a copy that went another way than the last one's could end after it.
+        if (p.capture != 0) {
+            for (const cudaEvent_t event : prefix_->capture_events(p.capture)) { CUDA_CHECK(cudaStreamWaitEvent(device_.stream, event, 0)); }
+        }
         p.capture = id;
         p.captures.push_back(id);
         // An endpoint ends the lane's request: its own partial page goes back to the pool once it has been copied.
