@@ -9,9 +9,10 @@ import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
 import { ApiFailure, api, errorMessage } from "./api";
-import type { Chat, ChatMessage, ChatOptions, ChatStats, ChatSummary, InstanceInfo, Library, Settings } from "./api-types";
+import type { Chat, ChatMessage, ChatOptions, ChatStats, ChatSummary, InstanceInfo, InstanceState, Library, Settings } from "./api-types";
 import { composerDrafts, imageReads } from "./composer-drafts";
 import { getLive } from "./events";
+import { STATE_LABELS } from "./format";
 import { allConfigs, findConfig, presentConfigId } from "./library";
 import { readStorage, writeStorage } from "./utils";
 
@@ -512,6 +513,40 @@ export interface ImageSupport {
 export function pinnedConfig(configId: string | null, instance: InstanceInfo | null): string | null {
   const answers = instance !== null && instance.pinned && (instance.state === "ready" || instance.state === "starting");
   return answers && instance.model_key !== null ? instance.model_key : configId;
+}
+
+/** Whether the chat's model is loaded (ready or loading), as the chat page's status line says it. */
+export function chatModelStatus(
+  library: Library | null | undefined,
+  chosen: string | null,
+  instance: InstanceInfo | null,
+): { state: InstanceState; label: string; hint: string } {
+  const configId = chosen === null ? null : presentConfigId(library, chosen);
+  const loaded = instance && instance.state !== "idle" ? instance : null;
+  if (configId !== null && loaded && loaded.model_key !== configId && pinnedConfig(configId, instance) !== configId) {
+    return {
+      state: loaded.state,
+      label: `Pinned: ${loaded.alias ?? "the loaded model"} answers`,
+      hint: "Every request goes to the loaded model while it is pinned (Settings, Model routing), this chat's too",
+    };
+  }
+  if (configId === null) {
+    if (!loaded) {
+      return { state: "idle", label: "Nothing loaded", hint: "The launcher loads its default model with the first message, if one is set" };
+    }
+    return {
+      state: loaded.state,
+      label: STATE_LABELS[loaded.state],
+      hint: `${loaded.alias ?? "The model"}: ${loaded.phase || STATE_LABELS[loaded.state]}`,
+    };
+  }
+  if (loaded && loaded.model_key === configId) {
+    return { state: loaded.state, label: STATE_LABELS[loaded.state], hint: loaded.phase || "Loaded" };
+  }
+  if (instance?.pending_model === configId) {
+    return { state: "starting", label: "Switching", hint: "Loads once the current model's requests finish" };
+  }
+  return { state: "idle", label: "Not loaded", hint: "The launcher loads it with the first message (the reply waits for the load)" };
 }
 
 /** Whether the chat's model takes images: its configuration was started with --vision. A chat that names no model
@@ -1243,7 +1278,7 @@ function startReply(
   const instance = getLive().instance;
   const loaded = instance && (instance.state === "ready" || instance.state === "starting") ? instance.model_key : null;
   const answering = pinnedConfig(chat.model, instance) ?? loaded ?? qc.getQueryData<Settings>(["settings"])?.default_model ?? null;
-  const found = answering === null ? null : findConfig(library, answering);
+  const found = answering === null ? null : findConfig(library, presentConfigId(library, answering));
   const alwaysThinks = found?.model.model_type === "mistral_large5";
   const keepsThinking = found?.config.args.includes("--preserve-thinking") ?? false;
   putEntry({

@@ -440,7 +440,7 @@ bool continuation_belongs(const std::filesystem::path& path, std::size_t index, 
 } // namespace
 
 void place_expert_banks(ScannedModel& model, std::optional<std::uint64_t> vram_total) {
-    constexpr std::uint64_t kResidentMarginBytes = 7ULL << 30;
+    constexpr std::uint64_t kResidentMarginBytes = 1ULL << 30; // qwen4_instance.cpp kResidentExpertMarginBytes
     if (model.family != "qwen4-35b-a3b" || model.offloaded_experts || !vram_total) { return; }
     if (model.bytes + kResidentMarginBytes > *vram_total) { model.offloaded_experts = true; }
 }

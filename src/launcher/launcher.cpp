@@ -730,7 +730,16 @@ void Launcher::follow_new_artifact_ids(const LibraryScan& scan) {
         seen.push_back(std::move(one));
     }
     // The configurations as they were: their prefix caches are of weights that are gone.
-    for (const auto& [old_key, new_key, settings_moved] : store_.follow_artifacts(seen)) {
+    for (const auto& [old_key, new_key, settings_moved, ambiguous] : store_.follow_artifacts(seen)) {
+        if (ambiguous) {
+            const auto model = std::find_if(scan.models.begin(), scan.models.end(),
+                                            [&](const ScannedModel& one) { return one.key == new_key; });
+            const std::optional<std::string> was = store_.artifact_path(old_key);
+            event("warn", "settings", model->name + " is now also at " + was.value_or("another path") +
+                                          ", where another configured model was: neither's settings moved. Remove one of the two "
+                                          "files to move the other's settings to it");
+            continue;
+        }
         (void)remove_prefix_cache(old_key);
         if (!settings_moved) { continue; }
         for (const auto& [id, config] : store_.named_configs(new_key)) {

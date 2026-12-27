@@ -482,7 +482,19 @@ std::vector<Store::ArtifactMove> Store::follow_artifacts(const std::vector<Artif
         });
         if (now != scanned.end()) { moved.push_back({old_key, now->key, named.contains(old_key)}); }
     }
-    for (const auto& [old_key, new_key, settings] : moved) {
+    // Two configured models where one now is: merging their settings would drop one of each pair that collides, so
+    // neither moves and each keeps its own. Said once a run; with one of the files gone, the other's settings move.
+    std::map<std::string, int> claims;
+    for (const ArtifactMove& move : moved) {
+        if (move.settings) { ++claims[move.to]; }
+    }
+    std::vector<ArtifactMove> ambiguous;
+    std::erase_if(moved, [&](const ArtifactMove& move) {
+        if (!move.settings || claims.at(move.to) < 2) { return false; }
+        if (ambiguous_.insert(move.from).second) { ambiguous.push_back({move.from, move.to, false, true}); }
+        return true;
+    });
+    for (const auto& [old_key, new_key, settings, unused] : moved) {
         for (auto& [former, current] : former_) {
             if (current == old_key) { current = new_key; }
         }
@@ -500,11 +512,13 @@ std::vector<Store::ArtifactMove> Store::follow_artifacts(const std::vector<Artif
         named.erase(old_key);
         named.insert(new_key);
     }
-    // Where everything found is, and where what the settings name was last.
-    std::map<std::string, std::pair<std::string, std::string>> artifacts;
-    for (const std::string& key : named) {
-        if (const auto was = artifacts_.find(key); was != artifacts_.end()) { artifacts.insert(*was); }
-    }
+    // Where everything found is, and where what is gone was last: a drive not there yet, or a file between its removal
+    // and its replacement, is followed when it is back, also by a chat that nothing else names. What another model has
+    // taken the place of is forgotten, unless the settings name it.
+    std::set<std::string> taken;
+    for (const ArtifactSeen& model : scanned) { taken.insert(model.paths.begin(), model.paths.end()); }
+    std::map<std::string, std::pair<std::string, std::string>> artifacts = artifacts_;
+    std::erase_if(artifacts, [&](const auto& entry) { return !named.contains(entry.first) && taken.contains(entry.second.first); });
     for (const ArtifactSeen& model : scanned) {
         if (!model.paths.empty()) { artifacts.insert_or_assign(model.key, std::pair(model.paths.front(), model.family)); }
     }
@@ -514,6 +528,7 @@ std::vector<Store::ArtifactMove> Store::follow_artifacts(const std::vector<Artif
         artifacts_ = std::move(artifacts);
         save(lock);
     }
+    moved.insert(moved.end(), ambiguous.begin(), ambiguous.end());
     return moved;
 }
 
@@ -541,11 +556,15 @@ bool Store::forget_model(const std::string& artifact_key) {
     std::unique_lock lock(mutex_);
     const auto names = [&](const std::optional<std::string>& id) { return id && artifact_key_of(*id) == artifact_key; };
     const bool is_default = names(settings_.default_model), is_last = names(last_model_);
-    if (!is_default && !is_last) { return false; }
     if (is_default) { settings_.default_model.reset(); }
     if (is_last) { last_model_.reset(); }
-    save(lock);
-    return true;
+    // Deleted, not merely away: a later model at its path is not its update. A route's target keeps its place, by which
+    // the router knows it was deleted and skips it.
+    const bool routed = std::any_of(settings_.model_routes.begin(), settings_.model_routes.end(),
+                                    [&](const ModelRoute& route) { return names(route.target); });
+    const bool dropped = !routed && artifacts_.erase(artifact_key) != 0;
+    if (is_default || is_last || dropped) { save(lock); }
+    return is_default || is_last;
 }
 
 bool Store::add_api_key(const ApiKey& key) {

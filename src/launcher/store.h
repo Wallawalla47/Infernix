@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -135,10 +136,12 @@ public:
     // name is in no folder any more and a model of its family, with no settings of its own, is where it was, the
     // configurations, the default and last model and the routes move to the new id. Returns every model that got a new
     // id at its path, also one that no setting names (`settings` false): what the launcher keeps for the old id, such as a
-    // saved prefix cache, is of weights that are gone.
+    // saved prefix cache, is of weights that are gone. Where two named models would move to one id, neither does: each is
+    // returned once, `ambiguous`, with nothing changed for it.
     struct ArtifactMove {
         std::string from, to;
-        bool settings = false;
+        bool settings  = false;
+        bool ambiguous = false;
         bool operator==(const ArtifactMove&) const = default;
     };
     std::vector<ArtifactMove> follow_artifacts(const std::vector<ArtifactSeen>& scanned);
@@ -149,7 +152,8 @@ public:
     [[nodiscard]] std::optional<std::string> current_id(const std::string& config_id) const;
     // Where the artifact was last seen; nullopt when no scan has.
     [[nodiscard]] std::optional<std::string> artifact_path(const std::string& artifact_key) const;
-    // Its files were deleted: it is no longer the default or the last model. True when it was one of them.
+    // Its files were deleted: it is no longer the default or the last model, and no model that comes to its path follows
+    // it. True when it was the default or the last model.
     bool forget_model(const std::string& artifact_key);
 
     // Named API keys (the secrets themselves are never stored).
@@ -191,6 +195,7 @@ private:
     std::optional<std::string> last_model_;
     std::map<std::string, std::pair<std::string, std::string>> artifacts_; // key -> where it was last seen, family
     std::map<std::string, std::string> former_; // former_ids()
+    std::set<std::string> ambiguous_;           // follow_artifacts: the conflicts already returned
     Json downloads_ = Json::array();
     mutable std::optional<std::string> save_failure_;
     mutable std::uint64_t generation_ = 0;         // snapshots taken (mutex_)
