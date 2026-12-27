@@ -2,6 +2,7 @@
 // overwritten. Whatever the order in which prompts prepare and read their images, each call must read its own rows, and an
 // image must be encoded once.
 #include "core/device.h"
+#include "core/page_lock_limit.h"
 #include "models/encoded_runs.h"
 #include "ops/op_tester.h"
 
@@ -14,6 +15,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -219,6 +221,10 @@ int main() {
     try {
         if (infernix::test::cuda_unavailable()) { return 77; }
         run();
+        // Nor does it matter where the rows wait: nothing more may be page-locked here (IC-D342).
+        infernix::testing::set_page_lock_view([] { return std::pair<std::uint64_t, std::uint64_t>{12ULL << 30, 11ULL << 30}; });
+        run();
+        infernix::testing::set_page_lock_view({});
         std::puts("encoded runs: ok");
         return 0;
     } catch (const std::exception& error) {

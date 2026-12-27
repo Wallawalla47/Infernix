@@ -1,6 +1,5 @@
 #include "models/qwen3_5/execution/vision_overlay.h"
 
-#include "core/page_lock_limit.h"
 #include "core/device.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/execution/vision.h"
@@ -24,7 +23,7 @@ using OverlayClock = std::chrono::steady_clock;
 
 } // namespace
 
-std::vector<PinnedVisionResult>
+std::vector<std::optional<HostRows>>
 encode_items_overlay(DeviceContext& device, const Parameters& parameters,
                      const qwen3_5::PreparedPromptData& prompt, const detail::VisionPrefillPlan& plan,
                      std::size_t first_item, VisionOverlayWindowStats* stats, VisionWindowSource* window,
@@ -83,8 +82,8 @@ encode_items_overlay(DeviceContext& device, const Parameters& parameters,
     std::byte* lease = staging + vision_staging_align(assets.layout.staging_bytes);
 
     // Declared before the guard, so on a failure it is destroyed after the guard's device synchronize: an item's
-    // queued copy into its pinned buffer has landed before the buffer is freed.
-    std::vector<PinnedVisionResult> results;
+    // queued copy into its host rows has landed before they are freed.
+    std::vector<std::optional<HostRows>> results;
 
     struct RestoreGuard {
         EvictableWeightPool* pool;
@@ -120,7 +119,7 @@ encode_items_overlay(DeviceContext& device, const Parameters& parameters,
         const VisionContext context(device, config, window_view);
         results.reserve(prepared_end);
         for (std::size_t skipped = 0; skipped < first_item; ++skipped) {
-            results.push_back(PinnedVisionResult{});  // prefix-reused: never consumed
+            results.emplace_back();  // prefix-reused: never consumed
         }
         for (std::size_t index = first_control; index < plan.control->items.size(); ++index) {
             const qwen3_5::VisionItemControl& control = plan.control->items[index];
@@ -147,8 +146,8 @@ encode_items_overlay(DeviceContext& device, const Parameters& parameters,
                            window_plan, &stream);
 
             const std::size_t embedding_bytes = output.bytes();
-            results.push_back(vision_result(embedding_bytes));
-            CUDA_CHECK(cudaMemcpyAsync(results.back().data(), output.data, embedding_bytes,
+            results.emplace_back(std::in_place, embedding_bytes);
+            CUDA_CHECK(cudaMemcpyAsync(results.back()->data(), output.data, embedding_bytes,
                                        cudaMemcpyDeviceToHost, device.stream));
         }
         stream.finish(device.stream);
@@ -169,18 +168,6 @@ encode_items_overlay(DeviceContext& device, const Parameters& parameters,
     return results;
 }
 
-PinnedVisionResult vision_result(std::size_t bytes) {
-    PinnedVisionResult result{.bytes = bytes};
-    try {
-        // Asked for by itself: a buffer below kPageLockCheckedBytes is otherwise locked unchecked, and a request may hold many.
-        const PageLockHold room = reserve_page_lock(std::max<std::uint64_t>(bytes, kPageLockCheckedBytes), "page-locking a picture's embeddings");
-        result.buffer           = std::make_unique<PinnedHostBuffer>(bytes);
-    } catch (const PageLockRefused&) {
-        result.pageable = std::make_unique_for_overwrite<std::byte[]>(bytes);
-    }
-    return result;
-}
-
 void encode_overlay_suffix(DeviceContext& device, const Parameters& parameters,
                            const qwen3_5::PreparedPromptData& prompt,
                            const detail::VisionPrefillPlan& plan, std::uint32_t reused,
@@ -193,7 +180,7 @@ void encode_overlay_suffix(DeviceContext& device, const Parameters& parameters,
         }
     }
     VisionOverlayWindowStats stats;
-    std::vector<PinnedVisionResult> results;
+    std::vector<std::optional<HostRows>> results;
     if (first_needed < item_end) {
         results = encode_items_overlay(device, parameters, prompt, plan, first_needed, &stats);
     } else {

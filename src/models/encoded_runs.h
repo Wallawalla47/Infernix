@@ -15,8 +15,8 @@
 // A tower gives: begin(slice, stream), which uploads the slice's run; advance(whole, stream), which enqueues the run's next
 // step, or all the rest of it, and says whether the run is whole; rows(), its output rows on the device; row_bytes().
 
-#include "core/arena.h"
 #include "core/device.h"
+#include "models/host_rows.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -104,7 +104,7 @@ private:
     };
     struct ParkedRun {
         Run run;
-        PinnedHostBuffer rows; // from run.next on
+        HostRows rows; // from run.next on
     };
 
     // A prompt computed again from further back may want rows the held run came back without.
@@ -146,7 +146,7 @@ private:
         if (run.prompt.expired() || run.next >= run.rows) { return; }
         const std::size_t bytes = (run.rows - run.next) * tower.row_bytes();
         const bool fits         = spare_ && spare_->size() >= bytes;
-        const ParkedRun& to     = parked_.emplace_back(ParkedRun{run, fits ? std::move(*spare_) : PinnedHostBuffer(bytes)});
+        const ParkedRun& to     = parked_.emplace_back(ParkedRun{run, fits ? std::move(*spare_) : HostRows(bytes)});
         if (fits) { spare_.reset(); }
         CUDA_CHECK(cudaMemcpyAsync(to.rows.data(), tower.rows() + run.next * tower.row_bytes(), bytes, cudaMemcpyDeviceToHost, stream));
     }
@@ -174,7 +174,7 @@ private:
     Run held_;                // the run the tower's rows are, once its last step is enqueued
     std::optional<Run> open_; // the run whose steps are not all enqueued: the tower's buffers are its
     std::vector<ParkedRun> parked_;
-    std::optional<PinnedHostBuffer> spare_;
+    std::optional<HostRows> spare_;
 };
 
 } // namespace infernix::models

@@ -1,5 +1,6 @@
 // Exercise the checkpoint tower by itself, with the same payload
 // alternately streamed and resident. Optional raw tensors for R1.
+#include "core/page_lock_limit.h"
 #include "models/mistral5/execution/vision.h"
 #include "infernix/ops/vision_rope.h"
 #include "real_matrix.h"
@@ -88,7 +89,9 @@ void run(const char* file, const char* trace, bool chart) {
             auto values = t::from_device<Word>(y.data, y.numel());
             check(!result.verify_guards("vision output") && !scratch.verify_guards("vision workspace") &&
                   arena.used() == 0 && arena.peak_used() <= bytes, "vision arena bounds");
-            // The same bits in steps, the workspace overwritten between them.
+            // The same bits in steps, the workspace overwritten between them. Of every second image the rows wait in ordinary
+            // memory, as where nothing more may be page-locked (IC-D342).
+            if (i % 2 != 0) { infernix::testing::set_page_lock_view([] { return std::pair<std::uint64_t, std::uint64_t>{12ULL << 30, 11ULL << 30}; }); }
             m::VisionProgress progress;
             int steps = 1;
             CUDA_CHECK(cudaMemsetAsync(y.data, 0xff, y.bytes(), device.stream));
@@ -97,6 +100,8 @@ void run(const char* file, const char* trace, bool chart) {
                 ++steps;
             }
             device.synchronize();
+            infernix::testing::set_page_lock_view({});
+            check(!progress.rows || progress.rows->page_locked() == (i % 2 == 0), "the rows waited in the other kind of memory");
             check(t::from_device<Word>(y.data, y.numel()) == values && arena.used() == 0 && arena.peak_used() <= bytes,
                   "an image encoded in steps has other features");
             check(steps > 1 || n < 1000, "a large image took one step");

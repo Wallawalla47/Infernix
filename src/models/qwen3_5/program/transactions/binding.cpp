@@ -30,7 +30,7 @@ void ProgramImpl::preencode_overlay_vision(execution::VisionPrefillSession& sess
         }
     }
     execution::VisionOverlayWindowStats window_stats;
-    std::vector<execution::PinnedVisionResult> preencoded;
+    std::vector<std::optional<HostRows>> preencoded;
     if (first_needed < item_end) {
         testing::count_binding_vision_encode();
         // With offloaded experts the window runs in lent expert frames.

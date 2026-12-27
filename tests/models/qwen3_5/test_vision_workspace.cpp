@@ -1,4 +1,5 @@
 #include "core/device.h"
+#include "core/page_lock_limit.h"
 #include "models/load_options.h"
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/execution/parameters.h"
@@ -260,6 +261,10 @@ int main() {
             }
             test_handoff_lifetime(device, parameters);
             test_steps(device, parameters);
+            // The rows wait in ordinary memory where nothing more may be page-locked (IC-D342).
+            infernix::testing::set_page_lock_view([] { return std::pair<std::uint64_t, std::uint64_t>{12ULL << 30, 11ULL << 30}; });
+            test_steps(device, parameters);
+            infernix::testing::set_page_lock_view({});
         }
         std::cout << "Vision workspace remains bounded for long text context\n";
         std::cout << "Vision handoff survives request rotation and replay\n";

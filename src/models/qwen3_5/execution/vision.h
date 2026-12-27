@@ -27,7 +27,6 @@ using detail::VisionUseSpan;
 using detail::VisionHandoffState;
 
 class VisionWeightStream;
-struct PinnedVisionResult;
 struct VisionOverlayWindowStats;
 
 struct VisionItemView {
@@ -39,7 +38,7 @@ struct VisionItemView {
 // layers and their positions wait in host memory.
 struct VisionProgress {
     std::size_t layers = 0;
-    std::optional<PinnedHostBuffer> rows;
+    std::optional<HostRows> rows;
 };
 
 class VisionContext {
@@ -125,7 +124,7 @@ public:
     }
     // Install embeddings produced by an overlay window: prepare_chunk then uploads them
     // instead of encoding, and the media payload becomes releasable immediately.
-    void set_preencoded(std::vector<PinnedVisionResult> results,
+    void set_preencoded(std::vector<std::optional<HostRows>> results,
                         const VisionOverlayWindowStats& stats);
     [[nodiscard]] const std::optional<VisionOverlayWindowStats>& overlay_stats() const noexcept {
         return overlay_stats_;
@@ -160,7 +159,7 @@ private:
     std::optional<std::uint32_t> encoding_; // the item in steps, by its prepared index
     VisionProgress progress_;
     std::vector<CudaEventTimer> timers_;
-    std::vector<PinnedVisionResult> preencoded_;
+    std::vector<std::optional<HostRows>> preencoded_;
     std::optional<VisionOverlayWindowStats> overlay_stats_;
 };
 

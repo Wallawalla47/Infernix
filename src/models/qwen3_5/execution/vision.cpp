@@ -548,19 +548,18 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
             if (active->prepared_item_index >= preencoded_.size()) {
                 throw std::logic_error("Vision item has no preencoded overlay embeddings");
             }
-            const PinnedVisionResult& ready = preencoded_[active->prepared_item_index];
-            const std::size_t output_bytes  = output.bytes();
-            if (ready.data() == nullptr || ready.bytes != output_bytes) {
+            const std::optional<HostRows>& ready = preencoded_[active->prepared_item_index];
+            if (!ready || ready->size() != output.bytes()) {
                 throw std::logic_error("preencoded vision embeddings do not match the item");
             }
             handoff_.owner_ = nullptr;
             ++handoff_.generation_;
             // Pinned and read by the SMs, so another request's image never waits on the copy engine
             // behind expert transfers (W7).
-            if (ready.buffer != nullptr) {
-                upload_pinned(output.data, ready.buffer->data(), ready.bytes, device_.stream);
+            if (ready->page_locked()) {
+                upload_pinned(output.data, ready->data(), ready->size(), device_.stream);
             } else {
-                CUDA_CHECK(cudaMemcpyAsync(output.data, ready.pageable.get(), ready.bytes, cudaMemcpyHostToDevice, device_.stream));
+                CUDA_CHECK(cudaMemcpyAsync(output.data, ready->data(), ready->size(), cudaMemcpyHostToDevice, device_.stream));
             }
             take_handoff(*active, output.bytes());
         }
@@ -575,7 +574,7 @@ void VisionPrefillSession::retire_handoff() noexcept {
     active_handoff_bytes_ = 0;
 }
 
-void VisionPrefillSession::set_preencoded(std::vector<PinnedVisionResult> results,
+void VisionPrefillSession::set_preencoded(std::vector<std::optional<HostRows>> results,
                                           const VisionOverlayWindowStats& stats) {
     const std::size_t expected = plan_.control->prepared_item_begin + plan_.control->items.size();
     if (results.size() != expected) {

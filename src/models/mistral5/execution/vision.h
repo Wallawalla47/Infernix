@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "models/host_rows.h"
 #include "models/mistral5/frontend/image.h"
 #include "models/mistral5/load/vision.h"
 
@@ -33,7 +34,7 @@ void vision_forward(const VisionTower& tower, const Tensor& rope, const Processe
 // the workspace is free for other work until the next step.
 struct VisionProgress {
     int blocks = 0;
-    std::optional<PinnedHostBuffer> rows;
+    std::optional<HostRows> rows;
 };
 // As vision_forward, but at most `blocks` more blocks from where `progress` stands. True with the last block: `out` is
 // written. Host memory and `progress` belong to the call until the compute stream completes.

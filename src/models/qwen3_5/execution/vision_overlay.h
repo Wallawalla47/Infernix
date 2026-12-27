@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "models/host_rows.h"
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -12,24 +13,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <optional>
 #include <vector>
 
 namespace infernix::models::qwen3_5::execution {
-
-// One vision item's merged embeddings, parked in pinned host memory by an overlay window and
-// re-uploaded into the request transient when prefill consumes the item.
-struct PinnedVisionResult {
-    std::unique_ptr<PinnedHostBuffer> buffer = nullptr;  // null for prefix-reused items, and where `pageable` holds the rows
-    // The rows where Windows lets the process page-lock no more: the Host tier takes nearly all of that room, and a request of a few
-    // large photos stopped the Engine (IC-D218). Copied through the driver's staging, a little slower.
-    std::unique_ptr<std::byte[]> pageable    = nullptr;
-    std::size_t bytes                        = 0;
-
-    [[nodiscard]] void* data() const noexcept { return buffer != nullptr ? buffer->data() : pageable.get(); }
-};
-// Room for one item's rows, page-locked where the process may still lock it.
-[[nodiscard]] PinnedVisionResult vision_result(std::size_t bytes);
 
 struct VisionOverlayWindowStats {
     double window_seconds  = 0.0;
@@ -54,11 +41,11 @@ public:
 
 // Encode the vision items a request will consume inside a single overlay window: evict the
 // staging extent from the weight pool tail (or borrow it from `window`, with offloaded experts),
-// stream the vision tower through it, land each item's merged embeddings in pinned host memory,
+// stream the vision tower through it, land each item's merged embeddings in host memory,
 // and restore the evicted text weights (give the memory back) before returning. `first_item` is
-// an absolute prepared-item index; the returned vector covers every prepared item (null entries
+// an absolute prepared-item index; the returned vector covers every prepared item (empty entries
 // for prefix-reused items).
-[[nodiscard]] std::vector<PinnedVisionResult>
+[[nodiscard]] std::vector<std::optional<HostRows>>
 encode_items_overlay(DeviceContext& device, const Parameters& parameters,
                      const qwen3_5::PreparedPromptData& prompt, const detail::VisionPrefillPlan& plan,
                      std::size_t first_item, VisionOverlayWindowStats* stats,
