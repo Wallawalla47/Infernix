@@ -819,15 +819,24 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
 
 int GenerationService::count_prompt_tokens(const GenerationRequest& request,
                                            std::function<bool()> is_cancelled) const {
+    return count_impl(request, std::move(is_cancelled), true);
+}
+
+int GenerationService::probe_prompt_tokens(const GenerationRequest& request) const {
+    return count_impl(request, {}, false);
+}
+
+int GenerationService::count_impl(const GenerationRequest& request, std::function<bool()> is_cancelled,
+                                  bool keep_awake) const {
     if (!options_.enable_vision && request.media_item_count() != 0) {
         if (std::optional<GenerationRequest> noted = omit_tool_result_media(request)) {
-            return count_prompt_tokens(*noted, std::move(is_cancelled));
+            return count_impl(*noted, std::move(is_cancelled), keep_awake);
         }
     }
     // The prompt Messages would run: the guard's note counts (tool_loop_guard.h).
     if (options_.tool_loop_guard && request.token_constraint.empty()) {
         if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request, options_.sampling_overrides.presence_penalty, engine_->sampling_defaults())) {
-            return count_prompt_tokens(guarded->request, std::move(is_cancelled));
+            return count_impl(guarded->request, std::move(is_cancelled), keep_awake);
         }
     }
     const bool request_has_media = request.media_item_count() != 0;
@@ -837,6 +846,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     }
     const std::shared_ptr<RequestLifetime> lifetime = acquire_lifetime(
         count_capacity_, DeadlinePolicy::ClientPendingTimeout, "token count queue is full");
+    if (keep_awake && keep_awake_) { lifetime->awake = keep_awake_->hold(); }
     const Clock::time_point deadline        = lifetime->deadline;
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
     try {

@@ -127,6 +127,7 @@ void test_stop(infernix::DeviceContext& device) {
         } catch (const infernix::EngineStopping&) {}
     }
     require(at_once, "a waiting caller outlived the stop");
+    require(!f.core.has_failed(), "an orderly stop was reported as a failure");
     require(refused, "a waiting caller was scored after the stop");
     require(accepted.get() == 0.0F, "the accepted window did not complete");
 }
@@ -144,7 +145,9 @@ void test_failure(infernix::DeviceContext& device, bool recovers) {
         return 0;
     };
     require(fails(0) == 0 && fails(1) == 1 && f.program.recoveries == 0, "a refused request had the Program recovered");
+    require(!f.core.has_failed(), "a refused request failed the core");
     require(fails(2) == 1, "the failed score's own error did not reach its caller");
+    require(f.core.has_failed() == !recovers, "only an unrecovered score fails the core"); // what the server's watch reads
     const int after = fails(3);
     require(f.program.recoveries == 1, "a failed score did not have the Program recovered once");
     require(f.program.error.empty(), f.program.error);

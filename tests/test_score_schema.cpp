@@ -149,6 +149,27 @@ void test_refusals() {
     check(api_code(with_tools) == "tools_need_template" || api_code(with_tools) == "messages_need_template",
           "tools without the template are refused");
 
+    // IC-D424: a history whose second result alone would be scored as the first call's.
+    const auto call = [](const char* id) {
+        return Json{{"id", id}, {"type", "function"}, {"function", Json{{"name", "f"}, {"arguments", "{}"}}}};
+    };
+    Json history        = templated();
+    history["messages"] = Json::array(
+        {Json{{"role", "user"}, {"content", "go"}},
+         Json{{"role", "assistant"}, {"content", nullptr}, {"tool_calls", Json::array({call(""), call("b")})}},
+         Json{{"role", "tool"}, {"tool_call_id", "b"}, {"content", "y"}}});
+    check(api_code(history) == "invalid_tool_history", "a history with an unanswered first call was scored");
+    for (const char* id : {"c", ""}) {
+        history["messages"][1]["tool_calls"] = Json::array({call(id), call(id)});
+        history["messages"][2]               = Json{{"role", "tool"}, {"tool_call_id", id}, {"content", "x"}};
+        check(api_code(history) == "invalid_tool_history", "one result of two calls with one id was scored");
+        history["messages"].push_back(Json{{"role", "tool"}, {"tool_call_id", id}, {"content", "y"}});
+        const auto turns = parse_score_request(history).chat.messages;
+        check(turns.size() == 4 && turns[2].content.at(0).text == "x" && turns[3].content.at(0).text == "y",
+              "results in the order of calls that share an id were not scored as sent");
+        history["messages"].erase(history["messages"].size() - 1);
+    }
+
     body          = raw();
     body["top_k"] = infernix::kMaximumScoreTopTokens + 1;
     check(api_code(body) == "top_k_out_of_range", "an over-large top_k is refused, not truncated");

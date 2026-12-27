@@ -25,7 +25,7 @@ An Engine's purpose is fixed at startup. CausalScoring is used for offline text 
 `CausalScoreCore` calls the Program serially, each window uses temporary State and Main KV, and it does
 not enter the Generation Scheduler or the context cache. A score that fails inside the Program (not one it refuses) has it
 recovered before the next one starts (`recover_after_failure`, as a failed unit of generation does), and a Program that
-cannot be recovered scores nothing more.
+cannot be recovered scores nothing more and reports the Engine failed (`Engine::has_failed`), which ends a server.
 Scoring-only staging is allocated only when CausalScoring starts.
 
 ### 1.1 Architecture, instance and weights

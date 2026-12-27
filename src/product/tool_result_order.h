@@ -19,10 +19,13 @@ namespace infernix::product {
 // Engine's ChatMessage, or the serving layer's ChatTurn): the CLI history and the Chat endpoint
 // share this one implementation.
 //
-// The results after a turn of two or more calls (unique ids) must be a prefix of the calls, each once,
-// as on the Responses endpoint: a run that answers a later call without the earlier ones, repeats an id
-// or names another call would read as the answers of the earlier calls, so it is refused. The returned
-// text is the refusal reason (empty when the history is accepted); the caller reports it in its own way.
+// The results after a turn of two or more calls must be a prefix of the calls, each once, as on the
+// Responses endpoint: a run that answers a later call without the earlier ones, repeats an id or names
+// another call would read as the answers of the earlier calls, so it is refused. Where two calls share
+// an id (the empty one included), only position says which result answers which: one result per call,
+// each with its call's id, is taken as sent, and anything else is refused. A single call needs no id to
+// be matched. The returned text is the refusal reason (empty when the history is accepted); the caller
+// reports it in its own way.
 template <class Turn> [[nodiscard]] std::string order_tool_results(std::vector<Turn>& messages) {
     for (std::size_t index = 0; index < messages.size(); ++index) {
         const auto& calls = messages[index].tool_calls;
@@ -33,12 +36,20 @@ template <class Turn> [[nodiscard]] std::string order_tool_results(std::vector<T
         if (end == first) { continue; }
         std::unordered_map<std::string_view, std::size_t> position;
         position.reserve(calls.size());
-        bool unique = true;
-        for (std::size_t call = 0; call < calls.size() && unique; ++call) {
-            unique = !calls[call].id.empty() && position.emplace(calls[call].id, call).second;
+        const std::string* shared = nullptr;
+        for (std::size_t call = 0; call < calls.size(); ++call) {
+            if (!position.emplace(calls[call].id, call).second) { shared = &calls[call].id; }
         }
-        if (!unique) { continue; }
         const std::size_t count = end - first;
+        if (shared != nullptr) {
+            bool by_position = count == calls.size();
+            for (std::size_t call = 0; by_position && call < count; ++call) {
+                by_position = messages[first + call].tool_call_id == calls[call].id;
+            }
+            if (by_position) { continue; }
+            return "tool results cannot be matched: two calls of the preceding assistant message have the "
+                   "same id \"" + *shared + "\"; give each call its own id";
+        }
         std::vector<std::size_t> slot(count);
         std::vector<bool> taken(calls.size(), false);
         bool ordered = true;
@@ -56,7 +67,8 @@ template <class Turn> [[nodiscard]] std::string order_tool_results(std::vector<T
         for (std::size_t call = 0; call < count; ++call) {
             if (!taken[call]) {
                 return "the tool results must answer the preceding assistant message's calls from the first, "
-                       "but the result of call \"" + calls[call].id + "\" is missing";
+                       "but the result of call " + std::to_string(call + 1) + " (id \"" + calls[call].id +
+                       "\") is missing";
             }
         }
         if (ordered) { continue; }

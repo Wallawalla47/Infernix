@@ -610,7 +610,9 @@ The endpoint supports:
   function-call history (the run of tool results after an assistant turn of several calls must be a
   prefix of those calls, each once, and is rendered in call order, as on the Responses and Messages
   endpoints; a run that skips an earlier call, repeats an id or names another call is refused with
-  `invalid_tool_history`, because the template renders results without their ids);
+  `invalid_tool_history`, because the template renders results without their ids. Where two of the
+  calls share an id, the empty one included, the results are taken by position: one for each call, in
+  the calls' order and with its id, else the run is refused. A single call needs no id);
 - the top-level `reasoning_effort` field, where the `default` and `auto` aliases resolve to the
   server-configured level;
 - `enable_thinking` and `preserve_thinking`, either at top level or in
@@ -944,8 +946,9 @@ Muse Glimmer addresses a message to a tool and frames the call in tags, `<atem:i
 `<atem:parameter name="KEY">` a value, inside `<atem:function_calls>`. The parameter's schema says whether bare text is a string: its types
 are read as for the Qwen models, unions, references and the variants of a root union included. Where it admits none, a value that is JSON
 is published as the model wrote it, so a number keeps its digits; so is one that is none of the strings an `enum` or `const` lists beside
-another type. Beside strings that a length limits, text that is too short or too long for them and is a value of another type the
-parameter admits is that value. A `pattern` is not tried: beside strings one limits, that holds for all such text of a `strict` tool.
+another type. Beside strings that a length limits, text that is too short or too long for them, or falls between the lengths that two
+branches of a union allow, and is a value of another type the parameter admits is that value; an integer may be written `1.0` or `1e3`
+and pass 64 bits. A `pattern` is not tried: beside strings one limits, that holds for all such text of a `strict` tool.
 A number past the range of a double is text. Give a `strict` tool `additionalProperties:false`: where it allows further
 parameters, an optional one that the call has passed over can still come among them with any value, and the text of a further one is read
 as JSON where it is JSON, whatever type the schema gives it. The model often ends a call right after its last parameter, without the
@@ -967,7 +970,8 @@ output limit or the context window cut keeps its whole values and what there is 
 left out); both report `truncated_tail`. A message the model itself ended inside
 a call may lack input, so it stays text with `truncated_tail`, as does a cut one that reads two ways. With `--end-in-thinking allow`,
 calls that make up the end of a reasoning the model ends its turn in are called too, if the turn published nothing else; one after
-a call that cannot be read is taken for part of its value and is not, nor is a call whose value holds another. A call the model writes into its answer, without addressing the
+a call that cannot be read is taken for part of its value and is not, nor is a call whose value holds another, nor any in a reasoning that
+goes on for more than 1 MiB from its first `<atem:function_calls>`. A call the model writes into its answer, without addressing the
 tool, stays text.
 
 Under the [tool constraints](#tool-constraints), which are on by default, a message holds one invocation that names each parameter at most
@@ -2627,6 +2631,10 @@ its prompt and its continuation, after them, while it waits, and at the moment i
 whether it was waiting behind another or reached its turn at that moment. A score that has started
 runs to its end.
 
+A score that fails inside the engine fails its own request, and the server carries on. If the engine
+cannot be recovered after it, nothing more can be scored: the server then stops and `infernix-serve`
+exits with status **2**, as after a failed generation engine (How failures end, above).
+
 Uses: KL divergence between two models or settings over the same prompts (each response carries
 the distribution at every position, not only the target token's probability), and the
 log-likelihood requests of evaluation harnesses such as lm-evaluation-harness.
@@ -3124,7 +3132,7 @@ would make the series cardinality unbounded.
 | Field | Meaning |
 |---|---|
 | `schema` | `infernix.telemetry/1`; additive-only within v1 |
-| `engine` | model id, architecture, weight and KV formats, speculative backend, context and concurrency limits, and `ablation`: `null` without an ablation sidecar, `"always"` when `--ablate` cuts every request, `"dynamic"` under `--dynamic-ablation on` ([Dynamic ablation](ablate.md#dynamic-ablation)). `build` (the executable: build id, size, modification time) and `artifact` (the entry file's name, size and modification time), each `null` if unknown, `prefill_signature`, `fast_paths`, `lossless`, `lora_adapter`, `dynamic_lora_adapter`, `loop_adapter` and `ablate_sidecar` (`null` without one) do not change while the server runs: a client that keeps results compares them to know whether a restarted server still computes the same (`infernix-eval` does) |
+| `engine` | model id, architecture, weight and KV formats, speculative backend, context and concurrency limits, and `ablation`: `null` without an ablation sidecar, `"always"` when `--ablate` cuts every request, `"dynamic"` under `--dynamic-ablation on` ([Dynamic ablation](ablate.md#dynamic-ablation)). `build` (the executable: build id, size, modification time) and `artifact` (the entry file's name, size and modification time), each `null` if unknown, `prefill_signature`, `fast_paths`, `lossless`, `lora_adapter`, `dynamic_lora_adapter`, `loop_adapter` and `ablate_sidecar` (`null` without one), and `serving` do not change while the server runs. `serving` is an object with a `version` (1) and the options that change what a reply holds and that the fields above do not say: the thinking policy and budgets (`--default-thinking-budget`, `--max-thinking-budget`, the answer room), the reasoning-loop and tool-loop guards, tool-call reading, `--restore-reasoning`, `--claude-code-prompt`, the default output limit, the sampling overrides, the files loaded beside the artifact (`files`: chat template, n-gram volume, adapters, ablation sidecar or gate, each with name, size and modification time), the dense-layer and activation precision choices, the logit type and the loop options. An option left at the model's default is `null`; it holds no port, path or counter. A client that keeps results compares them to know whether a restarted server still computes the same (`infernix-eval` does) |
 | `live` | engine phase (`idle`: no held work; `reading`: a request prefilling, materializing or replaying, or work held but not decoding, queued or paused; `generating`: a request decoding), request counts by phase (`preparing`: taken, but its media are still read and its prompt is built, so the Engine does not have it yet), the interval prefill/decode rates, and `active`, the generation requests in flight. A rate is `null` until the throughput reporter has produced one; it then follows every reporting interval, an idle interval giving 0 (idle intervals write no log line), and stays at its last value only when the reporter is disabled (`--log-stats-interval-ms 0`) or cannot sample. `progress_owner` is the Engine request id holding the service turn, the request every unit waits on while it cannot run (`null` when none holds it), and `no_progress_s` how long the Engine has held requests without completing any unit (0 while it progresses; "How failures end" under [Endpoints](#endpoints)) |
 | `totals` | monotonic counters since startup, plus terminal request counts |
 | `requests` | the last 128 settled generation requests (completed, cancelled, failed), oldest first; requests rejected before generation appear only in `totals.rejected`. Each row has `id`, `time`, `label`, `protocol`, `finish`, `duration_s` (a failed row's runs from the server taking the request; `null` when unknown), `prompt_tokens`, `reused` (from the prefix cache), `prefilled_tokens` (the prompt tokens the model computed, the cache's apart: for a request the ablation gate cut, its stock pass's and its cut pass's together; Replay's recomputation apart), `output_tokens`, `decode_tokens` (the output tokens decode produced: those past each generation's first, which its prefill produced; a response that continued after a server-side tool has one generation per round), `ttft_ms`, `prompt_ms`, `decode_ms`, `prefill_tok_s` (`prefilled_tokens` over `prompt_ms`), `decode_tok_s` (`decode_tokens` over `decode_ms`), `pause_max_ms` and `tpot_ms` (the request log's `timings_seconds.output_pause_max` and `per_output_token` in milliseconds, `null` alike), `hit_rate`, the drafters' `drafts_offered`, `drafts_accepted`, `ngram_drafts` and `ngram_accepted`, the VRAM expert cache's `expert_lookups` and `expert_hits`, `ablated` (it ran with the sidecar's cut: every request when `engine.ablation` is `"always"`, those the gate cut when `"dynamic"`; a request cancelled while it ran reports what it ran, as its counts do; false for a failed request and for a cancelled one whose row has no counts) and `ablation_gate` (the gate's decision as the request log's `request_done` records it, or `null`) |

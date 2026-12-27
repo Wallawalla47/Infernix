@@ -286,6 +286,9 @@ public:
                          std::function<bool()> is_cancelled = {}) const = 0;
     [[nodiscard]] virtual int count_prompt_tokens(const GenerationRequest& req,
                                                   std::function<bool()> is_cancelled = {}) const = 0;
+    // The server's own count while it starts (the chat template probes): no client waits for it, so unlike a client's
+    // count it does not keep the PC awake.
+    [[nodiscard]] virtual int probe_prompt_tokens(const GenerationRequest& req) const { return count_prompt_tokens(req); }
 
     // Consumes prepared.generation. A PreparedRequest is single-use.
     virtual GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink,
@@ -385,6 +388,7 @@ public:
                          std::function<bool()> is_cancelled = {}) const override;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const override;
+    [[nodiscard]] int probe_prompt_tokens(const GenerationRequest& req) const override;
 
     void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()> is_cancelled,
                                std::chrono::steady_clock::time_point deadline) const override;
@@ -426,6 +430,8 @@ private:
                  infernix::GenerationObservationOptions observation,
                  std::function<bool()> is_cancelled, CacheParticipation cache_participation,
                  DeadlinePolicy deadline_policy, bool admitted = false) const;
+    // `keep_awake`: a client waits for this count, so it holds the PC awake as a generation does.
+    [[nodiscard]] int count_impl(const GenerationRequest& req, std::function<bool()> is_cancelled, bool keep_awake) const;
     [[nodiscard]] std::shared_ptr<RequestLifetime>
     acquire_request_lifetime(DeadlinePolicy deadline_policy, bool admitted,
                              std::optional<std::chrono::steady_clock::time_point> shared_deadline = std::nullopt) const;

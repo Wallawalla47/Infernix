@@ -2304,6 +2304,7 @@ int main() {
                  {"port = 9000\nport = 9100", "invalid TOML"},
                  {"config = \"other.toml\"", "cannot name another"},
                  {"model = 5", "'model' takes the artifact path as a string"},
+                 {"model = \"m.infernix\\u0000.old\"", "'model' contains a NUL character"},
                  {"[server]\nport = 9000", "unknown table 'server'"},
                  {"serve = 1", "'serve' must be a table"},
                  {"[serve.http]\nport = 9000", "a table holds options, not other tables"},

@@ -23,7 +23,7 @@ std::string canonical_arguments(const std::string& arguments) {
 std::optional<std::string> result_key(const ChatTurn& turn) {
     std::string key = turn.tool_result_is_error ? "E" : "O";
     for (const ContentPart& part : turn.content) {
-        if (part.kind != ContentKind::Text) { return std::nullopt; }
+        if (part.kind != ContentKind::Text || part.omitted_media) { return std::nullopt; }
         key += std::to_string(part.text.size());
         key += ':';
         key += part.text;

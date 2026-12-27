@@ -411,7 +411,7 @@ Assistant history may include `reasoning_content` and `tool_calls`. A tool resul
 and a non-empty `tool_call_id` naming one of the calls of the assistant message before it (each
 call at most once). The results of one assistant message's parallel calls are put in the calls'
 order, as `infernix-serve` does; they must answer a prefix of those calls (a run that skips an earlier
-call is refused).
+call is refused), so results after several calls need a different `id` on each call.
 
 See [`examples/cli/`](../examples/cli/) for committed text, image, video, mixed-media, thinking,
 long-decode, and long-context inputs.

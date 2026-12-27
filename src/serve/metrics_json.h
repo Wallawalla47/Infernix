@@ -18,6 +18,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -176,6 +177,7 @@ struct MetricsJsonSnapshot {
     std::string dynamic_lora_adapter;
     std::string loop_adapter;
     std::string ablate_sidecar;
+    std::string serving; // serving_settings_json (empty: null)
     infernix::RuntimeStats stats{};
     // `memory`: the parts are stats.memory; the device's and the host's totals and this process's use are these
     // readings (GenerationBackend::device_memory, host_memory_snapshot), taken with the snapshot.
@@ -202,6 +204,17 @@ enum class MetricsFormat : std::uint8_t { Prometheus, Json, Invalid };
                                                   std::string_view accept_header) noexcept;
 
 [[nodiscard]] std::string render_metrics_json(const MetricsJsonSnapshot& snapshot);
+
+// engine.serving: the options that change what a reply holds and that engine's other fields do not say, as a JSON
+// object with a `version`. Unset options are null (the model's default, which the build and the artifact decide).
+// `files`: what the options load beside the artifact, each file's option and identity (empty: none), so that an adapter
+// replaced at its path is seen. No ports, paths, counters or times of the run. Raise the version when a key changes its
+// meaning.
+struct ServingFile {
+    const char* option;
+    std::string identity;
+};
+[[nodiscard]] std::string serving_settings_json(const ServeOptions& options, std::span<const ServingFile> files);
 
 inline constexpr const char* kMonitorJsonSchema = "infernix.monitor/1";
 

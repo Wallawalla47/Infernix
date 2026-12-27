@@ -1079,9 +1079,7 @@ bool Engine::is_available() const {
 
 bool Engine::has_failed() const {
     if (impl_ == nullptr) { return false; }
-    return impl_->with_model([](const auto& started) {
-        return started.generation && started.generation->has_failed(); // a causal scoring core fails its call instead
-    });
+    return impl_->with_core([](const auto& core) { return core.has_failed(); });
 }
 
 void Engine::reset_memory_peaks() noexcept {

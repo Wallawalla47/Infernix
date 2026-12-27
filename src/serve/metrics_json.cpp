@@ -1,11 +1,14 @@
 #include "serve/metrics_json.h"
 
+#include "product/kv_window_options.h"
+#include "product/logits_options.h"
 #include "product/speculative_options.h"
 #include "serve/ablation_gate_json.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <utility>
 #include <chrono>
 #include <cmath>
 
@@ -19,6 +22,21 @@ Json number_or_null(bool valid, double value) {
 }
 
 double milliseconds(double seconds) noexcept { return seconds * 1000.0; }
+
+template <typename T>
+Json value_or_null(const std::optional<T>& value) {
+    return value ? Json(*value) : Json(nullptr);
+}
+
+const char* dense_weights_name(infernix::DenseWeights weights) noexcept {
+    switch (weights) {
+    case infernix::DenseWeights::Dense8: return "dense8";
+    case infernix::DenseWeights::Mixed8: return "mixed8";
+    case infernix::DenseWeights::Exact: return "exact";
+    case infernix::DenseWeights::Automatic: break;
+    }
+    return "auto";
+}
 
 const char* state_name(const infernix::RuntimeStats& stats) noexcept {
     // `idle` is no held work. Work held without a request prefilling or decoding (a binding or
@@ -388,6 +406,57 @@ bool publish_throughput_rates(RequestHistory& history, const ThroughputReport& r
     return report_has_activity(report);
 }
 
+std::string serving_settings_json(const ServeOptions& o, std::span<const ServingFile> files) {
+    const SamplingOverrides& sampling = o.sampling_overrides;
+    Json loaded                       = Json::object();
+    for (const ServingFile& file : files) { loaded[file.option] = text_or_null(file.identity); }
+    return Json{
+        {"version", 1},
+        {"enable_thinking", value_or_null(o.enable_thinking)},
+        {"reasoning_effort", o.reasoning_effort ? Json(infernix::reasoning_effort_name(*o.reasoning_effort))
+                                                : Json(nullptr)},
+        {"preserve_thinking", value_or_null(o.preserve_thinking)},
+        {"default_thinking_budget", value_or_null(o.default_thinking_budget)},
+        {"max_thinking_budget", value_or_null(o.max_thinking_budget)},
+        {"thinking_answer_room", o.thinking_answer_room},
+        {"thinking_budget_message", o.thinking_budget_message},
+        {"reasoning_loop", reasoning_loop_name(o.reasoning_loop)},
+        {"end_turn_in_thinking", o.end_turn_in_thinking},
+        {"tolerant_tool_calls", value_or_null(o.tolerant_tool_calls)},
+        {"tool_parameter_names", o.tool_parameter_names == ToolParameterNames::Declared ? "declared" : "open"},
+        {"tool_loop_guard", o.tool_loop_guard},
+        {"restore_reasoning", o.restore_reasoning},
+        {"claude_code_prompt", o.claude_code_prompt == ClaudeCodePrompt::Local ? "local" : "as-sent"},
+        {"default_max_tokens", o.default_max_tokens},
+        {"sampling", Json{{"greedy", o.greedy},
+                          {"temperature", value_or_null(sampling.temperature)},
+                          {"top_k", value_or_null(sampling.top_k)},
+                          {"top_p", value_or_null(sampling.top_p)},
+                          {"min_p", value_or_null(sampling.min_p)},
+                          {"presence_penalty", value_or_null(sampling.presence_penalty)},
+                          {"frequency_penalty", value_or_null(sampling.frequency_penalty)},
+                          {"seed", value_or_null(sampling.seed)}}},
+        {"vision_max_merged_tokens", o.enable_vision ? Json(o.vision_max_merged_tokens) : Json(nullptr)},
+        {"files", std::move(loaded)},
+        {"weights", dense_weights_name(o.weights)},
+        {"q8_weights", o.q8_weights},
+        {"a8_activations", o.a8_activations},
+        {"expert_a4_activations", o.expert_a4_activations},
+        {"expert_a16_activations", o.expert_a16_activations},
+        {"expert_tail_skip", o.expert_tail_skip},
+        {"original_int8_prefill_kernel", o.original_int8_prefill_kernel},
+        {"original_nvfp4_prefill_kernel", o.original_nvfp4_prefill_kernel},
+        {"kv_window", infernix::product::kv_window_dtype_name(o.kv_window_cache)},
+        {"logits_dtype", infernix::product::logits_dtype_name(o.logits_dtype)},
+        {"rope_yarn_factor", o.rope_yarn_factor},
+        {"loop_passes", o.loop_passes},
+        {"loop_default_passes", o.loop_default_passes},
+        {"loop_cd_omega", o.loop_cd_omega},
+        {"loop_prompt_split", o.loop_prompt_split},
+    }
+        .dump(-1, ' ', false, Json::error_handler_t::replace);
+}
+
 std::string render_metrics_json(const MetricsJsonSnapshot& s) {
     Json active = Json::array();
     for (const MetricsJsonActiveRequest& a : s.active) {
@@ -474,7 +543,8 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
               {"lora_adapter", text_or_null(s.lora_adapter)},
               {"dynamic_lora_adapter", text_or_null(s.dynamic_lora_adapter)},
               {"loop_adapter", text_or_null(s.loop_adapter)},
-              {"ablate_sidecar", text_or_null(s.ablate_sidecar)}}},
+              {"ablate_sidecar", text_or_null(s.ablate_sidecar)},
+              {"serving", s.serving.empty() ? Json(nullptr) : Json::parse(s.serving)}}},
         {"live",
          Json{{"state", state_name(s.stats)},
               {"running", s.stats.running_requests},
