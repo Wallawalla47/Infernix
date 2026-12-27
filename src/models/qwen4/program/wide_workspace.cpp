@@ -203,37 +203,32 @@ void ProgramImpl::run_decode(std::int32_t batch, std::int32_t position, DecodeGr
 }
 
 bool ProgramImpl::screened_round(std::span<const std::uint32_t> lanes, std::int32_t columns) const {
-    if (!screened_head_ || c_.lossless || columns > ops::kScreenedHeadMaxColumns) { return false; }
+    if (!screened_head_ || c_.lossless || columns > ops::kCertifiedHeadMaxColumns || parameters_.head_lora.present() || parameters_.always_head_lora.present()) { return false; }
     for (std::size_t b = 0; b < lanes.size(); ++b) {
         const Lane& lane              = lanes_[lanes[b]];
         const ops::SamplingConfig& sc = lane.sampling;
-        if ((sc.temperature > 0.0F && sc.full_vocabulary) || sc.presence_penalty < 0.0F ||
-            sc.presence_penalty > kScreenedPresencePenalty || sc.frequency_penalty != 0.0F || lane.constraint != nullptr) {
-            return false;
-        }
-        if (grammar_ == nullptr || !grammar_->constrained(b)) { continue; }
-        // The row's last round began under one of its grammar's fixed masks (free text, the thinking): the slot still names it.
-        const bool fixed_mask = grammar_held_[b * static_cast<std::size_t>(max_width_)] != nullptr;
-        if (parameters_.head_lora.present() || parameters_.always_head_lora.present() || (parameters_.output_head_weight && !fixed_mask)) {
-            return false;
-        }
+        if ((sc.temperature > 0.0F && sc.full_vocabulary) || sc.frequency_penalty != 0.0F || lane.constraint != nullptr) { return false; }
     }
     return true;
 }
 
 bool ProgramImpl::stage_head(std::span<const std::uint32_t> lanes, std::int32_t columns) {
     const bool screened = screened_round(lanes, columns);
-    bool draws          = false;
-    std::fill_n(reinterpret_cast<std::int32_t*>(host_io() + io_layout_.mask_slots), ops::kScreenedHeadMaxColumns, -1);
+    std::fill_n(reinterpret_cast<std::int32_t*>(host_io() + io_layout_.mask_slots), ops::kCertifiedHeadMaxColumns, -1);
     staged_masks_.fill(std::nullopt); // of a round that failed before its draw
+    // Every column gets the most that a row of the round needs. The best rows a draw reads are the best of those it may still take: an open thinking bans up to
+    // kBannedTokens of them behind the head. A presence penalty lowers a token by its size, or raises it.
+    constexpr std::int32_t kBannedTokens = 4; // SamplingConfig::reasoning_ends and reasoning_withheld, and one to spare
+    constexpr std::int32_t kDrawn = 20; // of SamplingConfig::top_k, whose 0 means as many
+    std::int32_t ranks = 1;
+    float slack        = 0.0F;
     for (std::size_t b = 0; screened && b < lanes.size(); ++b) {
         const ops::SamplingConfig& sc = lanes_[lanes[b]].sampling;
-        // An open thinking bans up to three tokens after the head: where one leads by more than the greedy margin it
-        // alone would be rescored, and the row's token chosen among estimates.
-        draws = draws || sc.temperature > 0.0F || sc.presence_penalty > 0.0F ||
-                (grammar_ != nullptr && (grammar_->constrained(b) || grammar_->reasoning_ban(b).active()));
+        ranks = std::max(ranks, sc.temperature <= 0.0F ? 1 : sc.top_k >= 1 && sc.top_k < kDrawn ? sc.top_k : kDrawn);
+        slack = std::max(slack, std::fabs(sc.presence_penalty));
     }
-    *reinterpret_cast<std::int32_t*>(host_io() + io_layout_.draw) = draws ? 1 : 0;
+    std::fill_n(reinterpret_cast<std::int32_t*>(host_io() + io_layout_.head_ranks), ops::kCertifiedHeadMaxColumns, ranks + kBannedTokens);
+    std::fill_n(reinterpret_cast<float*>(host_io() + io_layout_.head_slack), ops::kCertifiedHeadMaxColumns, slack);
     return screened;
 }
 

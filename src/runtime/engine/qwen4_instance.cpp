@@ -487,7 +487,7 @@ std::string offload_resident_options(EngineOptions& options) {
 
 ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& device, EnginePlan* planned,
                                         std::shared_ptr<expert_offload::HostSlotPool> slot_pool,
-                                        const std::shared_ptr<ModelShelf>& shelf, ResidentExperts experts) {
+                                        const std::shared_ptr<ModelShelf>& shelf, ResidentExperts experts, bool head_copy) {
     EngineOptions options = requested; // --max-context auto resolves below (resident experts)
     const bool plan_only  = planned != nullptr;
     // An EngineHost's idle page-locked chunks are this start's to take: the plan counts them as free and pinnable.
@@ -518,9 +518,6 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         }
     }
     inspect.complete();
-    // The stored formats a plan binds (TextConfig::dense_format and the experts', which config.json does not say): the
-    // fast paths' configuration reads them, so the LM head's fit below waits for a first plan.
-    std::optional<models::qwen4::Config> stored_formats;
     const auto qwen4_load = [&](bool stream_experts, bool resident_experts = false) {
         auto load             = models::load_options(options, models::Architecture::Qwen4);
         load.stream_experts   = stream_experts;
@@ -528,35 +525,21 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         // --vision-offload auto keeps a resident model's tower in VRAM (no expert cache lends its window there, and the
         // encode reads no weights over PCIe); `on` streams it through the resident encode window (design §15B).
         if (resident_experts && options.vision_offload != VisionOffload::On) { load.vision_offload = false; }
-        // The LM head's screen is bound only with a KV format where screened-lm-head can be selected: a bound screen
-        // keeps the head from being packed (its exact rescore reads BF16 rows), so at BF16 KV, where the path is never
-        // selected, FP4-Local's head packs instead (candidates IP-01). The registry is keyed by geometry too: at a
-        // hidden width with no screened-lm-head entry (Qwen4-35B-A3B's 2048) the screen stays unbound unless asked for.
-        if (load.lm_head_screen || load.screened_lm_head) {
-            const models::qwen4::Config config =
-                stored_formats ? *stored_formats : models::qwen4::parse_config(reader.directory(), load);
-            if (load.lm_head_screen) {
-                load.lm_head_screen =
-                    models::qwen4::screened_lm_head_qualified_with(options.kv_cache, config.text.hidden_size);
-            }
-            // A head stored without its screen gets one fitted at load only where screened-lm-head will run: asked for,
-            // or qualified in this configuration and not left out (--reproducible, --lossless and --no-head-screens
-            // already clear lm_head_screen); its 178.8 MB on Flash-Next would otherwise sit unused.
-            const bool excluded =
-                std::find(options.fast_path_exclusions.begin(), options.fast_path_exclusions.end(),
-                          FastPath::ScreenedLmHead) != options.fast_path_exclusions.end();
-            load.fit_lm_head_screen =
-                load.screened_lm_head ||
-                (load.lm_head_screen && !excluded && stored_formats &&
-                 models::qwen4::fast_path_qualified(FastPath::ScreenedLmHead,
-                                                    models::qwen4::fast_path_configuration(config, options)));
-        }
+        // The LM head's 2-bit screen has one reader, a DSpine2 drafter that drafts from the whole head. Without one it stays unbound: it
+        // takes 143 MB on Qwen4-35B-A3B and 178.8 MB on
+        // Flash-Next, and keeps the head from being packed, as its exact rescore reads BF16 rows. --reproducible, --lossless and
+        // --no-head-screens clear lm_head_screen already.
+        load.lm_head_screen = load.lm_head_screen && options.speculative.backend == SpeculativeBackend::DSpine &&
+                              options.speculative.proposal_head != ProposalHead::Optimized &&
+                              options.kv_cache != KvCacheStorage::BFloat16 && options.kv_cache != KvCacheStorage::Bf16Packed;
+        load.fit_lm_head_screen = load.lm_head_screen;
+        // The output head's 5-bit copy takes 350 MB on Qwen4-35B-A3B. Only where the experts are resident: beside
+        // offloaded ones their cache has that much less, and the rounds of the 8-bit 35B (-0.5 %, within their spread) and of Flash-Next (440 MB; level) were no
+        // faster for it (2026-12-27).
+        load.certified_head = load.certified_head && resident_experts && head_copy;
         return load;
     };
-    const bool first_fit = qwen4_load(false).fit_lm_head_screen;
-    auto plan            = models::qwen4::plan_load(reader, qwen4_load(false));
-    stored_formats       = plan.config();
-    if (qwen4_load(false).fit_lm_head_screen != first_fit) { plan = models::qwen4::plan_load(reader, qwen4_load(false)); }
+    auto plan = models::qwen4::plan_load(reader, qwen4_load(false));
     // Qwen4-35B-A3B Dense8's default route takes --a8-activations' routes (models::qwen4::resolve_a8_activations), read
     // from the stored formats the plan binds (config.json does not say them); the plan is redone with the load options
     // that follow (the attention parents' 8-bit copies), and the resolved options (Engine::options()) keep it.
@@ -568,7 +551,15 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // are bound in VRAM and read in place: no expert cache, RAM bank, CPU engine or SSD tier. The offload options have
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = experts != ResidentExperts::Never && resident_expert_banks(options, plan, device);
-    if (resident_experts) { plan = models::qwen4::plan_load(reader, qwen4_load(false, true)); }
+    if (resident_experts) {
+        plan = models::qwen4::plan_load(reader, qwen4_load(false, true));
+        // The output head's copy may take a sixteenth of what the weights leave of the card: a small card keeps that room for its KV pool.
+        const std::uint64_t card = device.props.totalGlobalMem, weights = std::min(card, plan.device_bytes());
+        if (plan.certified_head_bytes() * 16 > card - weights) {
+            head_copy = false;
+            plan      = models::qwen4::plan_load(reader, qwen4_load(false, true));
+        }
+    }
     // --ngram-draft-tokens auto, and --spec auto without that option: copies of up to kAutoCopies tokens. Resident experts: on Dense8 (INT8 KV, RTX 5090, 2026-12-22) edits of a file the request holds decode 3 to 113 % faster than without copies
     // (28 to 35 % faster than with copies of seven) and other text as fast. Rounds of several requests copy no more than they
     // draft. Qwen4-35B-A3B's FP8 experts in RAM (2026-12-26, either RAM layout): edits of files +71 %, reprinted listings +31 %, other text -0.6 to
@@ -701,12 +692,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // models::qwen4::A8Routes), from the stored formats: a --fast-path candidate or an --a8-activations that does
     // not apply is refused before any weight is read, by a start and by Engine::plan alike.
     const models::qwen4::FastPathSelection fast =
-        models::qwen4::select_fast_paths(plan.config(), plan.head_screen_available(), options);
-    // The selection reads whether the head can be screened; the load gate above fits the screen where the path runs.
-    // The two must agree: a selected path without its screen would run the screened head on nothing.
-    if (fast.selected(FastPath::ScreenedLmHead) && !plan.has_output_head_screen()) {
-        throw std::logic_error("Qwen4: screened-lm-head is selected but the plan neither binds nor fits the LM head's screen");
-    }
+        models::qwen4::select_fast_paths(plan.config(), options);
     const models::qwen4::A8Routes a8 = options.a8_activations
                                                ? models::qwen4::a8_activation_routes(plan.config(), fast)
                                                : models::qwen4::A8Routes{};
@@ -735,7 +721,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         planned->weights_converted_at_load = plan.dense8_conversion();
         plan_readings(*planned, device.props.name, vram->query(), host_memory_snapshot(), options);
         planned->vram.weights_bytes =
-            plan.device_bytes() + plan.parent_q8_bytes() + plan.fitted_head_screen_bytes() + plan.dspine2_table_bytes();
+            plan.device_bytes() + plan.parent_q8_bytes() + plan.fitted_head_screen_bytes() + plan.certified_head_bytes() + plan.dspine2_table_bytes();
         planned->vram.planned_bytes = planned->vram.weights_bytes;
     }
     // --host-context-mib auto (the size unset, the default): the prefix cache's Host tier is sized after the experts
@@ -844,7 +830,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     program_options.preemption                   = fast.selected(FastPath::Preemption);
     program_options.prefill_groups               = fast.selected(FastPath::PrefillGroups);
     program_options.sampled_mtp_drafts           = fast.selected(FastPath::SampledMtpDrafts);
-    program_options.screened_lm_head             = fast.selected(FastPath::ScreenedLmHead);
+    program_options.certified_head               = plan.certified_head_bytes() != 0;
     program_options.fp16_gdn_state               = fast.selected(FastPath::Fp16GdnState);
     program_options.block_verification           = fast.selected(FastPath::BlockVerification);
     program_options.gumbel_sampling              = !options.fast_paths;
@@ -988,7 +974,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     const std::uint64_t fitted_screen = plan.fitted_head_screen_bytes();
     // The DSpine2 drafter's tables of the head and embedding (591 MB on Qwen4-35B-A3B), beside the weights.
     const std::uint64_t dspine2_tables = plan.dspine2_table_bytes();
-    const std::uint64_t dense          = plan.device_bytes() + parent_q8 + fitted_screen + dspine2_tables;
+    // The LM head's 5-bit copy (350 MB on Qwen4-35B-A3B, 440 on Flash-Next), beside the weights.
+    const std::uint64_t certified_head = plan.certified_head_bytes();
+    const std::uint64_t dense          = plan.device_bytes() + parent_q8 + fitted_screen + certified_head + dspine2_tables;
     // --ablate: the sidecar's direction; --lora: the adapter's FP32 factors; --loop-adapter: the loop's FP32 operands; all
     // beside the dense weights (the Parameters allocate them before the frames).
     const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
@@ -1001,6 +989,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     std::vector<std::uint64_t> beside = plan.device_allocations();
     beside.push_back(parent_q8);
     if (fitted_screen != 0) { beside.push_back(fitted_screen); }
+    if (certified_head != 0) { beside.push_back(certified_head); }
     if (dspine2_tables != 0) { beside.push_back(dspine2_tables); }
     if (plan.ablate() != nullptr) { beside.push_back(plan.ablate()->device_bytes()); }
     for (const auto* lora : {plan.always_lora(), plan.lora()}) {
@@ -1821,6 +1810,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     summary.architecture         = text.architecture_name;
     summary.dynamic_ablation     = options.dynamic_ablation;
     summary.draft_head_screen    = instance->parameters.draft_head.screen.has_value();
+    summary.certified_head_bytes = instance->parameters.certified_head ? certified_head : 0;
     summary.model_name           = instance->model->info().name;
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();

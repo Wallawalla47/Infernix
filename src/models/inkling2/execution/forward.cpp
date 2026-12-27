@@ -8,7 +8,6 @@
 #include "infernix/ops/inkling2_visit.h"
 #include "infernix/ops/l2_prefetch.h"
 #include "infernix/ops/linear.h"
-#include "infernix/ops/screened_head.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -208,8 +207,6 @@ void walk_buffers(const TextConfig& c, std::int32_t max_lanes, std::int32_t capa
     add(b.gate_input, 3 * T * 2 * kH * 2), add(b.z, 3 * T * rank * 2);
     if (a8) { add(b.x8, T * a8_column_words() * 4); }
     add(b.final_hidden, row16), add(b.logits, std::size_t{kMaxForwardColumns} * V * 4);
-    add(b.screen, ops::screened_head_workspace_bytes(head_screen_rows(static_cast<std::int32_t>(V)), ops::kScreenedHeadMaxColumns, kHeadScreenPolicy));
-    add(b.screen_counts, ops::kScreenedHeadMaxColumns * 4);
     if (features) { add(b.features, 4 * row16); }
     add(moe_base, moe::workspace_bytes(static_cast<std::int32_t>(c.experts), static_cast<std::int32_t>(c.intermediate),
                                        capacity, activation));
@@ -320,8 +317,6 @@ Forward::Forward(const Parameters& parameters, std::int32_t max_lanes, std::int3
     b_.guess        = moe::carve_workspace(guess_base, static_cast<std::int32_t>(c_.experts),
                                            static_cast<std::int32_t>(c_.intermediate), kGuessColumns);
     side_           = std::make_unique<SideStreams>();
-    screen_work_    = std::make_unique<WorkspaceArena>(DeviceSpan{
-        b_.screen, ops::screened_head_workspace_bytes(head_screen_rows(static_cast<std::int32_t>(c_.vocab_size)), ops::kScreenedHeadMaxColumns, kHeadScreenPolicy)});
     if (p_.lora && !p_.lora->lossless) {
         lora_ = std::make_unique<LoraForward>(*p_.lora, p_.always_lora ? &*p_.always_lora : nullptr, c_, capacity);
         lora_->select(adapts_call());
@@ -1152,13 +1147,7 @@ ops::LoraLaneMask Forward::column_lanes(std::int32_t first) const noexcept {
 }
 
 void Forward::whole_head(const std::uint16_t* x, std::int32_t count, const ops::LoraLaneMask& lanes, cudaStream_t stream) {
-    // An adapted head's rows all take their term, so the call computes every row: a screen would rank them without it.
     const bool adapted = lora_ && lora_->adapts_head();
-    if (screened_ && !adapted) {
-        screened(x, count, b_.logits, stream);
-        mark("head");
-        return;
-    }
     if (q8(p_.head)) { // ops::linear has no route for Q8 at the head's shape
         ik::ProjectionArgs h{};
         h.columns  = count;
@@ -1179,29 +1168,6 @@ void Forward::whole_head(const std::uint16_t* x, std::int32_t count, const ops::
     ik::softcap(b_.logits, static_cast<std::int64_t>(count) * c_.vocab_size, c_.final_logit_softcap, bf16_logits_,
                 stream);
     mark("head");
-}
-
-void Forward::screened(const std::uint16_t* x, std::int32_t count, float* out, cudaStream_t stream) {
-    const std::optional<HeadScreen>& screen = p_.model.head_screen();
-    if (!screen) { throw std::logic_error("inkling2 forward: the target's head has no screen"); }
-    const auto V    = static_cast<std::int32_t>(c_.vocab_size);
-    const bool rows = p_.head.qtype == QType::BF16;
-    const Tensor head = rows ? Tensor(const_cast<void*>(p_.head.qdata), DType::BF16, {static_cast<std::int32_t>(kH), V}) : Tensor{};
-    for (std::int32_t from = 0; from < count; from += ops::kScreenedHeadMaxColumns) {
-        const std::int32_t n = std::min(ops::kScreenedHeadMaxColumns, count - from);
-        const Tensor in(const_cast<std::uint16_t*>(x) + static_cast<std::size_t>(from) * kH, DType::BF16, {static_cast<std::int32_t>(kH), n});
-        Tensor logits(out + static_cast<std::size_t>(from) * V, DType::FP32, {V, n}), counts(b_.screen_counts, DType::I32, {n});
-        ops::screened_head_support(in, head, rows ? Weight{} : p_.head, screen->screen, V, kHeadScreenPolicy, logits, counts, *screen_work_, stream);
-    }
-    ik::softcap(out, static_cast<std::int64_t>(count) * V, c_.final_logit_softcap, bf16_logits_, stream);
-}
-
-void Forward::screened_columns(std::int32_t first, std::int32_t count, cudaStream_t stream) {
-    if (first < 0 || count <= 0 || first + count > std::min(columns_, kMaxForwardColumns)) {
-        throw std::invalid_argument("inkling2 forward: screened columns outside the call's logits");
-    }
-    if (lora_ && lora_->adapts_head()) { return; } // an adapted call draws from its whole head (whole_head)
-    screened(b_.final_hidden + static_cast<std::size_t>(first) * kH, count, b_.logits + static_cast<std::size_t>(first) * c_.vocab_size, stream);
 }
 
 void Forward::head_rows(std::span<const std::int32_t> columns, cudaStream_t stream) {

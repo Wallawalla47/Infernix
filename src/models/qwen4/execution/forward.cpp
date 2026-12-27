@@ -4,6 +4,7 @@
 #include "core/kv_window_rows.h"
 #include "core/layout.h"
 #include "infernix/ops/causal_conv1d_silu.h"
+#include "infernix/ops/certified_head.h"
 #include "infernix/ops/direction_cut.h"
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/gated_delta_net.h"
@@ -67,13 +68,9 @@ void flush_eager(DeviceContext& device) {
 // round or a row's eight verified columns, two rows of up to eight in a pair round.
 constexpr std::int32_t kInvariantCallColumns = 16;
 
-// The screened heads' selection: the rows within 5 logits of a column's best screen score, at most 64,
-// rescored exactly (Basalt's screened draft head: the exact head's pick in 99.93 % of 1,500 real inputs).
+// The screened draft head's selection: the rows within 5 logits of a column's best screen score, at most 64, rescored exactly (Basalt's screened
+// draft head: the exact head's pick in 99.93 % of 1,500 real inputs). Verification reads the whole head's best rows whatever is drafted.
 constexpr ops::ScreenedHeadPolicy kScreenedHeadPolicy{.margin = 5.0F, .rescored = 64};
-// A sampled round's, and one with a presence penalty: a draw reads a column's twenty best rows at most (SamplingConfig::top_k), so
-// the hundred and twenty-eight best by the screen are rescored, whatever lies within the margin at least thirty-two.
-constexpr ops::ScreenedHeadPolicy kDrawnHeadPolicy{.margin = 20.0F, .rescored = 128};
-constexpr std::int32_t kDrawnHeadRanks = 32;
 
 ops::offloaded_moe::ExpertActivation expert_activation(const TextConfig& c) {
     return c.moe.a16_experts ? ops::offloaded_moe::ExpertActivation::kA16 : ops::offloaded_moe::ExpertActivation::kA4;
@@ -197,27 +194,6 @@ void text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& log
     } else {
         const Tensor* head[] = {&parameters.output_head};
         ops::projection_fp32(x, head, logits, s);
-    }
-}
-
-// The screened-lm-head fast path's logits for the columns of x (at most 16): every row from the head's
-// 2-bit screen, and each column's near-best public rows with text_head_logits' bits (a BF16 or Q8 head).
-// `terms`: an adapted head's (head_lora_terms), null without; `rows`: those a column may take, null for all.
-void screened_text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& logits, WorkspaceArena& work,
-                               cudaStream_t s, const std::int32_t* draw_word, const Tensor* terms, const ops::ScreenedHeadRows* rows) {
-    if (!parameters.output_head_screen || (parameters.output_head_weight && parameters.output_head_weight->is_ggml())) {
-        throw std::logic_error("Qwen4 forward: a screened head round needs the head's screen and a BF16 or Q8 head");
-    }
-    const std::int32_t valid = dim(parameters.model.resources().public_token_count);
-    const ops::ScreenedHeadDraw drawn{Tensor(const_cast<std::int32_t*>(draw_word), DType::I32, {1}), kDrawnHeadPolicy,
-                                      kDrawnHeadRanks};
-    const ops::ScreenedHeadDraw* const draw = draw_word != nullptr ? &drawn : nullptr;
-    if (parameters.output_head_weight) {
-        ops::screened_head_logits(x, Tensor{}, parameters.output_head_weight->weight, *parameters.output_head_screen, valid,
-                                  kScreenedHeadPolicy, logits, work, s, draw, terms, rows);
-    } else {
-        ops::screened_head_logits(x, parameters.output_head, Weight{}, *parameters.output_head_screen, valid,
-                                  kScreenedHeadPolicy, logits, work, s, draw, terms, rows);
     }
 }
 
@@ -1978,17 +1954,11 @@ void Forward::finish_impl(A& a, const ForwardBatch* batch, const FinishShape& sh
     const bool adapted_head   = head_lora.present();
     if (shape.screened_head) {
         if constexpr (kRuns<A>) {
-            auto scope = a.scope();
-            Tensor terms;
-            if (adapted_head) {
-                const bool lanes = parameters_.model.options().dynamic_lora && cut_call_ == CutCall::Switched;
-                if (lanes && final_x.ne[1] != T) { throw std::logic_error("Qwen4 forward: a gated head term needs every column's logits"); }
-                terms = a.alloc(DType::FP32, {logits->ne[0], logits->ne[1]});
-                head_lora_terms(head_lora, final_x, terms, a, s, lanes ? lora_lanes_ : ops::LoraLaneMask{});
-            }
-            const ops::ScreenedHeadRows rows{batch->head_rows.masks, batch->head_rows.masks.data == nullptr ? Tensor{} : batch->head_rows.slots.slice(0, 0, final_x.ne[1])};
-            screened_text_head_logits(parameters_, final_x, *logits, a, s, batch->head_draw, adapted_head ? &terms : nullptr,
-                                      adapted_head || rows.masks.data == nullptr ? nullptr : &rows);
+            if (!parameters_.certified_head || adapted_head) { throw std::logic_error("Qwen4 forward: a certified round needs the head's own copy, and no adapter on the head"); }
+            const std::int32_t n = final_x.ne[1];
+            const ops::CertifiedHeadRows rows{batch->head_rows.masks, batch->head_rows.masks.data == nullptr ? Tensor{} : batch->head_rows.slots.slice(0, 0, n)};
+            ops::certified_head_logits(final_x, parameters_.output_head_weight->weight, parameters_.certified_head, dim(parameters_.model.resources().public_token_count),
+                                       batch->head_ranks.slice(0, 0, n), batch->head_slack.slice(0, 0, n), *logits, a, s, rows.masks.data == nullptr ? nullptr : &rows);
         } else {
             throw std::logic_error("Qwen4 forward: a plan covers prefill calls");
         }

@@ -258,9 +258,9 @@ void ProgramImpl::decode_graph(std::int32_t lanes, std::int32_t columns, std::sp
         bool identity = true;
         for (std::size_t i = 0; i < rows.size(); ++i) { identity = identity && logit_rows[i] == static_cast<std::int32_t>(i); }
         if (!identity) {
-            run_decode_call(columns, DraftContext::Columns, staged_screened_);
+            run_decode_call(columns, DraftContext::Columns);
             fill_staged_masks(masks);
-            sample_behind(staged_screened_, rows.size(), logit_rows);
+            launch_sample(rows.size(), logit_rows, ops::kSamplePurposeDecode);
             finish_sample(rows.size());
             return;
         }
@@ -270,7 +270,7 @@ void ProgramImpl::decode_graph(std::int32_t lanes, std::int32_t columns, std::sp
         found->second.launch(device_.stream);
         if (!sample) {
             fill_staged_masks(masks);
-            sample_behind(false, rows.size(), logit_rows);
+            launch_sample(rows.size(), logit_rows, ops::kSamplePurposeDecode);
         }
         if (device_ms != nullptr) { CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream)); }
         finish_sample(rows.size());
@@ -282,7 +282,7 @@ std::map<std::uint64_t, DecodeGraphExecutable>::iterator ProgramImpl::capture_de
         for (std::int32_t i = 0; i < columns; ++i) { identity[static_cast<std::size_t>(i)] = i; }
         DecodeGraphDefinition definition;
         definition.capture(device_.stream, [&] {
-            run_decode_call(columns, DraftContext::Columns, sample && o_.screened_lm_head);
+            run_decode_call(columns, DraftContext::Columns);
             if (sample) { launch_sample(static_cast<std::size_t>(columns), identity, ops::kSamplePurposeDecode); }
         });
         const std::uint64_t key = (sample ? 0ULL : kForwardOnlyGraph) | static_cast<std::uint64_t>(lanes) << 32 |
@@ -371,7 +371,7 @@ void ProgramImpl::capture_round_graphs() {
                 }
             }
             upload(call, false);
-            (void)rows_verify_graph(rows, width, o_.screened_lm_head); // the rows that need the whole head capture theirs when they come
+            (void)rows_verify_graph(rows, width);
         }
         if (dflash2_) {
             (void)rows_draft_graph(rows, DFlash2Drafter::kDrafts);

@@ -606,6 +606,12 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool parent_q8) : model(
         ops::screened_head_fit(head, *output_head_screen, nullptr);
         CUDA_CHECK(cudaStreamSynchronize(nullptr));
     }
+    if (source.options().certified_head && output_head_weight && ops::certified_head_supported(output_head_weight->weight)) {
+        const Weight& head = output_head_weight->weight;
+        certified_head_    = DeviceBuffer(ops::certified_head_screen_bytes(head.n, head.k));
+        ops::certified_head_fit(head, certified_head_.p, nullptr);
+        certified_head = ops::certified_head_screen(certified_head_.p, head.n, head.k);
+    }
     final_mixer     = prepare.hc(w.final_mixer);
 
     const auto banks = source.expert_banks();

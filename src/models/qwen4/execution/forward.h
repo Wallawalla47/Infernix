@@ -14,11 +14,11 @@
 #include "models/qwen4/execution/parameters.h"
 #include "models/qwen4/execution/activation_scan.h"
 #include "models/qwen4/execution/fast_path_flags.h"
+#include "infernix/ops/certified_head.h"
 #include "infernix/ops/hyper_connection.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "infernix/ops/qsa.h"
 #include "infernix/ops/rope.h"
-#include "infernix/ops/screened_head.h"
 #include "infernix/ops/sampling.h"
 
 #include <array>
@@ -265,15 +265,13 @@ struct ForwardBatch {
     // A generation round (decode or verification), not a prefill chunk, forced token or scored
     // position: the only calls ForwardExperts::tail_skip_rank and mult_cost_params apply to.
     bool decode_round = false;
-    // The screened-lm-head fast path's round (Parameters::output_head_screen bound, at most 16 logit
-    // columns): the head's logits come from ops::screened_head_logits.
+    // A round whose draws read the best rows of its logit columns alone (at most ops::kCertifiedHeadMaxColumns): the head is ops::certified_head_logits, whose
+    // best rows are the whole head's (Parameters::certified_head).
     bool screened_head = false;
-    // Device I32 [1] with screened_head: nonzero in a round that samples (ops::ScreenedHeadDraw: the rows the head did not
-    // rescore take no part in the draw). Null: every screened round is greedy.
-    const std::int32_t* head_draw = nullptr;
-    // With screened_head: the rows each logit column may take (a grammar's masks); empty masks: every row. An adapted head's
-    // call takes none.
-    ops::ScreenedHeadRows head_rows;
+    // With screened_head, device arrays read when the call runs: how many best rows each column's draw reads (I32) and how far below the last of them a
+    // penalty may reach (FP32), and the rows each column may take (a grammar's masks; empty masks: every row).
+    Tensor head_ranks, head_slack;
+    ops::CertifiedHeadRows head_rows;
     Tensor residual_out;                   // when set: BF16 [S*H, T] copy of the final residual
     // A prompt's hidden states (ScoreOptions::prompt_hidden_states; --dynamic-ablation's gate probes): for each call
     // column hidden_columns[c] (ascending, inside the call), the call writes layer L + 1's mixer input into hidden_out's

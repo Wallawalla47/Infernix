@@ -87,7 +87,7 @@ def _rows() -> tuple[Row, ...]:
     add("q4m", f"{i8} {v35}")
     fault("q4m", f"{i8} {v35} --draft-tree-nodes auto", True)
     add("q4m", *[f"{i8} {v35} {o}" for o in (
-        "--a16-activations", "--a8-activations", "--no-head-screens", "--no-fast-path screened-lm-head", "--spec off",
+        "--a16-activations", "--a8-activations", "--no-head-screens", "--spec off",
         "--ngram-draft-tokens auto --ngram-tree-nodes 16", "--reproducible", "--draft-model {dspine_drafter}", loop,
         bf16_logits, "--use-original-int8-prefill-kernel", "--prefill-split-workspace-mib 64",
         "--draft-tree-nodes auto --draft-tree-paths 4", "--spec dflash2 --draft-tokens 7",

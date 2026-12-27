@@ -3,7 +3,9 @@
 //
 //   room for 49,152 tokens beside the experts: they stay in VRAM;
 //   for 8,192 at the default prompt chunk: half the chunk makes room for 32,768 or more, and they stay (IC-122);
-//   2 GiB less: they go to RAM, with the context of an offloaded start.
+//   2 GiB less: they go to RAM, with the context of an offloaded start;
+//   room for 40,000 tokens without the low-bit copies of a head (EngineOptions::head_screens off) and not a byte more: the default start leaves the output
+//   head's 5-bit copy out, and its context is shorter by the drafter's 2-bit screen alone (75 MB where the artifact stores one).
 //
 // Skips (77) unless INFERNIX_QWEN4_ARTIFACT names a Qwen4-35B-A3B artifact whose experts fit this card (INFERNIX_QWEN4_NGRAM: its n-gram volume).
 
@@ -72,6 +74,24 @@ INFERNIX_REAL_TEST(resident_room) {
         failures += check(narrow.fits && resident(narrow) && narrow.max_context.value_or(0) >= 32768, "half the prompt chunk makes room before the experts go to RAM");
         const infernix::EnginePlan none = with_room(0, -(std::int64_t{2} << 30));
         failures += check(!resident(none) && (!none.fits || none.max_context.value_or(0) > 32768), "2 GiB less: the experts go to RAM, not the context down to nothing");
+        {
+            infernix::EngineOptions tight = options;
+            tight.head_screens            = false;
+            const infernix::EnginePlan plain = infernix::Engine::plan(tight);
+            const std::uint64_t needed       = plain.vram.planned_bytes - plain.vram.kv_bytes + static_cast<std::uint64_t>(40000 * token);
+            tight.vram_headroom_bytes        = plain.gpu.free_bytes - needed;
+            const infernix::EnginePlan without = infernix::Engine::plan(tight);
+            tight.head_screens                 = true;
+            const infernix::EnginePlan with    = infernix::Engine::plan(tight);
+            std::printf("  the copy takes %.2f GiB with room for it; tight: a context of %u without it, %u by default\n",
+                        (static_cast<double>(fixed) - static_cast<double>(plain.vram.planned_bytes - plain.vram.kv_bytes)) / (1ULL << 30),
+                        without.max_context.value_or(0), with.max_context.value_or(0));
+            const double lost = (static_cast<double>(without.max_context.value_or(0)) - static_cast<double>(with.max_context.value_or(0))) * token;
+            const double narrower = static_cast<double>(without.vram.workspace_bytes.value_or(0)) - static_cast<double>(with.vram.workspace_bytes.value_or(0)); // half a prompt chunk: some 700 MB
+            std::printf("  that is %.0f MB of context, and a workspace smaller by %.0f MB\n", lost / 1e6, narrower / 1e6);
+            failures += check(without.fits && resident(without) && with.fits && resident(with) && lost < 100e6 && narrower < 100e6,
+                              "a start that fits only without the output head's copy leaves it out, and reads prompts in chunks of the same size");
+        }
         std::printf("%s: %d failure(s)\n", failures == 0 ? "PASS" : "FAIL", failures);
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

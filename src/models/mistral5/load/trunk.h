@@ -52,7 +52,6 @@ struct TrunkPlan {
     std::vector<LayerBinding> layers;
     artifact::ParameterReference embedding;
     artifact::ObjectHandle head;
-    std::optional<artifact::ParameterReference> target_screen;
     bool exact = false;
     WideReadBinding readout;
     std::optional<DraftBinding> draft;
@@ -103,7 +102,6 @@ struct TextTrunk {
     std::unique_ptr<AddressReservation> reservation;
     std::vector<LayerParameters> layers;
     Weight embedding, head;
-    std::optional<Weight> target_screen;
     bool exact = false; // every dense matrix as the checkpoint stores it
     WideRead readout;
     std::optional<DraftBlock> draft;
@@ -134,7 +132,6 @@ struct TrunkOptions {
     bool draft = false;
     bool indexed_head = false;
     bool screen = false;
-    bool target_screen = false;
     std::filesystem::path lora_path;
     std::filesystem::path ablate_path;
     std::filesystem::path gated_lora_path; // --dynamic-lora, under ablate_path's gate

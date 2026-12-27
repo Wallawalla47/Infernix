@@ -442,9 +442,9 @@ void prompt_routes(const char* path, const char* corpus) {
     opts.fast_paths = false;
     select_prompt_paths(opts);
     {
-        // Both paths are the default route of this configuration, with
-        // the head screen where the artifact stores one. Each can be
-        // left out, and nothing else can.
+        // These paths are the default route of this configuration. Each can
+        // be left out, and nothing else can: the head's screen, which runs
+        // only where it is asked for, is none of them.
         auto chosen = opts;
         chosen.fast_path_candidates.clear();
         const auto selected = [&](std::vector<FastPath> without, std::vector<std::string> expected) {
@@ -452,18 +452,11 @@ void prompt_routes(const char* path, const char* corpus) {
             chosen.prefill_chunk = 128;
             chosen.fast_path_exclusions = std::move(without);
             Engine engine = infernix::test::start_engine(chosen);
-            const auto& load = engine.load_summary();
-            const auto& able = load.fast_paths_applicable;
-            const auto& out = chosen.fast_path_exclusions;
-            if (std::find(able.begin(), able.end(), "screened-lm-head") != able.end() &&
-                std::find(out.begin(), out.end(), FastPath::ScreenedLmHead) == out.end()) {
-                expected.emplace_back("screened-lm-head");
-            }
-            if (load.fast_paths != expected) { throw std::runtime_error("default prompt path selection"); }
+            if (engine.load_summary().fast_paths != expected) { throw std::runtime_error("default prompt path selection"); }
         };
         selected({}, {"mxfp4-bf16-prompt", "bf16-prompt-mma", "q8-dual-int8"});
         selected({FastPath::Mxfp4Bf16Prompt}, {"bf16-prompt-mma", "q8-dual-int8"});
-        selected({FastPath::ScreenedLmHead, FastPath::Q8DualInt8}, {"mxfp4-bf16-prompt", "bf16-prompt-mma"});
+        selected({FastPath::Q8DualInt8}, {"mxfp4-bf16-prompt", "bf16-prompt-mma"});
         selected({FastPath::Mxfp4Bf16Prompt, FastPath::Bf16PromptMma, FastPath::Q8DualInt8}, {});
         for (int i = 0; i < 4; ++i) {
             auto bad = chosen;

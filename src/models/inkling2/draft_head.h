@@ -37,7 +37,7 @@ struct HeadScreen {
     DeviceBuffer storage;
     Weight screen; // q2_g64_fp16 [V rounded up to 16, H]; rows of zeros past the vocabulary
 };
-// What the rounds and the drafts read of the head under it: each column's 128 best screen rows, whatever their distance (the softcap draws
+// What the drafts read of the head under it: each column's 128 best screen rows, whatever their distance (the softcap draws
 // distant logits together).
 inline constexpr ops::ScreenedHeadPolicy kHeadScreenPolicy{.margin = 1.0e6F, .rescored = 128};
 // The screen's rows for a vocabulary, and the screen of its BF16 head (contiguous rows).

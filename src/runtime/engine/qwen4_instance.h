@@ -73,7 +73,8 @@ enum class ResidentExperts : std::uint8_t {
     Never,      // in RAM
 };
 
-// With `plan` (Engine::plan) the construction stops at its VRAM check, before any weight is read:
+// `head_copy`: the output head gets its 5-bit copy where the experts stay in VRAM (ops/certified_head.h: speed alone); a start that does not fit with it tries
+// again without. With `plan` (Engine::plan) the construction stops at its VRAM check, before any weight is read:
 // the RAM plan and the device plan land in *plan, the chat template is compiled as the start's frontend
 // compiles it, and the result is empty. A start's memory refusals become EnginePlan::fits false; anything
 // else throws as a start would (the fast paths' and --a8-activations' refusals among them, which both make
@@ -91,7 +92,7 @@ enum class ResidentExperts : std::uint8_t {
                                                       EnginePlan* plan = nullptr,
                                                       std::shared_ptr<expert_offload::HostSlotPool> slot_pool = nullptr,
                                                       const std::shared_ptr<ModelShelf>& shelf = nullptr,
-                                                      ResidentExperts experts = ResidentExperts::WithRoom);
+                                                      ResidentExperts experts = ResidentExperts::WithRoom, bool head_copy = true);
 
 // The default prefill chunk with resident experts (EngineOptions::prefill_chunk 0).
 inline constexpr std::uint32_t kResidentPrefillChunk = 4096;

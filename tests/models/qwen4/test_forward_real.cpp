@@ -1063,8 +1063,8 @@ bool check_decode_widths(const q4::execution::Parameters& parameters, DeviceCont
 
 // --screened-heads (B-03): the screened heads on the artifact's own heads and 2-bit screens (an artifact
 // converted with --proposal --screen-heads), over real hidden states: the final mixer's output at every
-// position of TOKENS' prefill. Per position: the screened LM head's argmax (ops::screened_head_logits,
-// the screened-lm-head fast path) against the exact head's, and the screened proposal head's draft and
+// position of TOKENS' prefill. Per position: the screened LM head's argmax (ops::screened_head_logits; the
+// screen is a DSpine2 drafter's) against the exact head's, and the screened proposal head's draft and
 // four ranks (ops::screened_head_top, the MTP drafter's screened head) against the exact proposal
 // head's; the normalizer's error is reported. The policy is the Forward's (margin 5, 64 rows). Fails
 // when either agreement is below 99.5 % (Basalt reports 99.93 % for its draft screen).
@@ -1508,7 +1508,8 @@ int main(int argc, char** argv) {
                 load.speculative          = SpeculativeBackend::Mtp;
                 load.proposal_head        = ProposalHead::Optimized;
                 load.proposal_head_screen = true;
-                load.screened_lm_head     = true;
+                load.lm_head_screen       = true;
+                load.fit_lm_head_screen   = true;
                 continue;
             }
             if (jobs.empty() || i + 1 >= argc) { throw std::invalid_argument(arg + " needs a token list before it and a value"); }
@@ -1672,7 +1673,7 @@ int main(int argc, char** argv) {
                 EngineOptions options;
                 options.kv_cache       = job.kv;
                 options.a8_activations = a8_activations;
-                q4::FastPathSelection selection = q4::select_fast_paths(model->config(), false, options);
+                q4::FastPathSelection selection = q4::select_fast_paths(model->config(), options);
                 for (const FastPath path : job.dropped) {
                     selection.paths.erase(std::remove(selection.paths.begin(), selection.paths.end(), path),
                                           selection.paths.end());

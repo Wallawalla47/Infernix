@@ -375,15 +375,6 @@ private:
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
              runtime::TokenMaskProvider* masks = nullptr, bool copied = false,
                  const DraftPaths* paths = nullptr, std::span<const PinnedUpload> beside = {});
-    // `allowed`: a grammar round's masks on the device, one a column, or null: such a round then reads the whole head.
-    void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks, int batch, const Tensor& selectors,
-                     const Tensor* allowed = nullptr);
-    // What the rows of a decode round of n columns draw from the screen, the same for all, or none.
-    [[nodiscard]] std::optional<ScreenedDraw> round_draw(std::span<const SequenceHandle> rows, int n, const runtime::TokenMaskProvider* masks);
-    // Whether a verification's head waits for its grammar masks: some row has a grammar, and the screen serves the round.
-    [[nodiscard]] bool grammar_screen(std::span<const SequenceHandle> rows, int n, const runtime::TokenMaskProvider* masks);
-    // The tokens the grammar mask of column c leaves, the vocabulary without one.
-    [[nodiscard]] int allowed_tokens(int c, bool constrained) const noexcept;
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {},
                       bool probe = false, bool prompt_math = false, bool copied = false,
@@ -570,11 +561,7 @@ private:
     std::uint64_t graph_allowance_ = 0, graph_bytes_ = 0;
     std::vector<DecodeGraphExecutable> graphs_, stock_graphs_, proposals_, histories_;
     std::array<float, kMaxDrafts> odds_{}; // the last proposal's confidence
-    int support_ = 0; // the round's columns drawn from a screened support
-    int need_ = 1;    // the rows each of them needs (ScreenedDraw)
-    int leads_ = 0;   // the round's columns whose top row is read back (banned_lead)
     void read_results(std::span<const PinnedResult> results);
-    void whole_head(int columns);
     // --lora: whether a prompt call of the lane, and the head of a round of `rows`, take the adapter's terms; and the round's
     // columns that do (`selectors`: each row's lane).
     [[nodiscard]] bool adapts_prompt(const Lane& l) const { return !model_.dynamic_lora || l.gate.cut(); }

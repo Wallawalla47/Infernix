@@ -321,15 +321,11 @@ NVIDIA's quantization-aware distillation of the model, bit-exactly
 - The MTP drafter is re-quantized as for the other imports (`q8_g32_fp16` projections, `q4_g64_fp16`
   experts from the experts' exact values), the only weights not held exactly.
 - `--screen-heads` adds 2-bit copies of `lm_head` (178.8 MB) and of the proposal head (94.4 MB),
-  after every other object; every other tensor is unchanged. Only the screened heads read them: the
-  MTP drafter's draft head with `--lm-head-draft` (decode +1.6 % at MTP 3), and the `screened-lm-head`
-  fast path for greedy rounds, on by default for this artifact (16- and 4-bit expert activations) with INT8 KV
-  and every format below it (FP8, NVFP4, K8V4, K4V2; decode +7.5 % plain, +3.7 % at MTP 3 on INT8; with
-  `--expert-a4-activations` +6.6 % plain; not yet quality-gated) and otherwise `--fast-path screened-lm-head`
+  after every other object; every other tensor is unchanged. Only drafters read them: the
+  MTP drafter's draft head with `--lm-head-draft` (decode +1.6 % at MTP 3), and a DSpine2 drafter without a shortlist
   ([design §19.3.30](maintainer/qwen3_8-flash-next-design.md#19330-screened-heads-a-2-bit-screen-of-the-draft-and-lm-heads-2026-10-23-measured-2026-10-25)).
-  NVIDIA's NVFP4 Dense8, converted without the screens, gets the LM head's screen fitted at load from its 8-bit head
-  (178.8 MB, only where the path runs) and the path on by default with the same KV formats since 2026-12-14 (decode
-  0.1-3.6 % faster over plain and DFlash2 runs; not yet quality-gated).
+  Replies compute the whole LM head. NVIDIA's NVFP4 Dense8, converted without the screens, gets the LM head's screen fitted at load from its
+  8-bit head (178.8 MB) where a DSpine2 drafter reads it.
 
 ```text
 python -m tools.convert --model <dir>/Qwen3.8-Flash-Next-FP4-Local --recipe qwen3_8_flash_next_fp4_local \

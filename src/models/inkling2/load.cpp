@@ -607,8 +607,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             static_cast<std::int32_t>(out->draft_ids.size()), static_cast<std::int32_t>(out->config.text.hidden_size),
             out->config.dspark ? static_cast<std::int32_t>(out->config.dspark->markov_rank) : 0);
     }
-    // The target head's screen: for screened-lm-head, and for DFlash2 drafts from the whole vocabulary. None with --no-head-screens.
-    if (options.head_screens && (options.screened_lm_head || (out->config.dflash2 && !options.proposal_enabled() && !options.q8_weights))) {
+    // The target head's 2-bit screen, for DFlash2 drafts from the whole vocabulary. None with --no-head-screens.
+    if (options.head_screens && out->config.dflash2 && !options.proposal_enabled() && !options.q8_weights) {
         out->screen_bytes = ops::screened_head_screen_bytes(head_screen_rows(static_cast<std::int32_t>(out->config.text.vocab_size)),
                                                             static_cast<std::int32_t>(out->config.text.hidden_size));
     }

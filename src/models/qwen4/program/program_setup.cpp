@@ -214,9 +214,10 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     d.io.columns        = align(d.io.rows + 4ULL * io_rows);
     d.io.gate           = align(d.io.columns + 4ULL * columns);
     d.io.divisor        = d.io.gate + 4; // I32: plain decode's one-column CPU divisor this round
-    d.io.draw           = d.io.divisor + 4; // I32: whether a screened round samples (ForwardBatch::head_draw)
-    d.io.mask_slots     = d.io.draw + 4; // I32 [kScreenedHeadMaxColumns]: a screened round's masks (ForwardBatch::head_rows)
-    d.io.costs          = (d.io.mask_slots + 4 * ops::kScreenedHeadMaxColumns + 63) / 64 * 64; // ops::offloaded_moe::MissCostParams, on its boundary
+    d.io.head_ranks     = d.io.divisor + 4; // I32 [kCertifiedHeadMaxColumns] and the two behind it: ForwardBatch::head_ranks, head_slack and head_rows
+    d.io.head_slack     = d.io.head_ranks + 4 * ops::kCertifiedHeadMaxColumns;
+    d.io.mask_slots     = d.io.head_slack + 4 * ops::kCertifiedHeadMaxColumns;
+    d.io.costs          = (d.io.mask_slots + 4 * ops::kCertifiedHeadMaxColumns + 63) / 64 * 64; // ops::offloaded_moe::MissCostParams, on its boundary
     d.io.ngram          = align(d.io.costs + sizeof(ops::offloaded_moe::MissCostParams));
     d.io.mtp_ids        = align(d.io.ngram + row_bytes * heads * columns);
     d.io.mtp_cells      = align(d.io.mtp_ids + 4ULL * (columns + 1));
@@ -651,10 +652,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     dflash_process_calibration_.reset();
     // The reproducible route keeps its present width choices.
     dflash_process_calibration_.by_position = options_.free_cache_resume;
-    screened_head_  = options_.screened_lm_head;
-    if (screened_head_ && !parameters_.output_head_screen) {
-        throw std::logic_error("Qwen4: screened-lm-head needs the LM head's bound screen");
-    }
+    screened_head_ = options_.certified_head && parameters_.certified_head; // a head whose packing did not fit has no copy
     probe_ngram_volume();
 
     // Every fixed allocation below is checked against the plan and against device free memory

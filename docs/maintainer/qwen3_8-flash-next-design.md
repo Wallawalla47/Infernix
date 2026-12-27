@@ -12269,33 +12269,19 @@ They are the artifact's last objects; the loader binds a copy only for the path 
 - The MTP drafter's draft head with `--lm-head-draft`, whenever the artifact carries the proposal head's
   screen (and the head is `q4_g64_fp16` at H 2,560). Draft-only: verification is unchanged, greedy text
   is the same, a seeded sampled request may draw other text (the drafts and their laws differ).
-- `screened-lm-head` (fast path; on by default for NVIDIA FP4-Local with INT8 KV, where it was measured
-  faster, by the owner's decision ahead of its quality gate; elsewhere `--fast-path screened-lm-head`;
-  it runs only where the loader bound the LM head's screen): decode and verification rounds of at most 16
-  columns whose every row is greedy, without penalties, grammar or token constraint; other rounds keep
-  the exact head and the two kinds keep their own graphs (request-coupling). Rows outside the selection
-  keep screen scores, which only an argmax reads there. Sampled rows are excluded because their
-  softmax over every row (and top-p / min-p cuts near its tail) would read the screen's error (rms
-  about half a logit), which no cheap certified bound limits; Basalt's approximate tail cost KLD
-  +0.0017.
+- The LM head's screen: a DSpine2 drafter's candidates where it drafts from the whole head. Until 2026-12-27 replies could take it too
+  (`screened-lm-head`), which could keep a token from being drawn; they compute the whole head
+  ([model-quality.md](model-quality.md) §6.7).
 - **A screen fitted at load** (2026-12-14). An artifact whose row-split q8_g32_fp16 head has no
   `screen/output_head` (NVIDIA's NVFP4 Dense8, converted without `--screen-heads`) gets one from
   `ops::screened_head_fit` (the converter's `grouped_mse_norm` with fewer scale candidates, from the stored
   8-bit head's values rather than the source's BF16), 178.8 MB beside the weights, only where
-  `screened-lm-head` will run (asked for, or qualified in the configuration). The path is registered there
-  since 2026-12-14, measured faster against the exact head on 2026-12-14 (RTX 5090, INT8 KV, `decode_quality_gen` 16 x (512 + 256) greedy, two rounds in reversed order, decode-phase seconds): plain one lane -1.1 % and -0.8 %, DFlash2 one lane -1.7 % and -0.1 %, two lanes -3.6 % and -3.0 %, with the screen's 178.8 MB taken from the expert cache; its greedy ids differ from the exact head's in 4 (plain) to 14 (DFlash2) of 16 segments, as the stored screen's do on NVFP4-QAD Dense8 (5 of 16) and as the exact head's own plain and DFlash2 routes do (15-16 of 16), and judged against the lossless route the mean regret moved 0.053 -> 0.062 plain, 0.087 -> 0.083 and 0.066 -> 0.037 with DFlash2 (NVFP4-QAD Dense8's stored screen: 0.0286 -> 0.0290 plain). The fit's own load time was not measured apart from the start.
-  Its first push judged the fit from config.json, which does not record the dense format the registry is keyed by, so the
-  default route fitted no screen and ran the exact head (9,655 expert frames, the exact arm's) until the fix the same day:
-  the fit and the selection now read the plan's stored formats, the default route holds the screen (9,589 frames, the
-  screened arm's ids token for token), and `--no-fast-path screened-lm-head`, refused until then, leaves the fitted
-  screen out (the qwen4 `head_screen` real case).
+  a DSpine2 drafter drafts from the whole head. The fit's own load time was not measured apart from the start.
 
 **Measured (ABBA, RTX 5090, NVIDIA FP4-Local, INT8 KV, 2026-10-25).** The screened draft head, MTP 3 with
 `--lm-head-draft`: decode +1.6 % (4 of 4 blocks, worst +1.2 %); with automatic draft lengths +6.3 % pooled,
-but that bench's control repeat itself moved +3.6 % (the lengths vary between runs). screened-lm-head:
-plain decode (pp1024+tg256) +7.5 % (4 of 4, worst +7.2 %), MTP 3 +3.7 % (4 of 4, worst +3.3 %). The
-estimates were draft step 94 MB instead of 178 MB and verification about 0.18 GB instead of 1.27 GB per
-round.
+but that bench's control repeat itself moved +3.6 % (the lengths vary between runs). The estimate was a draft step of
+94 MB instead of 178 MB.
 
 ### 19.3.31 `--a8-activations`: 8-bit activations (2026-10-27; LOSSY, opt-in)
 
@@ -12751,8 +12737,8 @@ of device memory, inside the graph reserve (the expert frames did not change). D
 constructor captures, instantiates and uploads every graph a round may replay, after the expert cache is sized and
 warm-started and the drafters exist, and launches none (`ProgramImpl::capture_graph_set`, `program/graph_set.cpp`).
 Each first use otherwise puts a 13-14 ms `cudaGraphInstantiate` on the request path (five of them were 4.7 % of a
-stored 16K decode window). The set follows `decode()` and `commit()`: a decode graph per batch size (a screened one up
-to 16 columns with screened-lm-head) and, with a drafter, its one-column catch-up (MTP's, else DFlash2's context);
+stored 16K decode window). The set follows `decode()` and `commit()`: a decode graph per batch size (a second one up
+to 16 columns with the certified head) and, with a drafter, its one-column catch-up (MTP's, else DFlash2's context);
 the verifying row counts (one row up to `max_width`; with pair speculation two rows, up to 1 + min(2, drafts)
 columns each), each with its verification (and screened)
 graph, commit graph and MTP catch-up per width; MTP draft graphs per verifying row count and draft length (the
@@ -13191,8 +13177,7 @@ every reader takes bf16_p12 (`packable_objects`, `load.cpp`):
   is 16 columns), the stream MMA to 128, the packed TMA MMA beyond. Op: 1.00-1.06x
   at T <= 8, 0.93x at 16, 0.87-0.94x at 17-32, 0.60-0.66x at 33-128, against the BF16 routes.
 - *Text head* [248320, 2560] (recipe A, FP8, FP4-Local; not while its 2-bit screen is bound, whose rescore reads BF16
-  rows; the screen is bound only with a KV format where screened-lm-head is qualified in some configuration, so
-  FP4-Local's head packs at the default BF16 KV, candidates IP-01): `ops::projection_fp32` reads it through the direct
+  rows; it is bound for a DSpine2 drafter alone, so the head packs by default, candidates IP-01): `ops::projection_fp32` reads it through the direct
   MMA with 4 K slices, 64 columns a pass (width-invariant).
   Op: 562-577 against 705 us at T = 1-16 (1.24x), 589-853 against 2,325-3,048 us at T = 24-64.
 - *HC mixers* W_down + inject [324, 10240] and W_up [10240, 320] (recipe A, FP8, FP4-Local, IQ3_S; not on a GGUF
@@ -14018,7 +14003,7 @@ is asked as a prefill call, since ggml-bf16-prefill's wide tiles are a prefill r
 exact up to 511 columns). `infernix_qwen4_prefill_group_real_test` compares
 each grouped prompt's readout, greedy reply and next-turn resume with its alone run's: bit for bit where the path
 is off, counted where it runs. Both arms run without the selected fast paths that couple a decode round's columns
-(`q8-sliced-k`, the FP8 pair routes, `screened-lm-head`, `dflash2-pairs`, and `gdn-conv-fused` where rows verify):
+(`q8-sliced-k`, the FP8 pair routes, `dflash2-pairs`, and `gdn-conv-fused` where rows verify):
 a reply decodes beside the other lanes, and with them 5 of NVIDIA Dense8's 14 replies decoded so differed from
 their alone runs with no group formed (2026-12-02; without `q8-sliced-k` and `dflash2-pairs` still 2 of the 3
 DFlash2 chat replies, from `gdn-conv-fused`). With the path forced on QAD Dense8 the eight grouped prompts of one run (four token

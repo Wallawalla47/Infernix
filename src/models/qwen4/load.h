@@ -46,15 +46,13 @@ public:
     // What --weights dense8 converts at load (LoadOptions::dense8), its time unset; none without the option or on a Dense8 artifact.
     [[nodiscard]] std::optional<WeightConversionSummary> dense8_conversion() const;
     [[nodiscard]] std::uint32_t public_token_count() const;
-    // Whether the LM head has its 2-bit screen: bound from the artifact (LoadOptions::lm_head_screen, screened_lm_head)
+    // Whether the LM head has its 2-bit screen: bound from the artifact (LoadOptions::lm_head_screen)
     // or fitted at load (fits_head_screen).
     [[nodiscard]] bool has_output_head_screen() const;
-    // Whether the LM head has its screen or is one the load fits a screen for when asked (fits_head_screen with
-    // LoadOptions::fit_lm_head_screen): select_fast_paths' `output_head_screen`, so a --no-fast-path screened-lm-head
-    // that leaves the fit out still names a path the configuration selects.
-    [[nodiscard]] bool head_screen_available() const;
     // Device bytes of the screen the load fits (execution::Parameters, beside the weights' arena); 0 when none.
     [[nodiscard]] std::uint64_t fitted_head_screen_bytes() const;
+    // Device bytes of the LM head's 5-bit copy (LoadOptions::certified_head; execution::Parameters, beside the weights): 0 where the head's loaded form has none.
+    [[nodiscard]] std::uint64_t certified_head_bytes() const;
     // Device bytes of the DSpine2 drafter's tables of the target's head and embedding (execution::Parameters, beside
     // the weights; execution::dspine2_table_bytes); 0 without the drafter.
     [[nodiscard]] std::uint64_t dspine2_table_bytes() const;
@@ -94,7 +92,7 @@ private:
 [[nodiscard]] bool is_qwen4(const artifact::Reader& reader);
 
 // The load fits the LM head's 2-bit screen (ops::screened_head_fit, 2.25 bits a weight: 178.8 MB on Flash-Next's
-// 248,320 x 2,560 head) for the screened-lm-head fast path: LoadOptions::fit_lm_head_screen, Generation, no stored
+// 248,320 x 2,560 head) for DSpine2's drafts from the whole head: LoadOptions::fit_lm_head_screen, Generation, no stored
 // screen/output_head, and a row-split q8_g32_fp16 head [vocab, hidden] at a width the screen kernels are built for
 // with vocab a multiple of 16 (Flash-Next Dense8, recipe C). A BF16 head (recipe A, the FP8 import, FP4-Local) is not
 // in the fit's domain: those need a converted screen (--screen-heads).

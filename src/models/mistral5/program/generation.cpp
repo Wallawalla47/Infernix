@@ -354,112 +354,13 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     auto hidden = prompt_rows(PromptRows::Hidden, n);
     trunk_forward(model_, ids, call, hidden, nullptr, main_, expert_, device_.execution_view(),
                   experts_beside());
-    if (head && !(decode && model_.target_screen)) {
+    if (head) {
         const int scores = verify ? n : batch;
         auto logits = plan_.logits.bind(backing_).slice(1, 0, scores);
         const auto lanes = decode ? head_lanes(selectors, scores / batch) : ops::LoraLaneMask{}; // a prompt's lane is decided eagerly
         const bool adapted = !model_.dynamic_lora || (decode ? !stock_decode : selected);
         vocabulary_logits(model_, hidden.slice(1, n - scores, scores), logits, main_, stream, adapted ? &lanes : nullptr);
     }
-}
-
-// Only the candidate leaves the head outside the captured trunk.
-// Read the actual compact batch at each step, including any new
-// constraints. Never feed estimates into a sampled distribution,
-// a forced-history observation or a masked/penalized argmax.
-void Program::decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks,
-                          int batch, const Tensor& selectors, const Tensor* allowed) {
-    const int n = batch * width;
-    const auto stream = device_.stream;
-    const auto hidden = plan_.hidden.bind(backing_).slice(1, 0, n);
-    auto logits = plan_.logits.bind(backing_).slice(1, 0, n);
-    support_ = leads_ = 0;
-    // An adapted head's rows all take their term: the screen ranks its scores with them. A draw's support and a round with a held-back token read the whole head.
-    const bool gated = gated_round(rows), adapted = model_.call_lora(gated).head.present();
-    const auto lanes = head_lanes(selectors, width);
-    bool eligible = n <= ops::kScreenedHeadMaxColumns;
-    bool banned = false, grammar = false;
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        const auto& request = lane(rows[i]).options;
-        const auto& s = request.sampling;
-        const bool constrained = masks && masks->constrained(i);
-        banned |= masks && masks->reasoning_ban(i).active();
-        grammar |= constrained;
-        eligible &= !s.presence_penalty && !s.frequency_penalty && request.constraint.empty() && !constrained && s.temperature == 0;
-    }
-    const auto sampled = grammar && !allowed ? std::nullopt : round_draw(rows, n, masks);
-    eligible &= !(adapted && banned);
-    // The draw takes a banned token out itself, but the screen's rows reach only so far below it (banned_lead).
-    const auto read_leads = [&] {
-        if (!banned) { return; }
-        auto top = plan_.leads.bind(backing_).slice(0, 0, n);
-        ops::argmax(logits, top, model_.head.n, stream);
-        leads_ = n;
-    };
-    if (sampled) {
-        const auto& head = model_.head;
-        WorkspaceArena work(plan_.sample.bind(backing_));
-        auto counts = plan_.support.bind(backing_).slice(0, 0, n);
-        const bool rows_bf16 = head.qtype == QType::BF16;
-        const Tensor matrix = rows_bf16 ? Tensor(const_cast<void*>(head.qdata), DType::BF16, {head.k, head.n}) : Tensor{};
-        ops::screened_head_support(hidden, matrix, rows_bf16 ? Weight{} : head, *model_.target_screen, head.n,
-                                   {sampled->margin, sampled->rescored}, logits, counts, work, stream, sampled->ranks, allowed);
-        if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
-        support_ = n;
-        need_ = sampled->need;
-        // A top_k draw keeps rows enough beside the withheld ones.
-        if (sampled->ranks == 1) { read_leads(); }
-        return;
-    }
-    if (!eligible) {
-        vocabulary_logits(model_, hidden, logits, main_, stream, gated ? &lanes : nullptr);
-        return;
-    }
-    const auto& head = model_.head;
-    WorkspaceArena work(plan_.sample.bind(backing_));
-    Tensor terms;
-    if (adapted) {
-        terms = work.alloc(DType::FP32, {logits.ne[0], n});
-        head_lora_terms(model_.call_lora(gated).head, hidden, terms, work, stream, gated ? lanes : ops::LoraLaneMask{});
-    }
-    const Tensor* const addend = adapted ? &terms : nullptr;
-    if (head.qtype == QType::BF16) {
-        const Tensor matrix(const_cast<void*>(head.qdata), DType::BF16, {head.k, head.n});
-        ops::screened_head_logits(hidden, matrix, {}, *model_.target_screen, head.n, {}, logits, work, stream, nullptr, addend);
-    } else {
-        ops::screened_head_logits(hidden, {}, head, *model_.target_screen, head.n, {}, logits, work, stream, nullptr, addend);
-    }
-    if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
-    read_leads();
-}
-
-std::optional<ScreenedDraw> Program::round_draw(std::span<const SequenceHandle> rows, int n, const runtime::TokenMaskProvider* masks) {
-    if (!model_.target_screen || !plan_.support.region.bytes || n > kSupportColumns || plan_.sampled_drafts ||
-        model_.call_lora(gated_round(rows)).head.present()) {
-        return {};
-    }
-    std::optional<ScreenedDraw> all;
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        const auto& request = lane(rows[i]).options;
-        const auto own = request.constraint.empty() ? screened_draw(request.sampling, masks && masks->constrained(i)) : std::nullopt;
-        if (!own || (i && *own != *all)) { return {}; }
-        all = own;
-    }
-    return all;
-}
-
-bool Program::grammar_screen(std::span<const SequenceHandle> rows, int n, const runtime::TokenMaskProvider* masks) {
-    bool grammar = false;
-    for (std::size_t i = 0; masks && i < rows.size(); ++i) { grammar |= masks->constrained(i); }
-    return grammar && round_draw(rows, n, masks);
-}
-
-int Program::allowed_tokens(int c, bool constrained) const noexcept {
-    const int vocab = model_.head.n, stride = (vocab + 31) / 32;
-    if (!constrained) { return vocab; }
-    int count = 0;
-    for (const auto word : std::span(masks_).subspan(static_cast<std::size_t>(c) * stride, stride)) { count += std::popcount(word); }
-    return count;
 }
 
 bool Program::gated_round(std::span<const SequenceHandle> rows) {
@@ -469,13 +370,6 @@ bool Program::gated_round(std::span<const SequenceHandle> rows) {
 ops::LoraLaneMask Program::head_lanes(const Tensor& selectors, int width) const {
     if (!model_.dynamic_lora) { return {}; }
     return {static_cast<const std::uint8_t*>(plan_.cut_switch.bind(backing_).data), static_cast<const int*>(selectors.data), width};
-}
-
-// The rounds a screen drew over too narrowly: none of an adapted head's.
-void Program::whole_head(int columns) {
-    support_ = leads_ = 0;
-    auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
-    vocabulary_logits(model_, plan_.hidden.bind(backing_).slice(1, 0, columns), logits, main_, device_.stream);
 }
 
 namespace {
@@ -677,11 +571,6 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             throw;
         }
     }
-    support_ = leads_ = 0;
-    // A grammar advances over the round's drafts, so a verification's masks come first where the screen reads them (chain.cpp).
-    if (decode && head && model_.target_screen && !(verify && grammar_screen(rows, n, masks))) {
-        decode_head(rows, width, masks, batch, sparse.batch.table_rows);
-    }
     if (plan_.drafts && !verify && !segments.empty()) {
         for (const auto& part : segments) {
             record_history(rows[0], part.first, part.columns, false,
@@ -864,19 +753,8 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
         for (const auto& s : rows) { index_copies(s.lane, lane(s).processed); }
     }
     auto* drawn = static_cast<int*>(results_->data());
-    const std::array<PinnedResult, 4> told{{{drawn, out.data, n * sizeof(int)}, {drawn + n, faults.data, n * sizeof(int)},
-                                            {drawn + 2 * n, support_ ? plan_.support.bind(backing_).data : nullptr,
-                                             support_ * sizeof(int)},
-                                            {drawn + 3 * n, leads_ ? plan_.leads.bind(backing_).data : nullptr,
-                                             leads_ * sizeof(int)}}};
+    const std::array<PinnedResult, 2> told{{{drawn, out.data, n * sizeof(int)}, {drawn + n, faults.data, n * sizeof(int)}}};
     read_results(told);
-    bool cut = support_ && std::any_of(drawn + 2 * n, drawn + 3 * n, [&](int kept) { return screened_short(kept, need_, vocab); });
-    for (int i = 0; i < leads_; ++i) { cut |= banned_lead(provider->reasoning_ban(i), {drawn + 3 * n + i, 1}, {drawn + i, 1}); }
-    if (cut) {
-        // A support may have been cut: the round draws again from the whole head.
-        whole_head(n);
-        return draw(rows, decode, provider, readout);
-    }
     if (read_on_device) {
         const auto* const record = static_cast<const float*>(read_back_->data());
         readout->top_logprob = record[0];

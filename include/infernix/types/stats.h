@@ -374,6 +374,9 @@ struct LoadSummary {
     // head_screens asks for one; this
     // says one was bound (the artifact's head and drafter take it).
     bool draft_head_screen = false;
+    // The device bytes of the output head's 5-bit copy, by which a round finds the few rows that its draws can read and computes those with the
+    // head itself: the same tokens as from the whole head (ops/certified_head.h). 0: every round computes the whole head.
+    std::uint64_t certified_head_bytes = 0;
     std::string architecture;
     std::string model_name;
     // EngineOptions::lora_path: the adapter applied, as "<directory>: <modules, rank, scale, factor type, base>";

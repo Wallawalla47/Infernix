@@ -325,12 +325,9 @@ do not depend on where its experts are or on the draft beside it. Longer calls s
 - The checkpoint-scaled matrices run as Q8, as MXFP8 with the stored scales (`--reference`, `--a8-activations`) or as BF16. The default
   inputs are BF16.
 - The shared and dense feed-forwards apply the clamped square to the FP32 sum.
-- The head gives FP32 logits. In decode and verification rounds of an Engine with one or two lanes its 2-bit screen finds the candidates and the
-  full head scores them (`screened-lm-head`). What a draw needs decides how many: with min-p alone every row inside the bound of what could
-  be drawn, and the whole head for a column with more than 256 such rows; with top-k, of whose tokens the sampler takes 20 at most, the
-  128 best rows. Penalties, and top-p without top-k, read the whole head.
-- Under a grammar the screen sees only the tokens the grammar allows, so the masks are made before the head runs. A column with fewer rows than
-  its draw needs, though the grammar allows more, draws again from the whole head.
+- The head gives FP32 logits, of every token in every round. Until 2026-12-27 decode and verification rounds could
+  take their candidates from the head's stored 2-bit screen (`screened-lm-head`). A token that the screen ranked too
+  low could not be drawn, so the path was removed; nothing reads the artifact's `screen/output_head` any more.
 - The proposal head has a screen of its own for drafts.
 
 ### 9.10 Vision tower

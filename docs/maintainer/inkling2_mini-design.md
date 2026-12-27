@@ -1286,16 +1286,13 @@ experts and weights.
   from those counts) ~14 % of the matrix loads before the PDL wait instead of ~42 %. With 4-warp CTAs (three an SM; same bits) packed K2 saves 1.1 % at one column but
   costs 1.6 % at 2 and 4.4 % at 8, the widths of decode at C ≥ 2 and of DSpark's verify, so K2 stays BF16. Why W_o
   loses is not established.
-- **Screened (`screened-lm-head`; built 2026-12-22, [model-quality.md](model-quality.md) §6.7).** The packed head took 398 µs of a 7.8 ms
-  drafted round at every width up to 8 (DRAM-bound), and DFlash2's seven columns as much again. At load `ops::screened_head_fit` makes a
-  2-bit copy of the BF16 rows (`models/inkling2/draft_head.*`, 130 MB; the vocabulary's 200,058 rows are padded to whole 16-row items). A
-  round's columns are scored on the copy, and each column's 128 best rows get the exact head's logits in the decode GEMV's sums, straight
-  from the packed planes (`screened_head_support` at `kScreenedGemvHidden`); every other row is -infinity, which the softcap keeps. The
-  128 are the best whatever their distance: the softcap draws distant logits together, so a margin would not bound a probability. A row
-  takes the screen by its own sampling alone (greedy, or at most 20 candidates; no penalty, mask or whole-vocabulary draw): a round with
-  another kind of row reads the whole head, and the screened rows then take their form on top (`ProgramImpl::sample_behind`). The graphs
-  that draw hold the screened head; rounds that draw outside them run the forward-only graphs with the whole one. DFlash2's candidates
-  without the shortlist are `screened_head_candidates`' sixteen. The screen takes 88 µs where the head took 398, once for the drafts and once for the round (node timeline).
+- **2-bit screen for drafts.** `ops::screened_head_fit` makes a 2-bit copy of the BF16 rows (`models/inkling2/draft_head.*`, 130 MB; the vocabulary's
+  200,058 rows padded to whole 16-row items) for a DFlash2 companion without `--lm-head-draft`: its sixteen candidates a column are
+  `screened_head_candidates`' from the 128 best rows, 88 µs where the head took 398 (node timeline). It changes drafts, never the output.
+- **Only the tokens that can be drawn (tried 2026-12-27, not kept).** `ops/certified_head.h`, by which Qwen4-35B-A3B's rounds leave out rows that no draw can
+  read, took 11 to 35 % less time than the packed head on recorded columns, yet a round as long as before (8.84 against 8.83 ms, 22 replies, A B B A): 2,500 to
+  33,000 rows a column lie above the 24th best logit's bar, where the 35B has 250 to 800. Its copy would take 317 MB. The softcap needed a rule of its own: far from
+  zero distant logits round to one value, so every row has to be computed there.
 - **8-bit weights (`--q8-weights`, approximate, opt-in).** At load (`models/q8_weights.h`) the K2 parents, the
   sink/taps parents and the head become Q8_G32_FP16 RowSplit (`ops/q8_g32.h`: int8 codes, an FP16 scale fl16(max / 127)
   per 32 values) and their BF16 copies are freed; the head is then not packed. The fused projections read Q8 storage

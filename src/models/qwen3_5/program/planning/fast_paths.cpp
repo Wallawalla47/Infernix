@@ -766,7 +766,6 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // The offloaded MoE layers' BF16 router (the Qwen3.5-122B-A10B: 256 experts plus the shared expert's
     // score at H 3,072); the resident MoE models route their prefill through SparseMoe's own MMA router.
     case FastPath::RouterMma: return configuration.offloaded_experts;
-    case FastPath::ScreenedLmHead: return false; // Qwen3.8-Flash-Next's screened head only
     // Every Qwen3.5 artifact has GDN layers; qualified on the 27Bs with INT8 KV (kQualified).
     case FastPath::Fp16GdnState: return true;
     // Chains whose drafts carry their proposal laws: DFlash2's, and MTP's under sampled-mtp-drafts

@@ -328,31 +328,16 @@ text it was not fitted to 1-2 % greedy (level sampled) on this model and 3 % on 
 DFlash2 gave no gain
 ([measurements](maintainer/qwen4_35b_a3b-design.md#121-the-optimised-auto-configuration-r14-the-fastest-toks)).
 
-On Dense8 with its head screens, greedy rounds score the LM head through its 2-bit screen and rescore the closest rows
-exactly (the `screened-lm-head` fast path, on by default since 2026-12-05). Against the exact head (INT8 KV, DFlash2
-auto with the proposal head, 16 requests of 512 + 256 tokens, two rounds, decode phase): one lane 6.95 s against
-7.06-7.07 (-1.5 %), eight lanes 24.86-24.92 against 25.67-25.75 (-3 %), the same tokens in all four runs. Since 2026-12-22 sampled
-rounds take the screen too, and so do requests with a presence penalty of up to 2 (the model's own setting without
-thinking is 1.5): each column's 128 best rows get the exact head's logits, the others leave the draw. With thinking on, sampled replies decode 3.2 % faster (2.3 and 4.1 % in two pairs of servers).
-With the penalty it is 3.0 % (3.2 and 2.8 %). All 48 replies, 24,256 tokens, are the whole head's, token for token. Since 2026-12-27
-requests with a grammar take the screen too, and every request with tools or a JSON schema has one: the screen lists only the
-rows that the grammar allows at each position, so the 128 best of them are exact whatever free text's best tokens are. On
-the FP8 artifact a round of text with tools takes 3 to 4 % less time and one inside a schema's JSON 2 %. On Dense8, whose
-8-bit head is half as large, it is 2.5 to 4.3 % for text and 1 % for agent turns; inside a schema's JSON the whole head
-stays, as the round would wait for the mask (one request, seven fixed drafts, 2026-12-27).
-A frequency penalty, a negative presence penalty and, under a grammar, a LoRA adapter on the head read the whole head. The drafter on the full text head (`full-head`, in
-place of the proposal head) was mixed in the same runs: one lane greedy 1.5 % slower, two lanes sampled 2 % faster,
-four lanes 0.5 % slower, eight level; the proposal head stays.
+Every token that a reply can take is computed with the output head itself. On the bit-exact artifact, whose head has
+16 bits, a round first bounds every logit with a 5-bit copy of the head and leaves out only the tokens that no draw
+can reach; a few hundred of the 248,320 are left to compute as a rule. Replies are the whole head's token for token,
+on every route ([evidence](maintainer/model-quality.md#67-fast-path-registry)). That takes 3.2 % off a round (4.97
+against 5.14 ms, one request, INT8 KV, RTX 5090) and 350 MB of VRAM; `--no-head-screens` leaves the copy out. Dense8's
+and the FP8 artifact's rounds were no faster with it and compute the whole head. The drafter on the full text head
+(`full-head`, in place of the proposal head) was mixed on Dense8: one lane greedy 1.5 % slower, two lanes sampled 2 %
+faster, four lanes 0.5 % slower, eight level; the proposal head stays.
 
-The bit-exact and FP8 artifacts screen their BF16 heads the same way, by default since 2026-12-05 wherever the
-artifact carries the head screens (`--screen-heads`) and the KV cache is INT8 or narrower (the formats the path is
-registered on; with BF16 KV the head stays exact). Against the exact head, greedy, 16 requests of 512 + 256 tokens,
-INT8 KV, wall seconds, two runs an arm: the bit-exact artifact plain at one lane 18.22-18.23 s against 19.72
-(-7.6 %); the FP8 artifact plain at one lane 24.19-24.23 against 25.45-25.52 (-4.9 %), DFlash2 at one lane
-13.53-13.59 against 13.98-14.02 (-3.2 %), plain at eight lanes 9.59-9.66 against 9.75-9.82 (-1.6 %), and
-`dflash2-rows` at four lanes 9.36-9.43 against 9.73-9.74 (-3.4 %). Every run gave the exact head's tokens on all 16
-requests (verify calls of at most 8 columns; the FP8 artifact's rounds of five to seven requests, up to 14
-columns, were not compared against the exact head). The proposal head's screen (`--screen-heads`) serves MTP with `--lm-head-draft`.
+The proposal head's screen (`--screen-heads`) serves MTP with `--lm-head-draft`.
 
 With the experts in VRAM (the NVFP4 artifacts) and `--draft-tokens auto`, two to eight requests that decode at once
 share *packed* rounds since 2026-12-23: a round verifies up to 16 tokens in all, and each request takes as many of its

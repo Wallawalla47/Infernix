@@ -878,16 +878,9 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
                                           : "the full head");
         }
     }
-    // --no-head-screens binds no LM head screen, which a screened-lm-head candidate needs.
     if (!options.head_screens) {
-        if (std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
-                      FastPath::ScreenedLmHead) != options.fast_path_candidates.end()) {
-            throw std::invalid_argument("--fast-path screened-lm-head needs the LM head's screen, which "
-                                        "--no-head-screens leaves unbound");
-        }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "--no-head-screens: every head is computed whole (no 2-bit screen; screened-lm-head is not "
-                           "selected)");
+                           "--no-head-screens: every head is computed whole (no low-bit copy of a head is loaded)");
     }
     // The model's default prefill chunk. Qwen3.8-Flash-Next's exact route split at 1,024, 4,096
     // and 12,288 tokens gave identical bits (36 perplexity windows of 14,336 tokens; its calls

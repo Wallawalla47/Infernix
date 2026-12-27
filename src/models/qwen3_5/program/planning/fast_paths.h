@@ -145,7 +145,6 @@ struct ConfigurationWeights {
     case FastPath::GgmlBf16Prefill:
     case FastPath::F16AccumulatePrefill:
     case FastPath::RouterMma:
-    case FastPath::ScreenedLmHead:
     case FastPath::PrefillGroups: return true;
     }
     return false;

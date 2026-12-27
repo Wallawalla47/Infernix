@@ -5,7 +5,6 @@
 
 #include "core/temporary_switches.h"
 #include "models/qwen4/config.h"
-#include "infernix/ops/screened_head.h"
 
 #include <algorithm>
 #include <array>
@@ -455,74 +454,10 @@ constexpr std::array kQualified{
     Qualification{FastPath::QsaPrepareFused, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value}},
     // On by the owner's decision of 2026-10-25 (a new path measured faster goes on by default before its
     // quality gate; the owner may turn it off once the gating regime is settled), in the configuration
-    // measured, each against the default route (ABBA, RTX 5090, 2026-10-25):
-    // NVIDIA FP4-Local, INT8 KV: screened-lm-head, plain decode (pp1024+tg256) +7.5 % (4 of 4 blocks, worst
-    // +7.2 %), MTP 3 with --lm-head-draft +3.7 % (4 of 4, worst +3.3 %); it runs where the artifact carries the
-    // LM head's screen (select_fast_paths). f16-accumulate-prefill, pp32768 +5.3 % with the route's row raster
-    // and B fragments (3 of 3), pp4096 neutral. The KV formats below INT8's precision (FP8, NVFP4, K8V4,
-    // K4V2) take them too by the owner's decision of 2026-11-01: neither path's kernels read the KV cache.
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, false, KvCacheStorage::Int8Group64}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8E4M3Row256}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, false, KvCacheStorage::Nvfp4Group16}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, false, KvCacheStorage::Q4KeyVq2Value}},
-    // FP4-Local with --expert-a4-activations (the same head and screen): screened-lm-head measured faster on INT8 KV
-    // (RTX 5090, 2026-11-02, interleaved runs, DFlash2 auto with --lm-head-draft unless plain): plain decode
-    // 117.3 -> 125.0 tok/s (+6.6 %, 2 of 2), the struct fixture 378.3 -> 386.9 (+2.3 %, 3 of 3, the same text and
-    // rounds: 20.24 -> 19.79 ms a round); without it the exact BF16 head took 706 us of a 9.5 ms round after a 16K
-    // prompt (the screen 135 us). The formats below INT8's precision by the owner's rule above.
-    // NVIDIA's NVFP4-QAD Dense8 has this configuration with an 8-bit head (q8_g32_fp16, whose rescore reads its rows by
-    // warps) and its screen: measured faster there too (RTX 5090, 2026-11-18, INT8 KV, pp2048 + tg128, on-off-off-on x 2,
-    // against --no-fast-path screened-lm-head): plain decode 151.4-152.3 -> 153.5-154.7 tok/s (+1.43 %), DFlash2 with
-    // automatic draft lengths 221.1-222.1 -> 224.4-225.2 (+1.46 %), prefill level (+0.41 % and -0.10 %, overlapping).
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Int8Group64}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8E4M3Row256}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Nvfp4Group16}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
-    // NVIDIA NVFP4 Dense8 (Q8 dense, its row-split q8_g32_fp16 head stored without a screen: the load fits one,
-    // ops::screened_head_fit, 178.8 MB): screened-lm-head measured faster against the exact head (RTX 5090,
-    // 2026-12-14, INT8 KV, decode_quality_gen 16 x (512 + 256) greedy, the BF16 P12 n-gram volume, two rounds in
-    // reversed order, decode-phase seconds): plain one lane 33.26 / 33.12 -> 32.88 / 32.85 (-1.1 %, -0.8 %), DFlash2
-    // auto one lane 27.40 / 26.81 -> 26.94 / 26.78 (-1.7 %, -0.1 %), two lanes 46.71 / 46.10 -> 45.03 / 44.72 (-3.6 %,
-    // -3.0 %), with the screen's 178.8 MB taken from the expert cache (65 fewer frames). The greedy ids differ from the
-    // exact head's in 4 (plain) to 14 (DFlash2) of 16 segments, as the stored screen's do on NVIDIA's NVFP4-QAD Dense8
-    // (5 of 16, plain) and as the exact head's own plain and DFlash2 routes do (15-16 of 16); judged against the
-    // lossless route (infernix_decode_quality_judge, 4,096 tokens a run) the mean regret is 0.053 -> 0.062 plain,
-    // 0.087 -> 0.083 and 0.066 -> 0.037 with DFlash2 at one and two lanes. The formats below INT8's precision by the
-    // owner's rule of 2026-11-01.
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, true, KvCacheStorage::Int8Group64}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, true, KvCacheStorage::Fp8E4M3Row256}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, true, KvCacheStorage::Nvfp4Group16}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, true, KvCacheStorage::Q4KeyVq2Value}},
-    // Qwen4-35B-A3B Dense8 (row-split q8_g32_fp16 head and its 2-bit screen at 2,048): screened-lm-head measured faster
-    // against the exact head (RTX 5090, 2026-12-05, INT8 KV, DFlash2 auto with the proposal head, decode_quality_gen
-    // 16 x (512 + 256), two rounds in reversed order; decode-phase seconds summed over requests): one lane greedy
-    // 7.058 / 7.071 -> 6.950 / 6.950 (-1.5 %, -1.7 %), eight lanes greedy 25.67 / 25.75 -> 24.92 / 24.86 (-2.9 %,
-    // -3.5 %), the greedy ids identical in all four. Rounds that draw, or whose rows have a presence penalty, since
-    // 2026-12-22 (docs/maintainer/model-quality.md 6.7). The formats below INT8's precision by the owner's rule of
-    // 2026-11-01 (the head's kernels do not read the KV cache).
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
-    Qualification{FastPath::ScreenedLmHead,
-                  {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
-    // Qwen4-35B-A3B's bit-exact NVFP4 and FP8 artifacts (BF16 dense, the BF16 head and its 2-bit screen at 2,048):
-    // screened-lm-head measured faster against the exact head (RTX 5090, 2026-12-05, INT8 KV, decode_quality_gen
-    // 16 x (512 + 256) greedy, wall seconds, A B B A): the FP8 artifact (experts in RAM, its FP8 n-gram volume) plain one
-    // lane 25.45-25.52 -> 24.19-24.23 (-4.9 %), DFlash2 auto one lane 13.98-14.02 -> 13.53-13.59 (-3.2 %), plain eight
-    // lanes 9.75-9.82 -> 9.59-9.66 (-1.6 %), dflash2-rows four lanes 9.73-9.74 -> 9.36-9.43 (-3.1 % to -3.8 %); the
-    // bit-exact artifact (the BF16 P12 n-gram volume) plain one lane 19.72 -> 18.22-18.23 (-7.6 %). The greedy ids equal
-    // the exact head's on every segment of every run. The formats below INT8's precision by the owner's rule of
-    // 2026-11-01.
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
-    Qualification{FastPath::ScreenedLmHead,
-                  {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
-    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // measured, against the default route (ABBA, RTX 5090, 2026-10-25), NVIDIA FP4-Local on INT8 KV:
+    // f16-accumulate-prefill, pp32768 +5.3 % with the route's row raster and B fragments (3 of 3), pp4096 neutral.
+    // The KV formats below INT8's precision (FP8, NVFP4, K8V4, K4V2) take it too by the owner's decision of
+    // 2026-11-01: its kernels do not read the KV cache.
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, false, KvCacheStorage::Int8Group64}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, false, KvCacheStorage::Nvfp4Group16}},
@@ -1048,14 +983,6 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::Bf16PromptSplit: return false;
     // Every Flash-Next artifact's BF16 router (512 experts plus the shared expert's score).
     case FastPath::RouterMma: return true;
-    // Generation's head through its 2-bit screen (a GGUF import's head has no exact rescore). The head
-    // is not part of the configuration: as a candidate the loader refuses an artifact without the screen
-    // (--screen-heads) or with a head other than BF16 or row-split q8_g32_fp16 (every non-GGUF recipe
-    // stores one of those); qualified, it runs where the loader bound the screen (select_fast_paths).
-    case FastPath::ScreenedLmHead:
-        // Applicability follows the shared screen kernels. Qualification is model-specific.
-        return options.purpose == EnginePurpose::Generation && configuration.dense != DenseKernels::Ggml &&
-               ops::screened_head_width(static_cast<std::int32_t>(configuration.hidden));
     // Every Flash-Next artifact's 36 GDN layers.
     case FastPath::Fp16GdnState: return true;
     // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model), DSpine2's (its tail's filtered law
@@ -1083,15 +1010,6 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     });
 }
 
-bool screened_lm_head_qualified_with(KvCacheStorage kv, std::uint32_t hidden) noexcept {
-    // Packed BF16 KV is qualified as bf16 (fast_path_configuration).
-    const KvCacheStorage qualified = kv == KvCacheStorage::Bf16Packed ? KvCacheStorage::BFloat16 : kv;
-    return std::any_of(kQualified.begin(), kQualified.end(), [&](const Qualification& entry) {
-        return entry.path == FastPath::ScreenedLmHead && entry.configuration.kv == qualified &&
-               entry.configuration.hidden == hidden;
-    });
-}
-
 bool FastPathSelection::selected(FastPath path) const noexcept {
     return std::find(paths.begin(), paths.end(), path) != paths.end();
 }
@@ -1108,7 +1026,7 @@ bool FastPathSelection::request_invariant() const noexcept {
         // fp8-a8-pair (either scale grain) a dense problem, by its column count in the call, which batched rounds
         // and grouped prompts share between requests. ggml-bf16-prefill routes a prompt's GGUF projections by its calls' widths, whose
         // boundaries prefix-cache resumes move; f16-accumulate-prefill likewise its FP8 and MXFP8 projections,
-        // and router-mma the router. screened-lm-head screens a round only when every row of it may be screened.
+        // and router-mma the router.
         // prefill-groups gives a grouped prompt's expert jobs the other prompts' entries. expert-fp8-decode rounds an expert by where it
         // lies, which the requests before decided.
         // q8-dual-int8 couples nothing: it routes by the projection's shape, not the call's width, so every prefill
@@ -1124,7 +1042,7 @@ bool FastPathSelection::request_invariant() const noexcept {
                path == FastPath::ExpertFp8Pair || path == FastPath::ExpertFp8Pair2H1 || path == FastPath::ExpertFp8Decode ||
                path == FastPath::Fp8A8Pair || path == FastPath::Fp8A8PairBlock32 ||
                path == FastPath::GgmlBf16Prefill || path == FastPath::F16AccumulatePrefill ||
-               path == FastPath::RouterMma || path == FastPath::ScreenedLmHead || path == FastPath::PrefillGroups;
+               path == FastPath::RouterMma || path == FastPath::PrefillGroups;
     });
 }
 
@@ -1159,7 +1077,7 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
             .router_mma        = selected(FastPath::RouterMma)};
 }
 
-FastPathSelection select_fast_paths(const Config& config, bool output_head_screen, const EngineOptions& options) {
+FastPathSelection select_fast_paths(const Config& config, const EngineOptions& options) {
     FastPathSelection out{.configuration   = fast_path_configuration(config, options),
                           .paths           = {},
                           .verifying_lanes = options.max_concurrency > 1 &&
@@ -1186,9 +1104,7 @@ FastPathSelection select_fast_paths(const Config& config, bool output_head_scree
         const bool candidate = std::find(options.fast_path_candidates.begin(),
                                          options.fast_path_candidates.end(),
                                          path) != options.fast_path_candidates.end();
-        // A qualified screened-lm-head needs the screen the loader bound (artifacts converted with
-        // --screen-heads); without it the configuration keeps the exact head. Qwen4-35B-A3B's registered three-term
-        // prompt experts step aside where an option gives the prompt experts its own route: --a8-activations' two
+        // Qwen4-35B-A3B's registered three-term prompt experts step aside where an option gives the prompt experts its own route: --a8-activations' two
         // terms (A8Routes), --expert-a4-activations' W4A4 prompt calls (MoeConfig::a4_prompts), a `--fast-path
         // expert-a4-residual` or `expert-a4-residual-3h2` request for another A4 route. A candidate keeps the three
         // terms. expert-fp8-pair steps aside for `expert-fp8-pair-2h1` alike.
@@ -1202,8 +1118,7 @@ FastPathSelection select_fast_paths(const Config& config, bool output_head_scree
                                         (path == FastPath::ExpertFp8Pair && asked(FastPath::ExpertFp8Pair2H1));
         const bool qualified = options.fast_paths && !own_prompt_experts &&
                                fast_path_applies(path, out.configuration, options) &&
-                               fast_path_qualified(path, out.configuration) &&
-                               (path != FastPath::ScreenedLmHead || output_head_screen);
+                               fast_path_qualified(path, out.configuration);
         const bool excluded = std::find(options.fast_path_exclusions.begin(), options.fast_path_exclusions.end(),
                                         path) != options.fast_path_exclusions.end();
         if (excluded && (candidate || !qualified)) {

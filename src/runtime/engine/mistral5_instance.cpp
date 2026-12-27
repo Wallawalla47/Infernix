@@ -44,24 +44,6 @@ bool prompt_path_applies(const EngineOptions& o, FastPath path) {
     return path != FastPath::Q8DualInt8 || o.dense_weights != DenseWeights::Exact;
 }
 
-// The head screen is qualified for generation in the same one, with
-// one lane or two. More lanes measured no gain, and with several one
-// row of another kind sends the round to the full head. It also needs the
-// artifact's stored screen (select_target_screen).
-bool target_screen_registered(const EngineOptions& o) {
-    return prompt_paths_registered(o) && o.purpose == EnginePurpose::Generation && o.head_screens &&
-           o.max_concurrency <= 2;
-}
-
-void select_target_screen(EngineOptions& o, const artifact::Reader& reader) {
-    const auto& out = o.fast_path_exclusions;
-    if (target_screen_registered(o) && !candidate(o, FastPath::ScreenedLmHead) &&
-        std::find(out.begin(), out.end(), FastPath::ScreenedLmHead) == out.end() &&
-        reader.directory().bindings.contains("screen/output_head")) {
-        o.fast_path_candidates.push_back(FastPath::ScreenedLmHead);
-    }
-}
-
 // free-cache-resume, on every weight set and KV format (design §16.2), ahead
 // of its gate: the next turn resumes from its reply as it was decoded, its
 // first token after 32 ms in place of 234.
@@ -78,9 +60,8 @@ void select_default_paths(EngineOptions& o) {
     for (const auto path : out) {
         const bool prompt = prompt_path_applies(o, path) &&
                             std::find(std::begin(kPromptPaths), std::end(kPromptPaths), path) != std::end(kPromptPaths);
-        const bool screen = path == FastPath::ScreenedLmHead && target_screen_registered(o);
         const bool replies = path == FastPath::FreeCacheResume && replies_registered(o);
-        if (candidate(o, path) || !(replies || (registered && (prompt || screen)))) {
+        if (candidate(o, path) || !(replies || (registered && prompt))) {
             throw std::invalid_argument(std::string("Mistral 5 --no-fast-path ") + fast_path_name(path) +
                                         ": the default route of this configuration does not select it");
         }
@@ -220,17 +201,16 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         throw std::invalid_argument("Mistral 5 --expert-a4-activations excludes lossless, reproducible and A16");
     }
     select_default_paths(o);
-    const bool target_screen = candidate(o, FastPath::ScreenedLmHead);
     const bool sampled = candidate(o, FastPath::SampledMtpDrafts);
     const bool prompt_mma = candidate(o, FastPath::Bf16PromptMma);
     const bool prompt_q8 = candidate(o, FastPath::Q8DualInt8);
     const bool prompt_experts = candidate(o, FastPath::Mxfp4Bf16Prompt);
     const bool free_resume = candidate(o, FastPath::FreeCacheResume);
     const bool groups = candidate(o, FastPath::PrefillGroups);
-    if (o.fast_path_candidates.size() != std::size_t(target_screen) + std::size_t(sampled) + std::size_t(prompt_mma) +
+    if (o.fast_path_candidates.size() != std::size_t(sampled) + std::size_t(prompt_mma) +
                                              std::size_t(prompt_experts) + std::size_t(prompt_q8) +
                                              std::size_t(free_resume) + std::size_t(groups) ||
-        ((target_screen || sampled || free_resume || groups) && scoring) ||
+        ((sampled || free_resume || groups) && scoring) ||
         (!o.fast_path_candidates.empty() && (!o.fast_paths || o.lossless))) {
         throw std::invalid_argument("Mistral 5 requires distinct native candidates with fast paths enabled. "
                                     "Only bf16-prompt-mma, mxfp4-bf16-prompt and q8-dual-int8 support scoring");
@@ -249,9 +229,6 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     }
     if (prompt_q8 && (!prompt_path_applies(o, FastPath::Q8DualInt8) || o.a8_activations)) {
         throw std::invalid_argument("Mistral 5 q8-dual-int8 requires dense8 or mixed8 weights and 16-bit activations");
-    }
-    if (target_screen && !o.head_screens) {
-        throw std::invalid_argument("Mistral 5 screened-lm-head requires head screens");
     }
     if (sampled && (!mtp || o.speculative.draft_min_p)) {
         throw std::invalid_argument("Mistral 5 sampled-mtp-drafts requires MTP without --spec-min-p");
@@ -417,9 +394,9 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         }
         o.speculative = std::move(copies);
     }
-    o.fast_paths = target_screen || sampled || free_resume || groups || prompt_mma || prompt_experts || prompt_q8 ||
+    o.fast_paths = sampled || free_resume || groups || prompt_mma || prompt_experts || prompt_q8 ||
                    o.a8_activations ||
-                   o.expert_a4_activations || o.expert_tail_skip != 0 || target_screen_registered(o);
+                   o.expert_a4_activations || o.expert_tail_skip != 0;
     o.embedding_host = true;
     if (scoring || o.lossless) { o.use_cuda_graph = false; }
     return o;
@@ -437,7 +414,6 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     // (design §16.6).
     if (!planned) { device.raise_stream_priority(); }
     artifact::Reader reader(o.artifact_path);
-    select_target_screen(o, reader);
     StartupPhaseScope planning(o.startup_observer, StartupPhase::TargetPlan);
     artifact::Binder resources(reader);
     const auto token = resources.resource("text", "tekken.json");
@@ -449,7 +425,6 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             .stream_experts = streamed, .draft = o.speculative.backend == SpeculativeBackend::Mtp,
             .indexed_head = o.speculative.proposal_head == ProposalHead::Optimized,
             .screen = o.head_screens && !o.speculative.draft_min_p,
-            .target_screen = candidate(o, FastPath::ScreenedLmHead),
             .lora_path = streamed ? std::filesystem::path{} : o.lora_path,
             .ablate_path = streamed ? std::filesystem::path{} : o.ablate_sidecar_path,
             .gated_lora_path = streamed ? std::filesystem::path{} : o.dynamic_lora_path});
@@ -487,7 +462,6 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     ModelShelf::Lease lease;
     if (shelf && !planned) {
         models::LoadOptions load;
-        load.lm_head_screen = plan.target_screen.has_value();
         load.ablate = o.ablate_sidecar_path;
         load.dynamic_lora = o.dynamic_lora();
         load.vision = o.enable_vision;
@@ -887,12 +861,10 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         report_adapters(o, always, lora, plan.lora_bytes());
     }
     // The prompt paths and 8-bit activations go by a call's width, and bf16-prompt-mma and q8-dual-int8 by where it starts, modulo
-    // 16 tokens: a cached beginning or a smaller loan moves both (IC-D231). With one lane the request's own options alone select
-    // the screen.
+    // 16 tokens: a cached beginning or a smaller loan moves both (IC-D231).
     const bool by_call = o.a8_activations || candidate(o, FastPath::Mxfp4Bf16Prompt) || candidate(o, FastPath::Bf16PromptMma) ||
                          candidate(o, FastPath::Q8DualInt8);
-    summary.request_invariant = !by_call && !o.expert_a4_activations && o.expert_tail_skip == 0 &&
-                                (!plan.target_screen || o.max_concurrency == 1);
+    summary.request_invariant = !by_call && !o.expert_a4_activations && o.expert_tail_skip == 0;
     if (!o.lossless) {
         summary.fast_paths_applicable.emplace_back("bf16-prompt-mma");
         summary.fast_paths_applicable.emplace_back("mxfp4-bf16-prompt");
@@ -943,16 +915,6 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         summary.prefill_signature += "-sampled-mtp";
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5 sampled-mtp-drafts candidate with four-rank rejection sampling");
-    }
-    if (!o.lossless && o.head_screens && o.purpose == EnginePurpose::Generation &&
-        reader.directory().bindings.contains("screen/output_head")) {
-        summary.fast_paths_applicable.emplace_back("screened-lm-head");
-    }
-    if (plan.target_screen) {
-        summary.fast_paths.emplace_back("screened-lm-head");
-        summary.prefill_signature += "-greedy-screen";
-        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5 screened output head for greedy decode and verification");
     }
     if (o.expert_tail_skip) {
         // Prefix images can include state produced by decoding a

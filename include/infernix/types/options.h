@@ -410,14 +410,13 @@ struct EngineOptions {
     // gather its rows zero-copy, as artifacts with offloaded experts already do, so its VRAM (1.18 GiB on
     // the 27B) goes to the KV and prefix caches. Same bits; a prefill chunk reads its rows over the link.
     bool embedding_host                = false;
-    // The 2-bit head screens (--no-head-screens: false). With them a head ranks or scores the vocabulary from a 2-bit
-    // copy and computes only the near-best rows exactly: the Qwen3.8-27B drafter's screened full head (FP8, NVFP4 and
-    // row-split Q8 heads under DFlash2 and DSpine, fitted at load), Muse Glimmer 1.5's likewise under DFlash2, Qwen4's MTP proposal-head screen and its LM head's
-    // (the screened-lm-head fast path, artifacts converted with --screen-heads). False: every head is computed whole.
-    // A drafter's screen never changes the output (verification decides), only its speed; without the LM head's
-    // screen the default route does not select screened-lm-head, and asking for it (--fast-path) is refused.
-    // Mistral 5 can screen indexed proposals without a confidence cut. Inkling 2's is its LM head's, fitted at load: for
-    // screened-lm-head, and for a DFlash2 drafter without a shortlist.
+    // The low-bit copies of a head (--no-head-screens: false), by which it computes only some of its rows. False: every head is computed whole.
+    // For drafts, 2-bit screens: a head ranks the vocabulary from its copy and computes the near-best rows exactly. The Qwen3.8-27B drafter's
+    // screened full head (FP8, NVFP4 and row-split Q8 heads under DFlash2 and DSpine, fitted at load), Muse Glimmer 1.5's likewise under
+    // DFlash2, Qwen4's MTP proposal head, its LM head for a DSpine2 drafter without a shortlist, Mistral 5's indexed proposals without a
+    // confidence cut, and Inkling 2's LM head for a DFlash2 drafter without a shortlist. They change drafts, never the output (verification decides).
+    // For replies, a 5-bit copy of the output head with a bound of every logit (ops/certified_head.h; LoadSummary::certified_head_bytes): a round
+    // computes every row that its draws can read, with the head itself, so the tokens are the whole head's.
     bool head_screens                  = true;
     // Run every fast path qualified for this configuration (model geometry, activation precision
     // and KV format): routes whose arithmetic differs from the reproducible route but whose measured cost

@@ -63,12 +63,12 @@
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/cast.h"
+#include "infernix/ops/certified_head.h"
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/gdn_replay.h"
 #include "infernix/ops/ple.h"
 #include "infernix/ops/qsa.h"
 #include "infernix/ops/sampling.h"
-#include "infernix/ops/screened_head.h"
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/token_constraint.h"
 
@@ -320,7 +320,7 @@ inline std::size_t align(std::size_t v) { return (v + 255) / 256 * 256; }
 // with the prefix and its rows go through the gate instead. `costs` is the multiplicity planner's MissCostParams.
 struct IoLayout {
     std::size_t ids = 0, positions = 0, rope = 0, block_rope = 0, slots = 0, rows = 0, columns = 0, gate = 0, divisor = 0,
-                draw = 0, mask_slots = 0, costs = 0, ngram = 0,
+                head_ranks = 0, head_slack = 0, mask_slots = 0, costs = 0, ngram = 0,
                 mtp_ids = 0, mtp_cells = 0, mtp_rope = 0, mtp_block_rope = 0, vision_columns = 0,
                 mtp_vision_columns = 0, bytes = 0;
 };
@@ -2345,20 +2345,13 @@ private:
     struct DecodeGraph; // below, with the graphs
     void run_decode(std::int32_t batch, std::int32_t position, DecodeGraph& graph, bool screened);
 
-    // screened-lm-head: whether a round of these rows and `columns` logit columns takes the screened head.
-    // Every row must read only the best of its logits (a greedy row its argmax, a sampled one its twenty best:
-    // SamplingConfig::top_k), without a token constraint (observed logits); and the round at most
-    // ops::kScreenedHeadMaxColumns wide. A row with a grammar takes it too, the screen listing only the rows its masks allow. It
-    // does not with an adapted head, whose screen adds the adapter's terms, nor with an 8-bit head where its masks have to be computed (a
-    // schema's inside its JSON): the round waits for them before its call instead of beside it, which costs more than this screen saves
-    // (Dense8 +1.2 % a round, 2026-12-27; a BF16 head, twice the bytes, still gains 2 %). A presence penalty of up to kScreenedPresencePenalty lowers the tokens
-    // already written by that much: a row outside a draw's 128 rescored ones would enter the twenty best only where more than a
-    // hundred of them lie within the penalty of the twentieth. A negative one, and a frequency penalty (it grows with a
-    // token's count), move rows without such a bound and take the whole head.
-    static constexpr float kScreenedPresencePenalty = 2.0F;
+    // Whether a round of these rows and `columns` logit columns takes the certified head (ops::certified_head_logits). Every row must read only the best of its
+    // logits: a greedy one its argmax, a drawn one its best SamplingConfig::top_k, neither a token constraint's (observed logits) nor a draw from the whole
+    // vocabulary. A presence penalty moves a token by its own size, which stage_head allows for; a frequency penalty grows with a token's count and takes the
+    // whole head, as an adapted head does. A row with a grammar takes the certified one, its masks saying which rows exist.
     [[nodiscard]] bool screened_round(std::span<const std::uint32_t> lanes, std::int32_t columns) const;
-    // screened_round, with the round's draw word (IoLayout::draw) staged for it, set where a row draws, has a penalty or a grammar:
-    // before the round's inputs go up. A screened round's masks are filled and sent here too (stage_masks), as the head reads them.
+    // screened_round, and what the head has to know of each row staged for it before the round's inputs go up: how many best rows its draw reads and the slack its
+    // penalty needs. A screened round's masks are filled and sent here too (stage_masks), as the head reads them.
     bool stage_head(std::span<const std::uint32_t> lanes, std::int32_t columns);
     // The masks of a screened round's rows with a grammar, before its call: row b's columns are first(b), first(b) + 1, ..., one for each
     // of its drafts and one more. round_mask() hands them to the row's draw.
@@ -2452,7 +2445,7 @@ private:
         std::uint32_t n = 0;
         for (std::int32_t R = 2; R <= tree_paths; ++R) {
             for (std::int32_t W = 2; R * W <= max_width; ++W) {
-                n += screened && R * W <= ops::kScreenedHeadMaxColumns ? 2U : 1U;
+                n += screened && R * W <= ops::kCertifiedHeadMaxColumns ? 2U : 1U;
             }
         }
         return n;
@@ -3989,7 +3982,7 @@ private:
     std::vector<DecodeGraph> verify_graphs_; // (batch - 1) * max_width_ + width - 1
     // A verification round's commit (commit_verified), indexed as verify_graphs_.
     std::vector<DecodeGraph> commit_graphs_;
-    // screened-lm-head (screened_round): the screened rounds' decode and verification graphs, indexed as
+    // The certified head's rounds (screened_round): their decode and verification graphs, indexed as
     // graphs_ and verify_graphs_.
     bool screened_head_ = false;
     std::array<DecodeGraph, kMaximumConcurrency> screened_graphs_;

@@ -162,13 +162,23 @@ ConstructedFamily<Qwen4Instance> Qwen4Family::construct(EngineOptions& options, 
         return asked;
     };
     const auto with_resident_experts = [&]() -> ConstructedQwen4 {
+        const auto made_with = [&](const EngineOptions& asked, bool head_copy) {
+            return construct_qwen4(asked, device, start.plan, start.slot_pool, start.shelf, ResidentExperts::WithRoom, head_copy);
+        };
+        const auto again = [&] { if (start.plan != nullptr) { *start.plan = {}; } };
+        if (options.head_screens && options.purpose == EnginePurpose::Generation) {
+            // The output head's copy saves some time and takes some hundred MiB: it is the first thing to go.
+            try {
+                return made_with(options, true);
+            } catch (const ResidentExpertsRefused&) { again(); }
+        }
         try {
-            return construct_qwen4(options, device, start.plan, start.slot_pool, start.shelf);
+            return made_with(options, false);
         } catch (const ResidentExpertsRefused&) {
             const EngineOptions narrower = narrower_chunk(options);
             if (narrower.prefill_chunk == options.prefill_chunk) { throw; }
-            if (start.plan != nullptr) { *start.plan = {}; }
-            ConstructedQwen4 out = construct_qwen4(narrower, device, start.plan, start.slot_pool, start.shelf);
+            again();
+            ConstructedQwen4 out = made_with(narrower, false);
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                "prompts are read %u tokens at a time, not %u: that leaves the routed experts room in VRAM", narrower.prefill_chunk, kResidentPrefillChunk);
             return out;

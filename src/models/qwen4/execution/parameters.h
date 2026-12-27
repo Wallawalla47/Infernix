@@ -11,6 +11,7 @@
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/ablate/parameters.h"
 #include "models/qwen4/model.h"
+#include "infernix/ops/certified_head.h"
 #include "infernix/ops/ggml_linear.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "infernix/ops/lora.h"
@@ -260,8 +261,10 @@ public:
     // logits from ops::ggml_linear) or a BF16 head packed at load (bf16_p12 [V, H], FP32 logits from
     // ops::projection_fp32); output_head is then empty.
     std::optional<LinearParameters> output_head_weight;
-    // output_head's 2-bit screen (q2_g64_fp16 [V, H]) when bound or fitted at load (the screened-lm-head fast path).
+    // output_head's 2-bit screen (q2_g64_fp16 [V, H]) when bound or fitted at load: a DSpine2 drafter's, whose drafts the whole head verifies.
     std::optional<Weight> output_head_screen;
+    // output_head_weight's 5-bit copy (LoadOptions::certified_head), which bounds every logit for ops::certified_head_logits; empty without one.
+    ops::CertifiedHeadScreen certified_head;
     HyperConnectionParameters final_mixer;
     std::vector<BlockParameters> layers;
     std::optional<MtpParameters> mtp;
@@ -291,7 +294,7 @@ public:
     // in device memory after the weights' own check (RX-1223). A lower bound: a buffer it does not name is not counted.
     [[nodiscard]] std::uint64_t derived_device_bytes() const noexcept {
         return scales_.bytes + prompt_scales_.bytes + decode_scales_.bytes + lossless_scales_.bytes +
-               gdn_value_perm_.bytes + parent_q8_.bytes + head_screen_.bytes + loop_storage_.bytes +
+               gdn_value_perm_.bytes + parent_q8_.bytes + head_screen_.bytes + certified_head_.bytes + loop_storage_.bytes +
                loop_shared_.bytes + lora_bytes() + dspine2_tables_.bytes + ablate_bytes();
     }
 
@@ -312,6 +315,7 @@ private:
     DeviceBuffer gdn_value_perm_;
     DeviceBuffer parent_q8_; // the parent_q8 copies' codes and scales, one allocation (kParentQ8Alignment)
     DeviceBuffer head_screen_; // the LM head's screen fitted at load (fits_head_screen; LoadPlan::fitted_head_screen_bytes)
+    DeviceBuffer certified_head_; // certified_head's bytes (LoadPlan::certified_head_bytes)
     DeviceBuffer loop_storage_; // the loop adapter's FP32 entry, mixer and low-rank operands
     DeviceBuffer loop_shared_;  // LoopAdapter::shared_split_layers' gate and up planes
     // --lora: the adapter's factors (LoraBinding::device_bytes' layout: the sites' BF16 factors, or the lossless route's

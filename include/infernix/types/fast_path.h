@@ -207,15 +207,6 @@ enum class FastPath : std::uint8_t {
     // e0c0a5b5), exact products summed in the tile's order. Like ggml-bf16-prefill, a prompt's routing then
     // depends on where its calls start. Without it the router runs the FP32 SIMT dot products.
     RouterMma,
-    // Qwen3.8-Flash-Next artifacts with a BF16 or 8-bit LM head converted with its 2-bit screen
-    // (--screen-heads): a decode or verification round of at most 16 columns whose every row is
-    // greedy, without penalties, a grammar or a token constraint, scores the whole vocabulary from the screen and
-    // computes only the rows within 5 logits of each column's best screen score (at most 64) with the
-    // exact head's arithmetic (ops::screened_head_logits). Those rows' logits carry the exact head's
-    // bits and the others the screen's scores, so a column's token is the exact head's unless the
-    // screen misses its row. Other rounds run the exact head, so a request's tokens depend on the
-    // rows it shares its rounds with. Without it every round runs the exact head.
-    ScreenedLmHead,
     // Every GDN model: the state pool stores each request's GDN recurrent state as FP16 instead of FP32,
     // halving the state's DRAM traffic in every decode, verification and prefill call (and its pool and
     // prefix-cache images). Each call widens the stored state exactly, runs its FP32 arithmetic and
@@ -315,7 +306,7 @@ enum class FastPath : std::uint8_t {
     ReplyMlpBf16,
 };
 
-inline constexpr std::array<FastPath, 56> kFastPaths{
+inline constexpr std::array<FastPath, 55> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -338,7 +329,7 @@ inline constexpr std::array<FastPath, 56> kFastPaths{
     FastPath::Preemption,          FastPath::IdleWidePrefill,
     FastPath::GgmlBf16Prefill,     FastPath::F16AccumulatePrefill,
     FastPath::Bf16PromptSplit,     FastPath::RouterMma,
-    FastPath::ScreenedLmHead,      FastPath::Fp16GdnState,
+    FastPath::Fp16GdnState,
     FastPath::BlockVerification,   FastPath::UniverTrees,
     FastPath::GdnTreeClosedForm,   FastPath::GumbelSampling,
     FastPath::PrefillGroups,       FastPath::PromptPv16,
@@ -386,7 +377,6 @@ inline constexpr std::array<FastPath, 56> kFastPaths{
     case FastPath::F16AccumulatePrefill: return "f16-accumulate-prefill";
     case FastPath::Bf16PromptSplit: return "bf16-prompt-split";
     case FastPath::RouterMma: return "router-mma";
-    case FastPath::ScreenedLmHead: return "screened-lm-head";
     case FastPath::Fp16GdnState: return "fp16-gdn-state";
     case FastPath::BlockVerification: return "block-verification";
     case FastPath::UniverTrees: return "univer-trees";

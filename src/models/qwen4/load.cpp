@@ -11,6 +11,7 @@
 #include "infernix/ops/bf16_p12.h"
 #include "infernix/ops/hyper_connection.h"
 #include "infernix/ops/q8_g32.h"
+#include "infernix/ops/certified_head.h"
 #include "infernix/ops/screened_head.h"
 #include "models/qwen3_5/load/vision_overlay.h"
 #include "models/qwen4/execution/dspine2_operands.h"
@@ -756,7 +757,7 @@ struct LoadPlan::Impl {
     // load.
     std::optional<LoraBinding> lora, always_lora; // Model::lora, Model::always_lora
     bool fit_head_screen      = false; // fits_head_screen: Parameters fit the LM head's screen at load
-    bool fittable_head_screen = false; // fits_head_screen with LoadOptions::fit_lm_head_screen set
+    std::uint64_t certified_head_bytes = 0; // LoadPlan::certified_head_bytes
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -790,13 +791,13 @@ bool LoadPlan::has_output_head_screen() const {
     return impl_->weights.output_head_screen.valid() || impl_->fit_head_screen;
 }
 
-bool LoadPlan::head_screen_available() const { return has_output_head_screen() || impl_->fittable_head_screen; }
-
 std::uint64_t LoadPlan::fitted_head_screen_bytes() const {
     if (!impl_->fit_head_screen) { return 0; }
     return ops::screened_head_screen_bytes(static_cast<std::int32_t>(impl_->config.text.vocab_size),
                                            static_cast<std::int32_t>(impl_->config.text.hidden_size));
 }
+
+std::uint64_t LoadPlan::certified_head_bytes() const { return impl_->certified_head_bytes; }
 
 std::uint64_t LoadPlan::dspine2_table_bytes() const {
     return impl_->config.dspine2 ? execution::dspine2_table_bytes(impl_->config.text.vocab_size) : 0;
@@ -1133,8 +1134,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         }
     }
     // The converter's 2-bit screens (screen/*, --screen-heads): bound when present for their consumer (an
-    // artifact without them loads as before); only the screened-lm-head candidate refuses an artifact that
-    // lacks its screen.
+    // artifact without them loads as before).
     // The MTP drafter's proposal head (--lm-head-draft) scores its rows from its screen and rescores the
     // near-best ones exactly (ops::screened_head_top: a row-split q4_g64_fp16 head at the screen kernels'
     // widths, H 2560 or 2048); its drafts are the exact head's unless the screen misses the best row. DFlash2 lists
@@ -1155,18 +1155,16 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->weights.proposal->screen = bindings.parameter(
             "screen/proposal_head", {out->config.proposal_rows, out->config.text.hidden_size}, {}, QType::Q2_G64_FP16);
     }
-    if ((options.lm_head_screen || options.screened_lm_head) && options.purpose == EnginePurpose::Generation) {
+    if (options.lm_head_screen && options.purpose == EnginePurpose::Generation) {
         // The exact rescore covers a BF16 head (recipe A, FP8, FP4-Local) and a row-split q8_g32_fp16 one
-        // (Dense8, recipe C); with another head the screen stays unbound (the candidate is refused).
+        // (Dense8, recipe C); with another head the screen stays unbound.
         const bool stored = binder.contains("screen/output_head");
         bool rescored     = stored;
-        std::string head_format;
         const auto& head_parts = bindings.weights.at(out->weights.output_head.index).reference.binding.parts;
         for (const auto& part : head_parts) {
             const auto [format, kind] = out->loaded_form(reader, part.object);
             if (format != QType::BF16 && !(format == QType::Q8_G32_FP16 && kind == QuantLayout::RowSplit)) {
-                rescored    = false;
-                head_format = reader.directory().tensor(part.object).format;
+                rescored = false;
             }
         }
         // Without a stored screen, one row-split q8_g32_fp16 head gets one fitted at load (fits_head_screen).
@@ -1174,19 +1172,6 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             const auto [format, layout] = out->loaded_form(reader, head_parts.front().object);
             out->fit_head_screen = fits_head_screen(options, stored, format, layout, out->config.text.vocab_size,
                                                     out->config.text.hidden_size);
-            LoadOptions fit        = options;
-            fit.fit_lm_head_screen = true;
-            out->fittable_head_screen = fits_head_screen(fit, stored, format, layout, out->config.text.vocab_size,
-                                                         out->config.text.hidden_size);
-        }
-        if (options.screened_lm_head && !stored && !out->fit_head_screen) {
-            throw ArtifactError("--fast-path screened-lm-head needs the LM head's 2-bit screen: an artifact converted "
-                                "with --screen-heads (screen/output_head), or a row-split q8_g32_fp16 head the load fits "
-                                "it for");
-        }
-        if (options.screened_lm_head && !head_format.empty()) {
-            throw ArtifactError("--fast-path screened-lm-head rescores a BF16 or row-split q8_g32_fp16 LM head; "
-                                "this artifact's head is " + head_format);
         }
         if (rescored) {
             out->weights.output_head_screen = bindings.parameter(
@@ -1335,6 +1320,17 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             binder.mark_device_transient(object);
             out->packed_bytes += packed_estimate(reader.geometry(object));
         }
+    }
+    if (options.certified_head) {
+        const auto& parts = out->pending.at(out->weights.output_head.index).reference.binding.parts;
+        const auto hidden = static_cast<std::int32_t>(out->config.text.hidden_size), rows = static_cast<std::int32_t>(out->config.text.vocab_size);
+        // An adapted head computes every row (Forward), so its copy would lie unused.
+        const auto adapted = [](const std::optional<LoraBinding>& lora) { return lora && lora->tokens && lora->tokens->adapts_head(); };
+        if (parts.size() == 1 && ops::certified_head_width(hidden) && !adapted(out->lora) && !adapted(out->always_lora) &&
+            std::find(out->packed_objects.begin(), out->packed_objects.end(), parts.front().object) != out->packed_objects.end()) {
+            out->certified_head_bytes = ops::certified_head_screen_bytes(rows, hidden);
+        }
+        out->options.certified_head = out->certified_head_bytes != 0; // what the Parameters make
     }
     if (out->config.dflash2) {
         // The drafter's weights, after every other weight: a bundled drafter's from the artifact itself, a companion's

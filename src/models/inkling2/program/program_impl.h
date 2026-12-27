@@ -1304,17 +1304,10 @@ private:
     // caller's (a plain round's lanes of several columns), or the round's commit (a verify call: committed columns only).
     enum class DraftContext : std::uint8_t { Columns, Caller, Commit };
 
-    // A decode or verify call: the Forward with the head over every column (`screened`: through its screen), then its columns' context
+    // A decode or verify call: the Forward with the head over every column, then its columns' context
     // rows: DSpark's every column (a rejected verify column's rows are overwritten before anything reads them), DFlash2's as `context`.
-    void run_decode_call(std::int32_t columns, DraftContext context, bool screened = false) {
-        forward_.set_screened(screened);
-        try {
-            run_forward(0, columns);
-        } catch (...) {
-            forward_.set_screened(false);
-            throw;
-        }
-        forward_.set_screened(false);
+    void run_decode_call(std::int32_t columns, DraftContext context) {
+        run_forward(0, columns);
         if (drafter_) { drafter_->append(0, columns, device_.stream); }
         if (dflash2_ && context == DraftContext::Columns) { dflash2_->context_columns(columns, device_.stream); }
     }
@@ -1708,11 +1701,10 @@ private:
     // launch; the sample follows it, eagerly, so a constrained row's masks can be filled meanwhile). Its topology
     // depends on those counts only: which lanes the rows are, their tokens and positions are device data (each lane's
     // columns stay one attention group, below the conv ring's and window's wide paths, so no launch names a lane).
-    // `screened`: its head through the screen, for a call whose every row draws over it.
-    DecodeGraphExecutable& rows_verify_graph(std::int32_t rows, std::int32_t width, bool screened) {
-        const std::uint64_t key = (1ULL << 63) | (1ULL << 61) | kForwardOnlyGraph | (screened ? 1ULL << 60 : 0ULL) |
+    DecodeGraphExecutable& rows_verify_graph(std::int32_t rows, std::int32_t width) {
+        const std::uint64_t key = (1ULL << 63) | (1ULL << 61) | kForwardOnlyGraph |
                                   static_cast<std::uint64_t>(rows) << 8 | static_cast<std::uint32_t>(width);
-        return rows_graph(key, [&] { run_decode_call(rows * width, DraftContext::Commit, screened); });
+        return rows_graph(key, [&] { run_decode_call(rows * width, DraftContext::Commit); });
     }
 
     // A graph of rounds of several rows by key, captured on first use; the least recently used is destroyed once
@@ -1851,7 +1843,6 @@ private:
         if (!within_plan(lanes.size() <= static_cast<std::size_t>(kMaxSampleRows))) { throw PlanExceeded("Inkling 2: too many sample rows"); }
         const bool verify = mask_row_zero || !providers.empty();
         staged_masks_     = 0;
-        staged_screened_  = o_.screened_lm_head;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             if (!verify) { mask_dead_[row] = 0; }
             const Lane& lane                       = lanes_[lanes[row]];
@@ -1886,11 +1877,6 @@ private:
                 }
             }
             host_configs_[row] = config;
-            // The sampler keeps at most 20 candidates, and a reasoning ban leaves out four tokens at most: all among the screen's rows. A token
-            // constraint reads its row's whole head.
-            row_screened_[row] = o_.screened_lm_head && config.token_counts == nullptr && config.mask.words == nullptr && !lane.constraint &&
-                                 (s.temperature <= 0.0F || !config.full_vocabulary);
-            staged_screened_   = staged_screened_ && row_screened_[row];
             // Prefill keys the draw by the prompt's next position (the lane has processed the prompt), decode by its
             // last input token's (the lane's last token, processed by this call).
             host_positions_[row] = !positions.empty() ? positions[row]
@@ -1911,23 +1897,8 @@ private:
         (void)logit_rows;
     }
 
-    // Whether the staged rows' draw is in the round's own graph: with screened-lm-head those graphs hold the screened head.
-    [[nodiscard]] bool draws_in_graph() const noexcept { return staged_masks_ == 0 && !staged_constraint_ && (!o_.screened_lm_head || staged_screened_); }
-
-    // The sample behind a decode or verify call whose head ran whole (`screened`: through the screen for every row): a row that draws over the
-    // screen beside rows of its own kind does so here too, so what the other rows ask for changes none of its tokens.
-    void sample_behind(bool screened, std::size_t rows, std::span<const std::int32_t> logit_rows) {
-        // Which adapter the head's helpers go by follows run_forward's last eager call or capture. This round may have replayed a graph since: a
-        // selected lane's logits then hold the gated adapter's head, which a screen of the stock one would write over.
-        if (gate_ != nullptr) { forward_.set_cut_call(call_cut_); }
-        for (std::size_t row = 0; row < rows && o_.screened_lm_head && !screened;) {
-            std::size_t end = row;
-            while (end < rows && row_screened_[end] && logit_rows[end] == logit_rows[row] + static_cast<std::int32_t>(end - row)) { ++end; }
-            if (end > row) { forward_.screened_columns(logit_rows[row], static_cast<std::int32_t>(end - row), device_.stream); }
-            row = std::max(end, row + 1);
-        }
-        launch_sample(rows, logit_rows, ops::kSamplePurposeDecode);
-    }
+    // Whether the staged rows' draw is in the round's own graph.
+    [[nodiscard]] bool draws_in_graph() const noexcept { return staged_masks_ == 0 && !staged_constraint_; }
 
     // The last call's logits rows: the Forward's, or LosslessForward's on the lossless route.
     [[nodiscard]] const float* call_logits() const noexcept {
@@ -2136,8 +2107,6 @@ private:
     // The rows stage_sample left for fill_staged_masks.
     std::array<std::size_t, kMaxSampleRows> staged_rows_{};
     std::size_t staged_masks_ = 0;
-    std::array<bool, static_cast<std::size_t>(kMaxSampleRows)> row_screened_{}; // the staged rows that draw over the screen
-    bool staged_screened_ = false;                                              // all of them
     // Token constraints (constraint_words): device and pinned operands, the plan whose sets each lane's columns hold,
     // and the staged call's rows: each one's descriptor (-1 unconstrained) and step.
     DeviceBuffer constraint_;

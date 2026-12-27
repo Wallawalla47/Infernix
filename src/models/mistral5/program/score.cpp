@@ -269,21 +269,6 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         }
         auto sample = std::max(ops::sampling_workspace_capacity_bytes(vocab, 1, draws),
                                ops::vocabulary_filter_workspace_bytes(vocab));
-        if (trunk.target_screen) {
-            const int screen_limit = std::min(outputs, ops::kScreenedHeadMaxColumns);
-            const int packed = trunk.head.qtype == QType::BF16_P12 ? trunk.head.k : 0;
-            // An adapted head's terms of every row, and their U, stand beside the screen's scratch.
-            const std::size_t terms = trunk.lora.head.present() ? std::size_t(vocab) * screen_limit * sizeof(float) + 512 +
-                                                                      token_lora_workspace_bytes(trunk.lora.head.rank, screen_limit) : 0;
-            sample = std::max(sample, terms + ops::screened_head_workspace_bytes(vocab, screen_limit, {}, packed));
-        }
-        if (trunk.target_screen) {
-            plan.support = b.add_tensor(DType::I32, {kSupportColumns}, 256, "screened support of a draw");
-            plan.leads = b.add_tensor(DType::I32, {ops::kScreenedHeadMaxColumns}, 256, "top rows of a screened head");
-            const int packed = trunk.head.qtype == QType::BF16_P12 ? trunk.head.k : 0;
-            sample = std::max(sample, ops::screened_head_workspace_bytes(vocab, std::min(outputs, kSupportColumns),
-                                                                         {12.0F, kSupportRows}, packed));
-        }
         if (plan.auto_drafts) {
             plan.confidence = b.add_tensor(DType::FP32, {4, plan.drafts}, 256, "one row's draft confidence");
         }
@@ -421,8 +406,7 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
         pool_.emplace(pages, plan_.state.page_bundle());
         if (kv_) { pool_->set_backed_pages(kv_->base_pages()); }
         results_ = std::make_unique<PinnedHostBuffer>(
-            (2 * (plan_.decode_columns() + plan_.batch_rows()) + kSupportColumns +
-             ops::kScreenedHeadMaxColumns + 4 * kMaxDrafts) * sizeof(int));
+            (2 * (plan_.decode_columns() + plan_.batch_rows()) + 4 * kMaxDrafts) * sizeof(int));
         read_back_ = std::make_unique<PinnedHostBuffer>(ops::kReadoutRecord * sizeof(float));
         if (const auto shadows = static_cast<std::uint32_t>(plan_.shadow_pages())) {
             auto permit = pool_->reserve(shadows);

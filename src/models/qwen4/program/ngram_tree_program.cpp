@@ -410,7 +410,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         settle_round();
         residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
         // The tree call's head (screened_round of its R x W columns), so the logits compare bit for bit: a W-column
-        // call alone may take the screened head where the tree's columns exceed ops::kScreenedHeadMaxColumns.
+        // call alone may take the screened head where the tree's columns exceed ops::kCertifiedHeadMaxColumns.
         const std::array<std::uint32_t, 1> one{index};
         const bool screened_one = stage_head(one, R * W);
         references.resize(static_cast<std::size_t>(R));

@@ -72,17 +72,16 @@ struct LoadOptions {
     bool dynamic_lora_invariant = false;
     // Qwen4: the artifact's 2-bit screens (--screen-heads), each bound when present for its consumer (an
     // artifact without them loads as before): the MTP, DFlash2 or DSpine2 drafter's proposal head (Generation with
-    // --lm-head-draft) and the LM head (Generation with fast paths, where screened-lm-head may be selected; the Qwen4
-    // instance clears it with a KV format where the path is qualified in no configuration).
-    // screened_lm_head: Qwen4, the fast path asked for as a candidate: an artifact without the LM head's screen is
-    // refused. Inkling 2, where the path runs: the load fits the head's screen.
+    // --lm-head-draft) and the LM head (Generation with fast paths, for a DSpine2 drafter that drafts from the whole head; the
+    // Qwen4 instance clears it without one).
     bool proposal_head_screen = false;
     bool lm_head_screen       = false;
-    bool screened_lm_head     = false;
     // Qwen4: the LM head's screen is fitted at load (ops::screened_head_fit) where the artifact stores none and the head
     // is a row-split q8_g32_fp16 one (models::qwen4::fits_head_screen): set by the Qwen4 instance only where
-    // screened-lm-head will run (asked for, or qualified in the configuration), so no unused screen takes VRAM.
+    // such a drafter reads it, so no unused screen takes VRAM.
     bool fit_lm_head_screen = false;
+    // Qwen4 generation: the LM head gets the 5-bit copy that ops::certified_head_logits reads (made at load where the head's loaded form has one).
+    bool certified_head = false;
     // EngineOptions::head_screens: false binds and fits no head screen (Qwen4's above, the Qwen3.5 drafter's
     // screened full head, and Inkling 2's).
     bool head_screens = true;
@@ -212,8 +211,7 @@ struct LoadOptions {
             .lm_head_screen           = architecture == Architecture::Qwen4 &&
                                     options.purpose == EnginePurpose::Generation && options.fast_paths &&
                                     !options.lossless && options.head_screens,
-            .screened_lm_head         = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
-                                                  FastPath::ScreenedLmHead) != options.fast_path_candidates.end(),
+            .certified_head           = architecture == Architecture::Qwen4 && options.purpose == EnginePurpose::Generation && !options.lossless && options.head_screens,
             .head_screens             = options.head_screens,
             .embedding_host           = options.embedding_host,
             // The pool follows every request's drafts, so drafts depend on the other requests; outputs do not where

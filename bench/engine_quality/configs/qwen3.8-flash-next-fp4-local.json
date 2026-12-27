@@ -1,5 +1,5 @@
 {
-  "name": "Qwen3.8-Flash-Next NVIDIA FP4-Local (INT8 KV): Infernix default against its reproducible route, with the expert-a4-residual and screened-lm-head paths alone",
+  "name": "Qwen3.8-Flash-Next NVIDIA FP4-Local (INT8 KV): Infernix default against its reproducible route, with the expert-a4-residual path alone",
   "certify": "E:/Infernix/.local/readme-bench-2026-11-27/bin_infernix/infernix-certify.exe",
   "artifact": "D:/Infernix-staging/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-00001-of-00003.infernix",
   "text": "C:/Infernix-src/wikitext-2-raw/wiki.test.raw",
@@ -8,8 +8,7 @@
   "work": "E:/Infernix-staging/engine-compare/fp4local-i8-c512-1127",
   "arms": "split",
   "paths": [
-    "expert-a4-residual",
-    "screened-lm-head"
+    "expert-a4-residual"
   ],
   "kv": "int8",
   "logits": "bf16",

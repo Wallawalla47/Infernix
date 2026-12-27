@@ -6,8 +6,8 @@ and computes only the near-best rows with the head itself. Two copies, both ``q2
 head's own source values, as the recipe finally has them (the checkpoint's ``lm_head``, unless the recipe
 or ``--override`` replaces it; ``Recipe.effective_source``):
 
-- ``screen/output_head`` [vocab, hidden]: every row of ``text/output_head`` in token order, read by the
-  ``screened-lm-head`` fast path (Qwen3.8-Flash-Next: 248,320 x 2,560, 178.8 MB);
+- ``screen/output_head`` [vocab, hidden]: every row of ``text/output_head`` in token order, read by a
+  DSpine2 drafter without a shortlist (Qwen3.8-Flash-Next: 248,320 x 2,560, 178.8 MB);
 - ``screen/proposal_head`` [rows, hidden]: the rows of ``proposal/head`` in its order (the frequency
   shortlist of ``--proposal``), read by the MTP drafter's screened draft head (131,072 x 2,560,
   94.4 MB). Each row is quantized alone, so (with the default proposal source) these are the same bytes as those rows of the LM head's

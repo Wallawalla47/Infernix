@@ -371,9 +371,7 @@ implementation is independent of the adapter's authors and not endorsed by them.
   terms (an E4M3 code under a power-of-two scale per 32 values, the second holding what the first left) on FP8
   tensor cores, with FP32 sums; those expert calls run 2.1-2.2x faster, so a 16,384-token prompt prefills 47 % faster
   (16.4k against 11.1k tok/s with exact sums; a 4,096-token prompt 1.4 %, INT8 KV, 2026-12-05). Decode,
-  draft verification, narrower calls and the experts served from RAM by the CPU keep exact sums. Greedy rounds score
-  the LM head through its 2-bit screen and rescore the closest rows exactly (`screened-lm-head`; INT8 KV and
-  narrower): greedy decoding 1.6-4.9 % faster, the same tokens in every measured run. Since 2026-12-06 the per-layer
+  draft verification, narrower calls and the experts served from RAM by the CPU keep exact sums. Since 2026-12-06 the per-layer
   embedding projection runs tensor-core tiles in calls of more than 8 tokens (a 512-token prompt chunk's call 8.8x
   faster), which round differently: greedy text differs from earlier builds (15 of 16 segments with plain decoding),
   and on `--reproducible` its prompts' bits change too. Requests decoding together draft

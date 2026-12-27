@@ -327,6 +327,13 @@ infernix_add_family_op_test(infernix_logits_topk_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"
   LIBRARIES infernix_ops)
 
+# The certified head: the copy's claims and the bound in FP64, every row a draw may read against the whole head's bits, on columns and masks made to break it;
+# with the bound halved the test has to fail.
+infernix_add_family_op_test(infernix_certified_head_test FAMILY sampling
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_certified_head.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_certified_head_test PROPERTIES TIMEOUT 1800)
+
 # Screened vocabulary heads at Qwen3.8-Flash-Next's shapes (q4 proposal head, BF16 and q8 LM heads with
 # their 2-bit screens): screen scores against FP64, rescored rows against projection_fp32's bits, the
 # selection's margin and cap, the same argmax as the full head, column invariance and graph replay.

@@ -134,10 +134,10 @@ PendingBatch ProgramImpl::decode_dspark(SequenceHandle sequence, std::uint32_t r
             launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
         } else if (o_.use_cuda_graph) {
             verify_graph(index, columns, draws_in_graph()).launch(device_.stream);
-            if (!draws_in_graph()) { sample_behind(false, n, {logit_rows.data(), n}); }
+            if (!draws_in_graph()) { launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode); }
         } else {
-            run_decode_call(columns, DraftContext::Commit, staged_screened_);
-            sample_behind(staged_screened_, n, {logit_rows.data(), n});
+            run_decode_call(columns, DraftContext::Commit);
+            launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
         }
         CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream));
         finish_sample(n, true);

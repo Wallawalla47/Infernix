@@ -133,7 +133,6 @@ RULES: dict[str, Rule] = {
     "--draft-model": Rule(DROP, _TRAFFIC),
     "--lm-head-draft": Rule(DROP, _TRAFFIC),
     "--no-lm-head-draft": Rule(DROP, _TRAFFIC),
-    # Every head computed whole, the LM head included (no screened-lm-head): what the model computes.
     "--no-head-screens": Rule(CARRY, _NUMERICS),
     "--spec-min-p": Rule(DROP, _TRAFFIC),
     "--draft-tree-nodes": Rule(DROP, _TRAFFIC),

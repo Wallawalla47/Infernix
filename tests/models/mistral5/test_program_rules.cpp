@@ -1,5 +1,5 @@
 // The Program's host rules (CPU only): where a prompt's snapshots fall between its calls (place_taps) against a walk of
-// the prompt, and which screened rounds draw again because a banned token led (banned_lead).
+// the prompt.
 
 #include "models/mistral5/program/program.h"
 #include "models/mistral5/program/prompt_taps.h"
@@ -140,72 +140,12 @@ void test_planned_taps() {
     require(parted.size() == 8 && std::ranges::count(parted, 156351U) == 1, "the branch of a long prompt");
 }
 
-// A screened round keeps the rows near each column's best one. While reasoning is open its end-of-turn token may not be
-// drawn, so where that token leads a column the draw reached, the kept rows may miss an allowed one.
-void test_banned_lead() {
-    using Ids = std::vector<int>;
-    const infernix::runtime::ReasoningBan open{.close = 7, .ends = {2, -1}, .withheld = 9};
-    const auto again = [](const infernix::runtime::ReasoningBan& ban, const Ids& leads, const Ids& tokens) {
-        return m::banned_lead(ban, leads, tokens);
-    };
-    require(!again(open, {5, 6, 8}, {5, 6, 8}), "no banned token leads");
-    require(again(open, {2}, {5}), "the end-of-turn token leads the only column");
-    require(again(open, {5, 6, 2}, {5, 6, 8}), "it leads the last reached column");
-    require(again(open, {5, 9}, {5, 6}), "the withheld token leads");
-    require(!again(open, {5, 7, 2}, {5, 7, 2}), "behind the close token the turn may end");
-    require(again(open, {2, 7}, {7, 7}), "the ban still holds in the column that writes the close token");
-    require(!again(open, {7}, {7}), "the close token itself is allowed");
-    require(!again({}, {2, -1}, {2, 3}), "a row without a ban");
-    require(!again(open, {-1}, {3}), "an unused end (-1) matches nothing");
-    require(!again(open, {}, {}), "a row that reached no column");
-}
-
-// Which draws a screened head serves, and when a column draws again from the whole one.
-void test_screened_draw() {
-    using Sampling = infernix::ResolvedSamplingParameters;
-    const auto with = [](float temperature, int top_k, float top_p, float min_p) {
-        Sampling s;
-        s.temperature = temperature;
-        s.top_k = top_k;
-        s.top_p = top_p;
-        s.min_p = min_p;
-        return s;
-    };
-    for (const bool grammar : {false, true}) {
-        for (const float min_p : {0.0F, 0.005F}) {
-            const auto top = m::screened_draw(with(1.0F, 20, 0.95F, min_p), grammar);
-            require(top && top->need == 23 && top->ranks >= top->need && top->rescored > top->ranks, "top_k keeps the draw's tokens and three withheld ones");
-        }
-        require(m::screened_draw(with(1.0F, 50, 1.0F, 0.0F), grammar)->need == 23, "sample() draws among twenty at most");
-        require(m::screened_draw(with(1.0F, 1, 1.0F, 0.0F), grammar)->need == 4, "a small top_k");
-        const auto bounded = m::screened_draw(with(1.0F, 0, 1.0F, 0.005F), grammar);
-        require(bounded && bounded->margin > 5.3F && bounded->margin < 12.0F && bounded->rescored == m::kSupportRows, "min_p bounds the draw");
-        require(!m::screened_draw(with(1.0F, 0, 0.95F, 0.005F), grammar), "top_p without top_k weighs every token");
-        require(!m::screened_draw(with(1.0F, 0, 1.0F, 0.0F), grammar), "an unbounded draw");
-        require(!m::screened_draw(with(2.0F, 0, 1.0F, 0.005F), grammar), "a margin beyond the screen's rows");
-        auto penalised = with(1.0F, 20, 0.95F, 0.0F);
-        penalised.presence_penalty = 0.5F;
-        require(!m::screened_draw(penalised, grammar), "a penalty may lift a token the screen left out");
-    }
-    require(!m::screened_draw(with(0.0F, 0, 1.0F, 0.0F), false), "a plain argmax has its own route");
-    require(m::screened_draw(with(0.0F, 0, 1.0F, 0.0F), true).has_value(), "a grammar's argmax is a draw of one");
-
-    require(!m::screened_short(128, 23, 262144), "rows enough");
-    require(m::screened_short(22, 23, 262144), "one token short");
-    require(!m::screened_short(5, 23, 5), "a grammar that leaves five tokens, all kept");
-    require(m::screened_short(4, 23, 5), "one of the five is missing");
-    require(m::screened_short(0, 1, 262144), "no finite score: the whole head reports it");
-    require(m::screened_short(m::kSupportRows, 1, 262144), "a support that may have been cut");
-}
-
 } // namespace
 
 int main() {
     try {
         test_taps();
         test_planned_taps();
-        test_banned_lead();
-        test_screened_draw();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

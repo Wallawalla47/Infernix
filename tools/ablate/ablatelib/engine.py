@@ -25,7 +25,7 @@ from pathlib import Path
 
 from . import platform_util as PU
 from . import serve_flags as SF
-from .run import artifact_directory, text_model_type, write_json
+from .run import text_model_type, write_json
 
 MODEL_ID = "ablate"
 # Inkling 2's answer opener: the reply header and its text channel (/v1/decide opens the answer the same way).
@@ -90,17 +90,6 @@ def reads_low_effort_as_on(artifact: Path) -> bool:
     return is_muse(artifact)
 
 
-def runs_screened_head(production) -> bool:
-    """Nano: whether production's own server screens its LM head, which can choose another of two near-level tokens. The
-    server does so by itself for one lane, INT8 KV, the default route and an artifact that stores the screen
-    (src/runtime/engine/mistral5_instance.cpp, target_screen_registered)."""
-    refusing = ("--reproducible", "--no-head-screens", "--a8-activations", "--expert-a4-activations", "--a16-activations")
-    return (production.value("--max-concurrency") in (None, "1") and production.value("--kv-dtype") == "int8"
-            and not any(production.has(flag) for flag in refusing)
-            and ("--no-fast-path", "screened-lm-head") not in production.options
-            and "screen/output_head" in (artifact_directory(production.artifact).get("bindings") or {}))
-
-
 class EngineError(RuntimeError):
     """One engine's problem (died booting, timed out, a request failed): a trial records it and the fit goes on."""
 
@@ -127,9 +116,6 @@ class Engine:
         # Probes asked at once. Nano's and Muse Glimmer 1.5's replies do not depend on the requests beside them; elsewhere
         # the default route's may, so they stay one at a time.
         self.lanes = (4 if self.nano else 8 if muse else 1) if purpose == "generate" else 1
-        # With several lanes Nano's server leaves the screened LM head out unless it is named: the probes run
-        # production's head.
-        self.head = ["--fast-path", "screened-lm-head"] if self.nano and self.lanes > 1 and runs_screened_head(run.production) else []
         # Inkling 2's chat prompt ends after a closed message, so its next token is the reply header, never the answer:
         # a scored continuation starts with the answer's opener (two special tokens, which raw text encodes as tokens),
         # and its positions are read from the answer's first token on.
@@ -145,11 +131,9 @@ class Engine:
         prod = self.run.production
         cmd = [str(self.run.serve_binary), str(prod.artifact)]
         for flag, value in prod.by_kind(SF.CARRY):
-            if self.nano and self.lanes > 1 and (flag, value) == ("--no-fast-path", "screened-lm-head"):
-                continue  # refused where the route does not select the screen by itself
             cmd += [flag] if value is None else [flag, value]
         cmd += ["--host", "127.0.0.1", "--port", str(port or self.port or 0), "--model-id", MODEL_ID,
-                "--max-context", str(self.context), "--max-concurrency", str(self.lanes), "--spec", "off", *self.head]
+                "--max-context", str(self.context), "--max-concurrency", str(self.lanes), "--spec", "off"]
         if self.keeps_expert_state:
             cmd += ["--expert-state", str(self.expert_state)]
         if self.purpose == "score":

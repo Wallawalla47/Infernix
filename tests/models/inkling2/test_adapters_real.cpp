@@ -384,11 +384,11 @@ infernix::PreparedPrompt follow_up_prompt(infernix::Engine& engine, const std::s
     return engine.prepare(std::move(input));
 }
 
-// --dynamic-lora with an adapter of the output head alone, on the default route (its head runs through the 2-bit screen). The adapter lifts a few
+// --dynamic-lora with an adapter of the output head alone, on the default route. The adapter lifts a few
 // marked tokens above every other: rank j adds +c and -c to the two of its pair, so one of them wins whatever the hidden state's sign. A selected
-// greedy reply then holds marked tokens only and an unselected one none. Beside the selected reply run requests with a penalty, whose rows draw over
-// the whole head, one after the other: each one's prompt is a stock call between two replays of the rounds' graphs (IC-D167: the next rounds screened
-// the selected row again with the stock head).
+// greedy reply then holds marked tokens only and an unselected one none. Beside the selected reply run requests with a penalty,
+// one after the other: each one's prompt is a stock call between two replays of the rounds' graphs (IC-D167: the selected row's next rounds took
+// the stock head).
 void gated_head(const std::filesystem::path& artifact, const std::filesystem::path& folder) {
     constexpr std::uint64_t kRank = 4, kHidden = 2304, kRows = 201024; // the checkpoint's padded vocabulary
     constexpr infernix::TokenId kFirst = 150000;

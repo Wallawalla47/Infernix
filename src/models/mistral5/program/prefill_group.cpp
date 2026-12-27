@@ -80,7 +80,6 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     whole.batch.width = n;
     forward_body(whole, segments[0].recurrent, false, false, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
                  {}, {}, false, true, false, std::span(segments).first(count));
-    support_ = leads_ = 0; // the last decode round's: this draw reads the whole head
     {
         auto scope = main_.scope();
         auto ends = main_.alloc(DType::BF16, {3072, count});

@@ -262,7 +262,6 @@ value and takes the largest):
 | Fast path | Path | Δ Mean KLD | Δ KLD 99.9 % | Δ Top-1 agreement | Worst / honest rounding |
 |---|---|---|---|---|---:|
 | `expert-a4-residual` | prompt | +0.00017 [−0.00019, +0.00053] | +0.010 [−0.050, +0.069] | −0.08 pt [−0.24, +0.08] | 0.13 |
-| `screened-lm-head` | decode | +0.00000 [−0.00000, +0.00000] | +0.000 [−0.000, +0.000] | +0.00 pt [+0.00, +0.00] | 0.00 |
 
 ### Inkling 2 Mini
 

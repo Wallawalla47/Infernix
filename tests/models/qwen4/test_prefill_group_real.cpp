@@ -117,7 +117,7 @@ infernix::EngineOptions base_options(const char* artifact, const char* drafter) 
 }
 
 // The default-route fast paths that couple a decode round's columns whatever the groups do: q8-sliced-k's and
-// fp8-a8-pair's dense routes go by the round's width, the screened head screens a round by all its rows,
+// fp8-a8-pair's dense routes go by the round's width,
 // dflash2-pairs verifies two rows at one width, and gdn-conv-fused gives plain decode other bits than verification
 // (its convolution from the FP32 projection), while a DFlash2 row verifies alone and decodes plain beside other rows.
 // A grouped prompt decodes beside the other lanes and its alone run by itself, so under one of them its greedy reply
@@ -125,7 +125,7 @@ infernix::EngineOptions base_options(const char* artifact, const char* drafter) 
 // scenarios, 2026-12-02). Both arms leave out the ones the configuration selects, so readouts and replies stay judged
 // bit for bit; the paths that decide whether a group is exact (the routed experts') stay.
 constexpr infernix::FastPath kDecodeCoupling[] = {infernix::FastPath::Q8SlicedK,       infernix::FastPath::Fp8A8Pair,
-                                                  infernix::FastPath::Fp8A8PairBlock32, infernix::FastPath::ScreenedLmHead,
+                                                  infernix::FastPath::Fp8A8PairBlock32,
                                                   infernix::FastPath::DFlash2Pairs,     infernix::FastPath::GdnConvFused};
 
 // The decode-coupling paths a configuration (plain or with the drafter) selects, read once from an Engine's load

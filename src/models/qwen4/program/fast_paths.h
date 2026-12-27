@@ -61,11 +61,6 @@ struct FastPathConfiguration {
 // Whether the path passed the acceptance gate in this configuration (the registry, section 6.7).
 [[nodiscard]] bool fast_path_qualified(FastPath path, const FastPathConfiguration& configuration);
 
-// Whether screened-lm-head is qualified in some configuration with this KV format and model geometry (hidden width):
-// elsewhere it is never selected unless asked for, so the loader need not bind the LM head's screen (which keeps the
-// head from being packed and costs its VRAM: 143 MB on Qwen4-35B-A3B).
-[[nodiscard]] bool screened_lm_head_qualified_with(KvCacheStorage kv, std::uint32_t hidden) noexcept;
-
 struct FastPathSelection {
     FastPathConfiguration configuration;
     // In kFastPaths order.
@@ -80,7 +75,7 @@ struct FastPathSelection {
     [[nodiscard]] execution::ForwardFastPaths forward() const noexcept;
     // No request-coupling path (adaptive-speculation, dflash2-pairs, dflash2-rows, mtp-rows, free-cache-resume,
     // preemption, q8-sliced-k, expert-a4-residual and its forms, expert-fp8-pair, fp8-a8-pair, fp8-a8-pair-block32,
-    // ggml-bf16-prefill, f16-accumulate-prefill, router-mma, screened-lm-head, prefill-groups; gdn-conv-fused with
+    // ggml-bf16-prefill, f16-accumulate-prefill, router-mma, prefill-groups; gdn-conv-fused with
     // verifying_lanes) is selected: a request's output depends only on the request, the artifact, the options and the
     // build.
     [[nodiscard]] bool request_invariant() const noexcept;
@@ -89,10 +84,7 @@ struct FastPathSelection {
 // The qualified paths that apply when options.fast_paths is set, plus every
 // options.fast_path_candidates entry (qualification runs), which must apply (std::invalid_argument otherwise),
 // less every options.fast_path_exclusions entry, which must be one of those qualified paths.
-// `output_head_screen`: the LM head has its 2-bit screen, bound or fitted at load where the path runs
-// (LoadPlan::head_screen_available).
-[[nodiscard]] FastPathSelection select_fast_paths(const Config& config, bool output_head_screen,
-                                                  const EngineOptions& options);
+[[nodiscard]] FastPathSelection select_fast_paths(const Config& config, const EngineOptions& options);
 
 // --a8-activations (EngineOptions::a8_activations; LOSSY, opt-in, never a fast path; design §19.3.31): the
 // 8-bit activation routes an artifact takes, by call width. A route stays only where it measured faster than

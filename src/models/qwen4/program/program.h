@@ -576,11 +576,9 @@ struct ProgramOptions {
     // EngineOptions::logits_dtype BF16: the sampler, verification, constraints, the prompt readout and scoring
     // read the head's logits rounded once to BF16 (the lossless route: each exact sum correctly rounded to BF16).
     bool bf16_logits = false;
-    // screened-lm-head (FastPath::ScreenedLmHead): decode and verification rounds of at most 16 columns
-    // whose every row is greedy, without penalties, grammar or token constraint take the head's logits
-    // from its 2-bit screen (Parameters::output_head_screen); other rounds run the exact head. Each
-    // round kind keeps its own CUDA graphs.
-    bool screened_lm_head = false;
+    // Decode and verification rounds of at most 16 columns whose every row reads the best of its logits alone take them from ops::certified_head_logits
+    // (Parameters::certified_head), which gives the whole head's values; other rounds run the whole head. Each round kind keeps its own CUDA graphs.
+    bool certified_head = false;
     // fp16-gdn-state (FastPath::Fp16GdnState): the GDN recurrent state pool (and so its prefix-cache
     // images) stores FP16; every GDN call keeps an FP32 master state and rounds the state it publishes.
     bool fp16_gdn_state = false;

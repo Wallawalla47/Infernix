@@ -752,128 +752,6 @@ std::vector<std::string> with_prompt_paths(DenseWeights weights, std::vector<std
     return candidates;
 }
 
-void target_trial(const char* path, DenseWeights weights) {
-    EngineOptions control;
-    control.artifact_path = path;
-    control.dense_weights = weights;
-    control.max_context = 192;
-    control.prefill_chunk = 128;
-    control.expert_state_off = true;
-    control.kv_cache = KvCacheStorage::Int8Group64;
-    control.kv_capacity = KvCapacityPolicy::automatic();
-    control.context_cache.enabled = false;
-    control.fast_paths = true;
-    auto candidate = control;
-    // The default route runs the screen.
-    control.fast_path_exclusions = {FastPath::ScreenedLmHead};
-    const auto baseline = Engine::plan(control);
-    const auto plan = Engine::plan(candidate);
-    const auto plane = 262144ULL * (3072 / 4 + 3072 / 64 * 2);
-    check(baseline.fits && plan.fits &&
-          plan.vram.weights_bytes == baseline.vram.weights_bytes + plane,
-          "wrong target screen weight charge");
-    // Two lanes take the screen too, more keep the full head by default.
-    for (const unsigned lanes : {2U, 3U}) {
-        auto several = candidate, other = candidate;
-        several.max_concurrency = other.max_concurrency = lanes;
-        if (lanes == 2) {
-            other.fast_path_exclusions = {FastPath::ScreenedLmHead};
-        } else {
-            other.fast_path_candidates = {FastPath::ScreenedLmHead};
-        }
-        const auto chosen = Engine::plan(several).vram.weights_bytes, changed = Engine::plan(other).vram.weights_bytes;
-        check(lanes == 2 ? chosen == changed + plane : changed == chosen + plane, "the screen's default by lanes");
-    }
-    for (int i = 0; i < 4; ++i) {
-        auto bad = candidate;
-        bad.fast_path_candidates = {FastPath::ScreenedLmHead};
-        if (i == 0) { bad.fast_paths = false; }
-        if (i == 1) { bad.head_screens = false; }
-        if (i == 2) { bad.purpose = EnginePurpose::CausalScoring; }
-        if (i == 3) { bad.fast_path_candidates.push_back(FastPath::ScreenedLmHead); }
-        try { (void)Engine::plan(bad); }
-        catch (const std::invalid_argument&) { continue; }
-        throw std::runtime_error("invalid target screen request accepted");
-    }
-    RequestOptions greedy;
-    greedy.output.raw = true;
-    greedy.stop.include_model_defaults = false;
-    greedy.execution.requested_output_tokens = 32;
-    greedy.execution.sampling.temperature = 0.0F;
-    std::array<RequestOptions, 3> exact{greedy, greedy, greedy};
-    exact[0].execution.sampling.temperature = .8F;
-    exact[0].execution.sampling.seed = 1199;
-    exact[0].execution.sampling.top_k = 0;
-    exact[1].execution.sampling.frequency_penalty = 1.5F;
-    exact[2].execution.sampling.temperature = 1.0F;
-    exact[2].execution.sampling.seed = 77;
-    exact[2].execution.sampling.top_k = 20;
-    exact[2].execution.sampling.top_p = .95F;
-    std::vector<TokenId> input, plain;
-    std::array<std::vector<TokenId>, 3> expected;
-    std::vector<std::vector<float>> reference;
-    const auto replay = [&](Engine& engine, const std::vector<TokenId>& tokens) {
-        auto forced = greedy;
-        forced.execution.constraint.capture_logits = true;
-        for (auto id : tokens) { forced.execution.constraint.steps.push_back({id}); }
-        auto run = engine.generate(engine.prepare_tokens(input), forced);
-        check(run.generated_token_ids == tokens && run.constrained_draws.size() == tokens.size(), "observed history");
-        std::vector<std::vector<float>> rows;
-        for (auto& d : run.constrained_draws) {
-            check(d.logits.size() == 262144, "incomplete target distribution");
-            rows.push_back(std::move(d.logits));
-        }
-        return rows;
-    };
-    {
-        Engine engine(control);
-        input = engine.tokenize_text("Write a Python function that merges two sorted lists.\n\ndef merge(left, right):\n");
-        plain = engine.generate(engine.prepare_tokens(input), greedy).generated_token_ids;
-        check(plain.size() == 32 && engine.load_summary().fast_paths == with_prompt_paths(weights), "unexpected control");
-        for (std::size_t i = 0; i < exact.size(); ++i) {
-            expected[i] = engine.generate(engine.prepare_tokens(input), exact[i]).generated_token_ids;
-        }
-        reference = replay(engine, plain);
-    }
-    std::vector<TokenId> first;
-    for (bool draft : {false, true}) {
-        if (draft) {
-            candidate.speculative.backend = SpeculativeBackend::Mtp;
-            candidate.speculative.draft_tokens = 1;
-            candidate.speculative.proposal_head = ProposalHead::Optimized;
-        }
-        Engine engine(candidate);
-        const auto& report = engine.load_summary();
-        // The prompt paths go by where a call starts, so no default route promises a request the same bits (IC-D231).
-        check(report.fast_paths == with_prompt_paths(weights, {"screened-lm-head"}) && !report.request_invariant,
-              "target screen not selected");
-        check(replay(engine, plain) == reference, "target screen reached an observed logit");
-        for (std::size_t i = 0; i < exact.size(); ++i) {
-            check(engine.generate(engine.prepare_tokens(input), exact[i]).generated_token_ids == expected[i],
-                  "target screen changed a sampled or penalized output");
-        }
-        const auto result = engine.generate(engine.prepare_tokens(input), greedy);
-        const auto& tokens = result.generated_token_ids;
-        check(tokens.size() == 32 && tokens.front() == plain.front(), "target screen reached prefill");
-        if (draft) { check(result.speculative.drafted_tokens && tokens == first, "screened verification diverged"); }
-        first = tokens;
-        const auto rows = replay(engine, tokens);
-        double sum = 0, worst = 0;
-        int changed = 0;
-        for (std::size_t i = 0; i < rows.size(); ++i) {
-            const auto& row = rows[i];
-            const auto best = std::max_element(row.begin(), row.end());
-            const double regret = *best - row.at(tokens[i]);
-            check(std::isfinite(regret) && regret >= 0, "invalid regret");
-            changed += best - row.begin() != tokens[i];
-            sum += regret;
-            worst = std::max(worst, regret);
-        }
-        std::printf("target screen K%d changed %d/%zu on its own history, mean regret %.9g max %.9g\n",
-                    draft, changed, rows.size(), sum / rows.size(), worst);
-    }
-}
-
 // Rejection sampling changes seeded text. Check each draw against
 // the full target on the actual published history, including after
 // another lane shortens a round or leaves the compact batch.
@@ -934,9 +812,7 @@ void sampled_trial(const char* path) {
         o.max_concurrency = mode == 2 ? 8 : 1;
         Engine engine(o);
         const auto& report = engine.load_summary();
-        std::vector<std::string> paths{"sampled-mtp-drafts"};
-        if (o.head_screens && o.max_concurrency <= 2) { paths.emplace_back("screened-lm-head"); }
-        check(report.fast_paths == with_prompt_paths(o.dense_weights, paths) &&
+        check(report.fast_paths == with_prompt_paths(o.dense_weights, {"sampled-mtp-drafts"}) &&
               report.draft_head_screen == o.head_screens && !report.request_invariant, "sampled path selection");
         std::vector<GenerationHandle> handles;
         for (const auto& t : trials) { handles.push_back(engine.submit(engine.prepare_tokens(t.input), t.request)); }
@@ -1218,10 +1094,9 @@ void chains(const char* path, bool indexed_test) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool target = argc == 2 && std::string_view(argv[1]) == "--target";
     const bool sampled = argc == 2 && std::string_view(argv[1]) == "--sampled";
     const bool rows = argc == 2 && std::string_view(argv[1]) == "--rows";
-    const bool indexed = target || sampled || (argc == 2 && std::string_view(argv[1]) == "--indexed");
+    const bool indexed = sampled || (argc == 2 && std::string_view(argv[1]) == "--indexed");
     const auto* path = std::getenv(indexed ? "INFERNIX_TEST_MISTRAL5_INDEXED" : "INFERNIX_TEST_MISTRAL5_FULL");
     if (!path || !*path) { return 77; }
     try {
@@ -1250,12 +1125,6 @@ int main(int argc, char** argv) {
         }
         if (sampled) {
             sampled_trial(path);
-            return 0;
-        }
-        if (target) {
-            target_trial(path, DenseWeights::Mixed8);
-            target_trial(path, DenseWeights::Dense8);
-            target_trial(path, DenseWeights::Exact);
             return 0;
         }
         chains(path, indexed);

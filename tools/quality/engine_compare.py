@@ -90,8 +90,7 @@ PROMPT_PATHS = {"prompt-pv8", "fp8-a8-pair", "fp8-a8-pair-block32", "q4-w4a8", "
                 "prompt-int8-scores"}
 DECODE_PATHS = {"decode-split64", "q8-sliced-k", "q5-ksplit-mma", "batched-decode", "batched-a8-decode",
                 "batched-a4-decode", "batched-a4-residual-decode", "batched-a8-residual-decode",
-                "batched-a8-subset-decode", "single-column-decode", "expert-a4-residual-decode", "batch-split-attention",
-                "screened-lm-head"}
+                "batched-a8-subset-decode", "single-column-decode", "expert-a4-residual-decode", "batch-split-attention"}
 BOTH_PATHS = {"gdn-conv-fused", "qsa-prepare-fused", "fp16-gdn-state"}
 # Paths that act only in speculative rounds: measured with the configuration's drafting.
 SPEC_PATHS = {"adaptive-speculation", "adaptive-mtp", "adaptive-dflash", "dflash2-pairs", "gdn-tree-closed-form"}
@@ -102,7 +101,7 @@ PREREQUISITES = {"batched-a8-decode": ["batched-decode"], "batched-a4-decode": [
                  "adaptive-dflash": ["adaptive-speculation"]}
 # Rows a decode path needs in a round to act (single-column-decode acts only on a lone row; dflash2-pairs on two).
 DECODE_CONCURRENCY = {"single-column-decode": 1, "dflash2-pairs": 2, "adaptive-speculation": 1, "adaptive-mtp": 1,
-                      "adaptive-dflash": 1, "gdn-tree-closed-form": 1, "screened-lm-head": 1}
+                      "adaptive-dflash": 1, "gdn-tree-closed-form": 1}
 NOT_EXERCISED = {
     "free-cache-resume": "acts on prefix-cache hits; the chunks share no prefix",
     "preemption": "acts under KV pressure; the arms reserve every chunk's KV",

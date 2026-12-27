@@ -113,8 +113,8 @@ std::vector<ProgramImpl::VerifiedShape> ProgramImpl::verified_shapes(const Progr
 }
 
 std::uint32_t ProgramImpl::reachable_graphs(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) {
-    const bool screened            = o.screened_lm_head;
-    const std::int32_t screen_cols = ops::kScreenedHeadMaxColumns;
+    const bool screened            = o.certified_head;
+    const std::int32_t screen_cols = ops::kCertifiedHeadMaxColumns;
     std::uint32_t n                = 0;
     // Plain rounds: a decode graph per batch size (and the screened head's), and a drafter's one-column catch-up.
     for (std::int32_t batch = 1; batch <= lanes; ++batch) {
@@ -180,7 +180,7 @@ void ProgramImpl::capture_graph_set() {
         // drafter their one-column catch-up (commit(): MTP's, else DFlash2's).
         for (std::int32_t batch = 1; batch <= lanes; ++batch) {
             take(decode_graph(batch, false), [&] { decode_graph_body(batch, false); });
-            if (screened_head_ && batch <= ops::kScreenedHeadMaxColumns) {
+            if (screened_head_ && batch <= ops::kCertifiedHeadMaxColumns) {
                 take(decode_graph(batch, true), [&] { decode_graph_body(batch, true); });
             }
             if (mtp_) {
@@ -196,14 +196,14 @@ void ProgramImpl::capture_graph_set() {
             const std::int32_t batch = shape.rows, widest = shape.widest;
             for (const std::int32_t columns : shape.totals) {
                 take(packed_verify_graph(batch, columns, false), [&] { packed_verify_body(batch, columns, false); });
-                if (screened_head_ && columns <= ops::kScreenedHeadMaxColumns) {
+                if (screened_head_ && columns <= ops::kCertifiedHeadMaxColumns) {
                     take(packed_verify_graph(batch, columns, true), [&] { packed_verify_body(batch, columns, true); });
                 }
                 take(packed_commit_graph(batch, columns), [&] { packed_commit_body(batch, columns); });
             }
             for (std::int32_t W = 2; W <= widest; ++W) {
                 take(verify_graph(batch, W, false), [&] { verify_graph_body(batch, W, false); });
-                if (screened_head_ && batch * W <= ops::kScreenedHeadMaxColumns) {
+                if (screened_head_ && batch * W <= ops::kCertifiedHeadMaxColumns) {
                     take(verify_graph(batch, W, true), [&] { verify_graph_body(batch, W, true); });
                 }
                 take(commit_graph(batch, W), [&] { commit_body(batch, W); });
@@ -219,7 +219,7 @@ void ProgramImpl::capture_graph_set() {
             for (std::int32_t paths = 2; paths <= plan_.tree_paths; ++paths) {
                 for (std::int32_t W = 2; paths * W <= max_width_; ++W) {
                     take(tree_graph(paths, W, false), [&] { tree_graph_body(paths, W, false); });
-                    if (screened_head_ && paths * W <= ops::kScreenedHeadMaxColumns) {
+                    if (screened_head_ && paths * W <= ops::kCertifiedHeadMaxColumns) {
                         take(tree_graph(paths, W, true), [&] { tree_graph_body(paths, W, true); });
                     }
                 }
@@ -261,7 +261,7 @@ void ProgramImpl::capture_graph_set() {
                                        .chain_width      = chain_width_,
                                        .max_width        = max_width_,
                                        .screened         = screened_head_,
-                                       .screened_columns = ops::kScreenedHeadMaxColumns,
+                                       .screened_columns = ops::kCertifiedHeadMaxColumns,
                                        .mtp              = mtp_,
                                        .dflash2          = dflash2_};
         graph_set_.first_use        = first_use_graphs(graph_set_.first_use_rounds);
@@ -452,9 +452,10 @@ void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int3
     fb.decode_round  = decode_round;
     fb.screened_head = screened_head;
     if (screened_head) {
-        fb.head_draw = reinterpret_cast<const std::int32_t*>(static_cast<std::byte*>(io_device_.p) + io_layout_.draw);
-        fb.head_rows = {Tensor(grammar_masks_.p, DType::I32, {(token_domain_ + 31) / 32, static_cast<std::int32_t>(options_.max_concurrency) * max_width_}),
-                        Tensor(static_cast<std::byte*>(io_device_.p) + io_layout_.mask_slots, DType::I32, {ops::kScreenedHeadMaxColumns})};
+        fb.head_ranks = Tensor(static_cast<std::byte*>(io_device_.p) + io_layout_.head_ranks, DType::I32, {ops::kCertifiedHeadMaxColumns});
+        fb.head_slack = Tensor(static_cast<std::byte*>(io_device_.p) + io_layout_.head_slack, DType::FP32, {ops::kCertifiedHeadMaxColumns});
+        fb.head_rows  = {Tensor(grammar_masks_.p, DType::I32, {(token_domain_ + 31) / 32, static_cast<std::int32_t>(options_.max_concurrency) * max_width_}),
+                        Tensor(static_cast<std::byte*>(io_device_.p) + io_layout_.mask_slots, DType::I32, {ops::kCertifiedHeadMaxColumns})};
     }
     fb.ngram_gate    = gate;
     fb.verify        = verify;

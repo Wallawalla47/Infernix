@@ -456,11 +456,9 @@ return decode_tree(sequences[0], tree.row, tree.drafts,
                     dflash2_->context(last - inputs + 1, inputs, device_.stream);
                 }
             }
-            // The head ran whole here too: a row that draws over the screen beside rows of its own kind does so now
-            // (sample_behind), whatever another row's forced tokens made of the round.
             stage_sample(rows, logit_rows, ops::kSamplePurposeDecode, masks);
             fill_staged_masks(masks);
-            sample_behind(false, rows.size(), logit_rows);
+            launch_sample(rows.size(), logit_rows, ops::kSamplePurposeDecode);
             finish_sample(rows.size());
         }
         for (const std::uint32_t index : order) {

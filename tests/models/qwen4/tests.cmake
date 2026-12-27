@@ -511,12 +511,11 @@ infernix_add_real_case(infernix_qwen4_resident_room_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_resident_room_real.cpp"
   LIBRARIES infernix_engine)
 
-# The default route's screened-lm-head (item 11): where the configuration is registered and the head can be screened, a
-# default plan holds the screen a candidate plan does (Engine::plan, no weights read).
-infernix_add_real_case(infernix_qwen4_head_screen_real_test
+# The certified output head: the replies of an Engine that computes every head whole, token for token.
+infernix_add_real_case(infernix_qwen4_certified_head_real_test
   FAMILY qwen4
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_head_screen_real.cpp"
-  LIBRARIES infernix_engine infernix_model_runtime)
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_certified_head_real.cpp"
+  LIBRARIES infernix_engine)
 
 # --weights dense8: the bit-exact artifact's dense matrices as the Dense8 artifact stores them, word for word
 # (INFERNIX_QWEN4_ARTIFACT the Dense8 one, INFERNIX_QWEN4_BF16_ARTIFACT the bit-exact one, INFERNIX_QWEN4_FP8_ARTIFACT too when set).
@@ -560,7 +559,7 @@ infernix_add_real_group(infernix_qwen4_long_group_real_test FAMILY qwen4 CASES
   lossless_generation
   prefill_width)
 infernix_add_real_group(infernix_qwen4_core_group_real_test FAMILY qwen4 CASES
-  head_screen
+  certified_head
   resume_width
   prefill_group
   "startup_capture plain mtp"
@@ -603,7 +602,7 @@ infernix_add_real_group(infernix_qwen4_artifact_pass_real_test FAMILY qwen4 PASS
   ngram_tree
   lossless_generation
   prefill_width
-  head_screen
+  certified_head
   resume_width
   prefill_group
   "startup_capture plain mtp"

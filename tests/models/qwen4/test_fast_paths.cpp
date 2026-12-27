@@ -476,43 +476,6 @@ int main() {
         }
     }
 
-    // screened-lm-head screens generation's BF16 and 8-bit heads (a GGUF head has no exact rescore), is
-    // qualified only where it measured faster (FP4-Local, INT8 KV; the owner's decision, 2026-10-25; its 4-bit expert
-    // activations since 2026-11-02) and on the KV formats below INT8's precision (2026-11-01), couples a request to
-    // the rows of its rounds, and changes no Forward flag (the Program decides it per round).
-    for (const DenseKernels dense : {DenseKernels::Q8, DenseKernels::Bf16, DenseKernels::Fp8Row, DenseKernels::Mxfp8}) {
-        failures += check(q::fast_path_applies(FastPath::ScreenedLmHead, {dense, false, KvCacheStorage::Int8Group64}, options),
-                          "screened-lm-head applies to generation with a non-GGUF head");
-    }
-    failures += check(!q::fast_path_applies(FastPath::ScreenedLmHead, {kGgml, false, KvCacheStorage::Int8Group64}, options),
-                      "screened-lm-head has no exact rescore for a GGUF head");
-    {
-        infernix::EngineOptions scoring;
-        scoring.purpose = infernix::EnginePurpose::CausalScoring;
-        failures += check(!q::fast_path_applies(FastPath::ScreenedLmHead, dense8, scoring),
-                          "screened-lm-head does not apply to causal scoring");
-    }
-    for (const DenseKernels dense : {DenseKernels::Q8, DenseKernels::Bf16, DenseKernels::Fp8Row, DenseKernels::Mxfp8}) {
-        for (const bool a4 : {false, true}) {
-            for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                  KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
-                                  KvCacheStorage::Q4KeyVq2Value}) {
-                // NVIDIA NVFP4 Dense8 (Q8 dense, 4-bit expert activations, its screen fitted at load) since 2026-12-14.
-                const bool measured = (dense == DenseKernels::Mxfp8 || (dense == DenseKernels::Q8 && a4)) &&
-                                      kv != KvCacheStorage::BFloat16;
-                failures += check(q::fast_path_qualified(FastPath::ScreenedLmHead, {dense, a4, kv}) == measured,
-                                  "screened-lm-head is qualified on FP4-Local (16- and 4-bit expert activations) and "
-                                  "NVIDIA NVFP4 Dense8 with INT8 KV and below only");
-            }
-        }
-    }
-    selection.paths = {FastPath::ScreenedLmHead};
-    failures += check(!selection.request_invariant(), "screened-lm-head couples a request to its rounds' rows");
-    failures += check(selection.forward().dense_routes == infernix::ops::LinearRoutes::Exact,
-                      "screened-lm-head sets no dense route");
-    failures += check(infernix::parse_fast_path("screened-lm-head") == FastPath::ScreenedLmHead,
-                      "screened-lm-head parses");
-
     // fp16-gdn-state applies to every artifact (36 GDN layers each), is qualified nowhere, keeps a request
     // invariant (its roundings follow the request's own calls) and sets no Forward flag (the Program's
     // state pool carries it).
@@ -636,7 +599,7 @@ int main() {
         };
         const auto refusal = [](const q::Config& config, const infernix::EngineOptions& asked) {
             try {
-                (void)q::select_fast_paths(config, false, asked);
+                (void)q::select_fast_paths(config, asked);
             } catch (const std::invalid_argument& error) { return std::string(error.what()); }
             return std::string();
         };
@@ -658,7 +621,7 @@ int main() {
         infernix::EngineOptions q8_sliced = int8;
         q8_sliced.fast_path_candidates    = {FastPath::Q8SlicedK};
         failures += check(refusal(nvfp4_dense8, q8_sliced).empty() &&
-                              q::select_fast_paths(nvfp4_dense8, false, q8_sliced).selected(FastPath::Q8SlicedK),
+                              q::select_fast_paths(nvfp4_dense8, q8_sliced).selected(FastPath::Q8SlicedK),
                           "a candidate that applies is selected");
         failures += check(refusal(gguf_import, q8_sliced).find("does not apply to GGUF dense") != std::string::npos,
                           "a candidate that does not apply is refused, naming the configuration");
@@ -678,13 +641,12 @@ int main() {
             dflash2.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
             mtp.speculative.backend         = infernix::SpeculativeBackend::Mtp;
             for (const q::Config* config : {&qwen4_35b, &qwen4_35b_exact}) {
-                // Both artifacts' prompt experts take expert-a4-residual-3 (owner's rule, 12-06) and both take
-                // screened-lm-head (Dense8's Q8 head's screen, the bit-exact artifact's BF16 head's); Dense8 also takes
+                // Both artifacts' prompt experts take expert-a4-residual-3 (owner's rule, 12-06); Dense8 also takes
                 // q8-dual-int8 (its Q8 dense), the bit-exact artifact has no Q8 projections.
                 const bool dense8 = config == &qwen4_35b;
                 const std::size_t dense8_paths = dense8 ? 2 : 1; // q8-dual-int8 (Dense8), expert-a4-residual-3
-                const q::FastPathSelection with_dflash2 = q::select_fast_paths(*config, true, dflash2);
-                const q::FastPathSelection with_mtp     = q::select_fast_paths(*config, true, mtp);
+                const q::FastPathSelection with_dflash2 = q::select_fast_paths(*config, dflash2);
+                const q::FastPathSelection with_mtp     = q::select_fast_paths(*config, mtp);
                 failures += check(with_dflash2.selected(FastPath::DFlash2Pairs) &&
                                       with_dflash2.selected(FastPath::DFlash2Rows) &&
                                       with_dflash2.selected(FastPath::FreeCacheResume) &&
@@ -702,15 +664,10 @@ int main() {
                                       !with_dflash2.selected(FastPath::Q8SlicedK) &&
                                       !with_dflash2.selected(FastPath::GdnF16Accumulate) &&
                                       with_dflash2.selected(FastPath::Q8DualInt8) == dense8 &&
-                                      with_dflash2.selected(FastPath::ScreenedLmHead) &&
-                                      with_mtp.paths.size() == 7 + dense8_paths &&
-                                      with_dflash2.paths.size() == 7 + dense8_paths,
+                                      with_mtp.paths.size() == 6 + dense8_paths &&
+                                      with_dflash2.paths.size() == 6 + dense8_paths,
                                   "Qwen4-35B-A3B selects the request-coupling paths (dflash2-rows with DFlash2, mtp-rows with MTP) and the "
-                                  "kernel paths screened-lm-head, q8-dual-int8 (Dense8), expert-a4-residual-3, "
-                                  "router-mma and qsa-prepare-fused");
-                // Without the bound screen (an artifact converted without --screen-heads) the head stays exact.
-                failures += check(!q::select_fast_paths(*config, false, dflash2).selected(FastPath::ScreenedLmHead),
-                                  "Qwen4-35B-A3B's screened-lm-head needs the head's screen");
+                                  "kernel paths q8-dual-int8 (Dense8), expert-a4-residual-3, router-mma and qsa-prepare-fused");
                 failures += check(with_dflash2.forward().expert_a4_terms == 3 &&
                                       with_dflash2.forward().expert_a4_h_terms == 3 &&
                                       !with_dflash2.forward().expert_a4_narrow,
@@ -720,12 +677,12 @@ int main() {
                 // terms; a candidate keeps three.
                 infernix::EngineOptions a8 = dflash2;
                 a8.a8_activations          = true;
-                const q::FastPathSelection with_a8 = q::select_fast_paths(*config, true, a8);
+                const q::FastPathSelection with_a8 = q::select_fast_paths(*config, a8);
                 auto a8_flags                      = with_a8.forward();
                 q::a8_activation_routes(*config, with_a8).apply(a8_flags);
                 infernix::EngineOptions a8_three = a8;
                 a8_three.fast_path_candidates    = {FastPath::ExpertA4Residual3};
-                const q::FastPathSelection with_a8_three = q::select_fast_paths(*config, true, a8_three);
+                const q::FastPathSelection with_a8_three = q::select_fast_paths(*config, a8_three);
                 auto a8_three_flags                      = with_a8_three.forward();
                 q::a8_activation_routes(*config, with_a8_three).apply(a8_three_flags);
                 failures += check(!with_a8.selected(FastPath::ExpertA4Residual3) && a8_flags.expert_a4_terms == 2 &&
@@ -736,7 +693,7 @@ int main() {
                 // `--fast-path expert-a4-residual` asks for two terms: Dense8's registered three step aside.
                 infernix::EngineOptions two = dflash2;
                 two.fast_path_candidates    = {FastPath::ExpertA4Residual};
-                const q::FastPathSelection with_two = q::select_fast_paths(*config, true, two);
+                const q::FastPathSelection with_two = q::select_fast_paths(*config, two);
                 failures += check(with_two.selected(FastPath::ExpertA4Residual) &&
                                       !with_two.selected(FastPath::ExpertA4Residual3) &&
                                       with_two.forward().expert_a4_terms == 2,
@@ -746,8 +703,8 @@ int main() {
                 infernix::EngineOptions h2 = dflash2, a8_h2 = a8;
                 h2.fast_path_candidates    = {FastPath::ExpertA4Residual3H2};
                 a8_h2.fast_path_candidates = {FastPath::ExpertA4Residual3H2};
-                const q::FastPathSelection with_h2    = q::select_fast_paths(*config, true, h2);
-                const q::FastPathSelection with_a8_h2 = q::select_fast_paths(*config, true, a8_h2);
+                const q::FastPathSelection with_h2    = q::select_fast_paths(*config, h2);
+                const q::FastPathSelection with_a8_h2 = q::select_fast_paths(*config, a8_h2);
                 auto a8_h2_flags                      = with_a8_h2.forward();
                 q::a8_activation_routes(*config, with_a8_h2).apply(a8_h2_flags);
                 failures += check(with_h2.selected(FastPath::ExpertA4Residual3H2) &&
@@ -765,7 +722,7 @@ int main() {
                 // --reproducible selects nothing (exact A16 everywhere).
                 infernix::EngineOptions a16 = dflash2;
                 a16.expert_a16_activations  = true;
-                const q::FastPathSelection with_a16 = q::select_fast_paths(*config, true, a16);
+                const q::FastPathSelection with_a16 = q::select_fast_paths(*config, a16);
                 failures += check(!q::fast_path_applies(FastPath::ExpertA4Residual, with_a16.configuration, a16) &&
                                       q::fast_path_applies(FastPath::ExpertA4Residual3, with_a16.configuration, a16) &&
                                       !q::fast_path_applies(FastPath::ExpertA4Residual3H2, with_a16.configuration, a16) &&
@@ -783,7 +740,7 @@ int main() {
                 }
                 infernix::EngineOptions a16_without_three = a16;
                 a16_without_three.fast_path_exclusions    = {FastPath::ExpertA4Residual3};
-                const q::FastPathSelection a16_prompts    = q::select_fast_paths(*config, true, a16_without_three);
+                const q::FastPathSelection a16_prompts    = q::select_fast_paths(*config, a16_without_three);
                 failures += check(!a16_prompts.selected(FastPath::ExpertA4Residual3) &&
                                       a16_prompts.forward().expert_a4_terms == 0 &&
                                       a16_prompts.paths.size() + 1 == with_dflash2.paths.size(),
@@ -791,7 +748,7 @@ int main() {
                                   "16-bit activations and keeps every other path");
                 infernix::EngineOptions a16_reproducible = a16;
                 a16_reproducible.fast_paths              = false;
-                const q::FastPathSelection reproducible = q::select_fast_paths(*config, true, a16_reproducible);
+                const q::FastPathSelection reproducible = q::select_fast_paths(*config, a16_reproducible);
                 failures += check(reproducible.paths.empty() && reproducible.forward().expert_a4_terms == 0,
                                   "--reproducible with --a16-activations selects no path (exact A16 everywhere)");
             }
@@ -799,13 +756,13 @@ int main() {
             infernix::EngineOptions flash_dflash2 = served;
             flash_dflash2.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
             const q::Config flash_dense8          = model(QType::Q8_G32_FP16, false, QType::NVFP4_MUL, 0);
-            const q::FastPathSelection flash      = q::select_fast_paths(flash_dense8, true, flash_dflash2);
+            const q::FastPathSelection flash      = q::select_fast_paths(flash_dense8, flash_dflash2);
             failures += check(flash.selected(FastPath::DFlash2Pairs) && !flash.selected(FastPath::DFlash2Rows),
                               "Flash-Next keeps dflash2-pairs and does not select dflash2-rows");
             // mtp-rows, unlike dflash2-rows, is registered on Flash-Next (owner, 2026-12-08) beside adaptive-speculation.
             infernix::EngineOptions flash_mtp = served;
             flash_mtp.speculative.backend     = infernix::SpeculativeBackend::Mtp;
-            const q::FastPathSelection flash_with_mtp = q::select_fast_paths(flash_dense8, true, flash_mtp);
+            const q::FastPathSelection flash_with_mtp = q::select_fast_paths(flash_dense8, flash_mtp);
             failures += check(flash_with_mtp.selected(FastPath::AdaptiveSpeculation) &&
                                   flash_with_mtp.selected(FastPath::MtpRows),
                               "Flash-Next selects mtp-rows with MTP");
@@ -821,8 +778,8 @@ int main() {
             served.context_cache.enabled     = true;
             served.speculative.backend       = infernix::SpeculativeBackend::DFlash2;
             for (const infernix::EngineOptions& asked : {int8, served}) {
-                const q::FastPathSelection prompt_a4 = q::select_fast_paths(q35_prompt_a4, true, asked);
-                const q::FastPathSelection a16       = q::select_fast_paths(qwen4_35b, true, asked);
+                const q::FastPathSelection prompt_a4 = q::select_fast_paths(q35_prompt_a4, asked);
+                const q::FastPathSelection a16       = q::select_fast_paths(qwen4_35b, asked);
                 std::vector<FastPath> a16_but_three = a16.paths;
                 std::erase(a16_but_three, FastPath::ExpertA4Residual3);
                 failures += check(!prompt_a4.configuration.a4_experts && a16.selected(FastPath::ExpertA4Residual3) &&
@@ -834,7 +791,7 @@ int main() {
             // The option's prompts take --a8-activations' 8-bit dense routes on Dense8's Q8 projections (one int8 code
             // per value, ahead of q8-dual-int8's two) and Q8 hyper-connection mixers, and nothing else; the bit-exact
             // artifact (BF16 dense) and the 16-bit default take none.
-            const q::FastPathSelection selected = q::select_fast_paths(q35_prompt_a4, true, int8);
+            const q::FastPathSelection selected = q::select_fast_paths(q35_prompt_a4, int8);
             const q::A8Routes dense             = q::a4_prompt_dense_routes(q35_prompt_a4, selected.configuration);
             infernix::models::qwen4::execution::ForwardFastPaths flags = selected.forward();
             dense.apply(flags);
@@ -845,28 +802,18 @@ int main() {
                                   infernix::ops::has_route(flags.prefill_routes, infernix::ops::LinearRoutes::Q8Int8) &&
                                   flags.a8_hc_prefill && !flags.a8_experts && !dense.qsa_parent_q8 && !flags.qsa_parent_q8 &&
                                   !q::a4_prompt_dense_routes(bitexact_prompt_a4,
-                                                             q::select_fast_paths(bitexact_prompt_a4, true, int8).configuration)
+                                                             q::select_fast_paths(bitexact_prompt_a4, int8).configuration)
                                        .any() &&
-                                  !q::a4_prompt_dense_routes(qwen4_35b, q::select_fast_paths(qwen4_35b, true, int8).configuration)
+                                  !q::a4_prompt_dense_routes(qwen4_35b, q::select_fast_paths(qwen4_35b, int8).configuration)
                                        .any(),
                               "--expert-a4-activations takes the 8-bit dense and mixer prompt routes on Dense8 alone");
         }
         {
-            // Check kernel applicability on synthetic widths too. Nano added a 3072-wide
-            // screen to the shared Op. This check does not qualify a new Qwen4 model.
-            infernix::EngineOptions screened = int8;
-            screened.fast_path_candidates    = {FastPath::ScreenedLmHead};
-            q::Config shared_width           = nvfp4_dense8;
-            shared_width.text.hidden_size    = 3072;
-            q::Config other_width            = nvfp4_dense8;
-            other_width.text.hidden_size     = 4096;
-            failures += check(refusal(qwen4_35b, screened).empty() && refusal(nvfp4_dense8, screened).empty() &&
-                                  refusal(shared_width, screened).empty() &&
-                                  refusal(other_width, screened).find("does not apply") != std::string::npos,
-                              "screened-lm-head applies at the screen kernels' head widths only");
-            screened.fast_path_candidates = {FastPath::Bf16PromptMma};
-            failures += check(refusal(shared_width, screened).find("does not apply") != std::string::npos,
-                              "a shared screen width cannot enable Nano prompt projections on Qwen4");
+            infernix::EngineOptions prompts = int8;
+            prompts.fast_path_candidates    = {FastPath::Bf16PromptMma};
+            q::Config nano_width            = nvfp4_dense8;
+            nano_width.text.hidden_size     = 3072;
+            failures += check(refusal(nano_width, prompts).find("does not apply") != std::string::npos, "Nano's width cannot enable its prompt projections on Qwen4");
         }
         // Its NVFP4 experts have no qualified W4A8 route (Flash-Next's 2,560-wide experts only); --a8-activations takes
         // the Dense8 35B's wide Q8 dense projections in prefill (one int8 limb, ahead of q8-dual-int8's two) and, on
@@ -878,9 +825,9 @@ int main() {
             q35_a16.text.hidden_size  = 2048;
             q::Config bitexact        = model(QType::BF16, true, QType::NVFP4_MUL, 0);
             bitexact.text.hidden_size = 2048;
-            const q::A8Routes flash   = q::a8_activation_routes(flash_a16, q::select_fast_paths(flash_a16, false, int8));
-            const q::A8Routes q35     = q::a8_activation_routes(q35_a16, q::select_fast_paths(q35_a16, false, int8));
-            const q::FastPathSelection bitexact_paths = q::select_fast_paths(bitexact, false, int8);
+            const q::A8Routes flash   = q::a8_activation_routes(flash_a16, q::select_fast_paths(flash_a16, int8));
+            const q::A8Routes q35     = q::a8_activation_routes(q35_a16, q::select_fast_paths(q35_a16, int8));
+            const q::FastPathSelection bitexact_paths = q::select_fast_paths(bitexact, int8);
             const q::A8Routes bx      = q::a8_activation_routes(bitexact, bitexact_paths);
             failures += check(flash.nvfp4_experts && !q35.nvfp4_experts && !flash.q8_dense_prefill &&
                                   q35.q8_dense_prefill && q35.any() && !flash.a4r_experts_prefill &&
@@ -902,9 +849,9 @@ int main() {
             infernix::EngineOptions int8_a8 = int8;
             int8_a8.a8_activations          = true;
             failures += check(bitexact_paths.forward().expert_a4_terms == 3 &&
-                                  q::select_fast_paths(q35_a16, false, int8).forward().expert_a4_terms == 3,
+                                  q::select_fast_paths(q35_a16, int8).forward().expert_a4_terms == 3,
                               "both 35B NVFP4 artifacts' default prompt experts take three A4 terms");
-            const q::FastPathSelection bx_a8_paths = q::select_fast_paths(bitexact, false, int8_a8);
+            const q::FastPathSelection bx_a8_paths = q::select_fast_paths(bitexact, int8_a8);
             auto bx_flags                          = bx_a8_paths.forward();
             failures += check(bx_flags.expert_a4_terms == 0 && !bx_a8_paths.selected(FastPath::ExpertA4Residual3),
                               "under --a8-activations the bit-exact 35B selects no A4 prompt-expert path");
@@ -912,7 +859,7 @@ int main() {
             failures += check(bx_flags.expert_a4_terms == 2 && bx_flags.expert_a4_h_terms == 2 &&
                                   bx_flags.prefill_routes == infernix::ops::LinearRoutes::Exact,
                               "--a8-activations on the bit-exact 35B: two A4 terms, its BF16 dense routes unchanged");
-            const q::FastPathSelection q35_paths = q::select_fast_paths(q35_a16, false, int8_a8);
+            const q::FastPathSelection q35_paths = q::select_fast_paths(q35_a16, int8_a8);
             auto d8_flags = q35_paths.forward();
             failures += check(d8_flags.expert_a4_terms == 0 && !q35_paths.selected(FastPath::ExpertA4Residual) &&
                                   !q35_paths.selected(FastPath::ExpertA4Residual3),
@@ -945,7 +892,7 @@ int main() {
             q35_fp8.text.hidden_size  = 2048;
             q::Config bitexact        = model(QType::BF16, true, QType::NVFP4_MUL, 0);
             bitexact.text.hidden_size = 2048;
-            const q::FastPathSelection fp8_paths = q::select_fast_paths(q35_fp8, false, int8);
+            const q::FastPathSelection fp8_paths = q::select_fast_paths(q35_fp8, int8);
             failures += check(fp8_paths.configuration.fp8_experts && fp8_paths.selected(FastPath::ExpertFp8Pair) &&
                                   fp8_paths.forward().expert_fp8_pair && !fp8_paths.request_invariant(),
                               "expert-fp8-pair runs by default on the FP8 35B and couples requests");
@@ -954,13 +901,13 @@ int main() {
             plain_decode.fast_path_exclusions = {FastPath::ExpertFp8Decode, FastPath::ExpertFp8Pair};
             exact_decode.fast_paths           = false;
             failures += check(fp8_paths.selected(FastPath::ExpertFp8Decode) && fp8_paths.forward().expert_fp8_decode &&
-                                  !q::select_fast_paths(q35_fp8, false, plain_decode).forward().expert_fp8_decode &&
-                                  !q::select_fast_paths(q35_fp8, false, exact_decode).forward().expert_fp8_decode &&
-                                  !q::select_fast_paths(bitexact, false, int8).selected(FastPath::ExpertFp8Decode) &&
-                                  !q::select_fast_paths(fp8_import, false, int8).selected(FastPath::ExpertFp8Decode),
+                                  !q::select_fast_paths(q35_fp8, plain_decode).forward().expert_fp8_decode &&
+                                  !q::select_fast_paths(q35_fp8, exact_decode).forward().expert_fp8_decode &&
+                                  !q::select_fast_paths(bitexact, int8).selected(FastPath::ExpertFp8Decode) &&
+                                  !q::select_fast_paths(fp8_import, int8).selected(FastPath::ExpertFp8Decode),
                               "expert-fp8-decode runs by default on the FP8 35B alone");
             plain_decode.fast_path_exclusions = {FastPath::ExpertFp8Pair};
-            const auto decode_alone           = q::select_fast_paths(q35_fp8, false, plain_decode);
+            const auto decode_alone           = q::select_fast_paths(q35_fp8, plain_decode);
             failures += check(decode_alone.selected(FastPath::ExpertFp8Decode) && !decode_alone.request_invariant(), "expert-fp8-decode alone couples requests");
             // It shares the bit-exact NVFP4 artifact's registry key, whose three A4 terms do not reach its banks.
             failures += check(!fp8_paths.selected(FastPath::ExpertA4Residual3) && fp8_paths.forward().expert_a4_terms == 0,
@@ -969,21 +916,18 @@ int main() {
             // dense format; its own prompt activations stay 16-bit (Dense8's 8-bit default is the NVFP4 experts').
             q::Config q35_dense8         = q35_fp8;
             q35_dense8.text.dense_format = QType::Q8_G32_FP16;
-            const q::FastPathSelection dense8_paths = q::select_fast_paths(q35_dense8, true, int8);
+            const q::FastPathSelection dense8_paths = q::select_fast_paths(q35_dense8, int8);
             failures += check(dense8_paths.selected(FastPath::ExpertFp8Pair) && dense8_paths.selected(FastPath::ExpertFp8Decode) && dense8_paths.selected(FastPath::Q8DualInt8) &&
-                                  dense8_paths.selected(FastPath::ScreenedLmHead) && dense8_paths.selected(FastPath::RouterMma) &&
+                                  dense8_paths.selected(FastPath::RouterMma) &&
                                   !dense8_paths.selected(FastPath::ExpertA4Residual3) && !q::a8_activations_by_default(q35_dense8),
                               "the FP8 35B with 8-bit dense layers keeps expert-fp8-pair and takes Dense8's dense paths");
-            failures += check(q::select_fast_paths(q35_fp8, true, int8).selected(FastPath::ScreenedLmHead) &&
-                                  !fp8_paths.selected(FastPath::ScreenedLmHead),
-                              "the FP8 35B's BF16 head takes screened-lm-head where the loader bound its screen");
-            failures += check(!q::select_fast_paths(bitexact, false, int8).selected(FastPath::ExpertFp8Pair) &&
-                                  !q::select_fast_paths(fp8_import, false, int8).selected(FastPath::ExpertFp8Pair),
+            failures += check(!q::select_fast_paths(bitexact, int8).selected(FastPath::ExpertFp8Pair) &&
+                                  !q::select_fast_paths(fp8_import, int8).selected(FastPath::ExpertFp8Pair),
                               "expert-fp8-pair: neither the bit-exact NVFP4 35B nor Flash-Next's FP8 import");
             // expert-fp8-pair-2h1: only where asked for, then in place of expert-fp8-pair.
             infernix::EngineOptions one_h = int8;
             one_h.fast_path_candidates    = {FastPath::ExpertFp8Pair2H1};
-            const auto two_and_one        = q::select_fast_paths(q35_fp8, false, one_h);
+            const auto two_and_one        = q::select_fast_paths(q35_fp8, one_h);
             failures += check(!fp8_paths.selected(FastPath::ExpertFp8Pair2H1) && !fp8_paths.forward().expert_fp8_2h1 &&
                                   two_and_one.selected(FastPath::ExpertFp8Pair2H1) && !two_and_one.selected(FastPath::ExpertFp8Pair) &&
                                   two_and_one.forward().expert_fp8_pair && two_and_one.forward().expert_fp8_2h1 &&
@@ -1000,12 +944,12 @@ int main() {
                               "--fast-path expert-fp8-pair is refused off the FP8 35B");
             infernix::EngineOptions off = int8;
             off.fast_path_exclusions    = {FastPath::ExpertFp8Pair};
-            failures += check(!q::select_fast_paths(q35_fp8, false, off).selected(FastPath::ExpertFp8Pair) &&
+            failures += check(!q::select_fast_paths(q35_fp8, off).selected(FastPath::ExpertFp8Pair) &&
                                   refusal(bitexact, off).find("not selected") != std::string::npos,
                               "--no-fast-path expert-fp8-pair: off on the FP8 35B, refused where it is not selected");
             infernix::EngineOptions reproducible = int8;
             reproducible.fast_paths              = false;
-            failures += check(!q::select_fast_paths(q35_fp8, false, reproducible).selected(FastPath::ExpertFp8Pair),
+            failures += check(!q::select_fast_paths(q35_fp8, reproducible).selected(FastPath::ExpertFp8Pair),
                               "--reproducible keeps the FP8 35B's prompt experts exact");
             // --a8-activations: the one-term flag beside the pair's (the Forward takes one term first).
             const q::A8Routes fp8_a8 = q::a8_activation_routes(q35_fp8, fp8_paths);
@@ -1039,57 +983,35 @@ int main() {
             copies.speculative.ngram_draft_tokens = 4;
             one.max_concurrency                   = 1;
             one.speculative.backend               = infernix::SpeculativeBackend::Mtp;
-            failures += check(!q::select_fast_paths(nvfp4_dense8, false, lanes).verifying_lanes &&
-                                  q::select_fast_paths(nvfp4_dense8, false, drafter).verifying_lanes &&
-                                  q::select_fast_paths(nvfp4_dense8, false, copies).verifying_lanes &&
-                                  !q::select_fast_paths(nvfp4_dense8, false, one).verifying_lanes,
+            failures += check(!q::select_fast_paths(nvfp4_dense8, lanes).verifying_lanes &&
+                                  q::select_fast_paths(nvfp4_dense8, drafter).verifying_lanes &&
+                                  q::select_fast_paths(nvfp4_dense8, copies).verifying_lanes &&
+                                  !q::select_fast_paths(nvfp4_dense8, one).verifying_lanes,
                               "lanes verify beside others with a drafter or n-gram copies and two or more lanes");
         }
-        // A qualified screened-lm-head runs only where the loader bound the LM head's screen.
-        failures += check(!q::select_fast_paths(fp4_local, false, int8).selected(FastPath::ScreenedLmHead) &&
-                              q::select_fast_paths(fp4_local, true, int8).selected(FastPath::ScreenedLmHead),
-                          "screened-lm-head needs its bound screen");
-        // Qwen4-35B-A3B: Dense8's Q8 head and the bit-exact artifact's BF16 head through their screens (both measured
-        // 2026-12-05), on INT8 KV and the narrower formats; BF16 KV keeps the exact head.
-        infernix::EngineOptions bf16_kv = int8;
-        bf16_kv.kv_cache                = KvCacheStorage::BFloat16;
-        failures += check(q::select_fast_paths(qwen4_35b, true, int8).selected(FastPath::ScreenedLmHead) &&
-                              !q::select_fast_paths(qwen4_35b, false, int8).selected(FastPath::ScreenedLmHead) &&
-                              q::select_fast_paths(qwen4_35b_exact, true, int8).selected(FastPath::ScreenedLmHead) &&
-                              !q::select_fast_paths(qwen4_35b_exact, false, int8).selected(FastPath::ScreenedLmHead) &&
-                              !q::select_fast_paths(qwen4_35b_exact, true, bf16_kv).selected(FastPath::ScreenedLmHead),
-                          "Qwen4-35B-A3B (Dense8 and bit-exact) screens its head where the artifact carries the screen");
         // --no-fast-path (leave-one-out arms): the named path leaves the selection and every other stays; a path the
         // configuration does not select, or one also asked for as a candidate, is refused.
         {
-            const q::FastPathSelection full = q::select_fast_paths(fp4_local, true, int8);
+            const q::FastPathSelection full = q::select_fast_paths(fp4_local, int8);
             infernix::EngineOptions without = int8;
-            without.fast_path_exclusions    = {FastPath::ScreenedLmHead};
-            const q::FastPathSelection left = q::select_fast_paths(fp4_local, true, without);
+            without.fast_path_exclusions    = {FastPath::F16AccumulatePrefill};
+            const q::FastPathSelection left = q::select_fast_paths(fp4_local, without);
             bool others = left.paths.size() + 1 == full.paths.size();
             for (const FastPath path : left.paths) { others = others && full.selected(path); }
-            failures += check(!left.selected(FastPath::ScreenedLmHead) && others,
+            failures += check(full.selected(FastPath::F16AccumulatePrefill) && !left.selected(FastPath::F16AccumulatePrefill) && others,
                               "an excluded path leaves the selection, the others stay");
-            const auto refused = [](const q::Config& config, bool screen, const infernix::EngineOptions& asked) {
-                try {
-                    (void)q::select_fast_paths(config, screen, asked);
-                } catch (const std::invalid_argument& error) { return std::string(error.what()); }
-                return std::string();
-            };
-            failures += check(refused(fp4_local, false, without).find("not selected") != std::string::npos,
-                              "an excluded path the configuration does not select (no bound screen) is refused");
             infernix::EngineOptions both = without;
-            both.fast_path_candidates    = {FastPath::ScreenedLmHead};
-            failures += check(refused(fp4_local, true, both).find("candidate") != std::string::npos,
+            both.fast_path_candidates    = {FastPath::F16AccumulatePrefill};
+            failures += check(refusal(fp4_local, both).find("candidate") != std::string::npos,
                               "a path both asked for and excluded is refused");
         }
         // --a8-activations reads the experts' format and the GGUF projections from the configuration.
-        const q::A8Routes gguf = q::a8_activation_routes(gguf_import, q::select_fast_paths(gguf_import, false, int8));
+        const q::A8Routes gguf = q::a8_activation_routes(gguf_import, q::select_fast_paths(gguf_import, int8));
         failures += check(gguf.ggml_projections == 160 && gguf.ggml_dense && gguf.ggml_experts && !gguf.nvfp4_experts,
                           "a GGUF import's 8-bit routes from its configuration");
-        failures += check(!q::a8_activation_routes(fp8_import, q::select_fast_paths(fp8_import, false, int8)).any(),
+        failures += check(!q::a8_activation_routes(fp8_import, q::select_fast_paths(fp8_import, int8)).any(),
                           "the official FP8 import (BF16 dense, block-FP8 experts) has no 8-bit route: refused");
-        const q::A8Routes local = q::a8_activation_routes(fp4_local, q::select_fast_paths(fp4_local, false, int8));
+        const q::A8Routes local = q::a8_activation_routes(fp4_local, q::select_fast_paths(fp4_local, int8));
         failures += check(local.nvfp4_experts && local.mxfp8_dense && local.ggml_projections == 0,
                           "FP4-Local's W4A16 experts and MXFP8 dense take their 8-bit routes");
         // Qwen4-35B-A3B Dense8's default route takes --a8-activations' routes (owner, 2026-12-12), which the resolved
