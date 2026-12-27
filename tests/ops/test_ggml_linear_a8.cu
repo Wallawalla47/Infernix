@@ -309,7 +309,7 @@ Prepared prepare(const Problem& problem, std::mt19937& rng) {
         p.n += part.rows;
         p.host.push_back(random_blocks(part.q, part.rows, k, rng, problem.scales));
         const auto bytes = problem.layout == ops::GgmlLayout::Tiles16 ? tiles16(part.q, part.rows, k, p.host.back().data()) : p.host.back();
-        p.dev.emplace_back(bytes.size());
+        p.dev.emplace_back((bytes.size() + 3) / 4 * 4); // the last word is read whole
         p.dev.back().copy_from_host(bytes.data(), bytes.size(), 0);
     }
     p.x = random_columns(k, kColumns, rng);

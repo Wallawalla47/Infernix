@@ -29,8 +29,8 @@ INFERNIX_REAL_TEST(memory_exhausted) {
         options.fast_paths           = false;
         infernix::Engine engine(options);
         if (!fault.workspace) { // first: the steps below end with a stopped Engine
-            for (const auto& early : {infernix::test::memory_exhausted::Fault::before(), infernix::test::memory_exhausted::Fault::at_wait()}) {
-                failures += infernix::test::memory_exhausted::run_all(engine, 700, 24, true, true, early, {.swept_failures = 3});
+            for (const auto& early : infernix::test::memory_exhausted::Fault::early()) {
+                failures += infernix::test::memory_exhausted::run_all(engine, 700, 24, true, true, early, infernix::test::memory_exhausted::early_coverage(early));
             }
         }
         failures += infernix::test::memory_exhausted::run_all(engine, 700, 24, true, true, fault);

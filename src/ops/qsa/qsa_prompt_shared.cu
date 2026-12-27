@@ -200,7 +200,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     if (__syncthreads_or(live) == 0) { return; }
     const int t     = first + (live ? warp : 0);
     const int p     = live ? positions[t] : -1;
-    const int count = live ? counts[t] : 0;
+    const int count = !live ? 0 : counts != nullptr ? counts[t] : -1;
     const std::int32_t* list  = selected + static_cast<std::size_t>(t) * top_blocks;
     const std::int32_t* table = tables + static_cast<std::int64_t>(table_rows[row]) * table_stride;
 

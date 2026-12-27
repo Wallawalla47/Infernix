@@ -16,8 +16,8 @@ inline int memory(const FamilyRecord& family, const char* artifact) {
     // Where the family's record does not claim it, a cancelled request's release may issue no device work, nor a finish on
     // this route: the faults that fired are reported, their outcomes checked all the same.
     int failures = 0;
-    for (const auto& fault : {memory_exhausted::Fault::before(), memory_exhausted::Fault::at_wait()}) {
-        failures += memory_exhausted::run_all(engine, 700, 24, family.cancel_aborts, false, fault, {.swept_failures = 3});
+    for (const auto& fault : memory_exhausted::Fault::early()) {
+        failures += memory_exhausted::run_all(engine, 700, 24, family.cancel_aborts, false, fault, memory_exhausted::early_coverage(fault));
     }
     // Last: its bound step stops the Engine.
     return failures + memory_exhausted::run_all(engine, 700, 24, family.cancel_aborts, false, memory_exhausted::Fault::memory(), family.memory_coverage);

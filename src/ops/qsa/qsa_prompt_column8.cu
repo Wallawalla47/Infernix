@@ -169,7 +169,7 @@ __global__ void __launch_bounds__(ColumnShape<Storage>::Warps * 32, Stages == 1 
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int gid = lane >> 2, lid = lane & 3;
     const int p     = positions[t];
-    const int count = counts[t];
+    const int count = counts != nullptr ? counts[t] : -1;
     if (p < below) { return; } // the shared-stage kernel's column (qsa_prompt_shared.cu)
     const int total = count < 0 ? p + 1 : count * ratio + (p + 1) % ratio;
     const int tiles = (total + kTile - 1) / kTile;

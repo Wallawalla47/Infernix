@@ -444,9 +444,13 @@ public:
           scratch_(target_attention_scratch_bytes(static_cast<std::uint32_t>(max_rows))) {
         CUDA_CHECK(cudaMemset(scratch_.p, kStale, scratch_.bytes));
         if (world.coded()) {
-            const auto upload = [](const auto& host) {
-                DeviceBuffer out(host.size() * sizeof(host[0]));
-                CUDA_CHECK(cudaMemcpy(out.p, host.data(), out.bytes, cudaMemcpyHostToDevice));
+            // Whole units of 64 rows, as pages and rings hold them: the kernel reads a unit's side records at once. Those behind the
+            // context are 0xFF: they must not count.
+            const auto upload = [&](const auto& host) {
+                const std::size_t row = host.size() * sizeof(host[0]) / static_cast<std::size_t>(world.context);
+                DeviceBuffer out(static_cast<std::size_t>((world.context + 63) / 64 * 64) * row);
+                CUDA_CHECK(cudaMemset(out.p, 0xFF, out.bytes));
+                CUDA_CHECK(cudaMemcpy(out.p, host.data(), host.size() * sizeof(host[0]), cudaMemcpyHostToDevice));
                 return out;
             };
             k_  = upload(world.kc);

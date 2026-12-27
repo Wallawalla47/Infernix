@@ -307,8 +307,11 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
     };
     if (segmented) {
         if (tid == 0) {
+            // There are more slots than blocks that run at once, so one is free, unless the call that clears the counters was lost
+            // for want of memory (core/device.h, reported at the next wait): then any slot will do, since nobody reads the result.
             int got = -1;
-            while (got < 0) {
+            for (int tries = 0; got < 0; ++tries) {
+                if (tries == (1 << 20)) { got = 0; }
                 for (int w = 0; w < kSlotWords && got < 0; ++w) {
                     unsigned free = ~atomicOr(&a.ws.counters[w], 0U);
                     while (free != 0U) {
