@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -168,6 +169,19 @@ public:
             if (d == 0) { return; }
             at = nodes_[at].parent;
         }
+    }
+    // For the node of a copy: nothing where it is the first copy to go on from its parent (its match's rate gave it its share),
+    // else whether a better copy had the token drawn. By the parent's candidates, not the nodes: a later copy may rank ahead of a
+    // better one, and the better one's node may be past the call's columns or none at all.
+    [[nodiscard]] std::optional<bool> better_copy(std::uint32_t at, TokenId drawn) const noexcept {
+        const Node& node     = nodes_[at];
+        const Family& family = families_[node.parent];
+        std::optional<bool> out;
+        for (std::uint32_t c = 0; c < family.count; ++c) {
+            const Child& child = family.children[c];
+            if (child.copy < node.copy) { out = out.value_or(false) || child.token == drawn; }
+        }
+        return out;
     }
 
 private:

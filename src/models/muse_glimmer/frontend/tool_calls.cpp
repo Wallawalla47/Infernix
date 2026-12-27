@@ -96,7 +96,7 @@ bool json_value(std::string_view body) {
     return text::json_object_text("{\"\":" + std::string(body) + "}", &keys) && keys.size() == 1 && Json::accept(body);
 }
 
-// Whether `body` is a JSON value of one of the `types` that are no strings.
+// Whether `body`, without space around it, is a JSON value of one of the `types` that are no strings.
 bool other_value(std::string_view body, unsigned types) {
     if (text::json_text_nesting(body) > text::kMaxJsonNesting) { return false; }
     const Json value = Json::parse(body, nullptr, false);
@@ -104,7 +104,8 @@ bool other_value(std::string_view body, unsigned types) {
     case Json::value_t::boolean: return (types & ParameterTypes::kBoolean) != 0;
     case Json::value_t::number_integer:
     case Json::value_t::number_unsigned: return (types & ParameterTypes::kInteger) != 0;
-    case Json::value_t::number_float: return (types & ParameterTypes::kNumber) != 0;
+    case Json::value_t::number_float: // also an integer that is written as one, or past 64 bits
+        return (types & ParameterTypes::kNumber) != 0 || ((types & ParameterTypes::kInteger) != 0 && integral_number(body));
     case Json::value_t::object: return (types & ParameterTypes::kObject) != 0;
     case Json::value_t::array: return (types & ParameterTypes::kArray) != 0;
     default: return false;
@@ -154,14 +155,10 @@ public:
         const auto body            = trim(raw);
         if (types.known && (types.bits & ParameterTypes::kString) != 0) {
             if ((types.bits & ParameterTypes::kNull) != 0 && body == "null") { return "null"; }
-            const bool listed = !types.listed || std::ranges::find(*types.listed, raw) != types.listed->end();
-            bool other        = false;
-            if (!types.listed && types.limited() && types.mixes_strings()) {
-                const auto length = static_cast<std::size_t>(std::ranges::count_if(raw, [](char c) { return (c & 0xC0) != 0x80; }));
-                const bool fits   = length >= types.shortest && length <= types.longest;
-                other             = (!fits || (types.patterned && strict_)) && other_value(body, types.bits);
-            }
-            if ((listed && !other) || !types.mixes_strings()) { return json_string(raw); }
+            if (!types.mixes_strings()) { return json_string(raw); }
+            const auto string = types.admits_string(raw);
+            const bool sure   = string == ParameterTypes::Admits::Yes || (string == ParameterTypes::Admits::Perhaps && !strict_);
+            if (sure || (!types.lengths.empty() && !other_value(body, types.bits))) { return json_string(raw); }
         }
         if (text::json_text_nesting(body) > text::kMaxJsonNesting) {
             // Too deep for a JSON value that a client can read, and mostly none: intervals such as `[0, 1)` count too.

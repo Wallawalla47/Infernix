@@ -6,12 +6,18 @@
 
 #include <cstddef>
 #include <map>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace infernix::models {
+
+// The strings of `shortest` to `longest` characters; where a pattern limits them too, `patterned`.
+struct StringLengths {
+    static constexpr std::size_t kAny = static_cast<std::size_t>(-1);
+    std::size_t shortest = 0, longest = kAny;
+    bool patterned = false;
+};
 
 // The types a schema admits. `type` (with `nullable`), `const`, `enum`, a local `$ref` and `allOf` narrow them; `anyOf` and `oneOf` admit
 // what one of their branches does. `known` stays false where nothing names a type: then they are any.
@@ -21,14 +27,11 @@ struct ParameterTypes {
     static constexpr unsigned kAny     = 255;
     unsigned bits = kAny; // `number` admits the integers too
     bool known    = false;
-    // The strings among them: these alone where `const` or `enum` lists them, else those of `shortest` to `longest` characters that,
-    // with `patterned`, a pattern or another rule that is not read here allows as well.
-    std::optional<std::vector<std::string>> listed;
-    static constexpr std::size_t kAnyLength = static_cast<std::size_t>(-1);
-    std::size_t shortest = 0, longest = kAnyLength;
-    bool patterned = false;
-    // Whether some text may be none of them. A text of another type has a character or more, so a shortest length of one leaves none out.
-    [[nodiscard]] bool limited() const { return patterned || shortest > 1 || longest != kAnyLength; }
+    // The strings among them: those that `const` or `enum` lists, and those with a length that one of `lengths` holds.
+    std::vector<std::string> listed;
+    std::vector<StringLengths> lengths{StringLengths{}};
+    enum class Admits { No, Perhaps, Yes }; // Perhaps: a pattern decides, which is not tried
+    [[nodiscard]] Admits admits_string(std::string_view text) const;
 
     // Whether a text may be a string or a value of another type but null.
     [[nodiscard]] bool mixes_strings() const { return known && (bits & kString) != 0 && (bits & ~(kString | kNull)) != 0; }
@@ -50,5 +53,9 @@ public:
 private:
     std::map<std::string, ParameterTypes> types_;
 };
+
+// Whether a JSON number, without space around it, is a mathematical integer: 42, 1.0, 10e-1 and 1e400 are, 1.5, 1e-1 and 0.01 are not.
+// Read from its decimals, so no number is too large or too long for it.
+[[nodiscard]] bool integral_number(std::string_view token);
 
 } // namespace infernix::models

@@ -963,7 +963,13 @@ void argument_types(const muse::Frontend& f) {
         R"({"type":"function","function":{"name":"set","parameters":{"type":"object","$defs":{"id":{"type":"string"}},"properties":{)"
         R"("plain":{"type":"string"},"nullable":{"type":["string","null"]},"unit":{"enum":["1","2"]},"either":{"anyOf":[{"type":"string"},{"type":"null"}]},)"
         R"("named":{"$ref":"#/$defs/id"},"count":{"type":"integer"},"flag":{"type":"boolean"},"loose":{},)"
-        R"("zip":{"type":["string","integer"],"maxLength":5},"code":{"type":["string","integer"],"pattern":"^[0-9]+$"}}}}})"}));
+        R"("zip":{"type":["string","integer"],"maxLength":5},"code":{"type":["string","integer"],"pattern":"^[0-9]+$"},)"
+        R"("short":{"type":["string","integer"],"maxLength":2},)"
+        R"("gap":{"anyOf":[{"type":"string","maxLength":1},{"type":"string","minLength":4},{"type":"integer"}]},)"
+        R"("gap2":{"anyOf":[{"type":"integer"},{"type":"string","minLength":4},{"type":"string","maxLength":1}]},)"
+        R"("met":{"anyOf":[{"type":"string","maxLength":2},{"type":"string","minLength":2},{"type":"integer"}]},)"
+        R"("held":{"allOf":[{"maxLength":5},{"anyOf":[{"type":"string","maxLength":1},{"type":"string","minLength":4},{"type":"integer"}]}]},)"
+        R"("unit2":{"anyOf":[{"enum":["12"]},{"type":"string","minLength":4},{"type":"integer"}]}}}}})"}));
     const auto text = [&](std::string_view name, std::string_view body) {
         auto session   = f.make_output_session(prepared, {}, {}, {}, {}, kFree);
         const auto got = walk(f, session, atem("set", "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(body) +
@@ -983,6 +989,22 @@ void argument_types(const muse::Frontend& f) {
     require(value("loose", "3") == Json(3) && value("other", "[1]") == Json::array({1}), "an untyped argument takes JSON");
     require(value("zip", "12345") == Json("12345") && value("code", "7") == Json("7"), "a string that its limits allow became a number");
     require(value("zip", "123456") == Json(123456), "a number too long for the strings beside it stayed text");
+    // An integer is one however it is written, and past 64 bits; what a client would read as infinity stays text.
+    for (const char* body : {"123", "18446744073709551615", "18446744073709551616", "-9223372036854775809", "18446744073709551617", "1.0", "1e3", "10e-1", "-2.50e1"}) {
+        require(text("short", body) == "{\"short\":" + std::string(body) + "}", std::string("an integer became text: ") + body);
+    }
+    for (const char* body : {"99", "1.5", "1e-1", "1e400", "true", "[1]"}) {
+        require(value("short", body) == Json(body), std::string("what is no integer, or fits the strings, is text: ") + body);
+    }
+    // Two lengths that strings may have, and nothing between them.
+    for (const char* name : {"gap", "gap2", "held"}) {
+        require(value(name, "1") == Json("1") && value(name, "12") == Json(12) && value(name, "123") == Json(123) && value(name, "1234") == Json("1234"),
+                std::string(name) + ": a length between the strings' was one of them");
+    }
+    require(value("held", "123456") == Json(123456) && value("gap", "123456") == Json("123456"), "a rule around the choice");
+    require(value("met", "12") == Json("12") && value("met", "123") == Json("123"), "strings of every length");
+    require(value("gap", "\xC3\xA9") == Json("\xC3\xA9") && value("gap", "ab") == Json("ab"), "text that is no number");
+    require(value("unit2", "12") == Json("12") && value("unit2", "13") == Json(13) && value("unit2", "1234") == Json("1234"), "a listed string beside lengths");
     // JSON is published as it was written: a parser would round these numbers.
     for (const char* body : {"18446744073709551617", "3.14159265358979323846", "1.50", "[123456789012345678901, {\"a\": 1e300}]"}) {
         for (const char* name : {"count", "loose", "other"}) {
@@ -1283,6 +1305,33 @@ void tolerant_calls(const muse::Frontend& f) {
                 thought(open + "<atem:parameter name=\"city\">" + call).empty() && thought("<atem:function_calls><atem:invoke name=\"other\">" + close).empty(),
             "a reasoning that ends otherwise");
     require(thought(call, true, " to=user<|message|>Hi<|eom|><|start|>assistant").empty(), "a turn that answered");
+
+    // Past a MiB from a wrapper on, what ends the reasoning is not known: the call that ended what was held of it is none. In two
+    // previews, the first of them discarded once; and the next reasoning message is read again.
+    const auto long_thought = [&](std::size_t bytes, const std::string& after) {
+        const std::string head = open + "<atem:parameter name=\"city\">", tail = "</atem:parameter>\n" + close;
+        auto s                 = session(true, true);
+        auto ids               = generated(f, " to=self<|message|>" + head);
+        const auto word        = generated(f, " Paris"), rest = generated(f, tail + after + "<|eot|>");
+        const std::size_t each = f.detokenize_bytes(word).size(), room = bytes - head.size() - tail.size();
+        for (std::size_t n = room / each; n != 0; --n) { ids.insert(ids.end(), word.begin(), word.end()); }
+        for (std::size_t n = room % each; n != 0; --n) { ids.push_back(generated(f, "x")[0]); }
+        ids.insert(ids.end(), rest.begin(), rest.end());
+        const std::span<const TokenId> all(ids), first = all.first(ids.size() - rest.size());
+        constexpr std::uint32_t kRoom = 1U << 24;
+        (void)s.preview_model(first, kRoom, FinishReason::OutputLimit);
+        s.discard_preview();
+        (void)s.preview_model(first, kRoom, FinishReason::OutputLimit);
+        (void)s.commit_preview();
+        (void)s.preview_model(all.last(rest.size()), kRoom, FinishReason::OutputLimit);
+        (void)s.commit_preview();
+        return s.take_tool_calls().size();
+    };
+    constexpr std::size_t kHeld = 1U << 20;
+    require(long_thought(1024, "") == 1 && long_thought(1024, " or not") == 0, "a short reasoning's call");
+    require(long_thought(kHeld, "") == 1 && long_thought(kHeld, " or not") == 0, "a reasoning of a MiB");
+    require(long_thought(kHeld + 1, "") == 0 && long_thought(kHeld + 1, " or not") == 0, "the end of a reasoning that is not held");
+    require(long_thought(kHeld + 1, "<|eom|><|start|>assistant to=self<|message|>" + call) == 1, "the reasoning after it");
 }
 
 // A call that is not UTF-8 cannot be JSON: the reply keeps it as text, U+FFFD for the broken character.

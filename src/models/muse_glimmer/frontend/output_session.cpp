@@ -37,6 +37,7 @@ struct State {
     std::uint32_t thought   = 0; // those the model wrote: what the budget and the loop guard count
     ToolCallParseDiagnostics diagnostics;
     std::string unclosed; // Impl::gathers_calls: the open reasoning from its first calls wrapper on, or the end of it that may begin one
+    bool unclosed_too_long = false; // it is not held: what ends that reasoning cannot be known
     bool answered = false; // the turn published text
     bool finished = false;
     bool control_pending = false;  // the thinking budget is used up, or the loop guard fired, and the model still reasons
@@ -108,6 +109,7 @@ struct OutputSession::Impl {
         auto name = std::string_view(s.header);
         name.remove_prefix(name.starts_with(lead) ? lead.size() : name.size());
         s.unclosed.clear();
+        s.unclosed_too_long = false;
         if (name == "self") { s.phase = Phase::Reasoning; }
         else if (name == "commentary") { s.phase = Phase::Commentary; }
         else if (name.empty() || name == "user") { s.phase = Phase::User; }
@@ -133,9 +135,14 @@ struct OutputSession::Impl {
     bool gathers_calls() const noexcept { return tolerant() && settings.thinking.end_turn_in_thinking && settings.declarations != nullptr; }
     void gather(State& s, std::string_view bytes) const {
         constexpr std::size_t kMost = std::size_t{1} << 20;
-        if (s.unclosed.size() > kMost) { return; } // it stays too long to read
+        if (s.unclosed_too_long) { return; }
         const bool open = s.unclosed.starts_with(kCallsOpener);
         s.unclosed.append(bytes);
+        if (s.unclosed.size() > kMost) {
+            s.unclosed          = {};
+            s.unclosed_too_long = true;
+            return;
+        }
         if (open) { return; }
         const std::size_t at = s.unclosed.find(kCallsOpener);
         s.unclosed.erase(0, at != s.unclosed.npos ? at : s.unclosed.size() - std::min(s.unclosed.size(), kCallsOpener.size() - 1));
