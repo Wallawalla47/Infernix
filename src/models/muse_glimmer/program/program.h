@@ -83,6 +83,9 @@ struct ProgramSpec {
     [[nodiscard]] constexpr std::uint32_t overhang() const noexcept { return trees() ? lane_columns - 1 : drafts; }
 };
 
+// Words of a score's column: an id and a value of its target, of its candidates and of its best tokens.
+inline constexpr std::size_t kScoreWords = 2 * (1 + 2 * std::size_t{kMaximumScoreTopTokens});
+
 struct ProgramLayout {
     ProgramSpec spec;
     TargetStateLayout state;
@@ -97,6 +100,7 @@ struct ProgramLayout {
     TensorRegion logits, counts, masks, support;
     TensorRegion cut_lanes; // a gated spec's TrunkCall::cut_lanes
     TensorRegion arrivals;  // with reply_tiles(): TrunkCall::arrivals
+    LayoutRegion score_columns, score_words; // a scoring Program's: a call's last hidden states; its ids and values a column
     std::size_t bytes = 0;
 
     // Columns of a lane's widest verification call.

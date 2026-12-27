@@ -41,15 +41,14 @@ constexpr std::uint32_t kSharedWindow = 1024; // the fewest tokens a copy of the
 // A call's statistics: `rows` values a column, I32 ids and FP32 log-probabilities.
 struct Columns {
     int rows = 0;
-    DeviceBuffer ids, values;
+    std::int32_t *ids = nullptr, *values = nullptr;
 
-    Columns(std::size_t values_a_column, std::uint32_t columns) : rows(static_cast<int>(values_a_column)) {
-        if (rows == 0) { return; }
-        ids    = DeviceBuffer(values_a_column * columns * 4);
-        values = DeviceBuffer(values_a_column * columns * 4);
+    // Takes its two planes from `next`, the plan's score_words.
+    Columns(std::size_t values_a_column, std::uint32_t columns, std::int32_t*& next) : rows(static_cast<int>(values_a_column)) {
+        ids = std::exchange(next, next + values_a_column * columns), values = std::exchange(next, next + values_a_column * columns);
     }
-    [[nodiscard]] Tensor tile(const DeviceBuffer& plane, DType type, std::uint32_t first, std::uint32_t count) const {
-        return {static_cast<std::int32_t*>(plane.p) + static_cast<std::size_t>(first) * rows, type, {rows, static_cast<int>(count)}};
+    [[nodiscard]] Tensor tile(std::int32_t* plane, DType type, std::uint32_t first, std::uint32_t count) const {
+        return {plane + static_cast<std::size_t>(first) * rows, type, {rows, static_cast<int>(count)}};
     }
 };
 
@@ -90,9 +89,11 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
     r.logits.resize(score_logits_words(o.logits_positions.size(), kVocab));
     static_assert(sizeof(TokenId) == 4);
     const std::uint32_t rows = std::min(logit_rows_limit(), plan_.spec.chunk);
-    const Columns targets(o.argmax_only ? 0 : 1, plan_.spec.chunk), candidates(o.candidates_per_position, plan_.spec.chunk),
-        tops(o.argmax_only ? 1 : o.top_k, plan_.spec.chunk);
-    const DeviceBuffer invalid(4), columns(static_cast<std::size_t>(plan_.spec.chunk) * kTargetHiddenSize * 2);
+    auto* words = static_cast<std::int32_t*>(plan_.score_words.bind(backing_).data);
+    const Columns targets(o.argmax_only ? 0 : 1, plan_.spec.chunk, words), candidates(o.candidates_per_position, plan_.spec.chunk, words),
+        tops(o.argmax_only ? 1 : o.top_k, plan_.spec.chunk, words);
+    void* const columns = plan_.score_columns.bind(backing_).data;
+    const DeviceBuffer invalid(4);
     constexpr std::size_t kHiddenValues = std::size_t{kTargetLayers} * kTargetHiddenSize;
     DeviceBuffer hidden;
     if (o.prompt_hidden_states) { hidden = DeviceBuffer(kHiddenValues * sizeof(std::uint16_t)); }
@@ -157,15 +158,15 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
             }
             const std::uint32_t n = std::min(plan_.spec.chunk, inputs - at), offset = at - begin;
             const auto upload     = [&](const Columns& to, const TokenId* ids) {
-                if (to.rows != 0) { upload_pinned(to.ids.p, ids, static_cast<std::size_t>(n) * to.rows * 4, device_.stream); }
+                if (to.rows != 0) { upload_pinned(to.ids, ids, static_cast<std::size_t>(n) * to.rows * 4, device_.stream); }
             };
             upload(targets, tokens.data() + at + 1);
             upload(candidates, o.candidates.data() + static_cast<std::size_t>(offset) * o.candidates_per_position);
-            prompt_call(s, n, 0, at == hidden_at ? hidden.p : nullptr, columns.p);
+            prompt_call(s, n, 0, at == hidden_at ? hidden.p : nullptr, columns);
             for (std::uint32_t c = 0; c < n; c += rows) {
                 const std::uint32_t count = std::min(rows, n - c);
                 Tensor out                = logits(count);
-                const Tensor from(static_cast<std::uint16_t*>(columns.p) + static_cast<std::size_t>(c) * kTargetHiddenSize, DType::BF16,
+                const Tensor from(static_cast<std::uint16_t*>(columns) + static_cast<std::size_t>(c) * kTargetHiddenSize, DType::BF16,
                                   {static_cast<int>(kTargetHiddenSize), static_cast<int>(count)});
                 trunk_.head(from, out, plan_.spec.head_terms, plan_.workspace.bind(backing_), device_.stream);
                 ops::flag_invalid_logit_columns(out, kVocab, static_cast<std::int32_t*>(invalid.p), device_.stream);
@@ -192,10 +193,10 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
                 }
             }
             sync();
-            const auto read = [&](const Columns& of, const DeviceBuffer& plane, auto& into) {
+            const auto read = [&](const Columns& of, const std::int32_t* plane, auto& into) {
                 if (into.empty()) { return; }
                 const std::size_t values = static_cast<std::size_t>(n) * of.rows;
-                CUDA_CHECK(cudaMemcpy(into.data() + static_cast<std::size_t>(offset) * of.rows, plane.p, values * 4, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(into.data() + static_cast<std::size_t>(offset) * of.rows, plane, values * 4, cudaMemcpyDeviceToHost));
             };
             read(targets, targets.values, r.logprobs);
             read(candidates, candidates.values, r.candidate_logprobs);

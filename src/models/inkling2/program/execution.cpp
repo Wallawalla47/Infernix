@@ -789,7 +789,7 @@ void ProgramImpl::run_lossless(std::uint32_t index, const CallPlan& call, bool h
 }
 
 PendingBatch ProgramImpl::decode_lossless(std::span<const SequenceHandle> sequences, runtime::TokenMaskProvider* masks, Clock::time_point start) {
-        if (gathered_.bytes == 0) { gathered_ = DeviceBuffer(static_cast<std::size_t>(vocab_) * 4 * kMaximumConcurrency); }
+        if (gathered_.bytes == 0) { gathered_ = DeviceBuffer(static_cast<std::size_t>(vocab_) * 4 * lanes_.size()); }
         auto* gathered = static_cast<float*>(gathered_.p);
         std::vector<std::uint32_t> rows;
         std::vector<std::int32_t> identity;

@@ -162,8 +162,8 @@ void ProgramImpl::launch_sample(std::size_t rows, std::span<const std::int32_t> 
         for (std::size_t i = 0; i < rows; ++i) { identity = identity && logit_rows[i] == static_cast<std::int32_t>(i); }
         if (!identity) {
             // Plain rounds only (at most a row a lane): a verify call samples its columns in order.
-            if (rows > kMaximumConcurrency) { throw std::logic_error("Inkling 2: a gathered sample of more than 8 rows"); }
-            if (gathered_.bytes == 0) { gathered_ = DeviceBuffer(static_cast<std::size_t>(vocab_) * 4 * kMaximumConcurrency); }
+            if (rows > lanes_.size()) { throw std::logic_error("Inkling 2: a gathered sample of more rows than lanes"); }
+            if (gathered_.bytes == 0) { gathered_ = DeviceBuffer(static_cast<std::size_t>(vocab_) * 4 * lanes_.size()); }
             for (std::size_t i = 0; i < rows; ++i) {
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(gathered_.p) + i * vocab_,
                     logits + static_cast<std::size_t>(logit_rows[i]) * vocab_,
