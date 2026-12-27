@@ -18,6 +18,7 @@
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "infernix/ops/qsa.h"
 #include "infernix/ops/rope.h"
+#include "infernix/ops/screened_head.h"
 #include "infernix/ops/sampling.h"
 
 #include <array>
@@ -270,6 +271,9 @@ struct ForwardBatch {
     // Device I32 [1] with screened_head: nonzero in a round that samples (ops::ScreenedHeadDraw: the rows the head did not
     // rescore take no part in the draw). Null: every screened round is greedy.
     const std::int32_t* head_draw = nullptr;
+    // With screened_head: the rows each logit column may take (a grammar's masks); empty masks: every row. An adapted head's
+    // call takes none.
+    ops::ScreenedHeadRows head_rows;
     Tensor residual_out;                   // when set: BF16 [S*H, T] copy of the final residual
     // A prompt's hidden states (ScoreOptions::prompt_hidden_states; --dynamic-ablation's gate probes): for each call
     // column hidden_columns[c] (ascending, inside the call), the call writes layer L + 1's mixer input into hidden_out's

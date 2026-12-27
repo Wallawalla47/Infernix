@@ -202,16 +202,12 @@ int main(int argc, char** argv) {
                 if (summed_rows == all) { throw std::runtime_error("the comparison does not see a prompt's integer attention"); }
             }
             // Replies with other activations than prompts, wherever these are computed; a prompt that repeats a reply has other bits. The default: a prompt's 4-bit MLP
-            // and two terms in replies. --a16-activations: three terms, and BF16 values in replies.
+            // and two terms in replies. --a16-activations: three terms, and BF16 values in the replies' MLP.
             for (const bool values : {false, true}) {
                 if (eight_bit) { break; }
                 mlp_terms = reply_terms = values ? 3 : 0;
                 const Request same_as_prompts = generate(true, 640, 0);
-                if (values) {
-                    bf16_replies = true;
-                } else {
-                    reply_terms = 2;
-                }
+                reply_terms = 2, bf16_replies = values; // the attention projections' two terms with either
                 const Request finer = generate(true, 640, 0), again = generate(true, 77, 25), after = generate(true, 640, 0, KvCacheStorage::BFloat16, false, &finer);
                 mlp_terms = reply_terms = 0, bf16_replies = false;
                 std::size_t same = 0, repeated = 0, prompts = 0;
@@ -226,7 +222,9 @@ int main(int argc, char** argv) {
                 if (prompts != 1 || finer.draws[0].logits != same_as_prompts.draws[0].logits) { throw std::runtime_error("the prompt's own draw, and no other, has the prompts' activations"); }
                 if (repeated == steps.tokens - kMade) { throw std::runtime_error("the comparison does not see a prompt's activations"); }
             }
-            for (mlp_terms = eight_bit ? 0U : 2U; mlp_terms != 0;) { // more than the release's 4 bits: in every call, so nothing else changes a bit
+            // More than the release's 4 bits in every call. Nothing else changes a bit of three terms; two run on tiles of their own in replies, which sum in another
+            // order, so a reply that a prompt repeats need not keep its bits.
+            for (mlp_terms = eight_bit ? 0U : 2U; mlp_terms != 0;) {
                 reply_terms = mlp_terms;
                 const Request finer = generate(true, 640, 0), again = generate(true, 77, 25), after = generate(true, 640, 0, KvCacheStorage::BFloat16, false, &finer);
                 std::size_t same = 0, cached = 0;
@@ -234,7 +232,7 @@ int main(int argc, char** argv) {
                 for (std::size_t i = 0; i < after.draws.size(); ++i) { cached += after.draws[i].logits == finer.draws[kMade + i].logits ? 1U : 0U; }
                 std::cout << "the MLP in " << mlp_terms << " terms: " << same << " of " << steps.tokens << " draws alike after a pause and in other calls, " << cached << " of "
                           << steps.tokens - kMade << " after a cached reply\n";
-                if (same != steps.tokens || cached != steps.tokens - kMade) { throw std::runtime_error("the MLP's terms depend on the call"); }
+                if (same != steps.tokens || (mlp_terms == 3 && cached != steps.tokens - kMade)) { throw std::runtime_error("the MLP's terms depend on the call"); }
                 if (finer.draws[0].logits == whole.draws[0].logits || finer.draws[1].logits == whole.draws[1].logits) { throw std::runtime_error("the MLP's terms did not run"); }
                 mlp_terms = mlp_terms == 2 ? 3 : 0;
             }
@@ -823,7 +821,7 @@ int main(int argc, char** argv) {
             std::vector<Request> want{requests[0], requests[1], requests[2], copying[0], copying[1]}, got = want;
             {
                 ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640, .terms = true, .head_terms = true, .int8_scores = true, .pv8 = true, .kv = KvCacheStorage::Int8Group64};
-                spec.reply_terms = eight_bit ? 0U : sixteen ? 3U : 2U;
+                spec.reply_terms = eight_bit ? 0U : 2U;
                 spec.mlp_terms   = sixteen ? 3U : 0U, spec.bf16_replies = sixteen;
                 spec.pages       = minimum_pages(spec);
                 Program eager(shipped.instance->trunk, plan_program(fitted(shipped.instance->trunk, spec)), device);

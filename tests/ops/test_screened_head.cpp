@@ -29,6 +29,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -41,6 +42,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -394,7 +396,7 @@ ColumnScreen column_screen(const Packed& screen, std::int32_t rows, const std::u
 
 // Whether the selection policy (include/infernix/ops/screened_head.h) alone keeps `row` out of a column's
 // P_t, judged on the FP64 screen scores with every comparison clear of both rows' FP32 bounds: at least 8
-// rows of its CTA (the screen's grid takes 16-row items round-robin) clearly above it, a score clearly more
+// rows of its half of its CTA (the screen's grid takes 16-row items round-robin) clearly above it, a score clearly more
 // than the margin below the column's best, or at least `rescored` rows clearly above it that are clearly
 // candidates within the margin. An exact top row missing from the Op's ranks that none of these explains
 // is a selection or rescore fault.
@@ -406,7 +408,7 @@ bool selection_excludes(const ColumnScreen& c, int row, int grid, const infernix
         int count = 0;
         for (int item = (r / kItemRows) % grid; item * kItemRows < rows; item += grid) {
             for (int o = item * kItemRows; o < std::min(rows, (item + 1) * kItemRows); ++o) {
-                if (o != r && (clearly ? above(o, r) : !above(r, o))) { ++count; }
+                if (o != r && o % 16 / 8 == r % 16 / 8 && (clearly ? above(o, r) : !above(r, o))) { ++count; }
             }
         }
         return count;
@@ -607,7 +609,7 @@ void check_logits_call(const LogitsHead& head, const std::vector<std::uint16_t>&
         if (whole) {
             // Every row's FP64 screen score: the selection the policy defines, up to rows within the FP32
             // error of its boundaries (the margin below the best score, and the cap). The per-CTA candidate
-            // lists (the policy's comment) drop a row only below 8 better rows of its own CTA; the fixture's
+            // lists (the policy's comment) drop a row only below 8 better rows of its half of its CTA; the fixture's
             // near-best rows are random rows, so that case does not arise here.
             std::vector<std::pair<double, double>> scores(R);
             parallel_for(R, [&](std::size_t begin, std::size_t end) {
@@ -1254,12 +1256,13 @@ void support_case(const LogitsHead& head, std::uint64_t seed) {
     }
 }
 
-// screened_head_support among the rows a mask allows, against the FP64 screen scores of those rows alone: every row the policy keeps is there with
+// screened_head_support (K = 3,072) and screened_head_logits' draw (ScreenedHeadRows, every width; its masks in other slots than the
+// columns' own) among the rows a mask allows, against the FP64 screen scores of those rows alone: every row the policy keeps is there with
 // the exact head's bits, no other row and no forbidden one is, whatever leads the column. A row may be missing only below eight better
-// allowed rows of its own CTA (ScreenedHeadPolicy). The masks: every row, all but the exact head's best 300, five rows, none, every third.
+// allowed rows of its half of its CTA (ScreenedHeadPolicy). The masks: every row, all but the exact head's best 300, five rows, none, every third, and
+// one item's sixteen, a run as the digits are, all of which a draw must see.
 void allowed_case(const LogitsHead& head, std::uint64_t seed) {
-    if (K != 3072) { return; }
-    constexpr std::int32_t T = 5, ranks = 32;
+    constexpr std::int32_t T = 6, ranks = 32;
     const auto columns = make_columns(head.values, head.rows, T, seed, false);
     DeviceArray<std::uint16_t> dx(columns);
     const Tensor x(dx.p, DType::BF16, {K, T});
@@ -1271,6 +1274,7 @@ void allowed_case(const LogitsHead& head, std::uint64_t seed) {
     for (const int r : top_rows(exact, R, 1, head.valid, 300)) { legal[1][r] = 0; }
     for (const int r : {3, 77777, 77778, 150001, head.valid - 1}) { legal[2][r] = 1; }
     for (std::size_t r = 0; r < R; r += 3) { legal[4][r] = 1; }
+    std::fill_n(legal[5].begin() + 4096, 16, 1);
     std::vector<std::int32_t> bits(words * T, 0);
     for (std::int32_t t = 0; t < T; ++t) {
         for (std::size_t r = 0; r < R; ++r) {
@@ -1279,22 +1283,39 @@ void allowed_case(const LogitsHead& head, std::uint64_t seed) {
     }
     DeviceArray<std::int32_t> mask(bits);
     const Tensor allowed(mask.p, DType::I32, {static_cast<std::int32_t>(words), T});
+    std::vector<std::int32_t> moved(words * (T + 2), 0), places(T);
+    for (std::int32_t t = 0; t < T; ++t) {
+        places[t] = T + 1 - t;
+        std::copy_n(bits.begin() + static_cast<std::ptrdiff_t>(t * words), words, moved.begin() + static_cast<std::ptrdiff_t>(places[t] * words));
+    }
+    DeviceArray<std::int32_t> moved_mask(moved), slots(places);
+    const infernix::ops::ScreenedHeadRows rows{Tensor(moved_mask.p, DType::I32, {static_cast<std::int32_t>(words), T + 2}), Tensor(slots.p, DType::I32, {T})};
+    DeviceArray<std::int32_t> draws(std::vector<std::int32_t>{1});
     int sms = 0;
     cuda(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), "SM count");
     const int grid = std::min(std::clamp(sms, 1, 256), head.rows / 16);
-    for (const auto& [margin, cap] : {std::pair{20.0F, 128}, std::pair{8.3F, 256}, std::pair{0.0F, 128}}) {
+    for (const auto& [margin, cap, support] : {std::tuple{20.0F, 128, true}, std::tuple{8.3F, 256, true}, std::tuple{0.0F, 128, true},
+                                               std::tuple{20.0F, 128, false}, std::tuple{0.0F, 256, false}}) {
+        if (support && K != 3072) { continue; }
         const infernix::ops::ScreenedHeadPolicy policy{margin, cap};
         WorkspaceArena work(infernix::ops::screened_head_workspace_bytes(head.rows, T, policy));
         DeviceArray<float> out(R * T);
         DeviceArray<std::int32_t> sizes(T);
         Tensor logits(out.p, DType::FP32, {head.rows, T}), counts(sizes.p, DType::I32, {T});
-        infernix::ops::screened_head_support(x, head.bf16_rows ? head.bf16_tensor : Tensor{}, head.bf16_rows ? Weight{} : head.q8_weight, head.screen_weight,
-                                             head.valid, policy, logits, counts, work, nullptr, ranks, &allowed);
-        cuda(cudaDeviceSynchronize(), "screened_head_support among allowed rows");
-        const auto got  = out.host();
-        const auto kept = sizes.host();
+        const auto bf16 = head.bf16_rows ? head.bf16_tensor : Tensor{};
+        const auto q8   = head.bf16_rows ? Weight{} : head.q8_weight;
+        const infernix::ops::ScreenedHeadDraw draw{Tensor(draws.p, DType::I32, {1}), policy, ranks};
+        if (support) {
+            infernix::ops::screened_head_support(x, bf16, q8, head.screen_weight, head.valid, policy, logits, counts, work, nullptr, ranks, &allowed);
+        } else {
+            infernix::ops::screened_head_logits(x, bf16, q8, head.screen_weight, head.valid, {5.0F, 64}, logits, work, nullptr, &draw, nullptr, &rows);
+        }
+        cuda(cudaDeviceSynchronize(), "a screened head among allowed rows");
+        const auto got = out.host();
+        auto kept      = support ? sizes.host() : std::vector<std::int32_t>(T, 0);
+        for (std::size_t i = 0; !support && i < got.size(); ++i) { kept[i / R] += got[i] != -std::numeric_limits<float>::infinity(); }
         for (std::int32_t t = 0; t < T; ++t) {
-            const std::string tag = head.label + " allowed rows, column " + std::to_string(t) + ", margin " + std::to_string(margin);
+            const std::string tag = head.label + (support ? " allowed rows, column " : " allowed rows by slot, column ") + std::to_string(t) + ", margin " + std::to_string(margin);
             const ColumnCopy copy = column_copy(columns.data() + static_cast<std::size_t>(t) * K);
             std::vector<int> ranked;
             for (int r = 0; r < head.valid; ++r) {
@@ -1319,16 +1340,47 @@ void allowed_case(const LogitsHead& head, std::uint64_t seed) {
             const auto within  = static_cast<std::size_t>(std::count_if(ranked.begin(), ranked.end(), [&](int r) { return score[r] >= floor; }));
             const std::size_t want = std::min(ranked.size(), std::clamp<std::size_t>(within, ranks, cap));
             const double last      = score[ranked[want - 1]];
-            std::vector<int> better(grid, 0);
+            std::vector<int> better(2 * grid, 0);
             for (const int r : ranked) {
                 const bool there = got[t * R + r] != -std::numeric_limits<float>::infinity();
-                int& ahead       = better[r / 16 % grid];
+                int& ahead       = better[2 * (r / 16 % grid) + r % 16 / 8];
                 check(there || score[r] <= last + tolerance || ahead >= 8, tag + ": kept row " + std::to_string(r));
                 // A row its CTA dropped lets one more in at the end.
                 check(!there || score[r] >= last - tolerance || static_cast<std::size_t>(present) <= want, tag + ": no row beyond the policy's");
                 ++ahead;
             }
         }
+    }
+}
+
+// ScreenedHeadRows without a mask (every slot negative) gives the call's own bits, as an argmax and as a draw.
+void unmasked_case(const LogitsHead& head, std::uint64_t seed) {
+    constexpr std::int32_t T = 11;
+    const auto columns = make_columns(head.values, head.rows, T, seed, false);
+    DeviceArray<std::uint16_t> dx(columns);
+    const Tensor x(dx.p, DType::BF16, {K, T});
+    const auto bf16 = head.bf16_rows ? head.bf16_tensor : Tensor{};
+    const auto q8   = head.bf16_rows ? Weight{} : head.q8_weight;
+    DeviceArray<std::int32_t> mask(std::vector<std::int32_t>((static_cast<std::size_t>(head.rows) + 31) / 32, 0)), slots(std::vector<std::int32_t>(T, -1));
+    const infernix::ops::ScreenedHeadRows rows{Tensor(mask.p, DType::I32, {(head.rows + 31) / 32, 1}), Tensor(slots.p, DType::I32, {T})};
+    WorkspaceArena work(infernix::ops::screened_head_workspace_bytes(head.rows, T, {20.0F, 128}));
+    for (const std::int32_t word : {0, 1}) {
+        DeviceArray<std::int32_t> drawn(std::vector<std::int32_t>{word});
+        const infernix::ops::ScreenedHeadDraw draw{Tensor(drawn.p, DType::I32, {1}), {20.0F, 128}, 32};
+        std::array<std::vector<float>, 2> got;
+        for (const bool with : {false, true}) {
+            DeviceArray<float> out(static_cast<std::size_t>(head.rows) * T);
+            Tensor logits(out.p, DType::FP32, {head.rows, T});
+            infernix::ops::screened_head_logits(x, bf16, q8, head.screen_weight, head.valid, {5.0F, 64}, logits, work, nullptr, &draw, nullptr, with ? &rows : nullptr);
+            cuda(cudaDeviceSynchronize(), "screened_head_logits");
+            got[with] = out.host();
+        }
+        // The rows past the valid ones do not exist for the masked form.
+        bool same = true;
+        for (std::size_t i = 0; i < got[0].size(); ++i) {
+            same = same && (static_cast<int>(i % head.rows) >= head.valid || std::memcmp(&got[0][i], &got[1][i], 4) == 0);
+        }
+        check(same, head.label + " without a mask, word " + std::to_string(word) + ": the plain call's bits");
     }
 }
 
@@ -1532,6 +1584,7 @@ void width_cases(int width, std::uint64_t seed) {
         packed_case(head, seed + 303);
         support_case(head, seed + 303);
         allowed_case(head, seed + 303);
+        unmasked_case(head, seed + 304);
         draw_case(head, seed + 303);
     }
     {
@@ -1560,6 +1613,7 @@ void width_cases(int width, std::uint64_t seed) {
         logits_case(head, seed + 505);
         support_case(head, seed + 505);
         allowed_case(head, seed + 505);
+        unmasked_case(head, seed + 506);
         // The 35B Dense8's head: the listed rows go through the tensor-core rescore.
         draw_case(head, seed + 505);
     }

@@ -6,6 +6,7 @@
 #include "models/muse_glimmer/geometry.h"
 #include "ops/linear/nvfp4/nvfp4_column_terms.h"
 #include "ops/linear/nvfp4/nvfp4_f16.h"
+#include "ops/linear/nvfp4/nvfp4_terms_tile.h"
 
 #include <cuda_runtime_api.h>
 
@@ -30,6 +31,7 @@ struct NextPlanes {
         FineTerms,  // Terms and TiledTerms with three terms instead of two
         TiledFineTerms,
         F16,        // the values themselves for the FP16 tiles, ops::detail::encode_nvfp4_f16_columns
+        Records,    // Terms for the tiles of replies, ops::detail::encode_nvfp4_term_records, every column under its own scale
     } form = Form::None;
     [[nodiscard]] static constexpr Form terms_form(int terms, bool tiled) noexcept {
         if (terms == ops::detail::kNvfp4FineTerms) { return tiled ? Form::TiledFineTerms : Form::FineTerms; }
@@ -40,6 +42,7 @@ struct NextPlanes {
     float divisor = 0.F; // of `codes`: the matrix's Weight::input_scale_divisor
     ops::Q8G128Planes fixed;
     ops::detail::Nvfp4F16Columns f16;
+    ops::detail::Nvfp4TermRecords records;
 };
 
 struct Receipt {

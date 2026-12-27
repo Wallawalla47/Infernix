@@ -29,6 +29,7 @@ void rounded_mlp_fused_nvfp4_encoded(const Nvfp4A4Workspace& x, const Weight& ga
 // values only. x is row-major up to kRoundedMlpTermsRowMajor columns, kNvfp4ColumnTermsTiled past them. The bits, at every T, of
 // linear_nvfp4_column_terms(gate_up), the model's SwiGLU, encode_nvfp4_column_terms (reciprocal) under that scale and
 // linear_nvfp4_column_terms(down) as separate launches.
+// Replies with two terms run on tiles of their own (ops/linear/nvfp4/nvfp4_terms_tile.h), whose down projection sums in another order.
 inline constexpr std::int32_t kRoundedMlpTermsRowMajor = 64;
 void rounded_mlp_terms_nvfp4(const Nvfp4ColumnTerms& x, const Weight& gate_up, const Weight& down, const Nvfp4ColumnTerms& product, Tensor& out,
                              cudaStream_t stream);

@@ -5,6 +5,7 @@
 #include "ops/kernel/rmsnorm.cuh"
 #include "ops/linear/nvfp4/nvfp4_column_encode.cuh"
 #include "ops/linear/nvfp4/nvfp4_f16.cuh"
+#include "ops/linear/nvfp4/nvfp4_terms_tile.cuh"
 #include "ops/linear/q8_g128/q8_g128_encode.cuh"
 
 #include <array>
@@ -43,7 +44,14 @@ void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ po
         post_weight[j] = post_gain[tid + j * threads];
         next_weight[j] = next_gain[tid + j * threads];
     }
-    pdl::enter();
+    if constexpr (Planes == Form::Records) {
+        // The tile that reads them has 156 blocks, each to have an SM to itself (nvfp4_reply_tile.cuh). While these leave it as many they all start at once, ahead of
+        // their input; else they start when these leave: some would find their SM still taken.
+        if (gridDim.x + 156U <= pdl::sm_count()) { pdl::trigger_dependents(); }
+        pdl::wait_for_dependencies();
+    } else {
+        pdl::enter();
+    }
     BF hold[features_per_thread], before[features_per_thread]; // the branch, its norm and the new residual in turn; the old one
 #pragma unroll
     for (int j = 0; j < features_per_thread; ++j) {
@@ -118,6 +126,8 @@ void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ po
                 ops::detail::q8_g128_encode_group<Planes == Form::Fixed16 ? 2 : 1>(ops::load_vec<uint2>(row + group * kGroup + (tid & 31) * 4),
                                                                                    static_cast<int>(blockIdx.x), group, h, planes.fixed);
             }
+        } else if constexpr (Planes == Form::Records) {
+            ops::detail::encode_nvfp4_term_record<h>(planes.records, static_cast<int>(blockIdx.x), 0.F, row);
         } else {
             constexpr bool fine   = Planes == Form::FineTerms || Planes == Form::TiledFineTerms;
             constexpr auto layout = Planes == Form::Terms || Planes == Form::FineTerms ? ops::detail::Nvfp4ScaleLayout::RowMajor : ops::detail::kNvfp4ColumnTermsTiled;
@@ -141,6 +151,7 @@ auto kernel_for(Form form) {
            : form == Form::FineTerms ? post_residual_next<Cut, Form::FineTerms>
            : form == Form::TiledFineTerms ? post_residual_next<Cut, Form::TiledFineTerms>
            : form == Form::F16     ? post_residual_next<Cut, Form::F16>
+           : form == Form::Records ? post_residual_next<Cut, Form::Records>
                                  : post_residual_next<Cut, Form::TiledTerms>;
 }
 
@@ -183,6 +194,7 @@ Receipt try_fused(const Tensor& branch, const Tensor& post_gain, Tensor& residua
     const bool fine  = planes.form == Form::FineTerms || planes.form == Form::TiledFineTerms;
     if (fixed ? !planes.fixed.high || !planes.fixed.scales || planes.fixed.stride < rows || (planes.form == Form::Fixed16) != (planes.fixed.low != nullptr)
         : planes.form == Form::F16 ? !planes.f16.x || planes.f16.stride < rows || planes.f16.stride % 16 != 0 || !(planes.f16.unit > 0.F)
+        : planes.form == Form::Records ? !planes.records.x || !planes.records.inverse || planes.records.stride < rows || planes.records.stride % 16 != 0
         : planes.form == Form::Codes ? !planes.codes.codes || !planes.codes.scales || planes.codes.terms != 1 || !(planes.divisor > 0.F)
                                    : planes.form != Form::None && (!planes.terms.codes || !planes.terms.scales || !planes.terms.inverse ||
                                                                    planes.terms.terms != (fine ? ops::detail::kNvfp4FineTerms : ops::detail::kNvfp4ColumnTerms))) {

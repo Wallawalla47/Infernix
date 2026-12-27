@@ -89,17 +89,25 @@ and with three the attention projections take three as well (`TrunkCall::mlp_ter
 scale of its own for each column, as the attention's has. The product's cannot: a tile of that projection holds 32 to 64 of a column's 19,968
 values when it encodes them. All its columns share a power of two from the release's calibration, under which a term holds 4 to 8 times the
 largest value the calibration saw; what passes that goes to the next term. The product's planes lie over the attention's finished rows, so a call
-needs no more memory. Every call of a start with `--a8-activations` uses the same count, so a column has the same bits in a prompt, a reply, a draft
-round and a replay.
+needs no more memory. Every call of a start with `--a8-activations` uses the same count. A reply's calls have tiles of their own (below), so a column has the
+same bits in decoding, a draft round and a recomputed reply, but other ones in a prompt.
 
-**In replies `--a16-activations` gives the MLP its inputs' BF16 values** (fast path `reply-mlp-bf16`, 26 December; `ops::detail::rounded_mlp_nvfp4_f16`, `TrunkCall::bf16`):
+**In replies `--a16-activations` gives the MLP its inputs' BF16 values** (fast path `reply-mlp-bf16`, 26 and 27 December; `ops::detail::rounded_mlp_nvfp4_f16`, `ReplyTiles::Bf16`):
 closer to the exact products than three terms, and faster at the widths of nearly all rounds. The header `nvfp4_f16.h` has the arithmetic, `nvfp4_f16_tile.cuh` the tile. Prompts keep three
-terms, which are faster above 64 columns, and so do the attention projections, which are faster on them at every width. The residual step writes the values as the
-tile's columns (`NextPlanes::Form::F16`).
+terms, which are faster above 64 columns. The replies' attention projections take two, as by default: BF16 values are slower there at every width, and a third term costs 2 to 10 µs a
+layer and gains nothing that shows. The residual step writes the values as the tile's columns (`NextPlanes::Form::F16`). Beside other prompts the path is a choice
+(`--fast-path reply-mlp-bf16`).
 
 **By default** (fast path `reply-mlp-a4-residual`, 26 December, the owner's choice for quality) decoding, verification and recomputed replies take two
 terms in the MLP and prompts the release's one (`ProgramSpec::reply_terms`). A cached reply then holds other bits than a prompt that repeats it, with
 every KV format, so the start counts as one whose prompts differ (`prompts_differ`) and the cache keeps replies as `free-cache-resume`.
+
+**The replies' tiles** (27 December; `ops::detail::rounded_mlp_nvfp4_term_records`, `TrunkCall::tiles`). Wherever a reply's MLP takes two terms, by default and under
+`--a8-activations`, its calls run on tiles made for few columns: `nvfp4_reply_tile.cuh` has what they share with those of BF16 values, `nvfp4_terms_tile.cuh` the
+arithmetic, `nvfp4_terms_tile.h` the contract. The gate and up projection keeps every bit of the prompts' tiles; the down projection sums three slices of K apart, which
+rounds four outputs in a thousand the other way and is no less exact (`infernix_linear_nvfp4_terms_tile_test`). The residual step writes the input as the tile's records
+(`NextPlanes::Form::Records`). Rounds may also have 48 or 96 columns (`tree_call_rows`). With a drafter that takes 16 MiB more for one request and 22 for four: the graphs of those widths
+and the slices' sums.
 
 **Attention.** A row's keys are folded in segments, always in the same order, so a thread block can do all of a row's segments or a
 few of them with the same result. A call of up to 16 tokens cuts every block over the SMs. A wider one does so with the blocks that do
@@ -404,12 +412,15 @@ What the larger changes gave, each against the same build without it or the buil
 | The same, a later scoring window of 64 tokens after 1,024 or 4,096 shared ones | 54.2, 53.7 ms | 47.9, 47.8 ms |
 | The vision tower's first MLP matrix from three 4-bit terms, a 4,096-token image | 790 ms | 752 ms |
 | Scoring in whole prompt calls | 712 tok/s | 9,390 tok/s |
+| Trees for requests with tools (their grammar's masks along each path), one sampled request, 36 agent turns with copies of repeated text | 594 tok/s | 635 tok/s |
+| The same, 20 questions asked of an agent (chat, code, data, prose, other languages) | 181 to 563 tok/s | 212 to 611 tok/s |
 
 Small costs: the first request under a new short system message pays for the cut that keeps its snapshot, 49 ms to the first token instead of
 33; the ones after it take 22. The cut attention blocks gain nothing where a call fills its rounds or the history is short (400 tokens
 after 2,048 and 8,192 took 0.2 and 0.7 % longer). The slice ring from 17 columns on instead of 33 makes four requests 3.9 % and eight 1.6 % faster
 and one 1.5 % slower: its 32-column call takes 13.1 ms instead of 14.4, and the round policy then takes it too often for one request, whose larger
-trees give about 9 % fewer tokens than it expects. `--lossless` takes a prompt at about 45 tokens a second.
+trees give about 9 % fewer tokens than it expects. A tree's round under a grammar takes 5 to 8 % longer than the chain's; replies without tools are level
+(-0.2 to +0.1 %). `--lossless` takes a prompt at about 45 tokens a second.
 
 Tried and left out:
 
@@ -577,7 +588,7 @@ code and reasoning; mean KL from the BF16 release's weights in FP32, the mean of
 | the release's 4 bits: one term in the MLP, two in the attention projections (the default until 26 December) | 0.0302 | 0.0306 | 94.5 % |
 | `--a8-activations`: two and two | 0.0192 | 0.0192 | 95.7 % |
 | `--a16-activations`, until 26 December in replies as well: three and three | 0.0191 | 0.0191 | 95.7 % |
-| `--a16-activations` since: BF16 values in the replies' MLP | 0.0191 | 0.0191 | 95.7 % |
+| `--a16-activations` since: BF16 values in the replies' MLP, two terms in their attention projections | 0.0191 | 0.0191 | 95.7 % |
 
 Against the release's 4 bits the options gain 0.011 (95 % intervals 0.0102 to 0.0122, passages resampled); between them the difference is 0.0001 (−0.0001 to
 0.0002). By kind, prompts, default and `--a8-activations`: encyclopedia 0.0545 and 0.0352, chat 0.0391 and 0.0245, code 0.0119 and 0.0078, reasoning
@@ -644,42 +655,95 @@ quotient (`nvfp4_scaled_quotient`), whose 4-bit codes equal the division's for e
 Alone, the step takes 8.3 to 9.0 µs with three terms instead of 12.1 to 14.1, and 7.6 to 8.9 with two instead of 8.5 to 9.2 (1 to 128 columns; 6.7 to 7.6
 without any encoding). Every token stayed the same; `--a16-activations` gained 5.4 to 6.3 % plain and 4.1 to 6.7 % drafted.
 
-**BF16 values in the replies' MLP** (`reply-mlp-bf16`, 26 December, RTX 5090, memory at 14,001 MHz). The engine's own calls, ms, the median of 25 after the start:
+**BF16 values in the replies' MLP** (`reply-mlp-bf16`, 27 December, RTX 5090 at its stock memory clock and 575 W). The engine's own calls, ms, each repeated 120 times, the median of
+the later 60, when the clock has settled:
 
-| Columns | Three terms | BF16 values | Default (two terms) |
+| Columns | Three terms | BF16 values | Two terms, before their own tiles |
 |---:|---:|---:|---:|
-| 1 | 9.96 | 9.85 (−1.1 %) | 9.84 |
-| 8 | 10.11 | 10.01 (−1.0 %) | 9.96 |
-| 16 | 10.28 | 10.15 (−1.2 %) | 10.13 |
-| 32 | 10.86 | 10.62 (−2.2 %) | 10.47 |
-| 48 | 13.67 | 12.20 (−10.8 %) | 11.52 |
-| 64 | 14.47 | 14.02 (−3.1 %) | 11.91 |
-| 96 | 18.80 | 20.63 (+9.7 %) | 15.22 |
-| 128 | 23.00 | 26.27 (+14.2 %) | 17.23 |
+| 1 | 9.98 | 9.79 (−1.9 %) | 9.83 |
+| 8 | 10.16 | 9.93 (−2.3 %) | 9.99 |
+| 16 | 10.31 | 10.09 (−2.2 %) | 10.14 |
+| 32 | 11.09 | 10.43 (−6.0 %) | 10.48 |
+| 48 | | 11.46 | |
+| 64 | 14.61 | 13.24 (−9.4 %) | 11.99 |
+| 96 | | 19.91 | |
+| 128 | 23.05 | 26.01 (+12.8 %) | 17.43 |
 
-Whole replies after prompts of 1,024 tokens, tok/s of all requests, one start a setting forwards / one backwards:
+Drafted replies differ in text between the settings, and with it in how much the drafter guesses, so the settings are compared on the same rounds: what each round's trees promised,
+recorded in replies of both, under each setting's own call times (prompts of 1,024 tokens; 95 % intervals over blocks of 25 rounds). Plain replies as they ran, one start a setting:
 
-| Requests | Plain: three terms | BF16 values | Default | DFlash2: three terms | BF16 values | Default |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 98.4 / 98.4 | 99.7 / 99.6 | 99.7 / 99.6 | 383 / 385 | 383 / 386 | 385 / 386 |
-| 2 | 194 / 194 | 197 / 197 | 197 / 197 | 618 / 627 | 617 / 614 | 579 / 588 |
-| 4 | 385 / 385 | 391 / 390 | 390 / 390 | 992 / 993 | 977 / 974 | 979 / 977 |
-| 8 | 761 / 762 | 774 / 774 | 772 / 772 | 1,351 / 1,348 | 1,408 / 1,412 | 1,536 / 1,537 |
+| Requests | Same drafted rounds: BF16 values against three terms | against two terms, before their own tiles | Plain: three terms | BF16 values | Two terms |
+|---:|---:|---:|---:|---:|---:|
+| 1 | +4.5 % (4.3 to 4.7) | +0.6 % (0.5 to 0.6) | 98.2 | 100.2 | 99.5 |
+| 2 | +5.2 % (5.0 to 5.5) | +0.5 % (0.5 to 0.6) | | | |
+| 4 | +6.7 % (6.2 to 7.2) | +0.4 % (0.2 to 0.5) | | 392 | 389 |
+| 8 | +8.7 % (7.7 to 9.7) | −2.0 % (−2.3 to −1.6) | 761 | 778 | 770 |
 
-Drafted replies differ in text between the settings, and with it in how much the drafter guesses. On the same rounds (what each round's trees promised, recorded in
-replies of all three settings, and each setting's own call times) BF16 values give +2.1, +2.0, +2.6 and +3.8 % against three terms for 1, 2, 4 and 8 requests, and the default
-+4.1, +4.6, +6.6 and +9.2 %. Rounds of 32 columns are the most by far with one and two requests. A round may have 48 or 96 columns with BF16 values (`tree_call_rows`); with the other settings
-0 to 4 % of the rounds took such a call where it was offered, and replies were no faster.
+Whole drafted replies, tok/s of all requests, against the default's (one start forwards / one backwards; 16, 8, 6 and 4 texts): 354 / 360 against 386 / 386, 586 / 588 against 582 / 589,
+1,024 / 1,023 against 978 / 978, 1,496 / 1,492 against 1,532 / 1,532. The texts decide these: with 64 texts one request makes 399 against 403 (−0.9 %, −5.1 to +3.2), from 1.7 % fewer
+tokens a round (−5.8 to +2.4) in 0.8 % less time (0.6 to 1.0). Quality, 300 passages, mean KL and the same top token: 0.0191 and 95.7 % under `--a16-activations`, as with three terms; 0.0204 and
+95.5 % beside the default's prompts, against the default's 0.0204 and 95.6 %. **The default stays on two terms**: BF16 values are no closer that shows, gained half a percent with up to four
+requests, lost 2 % with eight and draw 512 instead of 460 W in a plain reply of one request. Two terms have had tiles of the same design since, and BF16 values are the slower ones at
+every load ([below](#the-defaults-tiles)).
 
-- **Where the limits are.** Up to 32 columns every setting reads the weights at the memory's rate: gate, up and down take 142 us a layer, of which the reading alone is 134 at the
-  1.67 TB/s the kernels reach. From 48 columns on the products take the time. FP16 tensor cores do a quarter fewer products a second than FP4 ones do with three
-  terms, so at 96 and 128 columns BF16 values cannot win.
+- **The board's power is the limit from 32 columns on.** At 575 W the SMs' clock falls until the products take the time. With the first form of the BF16 tile (26 December) it settled at
+  2,257 MHz at 48 columns and 2,175 at 64, where two terms hold 2,610 and 2,505; before the clock fell, a layer of 48 columns took both the same 195 us. So the work beside the products
+  counts. Sums of 256 products instead of 64 (a quarter of the conversions and additions) and warps of four row blocks instead of two (half the loads of activations) took a layer of
+  48 columns from 211 to 200 us, one of 64 from 249 to 230 and one of 32 from 183 to 180, with two terms at 203, 210 and 181. The longer sums round more: 1.07 times the error of rounding
+  the output alone, 1.02 before, 1.09 with three terms.
+- **Where BF16 values cannot win.** FP16 tensor cores do half the products a second that FP4 ones do with two terms, and a quarter fewer than with three. Up to 48 columns the memory hides it.
+- **What two terms left.** Their MLP took 143 us a layer at 32 columns, 162 at 48 and 168 at 64, of which reading the weights is 134 and the products 30 to 61. Other shapes of their tile
+  (14 of the gate and up projection, 10 of the down projection) gained 0.6 us at most; tiles built as the BF16 ones take most of it ([below](#the-defaults-tiles)).
 - **The hand-over inside the MLP.** The gate and up projection's blocks end up to 20 us apart, and each has written one whole chunk of the down projection's input. Up to 48
   columns the down projection's blocks take the SMs that become free and start on the chunks that are there. That is worth 3 % of a round of 32 columns.
-- **Measure with the weights of many layers.** Four copies of a matrix in turn, or three layers, stay in L2 in part, which the BF16 tiles profited from and the three
-  terms' did not: kernels that looked 5 to 9 % faster were 4 % slower in the engine.
-- **Tried and left out:** BF16 values in the attention projections too (7 to 23 us a layer more at 1 to 64 columns); more codes on their way at a time (4 to 6 % of
-  a layer); prefetching further ahead into L2 (6 to 23 %); blocks that start staggered (no gain).
+- **Measure under steady load, with the weights of many layers.** A run of 15 ms ends before the clock falls: it had a layer of 64 columns 25 us too fast. Four copies of a matrix in turn, or
+  three layers, stay in L2 in part: kernels that looked 5 to 9 % faster were 4 % slower in the engine.
+- **Tried and left out:** BF16 values in the attention projections (2 to 12 us a layer more, with the present tile too); the next layer's attention matrices asked for ahead in L2 while the
+  MLP computes (9 to 21 us more, with two terms and with BF16 values); two register sets in turn instead of a copy, and sums of 512 products (1 to 6 us more at 32 and 48 columns); more codes on their way at a
+  time (4 to 6 % of a layer); blocks that start staggered (no gain). A round may have 48 or 96 columns on the tiles of replies (`tree_call_rows`); with three terms 0 to 4 % of the rounds took
+  such a call where it was offered, and replies were no faster.
+
+#### The default's tiles
+
+Two terms in replies on tiles of the BF16 ones' design (27 December, the same card, clock and method). A layer without its attention kernels in a graph of 24 layers under steady load, us, and
+the engine's calls, ms:
+
+| Columns | Layer: before | now | | Call: before | now | | BF16 values |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 174.1 | 172.1 | −1.1 % | 9.85 | 9.75 | −1.0 % | 9.78 |
+| 8 | 175.5 | 173.1 | −1.4 % | 10.00 | 9.87 | −1.3 % | 9.93 |
+| 16 | 176.3 | 175.3 | −0.6 % | 10.15 | 10.13 | −0.2 % | 10.09 |
+| 32 | 181.1 | 179.8 | −0.7 % | 10.47 | 10.37 | −0.9 % | 10.42 |
+| 48 | 203.0 | 188.0 | −7.4 % | | 10.78 | | 11.42 |
+| 64 | 209.7 | 196.3 | −6.4 % | 11.94 | 11.30 | −5.3 % | 12.91 |
+| 96 | 266.8 | 238.9 | −10.5 % | | 13.76 | | 19.75 |
+| 128 | 304.9 | 277.5 | −9.0 % | 17.29 | 15.78 | −8.7 % | 25.91 |
+
+Drafted, on the same recorded rounds (95 % intervals over blocks of 25 rounds), and plain, one start each:
+
+| Requests | Drafted: against before | BF16 values against the default now | The 48 and 96 columns alone, the same texts | Plain: before | now |
+|---:|---:|---:|---:|---:|---:|
+| 1 | +2.5 % (2.4 to 2.7) | −1.7 % (−1.9 to −1.6) | +0.8 % | 99.6 | 100.4 |
+| 2 | +3.1 % (2.7 to 3.4) | −2.2 % (−2.4 to −2.0) | +2.1 % | | |
+| 4 | +3.8 % (3.5 to 4.1) | −2.6 % (−2.9 to −2.4) | +2.4 % | | |
+| 8 | +4.1 % (3.9 to 4.2) | −3.7 % (−4.2 to −3.3) | +0.8 % | 769 | 782 |
+
+Whole drafted replies do not show it: their texts change with the down projection's bits. 56, 20 and 12 texts of one, four and eight requests gave 386 against 390, 975 against 981 and 1,518
+against 1,498 tok/s, −1.1 % (−6.2 to +4.0), −0.6 % (−4.1 to +2.8) and +1.3 % (−3.1 to +6.2). Quality, 300 passages: mean KL 0.0204 and the same top token in 95.6 % before and now (difference 0.00001,
+−0.00005 to 0.00008). A plain reply draws as much power as before (461 W with one request).
+
+- **A block needs its SM to itself.** In the first form of these tiles a layer took 20 us more than its kernels did apart. A block that started on an SM with another kernel's block was slow
+  to its end: 6.9 instead of 3.2 us for each of 26 pairs of chunks while the others ran, and the launch waited for the 18 of 156 blocks that this met at 32 columns. The likely reason, which
+  fits every measurement but was not seen directly: the SM keeps the split of its memory into shared memory and L1 that the two blocks needed, and in the smaller L1 a pair's codes on their
+  way no longer fit at once, so they take two trips. Asking for the weights at the same moment in all blocks did not help. The BF16 tiles escape by their registers, more than half of an
+  SM's. The narrowest tile here takes exactly half, so it has eight idle warps for the other half; before the wider ones the residual step lets the next kernel start at its own end when
+  its blocks leave fewer than 156 SMs. Asking for more shared memory works as well, from 68 KiB on (60 does not), and starts later.
+- **Codes straight into registers.** A lane loads whole groups of 16 values, and pairs of lanes exchange halves: ten instructions a chunk and 8 rows. The tensor-map boxes of the prompts' tiles,
+  128 bytes wide, need none, and took 1 to 2 us a layer more up to 32 columns and as long at 64.
+- **Tried and left out:** the attention projections on these tiles (1 to 3 us a layer more for Q/K/V at 1 to 64 columns, 6 less at 96 and as long at 128); their own tile with one read of the
+  matrix above 64 columns (Q/K/V as long at 96 and 11 us more at 128; the output 2 less and 5 more); six slices of the down projection instead of three (3 to 10 us more). Of their own
+  tile's other shapes one of 48 columns gained 1.7 us a layer for both matrices, on the same bits, and serves calls of 33 to 48 columns. Above 64 columns the two still read their matrices
+  twice, which is most of what is left there: 66 us a layer beside the MLP at 96 columns against 45 at 64.
 
 **Where a prompt's time goes.** A call of 2,048 tokens, median µs of a kernel with one, two and three terms: gate and up projection 970, 1,917, 2,687; down
 projection 489, 877, 1,218; QKV 394, 411, 570 (two terms by default); attention output 161, 175, 248. A further term runs at 84 to 95 % of the

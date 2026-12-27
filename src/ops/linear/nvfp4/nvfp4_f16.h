@@ -6,9 +6,9 @@
 //
 // A column x enters as x16 = x 2^s. A BF16 value has 8 significant bits and FP16 11, so x16 is exact down to 2^-17; smaller values are off by at most 2^-25.
 // The caller knows a bound of its columns and gives 2^s so that |x16| stays below kNvfp4F16Bound; what passes it is cut there. A weight is c S (E2M1 times
-// E4M3, 6 significant bits) and enters as c S 2^-6, exact. The 64 products of four k16 steps are summed in FP16: at most 64 * 42 * 24 < 65504. Those partial
-// sums join one FP32 sum a K slice in K order, the slices join in theirs, and the total is scaled and rounded to BF16. Rounding the partial sums costs about
-// a sixth of what rounding the output to BF16 does. A column's bits depend on nothing but the column: not on the call's width, nor on its place in it.
+// E4M3, 6 significant bits) and enters as c S 2^-8, exact. The 256 products of sixteen k16 steps are summed in FP16: at most 256 * 10.5 * 24 < 65504. Those
+// partial sums join one FP32 sum a K slice in K order, the slices join in theirs, and the total is scaled and rounded to BF16. Rounding the partial sums costs
+// a little over a third of what rounding the output to BF16 does (sums of 64: a fifth, for four times the conversions). A column's bits depend on nothing but the column: not on the call's width, nor on its place in it.
 //
 // The columns lie chunk by chunk of 128 values, each chunk's columns beside each other in the order the tile's fragments want (nvfp4_f16.cuh): the kernels
 // that compute a projection's input write it so.
@@ -49,7 +49,7 @@ Nvfp4F16Columns allocate_nvfp4_f16_columns(Arena& arena, std::int32_t tokens, st
     return layout.peak_bytes(1);
 }
 
-// What blocks on different SMs tell each other: `parts`, scratch of nvfp4_f16_parts_bytes(), the sums of the wide tiles' slices, and `arrivals`,
+// What blocks on different SMs tell each other, of these tiles and of nvfp4_terms_tile.h's: `parts`, scratch of nvfp4_f16_parts_bytes(), the sums of the wide tiles' slices, and `arrivals`,
 // kNvfp4F16Arrivals words that are zero before the first launch and that nothing else writes: the slices that have left theirs by row block, then the chunks of
 // the gated product that are written.
 struct Nvfp4F16Join {

@@ -465,7 +465,7 @@ __global__ void __launch_bounds__(kSelectThreads) wide_rescore_kernel(TopkParams
         reinterpret_cast<uint4*>(s.x)[i] =
             __ldcg(reinterpret_cast<const uint4*>(p.x + static_cast<std::size_t>(column) * K) + i);
     }
-    const int n = select_rows(p.lists + static_cast<std::size_t>(column) * p.grid * kListLength, p.grid, p.margin,
+    const int n = select_rows<kListLength>(p.lists + static_cast<std::size_t>(column) * p.grid * kListLength, p.grid, p.margin,
                               kScreenedTopkCandidates, p.cap, s.select);
     __syncthreads();
     float2* const rescored = p.rescored + static_cast<std::size_t>(column) * p.cap;

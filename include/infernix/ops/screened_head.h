@@ -18,10 +18,10 @@ namespace infernix::ops {
  * least `ranks` (the Op's required rows) even when fewer lie within the margin.
  *
  * The candidates are the screen's per-CTA lists: the screen's g CTAs (one per SM, at most 256) take
- * the head's 16-row items round-robin (item i to CTA i mod g) and each keeps its best 8 rows per
- * column, so a row is a candidate only when fewer than 8 rows of its CTA score above it. A CTA's rows
- * are 16-row runs g * 16 rows apart: more than 8 rows within the margin in one CTA (a run of adjacent
- * near-equal tokens, such as the digits) drops the CTA's lower ones. The candidate set, and with it
+ * the head's 16-row items round-robin (item i to CTA i mod g) and each keeps, per column, its best 8 rows
+ * r with r mod 16 < 8 and its best 8 others (at K = 5,120 its best 8 of all), so a row is a candidate only
+ * when fewer than 8 rows of its CTA and half score above it. A CTA's items lie g * 16 rows apart: a run of
+ * adjacent near-equal tokens, such as the digits, stays whole. The candidate set, and with it
  * every output, depends on the device's SM count, never on T or other columns.
  */
 struct ScreenedHeadPolicy {
@@ -141,6 +141,16 @@ struct ScreenedHeadDraw {
 };
 
 /**
+ * The rows that exist for each column of a screened_head_logits call: bit r % 32 of word r / 32 of masks[., slots[t]] (I32 [W, n],
+ * 32 W >= valid_rows), or every row where slots[t] (I32 [T]) is negative. P_t is chosen among the column's rows, its margin counts
+ * from the best of them, and the logits of all others are -infinity. Read each time the call runs, as ScreenedHeadDraw::word.
+ */
+struct ScreenedHeadRows {
+    Tensor masks;
+    Tensor slots;
+};
+
+/**
  * Op: Screened head logits
  *
  * Math / indexing:
@@ -175,7 +185,7 @@ struct ScreenedHeadDraw {
 void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                           std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits,
                           WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw = nullptr,
-                          const Tensor* terms = nullptr);
+                          const Tensor* terms = nullptr, const ScreenedHeadRows* rows = nullptr); // terms or rows, not both
 
 /**
  * screened_head_logits without its estimates, for a draw over a filtered support: logits[r,t] = e[r,t] for r in P_t,

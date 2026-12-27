@@ -17,9 +17,10 @@ namespace infernix::ops::detail::screened_head {
 inline constexpr int kSelectThreads    = 512;
 inline constexpr int kSelectWarps      = kSelectThreads / 32;
 inline constexpr int kMaxRescored      = 256;
-inline constexpr int kMaxEntries       = kMaxGrid * kListLength; // candidates of one column
-inline constexpr int kEntriesPerThread = kMaxEntries / kSelectThreads;
-static_assert(kMaxEntries % kSelectThreads == 0);
+// A thread's share of a column's candidates, `Length` a CTA.
+template <int Length>
+inline constexpr int kEntriesPerThread = kMaxGrid * Length / kSelectThreads;
+static_assert(kMaxGrid * kListLength % kSelectThreads == 0 && kMaxGrid * kCtaRows % kSelectThreads == 0);
 
 __device__ __forceinline__ float negative_infinity() { return __int_as_float(0xff800000); }
 
@@ -102,8 +103,8 @@ __device__ __forceinline__ int block_sum(int value, SelectShared& s) {
 
 // The `target`-th largest of the block's distinct nonzero keys (the keys at or above it are exactly
 // `target`), by eight passes of 8-bit radix selection from the top byte.
-__device__ inline std::uint64_t select_key(const std::uint64_t (&keys)[kEntriesPerThread], int target,
-                                           SelectShared& s) {
+template <int Entries>
+__device__ inline std::uint64_t select_key(const std::uint64_t (&keys)[Entries], int target, SelectShared& s) {
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
     if (tid == 0) {
         s.prefix = 0;
@@ -115,7 +116,7 @@ __device__ inline std::uint64_t select_key(const std::uint64_t (&keys)[kEntriesP
         const std::uint64_t prefix = s.prefix;
         const std::uint64_t mask   = shift == 56 ? 0 : ~((std::uint64_t{1} << (shift + 8)) - 1);
 #pragma unroll
-        for (int i = 0; i < kEntriesPerThread; ++i) {
+        for (int i = 0; i < Entries; ++i) {
             if (keys[i] != 0 && (keys[i] & mask) == prefix) {
                 atomicAdd(&s.histogram[(keys[i] >> shift) & 0xFF], 1u);
             }
@@ -162,15 +163,17 @@ __device__ inline std::uint64_t select_key(const std::uint64_t (&keys)[kEntriesP
     return s.prefix;
 }
 
-// Selects column `column`'s rows to rescore from its lists ([grid][kListLength]) into s.rows / s.screen
+// Selects column `column`'s rows to rescore from its lists ([grid][Length]) into s.rows / s.screen
 // in list order; returns their count.
+template <int Length>
 __device__ inline int select_rows(const float2* lists, int grid, float margin, int ranks, int cap, SelectShared& s) {
-    const int tid     = static_cast<int>(threadIdx.x);
-    const int entries = grid * kListLength;
-    std::uint64_t keys[kEntriesPerThread];
+    constexpr int kEntries = kEntriesPerThread<Length>;
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int entries      = grid * Length;
+    std::uint64_t keys[kEntries];
     std::uint64_t top = 0;
 #pragma unroll
-    for (int i = 0; i < kEntriesPerThread; ++i) {
+    for (int i = 0; i < kEntries; ++i) {
         const int e = tid + i * kSelectThreads;
         keys[i]     = 0;
         if (e < entries) {
@@ -184,7 +187,7 @@ __device__ inline int select_rows(const float2* lists, int grid, float margin, i
     const float threshold = score_from_order_key(top) - margin;
     int within = 0, valid = 0;
 #pragma unroll
-    for (int i = 0; i < kEntriesPerThread; ++i) {
+    for (int i = 0; i < kEntries; ++i) {
         valid += keys[i] != 0;
         within += keys[i] != 0 && score_from_order_key(keys[i]) >= threshold;
     }
@@ -198,7 +201,7 @@ __device__ inline int select_rows(const float2* lists, int grid, float margin, i
     // Compaction in entry order (entry e = tid + i * kSelectThreads, ranked by (i, tid)).
     int offset = 0;
 #pragma unroll
-    for (int i = 0; i < kEntriesPerThread; ++i) {
+    for (int i = 0; i < kEntries; ++i) {
         const bool chosen =
             keys[i] != 0 && (by_margin ? score_from_order_key(keys[i]) >= threshold : keys[i] >= cut);
         const int lane = tid & 31, warp = tid >> 5;

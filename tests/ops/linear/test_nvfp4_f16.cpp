@@ -1,7 +1,8 @@
 // nvfp4_f16.h, the BF16 activations of Muse Glimmer 1.5's replies on FP16 tensor cores, on its MLP's NVFP4 matrices:
 //
-//   - against the FP64 product of the exactly decoded weights and the activations as given: the outputs' relative L2 error stays within 4 % of what rounding
-//     the exact values to BF16 costs by itself. Three 4-bit terms (--a16-activations before 26 December 2026) must miss that;
+//   - against the FP64 product of the exactly decoded weights and the activations as given: the outputs' relative L2 error stays within 7.5 % of what rounding
+//     the exact values to BF16 costs by itself. Three 4-bit terms (--a16-activations before 26 December 2026) must miss that. The limit was 4 % while an
+//     FP16 sum held 64 products (1.9 % measured); sums of 256 take less of the board's power and measure 6.6 %;
 //   - each column has the same bits at every width and in any company, across the tiles, whose K slices are joined in a block or on several SMs;
 //   - the fused MLP against its two projections and the SwiGLU as separate launches, at every width, and in a graph, where its launches overlap;
 //   - an infinity or a NaN stays in its column, and a value past the columns' bound is cut there.
@@ -138,8 +139,9 @@ int run_matrix(std::int32_t n, std::int32_t k, std::uint32_t seed) {
     const double floor = error(nullptr), ours = error(&widest), theirs = error(&three);
     std::cout << label << ": relative L2 " << ours << ", " << ours / floor << " times the output rounding's own; three 4-bit terms " << theirs / floor << " times\n";
     int failures = 0;
-    if (!(ours <= 1.04 * floor)) { std::cerr << "FAIL: " << label << ": not the precision of BF16 activations\n", ++failures; }
-    if (!(theirs > 1.04 * floor)) { std::cerr << "FAIL: " << label << ": the criterion cannot tell three 4-bit terms from BF16 values\n", ++failures; }
+    constexpr double kLimit = 1.075;
+    if (!(ours <= kLimit * floor)) { std::cerr << "FAIL: " << label << ": not the precision of BF16 activations\n", ++failures; }
+    if (!(theirs > kLimit * floor)) { std::cerr << "FAIL: " << label << ": the criterion cannot tell three 4-bit terms from BF16 values\n", ++failures; }
 
     for (const int t : kWidths) {
         const int first = t < 64 ? 5 : 0; // off column zero, so that a dependence on the place shows as well

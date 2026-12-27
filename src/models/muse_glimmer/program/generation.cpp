@@ -246,7 +246,7 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     call.a8           = plan_.spec.a8 && prompt;
     call.mlp_terms    = prompt ? plan_.spec.mlp_terms : plan_.spec.reply_terms;
     call.fine_terms   = call.mlp_terms == 3;
-    if (plan_.spec.bf16_replies && !prompt) { call.bf16 = true, call.arrivals = arrivals(); }
+    if (!prompt && plan_.spec.reply_tiles() != ReplyTiles::None) { call.tiles = plan_.spec.reply_tiles(), call.arrivals = arrivals(); }
     if (logit_rows != 0) { call.logits = logits(logit_rows); }
     call.hidden    = hidden;
     call.columns   = columns;
@@ -298,7 +298,7 @@ void Program::enqueue_decode(std::uint32_t batch, std::uint32_t width, bool repl
     call.head_terms = plan_.spec.head_terms;
     call.mlp_terms  = plan_.spec.reply_terms;
     call.fine_terms = call.mlp_terms == 3;
-    if (plan_.spec.bf16_replies) { call.bf16 = true, call.arrivals = arrivals(); }
+    if (plan_.spec.reply_tiles() != ReplyTiles::None) { call.tiles = plan_.spec.reply_tiles(), call.arrivals = arrivals(); }
     call.cut_lanes = cut_lanes();
     call.selection = stock ? TrunkCall::Selection::Stock : TrunkCall::Selection::ByLane;
     call.begin     = begin;

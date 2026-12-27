@@ -77,6 +77,12 @@ infernix_add_family_op_test(infernix_linear_nvfp4_f16_test FAMILY linear
   LIBRARIES infernix_linear_test_support)
 set_tests_properties(infernix_linear_nvfp4_f16_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# And with two 4-bit terms on the same kind of tiles, the replies' default.
+infernix_add_family_op_test(infernix_linear_nvfp4_terms_tile_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_terms_tile.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_linear_nvfp4_terms_tile_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # The fused MLP encoder's group scale and its reciprocal without a division, over every input.
 infernix_add_family_op_test(infernix_nvfp4_group_scale_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_group_scale.cu"

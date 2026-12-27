@@ -128,6 +128,7 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
 - **Drafter.** `--spec dflash2` (or `auto`) uses the artifact's DFlash2 drafter; `--draft-model FILE` a companion's. A request's output is the same with and without
   it, greedy or sampled; only the speed differs. With `--draft-tokens auto` each round verifies a tree of the drafter's candidates a
   request, as large as its probabilities and the measured round times make worthwhile, and drafts nothing while a plain round is faster.
+  Requests with tools get trees too, which makes their replies 7 % (agent turns full of copied text) to 20 % (prose) faster than chains.
   `--draft-tree-nodes N`, a multiple of 4 from 8 to 128, bounds a request's share of a round. `--draft-tokens N`, 1 to 15, verifies a
   chain of N every round instead. The drafter ranks its candidates through a 2-bit copy of the output head, made at startup
   (361 MiB of VRAM); `--no-head-screens` uses the whole head instead.
@@ -192,8 +193,9 @@ Meta's NVFP4 release runs the MLP, the largest matrices, on 4-bit activations. I
 | `--no-fast-path reply-mlp-a4-residual`: the release's | 4 bits | 4 bits | 8-bit class | 0.0306 | 94.5 % |
 | default | 4 bits | 8-bit class | 8-bit class | 0.0204 | 95.6 % |
 | `--a8-activations` | 8-bit class | 8-bit class | 8-bit class | 0.0192 | 95.7 % |
-| `--a16-activations` | 16-bit class | BF16 | 16-bit class | 0.0191 | 95.7 % |
+| `--a16-activations` | 16-bit class | BF16 | 16-bit class, in replies 8-bit class | 0.0191 | 95.7 % |
 | the same with `--no-fast-path reply-mlp-bf16` | 16-bit class | 16-bit class | 16-bit class | 0.0191 | 95.7 % |
+| `--fast-path reply-mlp-bf16` | 4 bits | BF16 | 8-bit class | 0.0204 | 95.5 % |
 
 The output head has a 16-bit class in every row. A prompt's own distance is 0.0302 by default, 0.0192 and 0.0191 with the options.
 Longer prompts keep the gain: over prompts of 256 to 3,840 tokens the replies' distance falls from 0.061 to 0.041 by default and 0.040 with
@@ -202,11 +204,11 @@ The classes are two and three 4-bit terms a value; BF16 is the value itself, as 
 mostly the weights' own four bits, so the 16-bit class gains nothing that they show. The options cost speed mostly in prompts: on an RTX 5090 at its
 stock memory clock the first token takes 1.5 times as long with the 8-bit class and twice as long with the 16-bit class up to 32,768 tokens, 1.3
 and 1.6 times at 131,072. Replies without a drafter
-are as fast by default as on the release's 4 bits, and with `--a16-activations` within 0.4 % of the default. With the drafter the same rounds take 2 to 5 % more time a token than by default,
-from one to eight requests.
+are as fast by default as on the release's 4 bits. BF16 in the MLP is as fast there, and with the drafter the same rounds give 2 to 4 % fewer tokens a second than by default. A reply
+with BF16 in the MLP draws about 50 W more, 512 against 460 W with one request, and is no closer to the BF16 weights that the figures show, so the default stays on the 8-bit class.
 
-A request's output does not depend on other requests, drafting or how its prompt was cut with any of them. Under `--a8-activations` prompts and replies have
-the same bits in the MLP, and under `--a16-activations` with `--no-fast-path reply-mlp-bf16`. A saved prefix cache is not read under another setting. `--reproducible` keeps the release's 4 bits everywhere and takes `--a16-activations`, not
+A request's output does not depend on other requests, drafting or how its prompt was cut with any of them. Under `--a16-activations`
+with `--no-fast-path reply-mlp-bf16` prompts and replies also have the same bits in the MLP; under `--a8-activations` they have the same precision, but a reply's sums run in another order. A saved prefix cache is not read under another setting. `--reproducible` keeps the release's 4 bits everywhere and takes `--a16-activations`, not
 `--a8-activations`; `--lossless` takes neither ([measurements](maintainer/muse-glimmer-1.5-bring-up.md#56-more-than-4-bits-in-the-mlp)).
 
 ## 8-bit weights

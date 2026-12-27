@@ -65,8 +65,9 @@ struct ProgramSpec {
     WeightPrecision weights  = WeightPrecision::Nvfp4ModelOpt; // the trunk's matrices
     bool a8                  = false; // --a8-activations: TrunkCall::a8 of the prompt calls, with 8-bit weights
     std::uint32_t mlp_terms  = 0;     // TrunkCall::mlp_terms of the prompt calls, with NVFP4 ones: 2 under --a8-activations, 3 under --a16-activations
-    std::uint32_t reply_terms = 0;    // of decoding, verification and recomputed replies: 2 with reply-mlp-a4-residual, else mlp_terms
-    bool bf16_replies        = false; // reply-mlp-bf16: TrunkCall::bf16 of the same calls: their MLP's inputs, instead of reply_terms
+    std::uint32_t reply_terms = 0;    // of decoding, verification and recomputed replies: 2 with reply-mlp-a4-residual or bf16_replies, else mlp_terms
+    bool bf16_replies        = false; // reply-mlp-bf16: ReplyTiles::Bf16 of the same calls; reply_terms are the attention projections' then
+    [[nodiscard]] ReplyTiles reply_tiles() const noexcept { return bf16_replies ? ReplyTiles::Bf16 : reply_terms == 2 ? ReplyTiles::Terms : ReplyTiles::None; }
     [[nodiscard]] std::uint32_t most_terms() const noexcept { return mlp_terms > reply_terms ? mlp_terms : reply_terms; }
     bool lossless            = false; // --lossless: the trunk's exact route, every call eager
     KvCacheStorage kv        = KvCacheStorage::BFloat16; // the global layers' (--kv-dtype): BF16 or INT8-G64
@@ -95,7 +96,7 @@ struct ProgramLayout {
     LayoutRegion penalties; // ops::TokenPenalty a sampled column
     TensorRegion logits, counts, masks, support;
     TensorRegion cut_lanes; // a gated spec's TrunkCall::cut_lanes
-    TensorRegion arrivals;  // with bf16_replies: TrunkCall::arrivals
+    TensorRegion arrivals;  // with reply_tiles(): TrunkCall::arrivals
     std::size_t bytes = 0;
 
     // Columns of a lane's widest verification call.

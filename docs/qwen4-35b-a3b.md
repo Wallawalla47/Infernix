@@ -49,7 +49,9 @@ feature's status (§16).
 
   `infernix-serve --plan` gave the same 15,104-token gap between Dense8's default (765,760) and `--a16-activations`
   (780,864) on 2026-12-12. The workspace grows with `--prefill-chunk` (about 0.33 MiB a token on the three-term A4
-  prompt route), so `--prefill-chunk 16384` left 384,384 tokens on the 16-bit class (bit-exact 225,920). `--plan`
+  prompt route), so `--prefill-chunk 16384` left 384,384 tokens on the 16-bit class (bit-exact 225,920). It reads uncached
+  prompts of 12,000 to 98,000 tokens 4 to 11 % faster on Dense8 (mostly 4 to 5 %; `--prefill-chunk 8192` 1 to 6 %; one request, INT8 KV,
+  2026-12-27), which pays where long prompts matter more than the prefix cache's room. `--plan`
   reports the same context without loading
   ([Sizing a start without loading](serving.md#sizing-a-start-without-loading)). At that context a 740,951-token prompt
   with one fact 30 % of the way in, asked for at its end, was answered correctly (prefill 14.0K tok/s, 2026-12-07).
@@ -149,7 +151,7 @@ default (`--weights exact`).
   the four kinds; INT8 KV, one request with DFlash2, 2026-12-25.)
 - What it brings on the FP8 artifact (without copies of repeated text, else at its defaults, INT8 KV, DFlash2, RTX 5090, 2026-12-26): 577 -> 741 tok/s with one
   request over conversation, JSON, prose and edits of files (+22 to +30 % by kind), 595 -> 705 with two; the first token of
-  uncached prompts of 16K to 96K tokens 8.5 to 9.4 % sooner; about 630 more experts in VRAM.
+  uncached prompts of 12,000 to 98,000 tokens 9 to 11 % sooner (2026-12-27); about 630 more experts in VRAM.
 - The routes are a Dense8 artifact's. On the bit-exact artifact that includes its 8-bit-class prompt activations by
   default (`--a16-activations` keeps the 16-bit class); the FP8 artifact keeps its own, 16-bit ones.
 - `--reproducible` takes it (the conversion is the same at every start). `--lossless` refuses it, and so does an artifact
@@ -332,7 +334,13 @@ auto with the proposal head, 16 requests of 512 + 256 tokens, two rounds, decode
 7.06-7.07 (-1.5 %), eight lanes 24.86-24.92 against 25.67-25.75 (-3 %), the same tokens in all four runs. Since 2026-12-22 sampled
 rounds take the screen too, and so do requests with a presence penalty of up to 2 (the model's own setting without
 thinking is 1.5): each column's 128 best rows get the exact head's logits, the others leave the draw. With thinking on, sampled replies decode 3.2 % faster (2.3 and 4.1 % in two pairs of servers).
-With the penalty it is 3.0 % (3.2 and 2.8 %). All 48 replies, 24,256 tokens, are the whole head's, token for token. A frequency penalty, a negative presence penalty and a grammar read the whole head. The drafter on the full text head (`full-head`, in
+With the penalty it is 3.0 % (3.2 and 2.8 %). All 48 replies, 24,256 tokens, are the whole head's, token for token. Since 2026-12-27
+requests with a grammar take the screen too, and every request with tools or a JSON schema has one: the screen lists only the
+rows that the grammar allows at each position, so the 128 best of them are exact whatever free text's best tokens are. On
+the FP8 artifact a round of text with tools takes 3 to 4 % less time and one inside a schema's JSON 2 %. On Dense8, whose
+8-bit head is half as large, it is 2.5 to 4.3 % for text and 1 % for agent turns; inside a schema's JSON the whole head
+stays, as the round would wait for the mask (one request, seven fixed drafts, 2026-12-27).
+A frequency penalty, a negative presence penalty and, under a grammar, a LoRA adapter on the head read the whole head. The drafter on the full text head (`full-head`, in
 place of the proposal head) was mixed in the same runs: one lane greedy 1.5 % slower, two lanes sampled 2 % faster,
 four lanes 0.5 % slower, eight level; the proposal head stays.
 
@@ -609,7 +617,10 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   arms X P P X). On the perplexity quick set (INT8 KV) it scores 4.7109 against the exact route's 4.7094, KL 1.14e-2
   and the same top token at 96.1 % of positions; two precise routes differ by a KL of about 1.8e-2 on these
   4,096-token windows (the bit-exact NVFP4 artifact's default against its lossless route: 0.0184). Decode and
-  verification run `expert-fp8-decode`.
+  verification run `expert-fp8-decode`. Since 2026-12-27 a block of the tiles takes 256 weight rows instead of 64, with the same
+  bits: the experts' pass of a layer takes 1.57 ms instead of 3.08 at 4,096 tokens and 4.96 instead of 9.10 at 16,384, and
+  uncached prompts of 12,000 to 98,000 tokens read 17 to 19 % faster (17,419 -> 20,440 tok/s at the longest; 20 to 22 % with
+  `--weights dense8`, 19,269 -> 23,029; INT8 KV).
 - `expert-fp8-decode` (the FP8 artifact, since 2026-12-26): decode and verification calls of at most 16 columns run the experts
   that lie in VRAM on BF16 tensor cores (each weight exact, x and h in BF16, one FP32 sum) instead of exact integer
   sums. The CPU engine computes the others exactly, so an expert's rounding follows where it lies, which the requests before
@@ -619,8 +630,11 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   of decode from the artifact's own lossless route 0.0256 either way (paired difference -0.0001, 95 % interval -0.0006 to
   +0.0005; the 283 texts of [Dense8 at load](#dense8-at-load---weights-dense8)).
 - `--fast-path expert-fp8-pair-2h1` (the FP8 artifact, opt-in): `expert-fp8-pair` with h as one term beside x's two. The first token of
-  uncached prompts of 16K to 96K tokens comes 8.6 to 9.4 % sooner; mean KL divergence of prompts from the artifact's lossless
-  route 0.0273 against 0.0257 (+0.0016, 95 % interval 0.0009 to 0.0023; 2026-12-26). `--a8-activations` (below) takes one term for both.
+  uncached prompts of 12,000 to 98,000 tokens comes 3 to 5 % sooner (with the tiles of 2026-12-27; 8.6 to 9.4 % with the
+  smaller ones before). Mean KL divergence of prompts from Qwen's BF16 model, on the 283 texts of
+  [Dense8 at load](#dense8-at-load---weights-dense8): 0.0265 against 0.0238 (+0.0026, 95 % interval 0.0020 to 0.0033), and 0.0273
+  together with `--weights dense8`, where Basalt 0.11.0's 8-bit pack measures 0.0268. `--a8-activations` (below) takes one term for both;
+  with `--weights dense8` it measures 0.0344.
 - The bit-exact artifact's BF16 projections and hyper-connection mixers run on tensor-core tiles chosen by call width
   (since 2026-12-05; the mixers took the runtime-shape GEMM before, 1,976 us a mix at 4,096 columns against 365):
   its prompts read pp4096 18,734-18,741 tok/s and pp16384 18,240-18,264 against 11,728 and 11,544-11,547 (+59.8 %,

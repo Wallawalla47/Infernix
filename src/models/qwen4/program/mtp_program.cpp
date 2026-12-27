@@ -581,7 +581,7 @@ void ProgramImpl::sample(std::span<const std::uint32_t> lanes, std::span<const s
     auto* sample_positions = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.positions);
     for (std::int32_t b = 0; b < batch; ++b) {
         configs[b]          = lanes_[lanes[b]].sampling;
-        configs[b].mask     = grammar_mask(static_cast<std::size_t>(b), {});
+        configs[b].mask     = round_mask(static_cast<std::size_t>(b), {});
         reasoning_ban(static_cast<std::size_t>(b), configs[b]);
         sample_positions[b] = positions[b];
     }

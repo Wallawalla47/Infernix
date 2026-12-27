@@ -12243,11 +12243,13 @@ They are the artifact's last objects; the loader binds a copy only for the path 
   banks), int8 m16n8k32 MMAs: the row-split packing's four codes per byte become A fragments with two
   integer instructions per four codes once the K order inside each 16-weight word is permuted, which
   the column's int8 copy (per 64-group, FP32 scale, made per CTA) absorbs; levels c + 2 in [0, 3] and
-  an exact −2Σq correction. Each CTA keeps every column's best eight rows (and, for drafts, an online
-  softmax partial). A column's scores, lists and partials depend on it alone (a fixed grid). The CTAs
-  take 16-row items round-robin, so more than eight near-best rows in one CTA (adjacent tokens such as
-  the digits fall in one item) leave its lower ones out of the candidates: a known miss mode, which
-  the real-artifact check measures.
+  an exact −2Σq correction. Each CTA keeps every column's best eight rows of the lower and of the upper
+  half of its items (and, for drafts, an online softmax partial). A column's scores, lists and partials
+  depend on it alone (a fixed grid). The CTAs take 16-row items round-robin, so a run of adjacent
+  near-equal tokens stays whole. Until 2026-12-27 a CTA kept eight rows in all: of the digits 1 to 9,
+  neighbours in one item, the least likely was left out, which an argmax never shows but a draw does. On
+  Qwen4-35B-A3B (Dense8) 13 of 36 sampled agent turns so differed from the whole head's, 10 of them first at
+  a digit; now 1 does.
 - **Selection.** One CTA per column: the rows within 5 logits of the best screen score, at most 64,
   the best first and at least the ranks needed, by 8-bit radix selection on (score, row) keys when the
   count is out of bounds; deterministic.
