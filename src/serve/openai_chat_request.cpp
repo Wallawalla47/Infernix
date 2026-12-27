@@ -858,6 +858,11 @@ void parse_stop(const Json& body, GenerationRequest& output) {
     if (body.contains("stop_token_ids") && !body.at("stop_token_ids").is_null()) {
         const Json& ids = body.at("stop_token_ids");
         if (!ids.is_array()) { bad_request("stop_token_ids must be an array of token ids", "stop_token_ids"); }
+        // Every generated token is looked up in the list (IC-D337).
+        constexpr std::size_t kMaxStopTokenIds = 256;
+        if (ids.size() > kMaxStopTokenIds) {
+            bad_request("stop_token_ids supports at most " + std::to_string(kMaxStopTokenIds) + " token ids", "stop_token_ids");
+        }
         output.stop_token_ids.reserve(ids.size());
         for (const Json& id : ids) {
             if (!id.is_number_integer() || (!id.is_number_unsigned() && id.get<std::int64_t>() < 0) ||

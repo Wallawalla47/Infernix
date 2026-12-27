@@ -1248,11 +1248,13 @@ int test_stops_and_ranges() {
     body["stop_token_ids"] = nullptr;
     failures += check(options(parse(body).generation).stop.token_ids.empty(), "null stop_token_ids is none");
     for (const Json& bad : {Json(5), Json::array({-1}), Json::array({1.5}), Json::array({"7"}),
-                            Json::array({std::uint64_t{1} << 40})}) {
+                            Json::array({std::uint64_t{1} << 40}), Json(std::vector<int>(257, 7))}) {
         body["stop_token_ids"] = bad;
         failures += check(api_error([&] { (void)parse(body); }).param == "stop_token_ids",
                           "malformed stop_token_ids rejected");
     }
+    body["stop_token_ids"] = std::vector<int>(256, 7);
+    failures += check(options(parse(body).generation).stop.token_ids.size() == 256, "IC-D337: 256 stop_token_ids are taken");
     body                              = base_request();
     body["stop_token_ids"]            = Json::array({7});
     body["structured_outputs"]        = Json{{"choice", {"yes", "no"}}};

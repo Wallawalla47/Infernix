@@ -582,7 +582,7 @@ The endpoint supports:
   opener's last) does not match. The strict parser returns a call followed by other text as text, which
   can then hold a stop string from inside the call. A matched stop string is left out of the answer, or kept at its
   end with vLLM's `include_stop_str_in_output: true`;
-- vLLM's `stop_token_ids`: token ids of the model's vocabulary (an id outside it is refused with
+- vLLM's `stop_token_ids`: at most 256 token ids of the model's vocabulary (an id outside it is refused with
   `invalid_token_id`) that end generation once generated, in reasoning, answer or a tool call alike, with
   `finish_reason` `stop`; the stop token itself is not published, as the model's end-of-sequence token is not.
   `ignore_eos` (below) leaves them in force. Like stop strings, they cannot be combined with an output
