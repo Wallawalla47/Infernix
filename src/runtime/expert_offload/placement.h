@@ -114,6 +114,14 @@ struct CpuRateReference {
     std::string when; // its date (YYYY-MM-DD), for the startup report
 };
 
+// Where a start's rates are kept for later ones: a line of a file beside the saved expert state (load_cpu_rate_reference)
+// and, in a process that starts Engines one after another, the EngineHost's pool.
+struct KeptCpuRate {
+    std::filesystem::path path; // empty: nowhere
+    std::string key;
+    std::string pool_key;
+};
+
 // The rates the decode miss split and the prefill CPU split take for the session.
 struct SettledCpuRates {
     double experts = 0.0; // the best of the readings
@@ -131,6 +139,7 @@ struct SettledCpuRates {
     // The readings ended early because their best agreed with this reference (settle_cpu_rates); a start that
     // settled in full records its own rates as the next reference instead (never this one, which would ratchet).
     std::optional<CpuRateReference> confirmed;
+    KeptCpuRate kept;
     // The startup report's account of the readings: "; the best of 2 readings (9377, 18942 experts/s)", or "".
     [[nodiscard]] std::string readings_text() const {
         if (readings.size() < 2) { return {}; }
@@ -233,6 +242,15 @@ inline constexpr double kRateSettleRise  = 0.03; // a reading still recovering: 
 // may write one (SettledCpuRates::confirmed empty, busy_share < 0). Returns why it could not be written, empty when it was
 // or when there is nothing to record: the next start then settles in full.
 std::string save_cpu_rate_reference(const std::filesystem::path& path, const std::string& key, const SettledCpuRates& rates);
+// Takes `key`'s line out of `path`, so that the next start measures again. Returns why it could not, else nothing.
+std::string forget_cpu_rate_reference(const std::filesystem::path& path, const std::string& key);
+// Whether the run says that the rate it started from was read while memory was slow (IC-D354): a start right after the experts'
+// load took two equal readings of half the machine's speed, and every later start believed them. `ratio`: the team's time over
+// what the rate predicts, over a whole horizon of work (CpuSpeed::whole_ratio). With right rates it lies between 0.85 and 1.01
+// (Flash-Next, 72 requests of 2026-12-26), with that one it lay between 0.43 and 0.50. A team that is slower than its rate
+// says nothing: other programs take the CPU.
+inline constexpr double kDoubtedCpuRate = 0.6;
+[[nodiscard]] constexpr bool cpu_rate_doubted(double ratio) noexcept { return ratio > 0.0 && ratio < kDoubtedCpuRate; }
 // The machine part of a reference key: the CPU's brand string, its logical CPUs and the RAM's size in GiB.
 [[nodiscard]] std::string cpu_rate_machine_key();
 

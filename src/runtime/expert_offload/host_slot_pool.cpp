@@ -97,6 +97,11 @@ void HostSlotPool::note_cpu_rates(std::string key, CpuRates rates) {
     cpu_rates_.emplace_back(std::move(key), std::move(rates));
 }
 
+void HostSlotPool::forget_cpu_rates(std::string_view key) {
+    std::lock_guard lock(mutex_);
+    std::erase_if(cpu_rates_, [&](const auto& kept) { return kept.first == key; });
+}
+
 std::optional<HostSlotPool::CpuRates> HostSlotPool::cpu_rates(std::string_view key) const {
     std::lock_guard lock(mutex_);
     for (const auto& [held, kept] : cpu_rates_) {

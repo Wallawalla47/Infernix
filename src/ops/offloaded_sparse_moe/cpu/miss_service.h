@@ -144,6 +144,7 @@ public:
     void set_reference_rates(double expert_rate, double column_rate) noexcept { speed_.set_reference(expert_rate, column_rate); }
     // Observed over predicted time: above 1 the team is slower than its reference rates.
     [[nodiscard]] double time_ratio() const noexcept { return speed_.ratio(); }
+    [[nodiscard]] double whole_time_ratio() const noexcept { return speed_.whole_ratio(); } // CpuSpeed::whole_ratio
 
 private:
     // The idle waits (idle_wait): the latency a request pays when it arrives at a waiting service without a

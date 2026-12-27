@@ -301,7 +301,25 @@ void ProgramImpl::check_device_error() {
     throw runtime::RecoverableExecutionError(who() + " layer " + std::to_string(value >> 16U) + ": " + what);
 }
 
+void ProgramImpl::doubt_cpu_rate() noexcept {
+    namespace eo = runtime::expert_offload;
+    if (!cpu_service_ || (kept_cpu_rate_.path.empty() && kept_cpu_rate_.pool_key.empty())) { return; }
+    const double ratio = cpu_service_->whole_time_ratio();
+    if (!eo::cpu_rate_doubted(ratio)) { return; }
+    try {
+        const eo::KeptCpuRate rate = std::exchange(kept_cpu_rate_, {});
+        if (options_.expert_slot_pool) { options_.expert_slot_pool->forget_cpu_rates(rate.pool_key); }
+        const std::string error = eo::forget_cpu_rate_reference(rate.path, rate.key);
+        char line[256];
+        std::snprintf(line, sizeof(line), "the CPU computed experts in %.2f of the time its saved rate predicts: that rate was read while "
+                      "the memory was slow, and the next start measures it again", ratio);
+        diagnostic(error.empty() ? std::string(line) : std::string(line) + " (but " + error + ")",
+                   error.empty() ? DiagnosticLevel::Info : DiagnosticLevel::Warning);
+    } catch (...) {}
+}
+
 void ProgramImpl::save_expert_state() noexcept {
+    doubt_cpu_rate();
     if (options_.expert_state.empty() || !residency_ || residency_->frames() == 0) { return; }
     if (expert_state_.unchanged(residency_->stats().routed)) { return; }
     expert_state_.attempted = std::chrono::steady_clock::now(); // a failed save is retried after the interval

@@ -338,6 +338,10 @@ void test_speed_estimate() {
     check(std::abs(speed.predicted(wide) - 4 * 200e-6) < 1e-12, "an eight-column job costs its columns' time");
     speed.add(narrow, 8 * 100e-6);
     check(speed.ratio() == 1.0, "under kMinimumSeconds of work the estimate stays 1");
+    for (int i = 0; i < 300; ++i) { speed.add(narrow, 0.5 * speed.predicted(narrow)); } // 0.24 s: half a horizon
+    check(speed.ratio() < 0.6 && speed.whole_ratio() == 1.0, "a rate is not judged by half a horizon of work");
+    for (int i = 0; i < 400; ++i) { speed.add(narrow, 0.5 * speed.predicted(narrow)); }
+    check(std::abs(speed.whole_ratio() - 0.5) < 0.01, "a team twice as fast as its rate reads 0.5 after a whole horizon");
     // 2,000 requests of ~0.8 ms predicted: 1.6 s, about three horizons, so the first request's weight is ~4 %.
     for (int i = 0; i < 2'000; ++i) { speed.add(i % 2 ? narrow : wide, 2.0 * speed.predicted(i % 2 ? narrow : wide)); }
     check(std::abs(speed.ratio() - 2.0) < 0.01, "a team taking twice the predicted time reads 2");

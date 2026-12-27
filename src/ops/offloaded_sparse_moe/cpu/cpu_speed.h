@@ -50,17 +50,20 @@ public:
         expected_         = expected_ * keep + expected;
         work_             = std::fmin(work_ + expected, kHorizonSeconds);
         ratio_.store(work_ >= kMinimumSeconds ? observed_ / expected_ : 1.0, std::memory_order_relaxed);
+        whole_.store(work_ >= kHorizonSeconds ? observed_ / expected_ : 1.0, std::memory_order_relaxed);
     }
 
     // Observed over predicted time (1: as fast as the reference); any thread.
     [[nodiscard]] double ratio() const noexcept { return ratio_.load(std::memory_order_relaxed); }
+    // The same once a whole horizon of work is behind it, 1 before: what a saved rate is judged by.
+    [[nodiscard]] double whole_ratio() const noexcept { return whole_.load(std::memory_order_relaxed); }
 
 private:
     std::atomic<double> expert_seconds_{0.0}, column_seconds_{0.0};
     std::atomic<std::uint32_t> generation_{0};
     std::uint32_t seen_ = 0;
     double observed_ = 0.0, expected_ = 0.0, work_ = 0.0;
-    std::atomic<double> ratio_{1.0};
+    std::atomic<double> ratio_{1.0}, whole_{1.0};
 };
 
 } // namespace infernix::ops::offloaded_moe

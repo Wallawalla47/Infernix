@@ -312,8 +312,32 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
     }
 }
 
+void Program::doubt_cpu_rate() noexcept {
+    namespace eo = runtime::expert_offload;
+    if (!cpu_ || kept_cpu_rate_.path.empty()) { return; }
+    const double ratio = cpu_->whole_time_ratio();
+    try {
+        if (!eo::cpu_rate_doubted(ratio)) {
+            char line[128];
+            std::snprintf(line, sizeof(line), "Mistral 5: the CPU team took %.2f of the time its rate predicts", ratio);
+            expert_diagnostic(DiagnosticLevel::Debug, line);
+            return;
+        }
+        const eo::KeptCpuRate rate = std::exchange(kept_cpu_rate_, {});
+        const std::string error    = eo::forget_cpu_rate_reference(rate.path, rate.key);
+        char line[256];
+        std::snprintf(line, sizeof(line), "Mistral 5: the CPU computed experts in %.2f of the time its saved rate predicts: that rate was "
+                      "read while the memory was slow, and the next start measures it again", ratio);
+        expert_diagnostic(error.empty() ? DiagnosticLevel::Info : DiagnosticLevel::Warning,
+                          error.empty() ? std::string(line) : std::string(line) + " (but " + error + ")");
+    } catch (...) {}
+}
+
 void Program::save_expert_state(bool shutdown) noexcept {
-    if (shutdown) { trace_.reset(); }
+    if (shutdown) {
+        trace_.reset();
+        doubt_cpu_rate();
+    }
     if (expert_file_.empty() || !cache_) { return; }
     const auto now = std::chrono::steady_clock::now();
     const auto routed = cache_->stats().routed;

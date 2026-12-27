@@ -107,16 +107,12 @@ std::optional<CpuRateReference> load_cpu_rate_reference(const std::filesystem::p
     return std::nullopt;
 }
 
-std::string save_cpu_rate_reference(const std::filesystem::path& path, const std::string& key, const SettledCpuRates& rates) {
-    // The quiet readings' best, never a busy reading's (DR-467): a reference stands for the quiet machine.
-    if (path.empty() || rates.readings.empty() || rates.confirmed || rates.busy_share >= 0.0 || rates.unverified ||
-        key.find_first_of("\t\n\r") != std::string::npos || !std::isfinite(rates.quiet_experts) ||
-        !std::isfinite(rates.quiet_columns) || rates.quiet_experts <= 0.0 || rates.quiet_columns <= 0.0) {
-        return {};
-    }
+namespace {
+// Writes the file again without `key`'s lines and, with `row`, with that one. Returns why it could not, else nothing.
+std::string rewrite_cpu_rates(const std::filesystem::path& file, const std::string& key, const std::string* row) {
     try {
-        const std::filesystem::path& file = path;
         std::vector<std::string> kept;
+        bool held = false;
         {
             std::ifstream in(file);
             // A registry that exists and cannot be read is kept as it is: replacing it with this key's row alone
@@ -127,14 +123,20 @@ std::string save_cpu_rate_reference(const std::filesystem::path& path, const std
             }
             std::string line;
             while (std::getline(in, line)) {
-                if (!line.empty() && line.rfind(key + '\t', 0) != 0) { kept.push_back(line); }
+                if (line.rfind(key + '\t', 0) == 0) {
+                    held = true;
+                } else if (!line.empty()) {
+                    kept.push_back(line);
+                }
             }
             // A read error part-way: the rows read are not the whole registry.
             if (in.bad()) { return "cannot read " + file.string(); }
         }
-        char numbers[96];
-        std::snprintf(numbers, sizeof(numbers), "\t%.0f\t%.0f\t", rates.quiet_experts, rates.quiet_columns);
-        kept.push_back(key + numbers + today());
+        if (row != nullptr) {
+            kept.push_back(*row);
+        } else if (!held) {
+            return {};
+        }
         TemporarySibling temporary(file);
         {
             // Closed and checked before the rename: a failed write keeps the previous rate table (RX-132).
@@ -146,6 +148,25 @@ std::string save_cpu_rate_reference(const std::filesystem::path& path, const std
         temporary.publish();
     } catch (const std::exception& error) { return error.what(); }
     return {};
+}
+} // namespace
+
+std::string forget_cpu_rate_reference(const std::filesystem::path& path, const std::string& key) {
+    if (path.empty() || key.empty()) { return {}; }
+    return rewrite_cpu_rates(path, key, nullptr);
+}
+
+std::string save_cpu_rate_reference(const std::filesystem::path& path, const std::string& key, const SettledCpuRates& rates) {
+    // The quiet readings' best, never a busy reading's (DR-467): a reference stands for the quiet machine.
+    if (path.empty() || rates.readings.empty() || rates.confirmed || rates.busy_share >= 0.0 || rates.unverified ||
+        key.find_first_of("\t\n\r") != std::string::npos || !std::isfinite(rates.quiet_experts) ||
+        !std::isfinite(rates.quiet_columns) || rates.quiet_experts <= 0.0 || rates.quiet_columns <= 0.0) {
+        return {};
+    }
+    char numbers[96];
+    std::snprintf(numbers, sizeof(numbers), "\t%.0f\t%.0f\t", rates.quiet_experts, rates.quiet_columns);
+    const std::string row = key + numbers + today();
+    return rewrite_cpu_rates(path, key, &row);
 }
 
 } // namespace infernix::runtime::expert_offload

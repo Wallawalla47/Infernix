@@ -69,6 +69,7 @@ public:
         std::string note;   // how they were measured (the startup report's parenthesis)
     };
     void note_cpu_rates(std::string key, CpuRates rates);
+    void forget_cpu_rates(std::string_view key);
     [[nodiscard]] std::optional<CpuRates> cpu_rates(std::string_view key) const;
 
 private:

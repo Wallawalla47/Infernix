@@ -215,6 +215,10 @@ runtime::expert_offload::SettledCpuRates ProgramImpl::settle_cpu_rates_for(std::
     // records it reads.
     std::string pool_key = pool_identity() + "|workers " + std::to_string(cpu_workers()) + "|cpus";
     for (const auto cpu : placement_.cpus) { pool_key += " " + std::to_string(cpu); }
+    // The activations the experts take: a file that runs with 4-bit and with 16-bit ones has a rate for each (IC-D355).
+    if (const auto layers = stored_layer_parameters(); !layers.empty()) {
+        pool_key += layers.front()->moe.bank->activation == ops::offloaded_moe::ExpertActivation::kA16 ? "|act 16" : "|act 4";
+    }
     pool_key += "|narrow " + std::to_string(static_cast<int>(cpu_narrow_a16())) + "|ggml-a8 " +
                 std::to_string(cpu_ggml_a8() ? 1 : 0) + "|stride " + std::to_string(record_stride) +
                 (tier_ ? "|tier" : "|banks") + (decode_class ? "|decode" : "");
@@ -229,6 +233,7 @@ runtime::expert_offload::SettledCpuRates ProgramImpl::settle_cpu_rates_for(std::
         rates.columns = carried->columns;
         rates.readings.push_back(carried->experts);
         rates.note = "kept from an earlier Engine of this EngineHost, " + carried->note;
+        rates.kept = {.path = {}, .key = {}, .pool_key = pool_key};
     } else {
         // An earlier start's settled reading of this machine and configuration, beside the saved expert state: this
         // start's readings, taken as ever, end without the settling pause when they agree with it (settle_cpu_rates).
@@ -258,6 +263,7 @@ runtime::expert_offload::SettledCpuRates ProgramImpl::settle_cpu_rates_for(std::
             rates = settle_cpu_rates([&] { return measure_cpu_rate(record_stride, decode_class); }, {},
                                      reference ? &*reference : nullptr);
         }
+        rates.kept = {.path = reference_path, .key = reference_key, .pool_key = pool_key};
         // Only readings taken here can be contaminated: a saved reference's rates took no measurement.
         const bool measured_here = !(reference && options_.cpu_rates_saved);
         const bool shared        = measured_here && runtime::expert_offload::overlapped_engine(engines_before);
@@ -289,6 +295,7 @@ void ProgramImpl::measure_cpu_rate_settled(std::uint64_t record_stride) {
         cpu_expert_rate_ = rates.experts;
         cpu_column_rate_ = rates.columns;
     }
+    kept_cpu_rate_ = rates.kept;
     std::string decode_how;
     if (split_cpu_rate_classes()) {
         const auto decode = settle_cpu_rates_for(record_stride, true);
@@ -296,6 +303,7 @@ void ProgramImpl::measure_cpu_rate_settled(std::uint64_t record_stride) {
             cpu_decode_expert_rate_ = decode.experts;
             cpu_decode_column_rate_ = decode.columns;
         }
+        kept_cpu_rate_ = decode.kept; // the rate that the team's time is read against
         char line[256];
         std::snprintf(line, sizeof(line), "; decode and verification misses (%s): %.0f experts/s and %.0f expert columns/s",
                       c_.moe.a16_decode ? "W4A16" : "16-bit", cpu_decode_expert_rate(), cpu_decode_column_rate());

@@ -16,6 +16,7 @@
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/expert_state.h"
 #include "runtime/expert_offload/host_expert_tier.h"
+#include "runtime/expert_offload/placement.h"
 #include "runtime/expert_offload/prefix_pressure.h"
 #include "runtime/expert_offload/route_trace.h"
 #include "runtime/prefix_cache/paged_cache.h"
@@ -114,6 +115,8 @@ struct ProgramLayout {
     int pair_columns = 0;
     std::size_t pair_required = 0;
     int prompt_step() const noexcept { return std::max(chunk, pair_columns); }
+    // The longest call of one prompt: no pair reads images (Program::pair_limit).
+    int prompt_step(bool media) const noexcept { return media ? chunk : prompt_step(); }
     TensorRegion ids, positions, every_key, pages, missing, hidden, logits, readout, invalid;
     TensorRegion logprobs, top_ids, top_values, candidates, candidate_values;
     LayoutRegion kept_state; // scoring: the recurrent state after a window's first tokens
@@ -446,6 +449,9 @@ private:
     // `goes_on`: a prompt call whose prompt has another call to come.
     void settle_experts(std::span<const std::uint8_t> live = {}, bool goes_on = false);
     void save_expert_state(bool shutdown) noexcept;
+    // Forgets the CPU rate this start took when the run contradicts it (placement.h cpu_rate_doubted), once.
+    void doubt_cpu_rate() noexcept;
+    runtime::expert_offload::KeptCpuRate kept_cpu_rate_;
     void expert_diagnostic(DiagnosticLevel level, const std::string& message) const noexcept;
     void count(int lane, std::span<const TokenId> tokens);
     // A resumed lane's counts, from its ledger.

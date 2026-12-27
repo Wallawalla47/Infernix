@@ -222,6 +222,15 @@ int main() {
         const auto other_key = load_cpu_rate_reference(file, "b");
         check(loaded && loaded->experts == 21'000.0 && other_key && other_key->experts == 9'000.0,
               "a later full settle replaces its key's reference and keeps the others");
+        // IC-D354: a rate that the run contradicts goes, and the next start measures again; the others stay.
+        using infernix::runtime::expert_offload::cpu_rate_doubted;
+        using infernix::runtime::expert_offload::forget_cpu_rate_reference;
+        check(cpu_rate_doubted(0.45) && !cpu_rate_doubted(0.85) && !cpu_rate_doubted(1.0) && !cpu_rate_doubted(2.0) && !cpu_rate_doubted(0.0),
+              "which rates the run contradicts");
+        check(forget_cpu_rate_reference(file, "a").empty() && !load_cpu_rate_reference(file, "a") && load_cpu_rate_reference(file, "b"),
+              "a doubted rate is forgotten, and no other");
+        check(forget_cpu_rate_reference(file, "a").empty() && load_cpu_rate_reference(file, "b"), "forgetting it twice");
+        save_cpu_rate_reference(file, "a", settled);
         // DR-467: a busy reading above the quiet ones stands for the session, never for the reference.
         int pauses_467 = 0;
         std::size_t next_467 = 0;

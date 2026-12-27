@@ -31,6 +31,7 @@
 #include "models/qwen4/execution/forward.h"
 #include "models/qwen4/program/ngram_tree_testing.h"
 #include "models/qwen4/program/miss_costs.h"
+#include "models/qwen4/program/graph_first_use.h"
 #include "models/qwen4/program/prefix/test_taps.h"
 #include "runtime/speculative/draft_length.h"
 #include "models/qwen4/execution/parameters.h"
@@ -1485,6 +1486,9 @@ public:
 public:
     // Writes the saved state (at stop, and from maintain_expert_state). Never throws.
     void save_expert_state() noexcept;
+    // Forgets the CPU rate this start took when the run contradicts it (placement.h cpu_rate_doubted), once.
+    void doubt_cpu_rate() noexcept;
+    runtime::expert_offload::KeptCpuRate kept_cpu_rate_;
     // Between requests: saves when rounds ran since the last save and 10 minutes have passed.
     void maintain_expert_state() noexcept {
         if (options_.expert_state.empty() || !residency_) { return; }
@@ -2474,6 +2478,12 @@ private:
     // request pays a capture. Same kernels as a first-use capture. The lossless route and scoring skip it.
     void capture_graph_set();
     // A graph slot's family and shape ("verify 1x5"), for the startup capture's lines.
+    // A captured graph's family and shape: rows x columns, or rows x draft steps. Null for no slot of the Program's.
+    struct GraphSlot {
+        const char* family;
+        std::int32_t rows, columns;
+    };
+    [[nodiscard]] std::optional<GraphSlot> graph_slot(const DecodeGraph& graph) const;
     [[nodiscard]] std::string graph_label(const DecodeGraph& graph) const;
 
     // Device free bytes, and the route trace's record of a graph executable just instantiated
@@ -3971,6 +3981,7 @@ private:
         std::int64_t bytes     = 0;
         // The graphs a round may still capture at its first use (capture_graph_set; meaningful once at_startup).
         std::uint32_t first_use = 0;
+        FirstUseRounds first_use_rounds; // and the rounds they are of
     };
     GraphSet graph_set_;
 

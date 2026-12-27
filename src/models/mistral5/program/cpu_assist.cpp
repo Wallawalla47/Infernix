@@ -109,7 +109,7 @@ eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
     const auto prior = path.empty() ? std::nullopt : eo::load_cpu_rate_reference(path, key);
     if (prior && options.cpu_rates_saved) {
         return {.experts = prior->experts, .columns = prior->columns,
-                .note = "saved " + prior->when, .confirmed = prior};
+                .note = "saved " + prior->when, .confirmed = prior, .kept = {.path = path, .key = key, .pool_key = {}}};
     }
     const int engines = eo::running_engine_count().load();
     // Each Nano reading already streams over 2 GiB. In saved mode
@@ -117,8 +117,9 @@ eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
     // retains the full settling interval between probes.
     std::function<void()> pause;
     if (options.cpu_rates_saved) { pause = [] {}; }
-    const auto result = eo::settle_cpu_rates([&] { return measure(records, placement, clamp, options.a8_activations); },
-                                             pause, prior ? &*prior : nullptr);
+    auto result = eo::settle_cpu_rates([&] { return measure(records, placement, clamp, options.a8_activations); },
+                                       pause, prior ? &*prior : nullptr);
+    result.kept = {.path = path, .key = key, .pool_key = {}};
     if (!path.empty() && !eo::overlapped_engine(engines)) { unsaved = eo::save_cpu_rate_reference(path, key, result); }
     return result;
 }
@@ -207,6 +208,7 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
         .spin_iterations = kSpins, .cpus = placement.cpus, .activation = moe::ExpertActivation::kA16,
         .mxfp4 = true, .mxfp4_clamp = clamp, .shape = moe::kMistral5Shape, .records = tier_.get()});
     cpu_->set_reference_rates(cpu.experts, cpu.columns);
+    kept_cpu_rate_ = cpu.kept;
     if (prompts) {
         prompt_costs_ = std::make_unique<PinnedHostBuffer>(sizeof(moe::MissCostParams));
         const auto costs = prompt_costs(static_cast<double>(stride), link, cpu.experts, cpu.columns);
