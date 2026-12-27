@@ -19,8 +19,9 @@ infernix_add_test(infernix_direct_read_queue_test CPU SOURCES "${CMAKE_CURRENT_L
 infernix_add_test(infernix_direct_scratch_file_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_direct_scratch_file.cpp"
   LIBRARIES infernix_core)
 if(NOT WIN32)
-  # The test stands for a file system that refuses O_DIRECT: its __wrap_open takes the calls of open().
-  target_link_options(infernix_direct_scratch_file_test PRIVATE "LINKER:--wrap=open")
+  # The test stands for a file system that refuses O_DIRECT and for one that cannot reserve: its __wrap_open and
+  # __wrap_fallocate take the calls of open() and fallocate().
+  target_link_options(infernix_direct_scratch_file_test PRIVATE "LINKER:--wrap=open" "LINKER:--wrap=fallocate")
 endif()
 
 # Threads started and joined through core/scoped_threads.h (CU-07, RX-18): a refused start under the fault seam stops

@@ -23,6 +23,7 @@
 #    include <cerrno>
 #    include <cstdarg>
 #    include <fcntl.h>
+#    include <sys/stat.h>
 #    include <unistd.h>
 
 // A file system without direct I/O (the linker sends this program's calls of open() here, CoreTests.cmake): as the Linux
@@ -44,6 +45,17 @@ extern "C" int __wrap_open(const char* path, int flags, ...) {
     (void)::close(fd);
     ++g_direct_refusals;
     errno = EINVAL;
+    return -1;
+}
+
+// A file system that cannot reserve space.
+bool g_refuse_reserving  = false;
+int g_reserving_refusals = 0;
+extern "C" int __real_fallocate(int fd, int mode, off_t offset, off_t bytes);
+extern "C" int __wrap_fallocate(int fd, int mode, off_t offset, off_t bytes) {
+    if (!g_refuse_reserving) { return __real_fallocate(fd, mode, offset, bytes); }
+    ++g_reserving_refusals;
+    errno = EOPNOTSUPP;
     return -1;
 }
 #endif
@@ -290,6 +302,18 @@ int main() {
         }
         g_refuse_direct = false;
         check(g_direct_refusals == 3, "direct I/O was not refused where the test says it was");
+        // A file system that cannot reserve gives the file its size and writes nothing (glibc's posix_fallocate would write
+        // into every block of it).
+        g_refuse_reserving = true;
+        {
+            const auto unreserved = directory / "unreserved.bin";
+            DirectScratchFile file(directory, 4 * kSlab, DirectScratchFile::Options{.kept_file = unreserved});
+            struct stat status{};
+            check(::stat(unreserved.c_str(), &status) == 0 && status.st_size == static_cast<off_t>(4 * kSlab), "an unreserved file has its size");
+            check(status.st_blocks == 0, "an unreserved file has blocks before anything is written");
+        }
+        g_refuse_reserving = false;
+        check(g_reserving_refusals == 1, "reserving was not refused where the test says it was");
 #endif
     } catch (const std::exception& error) {
         ++failures;

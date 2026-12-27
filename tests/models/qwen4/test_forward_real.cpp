@@ -137,11 +137,11 @@ void print_memory(const char* stage) {
     if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
                                 sizeof(counters))) {
         std::printf("[memory] %s: private %.2f GiB, working set %.2f GiB, system available %.2f GiB\n", stage,
-                    counters.PrivateUsage / gib, counters.WorkingSetSize / gib, available_host_memory_bytes() / gib);
+                    counters.PrivateUsage / gib, counters.WorkingSetSize / gib, host_memory_snapshot().available_physical / gib);
         return;
     }
 #endif
-    std::printf("[memory] %s: system available %.2f GiB\n", stage, available_host_memory_bytes() / gib);
+    std::printf("[memory] %s: system available %.2f GiB\n", stage, host_memory_snapshot().available_physical / gib);
 }
 
 double seconds_since(std::chrono::steady_clock::time_point t) {

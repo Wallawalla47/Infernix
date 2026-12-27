@@ -240,6 +240,7 @@ void optional_thread_launch_failure_is_reported() {
 
 void stall_keeps_its_origin_across_retries() {
     using namespace std::chrono;
+    using Clock                = ProgressStall::Clock;
     const Clock::time_point t0 = Clock::time_point{} + hours(1);
     const auto at              = [&](double s) { return t0 + duration_cast<Clock::duration>(duration<double>(s)); };
     const Clock::duration warning = seconds(60);

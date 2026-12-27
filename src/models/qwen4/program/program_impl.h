@@ -1697,7 +1697,7 @@ private:
     void probe_ngram_volume() noexcept;
 
     // Whether a prompt call of `width` tokens may read its n-gram rows behind the gate (run_rows_behind): on new
-    // text, at the probed rate, its reads take at most half of what the GPU waits (kRowGateTimeoutNs), or an eighth
+    // text, at the probed rate, its reads take at most half of what the GPU waits (row_gate_timeout_ns), or an eighth
     // where the SSD tier's expert reads may share the drive. A call past the wait fails every running request, and
     // a drive that is merely slow would do that on each long prompt; such a call reads its rows before the launch
     // (the same bits). A table in RAM always fits.

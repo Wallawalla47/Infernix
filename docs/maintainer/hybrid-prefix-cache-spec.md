@@ -568,8 +568,9 @@ back instead of recomputing it.
 Storage and transfers:
 
 - One scratch file per process in DIR (`infernix-context-<pid>-<n>.bin`), created at startup with its
-  whole size reserved (`FileAllocationInfo` / `posix_fallocate`, nothing written, so startup is
-  instant and a drive without the space fails at once). It is opened unbuffered (no page cache, so it
+  whole size reserved (`FileAllocationInfo` / `fallocate`, nothing written, so startup is
+  instant and a drive without the space fails at once; where a Linux file system cannot reserve, as under WSL2's
+  `/mnt/`, the file only gets its size). It is opened unbuffered (no page cache, so it
   holds no RAM) and is removed when the process ends, a crash included (Windows deletes it on close,
   POSIX unlinks it when created). Its content does not outlive the process, except with
   `--prefix-cache-file`, which keeps the file and names its content (§5.5).

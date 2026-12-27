@@ -277,7 +277,7 @@ void ProgramImpl::check_device_error() {
     if (code == execution::kErrorRowGateTimeout) {
         throw runtime::RecoverableExecutionError(
             who() + " layer " + std::to_string(value >> 16U) + ": GPU timed out waiting for n-gram rows after " +
-            std::to_string(execution::kRowGateTimeoutNs / 1000000ULL) + " ms");
+            std::to_string(execution::row_gate_timeout_ns() / 1000000ULL) + " ms");
     }
     if (code == execution::kErrorCommitGateTimeout) {
         throw runtime::RecoverableExecutionError(who() + ": a verification round's commit was not released within " +

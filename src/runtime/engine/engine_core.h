@@ -3330,8 +3330,8 @@ private:
     // Program skips it when nothing was written since; stopping the Engine abandons it.
     void save_prefix_cache_if_due() {
         if (prefix_save_interval_.count() == 0 || Clock::now() < next_prefix_save_) { return; }
-        const auto started = Clock::now();
-        next_prefix_save_  = started + prefix_save_interval_; // also after a save that throws (IC-D310)
+        const auto started = ProgressStall::Clock::now();
+        next_prefix_save_  = Clock::now() + prefix_save_interval_; // also after a save that throws (IC-D310)
         const UnitClock::Scope clock(unit_clock_, UnitClock::Kind::Unbounded);
         const auto saved   = instance_.program->save_prefix_cache_now(CancellationView([this] {
             std::lock_guard lock(queue_mutex_);
@@ -3339,7 +3339,7 @@ private:
         }));
         next_prefix_save_ = Clock::now() + prefix_save_interval_;
         // The save is work the requests wait on, not a stall: the no-progress watch leaves it out.
-        stall_.exclude(Clock::now() - started);
+        stall_.exclude(ProgressStall::Clock::now() - started);
         if (!saved) {
             // Nothing new to save: a published file whose rename is not yet durable has its directory synced again
             // (RX-717), without waiting for the cache to change.
@@ -3353,7 +3353,7 @@ private:
             }
             return;
         }
-        const double paused = std::chrono::duration<double>(Clock::now() - started).count();
+        const double paused = std::chrono::duration<double>(ProgressStall::Clock::now() - started).count();
         if (saved->ok && !saved->message.empty()) {
             publish_diagnostic(diagnostics_, DiagnosticLevel::Info, "prefix cache: %s", saved->message.c_str());
         } else if (saved->ok) {
@@ -3467,7 +3467,7 @@ private:
                 std::lock_guard lock(queue_mutex_);
                 holding = !pending_.empty();
             }
-            const auto now = Clock::now();
+            const auto now = ProgressStall::Clock::now();
             if (executed || !holding) {
                 if (const auto lasted = stall_.end(now)) {
                     publish_diagnostic(diagnostics_, DiagnosticLevel::Info,

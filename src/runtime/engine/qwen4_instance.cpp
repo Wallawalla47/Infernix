@@ -1395,7 +1395,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         plan_ram_totals(*planned, ram.ledger.planned + ram.ledger.expert_ram);
         plan_device_memory(*planned, options, program_options, plan, dense, adapter, beside, elastic_frames, before, label);
         // A start meets the pinned block's check in the load, after the VRAM check.
-        if (std::string shortfall = artifact::pinned_shortfall(plan.materialization(), available_host_memory_bytes());
+        if (std::string shortfall = artifact::pinned_shortfall(plan.materialization(), host_memory_snapshot().available_physical);
             !shortfall.empty()) {
             plan_refuse(*planned, std::move(shortfall));
         }

@@ -111,7 +111,7 @@ bool ProgramImpl::rows_fit_gate(std::int32_t width) const noexcept {
     if (volume_.resident()) { return true; }
     const double assumed = testing::assumed_read_rate.load(std::memory_order_relaxed);
     const double rate    = assumed > 0.0 ? assumed : ngram_reads_per_second_;
-    const double limit   = static_cast<double>(execution::kRowGateTimeoutNs) * 1e-9 / (tier_ ? 8.0 : 2.0);
+    const double limit   = static_cast<double>(execution::row_gate_timeout_ns()) * 1e-9 / (tier_ ? 8.0 : 2.0);
     return NgramVolume::prompt_read_seconds(static_cast<double>(width), rate) <= limit;
 }
 
