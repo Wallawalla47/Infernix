@@ -31,6 +31,7 @@ class FakeBackend:
         self.plan_fail: set[str] = set()
         self.identities: list | None = None  # successive identify() answers, then revision
         self.discarded: list[str] = []
+        self.confirmed: list[str] = []
 
     def validate(self, job, target, for_run=False):
         pass
@@ -65,6 +66,9 @@ class FakeBackend:
         if self.identities:
             return self.identities.pop(0)
         return self.revision
+
+    def confirm_resume_cache(self, context):
+        self.confirmed.append(context.job.id)
 
     def discard_resume_cache(self, context):
         self.discarded.append(context.job.id)
@@ -219,17 +223,24 @@ class SecondInterruptTest(CoordinatorFailureBase):
 
         self.backend.on_run = on_run
         config = self.config(parallel=1, capacity=1, jobs=("first",))
-        timer = threading.Timer(0.5, _thread.interrupt_main)
+
+        def interrupt():  # while the backend call blocks, however long the run takes to get there
+            if started.wait(30):
+                _thread.interrupt_main()
+
+        interrupter = threading.Thread(target=interrupt, daemon=True)
+        before = set(threading.enumerate())
         began = time.monotonic()
         try:
             with mock.patch("infernix_eval.coordinator.get_backend", lambda name: self.backend):
-                timer.start()
+                interrupter.start()
                 with self.assertRaises(KeyboardInterrupt):
                     Coordinator(config, "all").run()
-            self.assertLess(time.monotonic() - began, 10)
+            self.assertLess(time.monotonic() - began, 25)  # not the call's 30 s
         finally:
-            timer.cancel()
             release.set()
+            for thread in set(threading.enumerate()) - before:  # the abandoned call still writes into the folder
+                thread.join(30)
         run_dir = next((self.root / "runs").iterdir())
         state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["status"], "cancelled")
@@ -323,6 +334,51 @@ class ResumeAndRecordTest(CoordinatorFailureBase):
         self.assertEqual(self.statuses(run_dir), {"first": "completed", "second": "completed"})
         events = (run_dir / "events.jsonl").read_text(encoding="utf-8")
         self.assertIn("saved result not reused", events)
+
+    def test_a_completed_result_without_its_evidence_is_run_again(self):
+        """IC-D444."""
+        run_dir = self.completed_run()
+        path = run_dir / "backends" / "first" / "job-result.json"
+        good = json.loads(path.read_text(encoding="utf-8"))
+        damages = (
+            {"metrics": {}, "counts": {"planned": 1, "completed": 0, "scored": 0, "failed": 3, "skipped": 0}},
+            {"metrics": None},
+            {"metrics": {"accuracy": None}},
+            {"primary_metric": None},
+            {"identity": []},
+            {"counts": {**good["counts"], "failed": 3}},
+            {"counts": {**good["counts"], "scored": "1"}},
+            {"counts": {**good["counts"], "planned": 5}},
+        )
+        config, _ = load_resume_config(run_dir)
+        for damage in damages:
+            with self.subTest(damage=damage):
+                path.write_text(json.dumps({**good, **damage}), encoding="utf-8")
+                self.backend.calls.clear()
+                self.run_suite(config, resume=run_dir)
+                self.assertEqual(self.backend.calls, ["first"])
+                self.assertEqual(self.summary(run_dir)["status"], "completed")
+                self.assertIn("first", (run_dir / "summary.md").read_text(encoding="utf-8"))
+        # an unknown total and an unverified identity are legitimate
+        path.write_text(json.dumps({**good, "identity": None, "counts": {**good["counts"], "planned": None}}),
+                        encoding="utf-8")
+        self.backend.calls.clear()
+        self.run_suite(config, resume=run_dir)
+        self.assertEqual(self.backend.calls, [])
+        self.assertEqual(self.summary(run_dir)["provenance"]["status"], "unverified")
+
+    def test_the_closing_check_confirms_however_the_attempt_ended(self):
+        """IC-D443."""
+        self.backend.fail = {"first"}
+        self.completed_run()
+        self.assertCountEqual(self.backend.confirmed, ["first", "second"])
+
+    def test_an_attempt_that_ends_on_another_model_is_not_confirmed(self):
+        """IC-D443."""
+        self.backend.fail = {"first"}
+        self.backend.identities = ["rev-A", "rev-B"]
+        self.completed_run(jobs=("first",))
+        self.assertEqual((self.backend.confirmed, self.backend.discarded), ([], ["first"]))
 
     def test_a_planning_failure_is_recorded_for_its_job(self):
         self.backend.plan_fail = {"first"}

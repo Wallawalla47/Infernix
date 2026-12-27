@@ -232,23 +232,31 @@ run to measure with other versions). One process works on a run directory at a t
 Jobs whose stored result is `completed` and belongs to that job are skipped; a damaged or foreign
 result file, and a failed, cancelled or unfinished job, run again. An incomplete EvalScope job reuses
 its own prediction cache only when the served model's live identity is the one that made the cache
-(an unknown or different one starts the job again with a warning, the earlier predictions kept beside as
-`predictions-other-model`, then `-2` and so on). A report left in a job directory by an earlier attempt is never reused: it
+and the check at the end of that attempt confirmed it (an unknown or different one starts the job again
+with a warning, the earlier predictions kept beside as `predictions-other-model`, then `-2` and so on).
+The identity is read again when an attempt ends, also when it failed or was cancelled; what an attempt
+predicted without passing that check (the process was killed, the server changed or had stopped) is kept
+beside as `predictions-unverified`, and the job continues from the predictions confirmed before it, if
+any. A saved result is taken as completed only if it holds a usable primary metric, no failed request
+and the planned samples; otherwise the job runs again. A report left in a job directory by an earlier attempt is never reused: it
 is moved to `reports-previous` before the attempt starts. A relative `dataset_dir` or
 `dataset_args.local_path` is resolved against the configuration file's directory when it is loaded.
 
 A job is `completed` only when EvalScope returned its report, every prediction request succeeded
-and, for a full dataset run, every planned sample was scored. Failed requests make the job `failed`
+and, for a full dataset run, every planned sample was scored (for Needle-in-a-Haystack, every planned
+context length, depth and language cell, once). Boolean `backend_args` must be `true` or `false`: a
+quoted value is refused. Failed requests make the job `failed`
 with their count in `counts.failed` and their positions in `prediction-failures.json`; that count is
 taken before the sample-retention policy prunes any record, so it does not depend on the policy.
 A cancelled run dispatches no further jobs to the backend.
 
 Each completed job records the live identity of the served model, read from the target's
 `GET /models` listing and, for `infernix-serve`, the `engine` object of its `/metrics?format=json`: the
-executable, the artifact file, the KV format, the drafter, the route and the adapters. A rebuilt server, one
+executable, the artifact file, the KV format, the drafter, the route, the adapters and the serving settings that
+change a reply (`engine.serving`, for example `--max-thinking-budget`). A rebuilt server, one
 started with another KV format and another conversion of the same model are therefore different identities; the
-same server restarted with the same options is the same one. An `infernix-serve` from before 2026-12-23 does
-not report its build, and the launcher's port does not either: their results are `unverified`, and a resume starts
+same server restarted with the same options is the same one, on whatever port. An `infernix-serve` that does
+not report its build and serving settings, and the launcher's port, cannot be verified: their results are `unverified`, and a resume starts
 an unfinished job again. A run interrupted before then has no such identity recorded, so its unfinished jobs start
 again too. `summary.json`
 and `summary.md` carry a run-level `provenance`: `verified` (one identity throughout), `mixed`
@@ -329,7 +337,8 @@ BFCL into an invented cross-benchmark score.
 
 A partial or failed job makes the run `partial` or `failed`; an incomplete BFCL run is never labeled
 as the official full BFCL score. The official `overall` is published only when every BFCL-v4 subset
-is fully scored (judged by the report's per-subset sample counts, or its total when it has none)
+is fully scored (judged by the report's per-subset sample counts and its total, which must not
+contradict each other: a subset listed twice in one view, or counted differently by two, is not coverage)
 and no prediction request failed; otherwise the job is `failed`, the primary metric is the
 selected-sample `accuracy`, and the reported value appears only as `overall_partial_unofficial`.
 
@@ -348,7 +357,8 @@ An ordinary EvalScope dataset needs only another configured job:
     subset_list: [subset_name]
 ```
 
-An evaluator that does not use EvalScope implements the backend protocol (`validate`, `plan`, `run`, `normalize` and `identify`) in
+An evaluator that does not use EvalScope implements the backend protocol (`validate`, `plan`, `run`, `normalize`, `identify`, `confirm_resume_cache`
+and `discard_resume_cache`) in
 `infernix_eval/backends/base.py`, registers one stable name in `backends/registry.py`, retains its raw
 artifacts, and returns the normalized `DatasetResult`. The coordinator and summary writer do not
 need benchmark-specific changes.

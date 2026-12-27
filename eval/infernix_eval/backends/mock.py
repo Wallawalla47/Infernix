@@ -26,6 +26,10 @@ class MockBackend:
             raise ConfigError(
                 f"mock job {job.id} has unknown backend_args: {', '.join(unknown)}"
             )
+        if not isinstance(job.backend_args.get("unknown_total", False), bool):
+            raise ConfigError(
+                f"mock job {job.id} backend_args.unknown_total must be true or false"
+            )
         items = job.backend_args.get("items", 10)
         if isinstance(items, bool) or not isinstance(items, int) or items <= 0:
             raise ConfigError(
@@ -49,8 +53,11 @@ class MockBackend:
         del job, target
         return None  # the mock has no model behind it
 
-    def discard_resume_cache(self, context: RunContext) -> None:
+    def confirm_resume_cache(self, context: RunContext) -> None:
         del context  # the mock keeps nothing to resume from
+
+    def discard_resume_cache(self, context: RunContext) -> None:
+        del context
 
     def run(self, context: RunContext, events: EventSink) -> BackendRun:
         start = time.monotonic()

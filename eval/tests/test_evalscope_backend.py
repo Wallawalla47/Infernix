@@ -61,8 +61,10 @@ class EvalScopeBackendTest(unittest.TestCase):
 
     def test_normalizes_all_needle_haystack_grid_cells(self):
         backend = EvalScopeBackend()
+        grid = {"context_lengths_num_intervals": 2, "document_depth_percent_intervals": 1}
         job = JobConfig(
-            "needle", "evalscope", "needle_haystack", "api", 1, None, 1, {}, {}
+            "needle", "evalscope", "needle_haystack", "api", 1, None, 1, {},
+            {"dataset_args": {"extra_params": grid}},
         )
         metrics = [
             {
@@ -108,6 +110,7 @@ class EvalScopeBackendTest(unittest.TestCase):
             result = backend.normalize(
                 context, BackendRun(time.monotonic(), time.monotonic(), raw)
             )
+            self.assertEqual(result.status, "completed")
             self.assertEqual(result.metrics["accuracy"], 0.75)
             self.assertEqual(result.metrics["english_accuracy"], 0.5)
             self.assertEqual(result.metrics["chinese_accuracy"], 1.0)

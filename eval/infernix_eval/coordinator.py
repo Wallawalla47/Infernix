@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import subprocess
@@ -76,7 +77,8 @@ class _RunLock:
 
 def _load_reusable(path: Path, job: JobConfig) -> tuple[DatasetResult | None, str]:
     """A saved completed result this job may take instead of running, or why not: a damaged file, a result that
-    is not completed, or one that is another job's (a copied or swapped file) is run again."""
+    is not completed or does not hold what a completed one holds, or one that is another job's (a copied or
+    swapped file) is run again."""
     try:
         result = DatasetResult.from_dict(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -86,7 +88,30 @@ def _load_reusable(path: Path, job: JobConfig) -> tuple[DatasetResult | None, st
     stored = (result.job_id, result.backend, result.dataset)
     if stored != (job.id, job.backend, job.dataset):
         return None, f"it holds the result of {stored}, not of {(job.id, job.backend, job.dataset)}"
+    problem = _completion_problem(result, job)
+    if problem:
+        return None, f"it is marked completed but {problem}"
     return result, ""
+
+
+def _completion_problem(result: DatasetResult, job: JobConfig) -> str | None:
+    """What a saved "completed" result lacks. Every backend's completed result has a score, scored samples and no
+    failed request; a planned total (unknown for some jobs) is covered, except by BFCL-v4, which is judged by
+    its subsets."""
+    counts = result.counts
+    if not result.primary_metric or not _number(result.metrics.get(result.primary_metric)):
+        return "it has no usable primary metric"
+    if counts.failed:
+        return f"it counts {counts.failed} failed request(s)"
+    if not counts.scored or not counts.completed:
+        return "it scored no samples"
+    if job.dataset != "bfcl_v4" and counts.planned is not None and counts.scored < counts.planned // job.repeats:
+        return f"it scored {counts.scored} of {counts.planned} planned samples"
+    return None
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _endpoint(target: TargetConfig) -> str:
@@ -522,27 +547,18 @@ class Coordinator:
                 )
             )
             started = time.monotonic()
-            identity = self._identity(backend, job, target)
-            context.identity = identity
-            backend_run = backend.run(context, events)
-            result = backend.normalize(context, backend_run)
-            # The model behind the alias may have been replaced while the job ran: the identity stands for the
-            # whole job only if it is the same after it.
-            after = self._identity(backend, job, target)
-            if identity != after:
-                events.emit(
-                    RunEvent(
-                        kind="retry",
-                        run_id=run_id,
-                        job_id=job.id,
-                        message=f"model identity changed during the job ({identity!r} -> {after!r}): "
-                        "its result is unverified",
-                        level="warning",
-                    )
-                )
-                identity = None
-                backend.discard_resume_cache(context)
-            result.identity = identity
+            context.identity = self._identity(backend, job, target)
+            try:
+                backend_run = backend.run(context, events)
+                result = backend.normalize(context, backend_run)
+            except Exception:
+                # A failed or cancelled attempt is checked too, or a resume could not use what it predicted.
+                try:
+                    self._close_identity(backend, job, target, context, events)
+                except Exception:  # noqa: BLE001 - the attempt's own failure is what is reported
+                    pass
+                raise
+            result.identity = self._close_identity(backend, job, target, context, events)
             if result.error:
                 result.error = events.redact_text(result.error)
             _atomic_json(job_dir / "job-result.json", result.to_dict())
@@ -642,6 +658,35 @@ class Coordinator:
             raise ConfigError(
                 "resume backend version mismatch: " + "; ".join(changed) + " (start a new run)"
             )
+
+    def _close_identity(
+        self,
+        backend: Any,
+        job: JobConfig,
+        target: ResolvedTarget | None,
+        context: RunContext,
+        events: EventSink,
+    ) -> str | None:
+        """The attempt's verified identity, or None. The model behind the alias may have been replaced while the
+        job ran: the identity stands for the attempt only if it is the same after it."""
+        before = context.identity
+        after = self._identity(backend, job, target)
+        if before != after:
+            events.emit(
+                RunEvent(
+                    kind="retry",
+                    run_id=context.run_id,
+                    job_id=job.id,
+                    message=f"model identity changed during the job ({before!r} -> {after!r}): "
+                    "its result is unverified",
+                    level="warning",
+                )
+            )
+            backend.discard_resume_cache(context)
+            return None
+        if before is not None:
+            backend.confirm_resume_cache(context)
+        return before
 
     @staticmethod
     def _identity(
