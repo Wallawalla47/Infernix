@@ -62,6 +62,7 @@ class ResponsesStreamAdapter:
 
     def __init__(self) -> None:
         self._created_id: str | None = None
+        self._done_items: set[tuple[int, str]] = set()  # (output_index, item id) after output_item.done
 
     def consume(self, event: SseEvent) -> list[ProtocolEvent]:
         try:
@@ -88,6 +89,15 @@ class ResponsesStreamAdapter:
                 raise ServeProtocolError("Responses terminal event does not belong to the accepted response")
             if response.get("status") != self._TERMINAL_STATUS[event_type]:
                 raise ServeProtocolError(f"{event_type} carries status {response.get('status')!r}")
+        # One stream is one response: another id would attach another response's events to this sample.
+        if event_type != "response.created" and self._created_id and response_id and response_id != self._created_id:
+            raise ServeProtocolError(f"Responses {event_type} belongs to another response")
+        if event_type == "response.output_item.done":
+            item = payload.get("item")
+            item_id = item.get("id") if isinstance(item, dict) else None
+            output_index = payload.get("output_index")
+            if isinstance(item_id, str) and item_id and isinstance(output_index, int):
+                self._done_items.add((output_index, item_id))
         if event_type == "response.created":
             if response_id is None or self._created_id is not None:
                 raise ServeProtocolError("Responses response.created has no id, or repeats")
@@ -108,6 +118,10 @@ class ResponsesStreamAdapter:
                 raise ServeProtocolError("Responses output event before response.created")
             delta = payload.get("delta")
             if isinstance(delta, str) and delta:
+                output_index, item_id = payload.get("output_index"), payload.get("item_id")
+                if (isinstance(output_index, int) and isinstance(item_id, str)
+                        and (output_index, item_id) in self._done_items):
+                    raise ServeProtocolError(f"Responses {event_type} after its item was done")
                 return [
                     ProtocolEvent(
                         "model_output",

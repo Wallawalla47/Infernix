@@ -12,10 +12,10 @@ from tools.bench.ttft.diagnostics import REQUEST_LOG_SCHEMA_VERSION
 from tools.bench.ttft.execution import CaseContext, RequestHandle
 from tools.bench.ttft.render import render_csv, render_markdown, render_request_analysis_csv
 from tools.bench.ttft.report import CampaignData, PlannedRun, load_campaign, summarize_campaign
-from tools.infernix_serve.client import ProtocolEvent, ProtocolRequest, ServeExchangeResult
+from tools.infernix_serve.client import PreparedServeExchange, ProtocolEvent, ProtocolRequest, ServeExchangeResult
 from tools.infernix_serve.openai_chat import ChatStreamAdapter
 from tools.streaming_http.client import HttpExchangeResult, HttpResponseHead
-from tools.streaming_http.sse import SseDecoder
+from tools.streaming_http.sse import SseDecoder, SseEvent
 
 
 class PreparedResponse:
@@ -138,6 +138,66 @@ def test_fragmented_utf8_and_multiple_frames_keep_completion_timestamp():
     result = record([*events, ProtocolEvent("terminal", "done", 15_000_000)])
     assert result["ttft_ns"] == 7_000_000
     assert result["output_gap_ns"] == [0]
+
+
+def test_an_empty_tool_delta_adds_no_output_time_or_bytes():
+    # IC-D447: a completion-only step carries empty arguments.
+    def record_of(*steps):
+        adapter = ChatStreamAdapter()
+        events = []
+        for at, choice, usage in steps:
+            payload = {"id": "c", "choices": [] if choice is None else [{"index": 0, **choice}]}
+            if usage:
+                payload["usage"] = usage
+            events += adapter.consume(SseEvent("message", json.dumps(payload), at))
+        events += adapter.consume(SseEvent("message", "[DONE]", 15_000_000))
+        return record(events)
+
+    def tool(**function):
+        return {"delta": {"tool_calls": [{"index": 0, "function": function}]}}
+
+    finish = (11_000_000, {"delta": {}, "finish_reason": "tool_calls"}, None)
+    usage = (12_000_000, None, {"prompt_tokens": 3, "completion_tokens": 2})
+    result = record_of((5_000_000, tool(name="f", arguments=""), None), (6_000_000, tool(arguments="{}"), None),
+                       (9_000_000, tool(arguments=""), None), finish, usage)
+    assert result["outcome"] == "success"
+    assert (result["ttft_ns"], result["output_event_count"], result["output_bytes"]) == (4_000_000, 2, 3)
+    assert (result["output_gap_ns"], result["last_output_ns"]) == ([1_000_000], 6_000_000)
+    assert result["terminal_tail_ns"] == 9_000_000
+    assert result["usage"] == {"input_tokens": 3, "output_tokens": 2}
+    nothing = record_of((5_000_000, tool(arguments=""), None), finish)
+    assert (nothing["outcome"], nothing["ttft_ns"], nothing["output_bytes"]) == ("failed_before_first", None, 0)
+
+
+def test_a_replayed_anthropic_block_fails_the_sample_and_is_not_counted_twice():
+    # IC-D449: the first output's time survives the later protocol failure.
+    def frame(kind, **fields):
+        return f"event: {kind}\ndata: {json.dumps({'type': kind, **fields})}\n\n"
+
+    block = (frame("content_block_start", index=0, content_block={"type": "text", "text": ""})
+             + frame("content_block_delta", index=0, delta={"type": "text_delta", "text": "hello"})
+             + frame("content_block_stop", index=0))
+    wire = (frame("message_start", message={"id": "m"}) + block + block
+            + frame("message_delta", delta={"stop_reason": "end_turn"}) + frame("message_stop"))
+
+    class Wire:
+        cancel_ns = None
+
+        def execute(self, *, on_sent, on_body_sent, on_headers, on_chunk):
+            on_sent(1_000_000)
+            on_body_sent(2_000_000)
+            head = HttpResponseHead(200, "OK", {"content-type": "text/event-stream"}, 2_500_000)
+            on_headers(head)
+            on_chunk(wire.encode(), 5_000_000)
+            return HttpExchangeResult(sent_ns=1_000_000, body_sent_ns=2_000_000, ended_ns=20_000_000, status=200,
+                                      headers=head.headers)
+
+    request = ProtocolRequest("anthropic_messages", "/v1/messages", {})
+    handle = RequestHandle("subject", 0, PreparedServeExchange(request, b"{}", Wire()), None)
+    handle.start()
+    handle.wait_done(2)
+    result = handle.as_record()
+    assert (result["outcome"], result["ttft_ns"], result["output_bytes"]) == ("protocol_error", 4_000_000, 5)
 
 
 def campaign(tmp_path: Path, records, *, notes=None, constructed=True):

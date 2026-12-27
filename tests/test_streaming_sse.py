@@ -402,3 +402,132 @@ def test_responses_summary_and_custom_tool_deltas_are_model_output() -> None:
         events = _sse(adapter, ("message", {"type": name, "delta": "x"}))
         assert [(e.kind, e.output) for e in events] == [("model_output", "x")]
         assert _sse(adapter, ("message", {"type": name, "delta": ""}))[0].kind == "metadata"
+
+
+def _data(payload: dict) -> str:
+    return "data: " + json.dumps(payload) + "\n\n"
+
+
+def _chunk(delta: dict, *, index: int = 0, finish: str | None = None, **top: object) -> str:
+    choice = {"index": index, "delta": delta, "finish_reason": finish}
+    return _data({"id": "chatcmpl_a", "choices": [choice], **top})
+
+
+def test_a_chat_tool_delta_counts_its_name_and_arguments_only() -> None:
+    # IC-D447: ids, indices and types are framing.
+    def call(index: int, name: str | None = None, arguments: str | None = None) -> dict:
+        function = {key: value for key, value in (("name", name), ("arguments", arguments)) if value is not None}
+        entry: dict = {"index": index, "function": function}
+        if name is not None:
+            entry.update(id=f"call_{index}", type="function")
+        return entry
+
+    def outputs(*calls: dict) -> list[tuple[str, str]]:
+        wire = _chunk({"tool_calls": list(calls)})
+        return [(e.kind, e.output) for e in run_stream(wire).events]
+
+    assert outputs(call(0, "lookup", "")) == [("model_output", "lookup")]
+    assert outputs(call(0, "lookup", '{"a":1}')) == [("model_output", 'lookup{"a":1}')]
+    assert outputs(call(0, arguments='{"a"')) == [("model_output", '{"a"')]
+    assert outputs(call(0, "one", ""), call(1, "two", "{}")) == [("model_output", "onetwo{}")]
+    assert outputs({"index": 0, "type": "custom", "custom": {"name": "shell", "input": "ls"}}) == [
+        ("model_output", "shellls")]
+    for empty in (call(0, arguments=""), {"index": 0}, {"index": 0, "id": "call_0", "type": "function"},
+                  {"index": 0, "function": {}}):
+        assert outputs(empty) == [("metadata", "")], empty
+
+
+def test_chat_output_after_a_choice_finished_or_from_another_completion_is_refused() -> None:
+    # IC-D448
+    from tools.infernix_serve.client import PreparedServeExchange
+
+    done = "data: [DONE]\n\n"
+    request = ProtocolRequest("openai_chat", "/v1/chat/completions", {})
+    call = {"tool_calls": [{"index": 0, "function": {"arguments": "{}"}}]}
+    for late, message in (
+        (_chunk({"content": "late"}), "after the choice finished"),
+        (_chunk({"reasoning": "late"}), "after the choice finished"),
+        (_chunk(call), "after the choice finished"),
+        (_data({"id": "chatcmpl_b", "choices": [{"index": 0, "delta": {"content": "late"}}]}), "another completion"),
+        (_data({"id": "chatcmpl_b", "choices": []}), "another completion"),
+    ):
+        observed: list = []
+        wire = _chunk({"content": "a"}) + _chunk({}, finish="stop") + late + done
+        result = PreparedServeExchange(request, b"{}", FakeExchange([wire.encode()])).execute(on_event=observed.append)
+        assert result.protocol_error is not None and message in result.protocol_error, (late, result.protocol_error)
+        assert [e.output for e in observed if e.kind == "model_output"] == ["a"]
+
+    # What real servers send stays accepted: final content in the finish chunk, another choice still writing, a
+    # repeated empty finish, a usage trailer with or without choices, and a missing, null or empty id.
+    wire = (
+        _data({"id": "", "choices": []})
+        + _chunk({"role": "assistant"})
+        + _data({"id": None, "choices": [{"index": 1, "delta": {"content": "b"}}]})
+        + _data({"choices": [{"index": 0, "delta": {"content": "c"}, "finish_reason": ""}]})
+        + _chunk({"content": "d"}, finish="stop")
+        + _chunk({"content": "e"}, index=1, finish="length")
+        + _chunk({}, finish="stop")
+        + _chunk({"content": ""})
+        + _data({"id": "chatcmpl_a", "choices": [], "usage": {"completion_tokens": 4}})
+        + done
+    )
+    result = run_stream(wire)
+    assert result.protocol_error is None, result.protocol_error
+    assert [e.output for e in result.events if e.kind == "model_output"] == ["b", "c", "d", "e"]
+    early = run_stream(_data({"error": {"message": "x"}}) + done)
+    assert early.protocol_error is None and [e.kind for e in early.events] == ["error", "terminal"]
+
+
+def test_anthropic_adds_no_output_after_the_stop_reason_and_reopens_no_block() -> None:
+    # IC-D449
+    from tools.infernix_serve.anthropic import AnthropicStreamAdapter
+
+    def event(type_: str, **fields: object) -> tuple[str, dict]:
+        return "message", {"type": type_, **fields}
+
+    def start(index: int = 0) -> tuple[str, dict]:
+        return event("content_block_start", index=index, content_block={"type": "text", "text": ""})
+
+    def text(index: int = 0, value: str = "x") -> tuple[str, dict]:
+        return event("content_block_delta", index=index, delta={"type": "text_delta", "text": value})
+
+    def stop(index: int = 0) -> tuple[str, dict]:
+        return event("content_block_stop", index=index)
+
+    begin = event("message_start", message={"id": "m"})
+    reason = event("message_delta", delta={"stop_reason": "end_turn"})
+    end = event("message_stop")
+    for bad, message in (
+        ((begin, start(), text(), stop(), reason, start(1)), "after the stop reason"),
+        ((begin, start(), text(), reason, text()), "output after the stop reason"),
+        ((begin, start(), text(), stop(), start()), "no fresh index"),
+    ):
+        with pytest.raises(ServeProtocolError, match=message):
+            _sse(AnthropicStreamAdapter(), *bad)
+    usage = event("message_delta", delta={}, usage={"output_tokens": 2})
+    signature = event("content_block_delta", index=1, delta={"type": "signature_delta", "signature": "s"})
+    events = _sse(AnthropicStreamAdapter(), begin, event("ping"), start(), text(), stop(), usage, start(1),
+                  text(1, "y"), reason, signature, stop(1), usage, event("ping"), end)
+    assert [e.output for e in events if e.kind == "model_output"] == ["x", "y"]
+    assert events[-1].kind == "terminal"
+    assert [e.kind for e in _sse(AnthropicStreamAdapter(), begin, reason, event("error", error={}))][-1] == "error"
+
+
+def test_responses_events_of_another_response_or_a_done_item_are_refused() -> None:
+    # IC-D448's siblings in the Responses client.
+    from tools.infernix_serve.openai_responses import ResponsesStreamAdapter
+
+    def event(type_: str, **fields: object) -> tuple[str, dict]:
+        return "message", {"type": type_, **fields}
+
+    created = event("response.created", response={"id": "r1"})
+    delta = event("response.output_text.delta", output_index=0, item_id="a", delta="x")
+    done = event("response.output_item.done", output_index=0, item={"id": "a"})
+    with pytest.raises(ServeProtocolError, match="another response"):
+        _sse(ResponsesStreamAdapter(), created, event("response.in_progress", response={"id": "r2"}))
+    with pytest.raises(ServeProtocolError, match="after its item was done"):
+        _sse(ResponsesStreamAdapter(), created, delta, done, delta)
+    events = _sse(ResponsesStreamAdapter(), created, event("response.in_progress", response={"id": "r1"}), delta,
+                  done, event("response.output_text.delta", output_index=1, item_id="b", delta="y"),
+                  event("response.output_text.delta", delta="z"))
+    assert [e.output for e in events if e.kind == "model_output"] == ["x", "y", "z"]
