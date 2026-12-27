@@ -45,7 +45,7 @@ std::vector<std::uint32_t> tree_call_rows(const ProgramSpec& spec) {
     const std::uint32_t most = std::min(CallWords::kLaneWords, std::min(spec.lanes * spec.lane_columns, kMaxVerifyColumns) / kRowColumns);
     for (std::uint32_t n = 2; n <= most; n *= 2) {
         rows.push_back(n);
-        // With BF16 activations a call of 48 columns takes 13 % less than one of 64, and one of 96 22 % less than one of 128. With 4-bit terms rounds hardly ever
+        // With BF16 activations a call of 48 columns takes 13 % less than one of 64, and one of 96 23 % less than one of 128. With 4-bit terms rounds hardly ever
         // took either.
         if (spec.bf16_replies && n >= 8 && n + n / 2 <= most) { rows.push_back(n + n / 2); }
     }

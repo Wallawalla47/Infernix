@@ -6,6 +6,11 @@
 // 128-value chunks (whole 128-byte lines: half lines at two times cost a third more, RTX 5090, 26 December 2026) at a time, and widens each once, whatever
 // the columns. Lane (g, j) holds codes 32j .. 32j + 31 of row g of a chunk: 16 bytes, one load, eight k16 steps.
 //
+// From 32 columns on the board's power is the limit: at 575 W the SMs' clock falls until the products take the time (2.26 GHz of 2.9 at 48 columns with the
+// first form of this tile, 27 December 2026). So what counts is the work beside the products. A pair of chunks is one FP16 sum, which stays in registers
+// (64 products a sum took four times the conversions and additions), and a warp takes as many rows as its registers hold, so that a load of activations serves
+// more products: together 5 % of a layer at 32 to 64 columns' time, on the same tensor core instructions.
+//
 // The activations of a chunk are one contiguous run (nvfp4_f16_place), so a stage of shared memory is one bulk copy, which the block's first thread issues
 // when every warp has left the stage. No warp waits for another one's arithmetic, and none is spent on copying.
 //
@@ -16,7 +21,7 @@
 // projection's blocks, which take the SMs as the first of these blocks leave them, start on the chunks that are there: the first and the last block end up to
 // 20 us apart. They launch as programmatic dependents, so only once every block they may wait for is running and has cleared its word; those wait for nothing.
 //
-// A block has about 32 KiB of codes on their way at a time (16 warps with a pair of 16 rows each). With 48 to 96 KiB a layer of one column takes 4 to 6 % longer:
+// A block has about 32 KiB of codes on their way at a time (a pair of chunks of 256 rows). With 48 to 96 KiB a layer of one column takes 4 to 6 % longer:
 // the first loads of 160 blocks then stand in the queue before what the kernel ahead of them still reads. Fetching further ahead into L2 cost 6 to 23 %.
 
 #include "core/pdl.cuh"
@@ -31,6 +36,7 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace infernix::ops::detail {
 
@@ -70,7 +76,7 @@ struct Nvfp4F16Operands {
     const __half* x; // nvfp4_f16_place among `stride` columns, from the launch's first column on
     const std::uint8_t *codes, *scales;
     int rows, k, tokens, stride; // rows: of the output; tokens: this launch's
-    float alpha;                 // the weights' multiplier times 2^6 over the columns' unit
+    float alpha;                 // the weights' multiplier times 2^8 over the columns' unit
     bool streamed;
     // Slices apart: [slices][tokens][rows] sums, and arrivals by row block, zero before and after every launch.
     float* parts;
@@ -116,11 +122,11 @@ struct Nvfp4F16Linear {
 };
 
 enum class Nvfp4F16Slices { Beside, Apart };
-// TB: blocks of 16 columns. R: blocks of 8 weight rows a warp. Units: warps a slice. Stages: chunks of activations in shared memory. Pairs: pairs of chunks of
-// codes in registers; 1: the loop is one chunk long, for the wide tiles, whose code would not fit the instruction cache unrolled.
-template <int TB_, int R_, int Slices_, Nvfp4F16Slices Join_, int Units_, int Stages_, int Pairs_>
+// TB: blocks of 16 columns. R: blocks of 8 weight rows a warp; of the paired projection half of them are gate's, half up's. Units: warps a slice. Stages: chunks
+// of activations in shared memory.
+template <int TB_, int R_, int Slices_, Nvfp4F16Slices Join_, int Units_, int Stages_>
 struct Nvfp4F16Shape {
-    static constexpr int TB = TB_, R = R_, Slices = Slices_, Units = Units_, Stages = Stages_, Pairs = Pairs_;
+    static constexpr int TB = TB_, R = R_, Slices = Slices_, Units = Units_, Stages = Stages_;
     static constexpr Nvfp4F16Slices kJoin = Slices == 1 ? Nvfp4F16Slices::Beside : Join_;
     static constexpr int kInner = kJoin == Nvfp4F16Slices::Beside ? Slices : 1; // slices side by side
     static constexpr int kTokens = 16 * TB, kWarps = kInner * Units, kThreads = 32 * kWarps;
@@ -133,13 +139,13 @@ struct Nvfp4F16Shape {
 
 template <class S, class Finish>
 __global__ void __launch_bounds__(S::kThreads, 1) nvfp4_f16_tile_kernel(Nvfp4F16Operands p, Finish finish) {
-    constexpr int TB = S::TB, R = S::R, L = 4, kStages = S::Stages;
+    constexpr int TB = S::TB, R = S::R, kStages = S::Stages;
     extern __shared__ __align__(128) unsigned char shared[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, unit = warp / S::kInner, inner = warp % S::kInner;
     const int g = lane >> 2, j = lane & 3;
     const int slice = S::kJoin == Nvfp4F16Slices::Apart ? static_cast<int>(blockIdx.z) : inner;
     constexpr int kRowBlocks = Finish::kPaired ? R / 2 : R; // of the output
-    static_assert(!Finish::kPaired || R == 2);
+    static_assert(!Finish::kPaired || R % 2 == 0);
     // The first blocks to start are the first to end: those of the gate and up projection take the first chunks of the down projection's three slices in turn.
     const int block = Finish::kPaired ? static_cast<int>(blockIdx.x % 3 * (gridDim.x / 3) + blockIdx.x / 3) : static_cast<int>(blockIdx.x);
     const int row0  = (block * S::Units + unit) * 8 * kRowBlocks, token0 = static_cast<int>(blockIdx.y) * S::kTokens;
@@ -151,35 +157,37 @@ __global__ void __launch_bounds__(S::kThreads, 1) nvfp4_f16_tile_kernel(Nvfp4F16
     // The product's words are cleared before the weights are loaded, for which the fence would wait. Nothing still reads them: a block of the down projection
     // that did lets this kernel start only after its last look.
     if constexpr (Finish::kPaired && S::kEarly) {
-        static_assert(S::Units * 8 == kNvfp4F16Chunk);
+        static_assert(S::Units * 8 * kRowBlocks == kNvfp4F16Chunk);
         if (tid == 0) {
             *const_cast<volatile unsigned*>(p.ready + block) = 0U;
             __threadfence();
         }
     }
-    // The weights, which no kernel writes, are on their way before the wait for the activations. The second row block lies at a constant distance: rows
-    // r + 8 are in the same 32 of a scale tile (a warp's 16 are aligned), the `up` half whole scale tiles on. A chunk is two of the scales' tiles of 512 bytes.
-    const std::uint64_t policy = l2_weight_policy(p.streamed);
+    // The weights, which no kernel writes, are on their way before the wait for the activations. The row blocks lie at constant distances: a warp's rows are in the
+    // same 32 of a scale tile, the `up` half whole scale tiles on. A chunk is two of the scales' tiles of 512 bytes.
+    const std::uint64_t policy    = l2_weight_policy(p.streamed);
     const std::uint8_t* codes_at  = p.codes + static_cast<std::int64_t>(first) * (p.k / 2) + chunk0 * (kNvfp4F16Chunk / 2) + j * 16;
     const std::uint8_t* scales_at = p.scales + nvfp4_scale_byte_offset(first, chunk0 * 8 + 2 * j, p.k);
-    const std::int64_t next = static_cast<std::int64_t>(Finish::kPaired ? p.rows : 8) * (p.k / 2), scale_next = Finish::kPaired ? static_cast<std::int64_t>(p.rows / 128) * (p.k / 64) * 512 : 128;
-    uint4 codes[S::Pairs][2][R];
-    unsigned scales[S::Pairs][2][R];
-    const auto fetch = [&](int into) {
+    const std::int64_t up = static_cast<std::int64_t>(p.rows) * (p.k / 2), scale_up = static_cast<std::int64_t>(p.rows / 128) * (p.k / 64) * 512;
+    static_assert(kRowBlocks <= 4);
+    uint4 codes[2][R];
+    unsigned scales[2][R];
+    const auto fetch = [&] {
 #pragma unroll
-        for (int r = 0; r < R; ++r)
+        for (int r = 0; r < R; ++r) {
+            const std::uint8_t* const from = codes_at + r % kRowBlocks * static_cast<std::int64_t>(8 * (p.k / 2)) + (r / kRowBlocks != 0 ? up : 0);
 #pragma unroll
-            for (int f = 0; f < 2; ++f) codes[into][f][r] = nvfp4_f16_load_codes(codes_at + r * next + f * (kNvfp4F16Chunk / 2), policy);
+            for (int f = 0; f < 2; ++f) codes[f][r] = nvfp4_f16_load_codes(from + f * (kNvfp4F16Chunk / 2), policy);
+        }
 #pragma unroll
-        for (int r = 0; r < R; ++r)
+        for (int r = 0; r < R; ++r) {
+            const std::uint8_t* const from = scales_at + r % kRowBlocks * 128 + (r / kRowBlocks != 0 ? scale_up : 0);
 #pragma unroll
-            for (int f = 0; f < 2; ++f) scales[into][f][r] = *reinterpret_cast<const unsigned short*>(scales_at + r * scale_next + f * 1024);
+            for (int f = 0; f < 2; ++f) scales[f][r] = *reinterpret_cast<const unsigned short*>(from + f * 1024);
+        }
         codes_at += kNvfp4F16Chunk, scales_at += 2048;
     };
-#pragma unroll
-    for (int d = 0; d < S::Pairs; ++d) {
-        if (2 * d < chunks) { fetch(d); }
-    }
+    fetch();
     auto* const full  = reinterpret_cast<std::uint64_t*>(shared + S::kRingBytes);
     auto* const empty = full + kStages;
     const unsigned run = min(S::kTokens, (p.tokens - token0 + 15) / 16 * 16) * kNvfp4F16ChunkBytes;
@@ -232,7 +240,10 @@ __global__ void __launch_bounds__(S::kThreads, 1) nvfp4_f16_tile_kernel(Nvfp4F16
 
     float sum[TB][R][4] = {};
     const unsigned at = smem_addr(shared) + inner * S::kSliceBytes + ((lane & 7) + ((lane >> 3) & 1) * 8) * kNvfp4F16ChunkBytes, swizzle = (lane & 7) << 4, half = (lane >> 4) << 4;
-    const auto multiply = [&](int c, const uint4 (&word4)[R], const unsigned (&raw)[R]) {
+    unsigned kept[TB][R][2]; // the FP16 sums of a pair of chunks
+    // Chunk c, the first or the second of its pair.
+    const auto multiply = [&](auto second_, int c, const uint4 (&word4)[R], const unsigned (&raw)[R]) {
+        constexpr bool kSecond = decltype(second_)::value;
         const int s = c % kStages;
         if (warp == 0 && c != 0 && c + kStages - 1 < chunks) { // the stage of the chunk before, once every warp has left it
             await(c + kStages - 1);
@@ -248,81 +259,61 @@ __global__ void __launch_bounds__(S::kThreads, 1) nvfp4_f16_tile_kernel(Nvfp4F16
         for (int r = 0; r < R; ++r) {
             unsigned both;
             asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(both) : "h"(static_cast<unsigned short>(raw[r])));
-            both         = nvfp4_f16_mul(both, 0x24002400U); // 2^-6
+            both         = nvfp4_f16_mul(both, 0x1C001C00U); // 2^-8
             factor[r][0] = __byte_perm(both, 0U, 0x1010U), factor[r][1] = __byte_perm(both, 0U, 0x3232U);
         }
 #pragma unroll
-        for (int part = 0; part < 8 / L; ++part) {
-            unsigned b[L][R][2];
+        for (int q = 0; q < 8; ++q) {
+            unsigned b[R][2];
 #pragma unroll
-            for (int l = 0; l < L; ++l) {
-                const int q = part * L + l;
-#pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    const uint4& w      = word4[r];
-                    const unsigned word = q / 2 == 0 ? w.x : q / 2 == 1 ? w.y : q / 2 == 2 ? w.z : w.w;
-                    unsigned low, high;
-                    if (q % 2 == 0) { nvfp4_f16_widen<0>(word, low, high); } else { nvfp4_f16_widen<1>(word, low, high); }
-                    b[l][r][0] = nvfp4_f16_mul(low, factor[r][q / 4]), b[l][r][1] = nvfp4_f16_mul(high, factor[r][q / 4]);
-                }
+            for (int r = 0; r < R; ++r) {
+                const uint4& w      = word4[r];
+                const unsigned word = q / 2 == 0 ? w.x : q / 2 == 1 ? w.y : q / 2 == 2 ? w.z : w.w;
+                unsigned low, high;
+                if (q % 2 == 0) { nvfp4_f16_widen<0>(word, low, high); } else { nvfp4_f16_widen<1>(word, low, high); }
+                b[r][0] = nvfp4_f16_mul(low, factor[r][q / 4]), b[r][1] = nvfp4_f16_mul(high, factor[r][q / 4]);
             }
 #pragma unroll
             for (int t = 0; t < TB; ++t) {
-                unsigned y[R][2];
+                unsigned a0, a1, a2, a3;
+                // half and q * 32 name the 16-byte part 2q + h of 16; its low three bits are swizzled by the column.
+                ldmatrix_x4(a0, a1, a2, a3, base + t * 16 * kNvfp4F16ChunkBytes + (((q & 3) * 32 + half) ^ swizzle) + (q >> 2) * 128);
 #pragma unroll
-                for (int l = 0; l < L; ++l) {
-                    const int q = part * L + l;
-                    unsigned a0, a1, a2, a3;
-                    // half and q * 32 name the 16-byte part 2q + h of 16; its low three bits are swizzled by the column.
-                    ldmatrix_x4(a0, a1, a2, a3, base + t * 16 * kNvfp4F16ChunkBytes + (((q & 3) * 32 + half) ^ swizzle) + (q >> 2) * 128);
-#pragma unroll
-                    for (int r = 0; r < R; ++r) {
-                        if (l == 0) {
-                            mma_f16_f16acc_zero(y[r][0], y[r][1], a0, a1, a2, a3, b[l][r][0], b[l][r][1]);
-                        } else {
-                            mma_f16_f16acc(y[r][0], y[r][1], a0, a1, a2, a3, b[l][r][0], b[l][r][1]);
-                        }
+                for (int r = 0; r < R; ++r) {
+                    if (q == 0 && !kSecond) {
+                        mma_f16_f16acc_zero(kept[t][r][0], kept[t][r][1], a0, a1, a2, a3, b[r][0], b[r][1]);
+                    } else {
+                        mma_f16_f16acc(kept[t][r][0], kept[t][r][1], a0, a1, a2, a3, b[r][0], b[r][1]);
                     }
                 }
+            }
+        }
+        if constexpr (kSecond) {
+#pragma unroll
+            for (int t = 0; t < TB; ++t)
 #pragma unroll
                 for (int r = 0; r < R; ++r)
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
-                        const __half2 v = *reinterpret_cast<const __half2*>(&y[r][e]);
+                        const __half2 v = *reinterpret_cast<const __half2*>(&kept[t][r][e]);
                         sum[t][r][2 * e] += __low2float(v), sum[t][r][2 * e + 1] += __high2float(v);
                     }
-            }
         }
         fence_reads_before_async_refill();
         __syncwarp(); // every lane's reads of the stage are done
         if (lane == 0) { cta_mbarrier_arrive(empty + s); }
     };
-    if constexpr (S::Pairs == 1) {
-        uint4 word4[R], later[R];
-        unsigned raw[R], later_raw[R];
 #pragma unroll 1
-        for (int c = 0; c < chunks; ++c) {
-            if ((c & 1) == 0) { // the pair that was on its way; the next one leaves
+    for (int c = 0; c < chunks; c += 2) { // an even number of chunks a slice (nvfp4_f16.cu)
+        uint4 word4[2][R];
+        unsigned raw[2][R];
 #pragma unroll
-                for (int r = 0; r < R; ++r) word4[r] = codes[0][0][r], raw[r] = scales[0][0][r], later[r] = codes[0][1][r], later_raw[r] = scales[0][1][r];
-                if (c + 2 < chunks) { fetch(0); }
-            } else {
+        for (int f = 0; f < 2; ++f)
 #pragma unroll
-                for (int r = 0; r < R; ++r) word4[r] = later[r], raw[r] = later_raw[r];
-            }
-            multiply(c, word4, raw);
-        }
-    } else {
-#pragma unroll 1
-        for (int c0 = 0; c0 < chunks; c0 += 2 * S::Pairs) {
-#pragma unroll
-            for (int d = 0; d < 2 * S::Pairs; ++d) {
-                const int c = c0 + d;
-                if (c >= chunks) { break; }
-                multiply(c, codes[d / 2][d % 2], scales[d / 2][d % 2]);
-                if (d % 2 == 1 && c - 1 + 2 * S::Pairs < chunks) { fetch(d / 2); }
-            }
-        }
+            for (int r = 0; r < R; ++r) word4[f][r] = codes[f][r], raw[f][r] = scales[f][r];
+        if (c + 2 < chunks) { fetch(); } // the next pair leaves
+        multiply(std::false_type{}, c, word4[0], raw[0]);
+        multiply(std::true_type{}, c + 1, word4[1], raw[1]);
     }
     if constexpr (!Finish::kPaired) {
         // After `ready` too: the kernel before has written every chunk by now, and what follows this one may rely on its end. A second wait costs nothing.
@@ -395,14 +386,17 @@ __global__ void __launch_bounds__(S::kThreads, 1) nvfp4_f16_tile_kernel(Nvfp4F16
     }
     if (!real) { return; }
     if constexpr (Finish::kPaired) {
-        float gates[TB * 4], ups[TB * 4];
 #pragma unroll
-        for (int i = 0; i < TB * 4; ++i) gates[i] = sum[i / 4][0][i % 4] * p.alpha, ups[i] = sum[i / 4][1][i % 4] * p.alpha;
-        Finish::products(gates, ups);
+        for (int v = 0; v < kRowBlocks; ++v) {
+            float gates[TB * 4], ups[TB * 4];
 #pragma unroll
-        for (int i = 0; i < TB * 2; ++i) {
-            const int token = token0 + i / 2 * 16 + g + 8 * (i % 2);
-            if (token < p.tokens) { finish.store(row0 + 2 * j, token, ups[2 * i], ups[2 * i + 1]); }
+            for (int i = 0; i < TB * 4; ++i) gates[i] = sum[i / 4][v][i % 4] * p.alpha, ups[i] = sum[i / 4][kRowBlocks + v][i % 4] * p.alpha;
+            Finish::products(gates, ups);
+#pragma unroll
+            for (int i = 0; i < TB * 2; ++i) {
+                const int token = token0 + i / 2 * 16 + g + 8 * (i % 2);
+                if (token < p.tokens) { finish.store(row0 + 8 * v + 2 * j, token, ups[2 * i], ups[2 * i + 1]); }
+            }
         }
         if constexpr (S::kEarly) {
             __threadfence();

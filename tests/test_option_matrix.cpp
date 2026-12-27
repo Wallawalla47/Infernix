@@ -236,6 +236,8 @@ std::string outcome(const Kind& kind, std::vector<std::string> arguments) {
             four_bit("--reproducible --fast-path reply-mlp-a4-residual", {.fast_paths = false, .fast_path_candidates = {FastPath::ReplyMlpA4Residual}}, "");
             four_bit("--a8-activations --fast-path reply-mlp-a4-residual", {.a8_activations = true, .fast_path_candidates = {FastPath::ReplyMlpA4Residual}}, "only without --a8-activations");
             four_bit("--no-fast-path reply-mlp-bf16", {.fast_path_exclusions = {FastPath::ReplyMlpBf16}}, "is a choice only with --a16-activations");
+            four_bit("--fast-path reply-mlp-bf16", {.fast_path_candidates = {FastPath::ReplyMlpBf16}}, "");
+            four_bit("--a8-activations --fast-path reply-mlp-bf16", {.a8_activations = true, .fast_path_candidates = {FastPath::ReplyMlpBf16}}, "");
             four_bit("--a16-activations --no-fast-path reply-mlp-bf16", {.expert_a16_activations = true, .fast_path_exclusions = {FastPath::ReplyMlpBf16}}, "");
             four_bit("--a16-activations --reproducible --fast-path reply-mlp-bf16",
                      {.expert_a16_activations = true, .fast_paths = false, .fast_path_candidates = {FastPath::ReplyMlpBf16}}, "");

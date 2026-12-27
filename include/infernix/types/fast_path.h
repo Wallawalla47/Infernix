@@ -308,9 +308,10 @@ enum class FastPath : std::uint8_t {
     // (ops::detail::rounded_mlp_terms_nvfp4), prompts as the release's one. Closer to the BF16 weights at 0.5 % of a reply's speed
     // (2026-12-26). A cached reply then holds other bits than a prompt that repeats it (free-cache-resume).
     ReplyMlpA4Residual,
-    // Muse Glimmer 1.5, the NVFP4 weights under --a16-activations: the MLP of decoding, verification and recomputed replies takes its inputs as the BF16
-    // values they are, on FP16 Tensor Cores with FP16 accumulation (ops/linear/nvfp4/nvfp4_f16.h), instead of three NVFP4 terms: closer to the exact products
-    // and faster (2026-12-26). Prompts keep the terms, so a cached reply holds other bits than a prompt that repeats it (free-cache-resume).
+    // Muse Glimmer 1.5, the NVFP4 weights: the MLP of decoding, verification and recomputed replies takes its inputs as the BF16 values they are, on FP16
+    // Tensor Cores with FP16 accumulation (ops/linear/nvfp4/nvfp4_f16.h), and their attention projections two NVFP4 terms. By itself under --a16-activations,
+    // where it is closer to the exact products than three terms and faster; elsewhere a choice (2026-12-27). A cached reply holds other bits than a prompt that
+    // repeats it (free-cache-resume).
     ReplyMlpBf16,
 };
 
