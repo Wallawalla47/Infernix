@@ -33,15 +33,15 @@ void check(bool ok, const std::string& what) {
     }
 }
 
-// Ordinary tokens 0..9 (hello ST OP tail x S T a b c), then the framing tokens.
+// Ordinary tokens 0..9 (hello ST OP tail x S T a b and a quote), then the framing tokens.
 enum : TokenId {
-    kHello = 0, kST = 1, kOP = 2, kTail = 3, kX = 4,
+    kHello = 0, kST = 1, kOP = 2, kTail = 3, kX = 4, kQuote = 9,
     kMessage = 10, kThinking = 11, kText = 12, kToolError = 13, kInvokeText = 14, kToolJson = 15, kEnd = 16, kTurnEnd = 17,
 };
 
 std::shared_ptr<const infernix::text::Tokenizer> make_tokenizer() {
     Json vocab = Json::object();
-    const char* words[] = {"hello", "ST", "OP", "tail", "x", "S", "T", "a", "b", "c"};
+    const char* words[] = {"hello", "ST", "OP", "tail", "x", "S", "T", "a", "b", "\""};
     for (int id = 0; id < 10; ++id) { vocab[words[id]] = id; }
     Json added = Json::array();
     const char* framing[] = {"<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|content_tool_error|>",
@@ -231,6 +231,27 @@ void repeated_call_text(const std::shared_ptr<const infernix::text::Tokenizer>& 
     }
 }
 
+// So does a string of a JSON answer; the same text with no such answer goes on.
+void repeated_answer_text(const std::shared_ptr<const infernix::text::Tokenizer>& tokenizer) {
+    std::vector<TokenId> ids{kMessage, kText, kQuote};
+    ids.insert(ids.end(), 20000, kHello);
+    for (const bool json : {true, false}) {
+        auto chosen        = settings(tokenizer, false, false);
+        chosen.json_answer = json;
+        ink::OutputSession session(std::move(chosen));
+        std::size_t used = 0;
+        auto finish      = FinishReason::None;
+        while (used < ids.size() && finish == FinishReason::None) {
+            const auto step = session.preview_model(std::span(ids).subspan(used, std::min<std::size_t>(5, ids.size() - used)), 1U << 20, FinishReason::OutputLimit);
+            (void)session.commit_preview();
+            used += step.accepted_tokens;
+            finish = step.finish_reason;
+        }
+        check(json ? used < 2560 && finish == FinishReason::OutputLimit : used == ids.size() && finish == FinishReason::None, "a JSON string that repeats itself: " + std::to_string(used));
+        check(session.tool_call_parse_diagnostics().repeated_answer_text == json, "the end of a repeated JSON string is not reported");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -240,6 +261,7 @@ int main() {
         thinking_cap_width(tokenizer);
         close_does_not_fit(tokenizer);
         repeated_call_text(tokenizer);
+        repeated_answer_text(tokenizer);
     } catch (const std::exception& error) {
         std::cerr << "exception: " << error.what() << '\n';
         return 1;

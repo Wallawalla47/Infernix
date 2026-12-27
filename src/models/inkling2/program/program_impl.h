@@ -16,6 +16,7 @@
 #include "core/paged_kv_cache.h"
 #include "core/pinned_upload.h"
 #include "core/vram_budget.h"
+#include "core/plan_exceeded.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/inkling2_attention.h"
 #include "infernix/ops/inkling2_lane_copy.h"
@@ -40,6 +41,7 @@
 #include "runtime/prefix_cache/source_policy.h"
 #include "runtime/prefix_cache/tap_planner.h"
 #include "runtime/speculative/draft_length.h"
+#include "runtime/contract/recovery.h"
 
 #include <algorithm>
 #include <array>
@@ -873,14 +875,22 @@ public:
     }
 
     bool recover(runtime::RecoveryCause cause) noexcept {
-        try {
-            release_all();
-            CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-            if (cause == runtime::RecoveryCause::MemoryShortage && prefix_) { ledger_.rebuild(*prefix_); }
-            return true;
-        } catch (...) {
-            return false;
-        }
+        struct Steps {
+            ProgramImpl& p;
+            void open_gates() {} // no round of this family waits for the host behind a gate
+            bool needs_refill(runtime::RecoveryCause) const { return false; } // every weight stays resident
+            void forget_loans() {}
+            bool wait() { return cudaStreamSynchronize(p.device_.stream) == cudaSuccess; }
+            void release_requests(runtime::RecoveryCause) { p.release_all(); }
+            void forget_rounds() {} // release_all's
+            bool reset_services() { return true; }
+            bool rebuild_stores(runtime::RecoveryCause why, bool) {
+                CUDA_CHECK(cudaStreamSynchronize(p.device_.stream)); // what the releases enqueued
+                if (why == runtime::RecoveryCause::MemoryShortage && p.prefix_) { p.ledger_.rebuild(*p.prefix_); }
+                return true;
+            }
+        };
+        return runtime::recover_program(Steps{*this}, cause);
     }
 
     [[nodiscard]] bool context_blocks(SequenceHandle sequence) const noexcept {
@@ -1789,8 +1799,8 @@ private:
     // mask_dead_[row].
     void fill_masks(runtime::TokenMaskProvider& masks, std::size_t row, std::size_t slot, std::span<const TokenId> drafts) {
         const auto words = static_cast<std::size_t>(mask_words(static_cast<std::uint64_t>(vocab_)));
-        if (slot + drafts.size() + 1 > static_cast<std::size_t>(mask_slots(o_))) {
-            throw std::logic_error("Inkling 2: a constrained round needs more mask slots than it has");
+        if (!within_plan(slot + drafts.size() + 1 <= static_cast<std::size_t>(mask_slots(o_)))) {
+            throw PlanExceeded("Inkling 2: a constrained round needs more mask slots than it has");
         }
         auto* host = static_cast<std::uint32_t*>(host_masks_->data()) + slot * words;
         const std::span<std::uint32_t> span(host, (drafts.size() + 1) * words);
@@ -1838,7 +1848,7 @@ private:
     void stage_sample(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> logit_rows, std::int32_t purpose,
                       runtime::TokenMaskProvider* masks, std::span<const std::int32_t> positions = {},
                       bool mask_row_zero = false, std::span<const std::uint32_t> providers = {}) {
-        if (lanes.size() > static_cast<std::size_t>(kMaxSampleRows)) { throw std::logic_error("Inkling 2: too many sample rows"); }
+        if (!within_plan(lanes.size() <= static_cast<std::size_t>(kMaxSampleRows))) { throw PlanExceeded("Inkling 2: too many sample rows"); }
         const bool verify = mask_row_zero || !providers.empty();
         staged_masks_     = 0;
         staged_screened_  = o_.screened_lm_head;

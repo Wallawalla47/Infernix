@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/plan_exceeded.h"
 #include "runtime/contract/request.h"
 #include "runtime/contract/timing.h"
 #include <atomic>
@@ -42,7 +43,7 @@ public:
 };
 
 // Inside a catch: rethrows the exception in flight with `context` before its message. The kinds the Engine
-// recovers from (DeviceMemoryExhausted, ArenaExhausted, RecoverableExecutionError) keep their kind, so a layer's
+// recovers from (DeviceMemoryExhausted, ArenaExhausted, PlanExceeded, RecoverableExecutionError) keep their kind, so a layer's
 // context never turns a recoverable failure into a fatal one; any other std::exception becomes a std::runtime_error.
 [[noreturn]] inline void rethrow_with_context(const std::string& context) {
     try {
@@ -51,6 +52,8 @@ public:
         throw DeviceMemoryExhausted(context + error.what());
     } catch (const ArenaExhausted& error) {
         throw ArenaExhausted(error, context.c_str());
+    } catch (const PlanExceeded& error) {
+        throw PlanExceeded(context + error.what());
     } catch (const RecoverableExecutionError& error) {
         throw RecoverableExecutionError(context + error.what());
     } catch (const std::exception& error) {
@@ -166,7 +169,12 @@ inline std::atomic<std::uint64_t>& memory_fault_request() noexcept {
     static std::atomic<std::uint64_t> request{0};
     return request;
 }
-inline void request_memory_fault(std::uint64_t after) noexcept {
+inline std::atomic<::infernix::testing::MemoryFault>& memory_fault_kind() noexcept {
+    static std::atomic<::infernix::testing::MemoryFault> kind{::infernix::testing::MemoryFault::After};
+    return kind;
+}
+inline void request_memory_fault(std::uint64_t after, ::infernix::testing::MemoryFault kind = ::infernix::testing::MemoryFault::After) noexcept {
+    memory_fault_kind().store(kind);
     // A disarm reaches the worker's countdown at its next CUDA_CHECK, not only at its next iteration: an iteration
     // already running when the swept request returned could admit the next request and fail it with what is left.
     if (after == 0) { ::infernix::testing::disarm_memory_exhausted_everywhere(); }
@@ -182,6 +190,16 @@ inline std::atomic<std::uint64_t>& arena_fault_request() noexcept {
 inline void request_arena_fault(std::uint64_t after) noexcept {
     if (after == 0) { ::infernix::testing::disarm_arena_exhausted_everywhere(); }
     arena_fault_request().store(after == 0 ? kMemoryFaultDisarm : after);
+}
+// The same for a unit that outgrows its plan (infernix::testing::arm_plan_exceeded_here): the `after`-th later within_plan the
+// worker asks answers false, so its site throws PlanExceeded. 0 disarms at once. Process-wide.
+inline std::atomic<std::uint64_t>& plan_fault_request() noexcept {
+    static std::atomic<std::uint64_t> request{0};
+    return request;
+}
+inline void request_plan_fault(std::uint64_t after) noexcept {
+    if (after == 0) { ::infernix::testing::disarm_plan_exceeded_everywhere(); }
+    plan_fault_request().store(after == 0 ? kMemoryFaultDisarm : after);
 }
 // A device failure inside the Program's finish or abort call (a request's release): the Engine arms its thread just
 // before the next such call, so the `after`-th CUDA_CHECK of that call throws DeviceMemoryExhausted, and disarms after
@@ -249,6 +267,9 @@ inline void engine_fault_point(EngineFaultSite site) {
     throw std::bad_alloc();
 }
 } // namespace testing
+
+// The positions of a row that fill() can mask: its committed one and those behind fewer drafts than this. Their flags are bits of a word.
+inline constexpr std::uint32_t kMaskedNodes = 64;
 
 // Borrowed for one synchronous Program call. Engine maps compact rows to request-owned matchers.
 class TokenMaskProvider {

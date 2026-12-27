@@ -3,6 +3,7 @@
 #include "models/qwen3_5/program/execution_context.h"
 #include "core/device.h"
 #include "infernix/ops/sampling.h"
+#include "runtime/contract/recovery.h"
 
 #include <algorithm>
 #include <array>
@@ -609,41 +610,54 @@ AbortResult ProgramImpl::abort(SequenceHandle handle) noexcept {
 }
 
 bool ProgramImpl::recover_after_failure(runtime::RecoveryCause cause) noexcept {
-    // The Engine raises the error between units, so only a pending batch would leave a lane's
-    // state undefined.
-    if (pending_transaction_) { return false; }
-    const bool shortage = cause == runtime::RecoveryCause::MemoryShortage;
-    const bool refill   = offload && (shortage || offload->engine().half_changed());
-    if (refill) { offload->forget_loans(); } // the lanes below give back leases that end here
-    try {
-        device.synchronize();
-    } catch (...) { return false; }
-    abort_context();
-    // A mask's upload may be what failed: its slot is recorded as holding the new mask before the copy.
-    std::fill(grammar_held.begin(), grammar_held.end(), nullptr);
-    // Offloaded experts: a round that failed an expert read left undefined outputs, which prefix
-    // entries it published may hold. After a shortage any entry may: a drafted round's fold, a snapshot's image
-    // and a tap are published before anything waits for the work that writes them.
-    bool failed_round = shortage;
-    if (offload) {
-        offload->drop_round();
-        offload->engine().abandon_round();
-        failed_round = offload->engine().take_failed_round() || failed_round;
-        if (!offload->engine().reset_cpu_service()) { return false; }
-    }
-    // The lanes go first: each releases references into the index (its path, its pins, its snapshots), which a
-    // rebuilt index no longer knows (a stale reference throws inside the lane's noexcept release). A lane of a
-    // failed round publishes no endpoint: the round's state is undefined.
-    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
-        if (requests[lane].lifecycle == Lifecycle::Empty) { continue; }
-        const bool withdrawn = withdraw_unpackable(sequences[lane]);
-        hybrid_finish_lane(sequences[lane],
-                           !failed_round && !withdrawn && endpoint_consistent(requests[lane], sequences[lane]));
-        clear_lane(sequences[lane], requests[lane]);
-    }
-    if (failed_round) { hybrid_reset_cache(); }
-    hybrid_release_error_ = nullptr;
-    return !refill || offload->refill(device.stream);
+    struct Steps {
+        ProgramImpl& p;
+        bool failed_round = false;
+        void open_gates() {} // no round of this family waits for the host behind a gate of its own
+        bool needs_refill(runtime::RecoveryCause why) const {
+            return p.offload && (why == runtime::RecoveryCause::MemoryShortage || p.offload->engine().half_changed());
+        }
+        void forget_loans() { p.offload->forget_loans(); }
+        bool wait() {
+            // The Engine raises the error between units, so only a pending batch would leave a lane's state undefined.
+            if (p.pending_transaction_) { return false; }
+            p.device.synchronize();
+            return true;
+        }
+        void release_requests(runtime::RecoveryCause why) {
+            p.abort_context();
+            // Offloaded experts: a round that failed an expert read left undefined outputs, which prefix
+            // entries it published may hold. After a shortage any entry may: a drafted round's fold, a snapshot's image
+            // and a tap are published before anything waits for the work that writes them.
+            failed_round = why == runtime::RecoveryCause::MemoryShortage;
+            if (p.offload) {
+                p.offload->drop_round();
+                p.offload->engine().abandon_round();
+                failed_round = p.offload->engine().take_failed_round() || failed_round;
+            }
+            // Each lane releases references into the index (its path, its pins, its snapshots), which a rebuilt index no longer
+            // knows (a stale reference throws inside the lane's noexcept release): so before rebuild_stores. A lane of a
+            // failed round publishes no endpoint: the round's state is undefined.
+            for (std::uint32_t lane = 0; lane < p.max_concurrency; ++lane) {
+                if (p.requests[lane].lifecycle == Lifecycle::Empty) { continue; }
+                const bool withdrawn = p.withdraw_unpackable(p.sequences[lane]);
+                p.hybrid_finish_lane(p.sequences[lane],
+                                     !failed_round && !withdrawn && endpoint_consistent(p.requests[lane], p.sequences[lane]));
+                p.clear_lane(p.sequences[lane], p.requests[lane]);
+            }
+        }
+        void forget_rounds() {
+            // A mask's upload may be what failed: its slot is recorded as holding the new mask before the copy.
+            std::fill(p.grammar_held.begin(), p.grammar_held.end(), nullptr);
+        }
+        bool reset_services() { return !p.offload || p.offload->engine().reset_cpu_service(); }
+        bool rebuild_stores(runtime::RecoveryCause, bool refill) {
+            if (failed_round) { p.hybrid_reset_cache(); }
+            p.hybrid_release_error_ = nullptr;
+            return !refill || p.offload->refill(p.device.stream);
+        }
+    };
+    return runtime::recover_program(Steps{*this}, cause);
 }
 
 void ProgramImpl::fail_all_cleanup() noexcept {

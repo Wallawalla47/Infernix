@@ -38,6 +38,7 @@ add_library(infernix_core STATIC
   host_kv_arena.cpp
   kv_window_image.cpp
   paged_kv_cache.cpp
+  plan_exceeded.cpp
   linear_attention_state.cpp
   layout.cpp
   tensor.cpp

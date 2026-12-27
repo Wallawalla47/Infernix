@@ -331,7 +331,7 @@ void ReplyParser::step(ReplyToken kind, std::string_view bytes, ReplyText& out) 
     }
 }
 
-void ReplyParser::finish(ReplyText& out, bool turn_ended) {
+void ReplyParser::finish(ReplyText& out, bool turn_ended, bool cancelled) {
     switch (phase_) {
     case Phase::Reasoning:
         end_reasoning(out);
@@ -343,6 +343,8 @@ void ReplyParser::finish(ReplyText& out, bool turn_ended) {
             call_ = Call{}; // a cut call is neither a call nor text
         } else if (turn_ended) {
             close_call(out);
+        } else if (cancelled) {
+            call_ = Call{};
         } else {
             fall_back(std::exchange(call_, Call{}), ToolCallParseFallbackReason::MalformedStructure, out);
         }

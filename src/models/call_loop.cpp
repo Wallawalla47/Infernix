@@ -28,7 +28,7 @@ bool repeats_at_end(std::string_view text, std::size_t bytes) {
 void CallLoopGuard::read(std::string_view bytes) {
     if (detected_) { return; }
     tail_.append(bytes);
-    for (const char c : bytes) {
+    for (const char c : counting_ ? bytes : std::string_view{}) {
         const bool digit = c >= '0' && c <= '9';
         if (!digit || !digits_) { folded_.push_back(digit ? '0' : c); }
         digits_ = digit;
@@ -38,6 +38,27 @@ void CallLoopGuard::read(std::string_view bytes) {
     if (++tokens_ % kCallLoopCheckTokens != 0) { return; }
     detected_ = repeats_at_end(tail_, kCallLoopBytes) || repeats_at_end(folded_, kCallLoopFoldedBytes);
     if (detected_) { tail_ = folded_ = {}; }
+}
+
+void JsonAnswerLoopGuard::read(std::string_view bytes) {
+    if (string_.detected()) { return; }
+    std::size_t from = 0; // where the token's part inside the open string begins
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        if (!open_) {
+            if (bytes[i] == '"') {
+                open_   = true;
+                string_ = CallLoopGuard(false);
+                from    = i + 1;
+            }
+        } else if (escaped_) {
+            escaped_ = false;
+        } else if (bytes[i] == '\\') {
+            escaped_ = true;
+        } else if (bytes[i] == '"') {
+            open_ = false;
+        }
+    }
+    if (open_) { string_.read(bytes.substr(from)); }
 }
 
 } // namespace infernix::models

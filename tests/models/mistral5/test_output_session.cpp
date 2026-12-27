@@ -35,17 +35,17 @@ void check(bool ok, const std::string& what) {
     }
 }
 
-// Ordinary tokens 0..9, then the reply's control tokens.
+// Ordinary tokens 0..11, then the reply's control tokens.
 enum : TokenId {
-    kHello = 0, kStop = 1, kR = 2, kA = 3, kBad = 4, kEmpty = 5, kX1 = 6, kX = 7, kArgsOpen = 8, kArgsClose = 9, kBreak = 10,
+    kHello = 0, kStop = 1, kR = 2, kA = 3, kBad = 4, kEmpty = 5, kX1 = 6, kX = 7, kArgsOpen = 8, kArgsClose = 9, kBreak = 10, kQuote = 11,
     kThink = 20, kThinkEnd = 21, kCalls = 22, kArgs = 23, kEos = 24,
 };
 
 std::shared_ptr<const infernix::text::Tokenizer> make_tokenizer() {
     Json vocab = Json::object();
-    // The last one is a line break in the byte-level alphabet.
-    const char* words[] = {"Hello", "STOP", "r", "a", "bad", "{}", "{\"x\":1}", "x", "{\"x\"", ":1}", "\xC4\x8A"};
-    for (int id = 0; id < 11; ++id) { vocab[words[id]] = id; }
+    // The last but one is a line break in the byte-level alphabet.
+    const char* words[] = {"Hello", "STOP", "r", "a", "bad", "{}", "{\"x\":1}", "x", "{\"x\"", ":1}", "\xC4\x8A", "\""};
+    for (int id = 0; id < 12; ++id) { vocab[words[id]] = id; }
     Json added = Json::array();
     const char* controls[] = {"[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>"};
     for (int i = 0; i < 5; ++i) {
@@ -66,6 +66,7 @@ struct Options {
     bool constrained = false;
     bool tolerant = false;
     bool raw = false;
+    bool json_answer = false;
     std::optional<std::uint32_t> budget;
     std::vector<std::string> stops;
     infernix::ReasoningLoopAction loop = infernix::ReasoningLoopAction::Off;
@@ -79,6 +80,7 @@ m5::OutputSession make_session(const Options& o) {
     s.policy.token_ids = {kEos};
     for (const auto& stop : o.stops) { s.policy.strings.push_back({.text = stop}); }
     s.output.raw       = o.raw;
+    s.json_answer      = o.json_answer;
     s.thinking.budget  = o.budget;
     s.thinking.loop    = o.loop;
     s.thinking_control = std::make_shared<const std::vector<TokenId>>(std::vector<TokenId>{kThinkEnd});
@@ -223,6 +225,21 @@ void test_repeated_call_text() {
     check(run(answer, std::vector<TokenId>(5000, kBad), 1, 100000).finish == FinishReason::None, "an answer that repeats itself is not a call's");
 }
 
+// So does a string of a JSON answer, at one token whatever the rounds.
+void test_repeated_answer_text() {
+    std::vector<TokenId> ids{kQuote};
+    ids.insert(ids.end(), 20000, kHello);
+    std::uint32_t alone = 0;
+    for (const std::size_t round : {1U, 7U, 300U}) {
+        auto session    = make_session({.json_answer = true});
+        const Turn turn = run(session, ids, round, 100000);
+        if (alone == 0) { alone = turn.used; }
+        check(turn.finish == FinishReason::OutputLimit && turn.used == alone && alone < 3200 && !turn.content.empty() &&
+                  session.tool_call_parse_diagnostics().repeated_answer_text,
+              "a JSON string that repeats itself (round " + std::to_string(round) + "): " + std::to_string(turn.used));
+    }
+}
+
 // The reasoning-loop guard. `r` over and over is one periodic word: the tail is full after 2,048 characters, and the
 // guard reads it every 512 reasoning tokens.
 void test_loop_guard() {
@@ -335,6 +352,7 @@ int main() {
         test_loop_guard();
         test_constrained_calls();
         test_repeated_call_text();
+        test_repeated_answer_text();
         // Channels and the end token; rounds of 1, 2 and 5 tokens give one reply.
         for (const std::size_t round : {1U, 2U, 5U}) {
             auto session = make_session({});

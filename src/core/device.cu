@@ -136,6 +136,12 @@ thread_local std::uint64_t t_memory_fault_countdown = 0;
 thread_local std::uint64_t t_memory_fault_generation = 0;
 std::atomic<std::uint64_t> g_memory_fault_generation{0};
 std::atomic<std::uint64_t> g_memory_fault_injections{0};
+// The same for a fault in a call's place (MemoryFault::Before, AtWait), and whether AtWait has left its call out: the next wait throws.
+thread_local std::uint64_t t_lost_countdown  = 0;
+thread_local std::uint64_t t_lost_generation = 0;
+thread_local testing::MemoryFault t_lost_kind = testing::MemoryFault::Before;
+thread_local bool t_lost_unreported           = false;
+thread_local int t_captures                   = 0;
 
 [[noreturn]] void throw_memory_exhausted(const char* expr, const char* file, int line, bool injected) {
     char what[640];
@@ -145,6 +151,45 @@ std::atomic<std::uint64_t> g_memory_fault_injections{0};
 }
 
 } // namespace
+
+bool detail::cuda_call_lost(const char* expr, const char* file, int line) {
+    if (t_lost_countdown == 0 && !t_lost_unreported) { return false; }
+    if (t_lost_generation != g_memory_fault_generation.load(std::memory_order_acquire)) {
+        t_lost_countdown = 0; // disarmed from another thread
+        if (!t_lost_unreported) { return false; }
+    }
+    const std::string_view call(expr);
+    const auto names = [&](std::string_view part) { return call.find(part) != std::string_view::npos; };
+    if (t_lost_unreported) {
+        if (!names("Synchronize") && !names("EventQuery")) { return false; }
+        t_lost_unreported = false;
+    } else {
+        const bool leaves_out = t_lost_kind == testing::MemoryFault::AtWait || t_lost_kind == testing::MemoryFault::FillAtWait;
+        const bool counts     = t_lost_kind == testing::MemoryFault::FillAtWait ? names("cudaMemsetAsync")
+                                                                               : names("cudaGraphLaunch") || names("cudaLaunchKernelEx") || (names("Memcpy") && names("Async"));
+        if (leaves_out && (!counts || t_captures != 0)) { return false; }
+        if (--t_lost_countdown != 0) { return false; }
+        if (leaves_out) {
+            t_lost_unreported = true;
+            std::fprintf(stderr, "left out by a test: %s (%s:%d)\n", expr, file, line);
+            return true;
+        }
+    }
+    g_memory_fault_injections.fetch_add(1, std::memory_order_relaxed);
+    throw_memory_exhausted(expr, file, line, true);
+}
+
+detail::CudaCapture::CudaCapture() noexcept { ++t_captures; }
+detail::CudaCapture::~CudaCapture() { --t_captures; }
+
+cudaError_t event_state(cudaEvent_t event) {
+    if (t_lost_unreported) [[unlikely]] {
+        t_lost_unreported = false;
+        g_memory_fault_injections.fetch_add(1, std::memory_order_relaxed);
+        return cudaErrorMemoryAllocation;
+    }
+    return cudaEventQuery(event);
+}
 
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
     if (err == cudaSuccess) {
@@ -179,6 +224,7 @@ bool settle_after_memory_exhausted() noexcept {
         const cudaError_t err = cudaDeviceSynchronize();
         if (err == cudaSuccess) {
             (void)cudaGetLastError();
+            t_lost_unreported = false; // reported with the shortage that led here
             return true;
         }
         report_cuda_check_failure("cudaDeviceSynchronize() after an out-of-memory error", __FILE__, __LINE__, err);
@@ -189,9 +235,15 @@ bool settle_after_memory_exhausted() noexcept {
 }
 
 namespace testing {
-void arm_memory_exhausted_here(std::uint64_t after) noexcept {
-    t_memory_fault_generation = g_memory_fault_generation.load(std::memory_order_acquire);
-    t_memory_fault_countdown  = after;
+void arm_memory_exhausted_here(std::uint64_t after, MemoryFault kind) noexcept {
+    const std::uint64_t generation = g_memory_fault_generation.load(std::memory_order_acquire);
+    t_memory_fault_generation      = generation;
+    t_memory_fault_countdown       = kind == MemoryFault::After ? after : 0;
+    t_lost_generation              = generation;
+    t_lost_countdown               = kind == MemoryFault::After ? 0 : after;
+    t_lost_kind                    = kind;
+    // Never cleared: a process that armed one is a test's.
+    if (kind != MemoryFault::After && after != 0) { detail::cuda_calls_at_risk.store(1, std::memory_order_relaxed); }
 }
 void disarm_memory_exhausted_everywhere() noexcept {
     g_memory_fault_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -422,7 +474,7 @@ float CudaEventTimer::elapsed_ms() const {
 }
 
 std::optional<float> CudaEventTimer::try_elapsed_ms() const {
-    const cudaError_t status = cudaEventQuery(stop_);
+    const cudaError_t status = event_state(stop_);
     if (status == cudaErrorNotReady) { return std::nullopt; }
     CUDA_CHECK(status);
     return elapsed_ms();
@@ -481,7 +533,7 @@ void CudaCompletionEvent::record_external(cudaStream_t stream) {
 
 bool CudaCompletionEvent::ready() const {
     if (event_ == nullptr) { throw std::logic_error("CUDA completion event is empty"); }
-    const cudaError_t status = cudaEventQuery(event_);
+    const cudaError_t status = event_state(event_);
     if (status == cudaSuccess) { return true; }
     if (status == cudaErrorNotReady) { return false; }
     CUDA_CHECK(status);
@@ -634,7 +686,7 @@ private:
     // its end, and waits for the oldest uploads whose spans it overlaps.
     void reserve(std::size_t span) {
         while (!live_.empty()) { // spans whose uploads have run
-            const cudaError_t status = cudaEventQuery(live_.front().done);
+            const cudaError_t status = event_state(live_.front().done);
             if (status == cudaErrorNotReady) { break; }
             CUDA_CHECK(status);
             retire_front(false);

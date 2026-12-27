@@ -1,4 +1,5 @@
 #include "models/inkling2/program/program_impl.h"
+#include "core/plan_exceeded.h"
 
 namespace infernix::models::inkling2::detail {
 
@@ -126,8 +127,8 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
         call_lanes = std::max(call_lanes, u.index + 1);
         units.push_back(u);
     }
-    if (call.tokens.size() > static_cast<std::size_t>(forward_.capacity())) {
-        throw std::logic_error("Inkling 2: a prefill group wider than the prefill chunk");
+    if (!within_plan(call.tokens.size() <= static_cast<std::size_t>(forward_.capacity()))) {
+        throw PlanExceeded("Inkling 2: a prefill group wider than the prefill chunk");
     }
     if (std::ranges::any_of(units, [&](const Unit& u) { return encode_ahead(u.index, u.chunk); })) {
         PrefillGroupProgress out;

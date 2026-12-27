@@ -31,6 +31,15 @@ std::size_t fires(const std::string& text, std::size_t width) {
     return 0;
 }
 
+std::size_t answer_fires(const std::string& text, std::size_t width) {
+    JsonAnswerLoopGuard guard;
+    for (std::size_t at = 0; at < text.size(); at += width) {
+        guard.read(std::string_view(text).substr(at, width));
+        if (guard.detected()) { return at / width + 1; }
+    }
+    return 0;
+}
+
 std::string repeated(std::size_t times, const std::function<std::string(std::size_t)>& passage) {
     std::string out;
     for (std::size_t i = 0; i < times; ++i) { out += passage(i); }
@@ -67,6 +76,18 @@ int main() {
     check(fires(repeated(3, [](std::size_t) { return code(300, 4); }), 4) == 0, "one file written three times");
 
     check(!repeats_at_end("abababa", 8) && repeats_at_end("xabababab", 8) && !repeats_at_end("abcabcab", 8) && !repeats_at_end("", 0), "the measure");
+    // A JSON answer: inside an open string only, whose quotes may be escaped; rows that repeat are the model's own choice.
+    const auto words = [](std::size_t times) { return repeated(times, [](std::size_t) { return std::string("lorem \\\"ipsum\\\" "); }); };
+    const std::size_t string = answer_fires("{\"a\": \"x\", \"text\": \"" + words(4000), 4);
+    check(string != 0 && string <= 2560, "a JSON string that repeats itself: " + std::to_string(string));
+    check(answer_fires("[" + repeated(8000, [](std::size_t) { return std::string("{\"x\": \"0\", \"y\": \"0\"}, "); }), 4) == 0 &&
+              answer_fires("[" + repeated(20000, [](std::size_t) { return std::string("0, "); }), 3) == 0,
+          "rows of a JSON answer that repeat");
+    const auto rows = repeated(8000, [](std::size_t i) { return std::to_string(i % 97) + "." + std::to_string(i * 7919 % 1000) + "," + std::to_string(i % 89) + "\\n"; });
+    check(fires(rows, 4) != 0 && answer_fires("{\"csv\": \"" + rows, 4) == 0, "a long table of numbers in one string");
+    check(answer_fires("{\"a\": \"" + words(300) + "\", \"b\": \"" + words(300) + "\"}", 4) == 0, "two strings that end, each repeating for a while");
+    check(answer_fires("{\"a\": \"" + code(4000, 9) + "\"}", 4) == 0, "a long string");
+
     if (failures != 0) { return 1; }
     std::cout << "call loop guard: ok\n";
     return 0;

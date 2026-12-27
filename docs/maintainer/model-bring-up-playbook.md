@@ -582,7 +582,8 @@ its test as its dependencies become available, including the speculation work in
    and lane reuse, pressure at the memory boundary and a successful request after a recoverable failure.
    Include adapter and media cache separation where applicable. Add the family's record to the Engine conformance suite
    ([family_record.h](../../tests/models/conformance/family_record.h)) with the first runnable Engine: its scenarios
-   (withdrawal after a failure, forced tokens, cancellation, concurrent requests) then need no test of the family's own.
+   (withdrawal after a failure, forced tokens, cancellation, concurrent requests) then need no test of the family's own. The chat
+   frontend's record ([family.h](../../tests/models/conformance/frontend/family.h)) needs no GPU and comes as soon as the frontend builds.
 6. **Profile early.** Trace the first runnable prefill and decode. Compare stage times and totals with
    §3.2, flag unexpected dispatch, synchronisation between chunks and resident-path staging immediately.
    Feed discrepancies to the responsible workstream while the remaining features are being built.

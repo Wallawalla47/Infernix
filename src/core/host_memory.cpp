@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -388,6 +389,10 @@ std::byte* RegisteredHostBuffer::device_at(std::size_t offset) const noexcept {
 #ifdef _WIN32
 namespace {
 
+// The process has one working-set minimum, which each lock reads, raises and writes back: a start locks the n-gram table on a
+// thread of its own beside the others (NgramTableRead).
+std::mutex g_working_set;
+
 // VirtualLock holds pages in the working set, so the hard minimum must cover them (with the process's own pages above
 // it); the maximum stays soft.
 constexpr SIZE_T kWorkingSetSlack = SIZE_T{64} << 20;
@@ -399,6 +404,7 @@ std::string lock_resident(std::byte* at, std::size_t bytes, std::size_t& raised,
     enable_increase_working_set_privilege();
     SIZE_T minimum = 0, maximum = 0;
     DWORD flags    = 0;
+    std::unique_lock lock(g_working_set);
     if (!::GetProcessWorkingSetSizeEx(::GetCurrentProcess(), &minimum, &maximum, &flags)) {
         return "Windows error " + std::to_string(::GetLastError()) + " reading the working set";
     }
@@ -411,6 +417,7 @@ std::string lock_resident(std::byte* at, std::size_t bytes, std::size_t& raised,
                                       QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
         return "Windows error " + std::to_string(::GetLastError()) + " raising the working set";
     }
+    lock.unlock();
     raised += grow;
     covered -= reused;
     constexpr std::size_t kPiece = std::size_t{1} << 30;
@@ -486,6 +493,7 @@ ResidentHostBuffer::~ResidentHostBuffer() {
     if (raised_ != 0) {
         SIZE_T minimum = 0, maximum = 0;
         DWORD flags    = 0;
+        const std::lock_guard lock(g_working_set);
         if (::GetProcessWorkingSetSizeEx(::GetCurrentProcess(), &minimum, &maximum, &flags) && minimum > raised_) {
             (void)::SetProcessWorkingSetSizeEx(::GetCurrentProcess(), minimum - raised_, maximum, flags);
         }
@@ -508,6 +516,7 @@ void ResidentHostBuffer::decommit(std::size_t offset, std::size_t bytes) noexcep
     const std::size_t lowered = std::min(bytes, raised_ > kWorkingSetSlack ? raised_ - kWorkingSetSlack : 0);
     SIZE_T minimum = 0, maximum = 0;
     DWORD flags    = 0;
+    const std::lock_guard lock(g_working_set);
     if (lowered != 0 && ::GetProcessWorkingSetSizeEx(::GetCurrentProcess(), &minimum, &maximum, &flags) &&
         minimum > lowered && ::SetProcessWorkingSetSizeEx(::GetCurrentProcess(), minimum - lowered, maximum, flags)) {
         raised_ -= lowered;

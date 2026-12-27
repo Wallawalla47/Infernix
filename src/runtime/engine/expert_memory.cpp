@@ -159,6 +159,33 @@ AutoHostTier plan_auto_host_tier(const HostMemorySnapshot& snapshot, expert_offl
     return out;
 }
 
+std::optional<std::uint64_t> host_context_beside_experts(const HostMemorySnapshot& snapshot,
+                                                         expert_offload::HostMemoryDemand demand) noexcept {
+    const auto holds_every_expert = [&] {
+        return expert_offload::plan_host_memory(snapshot, demand).placement == expert_offload::ExpertPlacement::Full;
+    };
+    if (demand.prefix_cache == 0 || demand.expert_banks == 0 || holds_every_expert()) { return std::nullopt; }
+    demand.prefix_cache = 0;
+    if (!holds_every_expert()) { return std::nullopt; }
+    demand.prefix_cache = auto_host_context_bytes(expert_offload::plan_host_memory(snapshot, demand));
+    return holds_every_expert() ? std::optional(demand.prefix_cache) : std::nullopt; // its floor may be too large as well
+}
+
+void warn_host_context_displaces_experts(const EngineOptions& options, const HostMemorySnapshot& snapshot,
+                                         const expert_offload::HostMemoryDemand& demand) {
+    const auto fits = host_context_beside_experts(snapshot, demand);
+    if (!fits) { return; }
+    const auto ledger = expert_offload::plan_host_memory(snapshot, demand);
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    char line[400];
+    std::snprintf(line, sizeof(line),
+                  "--host-context-mib %llu leaves RAM for %.1f of the experts' %.1f GiB; the others are read from the model file, which slows "
+                  "long prompts most. %llu or less, or auto, keeps every expert in RAM",
+                  static_cast<unsigned long long>(demand.prefix_cache >> 20), static_cast<double>(std::min(ledger.expert_ram, demand.expert_banks)) / kGiB,
+                  static_cast<double>(demand.expert_banks) / kGiB, static_cast<unsigned long long>(*fits >> 20));
+    report_engine(options, DiagnosticLevel::Warning, line);
+}
+
 ExpertRamPlan plan_expert_ram(const EngineOptions& options, const expert_offload::HostMemoryDemand& demand,
                               const HostMemorySnapshot& snapshot, bool always_tier) {
     ExpertRamPlan out;

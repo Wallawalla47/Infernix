@@ -25,6 +25,8 @@ inline constexpr std::size_t kCallLoopFoldedBytes = 4 * kCallLoopBytes;
 // Part of what a session's preview copies.
 class CallLoopGuard {
 public:
+    // `counting`: also read with every run of digits as one digit.
+    explicit CallLoopGuard(bool counting = true) noexcept : counting_(counting) {}
     // Reads one generated token of a call. It looks at fixed counts of the request's own tokens, never at a round's end,
     // so the drafts cannot move where it fires.
     void read(std::string_view bytes);
@@ -33,7 +35,21 @@ public:
 private:
     std::string tail_, folded_;
     std::uint32_t tokens_ = 0;
-    bool digits_ = false, detected_ = false;
+    bool counting_ = true, digits_ = false, detected_ = false;
+};
+
+// The same trap in a JSON answer (response_format): inside a string that is open the turn cannot end, so a model that lost its way
+// there writes on to the output's limit. Everywhere else in the answer the grammar lets it close what is open, so a long table of
+// equal rows is its own choice and stays: each string is read for itself. As written only: a string may hold a long table of numbers.
+class JsonAnswerLoopGuard {
+public:
+    // Reads one generated token of the answer (or, once, the part of it the prompt already holds).
+    void read(std::string_view bytes);
+    [[nodiscard]] bool detected() const noexcept { return string_.detected(); }
+
+private:
+    CallLoopGuard string_{false};
+    bool open_ = false, escaped_ = false;
 };
 
 } // namespace infernix::models

@@ -309,7 +309,7 @@ void test_kv_store(infernix::DeviceContext& device) {
     bool exceeded = false;
     try {
         addresses.ensure_mapped_to_tokens(*terminal, 193, device.stream);
-    } catch (const std::invalid_argument&) { exceeded = true; }
+    } catch (const infernix::PlanExceeded&) { exceeded = true; }
     expect(exceeded && unchanged_terminal(),
            "KV coverage beyond reserved growth fails without mutation");
     addresses.commit_frontier(*terminal, 64);

@@ -224,7 +224,9 @@ int main() {
             const std::size_t grown = working_set() - std::min(before, working_set());
             std::printf("%s: 8 x (construct + 512-token ingest) %.2f ms, working set +%.1f MiB\n", lazy ? "lazy " : "eager", elapsed,
                         static_cast<double>(grown) / (1 << 20));
+#ifndef INFERNIX_MEMORY_CHECKS // the checker touches a shadow of every page
             if (lazy) { require(grown < (std::size_t{48} << 20), "lazy storage touched most of its pages"); }
+#endif
         }
         std::cout << "ngram storage tests passed\n";
     } catch (const std::exception& error) {

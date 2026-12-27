@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -29,11 +30,20 @@ void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
 [[nodiscard]] bool settle_after_memory_exhausted() noexcept;
 
 namespace testing {
-// Fault injection for recovery tests: on the calling thread only, the `after`-th later CUDA_CHECK of a
-// call that succeeded throws DeviceMemoryExhausted as if the call had found no device memory (the
-// call's work stays enqueued, as a failed launch's neighbours do). 0 disarms. Other threads are never
-// affected, so a test arms the thread that runs the work it targets.
-void arm_memory_exhausted_here(std::uint64_t after) noexcept;
+// How an injected shortage strikes (candidates IC-166). A real one comes in the last two ways: the driver refuses a call, whose
+// work then never runs, or it takes the call and pages nothing in, which only a later wait reports.
+enum class MemoryFault : std::uint8_t {
+    After,  // the call has run and its work is enqueued; then its CUDA_CHECK throws
+    Before, // its CUDA_CHECK throws in the call's place
+    AtWait, // the call (a graph's launch, a kernel's through cudaLaunchKernelEx or a copy) is left out without a word, and the next wait
+            // throws, also after a disarm. Not a fill: what it sets can be a length or an index of the next kernel, and none checks
+            // every one it is given (QSA's counts), so a lost one can still end in an invalid access, which only a restart recovers
+    FillAtWait, // the same for a fill (cudaMemsetAsync) alone: for the operators that must withstand it (the chunked GDN kernel)
+};
+// Fault injection for recovery tests: on the calling thread only, the `after`-th later CUDA_CHECK throws DeviceMemoryExhausted
+// as if its call had found no device memory (After counts the calls that succeeded, AtWait the ones that enqueue work).
+// 0 disarms. Other threads are never affected, so a test arms the thread that runs the work it targets.
+void arm_memory_exhausted_here(std::uint64_t after, MemoryFault kind = MemoryFault::After) noexcept;
 // Disarms every thread's countdown at once, from any thread: each armed thread's next CUDA_CHECK sees it and counts no
 // further, so work that thread runs after the call is never failed by an earlier arming.
 void disarm_memory_exhausted_everywhere() noexcept;
@@ -47,7 +57,28 @@ void report_cuda_check_failure(const char* expr, const char* file, int line,
                                cudaError_t err) noexcept;
 void report_cuda_cleanup_failure(const char* op, cudaError_t err) noexcept;
 
-#define CUDA_CHECK(expr) ::infernix::cuda_check((expr), #expr, __FILE__, __LINE__)
+namespace detail {
+// Nonzero only while a test has armed a fault that strikes in a call's place: the one word production reads.
+inline std::atomic<std::uint32_t> cuda_calls_at_risk{0};
+// Whether an armed fault leaves this call out (AtWait); throws where it strikes here.
+[[nodiscard]] bool cuda_call_lost(const char* expr, const char* file, int line);
+// Lives while this thread captures a CUDA Graph: a captured call does no work yet, so none is lost there.
+struct CudaCapture {
+    CudaCapture() noexcept;
+    ~CudaCapture();
+    CudaCapture(const CudaCapture&)            = delete;
+    CudaCapture& operator=(const CudaCapture&) = delete;
+};
+} // namespace detail
+
+// cudaEventQuery, for every poll behind which work counts as done: lost work (testing::MemoryFault::AtWait) is reported here as at a wait.
+[[nodiscard]] cudaError_t event_state(cudaEvent_t event);
+
+#define CUDA_CHECK(expr)                                                                                                  \
+    ((::infernix::detail::cuda_calls_at_risk.load(std::memory_order_relaxed) != 0 &&                                       \
+      ::infernix::detail::cuda_call_lost(#expr, __FILE__, __LINE__))                                                       \
+         ? (void)0                                                                                                         \
+         : ::infernix::cuda_check((expr), #expr, __FILE__, __LINE__))
 
 // Non-owning execution facts passed to Ops whose launch policy depends on physical device
 // capacity. DeviceContext remains the owner and authoritative source of both values.

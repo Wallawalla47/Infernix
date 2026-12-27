@@ -569,14 +569,14 @@ void HybridPrefixCache::poll() {
     // Every write shares the transfer stream and every restore the restore stream, so each list
     // completes in submission order.
     while (!pending_.empty()) {
-        const cudaError_t status = cudaEventQuery(pending_.front().done);
+        const cudaError_t status = event_state(pending_.front().done);
         if (status == cudaErrorNotReady) { break; }
         CUDA_CHECK(status);
         publish_write(pending_.front());
         pending_.pop_front();
     }
     while (!landing_.empty()) {
-        const cudaError_t status = cudaEventQuery(landing_.front().layers.back());
+        const cudaError_t status = event_state(landing_.front().layers.back());
         if (status == cudaErrorNotReady) { break; }
         CUDA_CHECK(status);
         finish_landing(landing_.front());

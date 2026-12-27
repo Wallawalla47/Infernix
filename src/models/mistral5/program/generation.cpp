@@ -1,4 +1,5 @@
 #include "models/mistral5/program/program.h"
+#include "core/plan_exceeded.h"
 
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/cast.h"
@@ -67,8 +68,8 @@ SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift
     for (int i = 0; i < batch; ++i) {
         auto& l = lane(rows[i]);
         const int start = static_cast<int>(l.processed) + shift;
-        if (start < 0 || start + width > plan_.context) {
-            throw std::logic_error("Mistral 5 page call beyond sequence");
+        if (!within_plan(start >= 0 && start + width <= plan_.context)) {
+            throw PlanExceeded("Mistral 5 page call beyond sequence");
         }
         slots[i] = static_cast<int>(rows[i].lane);
         bound = std::max(bound, start + width);
@@ -181,7 +182,7 @@ bool Program::encode_image(std::uint32_t slot, bool whole) {
         const std::array writers{device_.transfer_stream};
         hold = Cache::LeaseHold(*cache_, cache_->lend(need, stream, writers), stream);
         window = hold.get().memory;
-        if (window.bytes < need) { throw std::logic_error("short Pixtral frame loan"); }
+        if (!within_plan(window.bytes >= need)) { throw PlanExceeded("short Pixtral frame loan"); }
         timing.vision_offload_evicted_bytes += (cache_->stats().lend_evictions - evicted) * cache_->frame_bytes();
         timing.vision_offload_evict_seconds += std::chrono::duration<double>(Clock::now() - start).count();
     }
@@ -486,7 +487,7 @@ void testing::set_prompt_loans(bool available) { prompt_loans = available; }
 Tensor Program::prompt_rows(PromptRows which, int n) const {
     if (lent_rows_.data) {
         const auto pitch = lent_rows_.bytes / static_cast<std::size_t>(PromptRows::Count);
-        if (3072ULL * 2 * n > pitch) { throw std::logic_error("Mistral 5 prompt rows beyond their loan"); }
+        if (!within_plan(3072ULL * 2 * n <= pitch)) { throw PlanExceeded("Mistral 5 prompt rows beyond their loan"); }
         return Tensor(static_cast<std::byte*>(lent_rows_.data) + static_cast<std::size_t>(which) * pitch,
                       DType::BF16, {3072, n});
     }
@@ -515,10 +516,12 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
                   std::span<const PinnedUpload> beside) {
     const int batch = paths ? paths->count : static_cast<int>(rows.size());
     const int n = batch * width;
-    if (batch < 1 || batch > (paths ? plan_.paths : plan_.lanes) || width < 1 ||
-        (verify ? (!decode || !head || width < 2 || width > (paths ? plan_.tree_drafts() : copied ? plan_.ready_drafts() : plan_.drafts) + 1)
-                : (width > plan_.prompt_step() || (decode ? width != 1 : batch != 1)))) {
+    if (batch < 1 || width < 1 || (verify ? !decode || !head || width < 2 : decode ? width != 1 : batch != 1)) {
         throw std::logic_error("Mistral 5 generation batch");
+    }
+    if (!within_plan(batch <= (paths ? plan_.paths : plan_.lanes) &&
+                     width <= (verify ? (paths ? plan_.tree_drafts() : copied ? plan_.ready_drafts() : plan_.drafts) + 1 : plan_.prompt_step()))) {
+        throw PlanExceeded("Mistral 5: a call wider than planned");
     }
     const auto stream = device_.stream;
     auto ids = plan_.ids.bind(backing_).slice(0, 0, n);

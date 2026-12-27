@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/round_buffers.h"
 #include "core/device.h"
+#include "core/plan_exceeded.h"
 #include "infernix/ops/speculative_tree.h"
 #include "models/load_options.h"
 #include <algorithm>
@@ -629,8 +630,8 @@ void constrain_round_logits(const RoundState& io, const Tensor& logits, const Te
     const std::int32_t rows    = logits.ne[0];
     const std::int64_t columns = static_cast<std::int64_t>(logits.ne[1]) * logits.ne[2] *
                                  logits.ne[3];
-    if (columns <= 0 || columns > kTokenConstraintColumns) {
-        throw std::logic_error("constrained logits are wider than the descriptor table");
+    if (!within_plan(columns > 0 && columns <= kTokenConstraintColumns)) {
+        throw PlanExceeded("constrained logits are wider than the descriptor table");
     }
     const auto count = static_cast<std::int32_t>(columns);
     Tensor matrix(logits.data, logits.dtype, {rows, count});

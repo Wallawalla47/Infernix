@@ -154,7 +154,7 @@ Inputs make_inputs(int k, int tokens, int forced_pattern, std::uint32_t seed) {
 }
 
 // A byte-for-byte comparison of the planes' contents for `tokens` columns (the padding past T is not written).
-bool planes_equal(const detail::Q8DualInt8Planes& a, const detail::Q8DualInt8Planes& b, int k, int tokens, int limbs,
+bool planes_equal(const ops::detail::Q8DualInt8Planes& a, const ops::detail::Q8DualInt8Planes& b, int k, int tokens, int limbs,
                   std::string& why) {
     const std::size_t plane = static_cast<std::size_t>(tokens) * k;
     const auto hi_a = download<std::int8_t>(a.hi, plane), hi_b = download<std::int8_t>(b.hi, plane);
@@ -235,7 +235,7 @@ struct Case {
         scratch_bytes = linear_workspace_capacity_bytes(QType::Q8_G32_FP16, kN, k, LinearPolicy::A16Only, tokens, tokens,
                                                         routes);
         scratch       = device_alloc(scratch_bytes);
-        plane_bytes   = detail::q8_dual_int8_planes_bytes(k, tokens, limbs);
+        plane_bytes   = ops::detail::q8_dual_int8_planes_bytes(k, tokens, limbs);
         ref_planes    = device_alloc(plane_bytes);
         planes        = device_alloc(plane_bytes);
         CUDA_CHECK(cudaMemset(out_ref, 0xA5, static_cast<std::size_t>(kN) * tokens * 2));
@@ -318,18 +318,18 @@ void run_case(const Q8Matrix& m, DeviceExecutionView execution, Producer produce
 
     c.run_reference(gate, execution);
     // The reference planes: the route's encode kernel over the Op's BF16 result.
-    const detail::Q8DualInt8Planes ref_planes = detail::carve_q8_dual_int8_planes(c.ref_planes, k, tokens, limbs);
+    const ops::detail::Q8DualInt8Planes ref_planes = ops::detail::carve_q8_dual_int8_planes(c.ref_planes, k, tokens, limbs);
     const auto* reference                     = static_cast<const __nv_bfloat16*>(c.reference);
     if (limbs == 2) {
-        detail::launch_q8_dual_int8_encode<2>(reference, k, k, tokens, ref_planes, execution.stream);
+        ops::detail::launch_q8_dual_int8_encode<2>(reference, k, k, tokens, ref_planes, execution.stream);
     } else {
-        detail::launch_q8_dual_int8_encode<1>(reference, k, k, tokens, ref_planes, execution.stream);
+        ops::detail::launch_q8_dual_int8_encode<1>(reference, k, k, tokens, ref_planes, execution.stream);
     }
     c.run_producer(gate, execution.stream);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     std::string why;
-    const detail::Q8DualInt8Planes new_planes = detail::carve_q8_dual_int8_planes(c.planes, k, tokens, limbs);
+    const ops::detail::Q8DualInt8Planes new_planes = ops::detail::carve_q8_dual_int8_planes(c.planes, k, tokens, limbs);
     check(planes_equal(ref_planes, new_planes, k, tokens, limbs, why), label + ": planes differ: " + why);
     const auto a = download<std::uint16_t>(c.out_ref, static_cast<std::size_t>(kN) * tokens);
     const auto b = download<std::uint16_t>(c.out_new, static_cast<std::size_t>(kN) * tokens);

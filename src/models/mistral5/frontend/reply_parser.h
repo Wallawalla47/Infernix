@@ -72,7 +72,8 @@ public:
     // The turn's end: held text is published or dropped by its rule, and an open call closes (a call has no
     // terminator: the turn's end token ends it). `turn_ended` false: a limit or a cancellation cut the turn, so an open
     // call is text (MalformedStructure), as a call cut in the other families' sessions.
-    void finish(ReplyText& out, bool turn_ended = true);
+    // `cancelled`: half a call is not published at all, as nobody reads on.
+    void finish(ReplyText& out, bool turn_ended = true, bool cancelled = false);
 
     [[nodiscard]] Phase phase() const noexcept { return phase_; }
     [[nodiscard]] const std::vector<GeneratedToolCall>& calls() const noexcept { return calls_; }

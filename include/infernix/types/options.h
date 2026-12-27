@@ -51,7 +51,7 @@ struct SpeculativeOptions {
     // --spec dspine requires.
     std::filesystem::path draft_model;
     // Optional target-verified copy proposals with MTP, DFlash or DFlash2.
-    // Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.
+    // Zero disables the proposer; enabled draft width is 1..63 (Muse Glimmer 1.5: 1..127) and minimum match 4..64.
     std::uint32_t ngram_draft_tokens = 0;
     std::uint32_t ngram_min_match    = 12;
     // Copy proposals of rounds of several requests hold at most this many drafts (0: up to

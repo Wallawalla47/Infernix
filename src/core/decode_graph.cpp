@@ -120,6 +120,7 @@ DecodeGraphDefinition& DecodeGraphDefinition::operator=(DecodeGraphDefinition&& 
 
 void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<void()>& body) {
     nvtx::ScopedRange capture_range(nvtx::Name::CudaGraphCapture, nvtx::Category::Graph);
+    const detail::CudaCapture capturing;
     reset();
 
     // Thread-local mode: only this thread's capture-unsafe calls (synchronous copies, allocation,
@@ -159,6 +160,7 @@ void DecodeGraphDefinition::capture_gated_chain(
     cudaStream_t stream, std::int32_t steps, const std::function<void(std::int32_t)>& body,
     const std::function<void(std::int32_t, cudaGraphConditionalHandle)>& gate, const std::function<void()>& tail) {
     nvtx::ScopedRange capture_range(nvtx::Name::CudaGraphCapture, nvtx::Category::Graph);
+    const detail::CudaCapture capturing;
     if (steps < 1) { throw std::invalid_argument("a gated graph chain needs at least one step"); }
     reset();
 
@@ -335,6 +337,10 @@ void DecodeGraphExecutable::launch(cudaStream_t stream) {
     nvtx::ScopedRange launch_range(nvtx::Name::CudaGraphLaunch, nvtx::Category::Graph);
     if (!ready()) { throw std::logic_error("cannot launch an empty CUDA Graph executable"); }
     if (trace_) { trace_->launched(); }
+    if (detail::cuda_calls_at_risk.load(std::memory_order_relaxed) != 0 &&
+        detail::cuda_call_lost("cudaGraphLaunch(exec_, stream)", __FILE__, __LINE__)) {
+        return;
+    }
     const cudaError_t launched =
         testing::take_refused_launch() ? cudaErrorMemoryAllocation : cudaGraphLaunch(exec_, stream);
     if (launched != cudaSuccess && trace_) { trace_->refused(); }

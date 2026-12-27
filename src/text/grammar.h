@@ -22,6 +22,9 @@ class Grammar;
 namespace infernix::text {
 
 [[nodiscard]] RequestErrorKind constraint_error_kind(OutputConstraintKind kind);
+[[nodiscard]] constexpr bool is_json(OutputConstraintKind kind) noexcept {
+    return kind == OutputConstraintKind::JsonObject || kind == OutputConstraintKind::JsonSchema;
+}
 
 // The model's reasoning ahead of a constrained output: any tokens but the close token, then that
 // token and the fixed separator bytes the output starts after. Only the close token's identity

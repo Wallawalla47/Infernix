@@ -178,7 +178,7 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (options.loop_prompt_split && options.loop_adapter_path.empty()) {
         throw std::invalid_argument("--loop-prompt-split needs a loop adapter (--loop-adapter)");
     }
-    // The parser takes the most columns any model does (Muse Glimmer 1.5's 64).
+    // The parser takes the most columns any model does (Muse Glimmer 1.5's 128).
     if (std::ranges::any_of(options.speculative.draft_tree_nodes, [](std::uint32_t nodes) { return nodes > ops::kSpeculativeTreeMaxNodes; })) {
         throw std::invalid_argument("--draft-tree-nodes takes at most " + std::to_string(ops::kSpeculativeTreeMaxNodes) + " tokens on this model");
     }
@@ -1315,6 +1315,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
             }
         }
         expert_ram = plan_expert_ram(options, demand, snapshot, exclusive_experts);
+        if (!prefix_auto && !exclusive_experts) { warn_host_context_displaces_experts(options, snapshot, demand); }
         if (!plan_only) { reserve_expert_working_set(options, expert_ram->demand); }
         if (expert_ram->tier) {
             auto streamed           = models::load_options(options, models::Architecture::Qwen3_5);

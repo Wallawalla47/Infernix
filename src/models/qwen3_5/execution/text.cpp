@@ -10,6 +10,7 @@
 #include "models/qwen3_5/execution/workspace.h"
 
 #include "core/nvtx.h"
+#include "core/plan_exceeded.h"
 #include "runtime/contract/execution.h"
 #include "models/qwen3_5/execution/visual_scatter.h"
 #include "models/qwen3_5/execution/vision.h"
@@ -248,8 +249,8 @@ void DFlashFeatureSink::capture_layer(int layer, const Tensor& value, cudaStream
         captured_mask |= 1U << index;
         return;
     }
-    if (active_tokens > features->ne[1]) {
-        throw std::logic_error("DFlash prefill feature capture exceeds its buffer");
+    if (!within_plan(active_tokens <= features->ne[1])) {
+        throw PlanExceeded("DFlash prefill feature capture exceeds its buffer");
     }
     const std::size_t element_bytes = dtype_size(DType::BF16);
     const std::size_t width_bytes   = static_cast<std::size_t>(value.ne[0]) * element_bytes;
@@ -2036,8 +2037,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     }
     const bool prepare_mtp_prompt = mtp_enabled() && io_.mtp.has_value();
     if (prepare_mtp_prompt &&
-        mtp_proposal_extent_ > static_cast<std::uint32_t>(io_.mtp->draft_tokens.ne[0])) {
-        throw std::logic_error("MTP proposal extent exceeds the configured draft window");
+        !within_plan(mtp_proposal_extent_ <= static_cast<std::uint32_t>(io_.mtp->draft_tokens.ne[0]))) {
+        throw PlanExceeded("MTP proposal extent exceeds the configured draft window");
     }
     int t0         = 0;
     bool probe_cut = false; // set_after_layers
@@ -2481,7 +2482,7 @@ runtime::ExecutionTiming TextContext::prefill_group(std::span<const PrefillGroup
         T += w.width;
         rows += lane.finalize ? 1 : 0;
     }
-    if (T > prefill_hidden_.ne[1]) { throw std::logic_error("a prefill group wider than the prefill hidden"); }
+    if (!within_plan(T <= prefill_hidden_.ne[1])) { throw PlanExceeded("a prefill group wider than the prefill hidden"); }
     // Every lane's bindings, released however the call ends.
     struct Bindings {
         std::span<const PrefillGroupLane> lanes;

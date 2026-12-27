@@ -2297,11 +2297,20 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
         throw std::logic_error("required tool grammar ended without a call");
     if (contract_->constrained && contract_->required) return {};
 
+    // Nobody acts on a cancelled turn's calls, and half a call is no text either.
+    if (reason == FinishReason::Cancelled && saw_tool_marker_) {
+        (void)markers_.take_held();
+        tool_region_.clear();
+        Terminal cancelled;
+        cancelled.diagnostics.marker_seen = true;
+        return cancelled;
+    }
+
     // A call the end left inside its arguments is a truncation only when the generation was cut
     // short; a turn the model ended there (a stop token or a stop string) wrote no complete call.
     bool cut_short = reason == FinishReason::OutputLimit ||
                      reason == FinishReason::ContextCapacity ||
-                     reason == FinishReason::Cancelled;
+                     reason == FinishReason::Cancelled; // inside a code span
     // Calls inside an open code span that the output ends with are its only region, on both routes, and only the end
     // of the model's own turn makes them calls.
     if (!saw_tool_marker_ && markers_.span_calls().active()) {

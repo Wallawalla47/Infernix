@@ -3345,6 +3345,44 @@ int test_repeated_call_text() {
     return failures;
 }
 
+// So does a string of a JSON answer, also one the prompt has begun; rows of an array that repeat are left alone.
+int test_repeated_answer_text() {
+    const Frontend frontend = make_frontend(resources());
+    int failures            = 0;
+    const auto run          = [&](const std::string& begun, const std::string& text, std::size_t width) {
+        infernix::PromptInput input;
+        input.options.enable_thinking = false;
+        input.messages.push_back({.role = infernix::ChatRole::User, .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+        if (!begun.empty()) {
+            input.messages.push_back({.role = infernix::ChatRole::Assistant, .parts = {{.kind = infernix::MessagePartKind::Text, .text = begun}}});
+            input.options.continuation = infernix::PromptContinuationMode::ContinueFinalAssistant;
+        }
+        const std::vector<infernix::TokenId> tokens = fixture_tokenizer().encode(text);
+        auto session     = frontend.make_output_session(frontend.prepare(input), {}, {}, {}, infernix::OutputConstraint::json_object());
+        std::size_t used = 0;
+        auto finish      = infernix::FinishReason::None;
+        while (used < tokens.size() && finish == infernix::FinishReason::None) {
+            const auto step = session.preview_model(std::span(tokens).subspan(used, std::min(width, tokens.size() - used)), 1U << 20,
+                                                    infernix::FinishReason::OutputLimit);
+            (void)session.commit_preview();
+            used += step.accepted_tokens;
+            finish = step.finish_reason;
+        }
+        failures += check((finish == infernix::FinishReason::OutputLimit) == session.tool_call_parse_diagnostics().repeated_answer_text,
+                          "the end of a repeated JSON string is not reported");
+        return finish == infernix::FinishReason::OutputLimit ? used : std::size_t{0};
+    };
+    std::string words, rows = "{\"rows\": [";
+    for (int i = 0; i < 6000; ++i) { words += " }"; }
+    for (int i = 0; i < 6000; ++i) { rows += "0, "; }
+    const std::size_t alone = run("", "{\"text\": \"" + words, 1);
+    failures += check(alone != 0 && run("", "{\"text\": \"" + words, 7) == alone && run("", "{\"text\": \"" + words, 200) == alone,
+                      "a repeated JSON string did not end at one token whatever the rounds");
+    failures += check(run("{\"text\": \"", words, 7) != 0, "a repeated string that the prompt began went on");
+    failures += check(run("", rows, 7) == 0, "rows of a JSON answer that repeat were ended");
+    return failures;
+}
+
 int test_reasoning_split(const Frontend& frontend) {
     infernix::ChatMessage message;
     message.role = infernix::ChatRole::User;
@@ -6190,6 +6228,7 @@ int main() try {
     failures += test_structured_tool_output();
     failures += test_deferred_tool_declarations();
     failures += test_repeated_call_text();
+    failures += test_repeated_answer_text();
     failures += test_constraint_warm_up();
     failures += test_tools_and_json_output();
     failures += test_tool_marker_after_quoted_marker();

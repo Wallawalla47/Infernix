@@ -25,6 +25,9 @@
 // is the shortage's alone (its finish and abort injection arms CUDA_CHECKs). And the bound is the other way round:
 // an overflow that failed a request does not count toward the eight, so nine in a row leave the Engine serving.
 //
+// A shortage may also strike in a call's place, or in the wait behind work that never ran (Fault::before, Fault::at_wait; candidates
+// IC-166): the two ways a real one comes. `run_all` does the sweep alone for those: failed, serving, cache, and nothing left held.
+//
 // Exact route (the caller's options turn fast paths off), so prefix reuse may not change any token.
 
 #include "core/device.h"
@@ -86,12 +89,13 @@ inline Outcome run(Engine& engine, const std::vector<TokenId>& prompt, std::uint
 }
 
 // Once the Engine is idle, every cached Device block of the prefix cache is evictable: nothing a failed release left
-// still pins one. Polled up to 2 s, while blocks pinned only by Host writes in flight land.
-inline bool nothing_pinned(Engine& engine, std::string& detail) {
+// still pins one. Polled up to 2 s, while blocks pinned only by Host writes in flight land. `tails`: completed requests since the cache
+// was last emptied, whose snapshots may each keep a partial last block, which the evictable ones count and the cached ones do not.
+inline bool nothing_pinned(Engine& engine, std::string& detail, std::uint32_t tails = 0) {
     RuntimeStats stats;
     for (int i = 0; i < 200; ++i) {
         stats = engine.runtime_stats();
-        if (stats.hybrid_evictable_blocks == stats.hybrid_cached_blocks) { return true; }
+        if (stats.hybrid_evictable_blocks >= stats.hybrid_cached_blocks && stats.hybrid_evictable_blocks <= stats.hybrid_cached_blocks + tails) { return true; }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     detail = std::to_string(stats.hybrid_evictable_blocks) + " of " + std::to_string(stats.hybrid_cached_blocks) +
@@ -123,14 +127,22 @@ inline bool state_slots_kept(Engine& engine, std::int64_t expected, std::string&
 // DeviceArena allocation of the worker's work.
 struct Fault {
     bool workspace = false;
+    infernix::testing::MemoryFault kind = infernix::testing::MemoryFault::After;
     [[nodiscard]] static Fault memory() { return {}; }
+    [[nodiscard]] static Fault before() { return {.kind = infernix::testing::MemoryFault::Before}; }
+    [[nodiscard]] static Fault at_wait() { return {.kind = infernix::testing::MemoryFault::AtWait}; }
     [[nodiscard]] static Fault from_argument(std::string_view argument) { return {.workspace = argument == "workspace"}; }
-    [[nodiscard]] const char* name() const { return workspace ? "workspace overflow" : "out-of-memory"; }
+    [[nodiscard]] const char* name() const {
+        return workspace                                              ? "workspace overflow"
+               : kind == infernix::testing::MemoryFault::Before ? "out-of-memory (in a call's place)"
+               : kind == infernix::testing::MemoryFault::AtWait ? "out-of-memory (at the wait behind lost work)"
+                                                                 : "out-of-memory";
+    }
     void request(std::uint64_t n) const {
         if (workspace) {
             runtime::testing::request_arena_fault(n);
         } else {
-            runtime::testing::request_memory_fault(n);
+            runtime::testing::request_memory_fault(n, kind);
         }
     }
     [[nodiscard]] std::uint64_t injections() const {
@@ -203,6 +215,8 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
     // INFERNIX_TEST_OOM_SWEEP_STRIDE=S every S-th count up to 4181 as well (a dense sweep, a few minutes): far more of
     // the windows between an acquisition and its owner's hold are hit.
     std::vector<std::uint64_t> sweep{1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2584, 4181};
+    const bool sweep_alone = fault.kind != infernix::testing::MemoryFault::After;
+    if (sweep_alone) { sweep = {1, 3, 8, 21, 55, 144, 377, 987, 2584}; }
     if (const char* stride = std::getenv("INFERNIX_TEST_OOM_SWEEP_STRIDE"); stride != nullptr && *stride != '\0') {
         const std::uint64_t step = std::max<std::uint64_t>(1, std::strtoull(stride, nullptr, 10));
         for (std::uint64_t n = 1; n <= 4181; n += step) { sweep.push_back(n); }
@@ -259,7 +273,13 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
             failures += check(fault.failed_with(outcome), label + ": failed with the " + fault.name() + " error (got '" +
                                                               outcome.error + "')");
         }
-        const Outcome after = run(engine, fresh, outputs, false);
+        const std::uint64_t reported = fault.injections();
+        Outcome after = run(engine, fresh, outputs, false);
+        // Work lost at the swept request's end (its snapshot's copy) may be reported to the next request alone.
+        if (fault.kind == infernix::testing::MemoryFault::AtWait && fault.injections() > reported && fault.failed_with(after)) {
+            std::printf("   %s: reported to the next request\n", label.c_str());
+            after = run(engine, fresh, outputs, false);
+        }
         failures += check(after.error.empty() && after.tokens == fresh_reference.tokens,
                           label + ": a fresh request after it returned its reference" +
                               (after.error.empty() ? std::string() : " (error '" + after.error + "')"));
@@ -268,7 +288,7 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
         // or its lane's release (Qwen4, Inkling 2) polls the swept request's Host writes, and no Program polls them
         // while it idles (a request's last writes keep its blocks pinned until the next request).
         std::string pinned, slots;
-        const bool unpinned = nothing_pinned(engine, pinned);
+        const bool unpinned = nothing_pinned(engine, pinned, outcome.error.empty() ? 1U : 0U);
         failures += check(unpinned, label + ": no cached block is left pinned" +
                                         (pinned.empty() ? std::string() : " (" + pinned + ")"));
         const bool slots_kept = state_slots_kept(engine, idle_slots, slots);
@@ -286,6 +306,8 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
                       "at least " + std::to_string(coverage.swept_failures) +
                           " swept request(s) failed with the injected fault");
     failures += check(recoveries >= failed, "RuntimeStats counted a recovery for every failed request");
+
+    if (sweep_alone) { return failures; }
 
     std::printf("== release%s\n", fault.workspace ? " (the shortage's alone: skipped)" : "");
     if (!fault.workspace) {

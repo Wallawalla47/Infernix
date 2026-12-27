@@ -109,6 +109,8 @@ struct ToolCallParseDiagnostics {
     ToolCallParseFallbackReason fallback_reason   = ToolCallParseFallbackReason::None;
     // The text of a call only repeated itself, so the turn was ended there as at its output limit (models/call_loop.h).
     bool repeated_call_text = false;
+    // The same inside a string of a JSON answer (the turn's output constraint, not a call).
+    bool repeated_answer_text = false;
     // Tolerant tool-call mode turned output the strict parser rejects into structured calls.
     bool tolerant_recovered = false;
     // Tolerant tool-call mode took the structured calls from a turn that ended inside its thinking.

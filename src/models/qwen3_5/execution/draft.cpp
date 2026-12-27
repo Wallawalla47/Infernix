@@ -8,6 +8,7 @@
 #include "models/qwen3_5/execution/workspace.h"
 
 #include "core/nvtx.h"
+#include "core/plan_exceeded.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/context_kv_materialize.h"
 #include "infernix/ops/dspine.h"
@@ -1129,11 +1130,11 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             // A tree round drafts its main chain at the drafter's width and verifies every tree
             // node.
             const bool tree_round = state.tree;
-            if (proposal_k == 0 || proposal_k > kDFlashDecodeMaximumDrafts || (proposal_k > k && !(tree_round && state.tree_free)) ||
+            if (!within_plan(!(proposal_k == 0 || proposal_k > kDFlashDecodeMaximumDrafts || (proposal_k > k && !(tree_round && state.tree_free)) ||
                 (!state.ngram && !tree_round && proposal_k != k) ||
                 (tree_round &&
-                 (state.ngram || width > ops::kSpeculativeTreeMaxNodes || (!state.tree_free && k < proposal_k + 1U)))) {
-                throw std::logic_error("neural proposal is outside its supported frame");
+                 (state.ngram || width > ops::kSpeculativeTreeMaxNodes || (!state.tree_free && k < proposal_k + 1U)))))) {
+                throw PlanExceeded("neural proposal is outside its supported frame");
             }
             // The drafter always runs at its own width. A neural round verifies at that width; a
             // batch>1 ngram round (and any at the fixed width) takes the drafter's proposals into its wider frame for rows
@@ -1196,8 +1197,8 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             // Constrained rounds build masks from the verified drafts, rows with and without a
             // copy alike; the Host reads them while the target model runs.
             const auto draft_count = static_cast<std::size_t>(k) * batch_size;
-            if (state.host_drafts.size() < draft_count) {
-                throw std::logic_error("DFlash host draft buffer is too small");
+            if (!within_plan(state.host_drafts.size() >= draft_count)) {
+                throw PlanExceeded("DFlash host draft buffer is too small");
             }
             const PinnedResult proposal{state.host_drafts.data(), drafts.data, draft_count * sizeof(TokenId)};
             store_pinned_group({&proposal, 1}, state.execution.device.stream);

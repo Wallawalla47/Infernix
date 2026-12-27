@@ -729,6 +729,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         if (reason.empty()) { reason = expert_ram_refusal(o, ledger); }
         if (reason.empty()) {
             const auto memory = plan_expert_ram(o, demand, host, true);
+            if (!automatic_host && !exclusive) { warn_host_context_displaces_experts(o, host, demand); }
             auto room = memory.expert_ram_bytes;
             if (exclusive && frames) {
                 // Leave a quarter of the frames' worth of RAM as

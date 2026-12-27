@@ -2546,6 +2546,7 @@ private:
                     }
                 } observation_ends{*instance_.program};
                 std::optional<UnitClock::Scope> clock(std::in_place, unit_clock_);
+                binding_                   = restoring ? nullptr : request;
                 auto reservation           = instance_.program->start_binding(
                     *request->base_plan, LaneId{*lane}, source,
                     restoring ? &*request->suspended : nullptr,
@@ -2559,6 +2560,7 @@ private:
                                     request->output.pending_control_tokens().size())
                                   : 1U);
                 clock.reset();
+                binding_.reset();
                 if (!reservation && !reservation.source_valid) {
                     trace_admission(*request, decision, "source no longer valid, next");
                     if (!restoring) {
@@ -3108,10 +3110,12 @@ private:
     // recovery aborts its context transaction); without it that state is not one it handles. False
     // then, or when the Program's cleanup failed; the caller then fails everything, as for any
     // other worker error.
-    // `failed_requests`, when given: the requests it failed.
+    // `failed_requests`, when given: the requests it failed. `fail_binding`: a queued request whose start_binding ended in the error fails
+    // too (it would meet the same error again); otherwise it stays queued and binds again.
     bool recover_locked(const std::exception_ptr& error, bool with_binding = false,
-                        std::uint32_t* failed_requests = nullptr, RecoveryCause cause = RecoveryCause::Unit) noexcept {
+                        std::uint32_t* failed_requests = nullptr, RecoveryCause cause = RecoveryCause::Unit, bool fail_binding = false) noexcept {
         device_error_after_release_ = nullptr; // this recovery covers a failure a release reported too
+        const auto binding          = std::exchange(binding_, nullptr);
         try {
             if ((materializing_ || context_owner_) && !with_binding) { return false; }
             // A paused request releases its suspended state as a cancelled one does, while the
@@ -3135,6 +3139,14 @@ private:
                 materializing_.reset();
                 request->suspended.reset();
                 complete_error_detached(request, error);
+                ++failed;
+            }
+            if (binding != nullptr && fail_binding) {
+                {
+                    std::lock_guard lock(queue_mutex_);
+                    std::erase(pending_, binding);
+                }
+                complete_error_detached(binding, error);
                 ++failed;
             }
             context_owner_.reset(); // a pausing owner holds its lane: it fails with the others below
@@ -3179,12 +3191,23 @@ private:
             return false;
         }
         std::uint32_t failed = 0;
-        if (!recover_locked(error, true, &failed, cause) ||
+        if (!recover_locked(error, true, &failed, cause, per_request) ||
             (per_request && failed == 0 && ++unit_recoveries_in_a_row_ >= kMaximumUnitRecoveries)) {
             fail_all_locked(error);
             return false;
         }
         return true;
+    }
+
+    // A unit that does not fit what the start sized for it (ArenaExhausted, PlanExceeded). The arena, or the check, refused before
+    // anything was written past the plan, so only the unit's own lanes hold its partial work: once the work it enqueued has
+    // drained, the running requests fail as for a RecoverableExecutionError (an internal error, not a retryable shortage: the
+    // same call shape overflows again) and the Engine serves on, however often a client retries the request
+    // (recover_unit_failure_locked's per_request). False when the Engine stopped.
+    bool recover_overflow_locked(const char* what) noexcept {
+        if (!settle_after_memory_exhausted()) { std::abort(); }
+        ++plan_overflow_recoveries_;
+        return recover_unit_failure_locked(error_or(internal_failure_error_, [&] { return RecoverableExecutionError(what); }), true);
     }
 
     // Every shortage of GPU memory the worker meets ends in one of these two. The error is not sticky: once the enqueued
@@ -3619,8 +3642,8 @@ private:
                 }
             }
             bool executed = false;
-            // A test's out-of-memory or workspace overflow injection (testing::request_memory_fault,
-            // request_arena_fault): armed on this thread once the request it is for has arrived (queued or resident),
+            // A test's out-of-memory, workspace overflow or plan injection (testing::request_memory_fault,
+            // request_arena_fault, request_plan_fault): armed on this thread once the request it is for has arrived (queued or resident),
             // so the idle cycles before it (1 ms apart since the timer resolution is held) do not count it down.
             const auto arm_fault = [&](std::atomic<std::uint64_t>& request, void (*arm)(std::uint64_t) noexcept) {
                 const std::uint64_t fault = request.load(std::memory_order_relaxed);
@@ -3635,8 +3658,11 @@ private:
                     arm(fault == testing::kMemoryFaultDisarm ? 0 : fault);
                 }
             };
-            arm_fault(testing::memory_fault_request(), &::infernix::testing::arm_memory_exhausted_here);
+            arm_fault(testing::memory_fault_request(), +[](std::uint64_t after) noexcept {
+                ::infernix::testing::arm_memory_exhausted_here(after, testing::memory_fault_kind().load(std::memory_order_relaxed));
+            });
             arm_fault(testing::arena_fault_request(), &::infernix::testing::arm_arena_exhausted_here);
+            arm_fault(testing::plan_fault_request(), &::infernix::testing::arm_plan_exceeded_here);
             try {
                 save_prefix_cache_if_due();
                 set_host_work_class(HostWorkClass::Control);
@@ -3908,19 +3934,11 @@ private:
             } catch (const DeviceMemoryExhausted& exhausted) {
                 if (!recover_shortage_locked(exhausted)) { return; }
                 executed = true;
-            } catch (const ArenaExhausted& overflow) {
-                // A workspace too small for the unit (a plan that missed an allocation, GitHub #115). The arena
-                // refused before writing past it, so only the unit's own lanes hold its partial work: once the work
-                // it enqueued has drained, the running requests fail as for a RecoverableExecutionError (an internal
-                // error, not a retryable shortage: the same call shape overflows again) and the Engine serves on,
-                // however often a client retries the request (recover_unit_failure_locked's per_request).
-                if (!settle_after_memory_exhausted()) { std::abort(); }
-                ++arena_exhausted_recoveries_;
-                if (!recover_unit_failure_locked(
-                        error_or(internal_failure_error_, [&] { return RecoverableExecutionError(overflow.what()); }),
-                        true)) {
-                    return;
-                }
+            } catch (const ArenaExhausted& overflow) { // a workspace too small for the unit (a plan that missed an allocation, GitHub #115)
+                if (!recover_overflow_locked(overflow.what())) { return; }
+                executed = true;
+            } catch (const PlanExceeded& overflow) { // a unit past a table or its reserved pages (IC-119)
+                if (!recover_overflow_locked(overflow.what())) { return; }
                 executed = true;
             } catch (...) {
                 auto error = std::current_exception();
@@ -3981,6 +3999,7 @@ private:
     std::uint64_t next_publication_order_ = 1;
     std::array<std::shared_ptr<Request>, kMaximumConcurrency> slots_{};
     std::optional<MaterializingRequest> materializing_;
+    std::shared_ptr<Request> binding_; // the queued request start_binding works for; still named after it ended in an exception (recover_locked)
     std::optional<AdmissionDecision> admission_decision_;
     std::uint64_t admission_generation_ = 1;
     std::shared_ptr<Request> context_owner_;
@@ -4070,9 +4089,9 @@ private:
         RecoverableExecutionError("the unit failed and its state was discarded"));
     // fail_all_locked's takeover of the queue: its storage exists before any failure.
     std::deque<std::shared_ptr<Request>> failing_pending_;
-    // worker: units recovered (RecoverableExecutionError, out of device memory, a workspace overflow) since the last
+    // worker: units recovered (RecoverableExecutionError, out of device memory, a unit past its plan) since the last
     // unit that succeeded; the kMaximumUnitRecoveries-th in a row stops the Engine. And the out-of-memory and
-    // workspace overflow recoveries (cumulative, RuntimeStats::device_memory_recoveries and
+    // plan overflow recoveries (cumulative, RuntimeStats::device_memory_recoveries and
     // workspace_overflow_recoveries).
     static constexpr std::uint32_t kMaximumUnitRecoveries = 8;
     std::uint32_t unit_recoveries_in_a_row_     = 0;
@@ -4081,7 +4100,7 @@ private:
     // A device failure a Program reported after releasing a lane in place (note_device_error_after_release).
     std::exception_ptr device_error_after_release_;
     std::uint64_t memory_exhausted_recoveries_ = 0;
-    std::uint64_t arena_exhausted_recoveries_  = 0;
+    std::uint64_t plan_overflow_recoveries_    = 0;
     std::shared_ptr<Request> next_turn_request_;           // worker: the pass queued, binding or resident
     // worker: the requests one expiry sweep takes from the queue, and whether each expired (else it was cancelled);
     // reserved at startup (expire_pending_requests).

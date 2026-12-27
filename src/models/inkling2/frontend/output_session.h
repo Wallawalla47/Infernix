@@ -92,6 +92,7 @@ public:
         // The turn's matcher (constraints.h), or null: the turn is free. It reads every token the session commits,
         // the thinking control's included.
         std::shared_ptr<text::GrammarSession> grammar;
+        bool json_answer = false; // it holds the turn's answer to JSON
         // The prompt ended with the answer's opener (PromptOptions::open_answer): the first token is the answer's.
         bool answer_opened = false;
         // The tools a call written in an XML notation the model was not given may name (candidates JC-01): a

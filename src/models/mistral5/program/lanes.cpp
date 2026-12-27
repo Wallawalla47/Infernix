@@ -2,9 +2,11 @@
 #include "models/mistral5/program/prompt_taps.h"
 
 #include "core/range_batch.h"
+#include "core/plan_exceeded.h"
 #include "infernix/ops/sampling.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_holds.h"
+#include "runtime/contract/recovery.h"
 
 #include <algorithm>
 #include <atomic>
@@ -619,8 +621,8 @@ runtime::ExecutionTiming Program::append_forced_tokens(std::span<const SequenceH
     const auto start = Clock::now();
     if (pending_ || !stride || tokens.size() != rows.size() * stride) { throw std::logic_error("bad control span"); }
     for (const auto s : rows) {
-        if (lane(s).tokens.size() + stride > static_cast<std::size_t>(plan_.context + 1)) {
-            throw std::logic_error("Mistral 5 control beyond context");
+        if (!within_plan(lane(s).tokens.size() + stride <= static_cast<std::size_t>(plan_.context + 1))) {
+            throw PlanExceeded("Mistral 5 control beyond context");
         }
     }
     for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -819,25 +821,32 @@ void Program::fail_all_cleanup() noexcept {
 }
 
 bool Program::recover_after_failure(runtime::RecoveryCause cause) noexcept {
-    const bool shortage = cause == runtime::RecoveryCause::MemoryShortage;
-    const bool refill   = cache_ && (shortage || cache_->half_changed());
-    if (refill) { cache_->forget_loans(); }
-    const auto a = cudaStreamSynchronize(device_.stream);
-    const auto b = cudaStreamSynchronize(device_.transfer_stream);
-    const bool staged = stage_.drain();
-    fail_all_cleanup();
-    if (shortage && prefix_) { ledger_.rebuild(*prefix_); }
-    // A failed service or a missed heartbeat poisons its shared
-    // channel. Do not admit another round on that instance.
-    if (a != cudaSuccess || b != cudaSuccess || !staged ||
-        (expert_error_ && *static_cast<const std::uint32_t*>(expert_error_->data()))) {
-        return false;
-    }
-    if (refill) {
-        if (!cache_->rebuild(device_.stream)) { return false; }
-        if (elastic_) { elastic_->resync(); }
-    }
-    return true;
+    struct Steps {
+        Program& p;
+        void open_gates() {} // no round of this family waits for the host behind a gate
+        bool needs_refill(runtime::RecoveryCause why) const {
+            return p.cache_ && (why == runtime::RecoveryCause::MemoryShortage || p.cache_->half_changed());
+        }
+        void forget_loans() { p.cache_->forget_loans(); }
+        bool wait() {
+            const auto calls  = cudaStreamSynchronize(p.device_.stream), copies = cudaStreamSynchronize(p.device_.transfer_stream);
+            const bool staged = p.stage_.drain();
+            return calls == cudaSuccess && copies == cudaSuccess && staged;
+        }
+        void release_requests(runtime::RecoveryCause) { p.fail_all_cleanup(); }
+        void forget_rounds() {} // fail_all_cleanup's
+        // A failed service or a missed heartbeat poisons its shared channel: no round is admitted on that instance.
+        bool reset_services() { return !p.expert_error_ || *static_cast<const std::uint32_t*>(p.expert_error_->data()) == 0; }
+        bool rebuild_stores(runtime::RecoveryCause why, bool refill) {
+            if (why == runtime::RecoveryCause::MemoryShortage && p.prefix_) { p.ledger_.rebuild(*p.prefix_); }
+            if (refill) {
+                if (!p.cache_->rebuild(p.device_.stream)) { return false; }
+                if (p.elastic_) { p.elastic_->resync(); }
+            }
+            return true;
+        }
+    };
+    return runtime::recover_program(Steps{*this}, cause);
 }
 
 PhysicalUsage Program::physical_usage() const noexcept {

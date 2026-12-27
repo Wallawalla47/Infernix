@@ -2,6 +2,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/execution_context.h"
 #include "core/paged_kv_cache.h"
+#include "core/plan_exceeded.h"
 #include <algorithm>
 #include <cmath>
 #include <iterator>
@@ -461,9 +462,9 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
             std::max(coverage[lane].main_frontier, request.held_extent.main_frontier);
         coverage[lane].backend_frontier =
             std::max(coverage[lane].backend_frontier, request.held_extent.backend_frontier);
-        if (demands[lane].main_frontier > coverage[lane].main_frontier ||
-            demands[lane].backend_frontier > coverage[lane].backend_frontier) {
-            throw std::logic_error("execution exceeds the retained recovery capacity");
+        if (!within_plan(demands[lane].main_frontier <= coverage[lane].main_frontier &&
+                         demands[lane].backend_frontier <= coverage[lane].backend_frontier)) {
+            throw PlanExceeded("execution exceeds the retained recovery capacity");
         }
         if (request.permit) {
             if (request.permit->kind != unit.kind || request.permit->tokens != unit.tokens ||

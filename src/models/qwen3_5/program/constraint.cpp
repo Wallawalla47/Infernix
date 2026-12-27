@@ -3,6 +3,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 
 #include "core/device.h"
+#include "core/plan_exceeded.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -47,8 +48,8 @@ void ProgramImpl::stage_constraint_columns(std::span<const ConstraintRow> rows,
                                            std::uint32_t width) {
     if (!io.constraint) { return; }
     const std::size_t columns = rows.size() * width;
-    if (columns > static_cast<std::size_t>(kTokenConstraintColumns)) {
-        throw std::logic_error("constrained round is wider than its descriptor table");
+    if (!within_plan(columns <= static_cast<std::size_t>(kTokenConstraintColumns))) {
+        throw PlanExceeded("constrained round is wider than its descriptor table");
     }
     bool constrained = false;
     for (const ConstraintRow& row : rows) { constrained = constrained || row.plan != nullptr; }

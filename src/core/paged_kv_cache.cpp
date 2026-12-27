@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "core/host_kv_arena.h"
 #include "core/range_batch.h"
+#include "core/plan_exceeded.h"
 
 #include <algorithm>
 #include <limits>
@@ -516,9 +517,8 @@ void DeviceKVPagePool::materialize(DeviceKVPageReservation& reservation,
 }
 
 DeviceKVPageLease DeviceKVPagePool::materialize_one(DeviceKVPageReservation& reservation) {
-    if (!reservation.belongs_to(*this) || reservation.pages_ == 0) {
-        throw std::invalid_argument("Paged KV single-page materialization exceeds reservation");
-    }
+    if (!reservation.belongs_to(*this)) { throw std::invalid_argument("Paged KV single-page materialization has a foreign reservation"); }
+    if (!within_plan(reservation.pages_ != 0)) { throw PlanExceeded("a sequence needs more KV pages than it reserved"); }
     if (free_page_runs_.empty()) {
         throw std::logic_error("Paged KV reservation invariant was violated");
     }
@@ -1263,7 +1263,7 @@ std::int32_t* KVExecutionTablePool::writable_shadow(KVExecutionRowHandle row_han
     if (count != 0 && fence.end > fence.begin && capture == cudaStreamCaptureStatusNone) {
         const std::uint64_t end = static_cast<std::uint64_t>(logical_begin) + count;
         const bool overlaps     = logical_begin < fence.end && fence.begin < end;
-        cudaError_t status      = cudaEventQuery(fence.event);
+        cudaError_t status      = event_state(fence.event);
         // The fence tracks one stream; a copy queued on another is settled before the next.
         if (status == cudaErrorNotReady && (overlaps || stream != fence.stream)) {
             status = cudaEventSynchronize(fence.event);

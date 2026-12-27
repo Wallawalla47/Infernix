@@ -487,6 +487,9 @@ request and an extension of the failed one (nothing of it may be cached after a 
 completes; and eight failures in a row stop the Engine. After each swept failure no cached block stays
 pinned and no Device state slot is left reserved. `INFERNIX_TEST_OOM_SWEEP_STRIDE=S` adds every S-th count
 up to 4181 to the sweep (28: 166 counts, about 5 minutes on the NVFP4 27B and 15 on FP4-Local).
+The sweep runs three times, once for each way a shortage can strike (`testing::MemoryFault`): after the call's work is enqueued,
+in the call's place, so that its work never runs, and at the next wait or poll behind a launch or copy that was left out
+without a word, as when Windows cannot page a buffer in. The last two do the sweep alone, over nine counts.
 `infernix_qwen4_workspace_overflow_real_test` and `infernix_qwen3_5_workspace_overflow_real_test` run the same
 case with the argument `workspace`: the N-th workspace arena allocation of the Engine's work overflows
 (`ArenaExhausted`, as a plan that missed an allocation does, GitHub #115), and the request in flight fails with
@@ -921,6 +924,11 @@ reproducible route too (Muse Glimmer) to equal an uncached run, also after a pau
 compute the history as the next request renders it, after a text and after a tool call; `slow_grammar` requires a lone prompt to run
 beside its grammar's compile but for its last unit, while other requests are served. A family is a record in
 `tests/models/conformance/family_record.h`; a scenario it does not support is named there with the reason.
+`infernix_frontend_contract_test` (CPU) holds the four chat frontends to the same rules: stops, raw output, cancellation at every point of a
+reply, thinking budgets and loop guards whatever the rounds, histories with a call or a result missing, tool declarations, calls and
+prompt lengths. A family's record (`tests/models/conformance/frontend/family.h`) names the rules it cannot follow and the known
+differences; one that no longer occurs fails the test too. Qwen's needs no files, the others
+`INFERNIX_TEST_INKLING_TOKENIZER_DIR`, `INFERNIX_TEST_MISTRAL5_TEKKEN` and `INFERNIX_TEST_MUSE_RELEASE_METADATA`.
 `infernix_inkling2_lossless_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT`) checks the `--lossless` route's cache form
 (generation) against its window form (scoring), the exact oracle: a 1,226-token sequence's logits byte for byte over
 calls of mixed widths (one wider than a sliding visit's ring, single-column decode calls, calls across the ring's wrap
@@ -1033,6 +1041,22 @@ python3 tools/smoke/serve_thinking_preservation.py \
 
 The shared messages are in
 [`fixtures/serve/qwen3_6_thinking_preservation.json`](fixtures/serve/qwen3_6_thinking_preservation.json).
+
+## Checked builds
+
+`-DINFERNIX_MEMORY_CHECKS=ON` compiles the host code with AddressSanitizer and the standard library's own bounds checks: a test ends at
+the first access outside a `vector`, `span`, `string_view` or `array`, or to freed memory. A tree of its own, for the CPU tests, before
+a release or after a change to code that walks buffers:
+
+```bash
+cmake -S . -B build-checked -DBUILD_TESTING=ON -DINFERNIX_BUILD_APPS=OFF -DINFERNIX_MEMORY_CHECKS=ON ...
+cmake --build build-checked -j 4
+INFERNIX_TEST_TIMEOUT_SCALE=20 ctest --test-dir build-checked -L cpu -j 4 --output-on-failure
+```
+
+The programs need the compiler's `bin` folder on `PATH` (Windows: `clang_rt.asan_dynamic-x86_64.dll`), about 25 GB of disk and, for the
+grammar tests, 8 to 20 times as long. Kernels are not covered: for those, `compute-sanitizer --tool memcheck` runs an operator's test
+program as it is ([`tools/op_memcheck.py`](../tools/op_memcheck.py)).
 
 ## The list of this machine's artifacts
 

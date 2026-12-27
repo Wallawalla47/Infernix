@@ -645,7 +645,7 @@ struct Frontend::Impl {
                                   options.withdrawn_tool_names.end()) {
                     continue;
                 }
-                tools->names.insert(name);
+                if (!tools->names.insert(name).second) { throw std::invalid_argument("two tools are named " + name); }
                 DeclaredTool declared{.name = name, .declaration_index = declaration};
                 if (fn.contains("parameters") && !fn.at("parameters").is_null()) {
                     declared.parameters = fn.at("parameters").dump();
@@ -942,6 +942,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     settings.thinking_control = impl_->thinking_control;
     settings.rules            = std::move(rules);
     settings.grammar          = std::move(matcher);
+    settings.json_answer      = constraint && text::is_json(constraint->kind);
     settings.answer_opened    = prompt.data().answer_opened;
     return OutputSession(std::move(settings));
 }

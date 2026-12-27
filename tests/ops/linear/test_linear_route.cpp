@@ -15,7 +15,7 @@ namespace {
 
 using namespace infernix;
 using namespace infernix::ops;
-using detail::LinearRouteKind;
+using ops::detail::LinearRouteKind;
 
 int failures = 0;
 
@@ -27,7 +27,7 @@ void check(bool condition, const char* what) {
 }
 
 LinearRouteKind kind(QType format, QuantLayout layout, std::int32_t n, std::int32_t k) {
-    return detail::linear_route_summary(format, layout, n, k).kind;
+    return ops::detail::linear_route_summary(format, layout, n, k).kind;
 }
 
 } // namespace
@@ -46,14 +46,14 @@ int main() {
 
     // The report agrees with the selection at every width.
     for (const std::int32_t t : kWidths) {
-        check(detail::select_bf16_a16_launch(kOddN, kOddK, t) == detail::select_bf16_general_launch(t),
+        check(ops::detail::select_bf16_a16_launch(kOddN, kOddK, t) == ops::detail::select_bf16_general_launch(t),
               "an unregistered BF16 shape takes the runtime-shape kernel");
-        check(detail::select_q8_a16_launch(kOddN, kOddK, t, LinearRoutes::Exact) ==
-                  detail::select_q8_a16_launch(kOddN + 16, kOddK + 128, t, LinearRoutes::Exact),
+        check(ops::detail::select_q8_a16_launch(kOddN, kOddK, t, LinearRoutes::Exact) ==
+                  ops::detail::select_q8_a16_launch(kOddN + 16, kOddK + 128, t, LinearRoutes::Exact),
               "unregistered Q8 shapes share the runtime-shape kernels");
     }
 
-    const auto odd = detail::linear_route_summary(QType::Q8_G32_FP16, QuantLayout::RowSplit, kOddN, kOddK);
+    const auto odd = ops::detail::linear_route_summary(QType::Q8_G32_FP16, QuantLayout::RowSplit, kOddN, kOddK);
     check(odd.column_invariant == linear_column_invariant_route(QType::Q8_G32_FP16, kOddN, kOddK), "the column-invariant answer is linear()'s");
 
     if (failures == 0) { std::cout << "linear_route: ok\n"; }

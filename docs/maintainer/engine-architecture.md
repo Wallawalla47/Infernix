@@ -592,8 +592,11 @@ lazily, or a synchronization the driver could not page the work in for), which `
 wherever the call is, so in the middle of a unit. That error is not sticky: the Engine first waits
 for the device's enqueued work (`settle_after_memory_exhausted`) and aborts if the device then reports
 any other error. Work enqueued before the call that reports the shortage may never have run (a wait can be the
-first to say so), and an operation between the call and the last good one may have stopped half way. So
-`Program::recover_after_failure` gets the cause: after `RecoveryCause::MemoryShortage` a Program keeps nothing beside its
+first to say so: work counts as done behind a `CUDA_CHECK`ed wait or `event_state`, never behind a bare `cudaEventQuery`), and an
+operation between the call and the last good one may have stopped half way. So
+`Program::recover_after_failure` gets the cause and does its steps in the one order of `runtime/contract/recovery.h` (open the
+gates, forget the loans, wait, release the requests, forget the rounds, reset the services, rebuild the stores; a family that lacks a
+step does not compile): after `RecoveryCause::MemoryShortage` a Program keeps nothing beside its
 weights. It releases its lanes without endpoints, empties the prefix cache, fills the expert cache again from
 its ranking (`ExpertResidency::rebuild`) and the drafter's expert pool from its first experts, and ends every frame
 loan (`forget_loans`: a holder that gives one back later only clears it). An expert-cache operation that an exception
@@ -605,7 +608,10 @@ which is a planning defect (GitHub #115: a plan that missed a trimmed layer's al
 wherever the allocation is, also in the middle of a unit. The arena refuses before anything is written past
 it, so only the unit's own lanes hold its partial work; `rethrow_with_context` keeps its kind, and the
 Engine settles the device as for an out-of-memory error, then recovers. Its requests fail with an internal
-error, not a retryable shortage: the same call shape overflows again until the plan is fixed. For all three,
+error, not a retryable shortage: the same call shape overflows again until the plan is fixed. `PlanExceeded`
+(`core/plan_exceeded.h`) is the same defect found by a check on the host: a unit wider or longer than a table, a buffer or its
+reserved KV pages, thrown before anything is written past them and handled alike. Every such check asks `within_plan`, which a
+test can make answer no; a broken ownership or a wrong state is not one and still ends the Engine. For all four,
 the Engine fails the requests holding lanes, the paused requests and a
 binding, restore or pause in flight (a paused request's suspended state is released first, as for a
 cancellation), the Program releases the lanes and aborts its context transaction, and queued requests

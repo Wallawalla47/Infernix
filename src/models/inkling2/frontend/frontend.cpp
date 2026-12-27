@@ -495,7 +495,7 @@ struct Frontend::Impl {
             for (const std::string& tool : *list) {
                 DeclaredTool declared = declared_tool(parse_object(tool, "a tool declaration"), index++);
                 if (listed && withdrawn(declared.name)) { continue; }
-                names->declared.insert(declared.name);
+                if (!names->declared.insert(declared.name).second) { throw std::invalid_argument("two tools are named " + declared.name); }
                 names->tools.push_back(std::move(declared));
             }
         }
@@ -810,6 +810,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     // tool_choice none: the turn makes no call (its grammar has none, or, free, a call is text).
     settings.tools         = tool_choice.mode == ToolChoiceMode::None ? nullptr : prompt.data().tools;
     settings.grammar       = std::move(matcher);
+    settings.json_answer   = constraint && text::is_json(constraint->kind);
     settings.answer_opened = prompt.data().answer_opened;
     settings.constrained_calls = tools.has_value() && settings.tools != nullptr;
     // Calls written in the XML notation the model drifts into (candidates JC-01: 18 of 50 calls on Basalt #540's

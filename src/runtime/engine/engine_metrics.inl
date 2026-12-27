@@ -281,7 +281,7 @@ void EngineCore<Instance>::publish_runtime_stats() {
     snapshot.no_progress_seconds      = stall_.seconds(Clock::now());
     snapshot.no_progress_recoveries   = no_progress_recoveries_;
     snapshot.device_memory_recoveries      = memory_exhausted_recoveries_;
-    snapshot.workspace_overflow_recoveries = arena_exhausted_recoveries_;
+    snapshot.workspace_overflow_recoveries = plan_overflow_recoveries_;
     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
         if (slots_[lane] == nullptr) { continue; }
         ++snapshot.running_requests;

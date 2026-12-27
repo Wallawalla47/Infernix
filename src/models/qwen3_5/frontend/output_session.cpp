@@ -90,6 +90,7 @@ struct DecoderState {
     std::optional<std::string> quote_probe;
     bool opened_by_token = false; // the open call's first byte, still to read, is the token that opened it
     CallLoopGuard call_loop;      // over the turn's calls
+    JsonAnswerLoopGuard answer_loop; // over a JSON answer's strings
 };
 
 inline constexpr std::string_view kToolCallClose = "</tool_call>";
@@ -385,7 +386,7 @@ public:
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
          std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_,
          std::unique_ptr<text::GrammarSession> grammar_, std::string_view continuation,
-         bool combined_)
+         bool combined_, bool json_answer_)
         : tokenizer(std::move(tokenizer_)), markers(markers_), policy(std::move(policy_)),
           thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
@@ -397,7 +398,7 @@ public:
           tool_call_output(output.raw ? nullptr : std::move(tool_call_output_),
                            output.tool_name_max_length, output.tolerant_tool_calls),
           grammar(std::move(grammar_)), combined(combined_),
-          constrained_content(grammar && (combined_ || !tool_call_output.constrained())) {
+          constrained_content(grammar && (combined_ || !tool_call_output.constrained())), json_answer(json_answer_) {
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
         }
@@ -422,6 +423,7 @@ public:
         framing = fi::ReasoningCursor(starts_in_reasoning, reasoning_format);
         if (!continuation.empty()) {
             saw_content = true;
+            if (json_answer) { state.answer_loop.read(continuation); }
             // The client's prefix: a `<tool_call>` it spells is the opener it continues.
             if (combined)
                 branch = continuation.starts_with(fi::kToolCallOpen)
@@ -505,6 +507,7 @@ public:
     bool combined                 = false;
     // The grammar constrains the answer's text (alone, or beside tools), not only its tool calls.
     bool constrained_content      = false;
+    bool json_answer              = false; // that text is JSON
     bool saw_content              = false;
     ConstraintOutputBranch branch = ConstraintOutputBranch::Undecided;
 };
@@ -547,11 +550,11 @@ OutputSession::OutputSession(
     ThinkingControlOptions thinking,
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
-    std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined)
+    std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined, bool json_answer)
     : impl_(std::make_unique<Impl>(std::move(tokenizer), markers, reasoning_format, std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
-                                   std::move(grammar), continuation, combined)) {}
+                                   std::move(grammar), continuation, combined, json_answer)) {}
 
 bool OutputSession::constrained() const noexcept { return impl_ && impl_->grammar; }
 
@@ -661,7 +664,8 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         const fi::ReasoningCursor::Step framing = impl_->preview_framing.step(reasoning_close, decoded.bytes);
         if (framing.canonical) { impl_->preview_execution_split_after = count; }
 
-        if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
+        const bool thinking = impl_->preview_state.in_reasoning;
+        if (thinking) { ++impl_->preview_state.reasoning_tokens; }
         // The close token is the last thinking token; its spelling in ordinary tokens is not.
         if (framing.reasoning) { ++impl_->preview_state.canonical_reasoning_tokens; }
         if (framing.reasoning) {
@@ -729,8 +733,12 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             return complete(count, FinishReason::StopToken);
         }
         impl_->record_tool_call(token, bytes);
-        if (in_call) { impl_->preview_state.call_loop.read(bytes); }
-        if (impl_->preview_state.call_loop.detected()) {
+        if (in_call) {
+            impl_->preview_state.call_loop.read(bytes);
+        } else if (impl_->json_answer && !thinking) {
+            impl_->preview_state.answer_loop.read(bytes);
+        }
+        if (impl_->preview_state.call_loop.detected() || impl_->preview_state.answer_loop.detected()) {
             terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
             return complete(count, FinishReason::OutputLimit);
         }
@@ -975,7 +983,10 @@ bool OutputSession::has_tool_calls() const noexcept {
 }
 
 ToolCallParseDiagnostics OutputSession::tool_call_parse_diagnostics() const noexcept {
-    return impl_ != nullptr ? impl_->tool_call_parse : ToolCallParseDiagnostics{};
+    if (impl_ == nullptr) { return {}; }
+    ToolCallParseDiagnostics out = impl_->tool_call_parse;
+    out.repeated_answer_text     = impl_->state.answer_loop.detected();
+    return out;
 }
 
 std::uint32_t OutputSession::reasoning_tokens() const noexcept {

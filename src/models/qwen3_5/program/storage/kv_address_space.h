@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen3_5/program/storage/logical_kv_store.h"
+#include "core/plan_exceeded.h"
 
 #include <algorithm>
 #include <array>
@@ -430,8 +431,8 @@ public:
                                  cudaStream_t stream) {
         Address& address           = require_active(handle);
         const std::uint32_t target = pages_for_tokens(tokens);
-        if (target > address.page_count + address.reservation.pages()) {
-            throw std::invalid_argument(
+        if (!within_plan(target <= address.page_count + address.reservation.pages())) {
+            throw PlanExceeded(
                 "KV coverage exceeds reserved unit growth: tokens=" + std::to_string(tokens) +
                 " required_pages=" + std::to_string(target) +
                 " mapped_pages=" + std::to_string(address.page_count) +

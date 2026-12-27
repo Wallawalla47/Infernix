@@ -1,4 +1,5 @@
 #include "models/inkling2/program/program_impl.h"
+#include "core/plan_exceeded.h"
 
 namespace infernix::models::inkling2::detail {
 
@@ -9,9 +10,9 @@ void ProgramImpl::reserve_pages(std::uint32_t lane, std::uint32_t pages) {
         kv.reservation = pool_->make_empty_reservation();
         return;
     }
-    if (!make_room(pages)) { throw std::logic_error("Inkling 2: the KV pool cannot hold the lane's pages"); }
+    if (!within_plan(make_room(pages))) { throw PlanExceeded("Inkling 2: the KV pool cannot hold the lane's pages"); }
     std::optional<DeviceKVPageReservation> reserved = pool_->reserve(pages);
-    if (!reserved) { throw std::logic_error("Inkling 2: the KV pool cannot hold the lane's pages"); }
+    if (!reserved) { throw PlanExceeded("Inkling 2: the KV pool cannot hold the lane's pages"); }
     kv.reservation = std::move(*reserved);
 }
 
@@ -74,8 +75,8 @@ void ProgramImpl::map_lane_pages(std::uint32_t lane, std::int32_t end) {
     const auto need = static_cast<std::uint32_t>((end + ops::inkling2::kKeyUnit - 1) / ops::inkling2::kKeyUnit);
     if (need <= kv.mapped) { return; }
     // A page past the reservation would leave the row naming the scratch page: the unit reserved too little.
-    if (need > lane_pages() || !kv.reservation.valid() || need - kv.mapped > kv.reservation.pages()) {
-        throw std::logic_error("Inkling 2: a call writes past its lane's reserved pages");
+    if (!within_plan(need <= lane_pages() && kv.reservation.valid() && need - kv.mapped <= kv.reservation.pages())) {
+        throw PlanExceeded("Inkling 2: a call writes past its lane's reserved pages");
     }
     std::vector<DeviceKVPageHandle> fresh;
     fresh.reserve(need - kv.mapped);

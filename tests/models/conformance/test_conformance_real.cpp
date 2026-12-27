@@ -16,6 +16,7 @@
 #include "models/conformance/family_record.h"
 #include "models/conformance/memory.h"
 #include "models/conformance/paused.h"
+#include "models/conformance/plan.h"
 #include "models/conformance/reply.h"
 #include "models/conformance/requests.h"
 #include "models/conformance/side_by_side.h"
@@ -43,7 +44,7 @@ struct Scenario {
     int (*run)(const FamilyRecord&, const char* artifact);
 };
 constexpr Scenario kScenarios[] = {{"withdrawal", withdrawal}, {"requests", requests}, {"branch", branch}, {"paused", paused}, {"paused_prompt", paused_prompt},
-                                   {"memory", memory},         {"reply", reply},       {"next_turn", next_turn},
+                                   {"memory", memory},         {"plan", plan},         {"reply", reply},       {"next_turn", next_turn},
                                    {"tool_hold", tool_hold},   {"waiting", waiting},   {"paused_counts", paused_counts},
                                    {"turn_start", turn_start}, {"turn_start_pass", turn_start_pass}, {"turn_start_paused", turn_start_paused},
                                    {"hold_end", hold_end},     {"packed_rows", packed_rows},

@@ -36,6 +36,7 @@ struct State {
     bool opened_call                    = false;
     LoopGuard loop;
     CallLoopGuard call_loop; // over the turn's calls
+    JsonAnswerLoopGuard answer_loop; // over a JSON answer's strings
 };
 
 } // namespace
@@ -128,14 +129,14 @@ public:
         if (after == Phase::Name && before != Phase::Name) { state.opened_call = true; }
     }
 
-    // The turn ends: `turn_ended` (its end token) closes an open call; a limit or a cancellation makes it text. The parser
+    // The turn ends: `turn_ended` (its end token) closes an open call; a limit makes it text, a cancellation drops it. The parser
     // held the text's last white space until here: with `stops` a stop string in it still ends the text there (true).
-    bool terminalize(State& state, PublishedOutput& emitted, bool turn_ended, bool stops = true) const {
+    bool terminalize(State& state, PublishedOutput& emitted, bool turn_ended, bool stops = true, bool cancelled = false) const {
         ReplyText out;
         const Phase before = state.parser.phase();
         stops              = stops && before != Phase::Name && before != Phase::Args; // a call's text matches none
         StopMatch match;
-        state.parser.finish(out, turn_ended);
+        state.parser.finish(out, turn_ended, cancelled);
         if (raw) {
             if (!state.raw_utf8.empty()) {
                 state.raw_utf8.clear();
@@ -259,8 +260,12 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             m.stop_at(state, match, m.preview_output);
             return complete(match.committed_tokens, FinishReason::StopString);
         }
-        if (in_call) { state.call_loop.read(m.s.tokenizer->decoded_token(token).bytes); }
-        if (state.call_loop.detected()) {
+        if (in_call) {
+            state.call_loop.read(m.s.tokenizer->decoded_token(token).bytes);
+        } else if (m.s.json_answer && (state.parser.phase() == Phase::Content || state.parser.phase() == Phase::Text)) {
+            state.answer_loop.read(m.s.tokenizer->decoded_token(token).bytes);
+        }
+        if (state.call_loop.detected() || state.answer_loop.detected()) {
             m.terminalize(state, m.preview_output, false, false);
             return complete(count, FinishReason::OutputLimit);
         }
@@ -373,7 +378,7 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     }
     m.begin_preview();
     m.preview.control_pending = false;
-    m.terminalize(m.preview, m.preview_output, false, false);
+    m.terminalize(m.preview, m.preview_output, false, false, reason == FinishReason::Cancelled);
     m.preview_finish_reason = reason;
     m.preview_ready         = true;
     return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
@@ -461,6 +466,7 @@ ToolCallParseDiagnostics OutputSession::tool_call_parse_diagnostics() const noex
     if (impl_ == nullptr) { return {}; }
     ToolCallParseDiagnostics out = impl_->committed.parser.diagnostics();
     out.repeated_call_text       = impl_->committed.call_loop.detected();
+    out.repeated_answer_text     = impl_->committed.answer_loop.detected();
     return out;
 }
 

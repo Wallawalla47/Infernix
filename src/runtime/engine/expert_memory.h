@@ -123,6 +123,15 @@ struct AutoHostTier {
 [[nodiscard]] AutoHostTier plan_auto_host_tier(const HostMemorySnapshot& snapshot,
                                                expert_offload::HostMemoryDemand demand) noexcept;
 
+// The largest prefix cache in RAM that leaves every expert there (auto_host_context_bytes), where the one `demand` names is why
+// they do not all fit; empty where they do, or would not without it either.
+[[nodiscard]] std::optional<std::uint64_t> host_context_beside_experts(const HostMemorySnapshot& snapshot,
+                                                                       expert_offload::HostMemoryDemand demand) noexcept;
+// A Warning where host_context_beside_experts names one: a fixed --host-context-mib is set aside before the experts (auto takes
+// what they leave). For a start whose RAM is to hold every expert (not the exclusive layout) and whose size is the user's.
+void warn_host_context_displaces_experts(const EngineOptions& options, const HostMemorySnapshot& snapshot,
+                                         const expert_offload::HostMemoryDemand& demand);
+
 // Plans `demand` against `snapshot`, reports the ledger (an Info summary, Debug details) and refuses
 // an --expert-ram-mib the ledger cannot give (std::runtime_error, expert_ram_refusal's message).
 // `always_tier`: the banks load as the SSD tier's even where every expert fits in RAM, the ledger's

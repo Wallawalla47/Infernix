@@ -7,6 +7,7 @@
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "core/nvtx.h"
 #include "core/device.h"
+#include "core/plan_exceeded.h"
 #include "infernix/ops/prepare_ragged_prefix.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/scatter.h"
@@ -377,8 +378,8 @@ SpeculativeRoundFamily& ProgramImpl::round_family(SpeculativeRoundKind kind, std
             best = &family;
         }
     }
-    if (best == nullptr) {
-        throw std::logic_error("speculative round has no family of the requested width");
+    if (!within_plan(best != nullptr)) {
+        throw PlanExceeded("speculative round has no family of the requested width");
     }
     return *best;
 }
@@ -614,10 +615,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
 void ProgramImpl::end_offloaded_round(std::span<const std::uint32_t> lanes, std::uint32_t width,
                                       std::span<const std::int32_t> counts, std::span<const std::int32_t> live_counts) {
     std::array<std::uint8_t, kMaximumConcurrency * kDFlashVerifyMaximumWidth> live{};
-    if (lanes.size() * width > live.size() || counts.size() != lanes.size() ||
-        (!live_counts.empty() && live_counts.size() != lanes.size())) {
-        throw std::logic_error("offloaded round wider than its live mask");
+    if (counts.size() != lanes.size() || (!live_counts.empty() && live_counts.size() != lanes.size())) {
+        throw std::logic_error("offloaded round's counts are not its lanes'");
     }
+    if (!within_plan(lanes.size() * width <= live.size())) { throw PlanExceeded("offloaded round wider than its live mask"); }
     const auto clamp_width = [width](std::int32_t count) {
         return static_cast<std::uint32_t>(std::clamp<std::int32_t>(count, 0, static_cast<std::int32_t>(width)));
     };

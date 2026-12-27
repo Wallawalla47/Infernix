@@ -506,6 +506,45 @@ int check_memory_exhausted(const infernix::DeviceContext& ctx) {
         for (int i = 0; i < 2; ++i) { CUDA_CHECK(cudaMemsetAsync(word, 0, sizeof(int), ctx.stream)); }
     } catch (const infernix::DeviceMemoryExhausted&) { rearmed = true; }
     expect(rearmed, "an arming after a disarm from another thread did not fire");
+
+    // In the call's place: the word keeps what the refused fill would have overwritten.
+    using infernix::testing::MemoryFault;
+    const auto fill = [&](int value) { CUDA_CHECK(cudaMemsetAsync(word, value, sizeof(int), ctx.stream)); };
+    const auto throws = [](const auto& call) {
+        try {
+            call();
+        } catch (const infernix::DeviceMemoryExhausted&) { return true; }
+        return false;
+    };
+    const auto value = [&] {
+        int host = 0;
+        (void)cudaMemcpy(&host, word, sizeof(int), cudaMemcpyDeviceToHost);
+        return host;
+    };
+    fill(1);
+    infernix::testing::arm_memory_exhausted_here(1, MemoryFault::Before);
+    expect(throws([&] { fill(2); }) && value() == 0x01010101, "a fault in a call's place let the call run, or did not throw");
+    fill(3);
+    expect(value() == 0x03030303, "the fault in a call's place struck twice");
+    // At the wait: the call is left out without a word, only the next wait reports it, a disarm in between or not.
+    const std::uint64_t reported = infernix::testing::memory_exhausted_injections();
+    infernix::testing::arm_memory_exhausted_here(1, MemoryFault::AtWait);
+    fill(8);
+    expect(value() == 0x08080808, "a fill was lost where only launches and copies are");
+    infernix::testing::arm_memory_exhausted_here(2, MemoryFault::FillAtWait);
+    fill(4);
+    expect(!throws([&] { fill(5); fill(6); }), "lost work was reported before any wait");
+    infernix::testing::arm_memory_exhausted_here(0);
+    expect(infernix::testing::memory_exhausted_injections() == reported, "lost work was counted before it was reported");
+    expect(throws([&] { ctx.synchronize(); }) && !throws([&] { ctx.synchronize(); }), "the wait did not report the lost work once");
+    expect(infernix::testing::memory_exhausted_injections() == reported + 1, "the lost work was not counted once");
+    infernix::testing::arm_memory_exhausted_here(1, MemoryFault::FillAtWait);
+    fill(7); // lost
+    cudaEvent_t done = nullptr;
+    expect(cudaEventCreate(&done) == cudaSuccess && cudaEventRecord(done, ctx.stream) == cudaSuccess, "no event");
+    expect(infernix::event_state(done) == cudaErrorMemoryAllocation, "a poll did not report the lost work");
+    expect(value() == 0x06060606, "the lost fill ran");
+    (void)cudaEventDestroy(done);
     ctx.synchronize();
     CUDA_CHECK(cudaFree(word));
     return failures;

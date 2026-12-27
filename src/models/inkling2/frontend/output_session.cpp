@@ -38,6 +38,7 @@ struct State {
     JsonArgumentStream call_stream;
     bool call_cut_short = false; // it ended before its arguments did: the grammar refuses the token that did it, read here first
     CallLoopGuard call_loop;                 // over the turn's calls
+    JsonAnswerLoopGuard answer_loop;         // over a JSON answer's strings
     bool terminal                  = false;
     std::uint32_t reasoning_tokens = 0;
     // The tokens of the canonical thinking block, whatever the output shows (DR-367): raw output keeps no phase, so
@@ -759,6 +760,7 @@ public:
                 return;
             }
             feed_text(state, channel, decoded.bytes, emitted, committed, best);
+            if (s.json_answer && channel == OutputChannel::Content) { state.answer_loop.read(decoded.bytes); }
             return;
         }
         case Phase::Call:
@@ -783,7 +785,8 @@ public:
     // the call a client has received. `turn_ended`: a stop token ended the turn,
     // which keeps a closed notation block calls; a limit or a cancellation leaves it text (the turn did not end after it),
     // as a notation block it cut.
-    void terminalize(State& state, PublishedOutput& emitted, bool turn_ended = false) const {
+    // `cancelled`: half a call is not published at all, as nobody reads on.
+    void terminalize(State& state, PublishedOutput& emitted, bool turn_ended = false, bool cancelled = false) const {
         if (state.notation == State::Notation::Open && state.phase == Phase::Content) {
             feed_held(state, {}, true, emitted, 0, nullptr);
             release_notation(state, emitted);
@@ -803,7 +806,7 @@ public:
         } else if (state.phase == Phase::Call) {
             std::string body = std::move(state.call_body);
             clear_call(state);
-            if (!s.constrained_calls) { fall_back(state, std::move(body), ToolCallParseFallbackReason::MalformedStructure, emitted); }
+            if (!s.constrained_calls && !cancelled) { fall_back(state, std::move(body), ToolCallParseFallbackReason::MalformedStructure, emitted); }
         }
         state.channels.flush(OutputChannel::Reasoning, emitted);
         state.channels.flush(OutputChannel::Content, emitted);
@@ -899,8 +902,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             m.preview_output = std::move(match.output);
             return complete(match.committed_tokens, FinishReason::StopString);
         }
-        if (state.call_loop.detected()) {
-            state.diagnostics.repeated_call_text = true;
+        if (state.call_loop.detected() || state.answer_loop.detected()) {
+            state.diagnostics.repeated_call_text   = state.call_loop.detected();
+            state.diagnostics.repeated_answer_text = state.answer_loop.detected();
             m.terminalize(state, m.preview_output);
             return complete(count, FinishReason::OutputLimit);
         }
@@ -1000,7 +1004,7 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     }
     m.begin_preview();
     m.preview.control_pending = false;
-    m.terminalize(m.preview, m.preview_output);
+    m.terminalize(m.preview, m.preview_output, false, reason == FinishReason::Cancelled);
     m.preview_finish_reason = reason;
     m.preview_ready         = true;
     return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
