@@ -36,6 +36,7 @@ public:
     [[nodiscard]] bool constrained(std::size_t row) const noexcept override { return rows[row].ruled; }
     [[nodiscard]] runtime::MaskFill fill(std::size_t row, std::span<const TokenId> drafts, std::span<const std::uint8_t> parents,
                                          std::span<std::uint32_t> words, std::span<const std::uint32_t*>) override {
+        if (drafts.size() >= runtime::kMaskedNodes) { throw std::logic_error("more drafts than a grammar's masks reach"); } // as GrammarSession
         const std::size_t stride = words.size() / (drafts.size() + 1);
         const auto parent        = [&](std::size_t p) { return parents.empty() ? p - 1 : std::size_t{parents[p - 1]}; };
         for (std::size_t p = 0; p <= drafts.size(); ++p) {

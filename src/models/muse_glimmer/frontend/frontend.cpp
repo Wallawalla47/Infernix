@@ -1171,6 +1171,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
             [](const StopString& s) { return s.channel == OutputChannel::Reasoning; })) {
         unsupported("reasoning stop strings in raw output");
     }
+    if (std::ranges::any_of(caller.strings, [](const StopString& s) { return s.text.empty(); })) { throw std::invalid_argument("stop string must not be empty"); }
     for (const TokenId id : caller.token_ids) {
         if (!impl_->tokenizer->is_valid_token(id)) {
             throw std::invalid_argument("stop token id is outside the checkpoint vocabulary: " + std::to_string(id));
@@ -1194,7 +1195,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
                           .thinking_open_tokens = impl_->thinking_open_tokens,
                           .reasoning_opener_tokens = impl_->reasoning_opener_tokens,
                           .exact_budget         = impl_->exact_budget,
-                          .grammar              = std::move(matcher)});
+                          .grammar              = std::move(matcher),
+                          .json_answer          = constraint && text::is_json(constraint->kind)});
 }
 
 std::uint32_t Frontend::thinking_close_tokens() const noexcept {

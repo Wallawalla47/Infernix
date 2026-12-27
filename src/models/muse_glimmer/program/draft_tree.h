@@ -71,7 +71,7 @@ struct TreeCopy {
 
 class DraftTree {
 public:
-    static constexpr std::uint32_t kMost = 64;    // nodes, the root among them
+    static constexpr std::uint32_t kMost = 128;   // nodes, the root among them
     static constexpr std::size_t kCopies = 4;
     static constexpr double kLeast       = 0.01;  // the path probability below which a node is worth no column
     static constexpr double kExtended    = 0.2;   // the least of a path a copy continues past the drafter's block

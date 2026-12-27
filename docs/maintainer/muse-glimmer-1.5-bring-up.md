@@ -34,7 +34,7 @@ drafter are the NVFP4 release's. Everything below holds for it too unless [secti
 ## 3. Execution
 
 **State.** The 13 global layers keep their rows in the shared page pool (`DeviceKVPagePool`, 64-token pages), through a page
-table per lane. The 39 local layers keep theirs in per-lane rings of 2,112 slots: the window and 64 spare rows, 80.4 MiB a
+table per lane. The 39 local layers keep theirs in per-lane rings of 2,176 slots: the window and 128 spare rows, 82.9 MiB a
 lane whatever the context. A wide prompt call attends to its own local rows in scratch and stores them afterwards, because
 they would overwrite rows it still reads.
 
@@ -65,8 +65,8 @@ The drafter's context is filled only near the next snapshot a request plans. One
 can so hold up to 2,048 rows of an earlier request. Filling every column instead made prompts 0.2 to 1.3 % slower (later in 33 of 36
 pairs, median 4.5 ms), and four such requests drafted exactly as well either way. It stays as it is (IC-D44).
 
-Short prompts, or short ends of cached ones, share one call (`prefill_joins`), decisions (`/v1/decide`) among them: up to 64 tokens a lane, or 256
-where they end before position 2,112, so that the ring overwrites nothing. A lane's tokens fill as many short rows as they need and only its
+Short prompts, or short ends of cached ones, share one call (`prefill_joins`), decisions (`/v1/decide`) among them: up to 128 tokens a lane, or 256
+where they end before position 2,176, so that the ring overwrites nothing. A lane's tokens fill as many short rows as they need and only its
 last row is padded (`program/prompt_group.h`): seven tails of 8 tokens beside one of 64 are 120 columns, not 512. Each request has a readout
 of its own. Neither choice changes a bit. After the last layer's keys and values only the rows the output head
 reads go on; a call that gives no token ends there.
@@ -130,7 +130,7 @@ enter the drafter in as few calls as hold them (`fill_contexts`).
 
 The drafter ranks its candidates through a 2-bit copy of the output head and computes exact logits for the survivors
 (`--no-head-screens` turns that off); the drafts are the same. `--ngram-draft-tokens` also proposes text copied from the request
-itself, up to 63 tokens, when the round policy expects it to beat the drafter. With `--ngram-archive-mib` the copies may also come from
+itself, up to 127 tokens, when the round policy expects it to beat the drafter. With `--ngram-archive-mib` the copies may also come from
 the session's earlier requests, where those match more of the last tokens than the request's own text does.
 
 **The draw.** Every sampled column of a call is drawn on the GPU in one go. Presence and frequency penalties are taken off the logits first

@@ -91,14 +91,14 @@ struct TargetAttentionCall {
 };
 
 // A node call's greatest depth and one; also the most columns of a lane.
-inline constexpr std::uint32_t kTargetNodeDepth = 64;
+inline constexpr std::uint32_t kTargetNodeDepth = 128;
 // The first position past `position` whose global rows fold longer segments: a node call's positions of one lane share their length.
 [[nodiscard]] std::uint32_t target_segment_end(std::uint32_t position) noexcept;
 
 // Slots of a lane's ring: the window and one spare unit, so a call of up to kRingSpareRows rows writes its keys and values
 // straight into the ring. It overwrites only slots that left the window, whether or not its rows are later kept.
-inline constexpr std::uint32_t kTargetRingSlots = 2048 + 64;
-inline constexpr std::uint32_t kRingSpareRows   = 64;
+inline constexpr std::uint32_t kRingSpareRows   = 128;
+inline constexpr std::uint32_t kTargetRingSlots = 2048 + kRingSpareRows;
 
 // A call of more than 16 rows needs no scratch, and is faster with some: that of up to 128 rows for a narrow one over a long
 // history, of this many for a full prompt call.

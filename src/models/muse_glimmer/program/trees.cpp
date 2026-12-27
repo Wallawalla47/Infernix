@@ -6,6 +6,7 @@
 // the child to go on with. The rows of the accepted path that did not lie at their positions move there.
 
 #include "infernix/ops/sample_top_k.h"
+#include "core/plan_exceeded.h"
 #include "models/muse_glimmer/execution/dflash2_drafter.h"
 #include "models/muse_glimmer/execution/text_kernels.h"
 #include "models/muse_glimmer/program/program.h"
@@ -75,7 +76,9 @@ PendingBatch Program::tree_round(std::span<const SequenceHandle> rows, std::span
                                                                  : std::min({budgets[r].generated_tokens_remaining - 1, plan_.spec.context - 1 - l.processed,
                                                                              target_segment_end(l.processed) - 1 - l.processed, kMaxLaneColumns - 1});
         find_copies(l, rows[r].lane, row, std::min(most, plan_.spec.copies));
-        row.source = {.anchor = l.tokens.back(), .copies = row.copies, .nodes = plan_.spec.lane_columns, .depth = most, .second = l.drafting.second};
+        // A grammar's masks reach fewer than kMaskedNodes drafts (TokenMaskProvider::fill).
+        const std::uint32_t nodes = masks != nullptr && masks->constrained(r) ? std::min(plan_.spec.lane_columns, runtime::kMaskedNodes) : plan_.spec.lane_columns;
+        row.source = {.anchor = l.tokens.back(), .copies = row.copies, .nodes = nodes, .depth = most, .second = l.drafting.second};
         row.tree.build(row.source, l.drafting.laws);
         promised[r] = tree_rows(row.tree);
         lanes[r]    = {.history = drafter_ && most != 0 ? &l.drafting : nullptr, .copied = promised[r], .copies = !row.copies.empty()};
@@ -141,7 +144,7 @@ void Program::stage_head(const CallWords& host, std::uint32_t column, bool winne
 Program::Drawn Program::tree_call(std::span<const SequenceHandle> rows, const DraftPolicy::Choice& choice, runtime::TokenMaskProvider* masks) {
     const std::uint32_t blocks = policy_->rows()[choice.shape], total = blocks * kRowColumns;
     const CallWords host{words_.data(), total};
-    if (CallWords::node_words(total) > words_.size()) { throw std::logic_error("Muse Glimmer: a call wider than planned"); }
+    if (!within_plan(CallWords::node_words(total) <= words_.size())) { throw PlanExceeded("Muse Glimmer: a call wider than planned"); }
     // Columns no node takes: the lane's last token again, or lane 0's first position, writing nothing.
     std::fill_n(words_.data(), CallWords::node_words(total), 0);
     std::fill_n(host.page_rows(), total, -1);

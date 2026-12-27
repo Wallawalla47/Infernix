@@ -49,6 +49,7 @@ public:
         bool exact_budget = false; // the reproducible route: where the budget closes never depends on a round's drafts
         // The turn's matcher (constraints.h), or null: the turn is free. It reads every token the session commits.
         std::shared_ptr<text::GrammarSession> grammar;
+        bool json_answer = false; // it holds the turn's answer to JSON
     };
 
     OutputSession() noexcept;

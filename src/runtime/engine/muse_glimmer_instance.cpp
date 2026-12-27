@@ -209,7 +209,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
                             (spec.draft_tokens == 0 || spec.draft_tokens_auto);
     const std::uint32_t copies = own_copies || spec.ngram_draft_tokens_auto ? kMaxCopies : spec.ngram_draft_tokens;
     const std::uint32_t copy_match = spec.ngram_min_match;
-    refuse(copies > kMaxCopies, "--ngram-draft-tokens must be in [1,63]");
+    refuse(copies > kMaxCopies, "--ngram-draft-tokens must be in [1,127]");
     refuse(archive_bytes != 0 && copies == 0, "--ngram-archive-mib needs --ngram-draft-tokens");
     refuse(archive_bytes != 0 && (session_bytes < (1ULL << 20) || session_bytes > archive_bytes),
            "--ngram-session-mib must be at least 1 and at most --ngram-archive-mib");
@@ -229,7 +229,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
     refuse(std::ranges::any_of(table, [&](auto n) { return n != table[0]; }) || (spec.draft_tree_auto && table[0] != 0),
            "--draft-tree-nodes takes one number, the most columns a request takes of a round, or auto");
     refuse(table[0] != 0 && (table[0] < 2 * kRowColumns || table[0] > kMaxLaneColumns || table[0] % kRowColumns != 0),
-           "--draft-tree-nodes must be a multiple of 4 in [8,64]");
+           "--draft-tree-nodes must be a multiple of 4 in [8,128]");
     const bool adaptive_drafts = drafter && (spec.draft_tokens == 0 || spec.draft_tokens_auto);
     refuse(table[0] != 0 && !adaptive_drafts && copies == 0, "--draft-tree-nodes needs --draft-tokens auto or --ngram-draft-tokens");
     const auto limit = table; // zeros: kMaxLaneColumns
@@ -570,7 +570,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
         program.set_coalesce_wait(prefix_coalesce_wait_seconds(options));
         if (options.ram_resize) { program.start_pressure(options.ram_free_bytes, automatic_host, options.diagnostic_observer); }
         if (const auto& file = cache.hybrid.persistent_file; !file.empty()) {
-            std::string signature = "muse-ring2112-1;route=" + load.prefill_signature + ";artifact=" + hex_id(reader);
+            std::string signature = "muse-ring" + std::to_string(kTargetRingSlots) + "-1;route=" + load.prefill_signature + ";artifact=" + hex_id(reader);
             if (draft_reader) { signature += ";draft=" + hex_id(*draft_reader); }
             load.prefix_cache = restore_summary(
                 program.attach_prefix_file(file, hybrid_cache_fingerprint(options, signature, device.props), options.startup_observer));

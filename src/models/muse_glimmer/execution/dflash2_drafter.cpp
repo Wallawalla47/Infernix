@@ -4,6 +4,7 @@
 #include "core/device.h"
 #include "core/layout.h"
 #include "core/pinned_upload.h"
+#include "core/plan_exceeded.h"
 #include "infernix/ops/candidate_selector.h"
 #include "infernix/ops/context_kv_materialize.h"
 #include "infernix/ops/linear.h"
@@ -535,7 +536,7 @@ void DFlash2Drafter::append(std::uint32_t lane, std::uint32_t first, std::uint32
                             cudaStream_t stream) {
     if (count == 0) { return; }
     const std::uint32_t kept = std::min(count, kContextColumns), skipped = count - kept;
-    if (kept > prompt_rows_) { throw std::logic_error("Muse DFlash2: a prompt call wider than planned"); }
+    if (!within_plan(kept <= prompt_rows_)) { throw PlanExceeded("Muse DFlash2: a prompt call wider than planned"); }
     const Commit row{lane, first + skipped, kept};
     projected_ = {};
     write_commit({&row, 1}, kept, stream);

@@ -2,6 +2,7 @@
 // one draw every sampled column takes.
 
 #include "core/pinned_upload.h"
+#include "core/plan_exceeded.h"
 #include "infernix/ops/sample_top_k.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/sampling_support.h"
@@ -99,9 +100,8 @@ void Program::write_row(const CallWords& host, std::uint32_t r, std::uint32_t sl
 
 void Program::write_call(std::span<const SequenceHandle> rows, const CallWords& host, std::uint32_t width, std::span<const TokenId> tokens) {
     const std::uint32_t total = static_cast<std::uint32_t>(rows.size()) * width;
-    if (tokens.size() != total || CallWords::words(total) > words_.size()) {
-        throw std::logic_error("Muse Glimmer: a call wider than planned");
-    }
+    if (tokens.size() != total) { throw std::logic_error("Muse Glimmer: a call without its tokens"); }
+    if (!within_plan(CallWords::words(total) <= words_.size())) { throw PlanExceeded("Muse Glimmer: a call wider than planned"); }
     for (std::uint32_t r = 0; r < rows.size(); ++r) {
         Lane& l = lane(rows[r]);
         map_pages(l, rows[r].lane, l.processed + width);
@@ -496,7 +496,7 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     const auto batch            = static_cast<std::uint32_t>(rows.size());
     const std::uint32_t columns = group.columns();
     const CallWords host{words_.data(), columns};
-    if (CallWords::words(columns) > words_.size()) { throw std::logic_error("Muse Glimmer: a call wider than planned"); }
+    if (!within_plan(CallWords::words(columns) <= words_.size())) { throw PlanExceeded("Muse Glimmer: a call wider than planned"); }
     std::array<std::uint32_t, kMaxLanes> counts{};
     std::array<int, 2 * kMaxLanes> last{}; // of each row its last column, then its lane
     TrunkCall call;
@@ -788,6 +788,7 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, const Drawn& dr
         ops::readout_logits(logits(total), staged, sizes, kVocab, work, record, stream);
         CUDA_CHECK(cudaMemcpyAsync(readout_.data(), record.data, record.bytes(), cudaMemcpyDeviceToHost, stream));
     }
+    static_assert(kMaxLaneColumns <= ops::kTokenPenaltyPath && kTargetNodeDepth <= ops::kTokenPenaltyPath);
     std::array<ops::TokenPenalty, kMaxVerifyColumns> penalties{};
     bool penalised = false, sampled = false, winners = false;
     std::array<bool, kMaxLanes> recorded{}; // the row's step was constrained on the device
@@ -971,7 +972,7 @@ void Program::license(PendingBatch& batch, std::span<const SequenceHandle> rows,
         std::uint32_t count = 0;
         // Each column is the target's own draw after the drafts on its path: the first that no draft after it matches ends the row.
         for (std::uint32_t c = 0;;) {
-            if ((dead[r] >> c & 1U) != 0) {
+            if (c < runtime::kMaskedNodes && (dead[r] >> c & 1U) != 0) {
                 batch.failures_[r] = runtime::PendingRowFailure::ConstraintDeadEnd;
             } else if (back.errors[base + c] != 0) {
                 batch.failures_[r] = runtime::PendingRowFailure::NonFiniteLogits;

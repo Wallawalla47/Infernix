@@ -13,7 +13,7 @@
 //     live rows alone, into a lane that held a longer request's;
 //   - after a pause that recomputes its state on another lane;
 //   - when its short prompt shared its call with others;
-//   - while it copies its own text, up to 63 tokens a round: alone, beside requests that do not, paused, and without a drafter;
+//   - while it copies its own text, up to 127 tokens a round: alone, beside requests that do not, paused, and without a drafter;
 //   - while its rounds verify trees of drafts and of copies, side paths winning some, over histories of every kind, also under masks that
 //     follow each path;
 //   - beside a request that a grammar's masks, a penalty or another sampling route apart from its own;
@@ -31,6 +31,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -66,6 +67,7 @@ void same(const Request& want, const Request& got, const std::string& what) {
 } // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0); // a crash behind a line leaves it readable
     const char* target = std::getenv("INFERNIX_TEST_MUSE_TARGET_ARTIFACT");
     const char* draft  = std::getenv("INFERNIX_TEST_MUSE_DFLASH2_ARTIFACT");
     if (!target || !*target || !draft || !*draft) {
@@ -354,7 +356,7 @@ int main(int argc, char** argv) {
                 const auto text_of = window(kContext, 0, 1);
                 for (const std::vector<std::uint32_t>& lengths : {std::vector<std::uint32_t>{4096, 4033, 3970, 3907, 4029, 4096, 4033},
                                                                   std::vector<std::uint32_t>{4096, 4033, 4032, 3969, 2500, 2440, 2380, 4096},
-                                                                  std::vector<std::uint32_t>{2112, 1500, 2050, 700, 2113, 2049, 1985}}) {
+                                                                  std::vector<std::uint32_t>{kTargetRingSlots, 1500, 2050, 700, kTargetRingSlots + 1, 2049, 1985}}) {
                     const auto beginning = [&](std::uint32_t length) { return std::vector<TokenId>(text_of.begin(), text_of.begin() + length); };
                     std::vector<ScoreResult> fresh;
                     for (const std::uint32_t length : lengths) {

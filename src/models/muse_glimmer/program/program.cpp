@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/program/program.h"
+#include "core/plan_exceeded.h"
 #include "runtime/contract/output_ledger.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 
@@ -10,6 +11,7 @@
 #include "models/muse_glimmer/vision/tower.h"
 #include "ops/linear/nvfp4/nvfp4_f16.h"
 #include "runtime/prefix_cache/block_hash.h"
+#include "runtime/contract/recovery.h"
 
 #include <algorithm>
 #include <bit>
@@ -636,8 +638,8 @@ runtime::ExecutionTiming Program::append_forced_tokens(std::span<const SequenceH
         throw std::logic_error("Muse Glimmer: an invalid control span");
     }
     for (const SequenceHandle s : rows) {
-        if (lane(s).tokens.size() + stride > static_cast<std::size_t>(plan_.spec.context) + 1) {
-            throw std::logic_error("Muse Glimmer: control tokens beyond the context");
+        if (!within_plan(lane(s).tokens.size() + stride <= static_cast<std::size_t>(plan_.spec.context) + 1)) {
+            throw PlanExceeded("Muse Glimmer: control tokens beyond the context");
         }
     }
     for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -804,11 +806,24 @@ void Program::fail_all_cleanup() noexcept {
 }
 
 bool Program::recover_after_failure(runtime::RecoveryCause cause) noexcept {
-    const bool drained = cudaStreamSynchronize(device_.stream) == cudaSuccess &&
-                         cudaStreamSynchronize(device_.transfer_stream) == cudaSuccess;
-    fail_all_cleanup();
-    if (cause == runtime::RecoveryCause::MemoryShortage && prefix_) { ledger_.rebuild(*prefix_); }
-    return drained;
+    struct Steps {
+        Program& p;
+        void open_gates() {} // no round of this family waits for the host behind a gate
+        bool needs_refill(runtime::RecoveryCause) const { return false; } // every weight stays resident
+        void forget_loans() {}
+        bool wait() {
+            const auto calls = cudaStreamSynchronize(p.device_.stream), copies = cudaStreamSynchronize(p.device_.transfer_stream);
+            return calls == cudaSuccess && copies == cudaSuccess;
+        }
+        void release_requests(runtime::RecoveryCause) { p.fail_all_cleanup(); }
+        void forget_rounds() {} // fail_all_cleanup's
+        bool reset_services() { return true; }
+        bool rebuild_stores(runtime::RecoveryCause why, bool) {
+            if (why == runtime::RecoveryCause::MemoryShortage && p.prefix_) { p.ledger_.rebuild(*p.prefix_); }
+            return true;
+        }
+    };
+    return runtime::recover_program(Steps{*this}, cause);
 }
 
 // ---- accounting --------------------------------------------------------------------------------------

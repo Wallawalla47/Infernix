@@ -109,7 +109,8 @@ private:
     static constexpr double kCopyWeight = 1.0 / 16;
 };
 
-// Contexts below 8K, 32K and 128K tokens, and beyond: a call's time is kept for each.
+// Contexts below 8K, 32K and 128K tokens, and beyond: the time of a call of the target is kept for each. A proposal has one: the drafter reads the
+// last kTargetWindow positions of a lane whatever its length, and a round's longest lane may be one it does not draft for.
 inline constexpr std::size_t kContextBuckets = 4;
 [[nodiscard]] constexpr std::size_t context_bucket(std::uint32_t position) noexcept {
     return position < 8192 ? 0 : position < 32768 ? 1 : position < 131072 ? 2 : 3;
@@ -303,6 +304,7 @@ private:
         return !lane.copies && lane.history->skipped != 0 && part * lane.history->skipped >= lane.history->wait;
     }
     [[nodiscard]] CallTime& time(std::size_t bucket, Call call) noexcept {
+        if (call.kind == Call::Kind::Proposal) { bucket = 0; }
         const std::size_t stride = calls_.size() / kContextBuckets;
         const std::size_t at     = call.kind == Call::Kind::Plain      ? call.n - 1
                                    : call.kind == Call::Kind::Proposal ? lanes_ * (1 + call.depth) + call.n - 1

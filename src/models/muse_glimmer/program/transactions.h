@@ -29,7 +29,7 @@ class Program;
 
 inline constexpr std::uint32_t kMaxLanes      = 8;
 inline constexpr std::uint32_t kMaxDraftWidth = 16; // columns a lane of a round of a fixed number of drafts
-inline constexpr std::uint32_t kMaxCopies     = 63; // copied tokens a row verifies
+inline constexpr std::uint32_t kMaxCopies     = 127; // copied tokens a row verifies
 static_assert(kMaxLanes * kMaxDraftWidth <= kMaxVerifyColumns && kMaxCopies < kMaxLaneColumns && kMaxLanes == DraftPolicy::kLanes);
 
 struct SequenceHandle {

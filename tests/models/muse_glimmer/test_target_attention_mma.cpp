@@ -676,7 +676,8 @@ void lanes_campaign(const World& world, const std::vector<int>& firsts, int rows
 
 // A node call: trees of columns that go on from the lanes' frontiers, their keys and values in the slots right behind them. Every column has
 // the bits of its own one-row call on a history that went on along its path.
-void nodes_campaign(const World& world, const std::vector<std::pair<int, int>>& trees, std::uint32_t seed, const std::string& name) { // (frontier, columns)
+// `chain`: each tree is one path, as a long copy's.
+void nodes_campaign(const World& world, const std::vector<std::pair<int, int>>& trees, std::uint32_t seed, const std::string& name, bool chain = false) { // (frontier, columns)
     constexpr int kLanes = 8, kRing = static_cast<int>(kTargetRingSlots), kDepth = static_cast<int>(kTargetNodeDepth), kBlock = 4;
     const int pages = (world.context + 127) / 64, slots = world.window ? kLanes * kRing : kLanes * pages * 64;
     struct Node {
@@ -711,7 +712,7 @@ void nodes_campaign(const World& world, const std::vector<std::pair<int, int>>& 
         int deepest = 0;
         for (int c = 0; c < columns; ++c) { // mostly one after another, so that some paths are long
             const std::uint32_t h = mix(static_cast<std::uint32_t>(c), static_cast<std::uint32_t>(t), seed);
-            int parent            = c == 0 ? -1 : h % 4 != 0 ? c - 1 : static_cast<int>(h / 4 % static_cast<std::uint32_t>(c));
+            int parent            = c == 0 ? -1 : chain || h % 4 != 0 ? c - 1 : static_cast<int>(h / 4 % static_cast<std::uint32_t>(c));
             if (c != 0 && tree[static_cast<std::size_t>(parent)].depth >= most) { parent = 0; }
             tree.push_back({parent, c == 0 ? 0 : tree[static_cast<std::size_t>(parent)].depth + 1, static_cast<int>(mix(h, 7, seed) % static_cast<std::uint32_t>(world.context))});
             deepest = std::max(deepest, tree.back().depth);
@@ -822,16 +823,20 @@ int main() {
                              {5001, 4}, {5003, 16}, {5003, 17}, {5003, 100}, {5003, 1023}, {5003, 2048}},
                      5003, 400, "window");
             nodes_campaign(world, {{5003, 64}}, 1, "window");
+            for (const int first : {0, 1025, 2049, 2175, 2176, 4225, 5003}) { // the deepest paths a lane verifies, over the ring's end too
+                nodes_campaign(world, {{first, 128}}, 11, "window, a path of 128 from " + std::to_string(first), true);
+            }
+            nodes_campaign(world, {{2100, 100}, {4300, 28}}, 12, "window, two long paths", true);
             nodes_campaign(world, {{0, 9}, {59, 24}, {2047, 33}, {2105, 8}, {5003, 40}}, 2, "window");
             nodes_campaign(world, {{2168, 40}, {6265, 20}}, 7, "window"); // whose deep blocks' window begins a segment after the frontier's
-            for (const int first : {2174, 2175, 2176, 3066, 3071, 3140, 4215, 4223, 4224}) { // a lane alone: every segment on a CTA of its own
+            for (const int first : {2174, 2175, 2176, 3066, 3071, 3140, 4215, 4223, 4224, 4343, 4351, 4352}) { // a lane alone: every segment on a CTA of its own
                 nodes_campaign(world, {{first, 8}}, 9, "window, " + std::to_string(first));
                 nodes_campaign(world, {{first, 20}}, 10, "window, " + std::to_string(first));
             }
-            nodes_campaign(world, {{2048, 5}, {2111, 5}, {2112, 7}, {4200, 4}, {63, 6}, {64, 1}, {6999, 8}, {1, 3}}, 3, "window");
+            nodes_campaign(world, {{2048, 5}, {2111, 5}, {2175, 7}, {4200, 4}, {63, 6}, {64, 1}, {6999, 8}, {1, 3}}, 3, "window");
             lanes_campaign(world, {5003}, 1, "window lanes");
             lanes_campaign(world, {5003}, 64, "window lanes");
-            lanes_campaign(world, {0, 7001, 2111, 2112, 63, 4224, 2047, 3000}, 1, "window lanes");
+            lanes_campaign(world, {0, 7001, 2175, 2176, 63, 4352, 2047, 3000}, 1, "window lanes");
             lanes_campaign(world, {6000, 5, 2100}, 16, "window lanes");
             lanes_campaign(world, {2105, 0, 4220, 63, 2048, 6999, 2047, 1}, 16, "window lanes");
         }
@@ -848,6 +853,7 @@ int main() {
                 lanes_campaign(world, {19980, 5, 8185}, 16, name + " lanes");
                 lanes_campaign(world, {120, 0, 8190, 63, 16380, 19984, 2047, 1}, 16, name + " lanes");
                 nodes_campaign(world, {{17001, 64}, {8100, 60}}, 4, name);
+                nodes_campaign(world, {{17001, 128}}, 13, name + ", a path of 128", true);
                 nodes_campaign(world, {{0, 9}, {8188, 12}, {8192, 24}, {16381, 7}, {63, 30}, {12345, 12}, {19900, 16}, {16383, 1}}, 5, name);
                 nodes_campaign(world, {{8191, 1}, {1, 3}}, 8, name);
             }

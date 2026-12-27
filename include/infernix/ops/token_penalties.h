@@ -20,7 +20,7 @@ struct TokenPenalty {
     const std::uint8_t* path = nullptr;
     std::int32_t first       = 0;
 };
-inline constexpr std::int32_t kTokenPenaltyPath = 64; // the most of a path's entries
+inline constexpr std::int32_t kTokenPenaltyPath = 128; // the most of a path's entries, so of `drafts` with a path
 
 /**
  * Applies presence and frequency penalties to the columns of a verification round, where sample() would for one token at a

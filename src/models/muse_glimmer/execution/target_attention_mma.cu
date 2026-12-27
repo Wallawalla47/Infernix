@@ -133,6 +133,7 @@ __device__ __forceinline__ std::int64_t unit_row(const Args& a, int lane, int un
 
 // The history rows of the keys k0 + key of a unit: consecutive ones from `first`; in a node call only those before the frontier
 // are, and position frontier + i is the row of the node's ancestor i.
+constexpr int kOwnUnits = (kUnit - 1 + static_cast<int>(kTargetNodeDepth) - 1) / kUnit + 1; // the units a lane's columns can lie in
 template <bool Nodes>
 struct KeyRows {
     std::int64_t first;
@@ -142,13 +143,16 @@ template <>
 struct KeyRows<true> {
     std::int64_t first;
     int k0, frontier;
-    std::int64_t own[2];           // the first rows of the frontier's unit and of the next
+    std::int64_t own[kOwnUnits];   // the first rows of the frontier's unit and of those after it
     const std::uint8_t* ancestors; // [kTargetNodeDepth], shared
     __device__ __forceinline__ std::int64_t operator()(int key) const {
         const int past = k0 + key - frontier;
         if (past < 0) { return first + key; }
         const int slot = frontier % kUnit + ancestors[past];
-        return (slot < kUnit ? own[0] : own[1]) + slot % kUnit;
+        std::int64_t rows = own[0]; // selected, not indexed: an index would put the array in local memory
+#pragma unroll
+        for (int u = 1; u < kOwnUnits; ++u) { rows = slot >= u * kUnit ? own[u] : rows; }
+        return rows + slot % kUnit;
     }
 };
 
@@ -572,13 +576,13 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
         pdl::enter();
         return;
     }
-    [[maybe_unused]] std::int64_t own_rows_at[2] = {};
+    [[maybe_unused]] std::int64_t own_rows_at[kOwnUnits] = {};
     [[maybe_unused]] auto* const ancestors       = reinterpret_cast<std::uint8_t*>(smem) + kSharedBytes;
     if constexpr (Nodes) {
         if (only >= 0) {
             const int unit = first / kUnit;
-            own_rows_at[0] = unit_row(a, slot, unit);
-            own_rows_at[1] = unit_row(a, slot, a.tables != nullptr ? min(unit + 1, a.pages_per_lane - 1) : unit + 1);
+#pragma unroll
+            for (int u = 0; u < kOwnUnits; ++u) { own_rows_at[u] = unit_row(a, slot, a.tables != nullptr ? min(unit + u, a.pages_per_lane - 1) : unit + u); }
             if (tid < kTargetNodeDepth / 16) {
                 store_vec(ancestors + 16 * tid, load_vec<int4>(a.ancestors + static_cast<std::size_t>(batch_row * kBlockTokens + only) * kTargetNodeDepth + 16 * tid));
             }
@@ -587,7 +591,10 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
     }
     const auto rows_of = [&](int k0, std::int64_t from) {
         if constexpr (Nodes) {
-            return KeyRows<true>{from, k0, only >= 0 ? first : k0 + kUnit, {own_rows_at[0], own_rows_at[1]}, ancestors};
+            KeyRows<true> rows{from, k0, only >= 0 ? first : k0 + kUnit, {}, ancestors};
+#pragma unroll
+            for (int u = 0; u < kOwnUnits; ++u) { rows.own[u] = own_rows_at[u]; }
+            return rows;
         } else {
             return KeyRows<false>{from};
         }

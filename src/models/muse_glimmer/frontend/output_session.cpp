@@ -44,6 +44,7 @@ struct State {
     std::uint32_t injected = 0;    // tokens of those
     LoopGuard loop; // over every reasoning message of the turn
     CallLoopGuard call_loop; // over every message to a tool
+    JsonAnswerLoopGuard answer_loop; // over a JSON answer's strings
     bool wrote_content = false;    // a commentary or answer message has text: the next one starts a paragraph
     bool initial_opener() const noexcept { return phase == Phase::Header && header == "assistant"; }
 };
@@ -323,7 +324,10 @@ struct OutputSession::Impl {
             if (guarded(s) && !injected) { s.loop.read(bytes); }
             if (gathers_calls()) { gather(s, bytes); }
         }
-        else { s.wrote_content = s.answered = true; }
+        else {
+            s.wrote_content = s.answered = true;
+            if (settings.json_answer && s.phase == Phase::User) { s.answer_loop.read(bytes); }
+        }
         return feed(p, bytes, settings.stop) ? FinishReason::StopString : FinishReason::None;
     }
 
@@ -385,6 +389,11 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     for (const auto id : tokens.first(count)) {
         ++decision.accepted_tokens;
         decision.finish_reason = i.token(p, id);
+        if (!decision.finished() && p.next.answer_loop.detected()) {
+            p.next.diagnostics.repeated_answer_text = true;
+            decision.finish_reason                  = FinishReason::OutputLimit;
+            i.end(p, decision.finish_reason);
+        }
         if (!decision.finished() && p.next.call_loop.detected()) {
             // Its call is text, whatever a tolerant read makes of a cut one; what went out of a constrained call stays open (end).
             if (p.next.phase == Phase::Tool && !p.next.call) { i.publish_call_text(p); }
@@ -499,7 +508,8 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     if (!p.next.finished && reason != FinishReason::Cancelled) {
         i.end(p, reason);
     } else {
-        p.next.finished = true;
+        p.next.finished        = true;
+        p.next.control_pending = false;
     }
     i.pending = std::move(p);
     return {.finish_reason = reason};

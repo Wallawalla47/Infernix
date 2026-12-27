@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -112,18 +113,18 @@ bool run(int domain, int width, const std::vector<ops::TokenPenalty>& rows, unsi
 }
 
 // The columns of a tree of drafts: each counts the drafts on its own path, wherever they lie in the call.
-bool run_paths(int domain, unsigned seed) {
-    constexpr int kColumns = 12, kFirst = 4; // the lane's columns from the fifth on
+bool run_paths(int domain, unsigned seed, const std::vector<int>& parent) { // parent: of the lane's nodes
+    constexpr int kFirst = 4; // the lane's columns from the fifth on
+    const int kColumns   = kFirst + static_cast<int>(parent.size());
     constexpr std::size_t kStride = ops::kTokenPenaltyPath;
-    const std::vector<int> parent{-1, 0, 0, 1, 1, 3, 2, 6}; // of the lane's nodes
     std::mt19937 random(seed);
     std::normal_distribution<float> normal(0.0F, 3.0F);
     std::vector<float> logits(static_cast<std::size_t>(domain) * kColumns);
     for (float& x : logits) { x = normal(random); }
-    std::vector<std::int32_t> counts(static_cast<std::size_t>(domain)), inputs(kColumns);
+    std::vector<std::int32_t> counts(static_cast<std::size_t>(domain)), inputs(static_cast<std::size_t>(kColumns));
     for (auto& c : counts) { c = random() % 5 == 0 ? static_cast<std::int32_t>(random() % 4) : 0; }
     for (auto& id : inputs) { id = static_cast<std::int32_t>(random() % 3) * (domain / 3); } // drafts repeat each other
-    std::vector<std::uint8_t> paths(kColumns * kStride);
+    std::vector<std::uint8_t> paths(static_cast<std::size_t>(kColumns) * kStride);
     std::vector<int> depth(parent.size());
     for (std::size_t n = 0; n < parent.size(); ++n) {
         depth[n] = n == 0 ? 0 : depth[static_cast<std::size_t>(parent[n])] + 1;
@@ -134,7 +135,7 @@ bool run_paths(int domain, unsigned seed) {
     const auto d_logits = device(logits);
     const auto d_counts = device(counts), d_inputs = device(inputs);
     const auto d_paths = device(paths);
-    std::vector<ops::TokenPenalty> penalties(kColumns);
+    std::vector<ops::TokenPenalty> penalties(static_cast<std::size_t>(kColumns));
     for (std::size_t n = 0; n < parent.size(); ++n) {
         penalties[kFirst + n] = {static_cast<const std::int32_t*>(d_counts.p), 0.4F, 0.9F, depth[n], static_cast<const std::uint8_t*>(d_paths.p) + (kFirst + n) * kStride, kFirst};
     }
@@ -171,7 +172,10 @@ INFERNIX_OP_TEST(token_penalties) {
         ok = run(domain, 1, {{nullptr, 0.0F, 0.0F}, {nullptr, 0.3F, -0.7F}}, 2) && ok;
         ok = run(domain, 16, {{nullptr, 0.0F, 1.1F}}, 3) && ok;
         ok = run(domain, 6, {{nullptr, -0.9F, 0.0F}, {nullptr, 0.0F, 0.0F}, {nullptr, 1.5F, 0.4F}}, 4) && ok;
-        ok = run_paths(domain, 5) && ok;
+        ok = run_paths(domain, 5, {-1, 0, 0, 1, 1, 3, 2, 6}) && ok;
+        std::vector<int> longest(ops::kTokenPenaltyPath); // a path of the most drafts, one node after another
+        std::iota(longest.begin(), longest.end(), -1);
+        ok = run_paths(domain, 6, longest) && ok;
     }
     std::printf(ok ? "token penalties: all checks passed\n" : "token penalties: FAILED\n");
     return ok ? 0 : 1;

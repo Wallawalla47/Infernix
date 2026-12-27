@@ -128,12 +128,13 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
 - **Drafter.** `--spec dflash2` (or `auto`) uses the artifact's DFlash2 drafter; `--draft-model FILE` a companion's. A request's output is the same with and without
   it, greedy or sampled; only the speed differs. With `--draft-tokens auto` each round verifies a tree of the drafter's candidates a
   request, as large as its probabilities and the measured round times make worthwhile, and drafts nothing while a plain round is faster.
-  `--draft-tree-nodes N`, a multiple of 4 from 8 to 64, bounds a request's share of a round. `--draft-tokens N`, 1 to 15, verifies a
+  `--draft-tree-nodes N`, a multiple of 4 from 8 to 128, bounds a request's share of a round. `--draft-tokens N`, 1 to 15, verifies a
   chain of N every round instead. The drafter ranks its candidates through a 2-bit copy of the output head, made at startup
   (361 MiB of VRAM); `--no-head-screens` uses the whole head instead.
-- **Copied text.** `--ngram-draft-tokens N`, 1 to 63, or `auto` also proposes text the request already contains, such as code
+- **Copied text.** `--ngram-draft-tokens N`, 1 to 127, or `auto` also proposes text the request already contains, such as code
   it is editing, where the last `--ngram-min-match` tokens (12) occurred before. Copies are branches of the same tree. It works with the
-  drafter or without it and does not change the output either. File edits decode 1.2 to 4.6 times as fast, other text alike
+  drafter or without it and does not change the output either. File edits decode 1.2 to 4.6 times as fast, long reprints up to
+  16 % faster again with copies of 127 tokens instead of 63, other text alike
   ([measurements](ngram.md#automatic-window)). `--spec auto` copies by itself on one to four lanes; with eight requests at once other text
   loses 2.2 %. `--ngram-draft-tokens 0` turns it off. `--ngram-archive-mib` also copies from the session's earlier requests.
 - **Requests at once.** `--max-concurrency` takes 1 to 8. The requests share one pool of context memory and the prefix cache

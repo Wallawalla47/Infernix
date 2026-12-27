@@ -24,7 +24,7 @@ namespace pc    = runtime::prefix_cache;
 namespace paged = runtime::paged_prefix;
 
 std::uint32_t Program::capture_reach() const noexcept {
-    // A position F reads keys from F - 2047 on: the target's ring holds [E - 2112, E).
+    // A position F reads keys from F - 2047 on: the target's ring holds [E - kTargetRingSlots, E).
     return kRingSpareRows;
 }
 

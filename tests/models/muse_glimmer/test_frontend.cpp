@@ -1640,6 +1640,29 @@ void repeated_call_text(const muse::Frontend& f) {
     require(alone < 8192 && run(7, false) == alone && run(500, false) == alone && run(7, true) == alone, "a round's width moved the end");
 }
 
+// So does a string of a JSON answer.
+void repeated_answer_text(const muse::Frontend& f) {
+    const auto prepared = f.prepare(asked("Go", {}));
+    auto ids            = generated(f, " to=user<|message|>{\"text\": \"");
+    const auto loop     = generated(f, "value_value_value_value_value_value_value_value_");
+    while (ids.size() < 12000) { ids.insert(ids.end(), loop.begin(), loop.end()); }
+    const auto run = [&](std::size_t width) {
+        auto session     = f.make_output_session(prepared, {}, {}, {}, OutputConstraint::json_object());
+        std::size_t used = 0;
+        for (;;) {
+            require(used < ids.size(), "a JSON string that repeats itself went on");
+            const auto step = session.preview_model(std::span(ids).subspan(used, std::min(width, ids.size() - used)), 64000, FinishReason::OutputLimit);
+            (void)session.commit_preview();
+            used += step.accepted_tokens;
+            if (!step.finished()) { continue; }
+            require(step.finish_reason == FinishReason::OutputLimit && session.tool_call_parse_diagnostics().repeated_answer_text, "a JSON string that repeats itself");
+            return used;
+        }
+    };
+    const std::size_t alone = run(1);
+    require(alone < 8192 && run(7) == alone && run(500) == alone, "a round's width moved the end");
+}
+
 } // namespace
 
 int main() {
@@ -1682,6 +1705,7 @@ int main() {
             {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},
             {"unwritten closing tags", [&] { unwritten_closing_tags(f); }}, {"repeated call text", [&] { repeated_call_text(f); }},
+            {"repeated answer text", [&] { repeated_answer_text(f); }},
             {"open names", [&] { open_names(f); }},         {"preparation control", [&] { preparation_control(f); }},
             {"withdrawn tools", [&] { withdrawn_tools(f); }}, {"next turns", [&] { next_turns(f); }},
             {"closed reasoning", [&] { closed_reasoning(f); }},

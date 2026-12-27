@@ -34,7 +34,7 @@ This example is not a memory-sizing recommendation.
 | DFlash2 | 1..15 | 1..63 | 1..63 |
 | none (Qwen3.8-Flash-Next, Qwen4-35B-A3B) | — | 1..15 | 1..15 |
 | Inkling 2: DSpark, DFlash2 companion or none | 1..7 | 1..15 | 1..15 (a request's copy at most 7) |
-| Muse Glimmer 1.5: DFlash2 companion or none | 1..15 | 1..63 | 1..63 |
+| Muse Glimmer 1.5: DFlash2 companion or none | 1..15 | 1..127 | 1..127 |
 | Mistral 5 Nano: MTP or none | 1..7 | 1..15 | none |
 
 Qwen3.8-Flash-Next verifies copy proposals without a neural drafter. Each verified column routes its
@@ -64,7 +64,7 @@ measured fastest with, and logs the result. `--ngram-min-match N` sets another m
 |---|---:|---|
 | Qwen3.8-27B NVFP4 | 63 drafts, 31 in rounds of several requests | beside `--spec dflash2 --draft-tokens auto` |
 | Qwen4-35B-A3B | 15, 7 with `--reproducible` | beside DFlash2, with every expert in RAM or VRAM |
-| Muse Glimmer 1.5 | 63 | with or without its drafter; `--spec auto` takes them on one to four lanes |
+| Muse Glimmer 1.5 | 127 | with or without its drafter; `--spec auto` takes them on one to four lanes |
 | Mistral 5 Nano | 7 | one request, INT8 KV |
 | Inkling 2 | 15 | beside a drafter |
 
@@ -91,6 +91,12 @@ Muse Glimmer 1.5 −0.7 to +3.3 % and Qwen4-35B-A3B −1.5 to +0.8 % over two pa
 −0.9 to +0.5 % against copies of 7), the 27B −0.7 to 0 %
 where the text was the same. The texts are the same on Muse; on the other two a round of another width can round
 differently.
+
+Muse's copies of up to 127 tokens (since 2026-12-27) against those of 63, one request, greedy, two pairs of servers, stock
+memory clock: three source files reprinted with an edit 3,331 to 3,858 tok/s (+16 %), 1,626 to 1,699 (+4 %) and 954 to 949
+(-1.5 and +0.2 %); JSON lists, a conversation, records and an essay, greedy and sampled, 0.0 to +0.7 % (a single pair -2.2 to +2.4 %).
+With two requests at once the edits gain the same (+15, 0 and +4 %) and mixed text is level (-0.3 % over the whole set). One lane takes
+60 MiB more VRAM.
 
 **Copies rest where they do not pay** (Qwen3.5 family, since 2026-12-22). A copy takes the drafter's round, so
 one that keeps fewer tokens than the request's drafter keeps on average is a miss. From the second miss in a row

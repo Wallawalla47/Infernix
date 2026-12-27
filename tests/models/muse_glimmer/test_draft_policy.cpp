@@ -408,6 +408,9 @@ void times() {
     require(std::abs(p.milliseconds(call, 100) - 12.0) < 0.01, "a time does not follow the rounds");
     require(p.milliseconds(call, 40000) == before && p.milliseconds(DraftPolicy::tree(2), 100) != 12.0 && p.milliseconds(DraftPolicy::proposal(8, 2), 100) == 2 &&
                 p.milliseconds(DraftPolicy::plain(8), 100) == 10.8, "a time leaked to another call");
+    p.observe(DraftPolicy::proposal(2, 1), 200000, 2.5); // beside a lane of 200,000 tokens
+    require(p.milliseconds(DraftPolicy::proposal(2, 1), 100) == 2.5 && p.milliseconds(DraftPolicy::proposal(2, 2), 100) == 2,
+            "a proposal's time depends on the target's history");
     const DraftPolicy empty({2, 4}, 2);
     require(empty.milliseconds(DraftPolicy::tree(1), 0) > empty.milliseconds(DraftPolicy::plain(1), 0) && empty.milliseconds(DraftPolicy::proposal(1, 0), 0) > 0,
             "unmeasured times are not ordered");
