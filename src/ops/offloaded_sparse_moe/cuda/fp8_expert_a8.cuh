@@ -17,15 +17,19 @@
 
 namespace fp8m {
 
-constexpr int kThreads   = 128; // 2 x 2 warps of 32 rows x 32 columns
-constexpr int kRows      = 64;
-constexpr int kColumns   = 64;  // one planned tile
+// A CTA's block: 256 weight rows x 64 columns, 8 x 2 warps of 32 x 32. An SM holds one, and a column's terms are read once for all of its
+// rows: against 64 rows (two CTAs an SM, each of one block) a pass takes 29 to 49 % less time with two terms and 7 to 35 % less with
+// one, at 1,024 to 32,768 tokens of Qwen4-35B-A3B; 128 rows lie between (2026-12-27, the same bits).
+constexpr int kRowWarps  = 8;
+constexpr int kRows      = 32 * kRowWarps;
+constexpr int kColumns   = 64; // one planned tile
+constexpr int kThreads   = 32 * kRowWarps * 2;
+constexpr int kUnits     = kRows / 2; // intermediates of a gate/up block (its gate rows, then its up rows): whole MXFP8 groups of h
 constexpr int kStageK    = 64;  // two k32 steps a stage; a scale tile is two stages
 constexpr int kRowStride = kStageK + 16; // padded staged rows: conflict-free ldmatrix (8 rows at 20-word steps)
-constexpr int kGateUnits = kRows / 2;    // intermediates of a gate/up CTA: one MXFP8 group of h
+static_assert(kUnits <= kFp8Tile, "a block's gate rows share a tile scale");
 static_assert(kColumns == kGgmlTileColumns, "a CTA computes one planned tile");
 static_assert(kFp8Tile == 2 * kStageK, "a scale tile is two stages");
-static_assert(kGateUnits == 32, "a gate/up CTA writes whole MXFP8 groups of h");
 static_assert(offloaded_moe::kMaxCpuColumns <= moe::kMaxColumns, "CPU-served jobs are narrow: they keep exact bits");
 
 using moe::wide::fp8_a8_term_bytes;
@@ -44,8 +48,8 @@ struct Shared {
 };
 
 // The CTA's tile over K: rows row_of(r) (K codes each, 16-byte aligned), columns act(c) (Terms MXFP8 rows of K
-// values, fp8_a8_term_bytes(K) apart, 16-byte aligned), scale_of(half, kt) the binary32 tile scale of row half `half`
-// (rows 32 half ..) and scale tile kt. Thread (warp, lane) ends with rows 32 (warp / 2) + 16 mt + g (+ 8 for q >= 2)
+// values, fp8_a8_term_bytes(K) apart, 16-byte aligned), scale_of(m, kt) the binary32 tile scale of rows 32 m .. 32 m + 31
+// and scale tile kt. Thread (warp, lane) ends with rows 32 (warp / 2) + 16 mt + g (+ 8 for q >= 2)
 // and columns 32 (warp % 2) + 8 nt + 2t + (q & 1) in out[mt][nt][q]. Every thread calls it; it ends with a barrier,
 // so the caller may reuse the shared stages.
 template <int K, int Terms, class RowOf, class Act, class ScaleOf>
@@ -54,10 +58,11 @@ __device__ __forceinline__ void compute(Shared<K, Terms>& sm, RowOf row_of, Act 
     static_assert(K % kFp8Tile == 0);
     constexpr int kStages  = K / kStageK;
     constexpr int kTB      = fp8_a8_term_bytes(K);
-    constexpr int kXCopies = 2 * Terms; // 16-byte copies of activation codes a thread and stage
+    constexpr int kXPieces = 4 * Terms * kColumns; // 16-byte copies of activation codes a stage, one of each of the first threads
+    static_assert(kRows * 4 == 2 * kThreads && kXPieces <= kThreads);
     const int tid = static_cast<int>(threadIdx.x), warp = tid / 32, lane = tid % 32;
     const int g = lane / 4, wm = warp / 2, wn = warp % 2;
-    // The thread's copies, the same every stage: two 16-byte pieces of weight rows and kXCopies of activation rows.
+    // The thread's copies, the same every stage: two 16-byte pieces of weight rows and at most one of activation rows.
     const std::uint8_t* wsrc[2];
     int wdst[2];
 #pragma unroll
@@ -66,21 +71,13 @@ __device__ __forceinline__ void compute(Shared<K, Terms>& sm, RowOf row_of, Act 
         wsrc[k] = row_of(r) + 16 * u;
         wdst[k] = r * kRowStride + 16 * u;
     }
-    const std::uint8_t* xsrc[kXCopies];
-    int xdst[kXCopies];
-#pragma unroll
-    for (int k = 0; k < kXCopies; ++k) {
-        const int i = tid + kThreads * k, u = i % 4, c = (i / 4) % kColumns, t = i / (4 * kColumns);
-        xsrc[k] = act(c) + t * kTB + 16 * u;
-        xdst[k] = (t * kColumns + c) * kRowStride + 16 * u;
-    }
+    const int xu = tid % 4, xc = (tid / 4) % kColumns, xt = tid / (4 * kColumns);
+    const std::uint8_t* const xsrc = act(xc) + xt * kTB + 16 * xu;
+    const int xdst                 = (xt * kColumns + xc) * kRowStride + 16 * xu;
     const auto issue = [&](int buf, int s) {
 #pragma unroll
         for (int k = 0; k < 2; ++k) { ggml::tile::cp_async16(&sm.w[buf][0][0] + wdst[k], wsrc[k] + s * kStageK, 16); }
-#pragma unroll
-        for (int k = 0; k < kXCopies; ++k) {
-            ggml::tile::cp_async16(&sm.x[buf][0][0][0] + xdst[k], xsrc[k] + s * kStageK, 16);
-        }
+        if (tid < kXPieces) { ggml::tile::cp_async16(&sm.x[buf][0][0][0] + xdst, xsrc + s * kStageK, 16); }
     };
     // Every column's UE8M0 words for all of K, in the first stage's group.
     constexpr int kPer = scale_pieces(K); // 16-byte pieces a column and term
@@ -156,6 +153,14 @@ __device__ __forceinline__ void compute(Shared<K, Terms>& sm, RowOf row_of, Act 
     }
 }
 
+// The current device's SMs.
+inline int sm_count() {
+    int device = 0, count = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
+    return count;
+}
+
 // The value of an MXFP8 code under exponent e (e < 255), exact in binary32.
 __device__ __forceinline__ float code_value(std::uint8_t code, std::uint32_t e) {
     const float scale = e == 0U ? 0x1p-127F : canon::f32_from_bits(e << 23);
@@ -215,63 +220,67 @@ __global__ void __launch_bounds__(256) encode_x_fp8_a8(const bf16* __restrict__ 
     fp8m::encode_group<G::kHidden, Terms>(v, x_mx + static_cast<std::size_t>(column) * kRow, grp);
 }
 
-// Gate/up of a wide pass's tiles on 8-bit activations: CTA (x, y) takes intermediates 32 x .. 32 x + 31 (their gate
-// rows, then their up rows) of the pass's planned tile y (64 columns), and writes each entry's h for them as one
-// MXFP8 group of every one of HTerms terms into the entry's h row.
+// Gate/up of a wide pass's tiles on 8-bit activations. A planned tile (64 columns) has G::kIntermediate / kUnits row blocks;
+// the CTA takes block after block of the pass, its own first and then every gridDim.x-th, computes kUnits intermediates
+// (their gate rows, then their up rows) and writes each entry's h for them as MXFP8 groups of every one of HTerms terms
+// into the entry's h row. Many rows a CTA: a column's x terms are read once for all of them.
 template <class G, int Terms, int HTerms, bool kLora>
-__global__ void __launch_bounds__(fp8m::kThreads, Terms == 1 ? 3 : 2)
+__global__ void __launch_bounds__(fp8m::kThreads, 1)
     gate_up_tile_fp8_a8(const std::uint8_t* __restrict__ x_mx, MoeDispatch dispatch, int top_k,
                         const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ tiles,
                         const std::int32_t* __restrict__ first_tile, int job_base, int jobs, std::uint8_t* __restrict__ h_rows, ExpertLoraHook lora) {
     using F = Fp8Geometry<G>;
-    __shared__ fp8m::Shared<G::kHidden, Terms> sm;
-    GgmlTile tl;
-    if (!ggml_tile_of(dispatch, tiles, first_tile, job_base, jobs, tl)) { return; }
+    constexpr int kUnits = fp8m::kUnits, kBlocks = G::kIntermediate / kUnits;
+    extern __shared__ __align__(16) unsigned char tile_shared[];
+    auto& sm = *reinterpret_cast<fp8m::Shared<G::kHidden, Terms>*>(tile_shared);
+    const int first = first_tile[job_base], count = (first_tile[job_base + jobs] - first) * kBlocks;
+    for (int at = static_cast<int>(blockIdx.x); at < count; at += static_cast<int>(gridDim.x)) {
+    const GgmlTile tl          = ggml_tile_at(dispatch, tiles, first + at / kBlocks);
     const std::uint8_t* record = job_records[tl.job];
-    if (record == nullptr) { return; } // CTA-uniform
-    const int i0      = static_cast<int>(blockIdx.x) * fp8m::kGateUnits;
+    if (tl.column0 >= tl.count || record == nullptr) { continue; } // CTA-uniform
+    const int i0      = at % kBlocks * kUnits;
     const auto entry  = [&](int c) { return tl.first + min(tl.column0 + c, tl.count - 1); };
     const auto row_of = [&](int r) {
-        return record + (static_cast<std::size_t>(r < fp8m::kGateUnits ? 0 : G::kIntermediate) + i0 + r % fp8m::kGateUnits) *
-                            G::kHidden;
+        return record + (static_cast<std::size_t>(r < kUnits ? 0 : G::kIntermediate) + i0 + r % kUnits) * G::kHidden;
     };
     constexpr int kXRow = moe::wide::fp8_a8_x_row_bytes(G::kHidden);
     const auto act      = [&](int c) {
         return x_mx + static_cast<std::size_t>(dispatch.entries[entry(c)] / top_k) * kXRow;
     };
     const std::uint16_t* scales = fp8_scales<G>(record) + (i0 / kFp8Tile) * F::kXTiles;
-    const auto scale_of         = [&](int half, int kt) {
-        return canon::bf16_to_f32(scales[(half != 0 ? F::kGateTiles : 0) + kt]);
+    const auto scale_of         = [&](int m, int kt) {
+        return canon::bf16_to_f32(scales[(m >= fp8m::kRowWarps / 2 ? F::kGateTiles : 0) + kt]);
     };
     float out[2][4][4];
     fp8m::compute(sm, row_of, act, scale_of, out);
-    // y and h through shared memory (the stages are free): [32 intermediates][64 columns] BF16, the up rows' y first,
+    // y and h through shared memory (the stages are free): [kUnits intermediates][64 columns] BF16, the up rows' y first,
     // then each entry's h in their place.
-    static_assert(sizeof(sm.x[0]) >= fp8m::kGateUnits * fp8m::kColumns * 2);
-    auto* yh      = reinterpret_cast<std::uint16_t(*)[fp8m::kColumns]>(&sm.x[0][0][0][0]);
+    static_assert(sizeof(sm.w) >= kUnits * fp8m::kColumns * 2);
+    auto* yh      = reinterpret_cast<std::uint16_t(*)[fp8m::kColumns]>(&sm.w[0][0][0]);
     const int tid = static_cast<int>(threadIdx.x), warp = tid / 32, lane = tid % 32;
     const int g = lane / 4, t = lane % 4, wm = warp / 2, wn = warp % 2;
-    if (wm == 1) {
+    const int r0 = 32 * (wm % (fp8m::kRowWarps / 2)); // the warp's first intermediate of the block
+    if (wm >= fp8m::kRowWarps / 2) {
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    yh[16 * mt + g + 8 * (q >> 1)][32 * wn + 8 * nt + 2 * t + (q & 1)] = canon::f32_to_bf16_rn(out[mt][nt][q]);
+                    yh[r0 + 16 * mt + g + 8 * (q >> 1)][32 * wn + 8 * nt + 2 * t + (q & 1)] = canon::f32_to_bf16_rn(out[mt][nt][q]);
                 }
             }
         }
     }
     __syncthreads();
-    if (wm == 0) {
+    if (wm < fp8m::kRowWarps / 2) {
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    const int r = 16 * mt + g + 8 * (q >> 1), c = 32 * wn + 8 * nt + 2 * t + (q & 1);
+                    const int r = r0 + 16 * mt + g + 8 * (q >> 1), c = 32 * wn + 8 * nt + 2 * t + (q & 1);
                     std::uint16_t& cell = yh[r][c];
                     if constexpr (kLora) {
                         if (tl.column0 + c >= tl.count) { continue; } // no such entry
@@ -284,40 +293,47 @@ __global__ void __launch_bounds__(fp8m::kThreads, Terms == 1 ? 3 : 2)
         }
     }
     __syncthreads();
-    // One MXFP8 group a column: thread c reads its 32 intermediates (consecutive threads, consecutive BF16 cells).
-    static_assert(fp8m::kColumns <= fp8m::kThreads);
-    if (tid < fp8m::kColumns && tl.column0 + tid < tl.count) {
+    // kUnits / 32 MXFP8 groups a column: thread 64 u + c reads group u's 32 intermediates of column c (consecutive threads,
+    // consecutive BF16 cells).
+    static_assert(fp8m::kColumns * (kUnits / 32) <= fp8m::kThreads);
+    const int c = tid % fp8m::kColumns, u = tid / fp8m::kColumns;
+    if (u < kUnits / 32 && tl.column0 + c < tl.count) {
         float v[32];
 #pragma unroll
-        for (int j = 0; j < 32; ++j) { v[j] = canon::bf16_to_f32(yh[j][tid]); }
+        for (int j = 0; j < 32; ++j) { v[j] = canon::bf16_to_f32(yh[32 * u + j][c]); }
         fp8m::encode_group<G::kIntermediate, HTerms>(
-            v, h_rows + static_cast<std::size_t>(tl.first + tl.column0 + tid) * moe::wide::A16Planes<G>::kHRowBytes,
-            i0 / 32);
+            v, h_rows + static_cast<std::size_t>(tl.first + tl.column0 + c) * moe::wide::A16Planes<G>::kHRowBytes,
+            i0 / 32 + u);
+    }
+    __syncthreads(); // the next block's copies reuse the stages
     }
 }
 
-// Down of a wide pass's tiles on 8-bit activations: CTA (x, y) takes output rows 64 x .. 64 x + 63 of tile y's entries,
-// reading each entry's h terms (gate_up_tile_fp8_a8) from its h row.
+// Down of a wide pass's tiles on 8-bit activations, block after block as gate_up_tile_fp8_a8 (kRows output rows a block),
+// reading each entry's h terms from its h row.
 template <class G, int Terms>
-__global__ void __launch_bounds__(fp8m::kThreads, Terms == 1 ? 3 : 2)
+__global__ void __launch_bounds__(fp8m::kThreads, 1)
     down_tile_fp8_a8(MoeDispatch dispatch, int hidden, const std::uint8_t* const* __restrict__ job_records,
                      const std::int32_t* __restrict__ tiles, const std::int32_t* __restrict__ first_tile, int job_base,
                      int jobs, const std::uint8_t* __restrict__ h_rows, bf16* __restrict__ outputs) {
     using F = Fp8Geometry<G>;
-    __shared__ fp8m::Shared<G::kIntermediate, Terms> sm;
-    GgmlTile tl;
-    if (!ggml_tile_of(dispatch, tiles, first_tile, job_base, jobs, tl)) { return; }
+    constexpr int kRows = fp8m::kRows, kBlocks = G::kHidden / kRows;
+    extern __shared__ __align__(16) unsigned char tile_shared[];
+    auto& sm = *reinterpret_cast<fp8m::Shared<G::kIntermediate, Terms>*>(tile_shared);
+    const int first = first_tile[job_base], count = (first_tile[job_base + jobs] - first) * kBlocks;
+    for (int at = static_cast<int>(blockIdx.x); at < count; at += static_cast<int>(gridDim.x)) {
+    const GgmlTile tl          = ggml_tile_at(dispatch, tiles, first + at / kBlocks);
     const std::uint8_t* record = job_records[tl.job];
-    if (record == nullptr) { return; }
-    const int row0           = static_cast<int>(blockIdx.x) * fp8m::kRows;
+    if (tl.column0 >= tl.count || record == nullptr) { continue; } // CTA-uniform
+    const int row0           = at % kBlocks * kRows;
     const std::uint8_t* down = record + 2 * F::kMatrixBytes;
     const auto entry         = [&](int c) { return tl.first + min(tl.column0 + c, tl.count - 1); };
     const auto row_of        = [&](int r) { return down + static_cast<std::size_t>(row0 + r) * G::kIntermediate; };
     const auto act           = [&](int c) {
         return h_rows + static_cast<std::size_t>(entry(c)) * moe::wide::A16Planes<G>::kHRowBytes;
     };
-    const std::uint16_t* scales = fp8_scales<G>(record) + 2 * F::kGateTiles + (row0 / kFp8Tile) * F::kHTiles;
-    const auto scale_of         = [&](int, int kt) { return canon::bf16_to_f32(scales[kt]); };
+    const std::uint16_t* scales = fp8_scales<G>(record) + 2 * F::kGateTiles;
+    const auto scale_of         = [&](int m, int kt) { return canon::bf16_to_f32(scales[(row0 + 32 * m) / kFp8Tile * F::kHTiles + kt]); };
     float out[2][4][4];
     fp8m::compute(sm, row_of, act, scale_of, out);
     const int tid = static_cast<int>(threadIdx.x), warp = tid / 32, lane = tid % 32;
@@ -335,6 +351,7 @@ __global__ void __launch_bounds__(fp8m::kThreads, Terms == 1 ? 3 : 2)
                     canon::f32_to_bf16_rn(out[mt][nt][q]);
             }
         }
+    }
     }
 }
 
@@ -363,15 +380,19 @@ template <class G, bool kLora>
 void launch_tiles_fp8_a8(moe::WideA16 route, const ExpertLoraHook& lora, const MoeDispatch& dispatch, int top_k, const std::uint8_t* const* job_records,
                          int base, int jobs, const moe::wide::ExpertsWorkspace& layout, bf16* outputs,
                          unsigned tile_bound, cudaStream_t stream) {
-    static_assert(G::kIntermediate % fp8m::kGateUnits == 0 && G::kHidden % fp8m::kRows == 0);
     static_assert(moe::wide::fp8_a8_term_bytes(G::kIntermediate) * moe::wide::kFp8A8MaxTerms <=
                       moe::wide::A16Planes<G>::kHRowBytes,
                   "a wide entry's h terms fit its h row");
+    static_assert(G::kIntermediate % fp8m::kUnits == 0 && G::kHidden % fp8m::kRows == 0);
     const auto run = [&]<int Terms, int HTerms>() {
-        gate_up_tile_fp8_a8<G, Terms, HTerms, kLora><<<dim3(G::kIntermediate / fp8m::kGateUnits, tile_bound), fp8m::kThreads, 0, stream>>>(
+        constexpr auto gate_up      = gate_up_tile_fp8_a8<G, Terms, HTerms, kLora>;
+        constexpr auto down         = down_tile_fp8_a8<G, HTerms>;
+        constexpr int kGateUpShared = sizeof(fp8m::Shared<G::kHidden, Terms>), kDownShared = sizeof(fp8m::Shared<G::kIntermediate, HTerms>);
+        const auto blocks = [&](unsigned a_tile) { return std::min(tile_bound * a_tile, static_cast<unsigned>(fp8m::sm_count())); };
+        gate_up<<<blocks(G::kIntermediate / fp8m::kUnits), fp8m::kThreads, detail::prepare_dynamic_shared<kGateUpShared, gate_up, true>(), stream>>>(
             layout.x_terms_plane, dispatch, top_k, job_records, layout.tiles, layout.pass_tiles, base, jobs, layout.h_rows, lora);
         check_launch("fp8 a8 gate/up tiles");
-        down_tile_fp8_a8<G, HTerms><<<dim3(G::kHidden / fp8m::kRows, tile_bound), fp8m::kThreads, 0, stream>>>(
+        down<<<blocks(G::kHidden / fp8m::kRows), fp8m::kThreads, detail::prepare_dynamic_shared<kDownShared, down, true>(), stream>>>(
             dispatch, static_cast<int>(G::kHidden), job_records, layout.tiles, layout.pass_tiles, base, jobs, layout.h_rows,
             outputs);
         check_launch("fp8 a8 down tiles");

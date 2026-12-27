@@ -603,7 +603,10 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   arms X P P X). On the perplexity quick set (INT8 KV) it scores 4.7109 against the exact route's 4.7094, KL 1.14e-2
   and the same top token at 96.1 % of positions; two precise routes differ by a KL of about 1.8e-2 on these
   4,096-token windows (the bit-exact NVFP4 artifact's default against its lossless route: 0.0184). Decode and
-  verification run `expert-fp8-decode`.
+  verification run `expert-fp8-decode`. Since 2026-12-27 a block of the tiles takes 256 weight rows instead of 64, with the same
+  bits: the experts' pass of a layer takes 1.57 ms instead of 3.08 at 4,096 tokens and 4.96 instead of 9.10 at 16,384, and
+  uncached prompts of 12,000 to 98,000 tokens read
+  17 to 19 % faster (17,419 -> 20,440 tok/s at the longest; 20 to 22 % with `--weights dense8`, 19,269 -> 23,029; INT8 KV, 2026-12-27).
 - `expert-fp8-decode` (the FP8 artifact, since 2026-12-26): decode and verification calls of at most 16 columns run the experts
   that lie in VRAM on BF16 tensor cores (each weight exact, x and h in BF16, one FP32 sum) instead of exact integer
   sums. The CPU engine computes the others exactly, so an expert's rounding follows where it lies, which the requests before

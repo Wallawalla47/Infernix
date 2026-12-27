@@ -560,10 +560,14 @@ void bench(const Geometry& g, int experts, int top_k, int columns, std::mt19937&
     cuda_check(cudaEventElapsedTime(&ms, start, stop), "event");
     ms /= reps;
     const double macs = static_cast<double>(top_k) * columns * 3.0 * I * H;
-    std::printf("%s fp8 experts%s x %d tokens: %8.3f ms per layer call, %6.1f effective TOPS\n", g.name,
+    std::vector<std::uint16_t> made(static_cast<std::size_t>(H) * top_k * columns);
+    cuda_check(cudaMemcpy(made.data(), d_out, made.size() * 2, cudaMemcpyDeviceToHost), "cudaMemcpy");
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (const std::uint16_t v : made) { hash = (hash ^ v) * 1099511628211ULL; }
+    std::printf("%s fp8 experts%s x %d tokens: %8.3f ms per layer call, %6.1f effective TOPS, outputs %016llx\n", g.name,
                 route == moe::WideA16::kA8 ? " (mxfp8, 1 term)" : route == moe::WideA16::kFp8Pair ? " (mxfp8, 2 terms)" : route == moe::WideA16::kFp8Pair2H1 ? " (mxfp8, 2 and 1 terms)" : "",
                 columns, ms,
-                2.0 * macs / (ms * 1e-3) / 1e12);
+                2.0 * macs / (ms * 1e-3) / 1e12, static_cast<unsigned long long>(hash));
     cudaEventDestroy(start);
     cudaEventDestroy(stop);
     for (void* p : {static_cast<void*>(d_out), static_cast<void*>(d_scales), d_workspace, static_cast<void*>(d_x), d_dispatch,
