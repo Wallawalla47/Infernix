@@ -317,7 +317,7 @@ inline std::size_t align(std::size_t v) { return (v + 255) / 256 * 256; }
 // with the prefix and its rows go through the gate instead. `costs` is the multiplicity planner's MissCostParams.
 struct IoLayout {
     std::size_t ids = 0, positions = 0, rope = 0, block_rope = 0, slots = 0, rows = 0, columns = 0, gate = 0, divisor = 0,
-                draw = 0, costs = 0, ngram = 0,
+                draw = 0, mask_slots = 0, costs = 0, ngram = 0,
                 mtp_ids = 0, mtp_cells = 0, mtp_rope = 0, mtp_block_rope = 0, vision_columns = 0,
                 mtp_vision_columns = 0, bytes = 0;
 };
@@ -2338,16 +2338,37 @@ private:
 
     // screened-lm-head: whether a round of these rows and `columns` logit columns takes the screened head.
     // Every row must read only the best of its logits (a greedy row its argmax, a sampled one its twenty best:
-    // SamplingConfig::top_k), without a grammar or a token constraint (masked or observed logits); and the round at
-    // most ops::kScreenedHeadMaxColumns wide. A presence penalty of up to kScreenedPresencePenalty lowers the tokens
+    // SamplingConfig::top_k), without a token constraint (observed logits); and the round at most
+    // ops::kScreenedHeadMaxColumns wide. A row with a grammar takes it too, the screen listing only the rows its masks allow. It
+    // does not with an adapted head, whose screen adds the adapter's terms, nor with an 8-bit head where its masks have to be computed (a
+    // schema's inside its JSON): the round waits for them before its call instead of beside it, which costs more than this screen saves
+    // (Dense8 +1.2 % a round, 2026-12-27; a BF16 head, twice the bytes, still gains 2 %). A presence penalty of up to kScreenedPresencePenalty lowers the tokens
     // already written by that much: a row outside a draw's 128 rescored ones would enter the twenty best only where more than a
     // hundred of them lie within the penalty of the twentieth. A negative one, and a frequency penalty (it grows with a
     // token's count), move rows without such a bound and take the whole head.
     static constexpr float kScreenedPresencePenalty = 2.0F;
     [[nodiscard]] bool screened_round(std::span<const std::uint32_t> lanes, std::int32_t columns) const;
-    // screened_round, with the round's draw word (IoLayout::draw) staged for it, set where a row draws or has a penalty:
-    // before the round's inputs go up.
+    // screened_round, with the round's draw word (IoLayout::draw) staged for it, set where a row draws, has a penalty or a grammar:
+    // before the round's inputs go up. A screened round's masks are filled and sent here too (stage_masks), as the head reads them.
     bool stage_head(std::span<const std::uint32_t> lanes, std::int32_t columns);
+    // The masks of a screened round's rows with a grammar, before its call: row b's columns are first(b), first(b) + 1, ..., one for each
+    // of its drafts and one more. round_mask() hands them to the row's draw.
+    template <class First, class Drafts>
+    void stage_masks(std::int32_t rows, First first, Drafts drafts) {
+        auto* const slots = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.mask_slots);
+        for (std::int32_t b = 0; b < rows; ++b) {
+            const auto row = static_cast<std::size_t>(b);
+            if (grammar_ == nullptr || !grammar_->constrained(row)) { continue; }
+            const std::span<const TokenId> own = drafts(b);
+            staged_masks_[row]                 = grammar_mask(row, own);
+            for (std::int32_t j = 0; j <= static_cast<std::int32_t>(own.size()); ++j) { slots[first(b) + j] = b * max_width_ + j; }
+        }
+    }
+    // grammar_mask, or what stage_masks made of the row before the round's call.
+    ops::SamplingMask round_mask(std::size_t row, std::span<const TokenId> drafts) {
+        if (staged_masks_[row]) { return *std::exchange(staged_masks_[row], std::nullopt); }
+        return grammar_mask(row, drafts);
+    }
 
     struct DecodeGraph {
         DecodeGraphDefinition definition;
@@ -3538,7 +3559,8 @@ private:
     // The Engine's grammar matchers fill packed vocabulary masks for a row's positions 0..drafts
     // (TokenMaskProvider); the sampler and draft acceptance read them through the row's sampling
     // config. Sampling and acceptance run on the host-launched path after each forward, where every
-    // row's drafts are known, so no graph split is needed.
+    // row's drafts are known, so no graph split is needed. A screened round's head reads them too, inside the
+    // forward's graph: they are filled before it (stage_masks), otherwise while it runs.
     static std::size_t grammar_mask_bytes(std::int32_t token_domain, std::int32_t lanes, std::int32_t width) noexcept {
         return 4ULL * ((static_cast<std::size_t>(token_domain) + 31) / 32) * static_cast<std::size_t>(width) *
                static_cast<std::size_t>(lanes);
@@ -3592,6 +3614,7 @@ private:
     std::vector<const std::uint32_t*> grammar_held_;
     runtime::TokenMaskProvider* grammar_ = nullptr;
     std::array<std::uint64_t, kMaximumConcurrency> grammar_dead_{};
+    std::array<std::optional<ops::SamplingMask>, kMaximumConcurrency> staged_masks_{}; // stage_masks', until the row's draw
 
     DeviceBuffer constraint_;
     std::vector<std::int32_t> constraint_host_;

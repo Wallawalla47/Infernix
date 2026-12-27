@@ -125,6 +125,9 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     };
     const std::uint32_t word = next_gate_word();
     const bool screened = stage_head(lanes, columns_in_all);
+    if (screened) {
+        stage_masks(batch, [&](std::int32_t b) { return round.begin(b); }, [&](std::int32_t b) { return std::span<const TokenId>(drafts_[b]); });
+    }
     DecodeGraph& graph  = verify_graph(round, screened);
     const bool gated    = graph.executable.ready();
     if (!gated) {
@@ -153,7 +156,7 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     bool all_sampled       = true;
     for (std::int32_t b = 0; b < batch; ++b) {
         configs[b]      = lanes_[lanes[b]].sampling;
-        configs[b].mask = grammar_mask(static_cast<std::size_t>(b), drafts_[b]);
+        configs[b].mask = round_mask(static_cast<std::size_t>(b), drafts_[b]);
         reasoning_ban(static_cast<std::size_t>(b), configs[b]);
         // The rows the acceptance Ops read raw winners for: temperature not above zero
         // (sampling_device.cuh: a greedy row without penalties or mask takes the raw route; the Ops

@@ -202,9 +202,9 @@ void text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& log
 
 // The screened-lm-head fast path's logits for the columns of x (at most 16): every row from the head's
 // 2-bit screen, and each column's near-best public rows with text_head_logits' bits (a BF16 or Q8 head).
-// `terms`: an adapted head's (head_lora_terms), null without.
+// `terms`: an adapted head's (head_lora_terms), null without; `rows`: those a column may take, null for all.
 void screened_text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& logits, WorkspaceArena& work,
-                               cudaStream_t s, const std::int32_t* draw_word, const Tensor* terms) {
+                               cudaStream_t s, const std::int32_t* draw_word, const Tensor* terms, const ops::ScreenedHeadRows* rows) {
     if (!parameters.output_head_screen || (parameters.output_head_weight && parameters.output_head_weight->is_ggml())) {
         throw std::logic_error("Qwen4 forward: a screened head round needs the head's screen and a BF16 or Q8 head");
     }
@@ -214,10 +214,10 @@ void screened_text_head_logits(const Parameters& parameters, const Tensor& x, Te
     const ops::ScreenedHeadDraw* const draw = draw_word != nullptr ? &drawn : nullptr;
     if (parameters.output_head_weight) {
         ops::screened_head_logits(x, Tensor{}, parameters.output_head_weight->weight, *parameters.output_head_screen, valid,
-                                  kScreenedHeadPolicy, logits, work, s, draw, terms);
+                                  kScreenedHeadPolicy, logits, work, s, draw, terms, rows);
     } else {
         ops::screened_head_logits(x, parameters.output_head, Weight{}, *parameters.output_head_screen, valid,
-                                  kScreenedHeadPolicy, logits, work, s, draw, terms);
+                                  kScreenedHeadPolicy, logits, work, s, draw, terms, rows);
     }
 }
 
@@ -1986,7 +1986,9 @@ void Forward::finish_impl(A& a, const ForwardBatch* batch, const FinishShape& sh
                 terms = a.alloc(DType::FP32, {logits->ne[0], logits->ne[1]});
                 head_lora_terms(head_lora, final_x, terms, a, s, lanes ? lora_lanes_ : ops::LoraLaneMask{});
             }
-            screened_text_head_logits(parameters_, final_x, *logits, a, s, batch->head_draw, adapted_head ? &terms : nullptr);
+            const ops::ScreenedHeadRows rows{batch->head_rows.masks, batch->head_rows.masks.data == nullptr ? Tensor{} : batch->head_rows.slots.slice(0, 0, final_x.ne[1])};
+            screened_text_head_logits(parameters_, final_x, *logits, a, s, batch->head_draw, adapted_head ? &terms : nullptr,
+                                      adapted_head || rows.masks.data == nullptr ? nullptr : &rows);
         } else {
             throw std::logic_error("Qwen4 forward: a plan covers prefill calls");
         }

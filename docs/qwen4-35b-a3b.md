@@ -49,7 +49,9 @@ feature's status (§16).
 
   `infernix-serve --plan` gave the same 15,104-token gap between Dense8's default (765,760) and `--a16-activations`
   (780,864) on 2026-12-12. The workspace grows with `--prefill-chunk` (about 0.33 MiB a token on the three-term A4
-  prompt route), so `--prefill-chunk 16384` left 384,384 tokens on the 16-bit class (bit-exact 225,920). `--plan`
+  prompt route), so `--prefill-chunk 16384` left 384,384 tokens on the 16-bit class (bit-exact 225,920). It reads uncached
+  prompts of 12,000 to 98,000 tokens 4 to 11 % faster on Dense8 (mostly 4 to 5 %; `--prefill-chunk 8192` 1 to 6 %; one request, INT8 KV,
+  2026-12-27), which pays where long prompts matter more than the prefix cache's room. `--plan`
   reports the same context without loading
   ([Sizing a start without loading](serving.md#sizing-a-start-without-loading)). At that context a 740,951-token prompt
   with one fact 30 % of the way in, asked for at its end, was answered correctly (prefill 14.0K tok/s, 2026-12-07).
@@ -326,7 +328,13 @@ auto with the proposal head, 16 requests of 512 + 256 tokens, two rounds, decode
 7.06-7.07 (-1.5 %), eight lanes 24.86-24.92 against 25.67-25.75 (-3 %), the same tokens in all four runs. Since 2026-12-22 sampled
 rounds take the screen too, and so do requests with a presence penalty of up to 2 (the model's own setting without
 thinking is 1.5): each column's 128 best rows get the exact head's logits, the others leave the draw. With thinking on, sampled replies decode 3.2 % faster (2.3 and 4.1 % in two pairs of servers).
-With the penalty it is 3.0 % (3.2 and 2.8 %). All 48 replies, 24,256 tokens, are the whole head's, token for token. A frequency penalty, a negative presence penalty and a grammar read the whole head. The drafter on the full text head (`full-head`, in
+With the penalty it is 3.0 % (3.2 and 2.8 %). All 48 replies, 24,256 tokens, are the whole head's, token for token. Since 2026-12-27
+requests with a grammar take the screen too, and every request with tools or a JSON schema has one: the screen lists only the
+rows that the grammar allows at each position, so the 128 best of them are exact whatever free text's best tokens are. On
+the FP8 artifact a round of text with tools takes 3 to 4 % less time and one inside a schema's JSON 2 %. On Dense8, whose
+8-bit head is half as large, it is 2.5 to 4.3 % for text and 1 % for agent turns; inside a schema's JSON the whole head
+stays, as the round would wait for the mask (one request, seven fixed drafts, 2026-12-27).
+A frequency penalty, a negative presence penalty and, under a grammar, a LoRA adapter on the head read the whole head. The drafter on the full text head (`full-head`, in
 place of the proposal head) was mixed in the same runs: one lane greedy 1.5 % slower, two lanes sampled 2 % faster,
 four lanes 0.5 % slower, eight level; the proposal head stays.
 
@@ -605,8 +613,8 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   4,096-token windows (the bit-exact NVFP4 artifact's default against its lossless route: 0.0184). Decode and
   verification run `expert-fp8-decode`. Since 2026-12-27 a block of the tiles takes 256 weight rows instead of 64, with the same
   bits: the experts' pass of a layer takes 1.57 ms instead of 3.08 at 4,096 tokens and 4.96 instead of 9.10 at 16,384, and
-  uncached prompts of 12,000 to 98,000 tokens read
-  17 to 19 % faster (17,419 -> 20,440 tok/s at the longest; 20 to 22 % with `--weights dense8`, 19,269 -> 23,029; INT8 KV, 2026-12-27).
+  uncached prompts of 12,000 to 98,000 tokens read 17 to 19 % faster (17,419 -> 20,440 tok/s at the longest; 20 to 22 % with
+  `--weights dense8`, 19,269 -> 23,029; INT8 KV).
 - `expert-fp8-decode` (the FP8 artifact, since 2026-12-26): decode and verification calls of at most 16 columns run the experts
   that lie in VRAM on BF16 tensor cores (each weight exact, x and h in BF16, one FP32 sum) instead of exact integer
   sums. The CPU engine computes the others exactly, so an expert's rounding follows where it lies, which the requests before

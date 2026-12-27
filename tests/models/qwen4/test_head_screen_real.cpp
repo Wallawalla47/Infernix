@@ -12,7 +12,10 @@
 // Then eleven replies of one lane with seven fixed DFlash2 drafts, greedy and drawn, each with and without the presence penalty of
 // 1.5 that the Qwen models ask for without thinking, and three greedy ones that think: a round of such rows takes the screened head (ProgramImpl::
 // screened_round), whose 128 rescored rows a column hold every row a draw or a penalised argmax reads, so the tokens are the whole
-// head's. Resident experts only (Qwen4-35B-A3B): offloaded ones are placed by measured times.
+// head's. Six more, greedy and drawn, write under a grammar: with a tool declared, JSON, and text without the letter e, whose masks forbid
+// most of the tokens that the whole vocabulary's best rows are. The screen then lists the rows that each column's mask allows
+// (ops::ScreenedHeadRows); an 8-bit head takes it under a declared tool's fixed masks only, a BF16 head (the bit-exact artifact's) always.
+// Resident experts only (Qwen4-35B-A3B): offloaded ones are placed by measured times.
 
 #include "real_family.h"
 #include "real_test_env.h"
@@ -49,13 +52,17 @@ infernix::EngineOptions base_options(const char* artifact) {
     return options;
 }
 
-infernix::PreparedPrompt ask(const infernix::Engine& engine, const char* text, bool thinking = false) {
+infernix::PreparedPrompt ask(const infernix::Engine& engine, const char* text, bool thinking = false, bool tool = false) {
     infernix::PromptInput input;
     infernix::ChatMessage user;
     user.role = infernix::ChatRole::User;
     user.parts.push_back(infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = text, .media = {}});
     input.messages.push_back(std::move(user));
     input.options.enable_thinking = thinking;
+    if (tool) {
+        input.options.tool_jsons.push_back(R"({"type":"function","function":{"name":"look_up","description":"Looks a plant up","parameters":)"
+                                           R"({"type":"object","properties":{"plant":{"type":"string"}},"required":["plant"]}}})");
+    }
     return engine.prepare(std::move(input));
 }
 
@@ -86,6 +93,28 @@ std::vector<std::vector<infernix::TokenId>> replies(infernix::EngineOptions opti
         request.execution.sampling.temperature    = 0.0F;
         request.execution.allow_prefix_reuse      = false;
         out.push_back(engine.generate(ask(engine, text, true), request).generated_token_ids);
+    }
+    for (const float temperature : {0.0F, 0.8F}) {
+        infernix::RequestOptions request;
+        request.execution.requested_output_tokens = 384;
+        request.execution.sampling.temperature    = temperature;
+        request.execution.sampling.top_p          = 0.95F;
+        request.execution.sampling.seed           = 60 + out.size();
+        request.execution.allow_prefix_reuse      = false;
+        out.push_back(engine.generate(ask(engine, "Without looking anything up, tell me how to plant a young tree.", false, true), request).generated_token_ids);
+    }
+    for (const char* pattern : {R"([ABCDFGHIJKLMNOPQRSTUVWXYZabcdfghijklmnopqrstuvwxyz ,.;:'\n-]{600,1200})",
+                                R"(\{"title": "[^"\\]{5,60}", "steps": \[("[^"\\]{10,90}", ){7}"[^"\\]{10,90}"\]\})"}) {
+        for (const float temperature : {0.0F, 0.8F}) {
+            infernix::RequestOptions request;
+            request.constraint                        = infernix::OutputConstraint::regex(pattern);
+            request.execution.requested_output_tokens = 256;
+            request.execution.sampling.temperature    = temperature;
+            request.execution.sampling.top_p          = 0.95F;
+            request.execution.sampling.seed           = 70 + out.size();
+            request.execution.allow_prefix_reuse      = false;
+            out.push_back(engine.generate(ask(engine, "Tell me how to plant a young tree in a garden."), request).generated_token_ids);
+        }
     }
     engine.stop();
     return out;
@@ -163,7 +192,9 @@ INFERNIX_REAL_TEST(head_screen) {
             for (std::size_t i = 0; i < with.size(); ++i) {
                 const bool same = with[i] == without[i];
                 std::printf("%s reply %zu, %zu tokens (%s, presence penalty %s)\n", same ? "  ok  " : "  FAIL", i, with[i].size(),
-                            i >= 8 ? "greedy, thinking" : i / 2 % 2 == 0 ? "greedy" : "drawn", i >= 8 || i % 2 == 0 ? "0" : "1.5");
+                            i >= 11  ? (i % 2 == 1 ? "greedy, a grammar" : "drawn, a grammar")
+                            : i >= 8 ? "greedy, thinking"
+                            : i / 2 % 2 == 0 ? "greedy" : "drawn", i >= 8 || i % 2 == 0 ? "0" : "1.5");
                 failures += same ? 0 : 1;
             }
         }

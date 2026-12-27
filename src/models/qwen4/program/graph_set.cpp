@@ -440,6 +440,8 @@ void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int3
     fb.screened_head = screened_head;
     if (screened_head) {
         fb.head_draw = reinterpret_cast<const std::int32_t*>(static_cast<std::byte*>(io_device_.p) + io_layout_.draw);
+        fb.head_rows = {Tensor(grammar_masks_.p, DType::I32, {(token_domain_ + 31) / 32, static_cast<std::int32_t>(options_.max_concurrency) * max_width_}),
+                        Tensor(static_cast<std::byte*>(io_device_.p) + io_layout_.mask_slots, DType::I32, {ops::kScreenedHeadMaxColumns})};
     }
     fb.ngram_gate    = gate;
     fb.verify        = verify;

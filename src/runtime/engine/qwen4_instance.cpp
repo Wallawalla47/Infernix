@@ -653,7 +653,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // each) 4,096 prefilled pp4096 at 12,891-12,901 tok/s and pp16384 at 12,757-12,765 against 16,384's 12,679-12,684
     // and 13,075-13,079 (+1.7 %, -2.4 %; 2,048 and 1,024 lost 6 % and 21 %), its static arena takes 1.41 GB instead of
     // 5.39 GB (the difference goes to the KV cache), and a route without free-cache-resume resumes on its 4,096-token
-    // grid instead of 16,384's. The lossless route's scoring takes each window in one call.
+    // grid instead of 16,384's. With the prompt kernels of 2026-12-27 (31,000 tok/s) 16,384 reads long prompts 4 to 5 % faster: the
+    // KV and prefix cache keep the 4 GB. The lossless route's scoring takes each window in one call.
     if (options.prefill_chunk == 0) {
         options.prefill_chunk = options.lossless && options.purpose == EnginePurpose::CausalScoring ? options.max_context
                                 : resident_experts                                                   ? kResidentPrefillChunk

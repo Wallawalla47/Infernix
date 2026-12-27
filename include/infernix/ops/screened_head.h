@@ -141,6 +141,16 @@ struct ScreenedHeadDraw {
 };
 
 /**
+ * The rows that exist for each column of a screened_head_logits call: bit r % 32 of word r / 32 of masks[., slots[t]] (I32 [W, n],
+ * 32 W >= valid_rows), or every row where slots[t] (I32 [T]) is negative. P_t is chosen among the column's rows, its margin counts
+ * from the best of them, and the logits of all others are -infinity. Read each time the call runs, as ScreenedHeadDraw::word.
+ */
+struct ScreenedHeadRows {
+    Tensor masks;
+    Tensor slots;
+};
+
+/**
  * Op: Screened head logits
  *
  * Math / indexing:
@@ -175,7 +185,7 @@ struct ScreenedHeadDraw {
 void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                           std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits,
                           WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw = nullptr,
-                          const Tensor* terms = nullptr);
+                          const Tensor* terms = nullptr, const ScreenedHeadRows* rows = nullptr); // terms or rows, not both
 
 /**
  * screened_head_logits without its estimates, for a draw over a filtered support: logits[r,t] = e[r,t] for r in P_t,

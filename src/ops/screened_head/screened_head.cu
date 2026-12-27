@@ -111,6 +111,9 @@ static_assert(screen_shared_bytes<Width2560, 2>() <= 101376 && screen_shared_byt
                   screen_shared_bytes<Width2048, 2>() <= 101376,
               "the screen kernel's ring and columns fit one CTA");
 
+// What a screen kernel reads beside the scores: nothing, an adapter's addends, or which rows exist.
+enum class RowTerms : std::uint8_t { None, Addend, Allowed };
+
 struct ScreenParams {
     const bf16* x;              // [K, T]
     const std::uint8_t* codes;  // [R, K / 4]
@@ -123,9 +126,10 @@ struct ScreenParams {
     float2* lists;              // [T][grid][kCtaRows]: (score, row bits)
     float2* partials;           // [T][grid]: (max, sum of exp(score - max)) (the top form)
     const std::int32_t* draw = nullptr; // ScreenedHeadDraw::word (the logits form)
-    const float* terms = nullptr;       // [logit_rows, T]: added to every score (the Terms instances)
-    const std::uint32_t* allowed = nullptr; // [allowed_words, T]: the rows that exist (the Terms instances without logits)
+    const float* terms = nullptr;       // [logit_rows, T]: added to every score (RowTerms::Addend)
+    const std::uint32_t* allowed = nullptr;       // [allowed_words, slots]: the rows that exist (RowTerms::Allowed)
     std::int32_t allowed_words   = 0;
+    const std::int32_t* allowed_slots = nullptr; // [T]: each column's slot, negative: every row; null: slot t
 };
 
 // The column's quantized int8 copy in the MMA's K order. Inside each 16-weight word of a code row,
@@ -175,7 +179,7 @@ __device__ void quantize_columns(const ScreenParams& p, std::uint8_t* xq, float2
 
 // One persistent CTA per SM over 16-row items i = blockIdx.x + k * gridDim.x. A column's screen
 // scores, lists and partials depend on that column alone (its own int8 copy, a fixed grid).
-template <class W, int Tiles, bool Logits, bool Softmax, bool Terms>
+template <class W, int Tiles, bool Logits, bool Softmax, RowTerms Terms>
 __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams p) {
     constexpr int kGroups = W::kGroups, kWarpGroups = W::kWarpGroups, kCodeRowBytes = W::kCodeRowBytes,
                   kCodePitch = W::kCodePitch, kScaleRowBytes = W::kScaleRowBytes,
@@ -235,6 +239,15 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
         slot_max[nt] = negative_infinity();
         slot_sum[nt] = 0.0f;
     }
+    [[maybe_unused]] const std::uint32_t* mask[Tiles]; // of the thread's column a tile; null: every row exists
+    if constexpr (Terms == RowTerms::Allowed) {
+#pragma unroll
+        for (int nt = 0; nt < Tiles; ++nt) {
+            const int column = (tid + nt * kScreenThreads) % C;
+            const int slot   = column >= p.columns ? -1 : p.allowed_slots != nullptr ? __ldcg(p.allowed_slots + column) : column;
+            mask[nt]         = slot < 0 ? nullptr : p.allowed + static_cast<std::size_t>(slot) * p.allowed_words;
+        }
+    }
 
     for (int k = 0; k < mine; ++k) {
         cp_wait<kStages - 2>();
@@ -243,15 +256,14 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
         cp_commit();
         // The scores' terms leave before the products and return behind them.
         [[maybe_unused]] float term[Tiles];
-        if constexpr (Terms) {
+        if constexpr (Terms != RowTerms::None) {
 #pragma unroll
             for (int nt = 0; nt < Tiles; ++nt) {
                 const int e = tid + nt * kScreenThreads, column = e % C, row = (first + k * stride) * kItemRows + e / C;
-                if constexpr (Logits) {
+                if constexpr (Terms == RowTerms::Addend) {
                     term[nt] = column < p.columns && row < p.logit_rows ? __ldcg(p.terms + static_cast<std::size_t>(column) * p.logit_rows + row) : 0.0f;
                 } else {
-                    const bool exists = column < p.columns && row < p.valid_rows &&
-                                        (__ldcg(p.allowed + static_cast<std::size_t>(column) * p.allowed_words + row / 32) >> (row % 32) & 1U) != 0;
+                    const bool exists = column < p.columns && row < p.valid_rows && (mask[nt] == nullptr || (__ldcg(mask[nt] + row / 32) >> (row % 32) & 1U) != 0);
                     term[nt] = exists ? 0.0f : negative_infinity();
                 }
             }
@@ -313,10 +325,15 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
             const int e = tid + nt * kScreenThreads, column = e % C, row = row0 + e / C;
             float v = ((partial[e] + partial[kItemRows * C + e]) + partial[2 * kItemRows * C + e]) +
                       partial[3 * kItemRows * C + e];
-            if constexpr (Terms && Logits) { v = __fadd_rn(v, term[nt]); }
+            if constexpr (Terms == RowTerms::Addend) { v = __fadd_rn(v, term[nt]); }
             if (column >= p.columns) { continue; }
-            if constexpr (Terms && !Logits) {
-                if (term[nt] != 0.0f) { continue; }
+            if constexpr (Terms == RowTerms::Allowed) {
+                if (term[nt] != 0.0f) {
+                    if constexpr (Logits) {
+                        if (row < p.logit_rows) { p.logits[static_cast<std::size_t>(column) * p.logit_rows + row] = negative_infinity(); }
+                    }
+                    continue;
+                }
             }
             if constexpr (Logits) {
                 if (row < p.logit_rows) { p.logits[static_cast<std::size_t>(column) * p.logit_rows + row] = drawing ? negative_infinity() : v; }
@@ -888,7 +905,7 @@ int screen_grid(int items) {
     return std::min(grid, items);
 }
 
-template <class W, int Tiles, bool Logits, bool Softmax, bool Terms>
+template <class W, int Tiles, bool Logits, bool Softmax, RowTerms Terms>
 void launch_screen(const ScreenParams& p, int grid, cudaStream_t stream) {
     constexpr auto kernel = screen_kernel<W, Tiles, Logits, Softmax, Terms>;
     constexpr int bytes   = screen_shared_bytes<W, Tiles>();
@@ -899,7 +916,7 @@ void launch_screen(const ScreenParams& p, int grid, cudaStream_t stream) {
                                     kernel, p));
 }
 
-template <class W, bool Logits, bool Softmax, bool Terms = false>
+template <class W, bool Logits, bool Softmax, RowTerms Terms = RowTerms::None>
 void run_screen(const ScreenParams& p, int grid, cudaStream_t stream) {
     if (p.columns <= 8) {
         launch_screen<W, 1, Logits, Softmax, Terms>(p, grid, stream);
@@ -1064,7 +1081,7 @@ namespace {
 void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                      std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits, const Tensor* support,
                      WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw = nullptr, const Tensor* terms = nullptr,
-                     std::int32_t ranks = 1, const Tensor* allowed = nullptr) {
+                     std::int32_t ranks = 1, const Tensor* allowed = nullptr, const ScreenedHeadRows* rows = nullptr) {
     validate_policy(policy);
     require(ranks >= 1 && ranks <= policy.rescored, "ranks must be in [1, policy.rescored]");
     const std::int32_t cap = draw != nullptr ? draw->policy.rescored : policy.rescored;
@@ -1110,6 +1127,10 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
                                    allowed->is_contiguous() && allowed->ne[0] >= (R + 31) / 32 && allowed->ne[1] == T &&
                                    allowed->numel() == static_cast<std::int64_t>(allowed->ne[0]) * T),
             "the allowed rows must be contiguous I32 [at least R / 32, T] beside a support at 3,072");
+    require(rows == nullptr || (support == nullptr && terms == nullptr && rows->masks.data != nullptr && rows->masks.dtype == DType::I32 &&
+                                rows->masks.is_contiguous() && std::int64_t{32} * rows->masks.ne[0] >= valid_rows && rows->slots.data != nullptr &&
+                                rows->slots.dtype == DType::I32 && rows->slots.is_contiguous() && rows->slots.numel() == T),
+            "the rows that exist must be contiguous I32 masks [at least valid_rows / 32, n] and slots [T], beside logits without an adapter's terms");
     auto scope            = workspace.scope();
     const Scratch scratch = allocate_scratch(workspace, T, cap);
     const int grid        = screen_grid(items_rows / kItemRows);
@@ -1124,16 +1145,23 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
         if (allowed != nullptr) {
             params.allowed       = static_cast<const std::uint32_t*>(allowed->data);
             params.allowed_words = allowed->ne[0];
-            run_screen<Width3072, false, false, true>(params, grid, stream);
+            run_screen<Width3072, false, false, RowTerms::Allowed>(params, grid, stream);
         } else {
             with_width(hidden, [&](auto width) { run_screen<decltype(width), false, false>(params, grid, stream); });
         }
     } else {
         params.logits = static_cast<float*>(logits.data);
         params.terms  = terms != nullptr ? static_cast<const float*>(terms->data) : nullptr;
+        if (rows != nullptr) {
+            params.allowed       = static_cast<const std::uint32_t*>(rows->masks.data);
+            params.allowed_words = rows->masks.ne[0];
+            params.allowed_slots = static_cast<const std::int32_t*>(rows->slots.data);
+        }
         with_width(hidden, [&](auto width) {
             if (terms != nullptr) {
-                run_screen<decltype(width), true, false, true>(params, grid, stream);
+                run_screen<decltype(width), true, false, RowTerms::Addend>(params, grid, stream);
+            } else if (rows != nullptr) {
+                run_screen<decltype(width), true, false, RowTerms::Allowed>(params, grid, stream);
             } else {
                 run_screen<decltype(width), true, false>(params, grid, stream);
             }
@@ -1208,8 +1236,9 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
 
 void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                           std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits,
-                          WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw, const Tensor* terms) {
-    rescored_logits(x, bf16_head, head, screen, valid_rows, policy, logits, nullptr, workspace, stream, draw, terms);
+                          WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw, const Tensor* terms,
+                          const ScreenedHeadRows* rows) {
+    rescored_logits(x, bf16_head, head, screen, valid_rows, policy, logits, nullptr, workspace, stream, draw, terms, 1, nullptr, rows);
 }
 
 void screened_head_support(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
