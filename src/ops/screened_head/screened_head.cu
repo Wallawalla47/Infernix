@@ -13,7 +13,7 @@
 // Kernels, in launch order:
 //   screen     persistent CTAs (one per SM), four warps splitting K per 16-row item, a four-stage
 //              cp.async ring of items (11.5 KB each), the column quantized to int8 per 64-group in
-//              shared memory. Per column it keeps the CTA's best kListLength rows and (top form) the
+//              shared memory. Per column it keeps the CTA's best rows (kCtaRows) and (top form) the
 //              online softmax partial of its rows; the logits form writes every screen score.
 //   select     one CTA per column: the best screen score M, the rows within the margin of it (at most
 //              `rescored`, the best first, at least the ranks), by radix selection on (score, row)
@@ -120,7 +120,7 @@ struct ScreenParams {
     std::int32_t columns;       // T
     std::int32_t logit_rows;    // the logits' column length: R, or fewer over a screen padded to whole items
     float* logits;              // [logit_rows, T] (the logits form)
-    float2* lists;              // [T][grid][kListLength]: (score, row bits)
+    float2* lists;              // [T][grid][kCtaRows]: (score, row bits)
     float2* partials;           // [T][grid]: (max, sum of exp(score - max)) (the top form)
     const std::int32_t* draw = nullptr; // ScreenedHeadDraw::word (the logits form)
     const float* terms = nullptr;       // [logit_rows, T]: added to every score (the Terms instances)
@@ -347,25 +347,32 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
         parts[slot] = make_float2(slot_max[nt], slot_sum[nt]);
     }
     __syncthreads();
-    if (tid < p.columns) {
-        const float2* own = lists + tid * kItemRows * kListLength;
+    // Two threads a column, each eight rows of one half of the items' slots: the rows of an item are slots of their own, so a run of adjacent
+    // near-equal tokens stays whole (the digits are neighbours in one item; until 2026-12-27 one list of eight was kept, and a draw could
+    // never give the least likely of nine digits).
+    static_assert(kCtaRows == 2 * kListLength && kItemRows == 2 * kListLength && 2 * C <= kScreenThreads);
+    const int column = tid % C, half = tid / C;
+    if (half < 2 && column < p.columns) {
+        const float2* own = lists + (column * kItemRows + half * (kItemRows / 2)) * kListLength;
 #pragma unroll
         for (int j = 0; j < kListLength; ++j) {
             best[0][j]     = own[j].x;
             best_row[0][j] = __float_as_int(own[j].y);
         }
-        for (int r = 1; r < kItemRows; ++r) {
+        for (int r = 1; r < kItemRows / 2; ++r) {
             for (int j = 0; j < kListLength; ++j) {
                 const float2 entry = own[r * kListLength + j];
                 const int row      = __float_as_int(entry.y);
-                // A slot's list descends: once one entry ranks below the column's last, so do the rest.
+                // A slot's list descends: once one entry ranks below the half's last, so do the rest.
                 if (!ranks_above(entry.x, row, best[0][kListLength - 1], best_row[0][kListLength - 1])) { break; }
                 list_insert(best[0], best_row[0], entry.x, row);
             }
         }
-        float2* list = p.lists + (static_cast<std::size_t>(tid) * gridDim.x + blockIdx.x) * kListLength;
+        float2* list = p.lists + (static_cast<std::size_t>(column) * gridDim.x + blockIdx.x) * kCtaRows + half * kListLength;
 #pragma unroll
         for (int j = 0; j < kListLength; ++j) { list[j] = make_float2(best[0][j], __int_as_float(best_row[0][j])); }
+    }
+    if (tid < p.columns) {
         if constexpr (Softmax) {
             float top = negative_infinity(), sum = 0.0f;
             for (int r = 0; r < kItemRows; ++r) { top = fmaxf(top, parts[tid * kItemRows + r].x); }
@@ -535,7 +542,7 @@ __global__ void __launch_bounds__(kSelectThreads) screened_top_kernel(TopParams 
         reinterpret_cast<uint4*>(s.x)[i] =
             __ldcg(reinterpret_cast<const uint4*>(p.x + static_cast<std::size_t>(column) * kHidden) + i);
     }
-    const int n = select_rows(p.lists + static_cast<std::size_t>(column) * p.grid * kListLength, p.grid, p.margin,
+    const int n = select_rows<kCtaRows>(p.lists + static_cast<std::size_t>(column) * p.grid * kCtaRows, p.grid, p.margin,
                               p.ranks, p.cap, s.select);
     __syncthreads();
     for (int e = warp; e < n; e += kSelectWarps) {
@@ -672,7 +679,7 @@ __global__ void __launch_bounds__(kSelectThreads) screened_list_kernel(ListParam
     pdl::enter();
     const bool drawing = p.draw != nullptr && __ldcg(p.draw) != 0;
     const int limit    = p.draw == nullptr || drawing ? p.cap : p.own_cap;
-    const int n        = select_rows(p.lists + static_cast<std::size_t>(column) * p.grid * kListLength, p.grid,
+    const int n        = select_rows<kCtaRows>(p.lists + static_cast<std::size_t>(column) * p.grid * kCtaRows, p.grid,
                                      drawing ? p.draw_margin : p.margin, drawing ? p.draw_ranks : p.ranks, limit, s);
     __syncthreads();
     // Every slot holds a row (the tail repeats the first), so a gathered tile reads only valid rows. A column
@@ -909,7 +916,7 @@ struct Scratch {
 template <class Allocator>
 Scratch allocate_scratch(Allocator& allocator, std::int32_t columns, std::int32_t cap) {
     Scratch s;
-    s.lists    = allocator.alloc(DType::FP32, {2 * kListLength, kMaxGrid, columns}, 256);
+    s.lists    = allocator.alloc(DType::FP32, {2 * kCtaRows, kMaxGrid, columns}, 256);
     s.partials = allocator.alloc(DType::FP32, {2, kMaxGrid, columns}, 256);
     s.entries  = allocator.alloc(DType::I32, {cap, columns}, 256);
     s.counts   = allocator.alloc(DType::I32, {columns}, 256);

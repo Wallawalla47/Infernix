@@ -18,10 +18,10 @@ namespace infernix::ops {
  * least `ranks` (the Op's required rows) even when fewer lie within the margin.
  *
  * The candidates are the screen's per-CTA lists: the screen's g CTAs (one per SM, at most 256) take
- * the head's 16-row items round-robin (item i to CTA i mod g) and each keeps its best 8 rows per
- * column, so a row is a candidate only when fewer than 8 rows of its CTA score above it. A CTA's rows
- * are 16-row runs g * 16 rows apart: more than 8 rows within the margin in one CTA (a run of adjacent
- * near-equal tokens, such as the digits) drops the CTA's lower ones. The candidate set, and with it
+ * the head's 16-row items round-robin (item i to CTA i mod g) and each keeps, per column, its best 8 rows
+ * r with r mod 16 < 8 and its best 8 others (at K = 5,120 its best 8 of all), so a row is a candidate only
+ * when fewer than 8 rows of its CTA and half score above it. A CTA's items lie g * 16 rows apart: a run of
+ * adjacent near-equal tokens, such as the digits, stays whole. The candidate set, and with it
  * every output, depends on the device's SM count, never on T or other columns.
  */
 struct ScreenedHeadPolicy {

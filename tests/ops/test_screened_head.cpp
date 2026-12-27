@@ -394,7 +394,7 @@ ColumnScreen column_screen(const Packed& screen, std::int32_t rows, const std::u
 
 // Whether the selection policy (include/infernix/ops/screened_head.h) alone keeps `row` out of a column's
 // P_t, judged on the FP64 screen scores with every comparison clear of both rows' FP32 bounds: at least 8
-// rows of its CTA (the screen's grid takes 16-row items round-robin) clearly above it, a score clearly more
+// rows of its half of its CTA (the screen's grid takes 16-row items round-robin) clearly above it, a score clearly more
 // than the margin below the column's best, or at least `rescored` rows clearly above it that are clearly
 // candidates within the margin. An exact top row missing from the Op's ranks that none of these explains
 // is a selection or rescore fault.
@@ -406,7 +406,7 @@ bool selection_excludes(const ColumnScreen& c, int row, int grid, const infernix
         int count = 0;
         for (int item = (r / kItemRows) % grid; item * kItemRows < rows; item += grid) {
             for (int o = item * kItemRows; o < std::min(rows, (item + 1) * kItemRows); ++o) {
-                if (o != r && (clearly ? above(o, r) : !above(r, o))) { ++count; }
+                if (o != r && o % 16 / 8 == r % 16 / 8 && (clearly ? above(o, r) : !above(r, o))) { ++count; }
             }
         }
         return count;
@@ -607,7 +607,7 @@ void check_logits_call(const LogitsHead& head, const std::vector<std::uint16_t>&
         if (whole) {
             // Every row's FP64 screen score: the selection the policy defines, up to rows within the FP32
             // error of its boundaries (the margin below the best score, and the cap). The per-CTA candidate
-            // lists (the policy's comment) drop a row only below 8 better rows of its own CTA; the fixture's
+            // lists (the policy's comment) drop a row only below 8 better rows of its half of its CTA; the fixture's
             // near-best rows are random rows, so that case does not arise here.
             std::vector<std::pair<double, double>> scores(R);
             parallel_for(R, [&](std::size_t begin, std::size_t end) {
@@ -1256,10 +1256,11 @@ void support_case(const LogitsHead& head, std::uint64_t seed) {
 
 // screened_head_support among the rows a mask allows, against the FP64 screen scores of those rows alone: every row the policy keeps is there with
 // the exact head's bits, no other row and no forbidden one is, whatever leads the column. A row may be missing only below eight better
-// allowed rows of its own CTA (ScreenedHeadPolicy). The masks: every row, all but the exact head's best 300, five rows, none, every third.
+// allowed rows of its half of its CTA (ScreenedHeadPolicy). The masks: every row, all but the exact head's best 300, five rows, none, every third, and
+// one item's sixteen, a run as the digits are, all of which a draw must see.
 void allowed_case(const LogitsHead& head, std::uint64_t seed) {
     if (K != 3072) { return; }
-    constexpr std::int32_t T = 5, ranks = 32;
+    constexpr std::int32_t T = 6, ranks = 32;
     const auto columns = make_columns(head.values, head.rows, T, seed, false);
     DeviceArray<std::uint16_t> dx(columns);
     const Tensor x(dx.p, DType::BF16, {K, T});
@@ -1271,6 +1272,7 @@ void allowed_case(const LogitsHead& head, std::uint64_t seed) {
     for (const int r : top_rows(exact, R, 1, head.valid, 300)) { legal[1][r] = 0; }
     for (const int r : {3, 77777, 77778, 150001, head.valid - 1}) { legal[2][r] = 1; }
     for (std::size_t r = 0; r < R; r += 3) { legal[4][r] = 1; }
+    std::fill_n(legal[5].begin() + 4096, 16, 1);
     std::vector<std::int32_t> bits(words * T, 0);
     for (std::int32_t t = 0; t < T; ++t) {
         for (std::size_t r = 0; r < R; ++r) {
@@ -1319,10 +1321,10 @@ void allowed_case(const LogitsHead& head, std::uint64_t seed) {
             const auto within  = static_cast<std::size_t>(std::count_if(ranked.begin(), ranked.end(), [&](int r) { return score[r] >= floor; }));
             const std::size_t want = std::min(ranked.size(), std::clamp<std::size_t>(within, ranks, cap));
             const double last      = score[ranked[want - 1]];
-            std::vector<int> better(grid, 0);
+            std::vector<int> better(2 * grid, 0);
             for (const int r : ranked) {
                 const bool there = got[t * R + r] != -std::numeric_limits<float>::infinity();
-                int& ahead       = better[r / 16 % grid];
+                int& ahead       = better[2 * (r / 16 % grid) + r % 16 / 8];
                 check(there || score[r] <= last + tolerance || ahead >= 8, tag + ": kept row " + std::to_string(r));
                 // A row its CTA dropped lets one more in at the end.
                 check(!there || score[r] >= last - tolerance || static_cast<std::size_t>(present) <= want, tag + ": no row beyond the policy's");
