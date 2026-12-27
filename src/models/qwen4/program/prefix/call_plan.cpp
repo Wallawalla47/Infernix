@@ -95,6 +95,12 @@ CallPlan plan_calls(std::uint32_t frontier, std::uint32_t prompt_tokens, std::ui
     return out;
 }
 
+std::uint32_t branch_tap(std::uint32_t frontier, std::uint32_t cached, std::uint32_t n, std::uint32_t one_call,
+                         const CallCost& cost) noexcept {
+    if (cached >= n || cached < frontier + pc::kMinimumBranchTokens) { return 0; }
+    return n - frontier <= one_call && n - cached >= cost.walk_min_columns ? 0U : cached;
+}
+
 bool inside_exclusion(std::uint32_t frontier, std::span<const pc::TapExclusion> exclusions) noexcept {
     return std::any_of(exclusions.begin(), exclusions.end(), [&](const pc::TapExclusion& span) {
         return frontier > span.begin && frontier < span.end;

@@ -84,9 +84,8 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
         // Coalescing only defers a fresh request (an empty list: the Engine asks again).
         if (b.reuse && maximum_frontier == UINT32_MAX && prefix_await_sibling(data, reuse)) { return {}; }
         // A root start over cached blocks says so (their state to resume from is gone): the log and the request
-        // record report what the prefill computed again.
-        PrefixSelection root      = prefix_root(data, b);
-        root.cached_tokens        = chosen ? chosen->cached_tokens : 0U;
+        // record report what the prefill computed again, and it leaves a snapshot where the prompt parts from them (IC-D340).
+        PrefixSelection root = prefix_root(data, b, chosen ? chosen->cached_tokens : 0U);
         if (chosen && chosen->snapshot && chosen->frontier > 0 && chosen->frontier <= maximum_frontier) {
             out.push_back(make_source(b, data, std::move(chosen)));
         }
@@ -129,12 +128,9 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
                 return {.source_valid = false}; // the quoted snapshot is gone: the Engine moves to the next source
             }
         } else {
-            selection = prefix_root(data, b);
-            if (resume != nullptr && resume->impl_->follow != PrefixFollow::Unknown) {
-                // A paused request starting over keeps its conversation's evidence (as prefix_select does).
-                selection->follow = resume->impl_->follow;
-                selection->plan   = plan_prefill(data, 0, {}, b.reuse, 0, selection->follow, b.summary.publish_endpoint);
-            }
+            // A paused request starting over keeps its conversation's evidence (as prefix_select does).
+            selection = prefix_root(data, b, q.prefix ? q.prefix->cached_tokens : 0U,
+                                    resume != nullptr ? resume->impl_->follow : PrefixFollow::Unknown);
         }
         prefix_pin(*selection);
         stage = BindingStage::Pinned;

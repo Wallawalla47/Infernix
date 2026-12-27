@@ -1134,7 +1134,8 @@ Candidates, in priority order:
 - At most `max_new_taps` (default 8 with a Host tier, 2 without) taps are kept per request.
 - **Mistral 5 Nano and Muse Glimmer plan two more kinds** within that budget (`plan_paged_taps`, GitHub #126):
   - *The branch*: an exact boundary where the prompt leaves the cached blocks, at least 1,024 tokens past what it starts from
-    (Qwen4 plans one too, beyond its budget, but not yet for a prompt that starts from the root). It cuts a call, so on the model's cost figures the next prompt that parts there must save
+    (Qwen4 plans one too, beyond its budget and with a value test of its own: a prompt that the CPU split reads in one call is not
+    cut into two that stream, `prefix::branch_tap`). It cuts a call, so on the model's cost figures the next prompt that parts there must save
     more than that call costs, and the Host store must take a snapshot of its value, asked for on the matched path
     (`offer_sources`). On Nano that is from about 8,200 tokens on in calls of 16,384 (INT8 KV) and 3,300 in calls of 4,096, on Muse always. Measured on Nano (2026-12-26, RTX 5090, `dense8`,
     INT8 KV, medians of three): where prompts share 9,400, 12,500 and 21,000 tokens, the cut costs the second one 0.32, 0.46 and
@@ -1148,7 +1149,8 @@ Candidates, in priority order:
     (Means, computed from the plans and each model's calls, 2026-12-26.)
 
 Tap placement is a function of the prompt and, for the branch, of the blocks the cache holds; it changes no token of the
-reproducible route (the conformance suite's `branch` scenario). Endpoint snapshots are exact (§7.7).
+reproducible route (the conformance suite's `branch` scenario). With `free-cache-resume`, Qwen4's default, the branch's cut may
+change the last bits of what follows it, as any start off the call grid does; without it the tap moves back to that grid. Endpoint snapshots are exact (§7.7).
 
 Exact taps are the only prefill splits of a cached lane. The chat template's rewrite execution
 frontiers (after each assistant header, after `<think>`, after the reasoning close) split Legacy

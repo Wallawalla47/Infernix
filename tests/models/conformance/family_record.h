@@ -58,8 +58,7 @@ struct FamilyRecord {
 
 inline constexpr Absence kQwen35Absent[] = {{"memory", "infernix_qwen3_5_memory_exhausted_real_test runs its steps"},
                                             {"branch", "it plans no snapshot where a prompt leaves the cached blocks (hybrid-prefix-cache-spec §16.8)"}};
-inline constexpr Absence kQwen4Absent[]  = {{"memory", "infernix_qwen4_memory_exhausted_real_test runs its steps"},
-                                            {"branch", "a prompt that starts from the root leaves no snapshot where it parts from the cached blocks (IC-D340, open)"}};
+inline constexpr Absence kQwen4Absent[]  = {{"memory", "infernix_qwen4_memory_exhausted_real_test runs its steps"}};
 inline constexpr Absence kQwen4OffloadedAbsent[] = {
     {"paused_prompt", "a long prompt runs as one walk of the layers, inside which no request is paused"},
     {"packed_rows", "the seam for a planted row is in a prompt call of its own, and a long prompt runs as one walk of the layers"},

@@ -326,13 +326,8 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
     };
     std::uint32_t cached_tokens = 0; // the prompt prefix held as cached blocks
     const auto planned = [&](PrefixSelection s) {
-        // Where the prompt leaves a cached path well past its resume frontier (a client re-sending a
-        // long transcript with new content inserted before its end, Strata PR #2843): a boundary
-        // snapshot there lets the next such prompt resume at the branch instead of re-prefilling
-        // the shared tokens after the frontier again.
-        const std::uint32_t branch =
-            cached_tokens < n && cached_tokens >= s.frontier + kBranchTapMinTokens ? cached_tokens : 0;
-        s.plan = plan_prefill(prompt, s.frontier, s.existing, base.reuse, branch, s.follow, base.summary.publish_endpoint);
+        s.plan = plan_prefill(prompt, s.frontier, s.existing, base.reuse, branch_tap(s.frontier, cached_tokens, n), s.follow,
+                              base.summary.publish_endpoint);
         s.cached_tokens = cached_tokens;
         return s;
     };

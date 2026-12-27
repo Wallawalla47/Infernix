@@ -321,6 +321,20 @@ int main() {
         check(refuses([&] { (void)q4::plan_calls(100, 100, 64, {}, cost); }), "an empty suffix is refused");
         check(refuses([&] { (void)q4::plan_calls(0, 100, 0, {}, cost); }), "a zero chunk is refused");
 
+        // Where a prompt leaves its cached blocks: 1,024 tokens past its start at least, and not where the cut would turn the one
+        // call that the CPU split serves into two that walk.
+        check(q4::branch_tap(0, 1024, 9000, 0, cost) == 1024 && q4::branch_tap(0, 1023, 9000, 0, cost) == 0 &&
+                  q4::branch_tap(500, 1523, 9000, 0, cost) == 0 && q4::branch_tap(0, 9000, 9000, 0, cost) == 0,
+              "a branch lies 1,024 tokens past the start and before the prompt's end");
+        check(q4::branch_tap(0, 2304, 3600, 0, cost) == 2304, "without a CPU split every branch gets its snapshot");
+        check(q4::branch_tap(0, 2304, 3600, 4096, cost) == 0 && q4::branch_tap(8192, 10496, 11792, 4096, cost) == 0 &&
+                  q4::branch_tap(0, 2304, 4096, 4096, cost) == 0,
+              "a suffix of one assisted call stays whole");
+        check(q4::branch_tap(0, 3400, 3600, 4096, cost) == 3400 && q4::branch_tap(0, 3344, 3600, 4096, cost) == 0,
+              "...unless what follows the branch is too narrow to stream");
+        check(q4::branch_tap(0, 2304, 4097, 4096, cost) == 2304 && q4::branch_tap(0, 4608, 5900, 4096, cost) == 4608,
+              "a suffix of several calls walks anyway and is cut");
+
         // Vision spans: only frontiers strictly inside are excluded.
         const pc::TapExclusion spans[] = {{10, 74}, {100, 164}};
         check(!q4::inside_exclusion(10, spans) && q4::inside_exclusion(11, spans) && q4::inside_exclusion(73, spans) &&

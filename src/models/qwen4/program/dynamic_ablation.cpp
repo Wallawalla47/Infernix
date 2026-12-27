@@ -287,7 +287,7 @@ std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
         BindingStage stage = BindingStage::Taking;
         const BindingFailureGuard guard(*this, index, selection, stage);
         if (reuse) { selection = prefix_select(keyed, *plan, index, nullptr); } // a lane's selection reads no SSD
-        if (!selection || !selection->snapshot) { selection = prefix_root(keyed, *plan); }
+        if (!selection) { selection = prefix_root(keyed, *plan); }
         prefix_pin(*selection);
         stage = BindingStage::Pinned;
         if (testing::take_ablation_restart_fault()) {
@@ -304,7 +304,7 @@ std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
         if (!reservation && selection->snapshot) {
             prefix_unpin(*selection);
             stage     = BindingStage::Taking;
-            selection = prefix_root(keyed, *plan);
+            selection = prefix_root(keyed, *plan, selection->cached_tokens);
             prefix_pin(*selection);
             stage       = BindingStage::Pinned;
             reservation = take(selection->need);

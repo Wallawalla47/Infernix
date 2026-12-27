@@ -2926,11 +2926,16 @@ private:
     void create_prefix_cache();
     // A lane index meaning "no lane yet" (a quote before the Engine picks the destination).
     static constexpr std::uint32_t kNoLane = 0xFFFFFFFFU;
-    // The root start of a request with a prefix cache: every page reserved, the cold call grid.
-    PrefixSelection prefix_root(const qwen3_5::PreparedPromptData& prompt, const BasePlanImpl& base) {
+    // The root start of a request with a prefix cache: every page reserved, the cold call grid. `cached`: the prompt prefix
+    // held as cached blocks, whose end gets a snapshot as after any other start (branch_tap).
+    PrefixSelection prefix_root(const qwen3_5::PreparedPromptData& prompt, const BasePlanImpl& base, std::uint32_t cached = 0,
+                                PrefixFollow follow = PrefixFollow::Unknown) {
+        const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
         PrefixSelection root;
-        root.need = binding_pages(base, static_cast<std::uint32_t>(prompt.token_ids.size()));
-        root.plan = plan_prefill(prompt, 0, {}, base.reuse);
+        root.need          = binding_pages(base, n);
+        root.follow        = follow;
+        root.cached_tokens = cached;
+        root.plan = plan_prefill(prompt, 0, {}, base.reuse, branch_tap(0, cached, n), follow, base.summary.publish_endpoint);
         return root;
     }
     // `resume`: a paused request's binding or quote (its deepest state, and its first binding's PrefixFollow). `quoted`: a
@@ -3071,15 +3076,17 @@ public:
 private:
     // The prompt's prefill calls from `frontier`, and with `taps` the prefix taps they realize. A
     // nonzero `branch` (past the frontier) adds an exact boundary tap there: where the prompt leaves
-    // a cached path (prefix_select). `endpoint`: the request leaves an endpoint at its finish (a decision does not).
+    // a cached path (branch_tap). `endpoint`: the request leaves an endpoint at its finish (a decision does not).
     [[nodiscard]] prefix::CallPlan plan_prefill(const qwen3_5::PreparedPromptData& prompt, std::uint32_t frontier,
                                                 std::span<const std::uint32_t> existing, bool taps,
                                                 std::uint32_t branch = 0,
                                                 PrefixFollow follow = PrefixFollow::Unknown,
                                                 bool endpoint = true) const;
-    // A branch tap (prefix_select) needs the prompt to share at least this many cached tokens past
-    // its resume frontier: what a later prompt diverging further along re-prefills without it.
-    static constexpr std::uint32_t kBranchTapMinTokens = 1024;
+    // prefix::branch_tap at this Program's calls.
+    [[nodiscard]] std::uint32_t branch_tap(std::uint32_t frontier, std::uint32_t cached, std::uint32_t n) const {
+        const bool split = expert_stream_ != nullptr && split_policy_ != nullptr && options_.prefill_cpu_split;
+        return prefix::branch_tap(frontier, cached, n, split ? static_cast<std::uint32_t>(std::min(chunk_, split_columns())) : 0U, call_cost());
+    }
     DeviceBuffer state_backing_, ple_backing_, tails_backing_, kv_backing_, staging_;
     DeviceBuffer vision_window_;   // the resident mode Vision encode window (vision_lend), else empty
     bool vision_window_held_ = false; // a lane holds it (its handoff, or handoff and pass)

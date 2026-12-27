@@ -57,6 +57,16 @@ struct CallPlan {
 [[nodiscard]] std::vector<std::uint32_t> segment_ends(std::uint32_t frontier, std::uint32_t n, std::uint32_t chunk,
                                                       std::span<const std::uint32_t> cuts);
 
+// Where a prompt of `n` tokens that starts at `frontier` leaves its cached blocks, held up to `cached`, well past that start (a
+// client re-sending a long transcript with new content inserted before its end, Strata PR #2843): a boundary snapshot there
+// lets the next such prompt start at the branch instead of computing the shared tokens after the frontier again. 0: none.
+// `one_call`: the widest suffix the CPU split serves in one call (0: no split). Such a suffix is not cut into two calls that
+// stream, as they would walk, with every expert over the link: at 3,600 tokens of which 2,300 were shared the cut cost
+// Flash-Next 0.97 s and saved the next prompt 0.28 (RTX 5090 at PCIe 5.0 x8, 2026-12-27; from 5,900 tokens on it cost 0.18
+// to 0.34 s and saved 1.03 to 1.07).
+[[nodiscard]] std::uint32_t branch_tap(std::uint32_t frontier, std::uint32_t cached, std::uint32_t n, std::uint32_t one_call,
+                                       const CallCost& cost) noexcept;
+
 // Whether a frontier lies strictly inside one of the spans (a Vision item's tokens).
 [[nodiscard]] bool inside_exclusion(std::uint32_t frontier,
                                     std::span<const runtime::prefix_cache::TapExclusion> exclusions) noexcept;
