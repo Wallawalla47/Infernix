@@ -128,6 +128,7 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
 - **Drafter.** `--spec dflash2` (or `auto`) uses the artifact's DFlash2 drafter; `--draft-model FILE` a companion's. A request's output is the same with and without
   it, greedy or sampled; only the speed differs. With `--draft-tokens auto` each round verifies a tree of the drafter's candidates a
   request, as large as its probabilities and the measured round times make worthwhile, and drafts nothing while a plain round is faster.
+  Requests with tools get trees too, which makes their replies 7 % (agent turns full of copied text) to 20 % (prose) faster than chains.
   `--draft-tree-nodes N`, a multiple of 4 from 8 to 64, bounds a request's share of a round. `--draft-tokens N`, 1 to 15, verifies a
   chain of N every round instead. The drafter ranks its candidates through a 2-bit copy of the output head, made at startup
   (361 MiB of VRAM); `--no-head-screens` uses the whole head instead.

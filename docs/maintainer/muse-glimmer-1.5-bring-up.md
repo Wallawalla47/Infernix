@@ -404,12 +404,15 @@ What the larger changes gave, each against the same build without it or the buil
 | The same, a later scoring window of 64 tokens after 1,024 or 4,096 shared ones | 54.2, 53.7 ms | 47.9, 47.8 ms |
 | The vision tower's first MLP matrix from three 4-bit terms, a 4,096-token image | 790 ms | 752 ms |
 | Scoring in whole prompt calls | 712 tok/s | 9,390 tok/s |
+| Trees for requests with tools (their grammar's masks along each path), one sampled request, 36 agent turns with copies of repeated text | 594 tok/s | 635 tok/s |
+| The same, 20 questions asked of an agent (chat, code, data, prose, other languages) | 181 to 563 tok/s | 212 to 611 tok/s |
 
 Small costs: the first request under a new short system message pays for the cut that keeps its snapshot, 49 ms to the first token instead of
 33; the ones after it take 22. The cut attention blocks gain nothing where a call fills its rounds or the history is short (400 tokens
 after 2,048 and 8,192 took 0.2 and 0.7 % longer). The slice ring from 17 columns on instead of 33 makes four requests 3.9 % and eight 1.6 % faster
 and one 1.5 % slower: its 32-column call takes 13.1 ms instead of 14.4, and the round policy then takes it too often for one request, whose larger
-trees give about 9 % fewer tokens than it expects. `--lossless` takes a prompt at about 45 tokens a second.
+trees give about 9 % fewer tokens than it expects. A tree's round under a grammar takes 5 to 8 % longer than the chain's; replies without tools are level
+(-0.2 to +0.1 %). `--lossless` takes a prompt at about 45 tokens a second.
 
 Tried and left out:
 
