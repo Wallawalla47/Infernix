@@ -179,6 +179,10 @@ struct LibraryScan {
     [[nodiscard]] const ScannedDrafter* drafter(std::string_view key) const;
 };
 
+// A folder that is gone (its drive dropped out) does not take the running model along: with `running`'s folder missing in `scan`,
+// its entry is carried over from `before`, so that requests which name it still find it.
+void keep_running_model(LibraryScan& scan, const LibraryScan& before, std::string_view running);
+
 // What identifies one state of a file for a cache: its size, its write time at full resolution and, where the filesystem
 // keeps it, its change time (NTFS ChangeTime, POSIX ctime: set by every write, and not by a tool that restores the
 // write time) and file id. A file copied over with the same size and the old timestamp differs; empty when unreadable.

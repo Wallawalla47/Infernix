@@ -325,7 +325,8 @@ void Store::load() {
             StoredModelConfig config;
             if (value.contains("name") && value["name"].is_string()) { config.name = value["name"].get<std::string>(); }
             if (value.contains("alias") && value["alias"].is_string()) {
-                config.alias = value["alias"].get<std::string>();
+                config.alias         = value["alias"].get<std::string>();
+                config.alias_settled = value.contains("alias_settled") && value["alias_settled"] == true;
             }
             config.listed = json_or<bool>(value, "listed", true);
             if (value.contains("args") && value["args"].is_array()) {
@@ -655,6 +656,7 @@ void Store::save(std::unique_lock<std::mutex>& lock) const {
         Json value = {{"listed", config.listed}};
         if (config.name) { value["name"] = *config.name; }
         if (config.alias) { value["alias"] = *config.alias; }
+        if (config.alias && config.alias_settled) { value["alias_settled"] = true; }
         if (config.args) { value["args"] = *config.args; }
         if (!config.env.empty()) {
             Json env = Json::array();

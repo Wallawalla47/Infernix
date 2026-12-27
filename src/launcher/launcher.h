@@ -94,6 +94,9 @@ public:
     [[nodiscard]] std::string event_log_file() const;
     // Whether the loaded model saves its prefix cache when it is stopped, which can take a while. Any thread.
     [[nodiscard]] bool keeps_prefix_cache() const;
+    // A line for the launcher's console, printed in order by the console writer: a console that does not
+    // take output (a QuickEdit selection holds it) delays only that thread.
+    void print_console(std::string line);
 
 private:
     struct ProxyRecord {
@@ -327,9 +330,6 @@ private:
     // Publishes the new log and event records to the web UI and writes the server's log file, every
     // 150 ms until stop() has ended everything that logs.
     void flush_logs_loop();
-    // A line for the launcher's console, printed in order by the console writer: a console that does not
-    // take output (a QuickEdit selection holds it) delays only that thread.
-    void print_console(std::string line);
     void toast(const std::string& level, const std::string& message);
     [[nodiscard]] Json state_json() const;
     [[nodiscard]] Json hf_files_json(const std::string& repo) const;

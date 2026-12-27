@@ -871,6 +871,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
         std::set<std::string> relative_vars;
         std::set<std::string> outside_vars;
         bool delayed = false;
+        ScriptFolder folder;
     };
     std::vector<Scope> scopes; // batch: setlocal
     ScriptFolder folder;       // batch
@@ -889,7 +890,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
             }
             // Variables set after setlocal are gone after endlocal.
             if (lowered == "setlocal" || lowered.starts_with("setlocal ")) {
-                scopes.push_back({env, vars, relative_vars, outside_vars, delayed});
+                scopes.push_back({env, vars, relative_vars, outside_vars, delayed, folder});
                 if (lowered.find("enabledelayedexpansion") != std::string::npos) { delayed = true; }
                 if (lowered.find("disabledelayedexpansion") != std::string::npos) { delayed = false; }
                 continue;
@@ -901,6 +902,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
                     relative_vars = std::move(scopes.back().relative_vars);
                     outside_vars  = std::move(scopes.back().outside_vars);
                     delayed       = scopes.back().delayed;
+                    folder        = std::move(scopes.back().folder);
                     scopes.pop_back();
                 }
                 continue;
@@ -1048,7 +1050,7 @@ std::string write_launch_script(ScriptShell shell, const std::string& executable
             return escaped;
         };
         // The file is UTF-8, which cmd reads only in code page 65001.
-        out = "@echo off\r\nchcp 65001>nul\r\nrem " + model_id + ": written by infernix-launcher\r\n";
+        out = "@echo off\r\nchcp 65001>nul\r\nrem " + batch(model_id) + ": written by infernix-launcher\r\n";
         // The folder the launcher starts the server in: a relative option (a chat template) means the same file here.
         if (!working_dir.empty()) { out += batch("cd /d \"" + working_dir + "\"") + "\r\n"; }
         for (const auto& [name, value] : env) {

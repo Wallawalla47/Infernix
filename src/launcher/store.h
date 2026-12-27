@@ -90,6 +90,7 @@ using EnvVars = std::vector<std::pair<std::string, std::string>>;
 struct StoredModelConfig {
     std::optional<std::string> name;
     std::optional<std::string> alias;
+    bool alias_settled = false; // the launcher gave it (the name's own id was another configuration's): it follows the next name
     bool listed = true;
     std::optional<Args> args;
     EnvVars env;

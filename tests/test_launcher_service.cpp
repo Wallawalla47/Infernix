@@ -702,6 +702,19 @@ void test_restore_defaults_lists_again() {
             check(again.status == 200 && again.body["listed"] == true && again.body["name"] == "Second" &&
                       again.body["alias"] == named.body["alias"],
                   "IC-D52: a named one too; it keeps its name and model id");
+            // Another one of that name gets a model id of its own, which follows the next name; an id the owner typed stays.
+            const Answer twin = service.post(model + "/configs", {{"name", "Second"}});
+            const std::string given = twin.status == 200 ? twin.body["alias"].get<std::string>() : std::string();
+            check(twin.status == 200 && given != named.body["alias"].get<std::string>(), "a second configuration of one name has an id of its own: " + given);
+            if (twin.status == 200) {
+                const std::string twin_path = "/launcher/api/models/" + twin.body["id"].get<std::string>() + "/config";
+                const Answer renamed        = service.put(twin_path, {{"name", "Third"}, {"alias", given}}); // as the page sends it
+                const std::string follows   = renamed.status == 200 ? renamed.body["alias"].get<std::string>() : std::string();
+                check(follows.ends_with("third"), "a settled model id does not follow the new name: " + follows);
+                (void)service.put(twin_path, {{"alias", "my-own"}});
+                const Answer fourth = service.put(twin_path, {{"name", "Fourth"}});
+                check(fourth.status == 200 && fourth.body["alias"] == "my-own", "an id the owner typed changes with the name");
+            }
         }
     }
     std::error_code ignored;
@@ -842,6 +855,14 @@ void test_a_long_form_body_names_the_content_type() {
         check(names_type(messages) && messages.body.value("type", "") == "error", "...and on the Anthropic route");
         const Answer managed = post("/launcher/api/unload", 9000, form);
         check(names_type(managed), "...and on the management API");
+        // A compressed body, which the launcher cannot read, is refused with a reason too, not with an empty answer.
+        {
+            auto http           = service.client();
+            const auto refused  = http.Post("/v1/chat/completions", httplib::Headers{{"Content-Encoding", "gzip"}}, std::string(100, 'x'), "application/json");
+            const Json said     = refused ? Json::parse(refused->body, nullptr, false) : Json();
+            check(refused && refused->status == 415 && said.is_object() && said["error"].value("message", "").find("gzip") != std::string::npos,
+                  "a compressed body is refused without a word");
+        }
         for (const auto& [size, type] : {std::pair{9000, "application/json"}, std::pair{100, form}}) {
             const Answer read = post("/v1/chat/completions", static_cast<std::size_t>(size), type);
             check(read.status == 400 && read.body.is_object() && read.body["error"].value("code", "") == "invalid_json",

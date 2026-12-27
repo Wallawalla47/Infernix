@@ -23,7 +23,7 @@ import type { CatalogEntry, DownloadRequest, Library, RepoFile, RepoFileRole, Re
 import { NGRAM_FORMAT_LABELS, formatBytes } from "@/lib/format";
 import { useDebounced, useSettings } from "@/lib/hooks";
 import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor, preselectsDrafter } from "@/lib/library";
-import { baseName, cleanPath, cn, dirName, joinPath, pathInside, sum } from "@/lib/utils";
+import { baseName, cleanPath, cn, dirName, joinPath, pathInside, radioStep, sum } from "@/lib/utils";
 
 const ROLE_LABEL: Record<RepoFileRole, string> = {
   model: "model",
@@ -132,6 +132,16 @@ export function DownloadDialog({
 
   const ngramOptions = entry?.ngram_options ?? [];
   const chooser = ngramOptions.length > 0;
+  const ngramChoices = [
+    { key: NONE, label: "None (use one I already have)", bytes: 0, recommended: false, format: null as string | null },
+    ...ngramOptions.map((option) => ({
+      key: optionKey(option.repo, option.file),
+      label: option.file,
+      bytes: option.bytes,
+      recommended: option.recommended,
+      format: NGRAM_FORMAT_LABELS[option.format],
+    })),
+  ];
 
   // Defaults whenever the dialog opens for a repository.
   useEffect(() => {
@@ -421,19 +431,21 @@ export function DownloadDialog({
               </div>
             </div>
             <div className="flex flex-col gap-1 rounded-lg border p-1" role="radiogroup" aria-label="N-gram volume">
-              {[{ key: NONE, label: "None (use one I already have)", bytes: 0, recommended: false, format: null as string | null }, ...ngramOptions.map((option) => ({
-                key: optionKey(option.repo, option.file),
-                label: option.file,
-                bytes: option.bytes,
-                recommended: option.recommended,
-                format: NGRAM_FORMAT_LABELS[option.format],
-              }))].map((choice) => (
+              {ngramChoices.map((choice, index) => (
                 <button
                   key={choice.key}
                   type="button"
                   role="radio"
                   aria-checked={ngram === choice.key}
+                  tabIndex={index === Math.max(0, ngramChoices.findIndex((other) => other.key === ngram)) ? 0 : -1}
                   onClick={() => setNgram(choice.key)}
+                  onKeyDown={(event) => {
+                    const next = radioStep(event.key, index, ngramChoices.length);
+                    if (next === null) return;
+                    event.preventDefault();
+                    setNgram(ngramChoices[next]!.key);
+                    (event.currentTarget.parentElement?.children[next] as HTMLElement | undefined)?.focus();
+                  }}
                   className={cn(
                     "flex items-center gap-3 rounded-md px-2.5 py-2 text-left text-sm transition-colors",
                     ngram === choice.key ? "bg-primary/10" : "hover:bg-muted/50",

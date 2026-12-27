@@ -3985,7 +3985,7 @@ void test_controlled_restart_reads_the_card() {
     spec.port        = port;
     spec.controlled  = true;
     supervisor.start(spec);
-    check(supervisor.wait_ready(std::chrono::steady_clock::now() + 30s), "IC-D208: the stand-in server became ready");
+    check(supervisor.wait_ready(infernix::AwakeClock::now() + 30s), "IC-D208: the stand-in server became ready");
     {
         std::lock_guard lock(mutex);
         check(seen.is_object() && seen.value("n_ctx", 0) == 4096, "IC-D208: a restarted controlled server's card is not read");

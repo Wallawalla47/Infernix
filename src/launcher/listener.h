@@ -7,6 +7,7 @@
 #include <httplib.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -21,6 +22,8 @@ public:
     // Listens on host:port as well, with `options` for that socket and this server's routes and limits, until
     // stop_added(). False when it cannot bind there.
     bool add_address(const std::string& host, int port, const httplib::SocketOptions& options);
+    // Called once, on the accepting thread, when the added address has refused every connection for ten seconds.
+    std::function<void()> added_failing;
     // No new connection on the added address.
     void stop_added() noexcept;
     // Waits for the added address's connections to end (end_connections() first).

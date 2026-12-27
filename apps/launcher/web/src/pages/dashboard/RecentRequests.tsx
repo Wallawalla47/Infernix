@@ -63,7 +63,7 @@ function CutCell({ row }: { row: MetricsRequestRow }) {
       : "Selected by the gate.";
     return (
       <Hint label={hint}>
-        <Badge variant="accent" className="cursor-default">
+        <Badge variant="accent" className="cursor-default" tabIndex={0}>
           applied
         </Badge>
       </Hint>
@@ -74,7 +74,9 @@ function CutCell({ row }: { row: MetricsRequestRow }) {
     : "The model ran unchanged: the gate did not read this prompt (raw tokens, no user message, or it ended first).";
   return (
     <Hint label={hint}>
-      <span className="cursor-default text-muted-foreground">not applied</span>
+      <span className="cursor-default text-muted-foreground" tabIndex={0}>
+        not applied
+      </span>
     </Hint>
   );
 }
@@ -91,7 +93,9 @@ function FilledCell({ row }: { row: MetricsRequestRow }) {
           gate.cut_prefill_tokens,
         )} again with the LoRA or cut applied`}
       >
-        <span className="cursor-default underline decoration-dotted underline-offset-2">{formatCount(filled)}</span>
+        <span className="cursor-default underline decoration-dotted underline-offset-2" tabIndex={0}>
+          {formatCount(filled)}
+        </span>
       </Hint>
     );
   }
@@ -102,7 +106,7 @@ function ModeBadge({ mode, rows }: { mode: AblationMode; rows: MetricsRequestRow
   if (mode === "always") {
     return (
       <Hint label="--ablate: the sidecar's cut applies to every request.">
-        <Badge variant="accent" className="cursor-default">
+        <Badge variant="accent" className="cursor-default" tabIndex={0}>
           Ablation cut: every request
         </Badge>
       </Hint>
@@ -112,7 +116,7 @@ function ModeBadge({ mode, rows }: { mode: AblationMode; rows: MetricsRequestRow
   const cut = settled.filter((row) => row.ablated).length;
   return (
     <Hint label="A gate decides which requests run with the dynamic LoRA or the ablation cut. The count covers the requests listed here.">
-      <Badge variant="accent" className="cursor-default tabular-nums">
+      <Badge variant="accent" className="cursor-default tabular-nums" tabIndex={0}>
         Gate: applied to {cut} of {settled.length}
       </Badge>
     </Hint>

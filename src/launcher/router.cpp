@@ -1,5 +1,7 @@
 #include "launcher/router.h"
 
+#include "serve/awake_clock.h"
+
 #include <algorithm>
 
 namespace infernix::launcher {
@@ -144,7 +146,7 @@ std::shared_ptr<Router::Lease> Router::acquire(const std::string& key, const std
     try {
     // Read with the lock released: the hooks copy the settings under the Store's lock.
     const auto deadline =
-        Clock::now() + std::chrono::seconds(hooks_.load_timeout_s() + hooks_.drain_timeout_s() + 30);
+        AwakeClock::now() + std::chrono::seconds(hooks_.load_timeout_s() + hooks_.drain_timeout_s() + 30);
     lock.lock();
     for (;;) {
         if (epoch->failed) {
@@ -161,7 +163,7 @@ std::shared_ptr<Router::Lease> Router::acquire(const std::string& key, const std
             lease = grant_locked();
             break;
         }
-        if (Clock::now() >= deadline) {
+        if (AwakeClock::now() >= deadline) {
             // The load goes on; a retry in a few seconds waits for it again.
             refusal = {503, "model_load_timeout", "timed out waiting for the model to load", 10};
             break;

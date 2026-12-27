@@ -481,6 +481,19 @@ const ScannedModel* LibraryScan::model(std::string_view key) const {
     return nullptr;
 }
 
+void keep_running_model(LibraryScan& scan, const LibraryScan& before, std::string_view running) {
+    if (running.empty() || scan.model(running) != nullptr) { return; }
+    const ScannedModel* const known = before.model(running);
+    if (known == nullptr) { return; }
+    for (const ScannedDir& dir : scan.dirs) {
+        const std::filesystem::path within = known->path.lexically_relative(dir.path);
+        if (!dir.exists && !within.empty() && *within.begin() != "..") {
+            scan.models.push_back(*known);
+            return;
+        }
+    }
+}
+
 const ScannedDrafter* LibraryScan::drafter(std::string_view key) const {
     for (const ScannedDrafter& d : drafters) {
         if (d.key == key) { return &d; }

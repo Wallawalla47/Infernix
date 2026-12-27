@@ -184,6 +184,8 @@ PartPaths part_paths(const std::filesystem::path& final_path) {
     out.meta += ".json";
     return out;
 }
+// Where an update parks the installed file it replaces, until all of them are replaced.
+std::filesystem::path backup_of(std::filesystem::path final_path) { return final_path += ".infernix-old"; }
 // Removes a file's partial download and its chunk record (a cancelled job's, or one whose checksum failed).
 void remove_partial(const std::filesystem::path& final_path) {
     const PartPaths paths = part_paths(final_path);
@@ -770,6 +772,7 @@ void Downloads::run_job(DownloadJob& job) {
     for (const auto& file_ptr : job.files) {
         DownloadFile& file = *file_ptr;
         bool resumed_staged = false;
+        bool installed_before = false; // an update that stopped in its commit had put this file in its place already
         bool finished_before = false; // done or skipped in an earlier run of this job, and still there
         {
             std::lock_guard lock(mutex_); // resume() rewrites a paused or failed file's state
@@ -790,11 +793,20 @@ void Downloads::run_job(DownloadJob& job) {
                 // Staged by an earlier run of this update (it was paused or failed, or the launcher restarted): kept
                 // while its downloaded file is there at the size it was staged at. The file sat on disk while the job
                 // was stopped, so it is checked again below like a file just downloaded before it can be installed.
-                const std::filesystem::path staged = part_paths(job.target_dir / utf8_path(file.path)).part;
-                std::error_code staged_error;
-                if (std::filesystem::is_regular_file(staged, staged_error) &&
-                    std::filesystem::file_size(staged, staged_error) == file.bytes && !staged_error) {
+                const std::filesystem::path place  = job.target_dir / utf8_path(file.path);
+                const std::filesystem::path staged = part_paths(place).part;
+                const auto whole = [&](const std::filesystem::path& at) {
+                    std::error_code staged_error;
+                    return std::filesystem::is_regular_file(at, staged_error) && std::filesystem::file_size(at, staged_error) == file.bytes &&
+                           !staged_error;
+                };
+                std::error_code backup_error;
+                if (whole(staged)) {
                     resumed_staged = true;
+                } else if (job.replace && std::filesystem::exists(backup_of(place), backup_error) && whole(place)) {
+                    // The backup beside it is the original: fetched again, its commit would take that for a stale one.
+                    resumed_staged   = true;
+                    installed_before = true;
                 } else {
                     file.state = "queued";
                     file.done  = 0;
@@ -890,8 +902,8 @@ void Downloads::run_job(DownloadJob& job) {
             fail(&file, file.error.value_or("download failed"));
             return;
         }
-        const PartPaths partial     = part_paths(final_path);
-        const std::filesystem::path& part = partial.part;
+        const PartPaths partial           = part_paths(final_path);
+        const std::filesystem::path& part = installed_before ? final_path : partial.part;
         if (verifies(file)) {
             const Check check = check_digest(file, part);
             if (check == Check::Interrupted) {
@@ -912,6 +924,9 @@ void Downloads::run_job(DownloadJob& job) {
                 return;
             }
             if (check == Check::Mismatch) {
+                // An installed one is moved out of the way of its backup, the original, which the commit then puts back first.
+                std::error_code removed;
+                if (installed_before) { std::filesystem::remove(final_path, removed); }
                 remove_partial(final_path);
                 file.done = 0;
                 fail(&file, "checksum mismatch: the file was deleted; resume to download it again");
@@ -1016,8 +1031,7 @@ std::string Downloads::commit_staged(DownloadJob& job) {
             step.file       = file.get();
             step.final_path = job.target_dir / utf8_path(file->path);
             step.part       = part_paths(step.final_path).part;
-            step.backup     = step.final_path;
-            step.backup += ".infernix-old";
+            step.backup     = backup_of(step.final_path);
             steps.push_back(std::move(step));
         }
     }

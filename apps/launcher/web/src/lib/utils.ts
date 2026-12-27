@@ -22,14 +22,27 @@ export async function copyText(text: string): Promise<boolean> {
     area.setAttribute("readonly", "");
     area.style.position = "fixed";
     area.style.opacity = "0";
-    document.body.appendChild(area);
+    // Inside the open dialog or menu, which takes the focus back from anything outside it, and with it the selection.
+    const focused = document.activeElement;
+    const host = focused?.closest('[role="dialog"], [role="alertdialog"], [role="menu"]') ?? document.body;
+    host.appendChild(area);
     area.select();
     const ok = document.execCommand("copy");
-    document.body.removeChild(area);
+    host.removeChild(area);
+    if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
     return ok;
   } catch {
     return false;
   }
+}
+
+/** Where a key moves the choice in a radio group of `count` options, from `index` (the arrows wrap around); null for any other key. */
+export function radioStep(key: string, index: number, count: number): number | null {
+  if (key === "ArrowDown" || key === "ArrowRight") return (index + 1) % count;
+  if (key === "ArrowUp" || key === "ArrowLeft") return (index + count - 1) % count;
+  if (key === "Home") return 0;
+  if (key === "End") return count - 1;
+  return null;
 }
 
 export function downloadText(fileName: string, text: string): void {

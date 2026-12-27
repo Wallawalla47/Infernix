@@ -193,8 +193,15 @@ std::string update_hand_over_script(const UpdateHandOver& h) {
     const std::string system = "\"%SystemRoot%\\System32\\"; // cmd expands it: not through batch()
     // /IS /IT /IM: every file of the release. Robocopy leaves out one of the installed file's size and write time (its
     // "same", "tweaked" and, by the change time alone, "modified" files), which would leave two versions mixed.
-    const std::string copy_options = " /E /IS /IT /IM /R:" + std::to_string(h.retries) + " /W:" + std::to_string(h.wait_seconds) +
-                                     " /NFL /NDL /NJH /NJS /NP >nul";
+    // An older Windows 10's does not know /IM and refuses the line (exit code 16, nothing copied): then once more without it.
+    const auto copy = [&](const std::string& from) {
+        const auto line = [&](const char* modified) {
+            return system + "robocopy.exe\"" +
+                   batch(" \"" + from + "\" \"" + h.install + "\" /E /IS /IT" + modified + " /R:" + std::to_string(h.retries) + " /W:" +
+                         std::to_string(h.wait_seconds) + " /NFL /NDL /NJH /NJS /NP >nul");
+        };
+        return line(" /IM") + "\r\nif errorlevel 16 " + line("") + "\r\n";
+    };
     std::string script =
         "@echo off\r\n"
         + system + "chcp.com\" 65001>nul\r\n" // the file is UTF-8, which cmd reads only in code page 65001
@@ -206,7 +213,7 @@ std::string update_hand_over_script(const UpdateHandOver& h) {
         "  " + system + "timeout.exe\" /t 1 /nobreak >nul\r\n"
         "  goto wait\r\n"
         ")\r\n" +
-        system + "robocopy.exe\"" + batch(" \"" + h.release + "\" \"" + h.install + "\"" + copy_options) + "\r\n"
+        copy(h.release) +
         "if errorlevel 8 goto rollback\r\n" +
         batch("rmdir /s /q \"" + h.backup + "\" 2>nul") + "\r\n";
     if (!h.unpacked.empty()) { script += batch("rmdir /s /q \"" + h.unpacked + "\" 2>nul") + "\r\n"; }
@@ -214,7 +221,7 @@ std::string update_hand_over_script(const UpdateHandOver& h) {
     if (!h.start_new.empty()) { script += batch(h.start_new) + "\r\n"; }
     script += "exit /b 0\r\n"
               ":rollback\r\n" +
-              system + "robocopy.exe\"" + batch(" \"" + h.backup + "\" \"" + h.install + "\"" + copy_options) + "\r\n";
+              copy(h.backup);
     for (const std::string& added : h.added) {
         script += batch("del /f /q \"" + h.install + "\\" + added + "\" 2>nul") + "\r\n";
     }
@@ -783,15 +790,23 @@ void InfernixUpdate::install() {
         phase_  = "installing";
     }
     publish();
-    const auto fail = [&](const std::string& message) {
+    try {
+        hand_over_to_script(zip, version, asset);
+    } catch (const std::exception& error) {
         {
             std::lock_guard lock(mutex_);
             phase_ = "failed";
-            error_ = message;
+            error_ = error.what();
         }
         publish();
-        throw std::runtime_error(message);
-    };
+        throw;
+    }
+#endif
+}
+
+#ifdef _WIN32
+void InfernixUpdate::hand_over_to_script(const std::filesystem::path& zip, const std::string& version, const Json& asset) {
+    const auto fail = [](const std::string& message) { throw std::runtime_error(message); };
     // The file that is unpacked is the file that was checked: it sat in the work folder since (a restore, a cleaner or
     // the user can replace it), so it is checked again now.
     {
@@ -822,9 +837,7 @@ void InfernixUpdate::install() {
     // starts the new launcher, or on a failed copy restores the old files and starts the old launcher.
     const std::filesystem::path backup = options_.work_dir / ("rollback-" + version);
     UpdateHandOver hand_over;
-    try {
-        hand_over.added = prepare_update_rollback(*root, options_.install_dir, backup);
-    } catch (const std::exception& error) { fail(error.what()); }
+    hand_over.added = prepare_update_rollback(*root, options_.install_dir, backup);
     const std::string target = path_utf8(options_.install_dir);
     // The line before the arguments leaves cmd outside its quotes.
     const std::string arguments =
@@ -841,14 +854,12 @@ void InfernixUpdate::install() {
     hand_over.failed_note = path_utf8(options_.work_dir / kFailedNote);
     const std::string script = update_hand_over_script(hand_over);
     const std::filesystem::path script_path = options_.work_dir / "apply-update.bat";
-    try {
-        write_file_atomic(script_path, script);
-    } catch (const std::exception& error) { fail(error.what()); }
+    write_file_atomic(script_path, script);
     const std::filesystem::path cmd = std::filesystem::path(std::wstring(system, length)) / L"cmd.exe";
     if (!spawn_detached_command_line(cmd, cmd_batch_command_line(path_utf8(cmd), path_utf8(script_path)))) {
         fail("cannot start the update script");
     }
-#endif
 }
+#endif
 
 } // namespace infernix::launcher
