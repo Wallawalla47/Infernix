@@ -538,7 +538,7 @@ void test_resident_duplicate_replacement() {
     for (std::uint32_t b = 1; b < 3; ++b) {
         const NodeView view = index.node(path[b]);
         require(view.device == CopyState::Resident && view.device_id == first_new + b &&
-                    view.pins == 1,
+                    view.device_pins == 1,
                 "an unpinned Device copy is replaced by the sequence's page");
         require(!backend.live.contains(old_ids[b]), "the replaced copy returns to the pool");
     }
@@ -1200,6 +1200,30 @@ void test_host_write_admission() {
 // unbacked one keeps its Device copy, its eviction would remove the subtree), but a backed ancestor's
 // Device copy stays evictable, as under a retained node or a pinned snapshot. The Device copies only
 // transfers hold are counted as room once they land.
+// A restore pins every block of its path, each below the last. A node holds one pin of its parent, so the walk of a block below
+// a pinned one ends at once; with a pin of every ancestor for each block, a path's root held as many pins as the path had
+// blocks, and 2,500 blocks took the Engine's thread 22 ms (IC-95).
+void test_pins_of_a_path_do_not_add_up() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(), backend);
+    const auto path = insert_sequence(index, backend, make_tokens(64 * 40, 92));
+    require(index.node(path[0]).pins == 2 && index.node(path[39]).pins == 1, "a mapped path holds one pin a block and one for its child");
+    for (const NodeRef node : path) { index.pin_node(node); }
+    index.check_invariants();
+    require(index.node(path[0]).pins == 3 && index.node(path[39]).pins == 2, "a transfer's pins add up along the path");
+    index.release_path(path);
+    index.check_invariants();
+    require(index.device_transfer_held_blocks() == 40 && index.device_evictable_blocks() == 0, "the transfers hold every block");
+    // The deepest one keeps the whole path indexed, whichever order the others go in.
+    for (std::size_t b = 0; b < 39; ++b) { index.unpin_node(path[b]); }
+    index.check_invariants();
+    require(index.node(path[0]).pins == 1 && index.device_evictable_blocks() == 0 && index.evict_device_blocks(40) == 0,
+            "an unbacked ancestor of a pinned block was evicted");
+    index.unpin_node(path[39]);
+    index.check_invariants();
+    require(index.node(path[0]).pins == 0 && index.device_evictable_blocks() == 40, "the last pin did not free the path");
+}
+
 void test_transfer_pins_hold_only_their_block() {
     RecordingBackend backend;
     PrefixCacheIndex index(small_config(64, 2), backend);
@@ -4060,6 +4084,7 @@ int main() {
         test_unsupersede_restores_retention();
         test_refusals_age_the_host_tier();
     test_host_write_admission();
+        test_pins_of_a_path_do_not_add_up();
         test_transfer_pins_hold_only_their_block();
         test_infeasible_allocation_evicts_nothing();
         test_host_eviction_operation_counts();

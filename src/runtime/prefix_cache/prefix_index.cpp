@@ -477,9 +477,8 @@ void PrefixCacheIndex::acquire_path(std::span<const NodeRef> path) {
         expected_parent = ref.index;
     }
     for (const NodeRef ref : path) {
-        ++nodes_[ref.index].pins;
         ++nodes_[ref.index].device_pins;
-        refresh_node(ref.index);
+        pin_path_from(ref.index);
     }
 }
 
@@ -494,24 +493,28 @@ void PrefixCacheIndex::release_path(std::span<const NodeRef> path) {
         expected_parent = ref.index;
     }
     for (auto it = path.rbegin(); it != path.rend(); ++it) {
-        --nodes_[it->index].pins;
         --nodes_[it->index].device_pins;
-        refresh_node(it->index);
+        unpin_path_from(it->index);
     }
 }
 
+// A pinned node holds one pin of its parent, however many it has itself, so the walk ends at the first ancestor that was pinned
+// before: a restore pins the thousands of blocks of its path one after another, each below the last (IC-95; with one pin of every
+// ancestor for each block, 250,000 tokens took 53 ms of the Engine's thread, 100,000 took 8).
 void PrefixCacheIndex::pin_path_from(std::uint32_t node) {
     for (std::uint32_t current = node; current != kNoId; current = nodes_[current].parent) {
-        ++nodes_[current].pins;
+        const bool pinned = nodes_[current].pins++ != 0;
         refresh_node(current);
+        if (pinned) { return; }
     }
 }
 
-void PrefixCacheIndex::unpin_path_from(std::uint32_t node, bool) {
+void PrefixCacheIndex::unpin_path_from(std::uint32_t node) {
     for (std::uint32_t current = node; current != kNoId; current = nodes_[current].parent) {
         if (nodes_[current].pins == 0) { invariant("prefix cache node unpinned without a pin"); }
-        --nodes_[current].pins;
+        const bool pinned = --nodes_[current].pins != 0;
         refresh_node(current);
+        if (pinned) { return; }
     }
 }
 
@@ -529,7 +532,7 @@ void PrefixCacheIndex::unpin_node(NodeRef node) {
     }
     --entry.transfer_pins;
     --entry.device_pins;
-    unpin_path_from(node.index, true);
+    unpin_path_from(node.index);
 }
 
 void PrefixCacheIndex::retain_node(NodeRef node) {
@@ -539,7 +542,7 @@ void PrefixCacheIndex::retain_node(NodeRef node) {
 
 void PrefixCacheIndex::unretain_node(NodeRef node) {
     (void)require(node);
-    unpin_path_from(node.index, true);
+    unpin_path_from(node.index);
 }
 
 void PrefixCacheIndex::pin_snapshot(SnapshotRef snapshot) {
@@ -555,7 +558,7 @@ void PrefixCacheIndex::unpin_snapshot(SnapshotRef snapshot) {
     Snapshot& entry = require(snapshot);
     if (entry.pins == 0) { invariant("prefix cache snapshot unpinned without a pin"); }
     --entry.pins;
-    if (entry.anchor != kNoId) { unpin_path_from(entry.anchor, true); }
+    if (entry.anchor != kNoId) { unpin_path_from(entry.anchor); }
     refresh_tail(snapshot.index);
 }
 
@@ -905,9 +908,8 @@ InsertResult PrefixCacheIndex::insert_block(NodeRef parent, std::uint64_t lookup
             // The SSD tier's copy of the earlier computation goes for the same reason.
             drop_node_ssd_copy(existing->index);
         }
-        ++node.pins;
         ++node.device_pins; // the sequence maps it
-        refresh_node(existing->index);
+        pin_path_from(existing->index);
         return result;
     }
     if (free_nodes_.empty()) { invariant("prefix cache node capacity exhausted"); }
@@ -929,8 +931,8 @@ InsertResult PrefixCacheIndex::insert_block(NodeRef parent, std::uint64_t lookup
     node.host           = CopyState::Absent;
     node.ssd_slab       = kNoId;
     node.ssd            = CopyState::Absent;
-    node.pins           = 1;
-    node.device_pins    = 1; // the inserting sequence maps it
+    node.pins           = 0;
+    node.device_pins    = 1; // the inserting sequence maps it (pinned below)
     node.transfer_pins  = 0;
     node.io_pins        = 0;
     node.live_below     = 0;
@@ -944,7 +946,7 @@ InsertResult PrefixCacheIndex::insert_block(NodeRef parent, std::uint64_t lookup
     }
     children_.emplace(child_key(parent_index, lookup_hash), index);
     ++node_count_;
-    refresh_node(index);
+    pin_path_from(index);
     return InsertResult{ref_of_node(index), true, true};
 }
 

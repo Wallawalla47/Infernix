@@ -34,7 +34,7 @@ void PrefixCacheIndex::check_invariants() const {
             if (!parent.occupied || parent.depth + 1U != node.depth) {
                 invariant("node parent is inconsistent");
             }
-            if (parent.pins < node.pins || parent.io_pins < node.io_pins) { invariant("pinned node has a less pinned parent"); }
+            if (parent.io_pins < node.io_pins) { invariant("pinned node has a less pinned parent"); }
         } else if (node.depth != 0) {
             invariant("root child has nonzero depth");
         }
@@ -52,8 +52,10 @@ void PrefixCacheIndex::check_invariants() const {
             if (node.ssd_slab >= config_.ssd_slabs) { invariant("node SSD slab out of range"); }
             ++ssd_uses[node.ssd_slab];
         }
-        if (node.device_pins > node.pins || node.transfer_pins > node.device_pins) {
-            invariant("node Device holders exceed its pins");
+        const auto pinned_children = static_cast<std::uint32_t>(
+            std::count_if(node.children.begin(), node.children.end(), [&](std::uint32_t child) { return nodes_[child].pins != 0; }));
+        if (node.device_pins + pinned_children > node.pins || node.transfer_pins > node.device_pins) {
+            invariant("node Device holders and pinned children exceed its pins");
         }
         // Recomputed here, not through node_lru_list: a dead block (no snapshot at or below it, no holder)
         // is on a dead list, every other evictable one on its kind's and hold's list.

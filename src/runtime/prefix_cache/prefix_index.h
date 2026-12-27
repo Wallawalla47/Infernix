@@ -738,8 +738,8 @@ private:
         CopyState host           = CopyState::Absent;
         std::uint32_t ssd_slab   = kNoId;
         CopyState ssd            = CopyState::Absent;
-        // Holders that need the node to stay indexed, path-wide (a pinned node pins its ancestors):
-        // its subtree is never removed and its Host and SSD copies stay. A backed node's Device copy
+        // Holders that need the node to stay indexed, and one for each pinned child, so a pinned node keeps its
+        // ancestors pinned: its subtree is never removed and its Host and SSD copies stay. A backed node's Device copy
         // may still go unless one of the Device holders below needs it.
         std::uint32_t pins       = 0;
         // Of `pins`, the holders reading or writing this node's own Device copy: a sequence mapping it
@@ -882,7 +882,7 @@ private:
         if (node.live_below == 0 && !held(node)) { return backed ? kLruDeadBacked : kLruDeadUnbacked; }
         return lru_list(backed, node.hold);
     }
-    void unpin_path_from(std::uint32_t node, bool deepest_first_order);
+    void unpin_path_from(std::uint32_t node);
     void refresh_node(std::uint32_t node);
     void refresh_tail(std::uint32_t snapshot);
 
