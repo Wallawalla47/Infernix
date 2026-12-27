@@ -391,6 +391,7 @@ bool Launcher::bind(std::string& error) {
         return false;
     }
     address_missing_ = missing;
+    bound_           = true;
     return true;
 }
 
@@ -559,12 +560,24 @@ void Launcher::flush_logs_loop() {
     for (;;) {
         const bool last = stop_flushing_;
         if (!last) { std::this_thread::sleep_for(std::chrono::milliseconds(150)); }
+        // The start could not read the settings file. With it read now, what was set up from the stand-in follows.
+        if (bound_ && !stopping_ && store_.take_up()) {
+            const Settings settings = store_.settings();
+            if (!settings.allow_remote_admin) { applied_remote_admin_ = false; }
+            restart_required_ = restart_needed(settings);
+            router_->clear_holds();
+            downloads_->restore();
+            apply_log_dir();
+            request_scan();
+            event("info", "settings", "the settings file could be read now: its settings are in use again");
+            publish("settings", settings_to_json(settings));
+        }
         // A failed save of the memory file (a full disk, a read-only folder, an antivirus lock): the change is
         // in memory only, so the user is told rather than finding it gone at the next start.
         if (const std::optional<std::string> failure = store_.take_save_failure()) {
-            event("error", "settings", "the settings file could not be saved; the change is lost at the next start "
+            event("error", "settings", "the settings file could not be read or written; a change is lost at the next start "
                                         "unless a later save succeeds: " + *failure);
-            toast("error", "Settings could not be saved: " + *failure);
+            toast("error", "Settings file: " + *failure);
         }
         if (const std::optional<std::string> failure = usage_.take_save_failure()) {
             event("warn", "settings", "the usage totals could not be saved; they are kept and saved again later: " + *failure);
@@ -840,13 +853,14 @@ Args Launcher::effective_args(const std::string& config_id, const ScannedModel& 
         // A saved value for an option this model no longer takes never reaches the command line, and a switch saved
         // bare, or a `--flag=value` saved as one, by an earlier launcher gets the form infernix-serve reads.
         Args args = *stored->args;
-        complete_former_switches(args);
         {
             std::lock_guard lock(option_table_mutex_);
-            split_equals_forms(args, [this](std::string_view flag) -> std::optional<bool> {
+            const TakesValue takes = [this](std::string_view flag) -> std::optional<bool> {
                 const auto option = option_takes_value_.find(flag);
                 return option == option_takes_value_.end() ? std::nullopt : std::optional<bool>(option->second);
-            });
+            };
+            complete_former_switches(args, takes);
+            split_equals_forms(args, takes);
         }
         strip_unsupported_options(option_table(), args, model);
         return args;
@@ -2176,7 +2190,9 @@ httplib::Server::HandlerResponse Launcher::check_before_body(const Request& requ
             call.bytes_in = request.get_header_value_u64("Content-Length");
             if (!client_authorized(request, response, request.path.find("/messages") != std::string::npos, call)) {
                 // No route runs, so its line in the event log is written here (IC-D373).
-                call.error = response.status == 401 ? "invalid API key" : "another web page's request";
+                call.error = response.status == 401   ? "invalid API key"
+                             : response.status == 503 ? "the API keys are not known yet"
+                                                      : "another web page's request";
                 log_api_request(call, response.status, std::nullopt, response.body.size());
                 return Result::Handled;
             }
@@ -2207,6 +2223,15 @@ bool Launcher::client_authorized(const Request& request, Response& response, boo
     if (const std::optional<ApiKey> key = store_.use_api_key(secret)) {
         call.key_name = key->name;
         return true;
+    }
+    if (store_.keys_unknown() && !local_request(request)) {
+        const std::string wait = "the launcher cannot read its settings file, which may hold API keys: until it can, it answers its own computer only";
+        if (anthropic) {
+            anthropic_error(response, 503, "api_error", wait);
+        } else {
+            openai_error(response, 503, "server_error", "settings_unreadable", wait);
+        }
+        return false;
     }
     if (store_.settings().api_keys.empty()) {
         // With CORS off, another page cannot read an answer, but its request would still run a model, or switch the

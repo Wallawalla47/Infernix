@@ -3,10 +3,42 @@
 #include <algorithm>
 #include <cctype>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
 namespace infernix::launcher {
+
+namespace {
+
+// A chat's revision as a counter: a whole number from 0, below the largest, so that one more is still one.
+std::optional<std::int64_t> revision_of(const Json& value) {
+    constexpr std::int64_t kLargest = std::numeric_limits<std::int64_t>::max();
+    if (!value.is_number_integer()) { return std::nullopt; }
+    if (value.is_number_unsigned() ? value.get<std::uint64_t>() >= static_cast<std::uint64_t>(kLargest)
+                                   : value.get<std::int64_t>() < 0 || value.get<std::int64_t>() == kLargest) {
+        return std::nullopt;
+    }
+    return value.get<std::int64_t>();
+}
+
+// A stored chat's revision; 0 for one without a usable one.
+std::int64_t revision_or_zero(const Json& chat) {
+    if (!chat.is_object() || !chat.contains("revision")) { return 0; }
+    return revision_of(chat["revision"]).value_or(0);
+}
+
+// A chat's file. One that cannot be read now still holds its chat: it is neither missing nor damaged.
+FileRead read_chat(const std::filesystem::path& path) {
+    FileRead file = read_file_state(path, kFilePatience);
+    if (file.state == FileState::Unreadable) {
+        throw std::runtime_error("cannot read the chat file " + path_utf8(path) +
+                                 " (another program holds it?): try again");
+    }
+    return file;
+}
+
+} // namespace
 
 ChatStore::ChatStore(std::filesystem::path dir) : dir_(std::move(dir)) {}
 
@@ -29,7 +61,7 @@ Json ChatStore::summary(const Json& chat) {
             {"messages", messages.is_array() ? messages.size() : 0},
             {"created_at", json_or<std::int64_t>(chat, "created_at", 0)},
             {"updated_at", json_or<std::int64_t>(chat, "updated_at", 0)},
-            {"revision", json_or<std::int64_t>(chat, "revision", 0)}};
+            {"revision", revision_or_zero(chat)}};
 }
 
 std::optional<ChatStore::Stamp> ChatStore::stamp_of(const std::filesystem::path& path) {
@@ -62,11 +94,16 @@ Json ChatStore::list() const {
         }
     }
     for (const std::filesystem::path& path : changed) {
-        const std::optional<Stamp> stamp       = stamp_of(path);
-        const std::optional<std::string> text = read_file(path);
-        if (!stamp || !text) { continue; }
+        const std::optional<Stamp> stamp = stamp_of(path);
+        const FileRead file              = read_file_state(path);
+        if (file.state == FileState::Unreadable) { // listed as it was last read, and parsed again when it is free
+            std::lock_guard lock(mutex_);
+            if (const auto it = summaries_.find(path); it != summaries_.end()) { current.emplace(path, it->second); }
+            continue;
+        }
+        if (!stamp || file.state != FileState::Read) { continue; }
         try {
-            const Json chat = Json::parse(*text);
+            const Json chat = Json::parse(file.text);
             const std::string id = path_utf8(path.stem());
             if (chat.is_object() && valid_id(id)) {
                 // The file's name is the chat's identity (get, put and remove open that file): a copy of a chat file
@@ -96,27 +133,27 @@ Json ChatStore::list() const {
 
 std::optional<Json> ChatStore::get(const std::string& id) const {
     if (!valid_id(id)) { return std::nullopt; }
-    const std::optional<std::string> text = read_file(path_of(id)); // written whole: no lock
-
-    if (!text) { return std::nullopt; }
+    const FileRead file = read_chat(path_of(id)); // written whole: no lock
+    if (file.state == FileState::Missing) { return std::nullopt; }
     try {
-        Json chat = Json::parse(*text);
+        Json chat = Json::parse(file.text);
         if (!chat.is_object()) { return std::nullopt; } // a stored null or array is no chat the page can open
+        chat["id"] = id; // the file's name is the chat's id, as in the list: a copied file holds another
+        if (chat.contains("revision")) { chat["revision"] = revision_or_zero(chat); }
         return chat;
     } catch (const Json::exception&) { return std::nullopt; }
 }
 
 std::optional<std::int64_t> ChatStore::stored_revision_locked(const std::filesystem::path& path) const {
     const std::optional<Stamp> stamp = stamp_of(path);
-    if (!stamp) { return std::nullopt; }
-    if (const auto it = summaries_.find(path); it != summaries_.end() && it->second.stamp == *stamp) {
+    if (const auto it = summaries_.find(path); stamp && it != summaries_.end() && it->second.stamp == *stamp) {
         return json_or<std::int64_t>(it->second.summary, "revision", 0);
     }
-    const std::optional<std::string> text = read_file(path);
-    if (!text) { return std::nullopt; }
+    const FileRead file = read_chat(path);
+    if (file.state == FileState::Missing) { return std::nullopt; }
     try {
-        const Json stored = Json::parse(*text);
-        if (stored.is_object()) { return json_or<std::int64_t>(stored, "revision", 0); }
+        const Json stored = Json::parse(file.text);
+        if (stored.is_object()) { return revision_or_zero(stored); }
     } catch (const Json::exception&) {}
     return std::nullopt; // a file that is no chat: nothing to protect
 }
@@ -156,7 +193,12 @@ Json ChatStore::put(const std::string& id, Json chat) {
     std::lock_guard lock(mutex_);
     // A save carries the revision it was made from; another tab's later save moved the stored one on, and this one is
     // refused instead of replacing the newer chat whole.
-    const std::int64_t base = chat.is_object() ? json_or<std::int64_t>(chat, "revision", 0) : 0;
+    std::int64_t base = 0; // without the field: a chat never stored
+    if (chat.is_object() && chat.contains("revision") && !chat["revision"].is_null()) {
+        const std::optional<std::int64_t> given = revision_of(chat["revision"]);
+        if (!given) { throw std::invalid_argument("a chat's revision is a whole number from 0"); }
+        base = *given;
+    }
     if (const std::optional<std::int64_t> stored = stored_revision_locked(path_of(id))) {
         if (base != *stored) {
             throw ChatConflict("the chat was changed elsewhere (revision " + std::to_string(*stored) +
@@ -185,11 +227,11 @@ Json ChatStore::rename(const std::string& id, const std::string& title) {
     if (!valid_id(id)) { throw std::invalid_argument("a chat id is 1-64 letters, digits, - or _"); }
     std::lock_guard lock(mutex_);
     const std::filesystem::path path = path_of(id);
-    const std::optional<std::string> text = read_file(path);
-    if (!text) { throw ChatMissing("no chat " + id); }
+    const FileRead file = read_chat(path);
+    if (file.state == FileState::Missing) { throw ChatMissing("no chat " + id); }
     Json stored;
     try {
-        stored = Json::parse(*text);
+        stored = Json::parse(file.text);
     } catch (const Json::exception&) { throw ChatMissing("no chat " + id); }
     if (!stored.is_object()) { throw ChatMissing("no chat " + id); }
     stored["title"]      = title;

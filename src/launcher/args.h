@@ -35,8 +35,9 @@ struct FlagChange {
 void set_switch(Args& args, std::string_view flag);
 // Gives each bare occurrence of a former infernix-serve switch that now takes a value the value its bare form meant
 // (`--tolerant-tool-calls` -> `--tolerant-tool-calls on`): NInfer's commands and configurations saved by earlier
-// launchers write the bare form.
-void complete_former_switches(Args& args);
+// launchers write the bare form. An option that `takes_value` says takes one owns the token after it, whatever that
+// looks like, so a value that reads like a former switch stays a value.
+void complete_former_switches(Args& args, const TakesValue& takes_value = {});
 // Writes each `--flag=value` as the two arguments infernix-serve reads: it takes no `=` form. A flag known to take no
 // value keeps it, for the server to refuse, and so does a value that merely looks like one (`--log-file --a=b`).
 void split_equals_forms(Args& args, const TakesValue& takes_value = {});

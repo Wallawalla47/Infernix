@@ -3,11 +3,13 @@
 // Everything the launcher remembers between runs, in one file beside the launcher,
 // infernix-launcher.json: its settings, each artifact's model id, listing and launch parameters
 // (keyed by artifact id, so moving or renaming the files keeps them), the last model loaded and the
-// download queue. The file is replaced atomically on every change.
+// download queue. The file is replaced atomically on every change. One that cannot be read at the start is never
+// written over: it is taken up once it can be read, with the changes made meanwhile.
 
 #include "launcher/args.h"
 #include "launcher/util.h"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -182,11 +184,23 @@ public:
     // in memory only until a later save succeeds.
     [[nodiscard]] std::optional<std::string> take_save_failure();
 
+    // Whether the memory file could not be read yet and nothing here has an API key: it may hold some.
+    [[nodiscard]] bool keys_unknown() const;
+
+    // After a start that could not read the memory file: takes it up if it can be read by now, keeping the changes
+    // made since, and saves. True once, when it has been: the settings may then be others than the start saw.
+    [[nodiscard]] bool take_up();
+
 private:
     void load();
+    // The state as the memory file holds it, and the state from such an object (mutex_ held).
+    [[nodiscard]] Json state_locked() const;
+    void apply_locked(const Json& memory);
+    // Reads a held memory file if it can be read by now; false while it cannot (mutex_ held).
+    bool take_up_locked();
     // Called with `lock` (on mutex_) held after a change: snapshots the state, then writes it with the lock released
     // (it returns released), so a slow disk never holds up the readers.
-    void save(std::unique_lock<std::mutex>& lock) const;
+    void save(std::unique_lock<std::mutex>& lock);
 
     std::filesystem::path data_dir_;
     mutable std::mutex mutex_;
@@ -197,6 +211,10 @@ private:
     std::map<std::string, std::string> former_; // former_ids()
     std::set<std::string> ambiguous_;           // follow_artifacts: the conflicts already returned
     Json downloads_ = Json::array();
+    bool held_     = false; // the memory file could not be read: nothing is written over it
+    Json held_base_;        // the state as it was started with: what differs from it is a change to keep
+    bool taken_up_ = false; // read since, and take_up() has not said so yet
+    std::chrono::steady_clock::time_point next_read_;
     mutable std::optional<std::string> save_failure_;
     mutable std::uint64_t generation_ = 0;         // snapshots taken (mutex_)
     mutable std::mutex write_mutex_;               // one write of the memory file at a time

@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -52,8 +53,9 @@ public:
     explicit EventLog(std::filesystem::path dir);
     ~EventLog(); // writes what is still queued
 
-    // Moves both files to `dir` (later records only; the queued ones are written where they were
-    // logged first); false, with the reason, when it cannot be written (the records then stay in memory).
+    // Moves both files to `dir`: later records only. Those queued are for the folder they were logged in; the ones it
+    // cannot take are tried there again (for the last kBacklogs such folders, until the end; what is then dropped is
+    // reported as a record). False, with the reason, when `dir` cannot be written (the records then stay in memory).
     bool set_dir(const std::filesystem::path& dir, std::string& error);
     [[nodiscard]] std::filesystem::path dir() const;
     [[nodiscard]] std::filesystem::path events_file() const;
@@ -81,13 +83,30 @@ private:
     // Written; NotWritten (nothing reached the file: it is kept and retried); Failed (the write began and failed).
     enum class Write { Written, NotWritten, Failed };
     Write write_locked(File& file, const std::filesystem::path& path, std::uint64_t limit, const std::string& line);
+    // Writes from the front and leaves in `lines` what the file could not take.
+    void write_lines(File& file, const std::filesystem::path& path, std::uint64_t limit, std::vector<std::string>& lines);
+    // Puts lines that wait for the current folder ahead of those queued since, within the bounds (file_mutex_ held).
+    void requeue_locked(std::vector<std::string>& events, std::vector<std::string>& requests);
     void write_pending_locked(); // file_mutex_ held
+    bool open_locked(std::string& error); // file_dir_ and its events file (file_mutex_ held)
+
+    // Lines a folder could not take before the logs moved to another: written there, not here.
+    struct Backlog {
+        std::filesystem::path dir;
+        File events;
+        File requests;
+        std::vector<std::string> event_lines;
+        std::vector<std::string> request_lines;
+    };
+    static constexpr std::size_t kBacklogs = 4;
+    void write_backlogs_locked(); // file_mutex_ held
 
     // Lock order: file_mutex_, then mutex_.
     std::mutex file_mutex_;  // the files and their state, the folder they are written in
     std::filesystem::path file_dir_;
     File events_;
     File requests_;
+    std::list<Backlog> backlogs_; // oldest first
     mutable std::mutex mutex_; // the records, the queues and the folder as reported
     std::filesystem::path dir_;
     std::vector<std::string> pending_events_;

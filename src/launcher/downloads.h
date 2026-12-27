@@ -120,6 +120,8 @@ public:
     [[nodiscard]] Json estimate(const Json& request);
     [[nodiscard]] bool active() const;
     void shutdown();
+    // Adds the saved jobs that are not listed: the file that holds them was read after the start.
+    void restore();
 
 private:
     // create() and estimate(): the request's plan; `estimate_only` stops before anything is queued.

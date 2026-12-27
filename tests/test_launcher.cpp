@@ -112,6 +112,20 @@ void test_args() {
     complete_former_switches(valued);
     check((valued == Args{"--tolerant-tool-calls", "off", "--tolerant-tool-calls=on"}),
           "a former switch given a value keeps it");
+    // IC-D469: an option's value that reads like a former switch stays a value.
+    const TakesValue arity = [](std::string_view flag) -> std::optional<bool> { return flag != "--vision"; };
+    Args owned = {"--thinking-budget-message", "--tolerant-tool-calls", "--max-context", "8192",
+                  "--thinking-budget-message=--tolerant-tool-calls"};
+    const Args as_saved = owned;
+    complete_former_switches(owned, arity);
+    check(owned == as_saved, "IC-D469: a value that looks like a former switch gets no value of its own");
+    Args mixed = {"--vision", "--tolerant-tool-calls", "--tolerant-tool-calls", "off"};
+    complete_former_switches(mixed, arity);
+    const Args completed = mixed;
+    complete_former_switches(mixed, arity);
+    check((completed == Args{"--vision", "--tolerant-tool-calls", "on", "--tolerant-tool-calls", "off"}) &&
+              mixed == completed,
+          "IC-D469: a former switch is completed once");
     // infernix-serve takes no `--flag=value`: it is split, except where it is a value itself or the flag takes none.
     const auto takes = [](std::string_view flag) -> std::optional<bool> {
         if (flag == "--vision") { return false; }

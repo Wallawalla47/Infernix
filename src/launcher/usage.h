@@ -47,6 +47,8 @@ class UsageBook {
 public:
     static constexpr const char* kFile = "infernix-launcher-usage.json";
 
+    // A ledger that cannot be read at the start is left as it is: what is gathered meanwhile is added to it, once, when
+    // it can be read, and nothing is written before that.
     explicit UsageBook(std::filesystem::path dir);
     ~UsageBook();
 
@@ -70,14 +72,17 @@ private:
     };
     using Key = std::tuple<std::string, std::string, std::string>; // day, configuration, client
 
-    void load();
+    // Reads the ledger and adds it to what was gathered meanwhile; false while it cannot be read.
+    bool load_locked(std::chrono::milliseconds patience);
     void save_locked();
     [[nodiscard]] bool due_locked(std::int64_t interval_ms) const;
 
     std::filesystem::path file_;
     mutable std::mutex mutex_;
     std::map<Key, Totals> rows_;
+    bool loaded_               = false; // the file has been read, or there is none
     bool dirty_                = false;
+    std::chrono::steady_clock::time_point last_read_; // the last try while not loaded_
     std::optional<std::chrono::steady_clock::time_point> last_save_; // none yet: the next change is written
     std::optional<std::string> save_failure_;
 };

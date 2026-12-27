@@ -73,6 +73,15 @@ cache** is on (several GB per model; deleting a configuration or a model in the 
 scratch folders `plans/` and `updates/`. A saved prefix cache holds the text of past prompts and replies, of every client
 and API key, and deleting a chat does not remove it: delete the file, with its model unloaded, to discard it.
 
+A file of these that another program holds for a moment (a backup or a virus scanner) is waited for
+briefly. One that still cannot be read is never written over, and the event log says so: the launcher starts
+with the settings file's previous version (`infernix-launcher.json.bak`, else the defaults), writes the settings
+and the usage totals again once it can read the file, and adds the changes and requests of the time in
+between. A chat that cannot be read reports an error until it can; a download whose progress record cannot be
+read fails and can be resumed. While the settings cannot be read and the stand-in has no API key, the models answer
+this computer only (`503` to others). What a start reads from the stand-in only, the listen address and port, applies
+until the next start.
+
 The settings belong to that copy of the launcher, wherever it is started from: unzipping a new
 release into another folder starts afresh, so copy `infernix-launcher.json` across (or start the new
 launcher with `--data-dir` pointing at the old folder). A launcher in a folder it cannot write to
@@ -901,12 +910,15 @@ response (a stream's events as they were sent) to `infernix-launcher-requests.js
 object per request, each body cut at 16 MiB. It holds prompts and answers in full and grows quickly.
 
 Both files rotate by size (16 MiB and 100 MiB) into `FILE.1` .. `FILE.5`; a file another program holds
-open (a tail tool) keeps growing until a later rotation can move it. The server's own console,
+open (a tail tool) keeps growing until a later rotation can move it, and the older segments stay as they
+are meanwhile. The server's own console,
 one file per load, is kept in `serve-logs/` in the same folder (the newest 20 generated logs; other files
 there are left alone). Moving the log folder applies at once to later records of the two launcher logs,
 and to the server's console file from the next load (the running server keeps its file); a folder
 that cannot be written leaves the records in memory and says so, and writing resumes by itself once it
-can be written.
+can be written. Records logged for a folder before the logs moved on are written there, not to the new
+one; what still cannot be written when the launcher stops (or once four more such folders wait) is dropped
+and the current log says how many lines.
 
 ## Settings
 

@@ -164,11 +164,13 @@ int transfer_progress(void* user, curl_off_t, curl_off_t, curl_off_t, curl_off_t
     return transfer->interrupt->load() || transfer->abort->load() ? 1 : 0;
 }
 
-Json read_meta(const std::filesystem::path& path) {
-    const std::optional<std::string> text = read_file(path);
-    if (!text) { return Json::object(); }
+// A partial download's chunk record: an empty object when there is none, nullopt when it cannot be read now.
+std::optional<Json> read_meta(const std::filesystem::path& path) {
+    const FileRead file = read_file_state(path, kFilePatience);
+    if (file.state == FileState::Unreadable) { return std::nullopt; }
+    if (file.state == FileState::Missing) { return Json::object(); }
     try {
-        Json meta = Json::parse(*text);
+        Json meta = Json::parse(file.text);
         return meta.is_object() ? meta : Json::object(); // an array or a number is no record
     } catch (const Json::exception&) { return Json::object(); }
 }
@@ -201,16 +203,24 @@ struct ResumeState {
     bool resumable = false;
     std::vector<char> done;
     std::uint64_t bytes = 0; // the finished chunks' bytes
+    bool unreadable = false; // a partial file whose record cannot be read: its chunks are not known, nor lost
 };
 ResumeState resume_state(const PartPaths& paths, std::uint64_t size, const std::string& revision) {
     ResumeState state;
     const std::uint64_t chunks = size == 0 ? 0 : (size + kChunkBytes - 1) / kChunkBytes;
     state.done.assign(chunks, 0);
     std::error_code error;
-    const Json meta = read_meta(paths.meta);
-    state.resumable = std::filesystem::is_regular_file(paths.part, error) &&
-                      std::filesystem::file_size(paths.part, error) == size && !error &&
-                      json_or<std::uint64_t>(meta, "size", 0) == size &&
+    if (!std::filesystem::is_regular_file(paths.part, error) ||
+        std::filesystem::file_size(paths.part, error) != size || error) {
+        return state;
+    }
+    const std::optional<Json> record = read_meta(paths.meta);
+    if (!record) {
+        state.unreadable = true;
+        return state;
+    }
+    const Json& meta = *record;
+    state.resumable = json_or<std::uint64_t>(meta, "size", 0) == size &&
                       json_or<std::uint64_t>(meta, "chunk", 0) == kChunkBytes &&
                       json_or<std::string>(meta, "revision", "") == revision && meta.contains("done") &&
                       meta["done"].is_array();
@@ -311,6 +321,16 @@ void Downloads::shutdown() {
     if (reporter_.joinable()) { reporter_.join(); }
     std::lock_guard lock(mutex_);
     save_locked();
+}
+
+void Downloads::restore() {
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_) { return; }
+        load();
+    }
+    cv_.notify_all();
+    notify();
 }
 
 void Downloads::notify() {
@@ -1113,6 +1133,11 @@ bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::f
 
     // Resume from the recorded chunks when the partial file belongs to the same revision.
     ResumeState resume = resume_state(partial, size, job.revision);
+    if (resume.unreadable) { // fetched anew, the chunks on the disk would be thrown away
+        std::lock_guard lock(mutex_);
+        file.error = "cannot read " + path_utf8(meta_path) + ": resume the download to try again";
+        return false;
+    }
     std::vector<char>& done = resume.done;
     std::error_code error;
     const bool resumable = resume.resumable;
@@ -1332,6 +1357,10 @@ void Downloads::load() {
         if (!value.is_object()) { continue; }
         auto job        = std::make_unique<DownloadJob>();
         job->id         = json_or<std::string>(value, "id", new_id());
+        const auto same = [&job](const std::unique_ptr<DownloadJob>& other) { return other->id == job->id; };
+        if (std::any_of(jobs_.begin(), jobs_.end(), same) || std::any_of(retired_.begin(), retired_.end(), same)) {
+            continue; // listed already (restore)
+        }
         job->repo       = json_or<std::string>(value, "repo", "");
         job->revision   = json_or<std::string>(value, "revision", "main");
         job->dest_dir   = utf8_path(json_or<std::string>(value, "dest_dir", ""));

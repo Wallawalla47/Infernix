@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <iterator>
 #include <stdexcept>
 
 namespace infernix::launcher {
@@ -76,7 +77,7 @@ void set_switch(Args& args, std::string_view flag) {
     if (!has_flag(args, flag)) { args.emplace_back(flag); }
 }
 
-void complete_former_switches(Args& args) {
+void complete_former_switches(Args& args, const TakesValue& takes_value) {
     struct FormerSwitch {
         std::string_view flag;
         std::string_view meant;
@@ -84,11 +85,14 @@ void complete_former_switches(Args& args) {
     // --tolerant-tool-calls takes on|off since 2026-12-04 (1106e5970); NInfer's ninfer-serve and the Infernix releases
     // before it take it bare, meaning on.
     static constexpr FormerSwitch kFormer[] = {{"--tolerant-tool-calls", "on"}};
-    for (const FormerSwitch& former : kFormer) {
-        for (std::size_t i = 0; i < args.size(); ++i) {
-            if (args[i] == former.flag && (i + 1 == args.size() || is_flag_token(args[i + 1]))) {
-                args.insert(args.begin() + static_cast<std::ptrdiff_t>(i + 1), std::string(former.meant));
-            }
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const auto former = std::find_if(std::begin(kFormer), std::end(kFormer),
+                                         [&](const FormerSwitch& entry) { return args[i] == entry.flag; });
+        if (former != std::end(kFormer) && (i + 1 == args.size() || is_flag_token(args[i + 1]))) {
+            args.insert(args.begin() + static_cast<std::ptrdiff_t>(i + 1), std::string(former->meant));
+            ++i;
+        } else if (is_flag_token(args[i]) && takes_value && takes_value(args[i]) == true) {
+            ++i; // its value
         }
     }
 }

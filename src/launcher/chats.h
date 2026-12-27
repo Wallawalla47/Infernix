@@ -34,14 +34,16 @@ public:
     // 1-64 characters of [A-Za-z0-9_-].
     [[nodiscard]] static bool valid_id(std::string_view id);
 
-    // Summaries (with each chat's revision), newest first.
+    // Summaries (with each chat's revision), newest first. A chat's id is its file's name. A file that cannot be read now
+    // (another program holds it) is listed as it was last read; get, put and rename throw std::runtime_error for it.
     [[nodiscard]] Json list() const;
     [[nodiscard]] std::optional<Json> get(const std::string& id) const;
     // Stores the chat whole (throws std::invalid_argument when it is not a chat, nothing is then changed); returns its
     // summary. Every stored chat has a `revision` the store sets (1 for a new chat, then one more with each change). A
     // save of a stored chat must carry the revision it was made from (`revision`, 0 when absent): another one throws
-    // ChatConflict and changes nothing. A chat that is not stored is created only by a save at revision 0: a save
-    // made from a stored revision (above 0) of a chat that is gone was deleted elsewhere, and is refused the same way.
+    // ChatConflict and changes nothing, and a `revision` that is no whole number from 0 makes it no chat. A chat that is
+    // not stored is created only by a save at revision 0: a save made from a stored revision (above 0) of a chat that is
+    // gone was deleted elsewhere, and is refused the same way.
     Json put(const std::string& id, Json chat);
     // Sets the title of the stored chat (and its update time) whatever its revision, keeping everything else as
     // stored (ChatMissing when it is not stored); returns its summary.
@@ -65,7 +67,8 @@ private:
     [[nodiscard]] std::filesystem::path path_of(const std::string& id) const;
     [[nodiscard]] static Json summary(const Json& chat);
     [[nodiscard]] static std::optional<Stamp> stamp_of(const std::filesystem::path& path);
-    // The stored chat's revision (0 for a file without one); nullopt when none is stored. Under the lock.
+    // The stored chat's revision (0 for a file without a usable one); nullopt when none is stored; throws when the file
+    // cannot be read now. Under the lock.
     [[nodiscard]] std::optional<std::int64_t> stored_revision_locked(const std::filesystem::path& path) const;
     // Validates, numbers (revision) and writes `chat`; under the lock.
     Json publish_locked(const std::string& id, Json chat);

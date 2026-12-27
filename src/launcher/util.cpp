@@ -9,11 +9,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -169,13 +169,19 @@ std::string hex_string(const std::uint8_t* data, std::size_t size) {
     return out;
 }
 
-std::optional<std::string> read_file(const std::filesystem::path& path) {
+namespace {
+
+FileRead read_once(const std::filesystem::path& path) {
 #ifdef _WIN32
     // Shares delete too (std::ifstream does not), so a writer's atomic replace of this file, a rename over it, is not
     // refused while it is read: chats are read unlocked while the next message's save replaces them.
     const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (file == INVALID_HANDLE_VALUE) { return std::nullopt; }
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        const bool absent = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+        return {absent ? FileState::Missing : FileState::Unreadable, {}};
+    }
     constexpr std::size_t kChunk = std::size_t{1} << 20;
     std::string text;
     if (LARGE_INTEGER size{}; GetFileSizeEx(file, &size) != 0 && size.QuadPart > 0) {
@@ -191,16 +197,42 @@ std::optional<std::string> read_file(const std::filesystem::path& path) {
         if (!ok || got == 0) { break; }
     }
     CloseHandle(file);
-    if (!ok) { return std::nullopt; }
-    return text;
+    if (!ok) { return {FileState::Unreadable, {}}; }
+    return {FileState::Read, std::move(text)};
 #else
-    std::ifstream in(path, std::ios::binary);
-    if (!in) { return std::nullopt; }
-    std::ostringstream text;
-    text << in.rdbuf();
-    if (in.bad()) { return std::nullopt; }
-    return text.str();
+    const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (file < 0) { return {errno == ENOENT || errno == ENOTDIR ? FileState::Missing : FileState::Unreadable, {}}; }
+    std::string text;
+    std::vector<char> chunk(std::size_t{1} << 16);
+    for (;;) {
+        const ssize_t got = ::read(file, chunk.data(), chunk.size());
+        if (got < 0 && errno == EINTR) { continue; }
+        if (got <= 0) {
+            (void)::close(file);
+            if (got < 0) { return {FileState::Unreadable, {}}; }
+            return {FileState::Read, std::move(text)};
+        }
+        text.append(chunk.data(), static_cast<std::size_t>(got));
+    }
 #endif
+}
+
+} // namespace
+
+FileRead read_file_state(const std::filesystem::path& path, std::chrono::milliseconds patience) {
+    const auto until = std::chrono::steady_clock::now() + patience;
+    FileRead read    = read_once(path);
+    while (read.state == FileState::Unreadable && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        read = read_once(path);
+    }
+    return read;
+}
+
+std::optional<std::string> read_file(const std::filesystem::path& path) {
+    FileRead read = read_once(path);
+    if (read.state != FileState::Read) { return std::nullopt; }
+    return std::move(read.text);
 }
 
 std::filesystem::path backup_path(const std::filesystem::path& path) {

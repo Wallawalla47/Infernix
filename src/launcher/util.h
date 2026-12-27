@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -42,10 +43,22 @@ using Json = nlohmann::json;
 
 // Whole-file reads; nullopt when the file cannot be read.
 [[nodiscard]] std::optional<std::string> read_file(const std::filesystem::path& path);
+
+// What a caller that goes on to replace the file needs to know: a Missing file may be written afresh, one that is
+// Unreadable (held by a scanner or backup program, no permission) still has its content and must not be written over.
+enum class FileState { Read, Missing, Unreadable };
+struct FileRead {
+    FileState state = FileState::Missing;
+    std::string text;
+};
+// How long a short hold is waited out, where nothing else waits for the caller.
+inline constexpr std::chrono::milliseconds kFilePatience{500};
+// An unreadable file is tried again for up to `patience`.
+[[nodiscard]] FileRead read_file_state(const std::filesystem::path& path, std::chrono::milliseconds patience = {});
 // Writes a temporary file beside `path` (a name unique to the call), makes its bytes durable (FlushFileBuffers /
 // fsync), then renames it over `path` (write-through on Windows; the folder synced on POSIX): a crash or a power
 // loss leaves either the previous file or the new one, whole. With `keep_backup` the previous file becomes
-// `backup_path(path)` first (read_file_or_backup reads it when `path` is missing or unreadable).
+// `backup_path(path)` first (the Store reads it when `path` is missing or unreadable).
 void write_file_atomic(const std::filesystem::path& path, std::string_view content, bool keep_backup = false);
 [[nodiscard]] std::filesystem::path backup_path(const std::filesystem::path& path);
 

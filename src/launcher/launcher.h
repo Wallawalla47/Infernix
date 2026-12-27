@@ -446,6 +446,7 @@ private:
     // (remote_admin_open) closes with the save that turns it off and then stays closed until the next start.
     bool applied_cors_         = false;
     std::atomic<bool> applied_remote_admin_{false};
+    std::atomic<bool> bound_{false}; // bind has set what restart_needed reads
     [[nodiscard]] bool restart_needed(const Settings& desired) const;
 };
 

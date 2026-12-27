@@ -704,6 +704,33 @@ void test_download_resume_and_commit() {
             downloads.shutdown();
         }
     }
+    // IC-D465: a partial file whose record cannot be read is not fetched anew: its chunks stay.
+    {
+        const fs::path target = dir / "unreadable-record";
+        write_text(target / "a.bin.part", "12345678");
+        write_text(target / "a.bin.part.json",
+                   Json{{"size", 8}, {"chunk", 64ull << 20}, {"revision", "main"}, {"done", Json::array({0})}}.dump());
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            return Json::array({job_json("job", target,
+                                         Json::array({Json{{"path", "a.bin"}, {"bytes", 8}, {"done", 8}, {"state", "queued"},
+                                                           {"sha256", sha256_hex("12345678")}}}),
+                                         false)});
+        };
+        Downloads downloads(hooks);
+        const HANDLE held = CreateFileW((target / "a.bin.part.json").wstring().c_str(), GENERIC_READ, FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "IC-D465: the test could not hold a file");
+        downloads.resume("job");
+        const bool failed = wait_state(downloads, "job", "failed");
+        CloseHandle(held);
+        check(failed && slurp(target / "a.bin.part") == "12345678",
+              "IC-D465: a partial file with a held record is thrown away");
+        downloads.resume("job");
+        check(wait_state(downloads, "job", "done") && slurp(target / "a.bin") == "12345678",
+              "IC-D465: the resumed job does not go on from the record");
+        downloads.shutdown();
+    }
 #endif
 
     // A pause during that check stops the job; resumed, it checks again and finishes.
