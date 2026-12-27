@@ -42,6 +42,8 @@ def generate(metadata: Path) -> dict[str, Any]:
     env.filters["tojson"] = lambda x, **kw: json.dumps(x, ensure_ascii=False, **kw)
     jinja = env.from_string((metadata / "chat_template.jinja").read_text(encoding="utf-8"))
     tokenizer = Tokenizer.from_file(str(metadata / "tokenizer.json"))
+    if hasattr(tokenizer, "compile"):  # tokenizers 1.x: only the compiled form encodes
+        tokenizer = tokenizer.compile()
 
     def ids(text: str) -> list[int]:
         return tokenizer.encode(text, add_special_tokens=False).ids

@@ -91,6 +91,8 @@ def main() -> int:
     resources = read_resources(args.source)
 
     tokenizer = Tokenizer.from_str(resources["tokenizer.json"].decode("utf-8"))
+    if hasattr(tokenizer, "compile"):  # tokenizers 1.x: only the compiled form encodes
+        tokenizer = tokenizer.compile()
     texts = sweep() if args.sweep else corpus(INKLING, size=2600)
     encoded = tokenizer.encode_batch(texts, add_special_tokens=False)
     cases = [{"text": text, "ids": item.ids} for text, item in zip(texts, encoded)]

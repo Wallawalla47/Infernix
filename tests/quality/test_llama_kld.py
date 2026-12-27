@@ -409,3 +409,50 @@ def test_positions_are_written_only_as_whole_coordinates(tmp_path):
         with pytest.raises(ValueError, match="write_positions"):
             llama_kld.write_positions(tmp_path / "x", chunk, position, np.zeros(1), np.zeros(1), same, np.zeros(1),
                                       np.zeros(1))
+
+
+def _defined(tmp_path, name, definition, kld, kld_top):
+    _arm(tmp_path, name, np.full(8, kld), np.ones(8, dtype=bool), 2, kld_top=np.full(8, kld_top))
+    meta = {} if definition is None else {"kld_definition": definition}
+    (tmp_path / f"{name}.json").write_text(json.dumps(meta), encoding="utf-8")
+    return llama_kld.load(tmp_path / name)
+
+
+@pytest.mark.parametrize("a, b, same_form", [
+    ("full", "full", True), ("observed_bucket", "observed_bucket", True), ("full", "observed_bucket", False),
+    ("observed_bucket", None, False), ("full", None, True), (None, None, True),
+])
+def test_a_paired_kl_difference_is_of_one_definition(tmp_path, capsys, a, b, same_form):
+    # IC-D433: the same observed KL .10 both; a full arm's own KL is .20, which is no difference of .10.
+    arms = [_defined(tmp_path, name, d, 0.2 if d != "observed_bucket" else 0.1, 0.1) for name, d in (("a", a), ("b", b))]
+    difference = llama_kld.paired(*arms, resamples=50)
+    assert ("mean_kld" in difference) == same_form and ("p999_kld" in difference) == same_form
+    assert difference["mean_kld_top"]["value"] == 0 and difference["same_top"]["value"] == 0
+    assert llama_kld.main(["paired", str(tmp_path / "a"), str(tmp_path / "b")]) == 0
+    printed = capsys.readouterr().out
+    assert ("withheld" in printed) == (not same_form)
+    assert ("plus one bucket, in both arms" in printed) == (a == b == "observed_bucket")
+    assert ("unverified: an arm records no kld_definition" in printed) == (a is None or b is None)
+
+
+@pytest.mark.parametrize("value", ["inf", "-inf", "+inf", "nan", "-nan", "-nan(ind)"])
+def test_a_printout_statistic_that_is_not_finite_is_never_the_same(tmp_path, capsys, value):
+    # IC-D434: a skipped line left two printouts "the same".
+    for text in (PRINTOUT.replace("6.123400 ±   0.300000", f"{value} ±   0.300000"),
+                 PRINTOUT.replace("0.001000 ±   0.000100", f"0.001000 ±   {value}")):
+        path = tmp_path / "out.txt"
+        path.write_text(text, encoding="utf-8")
+        assert llama_kld.main(["printout-diff", str(path), str(path)]) == 1
+        assert "INVALID" in capsys.readouterr().out
+        rows = llama_kld.printout_diff(text, text)
+        assert len(rows) == len(llama_kld.parse_printout(PRINTOUT)) and sum(not same for *_, same in rows) == 1
+
+
+def test_a_printout_point_says_that_a_statistic_is_not_finite():
+    point = llama_kld.printout_point(PRINTOUT.replace("0.001000 ±   0.000100", "0.001000 ±   nan"))
+    assert point["mean_kld"]["invalid"] == "0.001 ± nan" and np.isnan(point["mean_kld"]["value"])
+    assert "invalid" not in point["p999_kld"] and "invalid" not in point["same_top"]  # no interval is not invalid
+    exponents = PRINTOUT.replace("0.001000 ±   0.000100", "1e-3 ±   1.0e-4")
+    assert "invalid" not in llama_kld.printout_point(exponents)["mean_kld"]
+    missing = llama_kld.printout_diff(PRINTOUT, PRINTOUT.replace("Median  KLD:   0.000210\n", ""))
+    assert [label for label, *_, same in missing if not same] == ["Median KLD"]
