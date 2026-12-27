@@ -805,7 +805,7 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
             cfg.reasoning_ends[1] = ban.ends[1];
             cfg.reasoning_withheld = ban.withheld;
             if (constrained) {
-                const auto fill = provider->fill(i, {}, mask, {});
+                const auto fill = provider->fill(i, {}, {}, mask, {});
                 if (fill.dead) { result.failures_[i] = runtime::PendingRowFailure::ConstraintDeadEnd; }
                 provider->uploaded(i, mask.size_bytes());
             }

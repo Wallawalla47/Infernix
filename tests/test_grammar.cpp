@@ -282,6 +282,51 @@ void check_draft_lookahead() {
     session->confirm();
     require(allows(mask(*session), 3), "generation failed after rejected draft lookahead");
 }
+
+// Drafts as a tree: every position has the mask behind its own path, as if that path were the only line.
+void check_draft_trees() {
+    const std::vector<std::string> vocabulary{"a", "b", "c", "ab", "bc", "(", ")", "", ""};
+    infernix::text::GrammarCompiler compiler(vocabulary, {7}, 1024 * 1024);
+    auto session = compile(compiler, "root ::= item{1,4}\nitem ::= \"a\" | \"b\" \"c\" | \"(\" item{1,3} \")\"", {}, {});
+    session->accept(5);
+    session->confirm();
+    const auto words   = session->mask_words();
+    const auto initial = mask(*session);
+    std::mt19937 random(11);
+    int branches = 0, refused = 0;
+    for (int round = 0; round < 400; ++round) {
+        const std::size_t count = 1 + random() % 24;
+        std::vector<std::int32_t> drafts(count);
+        std::vector<std::uint8_t> parents(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            drafts[i]  = static_cast<std::int32_t>(random() % 9);
+            parents[i] = static_cast<std::uint8_t>(random() % 3 == 0 ? random() % (i + 1) : i);
+            branches += parents[i] != i;
+        }
+        std::vector<std::uint32_t> together((count + 1) * words);
+        const auto filled = session->masks(drafts, together, {}, parents);
+        require(filled.written == (std::uint64_t{2} << count) - 1U, "a position of a tree was not written");
+        require(mask(*session) == initial, "a tree's lookahead changed the state");
+        for (std::size_t position = 0; position <= count; ++position) {
+            std::vector<std::int32_t> line;
+            for (std::size_t at = position; at != 0; at = parents[at - 1]) { line.insert(line.begin(), drafts[at - 1]); }
+            std::vector<std::uint32_t> alone((line.size() + 1) * words);
+            const auto dead = session->masks(line, alone);
+            require(std::equal(alone.end() - static_cast<std::ptrdiff_t>(words), alone.end(), together.begin() + static_cast<std::ptrdiff_t>(position * words)),
+                    "a position of a tree has another path's mask");
+            require((dead >> line.size() & 1U) == (filled.dead >> position & 1U), "a dead end of a tree");
+            refused += together[position * words] == 1;
+        }
+    }
+    require(branches > 100 && refused > 100, "the trees had no branches or no refused drafts");
+    bool threw = false;
+    try {
+        std::vector<std::uint32_t> two(3 * words);
+        (void)session->masks(std::array<std::int32_t, 2>{0, 0}, two, {}, std::array<std::uint8_t, 2>{0, 2});
+    } catch (const std::logic_error&) { threw = true; }
+    require(threw, "a draft whose parent stands behind it was taken");
+}
+
 // A deferred compile (the token masks built on a compiler worker while the request prefills) gives
 // the masks of a compile at submit, still raises every validation error at compile(), and fails a
 // session whose compile never ran (shutdown) as a dead end with its error, never a crash.
@@ -538,6 +583,7 @@ int main() {
         check_compiled_grammar_lifetime();
         check_mid_token_exclusion();
         check_draft_lookahead();
+        check_draft_trees();
         check_deferred_compile();
         check_deferred_enqueue_failure();
         std::vector<std::string> vocab;

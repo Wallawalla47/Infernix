@@ -439,9 +439,9 @@ std::optional<ConstraintObservation> OutputSession::constraint_observation() con
 }
 
 runtime::MaskFill OutputSession::grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
-                                               std::span<const std::uint32_t*> held) {
+                                               std::span<const std::uint32_t*> held, std::span<const std::uint8_t> parents) {
     if (!constrained()) { throw std::logic_error("mask requested for unconstrained output"); }
-    return impl_->grammar.masks(drafts, words, held);
+    return impl_->grammar.masks(drafts, words, held, parents);
 }
 
 bool OutputSession::constraint_pending() const noexcept { return impl_ != nullptr && impl_->grammar.pending(); }

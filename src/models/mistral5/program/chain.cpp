@@ -459,7 +459,7 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
             const int first = b * width * stride;
             const auto mask = std::span(masks_).subspan(first, (params[b] + 1) * stride);
             if (provider->constrained(b)) {
-                dead[b] = provider->fill(b, std::span(proposed).subspan(b * drafts, params[b]), mask, {}).dead;
+                dead[b] = provider->fill(b, std::span(proposed).subspan(b * drafts, params[b]), {}, mask, {}).dead;
                 provider->uploaded(b, mask.size_bytes());
                 sampling[b].mask = {words + first, stride};
             } else if (screened) {

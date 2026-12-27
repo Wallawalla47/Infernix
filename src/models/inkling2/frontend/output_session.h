@@ -139,7 +139,7 @@ public:
     // The legal tokens of the committed position and of each draft's after it (text::GrammarSession::masks, `held` as
     // there); waits for a compile still running beside the prefill.
     [[nodiscard]] runtime::MaskFill grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
-                                                  std::span<const std::uint32_t*> held);
+                                                  std::span<const std::uint32_t*> held, std::span<const std::uint8_t> parents = {});
     [[nodiscard]] bool constraint_pending() const noexcept;
     // Whether that compile is not about to end (GrammarSession::slow()).
     [[nodiscard]] bool constraint_slow() const noexcept;

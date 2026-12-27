@@ -793,6 +793,7 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, const Drawn& dr
     std::array<bool, kMaxLanes> recorded{}; // the row's step was constrained on the device
     bool drafts_read = drawn.trees; // a tree's drafts are the host's already
     std::array<TokenId, kMaxLaneColumns> line{};
+    std::array<std::uint8_t, kMaxLaneColumns> parents{};
     const auto drafts = [&](std::size_t r) { // a chain's drafts, for a row whose sampling depends on them: the host waits for the drafter's
         if (!drafts_read && drawn.drafts[r] != 0) {
             if (clock_ != nullptr) { clock_->begin_wait(); }
@@ -811,7 +812,7 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, const Drawn& dr
         const auto& s        = l.options.sampling;
         const auto ban       = provider != nullptr ? provider->reasoning_ban(r) : runtime::ReasoningBan{};
         const auto& steps    = l.options.constraint;
-        const bool grammar   = provider != nullptr && provider->constrained(r); // of a tree round: a tree of one line
+        const bool grammar   = provider != nullptr && provider->constrained(r);
         const bool penalized = s.presence_penalty != 0 || s.frequency_penalty != 0;
         const std::size_t base = drawn.first[r];
         const std::uint32_t last = drawn.drafts[r];
@@ -826,7 +827,9 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, const Drawn& dr
         const auto row_masks   = std::span(masks_).subspan(base * mask_words, (last + 1) * mask_words);
         bool masked            = grammar;
         if (grammar) {
-            dead[r] = provider->fill(r, drafts(r), row_masks, {}).dead;
+            // A tree's node has the mask behind its own path. The host fills them while the GPU verifies.
+            for (std::uint32_t c = 1; drawn.trees && c <= last; ++c) { parents[c - 1] = drafts_[r].tree.node(c).parent; }
+            dead[r] = provider->fill(r, drafts(r), std::span<const std::uint8_t>(parents).first(drawn.trees ? last : 0), row_masks, {}).dead;
             provider->uploaded(r, row_masks.size_bytes());
         }
         PromptReadout* const readout = on_device(r) ? nullptr : readout_of(r);

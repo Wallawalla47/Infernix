@@ -260,9 +260,11 @@ public:
     // a safe nonempty mask; a dead end fails a row only if verification reaches that position. `held` (empty, or one
     // entry a position): what the caller's slot of each position holds, a model's fixed mask (an address the output
     // names; null: anything else). A position whose mask is the one its slot holds is not written; on return `held`
-    // names what every slot holds once the written positions are uploaded.
-    [[nodiscard]] virtual MaskFill fill(std::size_t row, std::span<const TokenId> drafts, std::span<std::uint32_t> words,
-                                        std::span<const std::uint32_t*> held)    = 0;
+    // names what every slot holds once the written positions are uploaded. `parents` (empty: one line, each draft after the
+    // one before): draft i leads from position parents[i] <= i to position i + 1, a tree whose positions have the masks of
+    // their own paths.
+    [[nodiscard]] virtual MaskFill fill(std::size_t row, std::span<const TokenId> drafts, std::span<const std::uint8_t> parents,
+                                        std::span<std::uint32_t> words, std::span<const std::uint32_t*> held) = 0;
     virtual void uploaded(std::size_t row, std::size_t bytes) noexcept       = 0;
 };
 

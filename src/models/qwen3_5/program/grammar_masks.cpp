@@ -33,7 +33,7 @@ ops::SamplingMask ProgramImpl::fill_grammar_mask(runtime::TokenMaskProvider* pro
     // The slots keep a fixed mask (free text, the reasoning) across rounds: only the positions whose mask changed are
     // written and uploaded.
     const std::span<const std::uint32_t*> held(grammar_held.data() + row * (draft_window + 1), positions);
-    const runtime::MaskFill fill = provider->fill(row, drafts, host, held);
+    const runtime::MaskFill fill = provider->fill(row, drafts, {}, host, held);
     grammar_dead_positions[row]  = fill.dead;
     auto* device_words           = static_cast<std::uint32_t*>(grammar_masks_device.data) + offset;
     std::size_t uploaded         = 0;

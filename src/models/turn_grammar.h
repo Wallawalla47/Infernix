@@ -37,7 +37,7 @@ public:
     void uploaded(std::size_t bytes) const noexcept;
     [[nodiscard]] ConstraintObservation observation() const; // of a constrained turn
     [[nodiscard]] runtime::MaskFill masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
-                                          std::span<const std::uint32_t*> held) const;
+                                          std::span<const std::uint32_t*> held, std::span<const std::uint8_t> parents = {}) const;
     [[nodiscard]] bool pending() const noexcept;
     // Whether that compile is not about to end (GrammarSession::slow()).
     [[nodiscard]] bool slow() const noexcept;

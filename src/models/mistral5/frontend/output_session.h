@@ -95,7 +95,7 @@ public:
     void constraint_uploaded(std::size_t bytes) noexcept;
     [[nodiscard]] std::optional<ConstraintObservation> constraint_observation() const;
     [[nodiscard]] runtime::MaskFill grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
-                                                  std::span<const std::uint32_t*> held);
+                                                  std::span<const std::uint32_t*> held, std::span<const std::uint8_t> parents = {});
     [[nodiscard]] bool constraint_pending() const noexcept;
     // Whether that compile is not about to end (GrammarSession::slow()).
     [[nodiscard]] bool constraint_slow() const noexcept;

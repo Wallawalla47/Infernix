@@ -281,7 +281,7 @@ public:
 
             bool constrained(std::size_t row) const noexcept override { return row == 0; }
 
-            runtime::MaskFill fill(std::size_t, std::span<const TokenId> drafts, std::span<std::uint32_t> words,
+            runtime::MaskFill fill(std::size_t, std::span<const TokenId> drafts, std::span<const std::uint8_t>, std::span<std::uint32_t> words,
                                    std::span<const std::uint32_t*> held) override {
                 std::fill(words.begin(), words.end(), 0);
                 std::fill(held.begin(), held.end(), nullptr);

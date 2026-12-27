@@ -11,8 +11,6 @@
 //     independent ones: with a = rate, q = law, a q / (a q + (1 - a)(1 - q)); the other candidates share the rest.
 //   - A second copy that goes on differently counts where the first is wrong.
 //   - Where the drafter's block ends on a likely path, a copy may continue it (`extend`).
-//
-// A chain (`chain`) has one child a node, the likeliest: for a lane whose masks follow one line of text.
 
 #include "infernix/types/basic.h"
 
@@ -96,7 +94,6 @@ public:
         std::span<const TreeCopy> copies; // of the root, best first, at most kCopies - 1
         std::uint32_t nodes = kMost;      // the most columns
         std::uint32_t depth = kMost - 1;  // the longest path
-        bool chain          = false;
         double second       = 0.5;        // a second copy's rate where the first's token is not drawn
     };
 
@@ -129,7 +126,7 @@ public:
                                   child.copies, child.copy, parent.side || family.taken != 0};
             ++family.taken;
             ++count_;
-            if (!source.chain) { offer(next.parent); }
+            offer(next.parent);
             if (!asked && nodes_[at].depth == source.lattice.depth && nodes_[at].copies == 0 && nodes_[at].reach >= kExtended) {
                 asked = true;
                 TreeCopy more = extend(std::as_const(*this), at);

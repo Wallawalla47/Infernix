@@ -1,5 +1,5 @@
 // What a round verifies. The tree of a lane (program/draft_tree.h) against every path of its lattice, copies beside and past the
-// drafter's candidates, chains, penalties and limits, and what a lane learns from a round. The round (program/draft_policy.h): its call
+// drafter's candidates, penalties and limits, and what a lane learns from a round. The round (program/draft_policy.h): its call
 // and rows against every split of them, a lane's first proposals, the lanes left out and tried again, the ranked positions, and times
 // that follow the rounds.
 
@@ -198,17 +198,6 @@ void copied_trees() {
         tree->build({.anchor = 1, .lattice = steady_laws(3, 0.3).view()}, record, [&](const DraftTree&, std::uint32_t) { return ++asked, TreeCopy{}; });
         require(asked == 1, "an unlikely path looks for a copy");
     }
-}
-
-void chains() {
-    auto tree = std::make_unique<DraftTree>();
-    const LawRecord record;
-    const Laws laws = random_laws(8, 9, 3);
-    const DraftTree::Source source{.anchor = 1, .lattice = laws.view(), .chain = true};
-    tree->build(source, record);
-    check_shape(*tree, source);
-    for (std::uint32_t n = 1; n < tree->size(); ++n) { require(tree->node(n).parent == n - 1 && !tree->node(n).side, "a chain with a branch"); }
-    require(tree->size() > 2, "a chain without drafts");
 }
 
 void learning() {
@@ -450,7 +439,6 @@ int main() {
     try {
         best_trees();
         copied_trees();
-        chains();
         learning();
         calls();
         proposals();
