@@ -133,7 +133,9 @@ ProcessedImage process_image(const OwnedMedia& media, const VisionConfig& config
                                    " pixels take more than the " + std::to_string(max_cells) +
                                    " image tokens --vision-max-merged allows, and the request refuses downsizing");
         }
-        image = media::decode::resize_bicubic(image, cells.cols * f, cells.rows * f, checkpoint);
+        try {
+            image = media::decode::resize_bicubic(image, cells.cols * f, cells.rows * f, checkpoint);
+        } catch (const media::decode::Error& error) { refuse(error); } // a side past what it resizes
     }
     out.rows = cells.rows;
     out.cols = cells.cols;

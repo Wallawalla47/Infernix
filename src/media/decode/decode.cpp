@@ -35,6 +35,7 @@ extern "C" {
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -401,10 +402,29 @@ constexpr const char* kSelfContainedFormats =
     "asf,asf_o,av1,avi,dirac,dv,flic,flv,gxf,h261,h263,h264,hevc,ivf,live_flv,m4v,matroska,mov,mpeg,mpegts,mpegvideo,mxf,nut,obu,ogg,"
     "rm,vc1,vvc,webm,wtv,yuv4mpegpipe";
 
+// A picture stored as tiles and a grid that joins them, as phones write HEIC: the reader gives each tile as a stream of its
+// own and leaves the joining to the program, so any one stream is a corner of the picture (IC-D344). FFmpeg before 7 refuses
+// such files itself.
+void refuse_tiles([[maybe_unused]] const AVFormatContext& format) {
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
+    for (unsigned i = 0; i < format.nb_stream_groups; ++i) {
+        const AVStreamGroup* const group = format.stream_groups[i];
+        if (group != nullptr && group->type == AV_STREAM_GROUP_PARAMS_TILE_GRID && group->nb_streams > 1) {
+            throw_invalid_media("the picture is stored in tiles (HEIC from a phone, or AVIF), which is not supported: convert it to JPEG or PNG");
+        }
+    }
+#endif
+}
+
+// Cores one video is decoded on. A minute of 1080p H.264 at 6 Mbit/s took 5.0 s on one core and 1.9 s on four (2026-12-27), so
+// ten minutes of it ran past the 30 s that a request's preparation may take. The frames are the same.
+int video_threads() noexcept { return static_cast<int>(std::clamp(std::thread::hardware_concurrency() / 2U, 1U, 4U)); }
+
 class Decoder {
 public:
+    // `threads`: 1 for a still, whose one frame gains nothing.
     Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels,
-            const std::function<void()>* checkpoint = nullptr)
+            const std::function<void()>* checkpoint = nullptr, int threads = 1)
         : max_decoded_pixels_(max_decoded_pixels), checkpoint_(checkpoint) {
         try {
             format_ = avformat_alloc_context();
@@ -437,6 +457,7 @@ public:
             if (rc < 0) {
                 throw_invalid_media("failed to inspect media: " + av_error(rc));
             }
+            refuse_tiles(*format_);
             // The best video stream that has a decoder here: a preferred stream this build cannot decode must not
             // hide a decodable one (DR-284).
             const AVCodec* codec = nullptr;
@@ -444,6 +465,12 @@ public:
             if (stream_index_ == AVERROR_DECODER_NOT_FOUND) { throw_invalid_media("media codec is not supported"); }
             if (stream_index_ < 0 || codec == nullptr) { throw_invalid_media("media has no decodable video stream"); }
             stream_ = format_->streams[stream_index_];
+            // FFmpeg's own AV1 decoder drives a GPU's and decodes nothing by itself; libdav1d and libaom, which do, are
+            // found before it where the build has them.
+            if (codec->id == AV_CODEC_ID_AV1 && std::string_view(codec->name) == "av1") {
+                throw_invalid_media("AV1 is not supported by this build's FFmpeg, which has no software decoder for it: convert the "
+                                    "file (a video to H.264, HEVC or VP9, a picture to JPEG or PNG)");
+            }
             // The pixel budget before the decoder allocates a frame: the declared size here, and the decoder's own
             // limit for a frame larger than declared (a 16383 x 16383 WebP would otherwise be allocated first).
             if (const AVCodecParameters* parameters = stream_->codecpar;
@@ -459,6 +486,7 @@ public:
             }
             codec_->max_pixels = static_cast<std::int64_t>(std::min<std::uint64_t>(
                 max_decoded_pixels_, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+            codec_->thread_count = threads;
             if ((rc = avcodec_open2(codec_, codec, nullptr)) < 0) {
                 throw_invalid_media("failed to open media codec: " + av_error(rc));
             }
@@ -1036,7 +1064,7 @@ double fps_of(const AVStream* stream) {
 }
 
 int count_frames(std::span<const std::uint8_t> input, const Policy& policy) {
-    Decoder decoder(input, policy.max_decoded_pixels, &policy.checkpoint);
+    Decoder decoder(input, policy.max_decoded_pixels, &policy.checkpoint, video_threads());
     int count = 0;
     decoder.frames([&](int index, const AVFrame*) {
         if (policy.checkpoint) { policy.checkpoint(); }
@@ -1171,7 +1199,7 @@ bool replans(const VideoPlan& plan, const VideoScan& scan) {
 // minimum is kept (a container longer than its video, as with a longer audio track).
 template <typename Retain>
 VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, VideoPlan& plan, Retain& retain) {
-    Decoder decoder(bytes, policy.max_decoded_pixels, &policy.checkpoint);
+    Decoder decoder(bytes, policy.max_decoded_pixels, &policy.checkpoint, video_threads());
     VideoScan scan;
     std::size_t wanted            = 0;
     std::uint64_t retained_pixels = 0;

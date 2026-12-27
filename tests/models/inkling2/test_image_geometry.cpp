@@ -84,9 +84,29 @@ void check_long_side_cap() {
     }
 }
 
+// IC-D365: a picture whose side is past what the resize takes is refused as a request's error, as every other picture is.
+void check_an_endless_picture_is_refused() {
+    ink::VisionConfig config;
+    config.patch_size = 20;
+    config.merge      = 2;
+    constexpr int kSide = 300000;
+    const std::string head = "P6\n" + std::to_string(kSide) + " 1\n255\n";
+    std::vector<std::uint8_t> bytes(head.begin(), head.end());
+    bytes.resize(bytes.size() + 3U * kSide, 128);
+    infernix::OwnedMedia media = image_of(std::move(bytes));
+    media.image_max_long_side  = 512;
+    try {
+        (void)ink::process_image(media, config, 32768);
+        throw std::runtime_error("a picture of 300,000 pixels in a row was resized");
+    } catch (const infernix::RequestError& error) {
+        require(error.kind() == infernix::RequestErrorKind::MediaBudgetExceeded, "an endless picture has another error");
+    }
+}
+
 int main() {
     try {
         check_long_side_cap();
+        check_an_endless_picture_is_refused();
         const auto& jpeg = jpeg_fixtures::cases[0];
         check_probe("jpeg", image_of(decode_base64(jpeg.encoded)), jpeg.width, jpeg.height);
 #ifdef INFERNIX_MEDIA_NATIVE_PNG

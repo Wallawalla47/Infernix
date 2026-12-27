@@ -2,6 +2,7 @@
 #include "media/decode/png_chunks.h"
 #include "media/decode/resize.h"
 #include "fixtures/media/jpeg.h"
+#include "fixtures/media/tiled_heic.h"
 #include "fixtures/media/video_extra.h"
 #include "fixtures/media/video_fix.h"
 #include "fixtures/media/video_png.h"
@@ -1863,6 +1864,47 @@ void test_media_rx1410() {
     }
 }
 
+// IC-D344: a photo stored as HEIC tiles is no picture of one tile. It is refused with the way out, or read whole.
+void test_tiled_heic() {
+    namespace md     = infernix::media::decode;
+    const auto bytes = decode_base64(tiled_heic_fixtures::tiled_heic);
+    for (const bool pixels : {false, true}) {
+        int width = 0, height = 0;
+        std::string refusal;
+        try {
+            if (pixels) {
+                const md::Image image = md::decode_image(bytes, {});
+                width = image.width, height = image.height;
+            } else {
+                const md::ImageInfo info = md::inspect_image(bytes, {});
+                width = info.width, height = info.height;
+            }
+        } catch (const md::Error& error) {
+            if (error.kind() != md::ErrorKind::InvalidInput) { throw; }
+            refusal = error.what();
+        }
+        if (refusal.empty() && (width != 128 || height != 128)) {
+            throw std::runtime_error("one tile was taken for the picture: " + std::to_string(width) + " x " + std::to_string(height));
+        }
+        if (!refusal.empty()) { std::cout << "tiled HEIC: " << refusal << '\n'; }
+    }
+}
+
+// IC-D364: an AV1 clip is read, or refused by its codec's name.
+void test_av1() {
+    namespace md     = infernix::media::decode;
+    const auto bytes = decode_base64(tiled_heic_fixtures::av1_clip);
+    try {
+        const md::VideoInfo info = md::inspect_video(bytes, {}, 2.0, 1, 2);
+        if (info.width != 64 || info.height != 64) { throw std::runtime_error("the AV1 clip has another size"); }
+    } catch (const md::Error& error) {
+        if (std::string(error.what()).find("AV1") == std::string::npos) {
+            throw std::runtime_error(std::string("an AV1 clip was refused without a word of why: ") + error.what());
+        }
+        std::cout << "AV1: " << error.what() << '\n';
+    }
+}
+
 int main() {
     try {
         test_issue_20_unaligned_jpeg();
@@ -1873,6 +1915,8 @@ int main() {
         test_ffmpeg_odd_width();
         test_jpeg_errors();
         test_library_log_routing();
+        test_tiled_heic();
+        test_av1();
         // Independent defects: each runs and reports on its own.
         int failures = 0;
         const auto attempt = [&](const char* name, void (*test)()) {
