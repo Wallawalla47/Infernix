@@ -763,8 +763,11 @@ std::optional<std::size_t> effective_gpu_position(const std::vector<GpuReading>&
 
 Json to_json(const SystemFacts& f) {
     Json gpus = Json::array();
-    for (const auto& [index, gpu] : f.gpus) {
-        gpus.push_back({{"index", index}, {"name", gpu.first}, {"vram_total", gpu.second}});
+    for (const GpuFacts& gpu : f.gpus) {
+        gpus.push_back({{"index", gpu.index},
+                        {"name", gpu.name},
+                        {"vram_total", gpu.vram_total},
+                        {"runs_models", gpu.compute_capability == 0 ? Json(nullptr) : Json(gpu.compute_capability == 120)}});
     }
     return {{"hostname", f.hostname},
             {"os", f.os},
@@ -872,14 +875,14 @@ void Telemetry::open_nvml() {
             found.back().compute_capability = major * 10 + minor;
         }
     }
-    std::vector<std::pair<std::uint32_t, std::pair<std::string, std::uint64_t>>> gpus;
+    std::vector<GpuFacts> gpus;
     // From here on every reading lists the inference GPU first.
     std::vector<NvmlDevice> devices;
     std::vector<std::uint32_t> indices;
     for (const std::size_t i : gpu_listing_order(found)) {
         devices.push_back(nvml.devices[i]);
         indices.push_back(nvml.indices[i]);
-        gpus.push_back({found[i].index, {found[i].name, found[i].vram_total}});
+        gpus.push_back({.index = found[i].index, .name = found[i].name, .vram_total = found[i].vram_total, .compute_capability = found[i].compute_capability});
     }
     nvml.devices = std::move(devices);
     nvml.indices = std::move(indices);

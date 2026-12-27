@@ -26,8 +26,9 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api } from "@/lib/api";
 import type { Catalog, CatalogEntry, ModelFamily } from "@/lib/api-types";
 import { FAMILY_LABELS, FAMILY_ORDER, NGRAM_FORMAT_LABELS, formatBytes } from "@/lib/format";
+import { useLive } from "@/lib/events";
 import { useLibrary } from "@/lib/hooks";
-import { inLibrary } from "@/lib/library";
+import { fitOnPc, inLibrary } from "@/lib/library";
 import { cn, parseRepo } from "@/lib/utils";
 import { AdaptersTab } from "@/pages/discover/AdaptersTab";
 import { DownloadDialog, repoName, sameRepo } from "@/pages/discover/DownloadDialog";
@@ -41,13 +42,23 @@ function isOfficial(entry: CatalogEntry): boolean {
   return entry.tags.some((tag) => tag.toLowerCase() === OFFICIAL_TAG) || entry.repo.toLowerCase().startsWith("neroued/");
 }
 
+function needsLabel(needs: NonNullable<CatalogEntry["needs"]>, fit: ReturnType<typeof fitOnPc>): string {
+  if (fit === "runs") return "Runs on this PC";
+  if (fit === "gpu") return "Needs an RTX 50-series card";
+  if (fit === "vram") return `Needs a ${needs.vram_gb} GB card`;
+  if (fit === "ram") return `Needs ${needs.ram_gb} GB of RAM`;
+  return `${needs.vram_gb} GB card, ${needs.ram_gb} GB of RAM`;
+}
+
 function EntryCard({
   entry,
   present,
+  fit,
   onDownload,
 }: {
   entry: CatalogEntry;
   present: boolean;
+  fit: ReturnType<typeof fitOnPc>;
   onDownload: (entry: CatalogEntry) => void;
 }) {
   const official = isOfficial(entry);
@@ -72,6 +83,14 @@ function EntryCard({
             <Badge variant="muted">Infernix conversion</Badge>
           )}
           {entry.kind !== "model" ? <Badge variant="secondary">{entry.kind === "drafter" ? "Drafter" : "N-gram volume"}</Badge> : null}
+          {entry.needs ? (
+            <Badge
+              variant={fit === "runs" ? "accent" : fit === null ? "muted" : "warning"}
+              title={`Starts with room for 32,768 tokens on a card with ${entry.needs.vram_gb} GB, in a PC with ${entry.needs.ram_gb} GB of RAM`}
+            >
+              {needsLabel(entry.needs, fit)}
+            </Badge>
+          ) : null}
           {present ? (
             <Badge variant="accent">
               <LibraryIcon />
@@ -153,6 +172,7 @@ type Tab = "models" | "adapters";
 export function DiscoverPage() {
   const catalog = useQuery<Catalog>({ queryKey: ["catalog"], queryFn: api.catalog, staleTime: Infinity });
   const { data: library } = useLibrary();
+  const system = useLive((live) => live.launcher?.system ?? null);
   const [params, setParams] = useSearchParams();
   const tab: Tab = params.get("tab") === "adapters" ? "adapters" : "models";
   const [query, setQuery] = useState("");
@@ -305,6 +325,7 @@ export function DiscoverPage() {
                       key={entry.repo}
                       entry={entry}
                       present={inLibrary(entry, library)}
+                      fit={fitOnPc(entry.needs, system)}
                       onDownload={(item) => setDialog({ repo: item.repo, entry: item })}
                     />
                   ))}

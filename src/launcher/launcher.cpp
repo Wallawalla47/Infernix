@@ -319,6 +319,7 @@ Launcher::Launcher(LauncherOptions options)
             .token       = [this] { return store_.hf_token(); },
             .connections = [this] { return store_.settings().download_connections; },
             .verify      = [this] { return store_.settings().verify_downloads; },
+            .keep_awake  = [this] { return store_.settings().keep_awake; },
             .in_use =
                 [this](const std::filesystem::path& target) -> std::string {
                     // Files a running server has open cannot be replaced (as the Apply route checks at enqueue).
@@ -1080,6 +1081,10 @@ Args Launcher::completed_args(const std::string& config_id, Args args) const {
         std::filesystem::create_directories(cache->parent_path(), error); // infernix-serve refuses a file in no folder
         args.emplace_back("--prefix-cache-file");
         args.push_back(path_utf8(*cache));
+    }
+    // The server's own default is on. One from before the option knows none, and would refuse it.
+    if (!store_.settings().keep_awake && !has_flag(args, "--keep-awake") && serve_options().lists_value("--keep-awake", "off")) {
+        args.insert(args.end(), {"--keep-awake", "off"});
     }
     return args;
 }

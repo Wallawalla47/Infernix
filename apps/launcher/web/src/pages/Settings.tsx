@@ -487,6 +487,14 @@ export function SettingsPage() {
                 />
               </div>
             </FieldRow>
+            <FieldRow
+              label="Keep the PC awake"
+              help="Windows does not go to sleep while a model answers (and for ten minutes after, for an agent's next request) or a download runs; the screen may still turn off. A loaded model takes a change at its next load."
+            >
+              <div className="flex sm:justify-end">
+                <Switch checked={settings.keep_awake} onCheckedChange={(checked) => patch({ keep_awake: checked })} aria-label="Keep the PC awake" />
+              </div>
+            </FieldRow>
             <NumberSetting
               label="Drain timeout"
               help="How long running requests may finish before a switch cancels them."

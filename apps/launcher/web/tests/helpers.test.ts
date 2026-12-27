@@ -8,7 +8,7 @@ import type { CatalogEntry, Library } from "@/lib/api-types";
 import { envNamesCaseless, envRowProblem, idleMinutes, rebaseDraft, sameEnv } from "@/lib/configs";
 import { FAMILY_ORDER, formatSeconds } from "@/lib/format";
 import { routeOfHref } from "@/lib/leave-guard";
-import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor, inLibrary, preselectsDrafter } from "@/lib/library";
+import { adapterFolderName, fitOnPc, hasDrafterFor, hasNgramVolumeFor, inLibrary, preselectsDrafter } from "@/lib/library";
 import { cleanPath, parseRepo, pathCrumbs } from "@/lib/utils";
 import { controlFor, FORM_SECTIONS } from "@/pages/configure/options";
 
@@ -36,6 +36,20 @@ export function run(): string[] {
   };
   check(sets("mistral_large5") === "Mistral 5 weights: dense8,mixed8,exact", `Nano's weight sets: ${sets("mistral_large5")}`);
   check(sets("qwen4_moe_text") === "Dense layers: dense8", `Qwen4-35B-A3B's weight sets: ${sets("qwen4_moe_text")}`);
+
+  // IC-121: the sizes on the box against what the driver and Windows report (a 24 GB card 24,564 MiB, 96 GB of RAM 95.8 GiB).
+  const pc = (vramMib: number, ramGib: number, runs_models: boolean | null = true) => ({
+    ram_total: ramGib * 2 ** 30,
+    gpus: vramMib > 0 ? [{ vram_total: vramMib * 2 ** 20, runs_models }] : [],
+  });
+  const needs = { vram_gb: 24, ram_gb: 32 };
+  check(fitOnPc(needs, pc(24564, 31.8)) === "runs" && fitOnPc(needs, pc(32607, 95.8)) === "runs", "a card and RAM of the size asked for");
+  check(fitOnPc(needs, pc(16376, 95.8)) === "vram" && fitOnPc(needs, pc(24564, 15.8)) === "ram", "a card or RAM that is too small");
+  check(fitOnPc(needs, pc(24564, 95.8, false)) === "gpu" && fitOnPc(needs, pc(24564, 95.8, null)) === "runs", "a large card of another kind");
+  check(
+    fitOnPc(null, pc(24564, 95.8)) === null && fitOnPc(needs, null) === null && fitOnPc(needs, pc(0, 95.8)) === null,
+    "nothing is claimed without the entry's figures or the PC's",
+  );
 
   // U-3: rounded to whole seconds before minutes and hours are split, so 59.96 s is never "60.0 s" or "0m 60s".
   const seconds: [number, string][] = [

@@ -686,7 +686,10 @@ void Downloads::run() {
         interrupt_      = false;
         lock.unlock();
         notify();
-        run_job(*next);
+        {
+            const serve::KeepAwake::Hold awake = hooks_.keep_awake && hooks_.keep_awake() ? keep_awake_.hold() : serve::KeepAwake::Hold{};
+            run_job(*next);
+        }
         lock.lock();
         if (next->state == "cancelled") {
             for (const auto& file : next->files) {

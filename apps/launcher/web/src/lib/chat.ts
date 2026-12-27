@@ -1153,8 +1153,16 @@ export function editAndResend(qc: QueryClient, id: string, messageId: string, te
 
 type RequestContent = string | ({ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } })[];
 
-function requestMessages(systemPrompt: string, history: readonly ChatMessage[]): { role: string; content: RequestContent }[] {
-  const messages: { role: string; content: RequestContent }[] = [];
+interface RequestMessage {
+  role: string;
+  content: RequestContent;
+  reasoning_content?: string;
+}
+
+/** `keepsThinking`: the model that answers keeps earlier thinking in its prompt (--preserve-thinking). It gets the thinking back
+ * with each reply: without it the history is another text than the one the model wrote, and every turn reads the last reply again. */
+function requestMessages(systemPrompt: string, history: readonly ChatMessage[], keepsThinking: boolean): RequestMessage[] {
+  const messages: RequestMessage[] = [];
   if (systemPrompt.trim().length > 0) messages.push({ role: "system", content: systemPrompt });
   for (const message of history) {
     if (message.role === "user") {
@@ -1167,9 +1175,11 @@ function requestMessages(systemPrompt: string, history: readonly ChatMessage[]):
         messages.push({ role: "user", content: parts });
       }
     } else if (message.content.length > 0 && message.error === null) {
-      // Failed (an error, or a stream that ended early) and empty replies are left out; thinking is not sent back. A
-      // reply the user stopped has no error: what arrived is a reply like any other.
-      messages.push({ role: "assistant", content: message.content });
+      // Failed (an error, or a stream that ended early) and empty replies are left out. A reply the user stopped has no
+      // error: what arrived is a reply like any other.
+      const reply: RequestMessage = { role: "assistant", content: message.content };
+      if (keepsThinking && message.reasoning !== null) reply.reasoning_content = message.reasoning;
+      messages.push(reply);
     }
   }
   return messages;
@@ -1188,9 +1198,10 @@ function requestBody(
   history: readonly ChatMessage[],
   model: string | null,
   alwaysThinks: boolean,
+  keepsThinking: boolean,
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
-    messages: requestMessages(chat.system_prompt, history),
+    messages: requestMessages(chat.system_prompt, history, keepsThinking),
     stream: true,
     stream_options: { include_usage: true },
     return_progress: true,
@@ -1232,7 +1243,9 @@ function startReply(
   const instance = getLive().instance;
   const loaded = instance && (instance.state === "ready" || instance.state === "starting") ? instance.model_key : null;
   const answering = pinnedConfig(chat.model, instance) ?? loaded ?? qc.getQueryData<Settings>(["settings"])?.default_model ?? null;
-  const alwaysThinks = answering !== null && findConfig(library, answering)?.model.model_type === "mistral_large5";
+  const found = answering === null ? null : findConfig(library, answering);
+  const alwaysThinks = found?.model.model_type === "mistral_large5";
+  const keepsThinking = found?.config.args.includes("--preserve-thinking") ?? false;
   putEntry({
     ...entry,
     chat: { ...chat, messages: [...history, assistant] },
@@ -1241,7 +1254,7 @@ function startReply(
   rememberDefaults(chat);
   // A regeneration or an edit changes nothing stored until its reply ends (the old turns stay stored meanwhile).
   if (previous.length === 0 && superseded === null) void persist(qc, chat.id);
-  const body = requestBody(chat, history, requestModel(library, chat.model), alwaysThinks);
+  const body = requestBody(chat, history, requestModel(library, chat.model), alwaysThinks, keepsThinking);
   void streamReply(qc, chat.id, assistant.id, tracker, body);
 }
 

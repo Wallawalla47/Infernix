@@ -43,7 +43,7 @@ add_library(infernix_launcher STATIC
   ${INFERNIX_LAUNCHER_ASSETS})
 infernix_internal_includes(infernix_launcher)
 target_link_libraries(infernix_launcher
-  PUBLIC infernix::json infernix::httplib Threads::Threads
+  PUBLIC infernix::json infernix::httplib infernix_keep_awake Threads::Threads
   PRIVATE ${INFERNIX_CURL_TARGET})
 if(WIN32)
   target_compile_definitions(infernix_launcher PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)

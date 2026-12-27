@@ -73,6 +73,8 @@ export interface Settings {
   open_browser: boolean;
   /** Keep each model's prefix cache across loads (adds --prefix-cache-file in the data folder). */
   persist_prefix_cache: boolean;
+  /** Windows does not go to sleep while a request or a download runs (off: adds --keep-awake off to every load). */
+  keep_awake: boolean;
   /** Folder of the launcher's event log, request-content log and server logs; "" = the launcher's
    * own folder (`LauncherState.logs` has the resolved paths). Applies at once. */
   log_dir: string;
@@ -924,7 +926,8 @@ export interface SystemInfo {
   cores: number;
   threads: number;
   ram_total: number;
-  gpus: { index: number; name: string; vram_total: number }[];
+  /** The card infernix-serve computes on first. `runs_models`: whether it can (compute capability 12.0); null: the driver does not say. */
+  gpus: { index: number; name: string; vram_total: number; runs_models: boolean | null }[];
   driver_version: string | null;
   /** "hwinfo" | "coretemp" | "thermal-zone" | "hwmon" | null: where the CPU temperature comes
    * from (see SystemSample.cpu.temp_source). */
@@ -999,6 +1002,9 @@ export interface CatalogEntry {
   source_repo: string | null;
   tags: string[];
   approx_bytes: number;
+  /** The smallest graphics card and RAM, in GB as they are sold, on which the launcher's own configuration of it starts with room
+   * for 32,768 tokens (infernix-serve --plan on each); null: not known. */
+  needs: { vram_gb: number; ram_gb: number } | null;
   /** A drafter artifact for the model, in a repository of its own. `optional`: offered but not preselected (the
    * model drafts without it), and never used until a configuration names it. */
   drafter: { repo: string; name: string; note: string; optional: boolean } | null;

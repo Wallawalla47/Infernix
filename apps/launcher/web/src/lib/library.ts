@@ -68,6 +68,19 @@ export function preselectsDrafter(entry: CatalogEntry, library: Library | undefi
   return entry.drafter !== null && !entry.drafter.optional && !hasDrafterFor(entry, library);
 }
 
+/** Whether an entry runs on this PC, by its `needs`: "gpu" (no card of the kind it takes), "vram" or "ram" name what is missing; null: not known. A 24 GB card reports
+ * 23.99 GiB and 96 GB of RAM 95.8, so a little less than the size on the box is enough. */
+export function fitOnPc(
+  needs: CatalogEntry["needs"] | undefined,
+  system: { ram_total: number; gpus: readonly { vram_total: number; runs_models: boolean | null }[] } | null | undefined,
+): "runs" | "gpu" | "vram" | "ram" | null {
+  const vram = system?.gpus[0]?.vram_total ?? 0; // the first is the one the server takes
+  if (!needs || !system || vram === 0 || system.ram_total === 0) return null;
+  if (system.gpus[0].runs_models === false) return "gpu";
+  if (vram < needs.vram_gb * 0.97 * 2 ** 30) return "vram";
+  return system.ram_total < needs.ram_gb * 0.95 * 2 ** 30 ? "ram" : "runs";
+}
+
 /** The artifact key of a configuration id. */
 export function artifactKeyOf(configId: string): string {
   const at = configId.indexOf("@");

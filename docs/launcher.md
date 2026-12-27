@@ -498,7 +498,8 @@ once you choose it on the model's **Configure** page. A model repository's `draf
 QAD-Exact 27B's DSpine drafter) is listed as a drafter and left unselected. Choose the destination folder with
 the folder browser; by default each repository gets its own subfolder. Any other repository can be
 entered by its `owner/name`. **In library** marks what a model folder already holds, recognised by the artifact's id
-whatever the file is called.
+whatever the file is called. **Runs on this PC** compares the graphics card and the RAM with what the model needs to start with room
+for 32,768 tokens, two requests at a time and an INT8 KV cache; a model that needs more says what. Slower settings may start on less.
 
 **Discover → LoRA adapters** asks Hugging Face for the PEFT LoRA adapters of a base model
 (one for each family above) whose repository holds `adapter_config.json` and
@@ -763,7 +764,9 @@ stored chat as it was.
   model's thinking (`reasoning_content`) shows as a collapsible block. **Stop** ends the request;
   a reply can be regenerated, a message edited and sent again, and either deleted (**Undo** puts it back). A reply ends with the server's `[DONE]`: a
   connection that closes before it keeps what arrived, marked as cut short; a reply that failed (or was cut short)
-  stays visible but is not sent back to the model as history, while one you stopped is.
+  stays visible but is not sent back to the model as history, while one you stopped is. Where the configuration has
+  `--preserve-thinking` (the default), a reply goes back with its thinking, so the model finds its own text again and the
+  server does not have to read the last reply anew at every turn; a long chat then fills the context sooner.
 - Images (PNG, JPEG, WebP, GIF, up to 20 MB each) are attached, pasted or dropped onto the chat and
   sent as `image_url` parts. A configuration takes images only when its parameters include
   `--vision` (and the artifact has a vision tower); otherwise the chat says so before sending.
@@ -922,6 +925,7 @@ can be written.
 | Unknown model names | use the loaded model | or reject them |
 | Default model, load on start | none, off | the model for unknown names when none is loaded; load it (else the last one) at startup, waiting up to ten minutes for a model whose folder is not there yet (an external or network drive) |
 | Keep each model's prefix cache | off | adds `--prefix-cache-file` in the data folder for every model, except a configuration that names its own file or keeps no cache to save (`--no-prefix-reuse`, `--host-context-mib 0` or `--causal-scoring`) |
+| Keep the PC awake | on | Windows does not go to sleep on its timer while a model answers (or within ten minutes of its last answer) or a download runs; the screen may still turn off. Off adds `--keep-awake off` to every load |
 | Download connections, verify | 8, on | parallel connections per file; hash check |
 | Log folder | the launcher's folder | the event log, the request-content log and `serve-logs/`; a folder, or a path where one can be made (the logs apply at once; `serve-logs/` from the next load) |
 | Record request and response contents | off | `infernix-launcher-requests.jsonl` ([Event log](#event-log)) |
@@ -935,7 +939,8 @@ The UI is React, TypeScript, Vite, Tailwind CSS, Radix (shadcn/ui-style componen
 TanStack Query, in [`apps/launcher/web`](../apps/launcher/web). Its build is one gzip-compressed HTML
 file, [`apps/launcher/assets/index.html.gz`](../apps/launcher/assets), committed so that building
 Infernix needs no Node.js; CMake embeds it into `infernix-launcher` with the download catalog
-([`apps/launcher/catalog.json`](../apps/launcher/catalog.json)). After changing the UI:
+([`apps/launcher/catalog.json`](../apps/launcher/catalog.json); an entry's `needs` are the smallest card and RAM, in GB as they are
+sold, on which `infernix-serve --plan` starts it that way, a smaller card being a larger `--vram-headroom-mib`). After changing the UI:
 
 ```bash
 cd apps/launcher/web

@@ -195,6 +195,28 @@ export async function run(): Promise<string[]> {
     check(roles(completions.at(-1) ?? {}).includes("assistant:half an answer"), "a stopped reply is sent back as history");
   }
 
+  // IC-126: a model that keeps earlier thinking gets a reply's thinking back; another gets the reply alone.
+  {
+    const thought = `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "let me think" } }] })}\n\n`;
+    const model = (key: string, args: string[]) => ({ key, model_type: "qwen3_5", configs: [{ id: key, key, alias: key, args }] });
+    qc.setQueryData(["library"], { models: [model("keeps", ["--preserve-thinking"]), model("drops", [])] } as unknown as Library);
+    for (const key of ["keeps", "drops"]) {
+      qc.setQueryData(["settings"], { default_model: key });
+      const id = createDraft();
+      script = () => sse([thought, delta("Hello"), finish, done]);
+      await converse(id, "hi");
+      await converse(id, "again");
+      const request = (completions.at(-1) ?? {}) as { messages?: { role: string; content: string; reasoning_content?: string }[] };
+      const reply = request.messages?.find((message) => message.role === "assistant");
+      check(
+        reply?.content === "Hello" && reply.reasoning_content === (key === "keeps" ? "let me think" : undefined),
+        `the thinking sent back to a model that ${key} it (${JSON.stringify(reply)})`,
+      );
+    }
+    qc.removeQueries({ queryKey: ["library"] });
+    qc.removeQueries({ queryKey: ["settings"] });
+  }
+
   // RX-159: a rename changes only the title on the server: turns another tab saved meanwhile stay, and this page then
   // shows them. A save of an older copy is refused, not applied over them.
   {

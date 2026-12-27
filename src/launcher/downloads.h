@@ -8,6 +8,7 @@
 
 #include "launcher/hf_hub.h"
 #include "launcher/util.h"
+#include "serve/keep_awake.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -78,6 +79,8 @@ public:
         std::function<std::string()> token;
         std::function<int()> connections;
         std::function<bool()> verify;
+        // Whether the PC is kept awake while a job runs (absent: it is not). Asked as each job starts.
+        std::function<bool()> keep_awake;
         // Why an update's files cannot be replaced now ("<alias> is loaded from that folder..."), or empty: asked just
         // before the staged files are installed, since a model may have started during the transfer.
         std::function<std::string(const std::filesystem::path& target_dir)> in_use;
@@ -137,6 +140,7 @@ private:
     void notify();
 
     Hooks hooks_;
+    serve::KeepAwake keep_awake_{std::chrono::seconds(30)}; // between one job and the next
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<std::unique_ptr<DownloadJob>> jobs_;

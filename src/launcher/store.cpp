@@ -139,6 +139,7 @@ void apply_settings(Settings& s, const Json& j) {
     flag("verify_downloads", s.verify_downloads);
     flag("open_browser", s.open_browser);
     flag("persist_prefix_cache", s.persist_prefix_cache);
+    flag("keep_awake", s.keep_awake);
     if (j.contains("log_dir") && j["log_dir"].is_string()) { s.log_dir = trim(j["log_dir"].get<std::string>()); }
     flag("log_bodies", s.log_bodies);
     flag("watchdog", s.watchdog);
@@ -199,7 +200,7 @@ bool load_settings_changed(const Settings& before, const Settings& after) {
            before.scan_depth != after.scan_depth || before.child_port != after.child_port ||
            before.load_timeout_s != after.load_timeout_s || before.stop_timeout_s != after.stop_timeout_s ||
            before.load_ram_floor_mib != after.load_ram_floor_mib || before.persist_prefix_cache != after.persist_prefix_cache ||
-           before.watchdog != after.watchdog;
+           before.keep_awake != after.keep_awake || before.watchdog != after.watchdog;
 }
 
 Json settings_to_json(const Settings& s) {
@@ -248,6 +249,7 @@ Json settings_to_json(const Settings& s) {
          }()},
         {"open_browser", s.open_browser},
         {"persist_prefix_cache", s.persist_prefix_cache},
+        {"keep_awake", s.keep_awake},
         {"log_dir", s.log_dir},
         {"log_bodies", s.log_bodies},
         {"watchdog", s.watchdog},

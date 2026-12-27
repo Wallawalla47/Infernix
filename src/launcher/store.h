@@ -67,6 +67,7 @@ struct Settings {
     std::string hf_token;
     bool open_browser                = true;
     bool persist_prefix_cache        = false;
+    bool keep_awake                  = true; // the PC, while a model works or a download runs
     std::string log_dir;             // "" = the launcher's data folder
     bool log_bodies                  = false;
     bool watchdog                    = true;

@@ -112,6 +112,13 @@ struct DeviceSelection {
 [[nodiscard]] std::optional<std::size_t> effective_gpu_position(const std::vector<GpuReading>& listing,
                                                                 const DeviceSelection& selection);
 
+struct GpuFacts {
+    std::uint32_t index = 0; // NVML's
+    std::string name;
+    std::uint64_t vram_total = 0;
+    int compute_capability   = 0; // GpuReading's
+};
+
 struct SystemFacts {
     std::string hostname;
     std::string os;
@@ -119,8 +126,7 @@ struct SystemFacts {
     std::uint32_t cores   = 0;
     std::uint32_t threads = 0;
     std::uint64_t ram_total = 0;
-    // NVML index, name and VRAM of each GPU, in gpu_listing_order (the inference GPU first).
-    std::vector<std::pair<std::uint32_t, std::pair<std::string, std::uint64_t>>> gpus;
+    std::vector<GpuFacts> gpus; // in gpu_listing_order (the inference GPU first)
     // Whether the inference GPU drives a display (NVML); empty when NVML cannot tell.
     std::optional<bool> inference_gpu_display;
     std::optional<std::string> driver_version;

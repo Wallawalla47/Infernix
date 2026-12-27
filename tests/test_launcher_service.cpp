@@ -376,6 +376,27 @@ void test_kept_prefix_cache_needs_a_host_tier() {
     fs::remove_all(data, ignored);
 }
 
+// IC-96: the setting that lets the PC sleep reaches the server's command, where that server knows the option; the default leaves the
+// server its own (on). The stand-in lists the option under a name of its own (main).
+void test_keep_awake_setting() {
+    const fs::path data    = fresh_dir("infernix-launcher-service-keep-awake");
+    const fs::path knowing = g_self.parent_path() / (g_self.stem().string() + "-keep-awake" + g_self.extension().string());
+    std::error_code ignored;
+    fs::copy_file(g_self, knowing, fs::copy_options::overwrite_existing);
+    const auto named = [&](bool keep, const fs::path& server) {
+        const fs::path folder = data / (std::string(keep ? "on-" : "off-") + (server == knowing ? "new" : "old"));
+        Service service(folder, {{"keep_awake", keep}}, server);
+        const Answer preview = service.post(service.model() + "/preview", {{"args", Json::array({"--max-context", "8192"})}});
+        check(preview.status == 200, "a preview, got " + preview.body.dump());
+        return holds(preview.body["argv"], "--keep-awake") && holds(preview.body["argv"], "off");
+    };
+    check(named(false, knowing), "\"Keep the PC awake\" off does not reach the server");
+    check(!named(true, knowing), "\"Keep the PC awake\" on names an option");
+    check(!named(false, g_self), "a server from before the option is given it");
+    fs::remove(knowing, ignored);
+    fs::remove_all(data, ignored);
+}
+
 // The prefix cache file the launcher keeps for a model is in the preview, in "Will it fit?" and in an exported script as
 // it is in the load: without it infernix-serve refuses a configuration that also saves the cache while serving.
 void test_every_command_names_the_kept_prefix_cache() {
@@ -1573,6 +1594,10 @@ int main(int argc, char** argv) {
     // A launcher here asks its server for a plan, and before that for its --help and --option-table, which this one
     // does not give: its options are then not restricted.
     if (const std::vector<std::string> arguments(argv + 1, argv + argc); !arguments.empty()) {
+        if (arguments.front() == "--help" && fs::path(argv[0]).stem().string().ends_with("-keep-awake")) {
+            std::cout << "usage: infernix-serve MODEL [options]\n\nMemory:\n  --keep-awake on|off        on (default): the PC stays awake\n";
+            return 0;
+        }
         return std::find(arguments.begin(), arguments.end(), "--plan") != arguments.end() ? plan_stand_in(arguments) : 1;
     }
     g_self = fs::absolute(argv[0]);
@@ -1580,6 +1605,7 @@ int main(int argc, char** argv) {
     const std::vector<std::pair<const char*, void (*)()>> tests = {
         {"kept prefix cache", test_kept_prefix_cache_needs_a_host_tier},
         {"kept prefix cache everywhere", test_every_command_names_the_kept_prefix_cache},
+        {"keep awake", test_keep_awake_setting},
         {"equals forms", test_equals_forms_reach_the_server_as_two_arguments},
         {"changes", test_changes_keep_the_other_parameters},
         {"new configuration", test_new_configuration_from_the_defaults},

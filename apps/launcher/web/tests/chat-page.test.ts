@@ -107,7 +107,7 @@ export async function run(): Promise<string[]> {
   };
 
   const qc = new QueryClient();
-  const config = (id: string, alias: string) => ({ id, alias });
+  const config = (id: string, alias: string) => ({ id, alias, args: [] as string[] });
   const nano = { key: "nano", model_type: "mistral_large5", config: config("nano", "nano-model"), configs: [config("nano", "nano-model")] };
   const other = { key: "qwen", model_type: "qwen3_5_text", config: config("qwen", "qwen-model"), configs: [config("qwen", "qwen-model")] };
   const library = { models: [nano, other] } as unknown as Library;
