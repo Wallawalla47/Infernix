@@ -62,6 +62,8 @@ VARIABLES = {
     "INFERNIX_QWEN4_NGRAM": From(QWEN4, "ngram_volume"),
     "INFERNIX_QWEN4_DFLASH2": From(QWEN4, "draft_model"),
     "INFERNIX_QWEN4_DSPINE2": From(QWEN4, "dspine_drafter"),
+    "INFERNIX_QWEN4_BF16_ARTIFACT": From("q4m_exact"),
+    "INFERNIX_QWEN4_FP8_ARTIFACT": From("q4m_fp8"),
     "INFERNIX_QWEN4_LORA": From(QWEN4, "lora"),
     "INFERNIX_QWEN4_LOOP_ADAPTER": From(QWEN4, "loop_adapter"),
     "INFERNIX_TEST_QWEN4_TOKENIZER_DIR": From("qwen4_tokenizer"),
@@ -112,8 +114,8 @@ EXTRA_PATHS = (_each("INFERNIX_TEST_", "ABLATE NGRAM_VOLUME MISTRAL5_STRIPE")
 OUTPUTS = (_each("INFERNIX_TEST_", "CODEC_DUMP MISTRAL5_TRACE MISTRAL5_VISION_TRACE MUSE_VISION_DUMP SCHEMA_REPORT "
                                    "TOOL_REPORT")
            + _each("INFERNIX_INKLING2_", "DUMP HYBRID_OUT LOGITS_OUT PROMPT_LOGITS_OUT VISION_DUMP"))
-# Read by Python tests that are not real-model tests of CTest.
-NOT_REAL = _each("INFERNIX_TEST_", "MISTRAL5_CHECKPOINT MUSE_ASSISTANT_METADATA MUSE_NVFP4_METADATA")
+# Read by tests that are no real-model tests of CTest.
+NOT_REAL = _each("INFERNIX_TEST_", "LAN MISTRAL5_CHECKPOINT MUSE_ASSISTANT_METADATA MUSE_NVFP4_METADATA")
 
 # What a skipped arm looks like in a test's output. Counter lines ("taps created 3, skipped 2") match none of these.
 SKIPPED_ARM = tuple(re.compile(pattern) for pattern in (
