@@ -49,7 +49,7 @@ Nvfp4F16Columns allocate_nvfp4_f16_columns(Arena& arena, std::int32_t tokens, st
     return layout.peak_bytes(1);
 }
 
-// What blocks on different SMs tell each other: `parts`, scratch of nvfp4_f16_parts_bytes(), the sums of the wide tiles' slices, and `arrivals`,
+// What blocks on different SMs tell each other, of these tiles and of nvfp4_terms_tile.h's: `parts`, scratch of nvfp4_f16_parts_bytes(), the sums of the wide tiles' slices, and `arrivals`,
 // kNvfp4F16Arrivals words that are zero before the first launch and that nothing else writes: the slices that have left theirs by row block, then the chunks of
 // the gated product that are written.
 struct Nvfp4F16Join {

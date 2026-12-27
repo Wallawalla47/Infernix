@@ -74,6 +74,13 @@ struct TrunkProbe {
     void* rows = nullptr; // BF16 [H, layers, columns]
 };
 
+// The MLP of the calls that compute a reply, of the NVFP4 weights, on tiles made for few columns (nvfp4_reply_tile.cuh).
+enum class ReplyTiles : std::uint8_t {
+    None,
+    Bf16,  // reply-mlp-bf16: its inputs' BF16 values as they are, on FP16 tensor cores (rounded_mlp_nvfp4_f16); `mlp_terms` do not count
+    Terms, // with mlp_terms = 2: the bits of rounded_mlp_terms_nvfp4 but for the order of the down projection's sums (rounded_mlp_nvfp4_term_records)
+};
+
 struct TrunkCall {
     std::uint32_t batch = 1, width = 1;
     CallWords words;
@@ -90,10 +97,8 @@ struct TrunkCall {
     // (rounded_mlp_terms_nvfp4) instead of the release's one under its calibrated scale; 0: that one.
     std::uint32_t mlp_terms = 0;
     bool fine_terms         = false; // --a16-activations: `terms` are three, not two
-    // reply-mlp-bf16, of the NVFP4 weights and calls that compute a reply: the MLP takes its inputs' BF16 values as they are, on FP16 tensor cores
-    // (rounded_mlp_nvfp4_f16), and `mlp_terms` do not count.
-    bool bf16               = false;
-    std::uint32_t* arrivals = nullptr; // with bf16: Nvfp4F16Join::arrivals, the caller's own
+    ReplyTiles tiles        = ReplyTiles::None;
+    std::uint32_t* arrivals = nullptr; // with tiles: Nvfp4F16Join::arrivals, the caller's own
     // Called once the rows' text embeddings are enqueued, to overlay media rows on them (BF16 [H, rows]).
     const std::function<void(const Tensor&)>* embedded = nullptr;
     Tensor logits;                     // FP32 [V, n], the call's last n rows; no data: none
@@ -130,9 +135,9 @@ public:
               const LoraBinding* lora = nullptr, const AblateSidecarBinding* ablate = nullptr, TrunkRoute route = {}, const LoraBinding* always_lora = nullptr);
 
     // Workspace of calls of up to `rows` rows over all lanes; `split_rows`: the widest decode or verification call; `mlp_terms`:
-    // TrunkCall's, of any of them; `bf16`: some take TrunkCall::bf16.
+    // TrunkCall's, of any of them; `tiles`: TrunkCall's, of the calls that have any.
     [[nodiscard]] static std::size_t workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora, WeightPrecision weights,
-                                                     std::uint32_t mlp_terms, bool bf16);
+                                                     std::uint32_t mlp_terms, ReplyTiles tiles);
 
     // A lossless trunk's, of lanes of up to `context` positions; with an adapter of rank `lora` (0: none) and heads of up to
     // `bf16_rows` rows of BF16 logits (0: FP32 ones).
@@ -177,7 +182,7 @@ private:
         Tensor input_norm, post_attention_norm, mlp_norm, post_mlp_norm;
         Weight qkvg, output, gate_up, down;
         float output_scale = 0.F; // of the attention's output as terms
-        float mlp_unit = 0.F, down_unit = 0.F; // of the MLP's two inputs under TrunkCall::bf16
+        float mlp_unit = 0.F, down_unit = 0.F; // of the MLP's two inputs under ReplyTiles::Bf16
     };
 
     TextConfig config_;

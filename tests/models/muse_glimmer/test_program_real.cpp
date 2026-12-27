@@ -219,7 +219,9 @@ int main(int argc, char** argv) {
                 if (prompts != 1 || finer.draws[0].logits != same_as_prompts.draws[0].logits) { throw std::runtime_error("the prompt's own draw, and no other, has the prompts' activations"); }
                 if (repeated == steps.tokens - kMade) { throw std::runtime_error("the comparison does not see a prompt's activations"); }
             }
-            for (mlp_terms = eight_bit ? 0U : 2U; mlp_terms != 0;) { // more than the release's 4 bits: in every call, so nothing else changes a bit
+            // More than the release's 4 bits in every call. Nothing else changes a bit of three terms; two run on tiles of their own in replies, which sum in another
+            // order, so a reply that a prompt repeats need not keep its bits.
+            for (mlp_terms = eight_bit ? 0U : 2U; mlp_terms != 0;) {
                 reply_terms = mlp_terms;
                 const Request finer = generate(true, 640, 0), again = generate(true, 77, 25), after = generate(true, 640, 0, KvCacheStorage::BFloat16, false, &finer);
                 std::size_t same = 0, cached = 0;
@@ -227,7 +229,7 @@ int main(int argc, char** argv) {
                 for (std::size_t i = 0; i < after.draws.size(); ++i) { cached += after.draws[i].logits == finer.draws[kMade + i].logits ? 1U : 0U; }
                 std::cout << "the MLP in " << mlp_terms << " terms: " << same << " of " << steps.tokens << " draws alike after a pause and in other calls, " << cached << " of "
                           << steps.tokens - kMade << " after a cached reply\n";
-                if (same != steps.tokens || cached != steps.tokens - kMade) { throw std::runtime_error("the MLP's terms depend on the call"); }
+                if (same != steps.tokens || (mlp_terms == 3 && cached != steps.tokens - kMade)) { throw std::runtime_error("the MLP's terms depend on the call"); }
                 if (finer.draws[0].logits == whole.draws[0].logits || finer.draws[1].logits == whole.draws[1].logits) { throw std::runtime_error("the MLP's terms did not run"); }
                 mlp_terms = mlp_terms == 2 ? 3 : 0;
             }

@@ -202,12 +202,11 @@ The classes are two and three 4-bit terms a value; BF16 is the value itself, as 
 mostly the weights' own four bits, so the 16-bit class gains nothing that they show. The options cost speed mostly in prompts: on an RTX 5090 at its
 stock memory clock the first token takes 1.5 times as long with the 8-bit class and twice as long with the 16-bit class up to 32,768 tokens, 1.3
 and 1.6 times at 131,072. Replies without a drafter
-are as fast by default as on the release's 4 bits, and 0.7 to 1.2 % faster with BF16 in the MLP. With the drafter the same rounds then take 0.4 to 0.6 % less time a token than by
-default with one to four requests and 2 % more with eight. A reply with BF16 in the MLP draws about 50 W more, 512 against 460 W with one request, and is no closer to the BF16
-weights that the figures show, so the default stays on the 8-bit class.
+are as fast by default as on the release's 4 bits. BF16 in the MLP is as fast there, and with the drafter the same rounds give 2 to 4 % fewer tokens a second than by default. A reply
+with BF16 in the MLP draws about 50 W more, 512 against 460 W with one request, and is no closer to the BF16 weights that the figures show, so the default stays on the 8-bit class.
 
-A request's output does not depend on other requests, drafting or how its prompt was cut with any of them. Under `--a8-activations` prompts and replies have
-the same bits in the MLP, and under `--a16-activations` with `--no-fast-path reply-mlp-bf16`. A saved prefix cache is not read under another setting. `--reproducible` keeps the release's 4 bits everywhere and takes `--a16-activations`, not
+A request's output does not depend on other requests, drafting or how its prompt was cut with any of them. Under `--a16-activations`
+with `--no-fast-path reply-mlp-bf16` prompts and replies also have the same bits in the MLP; under `--a8-activations` they have the same precision, but a reply's sums run in another order. A saved prefix cache is not read under another setting. `--reproducible` keeps the release's 4 bits everywhere and takes `--a16-activations`, not
 `--a8-activations`; `--lossless` takes neither ([measurements](maintainer/muse-glimmer-1.5-bring-up.md#56-more-than-4-bits-in-the-mlp)).
 
 ## 8-bit weights

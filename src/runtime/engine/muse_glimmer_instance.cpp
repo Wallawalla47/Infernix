@@ -58,8 +58,9 @@ std::uint32_t prompt_terms(const EngineOptions& o, bool eight_bit) {
 std::uint32_t reply_terms(const EngineOptions& o, bool eight_bit) { // with reply-mlp-bf16 the attention projections' alone
     return runs(FastPath::ReplyMlpBf16, o, eight_bit) || runs(FastPath::ReplyMlpA4Residual, o, eight_bit) ? 2U : prompt_terms(o, eight_bit);
 }
+// Whether a token has other bits in a prompt than in a reply. Two terms in replies are enough, also beside two in prompts: their tiles sum in another order.
 bool prompts_differ(const EngineOptions& o, bool eight_bit) {
-    return runs(FastPath::ReplyMlpBf16, o, eight_bit) || (o.a8_activations && eight_bit) || prompt_terms(o, eight_bit) != reply_terms(o, eight_bit) || runs(FastPath::PromptInt8Scores, o, eight_bit) || runs(FastPath::PromptPv8, o, eight_bit);
+    return (o.a8_activations && eight_bit) || reply_terms(o, eight_bit) == 2 || runs(FastPath::PromptInt8Scores, o, eight_bit) || runs(FastPath::PromptPv8, o, eight_bit);
 }
 bool applies(FastPath path, const EngineOptions& o, bool eight_bit) {
     if (path == FastPath::FreeCacheResume) { return o.purpose == EnginePurpose::Generation && o.context_cache.enabled && prompts_differ(o, eight_bit); }
@@ -563,8 +564,8 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     if (spec.pv8) { load.prefill_signature += "+pv8"; }
     if (spec.a8) { load.prefill_signature += "+a8"; }
     if (spec.mlp_terms != 0) { load.prefill_signature += spec.mlp_terms == 2 ? "+mlp-a4r2" : "+a4r3"; }
-    if (spec.reply_terms != spec.mlp_terms) { load.prefill_signature += "+replies-a4r2"; }
     if (spec.bf16_replies) { load.prefill_signature += "+replies-bf16"; }
+    if (spec.reply_tiles() == ReplyTiles::Terms) { load.prefill_signature += "+replies-a4r2-tiles"; }
     if (spec.replies && prompts_differ(options, eight_bit)) { load.prefill_signature += "+free-cache-resume"; }
     if (options.reference) { load.prefill_signature += "+reference"; }
     if (cache.enabled) {
