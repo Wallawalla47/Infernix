@@ -163,7 +163,11 @@ public:
             }
             if ((listed && !other) || !types.mixes_strings()) { return json_string(raw); }
         }
-        if (text::json_text_nesting(body) > text::kMaxJsonNesting) { malformed("ATEM parameter too deeply nested"); }
+        if (text::json_text_nesting(body) > text::kMaxJsonNesting) {
+            // Too deep for a JSON value that a client can read, and mostly none: intervals such as `[0, 1)` count too.
+            if (strict_) { malformed("ATEM parameter too deeply nested"); }
+            return json_string(raw);
+        }
         return !body.starts_with('"') && json_value(body) ? std::string(body) : json_string(raw);
     }
 

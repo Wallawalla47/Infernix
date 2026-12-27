@@ -1,5 +1,6 @@
 #include "models/tool_parameter_types.h"
 
+#include "text/json_input.h"
 #include "text/schema_reference.h"
 
 #include <nlohmann/json.hpp>
@@ -184,7 +185,7 @@ void ParameterTypes::widen(const ParameterTypes& other) {
 }
 
 ToolParameterTypes::ToolParameterTypes(std::string_view schema) {
-    const Json document = Json::parse(schema, nullptr, false);
+    const Json document = text::parse_ordered_json(schema, false);
     std::vector<const Json*> open;
     if (auto parameters = declared(document, document, open)) { types_ = std::move(*parameters); }
 }

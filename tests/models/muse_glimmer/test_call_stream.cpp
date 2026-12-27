@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <iostream>
 #include <random>
 #include <string>
@@ -41,11 +42,14 @@ int main() {
     tools.schemas["edit"] = schema;
 
     const std::string file = "int main() {\n\treturn \"a\\\\b\" != nullptr; // Caf\xC3\xA9 \xF0\x9F\x98\x80\n}\n</atem:para </atem:parameterx> <\r\n\x01";
+    std::string deep; // 300 open brackets, and no JSON: a text (IC-D358)
+    for (int line = 0; line < 300; ++line) { deep += "[0, 1)\n"; }
     const std::vector<std::vector<std::pair<std::string, std::string>>> calls = {
         {},
         {{"path", "src/a.cpp"}},
         {{"text", file}, {"count", "12"}, {"path", ""}},
         {{"count", " 7 "}, {"list", "[1, {\"x\": \"</b>\"}]"}, {"either", "12"}, {"maybe", "null"}, {"free", "{\"y\": 1.50}"}, {"mode", "a"}},
+        {{"free", deep}, {"undeclared", deep}, {"path", "b.cpp"}},
         {{"either", "12 apples"}, {"maybe", "nullable"}, {"free", "plain \"text\""}, {"undeclared", "007"}, {"a &amp; b", "&amp; stays"}},
     };
     std::mt19937 rng(7);
@@ -73,6 +77,21 @@ int main() {
                   name + ": " + got + ", expected " + read.calls[0].arguments_json);
             if (g_failures > 8) { return 1; }
         }
+    }
+    check(mg::read_tool_call("edit", body({{"free", deep}}), tools).calls.at(0).arguments_json == nlohmann::json{{"free", deep}}.dump(),
+          "a value nested too deeply is its text");
+    // A tool's schema is read again when its call opens, on the Engine's thread: 100,000 members take well under a second (IC-D359;
+    // the parser before took six).
+    {
+        std::string wide = R"({"type":"object","properties":{)";
+        for (int member = 0; member < 100000; ++member) { wide += (member ? ",\"p" : "\"p") + std::to_string(member) + "\":{}"; }
+        mg::ToolDeclarations many;
+        many.schemas["edit"] = wide + "}}";
+        many.tools.push_back({.name = "edit", .parameters = many.schemas["edit"]});
+        const auto began = std::chrono::steady_clock::now();
+        const mg::CallStream opened("edit", many);
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+        check(seconds < 2.0, "a tool of 100,000 members took " + std::to_string(seconds) + " s to read");
     }
     // What a client has while the values are open: text at once, a number when it is whole.
     mg::CallStream stream("edit", tools);

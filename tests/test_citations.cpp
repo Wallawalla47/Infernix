@@ -21,6 +21,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -597,6 +598,68 @@ int test_pdf_cache_concurrent_render() {
                  "a page two requests rendered at once was cached twice (retained " +
                      std::to_string(cache.retained_bytes() - text_bytes) + " bytes for a " +
                      std::to_string(image_bytes) + "-byte image)");
+}
+
+// IC-D363: a long PDF whose pages were drawn in one size, then in another: from the second time on the new size comes from
+// the cache. And of a PDF whose images do not all fit, those that do are drawn once.
+int test_pdf_cache_keeps_the_size_in_use() {
+    if (!infernix::media::pdf::available()) { return 0; }
+    const std::vector<std::uint8_t> pdf = make_pdf(std::vector<std::string>(8, "A page."));
+    const auto pages = [](int side) {
+        std::vector<infernix::media::pdf::RenderRequest> out;
+        for (std::uint32_t number = 1; number <= 8; ++number) { out.push_back({.number = number, .size = {.width = side, .height = side}}); }
+        return out;
+    };
+    int drawn                              = 0; // pages, while a pass draws: its checkpoint comes before each
+    const std::function<void()> checkpoint = [&] { ++drawn; };
+    const auto draws = [&](infernix::serve::PdfCache& cache, int side) {
+        drawn = 0;
+        const auto images = cache.images(pdf, pages(side), checkpoint);
+        return images.size() == 8 && std::ranges::all_of(images, [](const auto& image) { return image != nullptr; }) ? drawn : -1;
+    };
+    int failures = 0;
+    // Eight images of 256 x 256 take 1.5 MiB, of 224 x 224 1.15: either size fits in 2 MiB, not both.
+    infernix::serve::PdfCache cache(2ULL << 20);
+    (void)cache.text(pdf);
+    const int first = draws(cache, 256), again = draws(cache, 256), other = draws(cache, 224), other_again = draws(cache, 224);
+    failures += check(first >= 8 && again == 0 && other >= 8 && other_again == 0,
+                      "pages drawn: " + std::to_string(first) + ", again " + std::to_string(again) + ", in another size " +
+                          std::to_string(other) + ", again " + std::to_string(other_again));
+    failures += check(cache.retained_bytes() <= (2ULL << 20), "the cache is over its size");
+    infernix::serve::PdfCache small(1ULL << 20);
+    (void)small.text(pdf);
+    const int whole = draws(small, 256), rest = draws(small, 256);
+    failures += check(whole >= 8 && rest > 0 && rest < whole && small.retained_bytes() <= (1ULL << 20),
+                      "of a PDF larger than the cache " + std::to_string(rest) + " of " + std::to_string(whole) + " pages were drawn again");
+    return failures;
+}
+
+// IC-D362: parallel tool results in another order than their calls. The history follows the calls; the citation's index
+// counts the results as the client sent them.
+int test_citation_index_of_reordered_results() {
+    const auto result = [](const char* id, const char* source) {
+        return RequestBody{{"type", "tool_result"},
+                           {"tool_use_id", id},
+                           {"content", RequestBody::array({{{"type", "search_result"},
+                                                            {"source", source},
+                                                            {"title", source},
+                                                            {"citations", {{"enabled", true}}},
+                                                            {"content", RequestBody::array({{{"type", "text"}, {"text", source}}})}}})}};
+    };
+    const auto call = [](const char* id) { return RequestBody{{"type", "tool_use"}, {"id", id}, {"name", "look"}, {"input", RequestBody::object()}}; };
+    const RequestBody messages = RequestBody::array({{{"role", "user"}, {"content", "Look twice."}},
+                                                     {{"role", "assistant"}, {"content", RequestBody::array({call("a"), call("b")})}},
+                                                     {{"role", "user"}, {"content", RequestBody::array({result("b", "second"), result("a", "first")})}}});
+    RequestBody body = messages_body(messages);
+    body["tools"]    = RequestBody::array({{{"name", "look"}, {"input_schema", {{"type", "object"}}}}});
+    DocumentResolution resolution;
+    (void)resolved(parse_anthropic_messages_request(body, {}).generation, &resolution);
+    int failures = 0;
+    std::map<std::string, std::size_t> index;
+    for (const auto& source : resolution.citations->sources()) { index[source.source] = source.index; }
+    failures += check(index == std::map<std::string, std::size_t>{{"first", 1}, {"second", 0}},
+                      "a search result's index does not count the results as the request holds them");
+    return failures;
 }
 
 // Page sizing under a token budget on the 32-pixel grid (RX-256).
@@ -1206,6 +1269,8 @@ int main() {
     failures += test_pdf();
     failures += test_pdf_pages_beside_media();
     failures += test_pdf_cache_concurrent_render();
+    failures += test_pdf_cache_keeps_the_size_in_use();
+    failures += test_citation_index_of_reordered_results();
     if (failures != 0) {
         std::cerr << failures << " citation check(s) failed\n";
         return 1;

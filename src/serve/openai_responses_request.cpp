@@ -1882,7 +1882,7 @@ OpenAIToolSearchExecution execute_openai_tool_search(const OpenAIResponsesCreate
     // Lowered from the serialized Item, so a client that replays it loads the same tokens.
     std::unordered_map<std::string, OpenAIResponsesFunctionIdentity> identities =
         request.tool_identities;
-    execution.turn = lower_openai_tool_search_output(RequestJson::parse(execution.tools.dump()),
+    execution.turn = lower_openai_tool_search_output(text::parse_ordered_json(execution.tools.dump()),
                                                      call.id, identities);
     return execution;
 }

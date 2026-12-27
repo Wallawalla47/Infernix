@@ -2041,7 +2041,7 @@ int test_image_resize_rejection_policy() {
         (void)frontend.count_tokens(std::move(oversized));
         failures += check(false, "oversized_image=error allowed a required Vision downsize");
     } catch (const infernix::RequestError& error) {
-        failures += check(error.kind() == infernix::RequestErrorKind::InvalidMedia,
+        failures += check(error.kind() == infernix::RequestErrorKind::MediaBudgetExceeded,
                           "oversized_image=error used the wrong request-error classification");
     }
 

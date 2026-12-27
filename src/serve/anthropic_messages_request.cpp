@@ -1092,6 +1092,25 @@ void validate_assistant_tool_ids(const ParsedMessage& message) {
     }
 }
 
+// The documents and the search results numbered as the request holds them, each kind from 0 (ContentPart::document_place):
+// normalize_tool_history may move them.
+void number_documents(std::vector<ParsedMessage>& messages) {
+    std::size_t documents = 0, searches = 0;
+    const auto number = [&](ContentPart& part) {
+        if (part.document == nullptr) { return; }
+        part.document_place = part.document->kind == DocumentSource::Kind::SearchResult ? searches++ : documents++;
+    };
+    for (ParsedMessage& message : messages) {
+        for (ParsedUserBlock& block : message.user_blocks) {
+            if (ContentPart* const part = std::get_if<ContentPart>(&block)) {
+                number(*part);
+            } else {
+                for (ContentPart& inner : std::get<ParsedToolResult>(block).content) { number(inner); }
+            }
+        }
+    }
+}
+
 void normalize_tool_history(std::vector<ParsedMessage>& messages) {
     std::vector<std::size_t> result_counts(messages.size(), 0);
     std::vector<bool> paired_result_turn(messages.size(), false);
@@ -1375,6 +1394,7 @@ void parse_messages(const Json& body, GenerationRequest& request, const Lowering
     }
 
     parsed = normalize_same_role_messages(std::move(parsed));
+    number_documents(parsed);
     normalize_tool_history(parsed);
     lower_messages(std::move(parsed), request);
 

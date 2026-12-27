@@ -397,14 +397,31 @@ std::vector<PdfPageImage> PdfCache::images(std::span<const std::uint8_t> bytes,
         });
         if (cached) { continue; }
         fresh.push_back(index);
-        kept += out[missing_positions[index]]->size();
+        kept += out[missing_positions[index]]->size(); // what all of them would take
     }
-    if (fresh.empty() || entry->cost + kept > capacity_bytes_ / 2U) { return out; }
-    // Room first, so no insertion below can fail part-way and leave pages cached that the cost never counted.
+    if (fresh.empty()) { return out; }
+    // One PDF may fill the cache. Where its pages were asked for in another size before (another picture joined the
+    // conversation), the images nobody asked for now go first: the next turn asks for these again.
+    if (entry->cost + kept > capacity_bytes_) {
+        std::size_t freed = 0;
+        std::erase_if(entry->images, [&](const auto& image) {
+            const bool asked = std::any_of(pages.begin(), pages.end(), [&](const auto& page) { return same_request(image.first, page); });
+            if (!asked) { freed += image.second->size(); }
+            return !asked;
+        });
+        entry->cost -= freed;
+        bytes_ -= freed;
+    }
+    // Room first, so no insertion below can fail part-way and leave pages cached that the cost never counted. Of a document
+    // that is larger than the cache the first pages stay, and only the others are drawn again.
     entry->images.reserve(entry->images.size() + fresh.size());
-    for (const std::size_t index : fresh) { entry->images.emplace_back(missing[index], out[missing_positions[index]]); }
-    entry->cost += kept;
-    bytes_ += kept;
+    for (const std::size_t index : fresh) {
+        const PdfPageImage& image = out[missing_positions[index]];
+        if (entry->cost + image->size() > capacity_bytes_) { break; }
+        entry->images.emplace_back(missing[index], image);
+        entry->cost += image->size();
+        bytes_ += image->size();
+    }
     trim();
     return out;
 }
@@ -560,7 +577,8 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
             }
             const DocumentSource& document = *part.document;
             const bool search_result       = document.kind == DocumentSource::Kind::SearchResult;
-            const std::size_t index        = search_result ? search_index++ : document_index++;
+            const std::size_t place        = search_result ? search_index++ : document_index++;
+            const std::size_t index        = part.document_place.value_or(place);
             const std::string title =
                 document.format == DocumentSource::Format::Pdf && document.title.empty() ? document.filename
                                                                                           : document.title;

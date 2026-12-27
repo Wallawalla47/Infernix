@@ -74,7 +74,8 @@ using PdfPageImage = std::shared_ptr<const std::vector<std::uint8_t>>;
 
 // Recently read PDFs by their bytes: each one's page text, and its page images by page and size, so an agent
 // conversation that sends the same PDF on every turn (and a Count Tokens before Messages) reads and renders it
-// once. Thread-safe; least recently used PDFs leave first, and one larger than half the capacity is not kept.
+// once. Thread-safe; least recently used PDFs leave first, and a file larger than half the capacity is not kept. One PDF's
+// page images may take the rest of it.
 class PdfCache {
 public:
     explicit PdfCache(std::size_t capacity_bytes) : capacity_bytes_(capacity_bytes) {}

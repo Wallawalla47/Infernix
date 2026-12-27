@@ -144,6 +144,9 @@ struct ContentPart {
     infernix::product::media_acquire::Source source;
     infernix::ImageResizePolicy image_resize_policy = infernix::ImageResizePolicy::Downsize;
     std::shared_ptr<const DocumentSource> document; // populated for Document
+    // The document's place among the request's documents, or among its search results, as the client sent them: the history
+    // may be reordered since (parallel tool results follow their calls). Unset: its place in the history.
+    std::optional<std::size_t> document_place;
     std::vector<CitationLocation> citations;        // an assistant text block's citations
     // A PDF page image resolve_documents rendered: the vision budget bounds it, so the request's media byte budget,
     // already charged with the PDF, does not count it again.
