@@ -34,6 +34,7 @@ measured with that page's client-side method rather than this page's, and its ow
 NInfer and Ignis, and the drafters. Qwen4-35B-A3B has no row either: its figures (CLI and
 `infernix_decode_quality_gen` decode rates, plain and drafted, one to eight requests) are in its guide's
 [Drafting](qwen4-35b-a3b.md#drafting) section; this page's serving battery has not been run on it. Against other engines:
+[Muse Glimmer 1.5](performance/engine-comparison.md#muse-glimmer-15-30b-infernix-vs-basalt-vllm-ninfer-all-and-sglang), [Mistral 5 Nano](performance/engine-comparison.md#mistral-5-nano-infernix-vs-basalt-and-ninfer-all) and
 [Qwen4-35B-A3B](performance/engine-comparison.md#qwen4-35b-a3b-infernix-vs-basalt-ninfer-sglang-and-vllm).
 
 Qwen3.8 and Qwen3.6-35B-A3B C=1 corpus points also supply their single-request phase tables.

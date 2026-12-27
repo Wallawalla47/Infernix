@@ -2,12 +2,13 @@
 
 [Performance index](../performance.md) · [Quality](../quality.md) · [README summary](../../README.md#benchmarks)
 
-Infernix against Strata, Basalt, llama.cpp, NInfer, Ignis, SGLang and vLLM on the same PC: the full tables, what each engine
+Infernix against Strata, Basalt, llama.cpp, NInfer, NInfer-all, Ignis, SGLang and vLLM on the same PC: the full tables, what each engine
 computes, the options that change Infernix's precision, and how the runs were made. The README shows excerpts.
 
 ## Summary
 
-The newest comparison, Qwen4-35B-A3B on 24 December 2026, has [its own section](#qwen4-35b-a3b-infernix-vs-basalt-ninfer-sglang-and-vllm).
+The newest comparisons, of 24-27 December 2026, have their own sections: [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b-infernix-vs-basalt-vllm-ninfer-all-and-sglang),
+[Mistral 5 Nano](#mistral-5-nano-infernix-vs-basalt-and-ninfer-all) and [Qwen4-35B-A3B](#qwen4-35b-a3b-infernix-vs-basalt-ninfer-sglang-and-vllm).
 This summary covers the earlier ones.
 
 One RTX 5090 on PCIe Gen5 x8, 2026-11-27/28 (Inkling 2 Mini 2026-11-29/30). Every engine ran its latest release, natively on Windows,
@@ -71,6 +72,9 @@ it:
 
 | Weights | Default | Options |
 |---|---|---|
+| Muse Glimmer 1.5 NVFP4 | The MLP **4-bit** in prompts, as Meta's release asks, and an **8-bit class** (two 4-bit terms) in replies (4-bit in `windows-2026.12.25`); attention projections the 8-bit class, the output head a 16-bit class (three terms) | `--a8-activations`: the MLP the 8-bit class in prompts too. `--a16-activations`: MLP and attention projections the 16-bit class, the MLP BF16 in replies ([figures](../muse-glimmer.md#more-precise-activations)) |
+| Muse Glimmer 1.5 INT8 | 16-bit | `--a8-activations`: the layers' matrices 8-bit in prompts |
+| Mistral 5 Nano | 16-bit, on large dense matrices converted to 8 bits while loading | `--expert-a4-activations`: experts 4-bit in prompts. `--a8-activations`: experts and the dense projections the checkpoint has scales for 8-bit, on the `mixed8` weights |
 | NVIDIA NVFP4 Flash-Next (Dense8 and the bit-exact conversion) | Routed experts **4-bit** (W4A4 with NVIDIA's calibrated scales), because NVIDIA's checkpoint specifies it; everything else 16-bit | `--a8-activations`: experts 8-bit. `--a16-activations`: experts 16-bit on the stored 4-bit weights |
 | NVIDIA FP4-Local Flash-Next (and Huihui's abliterated FP4-Local) | 16-bit, as NVIDIA serves it | `--expert-a4-activations`: experts 4-bit. `--a8-activations`: experts 8-bit |
 | NVIDIA NVFP4-QAD Flash-Next (Dense8 and the bit-exact conversion) | Routed and shared experts **4-bit** (W4A4 with NVIDIA's scales), as NVIDIA serves it; MXFP8 projections and everything else 16-bit | `--a16-activations`: experts 16-bit (perplexity 3.4138 against 3.4422, decode within 1 %). `--a8-activations`: experts 8-bit (3.4139 on the default route, with `expert-a4-residual`) |
@@ -99,9 +103,126 @@ Flash-Next's prompts up to twice as fast ([measured](#pcie-gen5-x8-against-x16))
 first token; bold: best in its row. Methods and every engine's settings are at the end of each
 section and [below](#how-the-benchmarks-were-run).
 
+## Muse Glimmer 1.5 30B: Infernix vs Basalt, vLLM, NInfer-all and SGLang
+
+25 December 2026, Infernix's 4-bit column 26 December, on the [test system](#test-system) with the memory clock at its stock 13,801 MHz. The README has the
+[summary](../../README.md#muse-glimmer-15-30b-infernix-vs-basalt-vllm-ninfer-all-and-sglang); this section adds the spread, the settings and the limits.
+
+**Workload.** The same agentic replay as [Qwen4-35B-A3B's](#qwen4-35b-a3b-infernix-vs-basalt-ninfer-sglang-and-vllm): seeds 42, 43 and 44, temperature 1.0, a
+160,000-token context, one server start a seed. Four requests at once, 50 GiB of RAM for server and prompt cache. No request failed. The model stays in VRAM in every engine.
+
+| Mean (lowest-highest of three seeds) | Infernix | Basalt | vLLM | NInfer-all | SGLang | Infernix INT8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Wall time, min | 4.7 (4.3-5.1) | 5.2 (4.9-5.5) | 5.8 (5.5-6.2) | 6.4 (6.0-7.2) | 7.1 (6.7-7.6) | 7.4 (7.0-8.0) |
+| Mean TTFT, s | 0.44 (0.43-0.44) | 0.92 (0.87-0.96) | 1.15 (1.13-1.18) | 1.09 (1.08-1.11) | 1.12 (1.10-1.13) | 0.96 (0.92-1.03) |
+| Median TTFT, s | 0.18 (0.17-0.19) | 0.44 (0.41-0.47) | 0.62 (0.55-0.66) | 0.52 (0.45-0.56) | 0.39 (0.38-0.41) | 0.37 (0.35-0.39) |
+| 90th-percentile TTFT, s | 0.56 (0.53-0.62) | 1.90 (1.65-2.25) | 2.47 (2.38-2.55) | 2.07 (1.92-2.23) | 1.09 (0.94-1.27) | 1.10 (0.86-1.23) |
+| Output tok/s, one request | 252 (235-269) | 265 (264-265) | 188 (188-189) | 166 (156-173) | 171 (168-176) | 179 (165-201) |
+| Output tok/s, batched | 293 (285-300) | 275 (272-278) | 241 (225-257) | 201 (188-208) | 181 (175-185) | 185 (178-191) |
+| Tokens per round, one request | 3.25 (3.02-3.49) | 4.04 (4.02-4.05) | n/a | 2.86 (2.75-2.97) | n/a | 3.72 (3.39-4.22) |
+| Prompt tok/s, no cache hit (matched) | 11,692 (11,647-11,757) | 9,946 (9,915-9,968) | 7,649 (7,634-7,660) | 7,486 (7,455-7,520) | 3,430 (3,417-3,437) | 5,231 (5,216-5,245) |
+| matched requests | 2 (2-2) | 2 (2-2) | 2 (2-2) | 2 (2-2) | 2 (2-2) | 2 (2-2) |
+| Prompt tokens from cache, % | 91.0 (90.9-91.1) | 89.8 (89.6-89.9) | 89.2 (89.1-89.3) | 90.7 (90.6-90.8) | 91.0 (90.9-91.1) | 90.5 (89.9-90.8) |
+| Main turns that re-read the whole prompt | 0 (0-0) | 0 (0-0) | 1 (1-1) | 0 (0-0) | 0 (0-0) | 0 (0-0) |
+| Output tokens written | 48,032 (40,669-55,365) | 51,617 (48,955-54,367) | 50,112 (44,595-53,353) | 50,804 (47,327-56,919) | 50,225 (47,317-54,092) | 75,837 (54,847-116,080) |
+
+"Matched requests" are the uncached prompts that qualify in every engine's run of a seed, two a run here, so the prompt speed rests on six prompts in all.
+
+Two rules differ from Qwen4-35B-A3B's table, and hold for every engine:
+
+- **Up to 64 cached tokens count as an uncached prompt.** SGLang finds the 41-44 tokens that open every request in its cache, and the older rule (none cached) then left no prompt to
+  compare. I set it after seeing that; it changes only the prompt speed.
+- **Replies that ran to the 64,000-token cap are left out of the output speeds**, but not out of the wall time. Among these columns there was one, in Infernix INT8's seed 43: a tool call
+  that never ended, in which the drafter copies the repeated text at high speed. It came from a defect in how `windows-2026.12.25` holds tool calls to their grammar
+  ([`4b72b80f2`](https://github.com/Wallawalla47/Infernix/commit/4b72b80f2) fixes it), so that column's wall time is too long by that reply.
+
+| Engine | Version | Weights | Settings beyond the context, 8-bit KV and the RAM budget |
+|---|---|---|---|
+| Infernix | [`d439c3690`](https://github.com/Wallawalla47/Infernix/commit/d439c3690), not in a release yet | Meta's NVFP4 as published | `--spec dflash2 --draft-tokens auto` |
+| Infernix INT8 | `windows-2026.12.25` | 8-bit, made from Meta's BF16 release | the same |
+| Basalt | 0.11.0 | its own pack of Meta's NVFP4, bit for bit | default drafter (DFlash 2); 64 conversations may stay in RAM (default 4) |
+| NInfer-all | 2026-12-25.5 | its own file of Meta's NVFP4 | its default drafter |
+| vLLM | 0.36.0rc1.dev870 (`fbad252b9`), WSL2 | Meta's NVFP4 | its RTX 5090 recipe's DFlash drafter (15 tokens), KV offloading to RAM |
+| SGLang | pull request 59635, WSL2 | Meta's NVFP4 | its RTX 5090 recipe with Meta's drafter (16 tokens), its prompt cache in RAM on |
+
+- **Three Infernix 4-bit runs, and the last counts.** The release (4-bit replies) took 4.80 minutes (4.24-5.42). I then changed the default to more precise replies and ran the three seeds again on
+  26 December: 4.73 minutes. In those runs long new prompts took about 1.6 s longer to their first token, because that morning's build made a request that was alone wait for
+  its tool grammar to compile. That was a new defect, in no release ([`56d830ab3`](https://github.com/Wallawalla47/Infernix/commit/56d830ab3) fixes it). I decided to fix it and repeat the runs before I had a fixed build, and the table holds the repeat. It wrote the same number of tokens in
+  each seed as the runs before it, so the two differ by the fix alone:
+
+  | | Release, 4-bit replies | New default, with the defect | New default (the table) |
+  |---|---:|---:|---:|
+  | Wall time, min | 4.80 | 4.73 | 4.68 |
+  | Mean TTFT, s | 0.46 | 0.46 | 0.44 |
+  | Output tok/s, one request / batched | 256 / 297 | 252 / 294 | 252 / 293 |
+  | Prompt tok/s, no cache hit | 11,499 | 8,920 | 11,692 |
+
+  The release's seed 42 also had a reply that never ended, left out of its output speeds in the same way.
+- **vLLM and SGLang:** neither vLLM 0.36.0 nor SGLang 1.0.1, the latest releases, loads Muse Glimmer 1.5; both know version 1.0 only. SGLang's recipe drafts up to a 65,000-token context with 16-bit KV;
+  here it drafts at 160,000 with 8-bit KV like the others, so its settings are partly mine.
+- **RAM.** Each prompt cache was sized so that it and the loaded server fill the budget. Two could not use all of it: vLLM's cache was held to the 43 GiB of shared memory WSL2 gives here, and SGLang
+  keeps a second pool for its drafter, which leaves 22.8 GiB for the model's own. Peaks in the runs, in GiB: Infernix 50.5, Infernix INT8 50.6, Basalt 12.1 (it keeps fewer copies of
+  each conversation), NInfer-all 50.8, vLLM 49.3, SGLang 49.3. Only vLLM re-read a conversation's whole prompt, once a seed.
+- **Not measured:** power and energy, other context lengths, more than four requests at once, and Basalt's 8-bit packs, which its users make from Meta's BF16 release.
+
+## Mistral 5 Nano: Infernix vs Basalt and NInfer-all
+
+26 December 2026, on the [test system](#test-system) with the memory clock at its stock 13,801 MHz. The README has the
+[summary](../../README.md#mistral-5-nano-infernix-vs-basalt-and-ninfer-all); this section adds the spread, the settings and the limits.
+
+**Workload.** The same agentic replay as [Qwen4-35B-A3B's](#qwen4-35b-a3b-infernix-vs-basalt-ninfer-sglang-and-vllm): seeds 42, 43 and 44, temperature 1.0, a
+160,000-token context, one server start a seed. Two requests at once, 71 GiB of RAM for server and prompt cache. No request failed.
+
+| Mean (lowest-highest of three seeds) | Infernix | Basalt | NInfer-all |
+|---|---:|---:|---:|
+| Wall time, min | 5.6 (5.5-5.7) | 7.2 (7.0-7.4) | 11.2 (10.0-12.2) |
+| Mean TTFT, s | 1.23 (1.21-1.28) | 3.02 (2.87-3.31) | 3.90 (3.55-4.30) |
+| Median TTFT, s | 0.83 (0.80-0.86) | 2.17 (1.95-2.31) | 1.74 (1.64-1.86) |
+| 90th-percentile TTFT, s | 2.41 (2.10-2.75) | 6.81 (6.14-7.70) | 10.10 (7.51-13.42) |
+| Output tok/s, one request | 369 (350-396) | 390 (370-404) | 134 (128-141) |
+| Output tok/s, batched | 328 (325-333) | 262 (260-265) | 137 (134-138) |
+| Tokens per round, one request | 2.34 (2.15-2.57) | 2.38 (2.26-2.44) | 2.23 (2.14-2.35) |
+| Prompt tok/s, no cache hit (matched) | 8,467 (8,412-8,575) | 8,792 (8,488-8,980) | 9,412 (9,371-9,437) |
+| matched requests | 2 (2-2) | 2 (2-2) | 2 (2-2) |
+| Prompt tokens from cache, % | 90.9 (90.8-91.0) | 90.1 (90.0-90.3) | 90.2 (90.2-90.3) |
+| Main turns that re-read the whole prompt | 0 (0-0) | 0 (0-0) | 0 (0-0) |
+| Output tokens written | 67,701 (61,496-73,534) | 71,911 (69,711-73,640) | 72,962 (58,226-80,971) |
+
+"Matched requests" are the uncached prompts that qualify in every engine's run of a seed, two a run here, so the prompt speed rests on six prompts in all. A
+prompt with up to 64 cached tokens counts as uncached for every engine (Qwen4-35B-A3B's table allows none).
+
+| Engine | Version | Weights | Settings beyond the context, 8-bit KV and the RAM budget |
+|---|---|---|---|
+| Infernix | [`80c5188cb`](https://github.com/Wallawalla47/Infernix/commit/80c5188cb), not in a release yet | Mistral's release: MXFP4 experts as published; the large dense layers read in 8 bits (Dense8, its default) | `--spec auto` (the MTP drafter) |
+| Basalt | 0.11.0 | its own pack: the release's MXFP4 experts bit for bit, the dense projections and the head in MXFP8 | default drafter (MTP); 64 conversations may stay in RAM (default 4) |
+| NInfer-all | 2026-12-25.5 | its own file: the release's MXFP4 experts, the dense matrices in MXFP8 | its default drafter (MTP); `--expert-residency host` |
+
+- **RAM.** 71 GiB is about the most at which Infernix keeps every expert in RAM on this PC: beside its prompt cache it leaves 4 GiB free for Windows. I set it after a short
+  trial at 78 GiB, before any run that counts: there Infernix read some experts from the SSD, and took 3.8 minutes against Basalt's 2.8 over a third of the
+  workload. At 71 GiB every engine held all its experts in RAM, and none re-read a conversation's whole prompt. Peaks in the runs, in GiB: Infernix 71.0, Basalt 61.8,
+  NInfer-all 71.3.
+- **Two sets of Infernix runs, and the second counts.** Behind long prompts `windows-2026.12.25` spent about 1.7 ms of every round on scoring the context's keys, and it computed
+  the whole output head for requests with tools. [`31c5c7425`](https://github.com/Wallawalla47/Infernix/commit/31c5c7425) and [`71eff9f6e`](https://github.com/Wallawalla47/Infernix/commit/71eff9f6e)
+  changed that, and I ran the three seeds again on 26 December, having decided before the run that it counts. Its 393 replies have the token counts, lengths and tool calls of the first runs:
+
+  | | Release | With the speed-up (the table) |
+  |---|---:|---:|
+  | Wall time, min | 6.42 (6.22-6.56) | 5.56 (5.46-5.68) |
+  | Mean TTFT, s | 1.33 | 1.23 |
+  | Output tok/s, one request / batched | 276 / 261 | 369 / 328 |
+  | Time per round, one request, ms | 8.7 | 6.3 |
+  | Prompt tok/s, no cache hit | 8,372 | 8,467 |
+
+  Basalt takes 6.1 ms a round and gets 2 % more tokens from it, hence its 6 % lead for one request.
+- **One Basalt run was repeated.** During its seed 42 another program searched the disk, so I ran it again and count the repeat, as decided before it ran. The repeat was
+  slower: with the first run Basalt's mean is 7.0 minutes, its first token 2.98 s and its reply speed 383 tok/s for one request.
+- **SGLang** has the model since 24 December (`bc1feb596`), but on one 32 GB card its experts must be paged from RAM, and none of the kernels that page them computes this
+  model's activation function on 4-bit experts. **vLLM** was not tested: without a way to keep experts in RAM and run them there, it would read them over PCIe at every step.
+- **Not measured:** power and energy, other context lengths, and more than two requests at once.
+
 ## Qwen4-35B-A3B: Infernix vs Basalt, NInfer, SGLang and vLLM
 
-24 December 2026, on the [test system](#test-system) with the memory clock at its stock 13,801 MHz (as logged in every Infernix run). The README has the
+24 December 2026, Infernix's two FP8 setups 27 December, on the [test system](#test-system) with the memory clock at its stock 13,801 MHz (as logged in every Infernix run). The README has the
 [summary](../../README.md#qwen4-35b-a3b-infernix-vs-basalt-ninfer-sglang-and-vllm); this section adds the spread, the settings and the limits.
 
 **Workload.** The agentic replay (`bench/agentic_ab`): coding-agent sessions with tool calls and helpers, replies sampled at temperature
@@ -129,24 +250,26 @@ first token and the speeds much less.
 
 8-bit weights, two requests at once, 70 GiB of RAM:
 
-| Mean (lowest-highest of three seeds) | Infernix FP8 | Basalt 8-bit | SGLang FP8 |
-|---|---:|---:|---:|
-| Wall time, min | 6.0 (5.5-7.0) | 5.2 (5.1-5.3) | 19.2 (16.1-22.0) |
-| Mean TTFT, s | 1.03 (0.96-1.11) | 1.66 (1.50-1.86) | 4.24 (4.05-4.58) |
-| Median TTFT, s | 0.47 (0.45-0.49) | 0.69 (0.64-0.77) | 1.72 (1.66-1.76) |
-| 90th-percentile TTFT, s | 2.38 (2.19-2.54) | 3.70 (3.42-3.99) | 9.49 (8.98-9.90) |
-| Output tok/s, one request | 277 (275-280) | 384 (380-389) | 106 (105-107) |
-| Output tok/s, batched | 316 (305-324) | 393 (384-404) | 91 (89-93) |
-| Tokens per round, one request | 2.14 (2.11-2.17) | 2.31 (2.27-2.34) | n/a |
-| Prompt tok/s, no cache hit (matched) | 16,179 (16,120-16,227) | 20,754 (20,715-20,776) | 2,341 (2,336-2,344) |
-| matched requests | 2 (2-2) | 2 (2-2) | 2 (2-2) |
-| Prompt tokens from cache, % | 90.7 (90.7-90.9) | 89.9 (89.9-90.0) | 88.6 (88.4-88.9) |
-| Main turns that re-read the whole prompt | 0 (0-0) | 0 (0-0) | 0 (0-0) |
-| Output tokens written | 82,473 (72,652-99,796) | 77,501 (70,890-83,504) | 85,895 (69,610-104,770) |
+| Mean (lowest-highest of three seeds) | Infernix FP8 | Infernix FP8, 8-bit dense layers | Basalt 8-bit | SGLang FP8 |
+|---|---:|---:|---:|---:|
+| Wall time, min | 5.6 (5.3-6.1) | 4.7 (4.3-5.1) | 5.2 (5.1-5.3) | 19.2 (16.1-22.0) |
+| Mean TTFT, s | 0.99 (0.96-1.00) | 0.79 (0.74-0.82) | 1.66 (1.50-1.86) | 4.24 (4.05-4.58) |
+| Median TTFT, s | 0.50 (0.48-0.52) | 0.38 (0.35-0.40) | 0.69 (0.64-0.77) | 1.72 (1.66-1.76) |
+| 90th-percentile TTFT, s | 2.53 (2.25-2.74) | 2.08 (1.43-2.58) | 3.70 (3.42-3.99) | 9.49 (8.98-9.90) |
+| Output tok/s, one request | 378 (377-380) | 506 (491-528) | 384 (380-389) | 106 (105-107) |
+| Output tok/s, batched | 406 (402-410) | 527 (515-536) | 393 (384-404) | 91 (89-93) |
+| Tokens per round, one request | 2.43 (2.42-2.44) | 2.51 (2.41-2.67) | 2.31 (2.27-2.34) | n/a |
+| Prompt tok/s, no cache hit (matched) | 16,535 (16,529-16,545) | 18,062 (18,044-18,078) | 20,754 (20,715-20,776) | 2,341 (2,336-2,344) |
+| matched requests | 2 (2-2) | 2 (2-2) | 2 (2-2) | 2 (2-2) |
+| Prompt tokens from cache, % | 90.9 (90.7-91.2) | 90.9 (90.6-91.2) | 89.9 (89.9-90.0) | 88.6 (88.4-88.9) |
+| Main turns that re-read the whole prompt | 0 (0-0) | 0 (0-0) | 0 (0-0) | 0 (0-0) |
+| Output tokens written | 94,883 (86,647-109,485) | 92,831 (83,251-104,907) | 77,501 (70,890-83,504) | 85,895 (69,610-104,770) |
 
 The dense layers differ. Qwen's FP8 release, which Infernix and SGLang run, keeps everything outside the experts and the n-gram table in BF16.
 Basalt's MXFP8 pack stores the attention, GDN and shared-expert projections as Q8_0 and the hyper-connections and output head as int8. Every
-decode round reads those layers whole, so 16-bit ones cost reply speed. How much of the gap between Infernix and Basalt that explains was not measured.
+decode round reads those layers whole, so 16-bit ones cost reply speed. `--weights dense8` makes Infernix convert them to 8 bits while it loads
+([what it converts](../qwen4-35b-a3b.md#dense8-at-load---weights-dense8)). A round of one request then takes 5.0 ms in place of 6.4; Basalt's takes 6.0. Infernix also gets
+5-9 % more tokens from a round. The option is off by default for the sake of [quality](../quality.md#qwen4-35b-a3b).
 
 "Matched requests" are the uncached prompts that qualify in every engine's run of a seed; the prompt speed is over those only, so it
 rests on few requests.
@@ -154,7 +277,8 @@ rests on few requests.
 | Engine | Version | Weights | Settings beyond the context, 8-bit KV and the RAM budget |
 |---|---|---|---|
 | Infernix Dense8, non-Dense8 | `1dc8c1175` | NVIDIA's NVFP4 | `--spec dflash2 --draft-tokens auto --lm-head-draft` |
-| Infernix FP8 | `1dc8c1175` | Qwen's FP8 (dense layers BF16) | the same; experts in RAM behind the VRAM expert cache |
+| Infernix FP8 | [`bb2f6a52e`](https://github.com/Wallawalla47/Infernix/commit/bb2f6a52e), not in a release yet | Qwen's FP8 (dense layers BF16) | `--spec auto --draft-tokens auto --lm-head-draft` (DFlash2, and copies of repeated text); experts in RAM behind the VRAM expert cache |
+| Infernix FP8, 8-bit dense layers | the same | the same file, dense layers converted to 8 bits while loading | the same and `--weights dense8` |
 | Basalt | 0.11.0 | its own NVFP4 and MXFP8 packs, rounded from Qwen's BF16 (MXFP8: dense layers 8-bit too) | default drafter (DFlash 2); 64 conversations may stay in RAM (default 4) |
 | NInfer | `06013e64` with my Windows port | its own NVFP4 | its RTX 5090 settings: DFlash2, 7 draft tokens |
 | SGLang | 1.0.1, WSL2 | NVIDIA's NVFP4 | its recipe's MTP drafter (3 steps); `--mem-fraction-static 0.99` and 16 Mamba state slots, which its drafter needs at this context |
@@ -167,13 +291,27 @@ rests on few requests.
   its log warns about kernels that load only then. Other settings may be faster; I did not search further.
 - **vLLM** 0.35.0, the latest release that day, does not know this checkpoint's architecture; the development build does. 0.36.0 came out on
   25 December and was not run.
-- **RAM.** Each prompt cache was sized so that it and the loaded server fill the budget, so some peaks pass it a little. Peaks in the runs, in GiB: Infernix Dense8 51.7, Infernix non-Dense8 51.2, Basalt 44.7, NInfer 50.3, SGLang 49.3, vLLM 50.4, Infernix FP8 70.4, Basalt 8-bit 64.4, SGLang FP8 69.7.
+- **RAM.** Each prompt cache was sized so that it and the loaded server fill the budget, so some peaks pass it a little. Peaks in the runs, in GiB: Infernix Dense8 51.7, Infernix non-Dense8 51.2, Basalt 44.7, NInfer 50.3, SGLang 49.3, vLLM 50.4, Infernix FP8 70.3, with 8-bit dense layers 70.6, Basalt 8-bit 64.4, SGLang FP8 69.7.
 - **Repeated runs.** Three runs were repeated, and the repeat counts in each case, as decided before it ran. Basalt 8-bit seed 42 (7.8 min, then
   5.1) and Infernix non-Dense8 seed 43 (5.5, then 4.4) had other programs reading files on the PC and took about 4 % longer a decode round than their
   other seeds; a first repeat of the Basalt one (5.9) was disturbed too and does not count. vLLM seed 42 (7.8, then 5.1) stalled for about 30 s on each of its first
   two long prompts, for a reason not found; the repeat did not.
-- **Runs kept although files were being read beside them:** Infernix FP8 (all three), Infernix non-Dense8 seed 44, Basalt 8-bit seeds 43 and 44, and the start of
-  SGLang seed 42. Their speeds match undisturbed runs of the same setup, except that Infernix FP8 has only a shortened trial to compare with.
+- **Two sets of Infernix FP8 runs, and the second counts.** [`182c7f732`](https://github.com/Wallawalla47/Infernix/commit/182c7f732) made its replies faster, and `--spec auto` now copies repeated text beside the
+  drafter. I decided before the second set that it replaces the first, whichever way it turned out:
+
+  | | 24 December, `1dc8c1175` | 27 December (the table) |
+  |---|---:|---:|
+  | Wall time, min | 6.00 (5.49-6.98) | 5.65 (5.30-6.07) |
+  | Mean / 90th-percentile TTFT, s | 1.03 / 2.38 | 0.99 / 2.53 |
+  | Output tok/s, one request / batched | 277 / 316 | 378 / 406 |
+  | Tokens per round, one request | 2.14 | 2.43 |
+  | Time per round, one request, ms | 7.7 | 6.4 |
+  | Prompt tok/s, no cache hit | 16,179 | 16,535 |
+  | Output tokens written | 82,473 | 94,883 |
+
+  The wall time fell less than the speeds suggest because the second set wrote 15 % more text. During the first set other programs were reading files on the PC.
+- **Runs kept although files were being read beside them:** Infernix non-Dense8 seed 44, Basalt 8-bit seeds 43 and 44, and the start of
+  SGLang seed 42. Their speeds match undisturbed runs of the same setup.
 - **Not measured:** power and energy of the replay, other context lengths, and the engines' behaviour with more than four requests.
 
 ## Qwen3.8-Flash-Next NVFP4: Infernix vs Strata and Basalt
