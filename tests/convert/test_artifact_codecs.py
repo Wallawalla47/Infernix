@@ -7,6 +7,7 @@ import struct
 import pytest
 import torch
 
+from tools.artifact.codecs.direct import encode_direct
 from tools.artifact.codecs.row_split import (
     decode_row_split_codes,
     dequantize_row_split,
@@ -80,6 +81,34 @@ def _codes_and_scales(rows=4, k=128):
     codes = torch.randint(-8, 8, (rows, geometry.groups_per_row, 64), dtype=torch.int8)
     scales = torch.full((rows, geometry.groups_per_row), 0.5, dtype=torch.float16)
     return codes, scales
+
+
+@pytest.mark.parametrize(("format", "dtype", "one", "negative_zero"), [
+    ("bf16", torch.bfloat16, "803f", "0080"),
+    ("fp32", torch.float32, "0000803f", "00000080"),
+    ("int32", torch.int32, "01000000", "00000000"),
+])
+def test_a_one_element_view_with_a_wide_stride_encodes(format, dtype, one, negative_zero):
+    # PyTorch calls it contiguous whatever its stride, and a view as bytes refused it.
+    words = torch.tensor([1, 2, 3], dtype=dtype)
+    view = words[::2][:1]
+    assert view.stride() == (2,)
+    for shaped in (view, view.reshape(()), view.reshape(1, 1, 1)):
+        assert encode_direct(shaped, format).hex() == one
+    offset = words[::2][1:]
+    assert encode_direct(offset, format) == encode_direct(torch.tensor([3], dtype=dtype), format)
+    zero = torch.tensor([-0.0, 1.0, 1.0]).to(dtype)[::2][:1]
+    assert encode_direct(zero, format).hex() == negative_zero
+    with pytest.raises(TypeError, match="encoding requires"):
+        encode_direct(view.to(torch.float64), format)
+
+
+def test_one_group_with_a_wide_stride_scale_encodes():
+    codes = torch.arange(128, dtype=torch.int8).reshape(1, 1, 128)  # one group a row, so one scale
+    scales = torch.tensor([0.5, 2.0], dtype=torch.float16).reshape(1, 2)[:, ::2]
+    assert scales.stride(-1) == 2
+    assert encode_row_split(codes, scales, "q8_g128_fp16", (1, 128)) == encode_row_split(
+        codes, torch.tensor([[0.5]], dtype=torch.float16), "q8_g128_fp16", (1, 128))
 
 
 def test_grouped_encoding_refuses_nonfinite_scales_but_keeps_signed_and_zero_ones():

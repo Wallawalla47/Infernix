@@ -665,7 +665,7 @@ MTP_EXPERT_FORMS = {"bf16": cast_direct, MTP_MXFP4: import_mxfp4_bank,
 def mtp_encoding(forms: dict[str, str]) -> dict:
     """Bump the recipe version when source reconstruction changes, and a method's
     version when its encoded rows change. The trial compares both to the payload digests."""
-    versions = {cast_direct: 1, grouped_absmax: 1, grouped_mse: 1, import_mxfp4_bank: 1, nvfp4_mse: 1}
+    versions = {cast_direct: 1, grouped_absmax: 1, grouped_mse: 1, import_mxfp4_bank: 1, nvfp4_mse: 2}
     methods = {"projections": MTP_PROJECTION_FORMS[forms["projections"]],
                "experts": MTP_EXPERT_FORMS[forms["experts"]]}
     return {"recipe_version": 1, **{part: {"method": method.__name__, "version": versions[method]}

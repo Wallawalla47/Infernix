@@ -82,8 +82,11 @@ def _encode(groups: torch.Tensor, scale_words: torch.Tensor, divisor: float) -> 
     rows, blocks, _ = groups.shape
     scale = _decode_e4m3fn(scale_words)
     live = scale > 0
-    step = torch.where(live, scale / divisor, torch.ones_like(scale))
-    normalized = torch.clamp(groups.abs() / step[..., None], max=E2M1_MAX)
+    stored_divisor = struct.pack("<f", divisor)
+    # |w| * divisor is exact in binary64, and its quotient by the scale lands on a midpoint only when the value is one.
+    # An FP32 step (scale / divisor) is rounded, so a value beside a midpoint could look like a tie.
+    scaled = groups.abs().double() * _binary32(divisor)
+    normalized = torch.clamp(scaled / torch.where(live, scale, 1.0).double()[..., None], max=E2M1_MAX)
     code = torch.where(live[..., None], round_e2m1(normalized), 0)
     negative = (groups < 0) & (code > 0)
     words = (code | (negative.to(torch.int32) << 3)).to(torch.uint8).reshape(rows, blocks * GROUP)
@@ -91,8 +94,30 @@ def _encode(groups: torch.Tensor, scale_words: torch.Tensor, divisor: float) -> 
     return Nvfp4Words(
         packed.cpu(),
         scale_words.reshape(rows, blocks).contiguous().cpu(),
-        struct.pack("<f", divisor),
+        stored_divisor,
     )
+
+
+def _binary32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _least_error_words(scaled: torch.Tensor) -> torch.Tensor:
+    """For each row of ``[groups, 16]`` magnitudes times the divisor (binary64, exact), the first E4M3FN word with the
+    least squared error. Each difference is exact too, so equal reconstructions give equal errors."""
+
+    magnitudes = torch.tensor(_E2M1_MAGNITUDES, dtype=torch.float64, device=scaled.device)
+    midpoints = torch.tensor(_MIDPOINTS, dtype=torch.float64, device=scaled.device)
+    best_error = torch.full(scaled.shape[:1], float("inf"), dtype=torch.float64, device=scaled.device)
+    best_words = torch.zeros(scaled.shape[:1], dtype=torch.uint8, device=scaled.device)
+    for word in _E4M3FN_POSITIVE_WORDS:
+        scale = float(_decode_e4m3fn(torch.tensor([word], dtype=torch.uint8)))
+        code = torch.bucketize(torch.clamp(scaled / scale, max=E2M1_MAX), midpoints)
+        error = (magnitudes[code] * scale - scaled).square().sum(dim=-1)
+        better = error < best_error
+        best_error = torch.where(better, error, best_error)
+        best_words = torch.where(better, word, best_words)
+    return best_words
 
 
 def quantize_nvfp4(values: torch.Tensor, divisor: float) -> Nvfp4Words:
@@ -113,29 +138,33 @@ def quantize_nvfp4_mse(values: torch.Tensor, divisor: float) -> Nvfp4Words:
 
     groups = _groups(values)
     magnitude = groups.abs()
-    # Each group's errors are compared in units of the power of two at its largest magnitude: an exact scaling (the
-    # sums keep their order and rounding), so the objective neither overflows for large weights nor underflows to
-    # zero for small ones, where every scale would otherwise tie.
-    amax = magnitude.amax(dim=-1)
-    unit = torch.ldexp(torch.ones_like(amax), torch.frexp(amax)[1]).where(amax > 0, torch.ones_like(amax))
+    # The errors are compared with both sides times the divisor, as (code * scale - |w| * divisor)^2: the same order,
+    # and no step or square leaves the FP32 range in the weights' last binade.
+    exact_divisor = _binary32(divisor)
+    scaled = magnitude * exact_divisor
     magnitudes = torch.tensor(_E2M1_MAGNITUDES, dtype=torch.float32, device=groups.device)
     midpoints = torch.tensor(_MIDPOINTS, dtype=torch.float32, device=groups.device)
-    best_error = None
-    best_words = None
+    best_error = torch.full(scaled.shape[:2], float("inf"), device=groups.device)
+    second_error = best_error.clone()
+    best_words = torch.zeros(scaled.shape[:2], dtype=torch.uint8, device=groups.device)
     for word in _E4M3FN_POSITIVE_WORDS:
-        step = float(_decode_e4m3fn(torch.tensor([word], dtype=torch.uint8))) / divisor
-        normalized = torch.clamp(magnitude / step, max=E2M1_MAX)
+        scale = float(_decode_e4m3fn(torch.tensor([word], dtype=torch.uint8)))
+        normalized = torch.clamp(scaled / scale, max=E2M1_MAX)
         # A value on a midpoint has the same error at either neighbouring code, so the search
         # rounds ties down; the stored codes round them to even (_encode).
         code = torch.bucketize(normalized, midpoints)
-        error = ((magnitudes[code] * step - magnitude) / unit.unsqueeze(-1)).square().sum(dim=-1)
-        if best_error is None:
-            best_error = error
-            best_words = torch.full(error.shape, word, dtype=torch.uint8, device=groups.device)
-        else:
-            better = error < best_error
-            best_error = torch.where(better, error, best_error)
-            best_words = torch.where(better, word, best_words)
-    zero = magnitude.amax(dim=-1) == 0
-    best_words = torch.where(zero, 0, best_words).to(torch.uint8)
+        error = (magnitudes[code] * scale - scaled).square().sum(dim=-1)
+        better = error < best_error
+        second_error = torch.minimum(second_error, torch.where(better, best_error, error))
+        best_error = torch.where(better, error, best_error)
+        best_words = torch.where(better, word, best_words)
+    nonzero = magnitude.amax(dim=-1) > 0
+    # FP32 rounds |w| * divisor, the differences and the sum, so a root error is off by a few 2^-24 of the group's
+    # norm and of itself. A group whose second-best word is that close is decided again in binary64.
+    noise = scaled.square().sum(dim=-1).sqrt() * 2.0**-24
+    close = nonzero & (second_error.sqrt() <= best_error.sqrt() * (1 + 2.0**-18) + 8 * noise)
+    if bool(close.any()):
+        exact = _least_error_words(magnitude[close].double() * exact_divisor)
+        best_words[close] = exact.to(best_words.dtype)
+    best_words = torch.where(nonzero, best_words, 0).to(torch.uint8)
     return _encode(groups, best_words, divisor)

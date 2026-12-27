@@ -11,6 +11,7 @@ from tools.artifact.reader import Artifact
 from tools.artifact.rename import rename
 from tools.artifact.schema import ArtifactError, ResourceSpec
 from tools.artifact.writer import ArtifactWriter
+from tools.flash_next.outputs import check_report_path
 
 PAYLOAD = bytes(range(251)) * 110
 
@@ -228,6 +229,81 @@ def test_report_changes_only_the_moved_output_files(tmp_path):
     assert report["output"] == new_parts[0]
     assert [f["path"] for f in report["files"]] == new_parts
     assert report["provenance"] == {"draft": str(tmp_path / "draft-model.ninfer"), "note": "model.ninfer"}
+
+
+@pytest.mark.parametrize("prefix", ["out/", "./out/", "out\\"])
+@pytest.mark.parametrize("numbered", [False, True])
+def test_relative_report_paths_follow_from_another_folder(tmp_path, monkeypatch, prefix, numbered):
+    # A conversion records paths from its own working directory; the rename runs from another.
+    folder = tmp_path / "out"
+    folder.mkdir()
+    _sharded(folder / "model.ninfer")
+    names = ["model.ninfer"] + [f"model.ninfer.part-{i:04d}" for i in (1, 2, 3)]
+    (folder / "model.ninfer.conversion.json").write_text(json.dumps({
+        "output": prefix + names[0],
+        "artifact_id": _identity(folder / "model.ninfer"),
+        "files": [{"path": prefix + name, "payload_bytes": 1} for name in names],
+        "provenance": {"note": prefix + names[0]},
+    }))
+    monkeypatch.chdir(folder)
+
+    result = rename("model.ninfer", "model.infernix", numbered=numbered)
+
+    new = list(result["renamed"].values())
+    report = json.loads(Path(result["report"]).read_text())
+    assert report["output"] == prefix + new[0]
+    assert [f["path"] for f in report["files"]] == [prefix + name for name in new]
+    assert report["provenance"] == {"note": prefix + names[0]}
+    # And again from the numbered or part names.
+    result = rename(result["entry"], "again.infernix")
+    report = json.loads(Path(result["report"]).read_text())
+    assert [f["path"] for f in report["files"]] == [prefix + name for name in result["renamed"].values()]
+
+
+def test_a_relative_report_path_without_the_whole_set_refuses_before_anything_moves(tmp_path):
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    _set_report(tmp_path, {"output": "out/model.ninfer", "files": ["out/model.ninfer"]})
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    with pytest.raises(ArtifactError, match="cannot tell.*nothing was renamed"):
+        rename(old, "model.infernix")
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(("old_name", "new_name"), [
+    ("model[1].ninfer", "model.infernix"),  # brackets are a glob pattern
+    ("base.ninfer", "base.ninfer.backup"),  # the new files begin with the old name
+])
+def test_only_the_sidecars_left_behind_are_listed(tmp_path, old_name, new_name):
+    old = tmp_path / old_name
+    _sharded(old)
+    sidecar = tmp_path / (old_name + ".ngram")
+    sidecar.write_bytes(b"volume")
+    (tmp_path / "model1.ninfer.unrelated").write_bytes(b"another model's")
+
+    result = rename(old, new_name)
+
+    assert result["not_renamed"] == [str(sidecar)]
+
+
+@pytest.mark.parametrize("extension", ["infernix", "ninfer"])
+def test_a_report_may_not_name_any_file_of_a_set(tmp_path, extension):
+    _sharded(tmp_path / "m.ninfer")
+    entry = Path(rename(tmp_path / "m.ninfer", f"test.{extension}", numbered=True)["entry"])
+    for path in sorted(tmp_path.glob(f"test-*.{extension}")):
+        with pytest.raises(SystemExit, match="would overwrite an input"):
+            check_report_path(path, [entry])
+    check_report_path(tmp_path / "report.json", [entry])
+    # A continuation of any name: the directory table says which files belong.
+    _sharded(tmp_path / "n.ninfer")
+    other = tmp_path / "n.ninfer"
+    other.write_bytes(other.read_bytes().replace(b"n.ninfer.part-0001", b"n.ninfer.blob-0001"))
+    (tmp_path / "n.ninfer.part-0001").rename(tmp_path / "n.ninfer.blob-0001")
+    with pytest.raises(SystemExit, match="would overwrite an input"):
+        check_report_path(tmp_path / "n.ninfer.blob-0001", [other])
+    check_report_path(tmp_path / f"neighbour.{extension}.json", [other])
 
 
 def test_rejects_a_path_as_the_new_name(tmp_path):
