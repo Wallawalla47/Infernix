@@ -45,9 +45,9 @@ std::vector<std::uint32_t> tree_call_rows(const ProgramSpec& spec) {
     const std::uint32_t most = std::min(CallWords::kLaneWords, std::min(spec.lanes * spec.lane_columns, kMaxVerifyColumns) / kRowColumns);
     for (std::uint32_t n = 2; n <= most; n *= 2) {
         rows.push_back(n);
-        // With BF16 activations a call of 48 columns takes 13 % less than one of 64, and one of 96 22 % less than one of 128. With 4-bit terms rounds hardly ever
-        // took either.
-        if (spec.bf16_replies && n >= 8 && n + n / 2 <= most) { rows.push_back(n + n / 2); }
+        // On the tiles of replies a call of 48 columns takes 5 % less than one of 64 with two terms and 12 % with BF16 activations, one of 96 13 and 24 % less than
+        // one of 128: the same texts, drafted, are 0.8 to 2.4 % faster with these widths (27 December 2026). On the other tiles rounds hardly ever took either.
+        if (spec.reply_tiles() != ReplyTiles::None && n >= 8 && n + n / 2 <= most) { rows.push_back(n + n / 2); }
     }
     return rows;
 }
@@ -83,7 +83,7 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     plan.state     = plan_target_state(layout, spec.lanes, spec.context + spec.overhang(), spec.pages, spec.kv, rows.empty() ? 0 : columns);
     plan.workspace = layout.add(spec.lossless ? TextTrunk::lossless_workspace_bytes(std::max(spec.chunk, columns), spec.context, spec.lora,
                                                                                     spec.bf16_logits ? std::max(columns, spec.score_rows) : 0, spec.weights)
-                                              : TextTrunk::workspace_bytes(spec.chunk, columns, spec.lora != 0, spec.weights, spec.most_terms(), spec.bf16_replies),
+                                              : TextTrunk::workspace_bytes(spec.chunk, columns, spec.lora != 0, spec.weights, spec.most_terms(), spec.reply_tiles()),
                                 256, "Muse trunk workspace");
     plan.sample    = layout.add(ops::sampling_workspace_capacity_bytes(kVocab, 1, sampled), 256, "Muse sampling workspace");
     plan.sample_top = layout.add(ops::sample_top_k_workspace_bytes(kVocab, sampled), 256, "Muse top-k workspace");
@@ -97,7 +97,7 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
                                         "Muse snapshot on its way to the Host");
     }
     if (!rows.empty()) { plan.moves = layout.add(sizeof(kernels::RowMoves) * kMaxLanes * (kMaxLaneColumns / kernels::kMoveRows), 256, "Muse row moves"); }
-    if (spec.bf16_replies) { plan.arrivals = layout.add_tensor(DType::I32, {static_cast<int>(ops::detail::kNvfp4F16Arrivals)}, 256, "Muse row blocks' arrivals"); }
+    if (spec.reply_tiles() != ReplyTiles::None) { plan.arrivals = layout.add_tensor(DType::I32, {static_cast<int>(ops::detail::kNvfp4F16Arrivals)}, 256, "Muse row blocks' arrivals"); }
     plan.call_words       = layout.add_tensor(DType::I32, {static_cast<int>(CallWords::node_words(columns))}, 256, "Muse decode call words");
     plan.prompt_words     = layout.add_tensor(DType::I32, {static_cast<int>(CallWords::words(spec.chunk))}, 256, "Muse prompt call words");
     plan.sample_positions = layout.add_tensor(DType::I32, {sampled}, 256, "Muse sampling positions");
@@ -159,7 +159,7 @@ Program::Program(const TextTrunk& trunk, const ProgramLayout& plan, DeviceContex
     }
     const auto zero = [&](DeviceSpan span) { CUDA_CHECK(cudaMemsetAsync(span.data, 0, span.bytes, device_.stream)); };
     if (plan.spec.gated) { zero(plan_.cut_lanes.region.bind(backing_)); } // the stock model, as a score's
-    if (plan.spec.bf16_replies) { zero(plan_.arrivals.region.bind(backing_)); }
+    if (plan.spec.reply_tiles() != ReplyTiles::None) { zero(plan_.arrivals.region.bind(backing_)); }
     // Page 0 and slot 0 everywhere until a lane maps its own; finite rings.
     for (const TensorRegion* region : {&plan_.state.tables, &plan_.call_words, &plan_.counts}) {
         zero(region->region.bind(backing_));

@@ -63,6 +63,7 @@ void launch_terms(const Weight& w, const Nvfp4ColumnTerms& x, Tensor& y, cudaStr
     }
     if (y.ne[1] <= 16) return launch_nvfp4_column_terms_tile<K, 16, 64, 256, 1, 4, 3, 2>(w, x, y, stream);
     if (y.ne[1] <= 32) return launch_nvfp4_column_terms_tile<K, 32, 64, 256, 2, 4, 3, 2>(w, x, y, stream);
+    if (y.ne[1] <= 48) return launch_nvfp4_column_terms_tile<K, 48, 64, 256, 3, 4, 3, 1>(w, x, y, stream); // of 48, 13.4 against 14.5 us (RTX 5090, 2026-12-27)
     if (y.ne[1] <= 64) return launch_nvfp4_column_terms_tile<K, 64, 64, 256, 4, 2, 3, 1>(w, x, y, stream);
     launch_nvfp4_column_terms_tile<K, 64, 128, 256, 4, 2, 2, 1>(w, x, y, stream);
 }

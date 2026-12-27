@@ -119,15 +119,24 @@ std::size_t product_bytes(std::uint32_t rows, std::uint32_t terms) {
     return ops::detail::nvfp4_column_terms_bytes(static_cast<int>(rows), I, static_cast<int>(terms));
 }
 
-// Under TrunkCall::bf16 the gated product is computed and read a launch's columns at a time.
-std::size_t bf16_product_bytes(std::uint32_t rows) {
-    return ops::detail::nvfp4_f16_columns_bytes(std::min(static_cast<int>(rows), ops::detail::kNvfp4F16Tokens), I);
+// On the tiles of replies the gated product is computed and read a launch's columns at a time.
+static_assert(ops::detail::kNvfp4F16Tokens == ops::detail::kNvfp4TermTileTokens);
+std::size_t tile_product_bytes(std::uint32_t rows, ReplyTiles tiles) {
+    const int columns = std::min(static_cast<int>(rows), ops::detail::kNvfp4F16Tokens);
+    return tiles == ReplyTiles::Bf16 ? ops::detail::nvfp4_f16_columns_bytes(columns, I) : ops::detail::nvfp4_term_records_bytes(columns, I);
 }
 
 residual_rms::NextPlanes f16_planes(const ops::detail::Nvfp4F16Columns& to) {
     residual_rms::NextPlanes out;
     out.form = residual_rms::NextPlanes::Form::F16;
     out.f16  = to;
+    return out;
+}
+
+residual_rms::NextPlanes record_planes(const ops::detail::Nvfp4TermRecords& to) {
+    residual_rms::NextPlanes out;
+    out.form    = residual_rms::NextPlanes::Form::Records;
+    out.records = to;
     return out;
 }
 
@@ -158,7 +167,7 @@ std::size_t eight_bit_linear_bytes(int rows) {
     return ops::q8_g128_planes_bytes(H, rows, ops::Q8G128Input::Bits16) + ops::q8_g128_head_workspace_bytes(rows) + kAlignment;
 }
 
-Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora, bool eight_bit, std::uint32_t mlp_terms, bool bf16) {
+Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora, bool eight_bit, std::uint32_t mlp_terms, ReplyTiles tiles) {
     if (rows == 0 || rows > static_cast<std::uint32_t>(residual_rms::kMaxRows)) {
         throw std::invalid_argument("Muse Glimmer: a call of an unsupported width");
     }
@@ -184,7 +193,8 @@ Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora, bool 
     }
     s.context   = columns(Q);
     // The gated product of an 8-bit text, encoded, or in terms, lies over the attention's rows from the packed columns on.
-    const std::size_t product = std::max(eight_bit ? product_bytes(rows) : mlp_terms != 0 ? product_bytes(rows, mlp_terms) : 0, bf16 ? bf16_product_bytes(rows) : 0);
+    const std::size_t product = std::max(eight_bit ? product_bytes(rows) : mlp_terms != 0 ? product_bytes(rows, mlp_terms) : 0,
+                                         tiles != ReplyTiles::None ? tile_product_bytes(rows, tiles) : 0);
     if (product != 0) { cursor = std::max(cursor, (s.pack + product + kAlignment - 1) / kAlignment * kAlignment); }
     s.rope      = columns(kTargetHeadDim);
     s.activated = lora ? columns(I) : cursor;
@@ -192,10 +202,11 @@ Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora, bool 
     if (mlp_terms != 0) { // and the attention projections' inputs of as many terms, which are no wider
         linear = std::max(linear, ops::detail::nvfp4_column_terms_bytes(static_cast<int>(rows), H, static_cast<int>(mlp_terms)));
     }
-    if (bf16) { // the MLP's input; an adapted MLP's product, which a launch of its own writes
-        linear = std::max({linear, ops::detail::nvfp4_f16_columns_bytes(static_cast<int>(rows), H), lora ? bf16_product_bytes(rows) : 0});
+    if (tiles != ReplyTiles::None) { // the MLP's input; an adapted MLP's product, which a launch of its own writes
+        linear = std::max({linear, tiles == ReplyTiles::Bf16 ? ops::detail::nvfp4_f16_columns_bytes(static_cast<int>(rows), H) : ops::detail::nvfp4_term_records_bytes(static_cast<int>(rows), H),
+                           lora ? tile_product_bytes(rows, tiles) : 0});
     }
-    s.join = take(bf16 ? ops::detail::nvfp4_f16_parts_bytes(static_cast<int>(rows)) : 0);
+    s.join = take(tiles != ReplyTiles::None ? ops::detail::nvfp4_f16_parts_bytes(static_cast<int>(rows)) : 0);
     if (lora) { // an adapted embedding's term, or an adapted head's and its winners
         linear = std::max(linear, token_lora_workspace_bytes(ops::kLoraMaxRank, static_cast<int>(rows)) + kernels::softcap_winners_workspace_bytes(V, static_cast<int>(rows)));
     }
@@ -252,13 +263,13 @@ TextTrunk::TextTrunk(const TextBindings& binding, const artifact::MaterializedAr
     ablate_ = prepare_ablate(ablate, kTargetLayers, kTargetHiddenSize);
 }
 
-std::size_t TextTrunk::workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora, WeightPrecision weights, std::uint32_t mlp_terms, bool bf16) {
+std::size_t TextTrunk::workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora, WeightPrecision weights, std::uint32_t mlp_terms, ReplyTiles tiles) {
     const bool eight_bit = weights == WeightPrecision::Q8G128;
     // A prompt's last call may be as narrow as a verification: it splits its attention too.
     const std::uint32_t narrow = std::max(split_rows, 16U);
     const std::size_t tail     = target_attention_scratch_bytes(kTargetTailRows);
-    return std::max({layout(rows, tail, lora, eight_bit, mlp_terms, bf16).bytes,
-                     layout(narrow, target_attention_scratch_bytes(narrow), lora, eight_bit, mlp_terms, bf16).bytes});
+    return std::max({layout(rows, tail, lora, eight_bit, mlp_terms, tiles).bytes,
+                     layout(narrow, target_attention_scratch_bytes(narrow), lora, eight_bit, mlp_terms, tiles).bytes});
 }
 
 void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, DeviceSpan backing, DeviceSpan workspace,
@@ -267,7 +278,8 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     const std::uint32_t row_count = call.batch * call.width;
     const bool wide               = call.width > kRingSpareRows; // its local rows do not fit the ring's spare unit
     if (call.batch == 0 || call.batch > CallWords::kLaneWords || call.width == 0 || row_count > call.words.capacity ||
-        (wide && (call.batch != 1 || call.replayed)) || (eight_bit_ ? call.terms || call.head_terms || call.mlp_terms != 0 || call.bf16 : call.a8) || (call.bf16 && !call.arrivals) ||
+        (wide && (call.batch != 1 || call.replayed)) || (eight_bit_ ? call.terms || call.head_terms || call.mlp_terms != 0 || call.tiles != ReplyTiles::None : call.a8) ||
+        (call.tiles != ReplyTiles::None && !call.arrivals) || (call.tiles == ReplyTiles::Terms && call.mlp_terms != ops::detail::kNvfp4ColumnTerms) ||
         (call.mlp_terms != 0 && call.mlp_terms != ops::detail::kNvfp4ColumnTerms && call.mlp_terms != ops::detail::kNvfp4FineTerms) || (call.fine_terms && call.mlp_terms != ops::detail::kNvfp4FineTerms) || (call.nodes && (call.width != kNodeColumns || call.whole)) || !call.words.base || !call.tables ||
         (call.logits.data && static_cast<std::uint32_t>(call.logits.ne[1]) > row_count) || call.begin >= call.end || call.end > kTargetLayers) {
         throw std::invalid_argument("Muse Glimmer: invalid trunk call");
@@ -275,12 +287,12 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     // The attention's scratch takes what the call's own columns leave.
     std::size_t attention_bytes = target_attention_scratch_bytes(call.width <= 16 && !call.whole ? row_count : 1);
     if (call.width > 16 && call.batch == 1 && !call.replayed) {
-        const std::size_t own = layout(row_count, 0, lora_.has_value(), eight_bit_, call.mlp_terms, call.bf16).bytes;
+        const std::size_t own = layout(row_count, 0, lora_.has_value(), eight_bit_, call.mlp_terms, call.tiles).bytes;
         if (workspace.bytes > own) {
             attention_bytes = std::min(target_attention_scratch_bytes(row_count), (workspace.bytes - own) / kAlignment * kAlignment);
         }
     }
-    const Scratch s = layout(row_count, attention_bytes, lora_.has_value(), eight_bit_, call.mlp_terms, call.bf16);
+    const Scratch s = layout(row_count, attention_bytes, lora_.has_value(), eight_bit_, call.mlp_terms, call.tiles);
     if (!workspace.data || workspace.bytes < s.bytes || reinterpret_cast<std::uintptr_t>(workspace.data) % kAlignment != 0) {
         throw std::invalid_argument("Muse Glimmer: insufficient trunk workspace");
     }
@@ -346,7 +358,7 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         ops::detail::linear_nvfp4_column_terms(planes, w, to, stream);
     };
 
-    // TrunkCall::bf16: the MLP's inputs, in the place of its terms.
+    // TrunkCall::tiles: what the tiles' blocks tell each other.
     const ops::detail::Nvfp4F16Join join{reinterpret_cast<float*>(p + s.join), call.arrivals};
 
     // An 8-bit text's inputs: the kernels that compute a matrix's input write it encoded at the beginning of `scratch`, or, of an
@@ -478,8 +490,8 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         {
             // A layer whose MLP the adapter leaves alone keeps the fused launches, which give the separate ones' bits.
             const bool mlp_terms = terms != nullptr && terms->adapts_mlp(i);
-            const bool finer = !call.bf16 && call.mlp_terms != 0; // than the release's 4 bits
-            const bool coded = !eight_bit_ && !call.bf16 && !finer && !mlp_terms && rows <= kEncodedRows;
+            const bool finer = call.tiles == ReplyTiles::None && call.mlp_terms != 0; // than the release's 4 bits
+            const bool coded = !eight_bit_ && call.tiles == ReplyTiles::None && !finer && !mlp_terms && rows <= kEncodedRows;
             auto scope       = scratch.scope(); // ends before the next input's planes are placed
             residual_rms::NextPlanes codes;
             if (coded) {
@@ -492,7 +504,8 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
                 codes.terms = ops::detail::allocate_nvfp4_column_terms(scratch, columns, H, static_cast<int>(call.mlp_terms));
                 codes.form  = residual_rms::NextPlanes::terms_form(codes.terms.terms, terms_layout(layer.gate_up, columns) != Layout::RowMajor);
             }
-            if (call.bf16) { codes = f16_planes(ops::detail::allocate_nvfp4_f16_columns(scratch, columns, H, layer.mlp_unit)); }
+            if (call.tiles == ReplyTiles::Bf16) { codes = f16_planes(ops::detail::allocate_nvfp4_f16_columns(scratch, columns, H, layer.mlp_unit)); }
+            if (call.tiles == ReplyTiles::Terms) { codes = record_planes(ops::detail::allocate_nvfp4_term_records(scratch, columns, H)); }
             if (eight_bit_) { codes = fixed_planes(planes_of(H, columns), input); }
             residual(layer.post_attention_norm, layer.mlp_norm, cut_of(i, Lane::Attn), codes);
             if (eight_bit_) {
@@ -508,9 +521,9 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
                 }
                 ops::q8_g128_linear(product, input, layer.down, branch, stream);
                 adapt(i, LoraSite::MlpOutput, activated, branch);
-            } else if (call.bf16) {
+            } else if (call.tiles == ReplyTiles::Bf16) {
                 if (!mlp_terms) {
-                    WorkspaceArena over(DeviceSpan{p + s.pack, bf16_product_bytes(live)});
+                    WorkspaceArena over(DeviceSpan{p + s.pack, tile_product_bytes(live, call.tiles)});
                     const auto product = ops::detail::allocate_nvfp4_f16_columns(over, std::min(columns, ops::detail::kNvfp4F16Tokens), I, layer.down_unit);
                     ops::detail::rounded_mlp_nvfp4_f16(codes.f16, layer.gate_up, layer.down, product, branch, join, stream);
                 } else {
@@ -518,12 +531,31 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
                     adapt(i, LoraSite::MlpInput, normed, gate_up);
                     kernels::swiglu(gate_up, activated, stream);
                     for (int first = 0; first < columns; first += ops::detail::kNvfp4F16Tokens) { // its input is read: the product may take its place
-                        WorkspaceArena over(DeviceSpan{p + s.linear, bf16_product_bytes(live)});
+                        WorkspaceArena over(DeviceSpan{p + s.linear, tile_product_bytes(live, call.tiles)});
                         const int count    = std::min(ops::detail::kNvfp4F16Tokens, columns - first);
                         const auto product = ops::detail::allocate_nvfp4_f16_columns(over, count, I, layer.down_unit);
                         Tensor out         = branch.slice(1, first, count);
                         ops::detail::encode_nvfp4_f16_columns(activated.slice(1, first, count), product, stream);
                         ops::detail::linear_nvfp4_f16(product, layer.down, out, join, stream);
+                    }
+                    adapt(i, LoraSite::MlpOutput, activated, branch);
+                }
+            } else if (call.tiles == ReplyTiles::Terms) {
+                if (!mlp_terms) {
+                    WorkspaceArena over(DeviceSpan{p + s.pack, tile_product_bytes(live, call.tiles)});
+                    const auto product = ops::detail::allocate_nvfp4_term_records(over, std::min(columns, ops::detail::kNvfp4TermTileTokens), I);
+                    ops::detail::rounded_mlp_nvfp4_term_records(codes.records, layer.gate_up, layer.down, product, branch, join, stream);
+                } else {
+                    ops::detail::linear_nvfp4_term_records(codes.records, layer.gate_up, gate_up, join, stream);
+                    adapt(i, LoraSite::MlpInput, normed, gate_up);
+                    kernels::swiglu(gate_up, activated, stream);
+                    for (int first = 0; first < columns; first += ops::detail::kNvfp4TermTileTokens) { // its input is read: the product may take its place
+                        WorkspaceArena over(DeviceSpan{p + s.linear, tile_product_bytes(live, call.tiles)});
+                        const int count    = std::min(ops::detail::kNvfp4TermTileTokens, columns - first);
+                        const auto product = ops::detail::allocate_nvfp4_term_records(over, count, I);
+                        Tensor out         = branch.slice(1, first, count);
+                        ops::detail::encode_nvfp4_term_records(activated.slice(1, first, count), product, ops::detail::nvfp4_static_terms_scale(layer.down), stream);
+                        ops::detail::linear_nvfp4_term_records(product, layer.down, out, join, stream);
                     }
                     adapt(i, LoraSite::MlpOutput, activated, branch);
                 }

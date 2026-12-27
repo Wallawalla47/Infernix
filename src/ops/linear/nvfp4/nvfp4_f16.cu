@@ -3,7 +3,6 @@
 #include "ops/linear/nvfp4/nvfp4_f16_tile.cuh"
 
 #include "core/device.h"
-#include "ops/common/dynamic_shared.cuh"
 #include "ops/linear/nvfp4/nvfp4_operands.h"
 
 #include <algorithm>
@@ -13,7 +12,7 @@
 namespace infernix::ops::detail {
 namespace {
 
-using Slices = Nvfp4F16Slices;
+using Slices = Nvfp4TileSlices;
 
 __global__ void __launch_bounds__(256) encode_kernel(const __nv_bfloat16* x, Nvfp4F16Columns to, int k) {
     pdl::enter();
@@ -25,41 +24,36 @@ __global__ void __launch_bounds__(256) encode_kernel(const __nv_bfloat16* x, Nvf
 }
 
 template <class Shape, class Finish>
-void launch(const Nvfp4F16Operands& p, const Finish& finish, cudaStream_t stream) {
+void launch(const Nvfp4TileOperands& p, const Finish& finish, cudaStream_t stream) {
     static constexpr auto kernel = nvfp4_f16_tile_kernel<Shape, Finish>;
-    // Two blocks on an SM would run at half speed while other SMs idle: more than half its shared memory keeps a second one off.
-    constexpr int kAlone = 52 * 1024;
-    const int bytes      = prepare_dynamic_shared<(Shape::kSharedBytes > kAlone ? Shape::kSharedBytes : kAlone), kernel, true>();
-    constexpr int rows           = Shape::Units * 8 * (Finish::kPaired ? 1 : Shape::R);
-    const dim3 grid(static_cast<unsigned>((p.rows + rows - 1) / rows), static_cast<unsigned>((p.tokens + Shape::kTokens - 1) / Shape::kTokens),
-                    Shape::kJoin == Slices::Apart ? Shape::Slices : 1);
-    CUDA_CHECK(pdl::launch_consumer({grid, dim3(Shape::kThreads), static_cast<std::size_t>(bytes), stream}, kernel, p, finish));
+    launch_nvfp4_tile<Shape, Finish::kPaired, kernel>(p, stream, p, finish);
 }
 
-// The tiles, fastest by width in a CUDA graph of whole layers, not alone (RTX 5090, 26 December 2026; bring-up document, section 5.6). One block an SM. The
-// slices are part of the arithmetic: one count a matrix at every width.
+// The tiles, fastest by width in a CUDA graph of whole layers under steady load, when the clock has settled at the board's power limit; neither alone nor cold
+// (RTX 5090, 27 December 2026; bring-up document, section 5.6). One block an SM. The slices are part of the arithmetic: one count a matrix at every width, an
+// even number of chunks each.
 // Gate and up [2 x 19968, 6656], one slice.
-template <int TB, int Stages>
-using GateUpTile = Nvfp4F16Shape<TB, 2, 1, Slices::Beside, 16, Stages, 1>;
+template <int TB, int R, int Stages>
+using GateUpTile = Nvfp4F16Shape<TB, R, 1, Slices::Beside, 32 / R, Stages>;
 template <class Finish>
-void gate_up(const Nvfp4F16Operands& p, const Finish& finish, cudaStream_t stream) {
-    if (p.tokens <= 16) { return launch<GateUpTile<1, 6>>(p, finish, stream); }
-    if (p.tokens <= 32) { return launch<GateUpTile<2, 4>>(p, finish, stream); }
-    if (p.tokens <= 48) { return launch<GateUpTile<3, 3>>(p, finish, stream); }
-    if (p.tokens <= 64) { return launch<GateUpTile<4, 3>>(p, finish, stream); }
-    if (p.tokens <= 96) { return launch<GateUpTile<6, 3>>(p, finish, stream); }
-    launch<GateUpTile<8, 3>>(p, finish, stream);
+void gate_up(const Nvfp4TileOperands& p, const Finish& finish, cudaStream_t stream) {
+    if (p.tokens <= 16) { return launch<GateUpTile<1, 2, 6>>(p, finish, stream); }
+    if (p.tokens <= 32) { return launch<GateUpTile<2, 4, 4>>(p, finish, stream); }
+    if (p.tokens <= 48) { return launch<GateUpTile<3, 4, 4>>(p, finish, stream); }
+    if (p.tokens <= 64) { return launch<GateUpTile<4, 4, 3>>(p, finish, stream); }
+    if (p.tokens <= 96) { return launch<GateUpTile<6, 2, 3>>(p, finish, stream); }
+    launch<GateUpTile<8, 2, 3>>(p, finish, stream);
 }
 // Down [6656, 19968], three slices.
-template <int TB, int Stages, int Pairs>
-using DownTile = Nvfp4F16Shape<TB, 2, 3, Slices::Apart, 8, Stages, Pairs>;
-void down(const Nvfp4F16Operands& p, const Nvfp4F16Linear& finish, cudaStream_t stream) {
-    if (p.tokens <= 16) { return launch<Nvfp4F16Shape<1, 1, 3, Slices::Beside, 5, 4, 1>>(p, finish, stream); }
-    if (p.tokens <= 32) { return launch<DownTile<2, 4, 2>>(p, finish, stream); }
-    if (p.tokens <= 48) { return launch<DownTile<3, 4, 2>>(p, finish, stream); }
-    if (p.tokens <= 64) { return launch<DownTile<4, 5, 2>>(p, finish, stream); }
-    if (p.tokens <= 96) { return launch<DownTile<6, 3, 1>>(p, finish, stream); }
-    launch<DownTile<8, 3, 1>>(p, finish, stream);
+template <int TB, int Stages>
+using DownTile = Nvfp4F16Shape<TB, 2, 3, Slices::Apart, 8, Stages>;
+void down(const Nvfp4TileOperands& p, const Nvfp4F16Linear& finish, cudaStream_t stream) {
+    if (p.tokens <= 16) { return launch<Nvfp4F16Shape<1, 1, 3, Slices::Beside, 5, 4>>(p, finish, stream); }
+    if (p.tokens <= 32) { return launch<DownTile<2, 4>>(p, finish, stream); }
+    if (p.tokens <= 48) { return launch<DownTile<3, 4>>(p, finish, stream); }
+    if (p.tokens <= 64) { return launch<DownTile<4, 4>>(p, finish, stream); }
+    if (p.tokens <= 96) { return launch<DownTile<6, 3>>(p, finish, stream); }
+    launch<DownTile<8, 3>>(p, finish, stream);
 }
 
 bool aligned(const void* p, std::uintptr_t to) { return p != nullptr && reinterpret_cast<std::uintptr_t>(p) % to == 0; }
@@ -72,15 +66,15 @@ void check(const Nvfp4F16Columns& x, const Weight& w, int tokens) {
     }
 }
 
-Nvfp4F16Operands operands(const Nvfp4F16Columns& x, const Weight& w, int rows, int first, int tokens, const Nvfp4F16Join& join, bool ready = false) {
-    return {x.x + static_cast<std::int64_t>(first) * kNvfp4F16Chunk,
+Nvfp4TileOperands operands(const Nvfp4F16Columns& x, const Weight& w, int rows, int first, int tokens, const Nvfp4F16Join& join, bool ready = false) {
+    return {reinterpret_cast<const std::uint8_t*>(x.x + static_cast<std::int64_t>(first) * kNvfp4F16Chunk),
             static_cast<const std::uint8_t*>(w.qdata),
             static_cast<const std::uint8_t*>(w.scales),
             rows,
             w.k,
             tokens,
             x.stride,
-            nvfp4_a16_alpha(w) * 64.F / x.unit,
+            nvfp4_a16_alpha(w) * 256.F / x.unit,
             w.streamed,
             join.parts,
             join.arrivals,
@@ -119,7 +113,7 @@ void linear_nvfp4_f16(const Nvfp4F16Columns& x, const Weight& w, Tensor& y, cons
         throw std::invalid_argument("nvfp4 f16: a BF16 output and the slices' join");
     }
     for (int first = 0; first < tokens; first += kNvfp4F16Tokens) {
-        const Nvfp4F16Operands p = operands(x, w, w.n, first, std::min(kNvfp4F16Tokens, tokens - first), join);
+        const Nvfp4TileOperands p = operands(x, w, w.n, first, std::min(kNvfp4F16Tokens, tokens - first), join);
         const Nvfp4F16Linear out{static_cast<__nv_bfloat16*>(y.data) + static_cast<std::int64_t>(first) * w.n};
         if (is(w, 39936, 6656)) {
             gate_up(p, out, stream);

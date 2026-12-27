@@ -40,6 +40,7 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4_a4_tma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4_column_terms.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4_f16.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/nvfp4_terms_tile.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4_column_terms_tma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4_a8_linear_ring.cu"
 )
