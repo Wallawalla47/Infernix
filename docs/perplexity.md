@@ -168,15 +168,19 @@ without quantiles or buckets), so stream- and window-level paired comparisons ar
 evaluator refuses a reference recorded for a different corpus, mode, context or stride, or whose
 windows hold different tokens, or that has any byte after its end marker (an appended or concatenated
 file; `infernix-certify` refuses the same, candidates RX-362). It reads `--kl-reference` before it creates `--save-top-tokens`, and
-refuses, before the model loads, an output (`--save-top-tokens`, `--save-tokens`) that is the same file
-as an input or as the other output (another spelling of the path or a link included), or as the report's
-own files in a named `--output` directory; after the load it also refuses one that is a document of
-the corpus. Such a command leaves the reference and the corpus as they were.
+refuses, before the model loads, an output (`--save-top-tokens`, `--save-tokens`, or the `.tmp` file
+either is written through) that is the same file as an input or as the other output (another spelling of
+the path or a link included), or as the report's own files in a named `--output` directory. The inputs
+include what the load reads without being named: the artifact's continuation files and n-gram sidecar,
+and both files of a `--lora` or `--loop-adapter` selection. After the load it also refuses an output that
+is a document of the corpus. Such a command leaves the reference and the corpus as they were.
 `--save-top-tokens` is written beside its name and put in place when the run
-finishes, so a run that fails or stops leaves an earlier file of that name unchanged; the reference
+finishes and the whole `--kl-reference` has been checked, so a run that fails or stops (or a comparison
+holding more windows than the run) leaves an earlier file of that name unchanged; the reference
 is checked as it is written and read (a row no distribution gives, a repeated token, a stored target
 log-probability that disagrees with the row's top tokens is refused). One document of the corpus
-under two stream ids is refused. `infernix-certify` checks its `--out` files the same way
+under two stream ids is refused. `infernix-certify` checks its `--out` files and their staging files
+(`.tmp`, or `.partial` for a llama.cpp arm's rows and summary) the same way
 against `--reference`'s parts and the other inputs, and its `reference --design --reference` reads
 the parts before it writes.
 
@@ -248,7 +252,8 @@ probability and the run stops with an error naming it, rather than reporting an 
 below 1 (candidates RX-361). The same tolerance applies to the rows of a `--kl-reference` file and to both target log-probabilities of
 every divergence (the reference's and the evaluated one; candidates RX-412). A reference row whose target is
 more probable than its recorded top-1 token by more than the same 1e-3 in log-probability is refused too,
-since a single token cannot outrank the most probable one (candidates RX-413). `mean_nll` is
+since a single token cannot outrank the most probable one (candidates RX-413). And a target outside the
+listed tokens adds its probability to theirs: a row where the sum passes 1 by more than 1e-3 is refused. `mean_nll` is
 the log-perplexity and is always finite. When `exp(mean_nll)` exceeds the largest double (`mean_nll` above
 about 709.78) the report has `"perplexity": null` and `"perplexity_overflow": true` beside the finite
 `mean_nll` (in every aggregate: overall, stream, domain and window), and the console shows `inf`

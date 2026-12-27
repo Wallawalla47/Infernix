@@ -77,8 +77,15 @@ bool expert_path(std::string_view module) {
 
 } // namespace
 
+PeftLoraFiles peft_lora_files(const std::filesystem::path& path) {
+    std::error_code error;
+    if (std::filesystem::is_directory(path, error)) {
+        return {path / "adapter_model.safetensors", path / "adapter_config.json"};
+    }
+    return {path, path.parent_path() / "adapter_config.json"};
+}
+
 PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path, const PeftParts& parts) {
-    std::filesystem::path weights;
     const std::string extension = lower(path.extension().string());
     if (extension == ".gguf") {
         throw ArtifactError("LoRA adapter " + path.string() +
@@ -89,18 +96,14 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path, const PeftPa
     if (std::error_code error; !std::filesystem::exists(path, error)) {
         throw ArtifactError("LoRA adapter " + path.string() + " does not exist");
     }
-    if (std::filesystem::is_directory(path)) {
-        weights      = path / "adapter_model.safetensors";
-        config_path_ = path / "adapter_config.json";
-    } else {
-        if (extension != ".safetensors") {
-            throw ArtifactError("LoRA adapter " + path.string() +
-                                " is refused: give the adapter's Hugging Face PEFT folder, or its "
-                                "adapter_model.safetensors with adapter_config.json beside it");
-        }
-        weights      = path;
-        config_path_ = path.parent_path() / "adapter_config.json";
+    if (!std::filesystem::is_directory(path) && extension != ".safetensors") {
+        throw ArtifactError("LoRA adapter " + path.string() +
+                            " is refused: give the adapter's Hugging Face PEFT folder, or its "
+                            "adapter_model.safetensors with adapter_config.json beside it");
     }
+    const PeftLoraFiles files           = peft_lora_files(path);
+    const std::filesystem::path weights = files.weights;
+    config_path_                        = files.config;
     if (!std::filesystem::is_regular_file(weights)) {
         throw ArtifactError("LoRA adapter " + path.string() + " is refused: its weights file " + weights.string() +
                             " does not exist");

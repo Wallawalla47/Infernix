@@ -30,6 +30,14 @@ struct NamedPath {
 [[nodiscard]] std::vector<NamedPath> export_files(const std::optional<std::filesystem::path>& save_top_tokens,
                                                   const std::optional<std::filesystem::path>& save_tokens);
 
+// What loading reads without a path on the command line naming it, for both tools' output checks: the artifact's
+// continuation files and its n-gram sidecar (RX-1254), and both files of a --lora and of a --loop-adapter selection,
+// found as their loaders find them. Empty paths: none. A selection that cannot be resolved adds nothing: the load
+// refuses it.
+[[nodiscard]] std::vector<NamedPath> load_inputs(const std::filesystem::path& model,
+                                                 const std::filesystem::path& lora = {},
+                                                 const std::filesystem::path& loop_adapter = {});
+
 // Writes `text` to `path` through `<path>.tmp`, renamed over it once flushed and closed without error: a late
 // buffered write failure is an error and leaves no partial file under the name (candidates DR-486).
 void write_file_staged(const std::filesystem::path& path, std::string_view text);
@@ -48,6 +56,9 @@ void refuse_output_collisions(std::span<const NamedPath> outputs, std::span<cons
 struct ReferenceFiles {
     std::optional<ReferenceWriter> save;
     std::optional<ReferenceReader> compare;
+    // Ends the run: the comparison is checked to its end before the new reference takes its name, so one that holds
+    // other windows than the run leaves the destination as it was (IC-D426).
+    void finish();
 };
 [[nodiscard]] ReferenceFiles open_reference_files(const std::optional<std::filesystem::path>& save,
                                                   const std::optional<std::filesystem::path>& compare,

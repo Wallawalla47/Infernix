@@ -52,7 +52,7 @@ infernix_add_test(infernix_quality_outputs_test CPU
           ${PROJECT_SOURCE_DIR}/apps/perplexity/distribution.cpp
           ${PROJECT_SOURCE_DIR}/apps/perplexity/output_paths.cpp
           ${PROJECT_SOURCE_DIR}/apps/perplexity/corpus.cpp
-  LIBRARIES infernix_core infernix::json)
+  LIBRARIES infernix_engine infernix_artifact infernix_core infernix::json)
 
 target_include_directories(infernix_quality_outputs_test PRIVATE
   ${PROJECT_SOURCE_DIR}/apps/perplexity)

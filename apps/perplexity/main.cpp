@@ -457,18 +457,10 @@ int run(Options options, const std::shared_ptr<spdlog::logger>& logger,
             given("--ngram-volume", options.ngram_volume), {"--lora", options.lora},
             {"--loop-adapter", options.loop_adapter}, {"--ablate", options.ablate},
             {"--expert-stripe", options.expert_stripe}};
-        // What the load reads without naming it (RX-1254): the n-gram sidecar beside the artifact (Qwen4's default
-        // --ngram-volume, models::qwen4::default_ngram_volume) and the artifact's continuation files.
-        {
-            std::filesystem::path sidecar = options.artifact;
-            sidecar += ".ngram";
-            inputs.push_back({"the artifact's n-gram sidecar", sidecar});
-            try {
-                const infernix::artifact::Reader artifact(options.artifact);
-                for (std::size_t file = 1; file < artifact.directory().files.size(); ++file) {
-                    inputs.push_back({"a continuation file of the artifact", artifact.file_path(file)});
-                }
-            } catch (const std::exception&) {} // an artifact that cannot be read is refused by the load
+        // And what the load reads without naming it.
+        for (infernix::perplexity::NamedPath& file :
+             infernix::perplexity::load_inputs(options.artifact, options.lora, options.loop_adapter)) {
+            inputs.push_back(std::move(file));
         }
         infernix::perplexity::refuse_output_collisions(outputs, inputs);
     }
@@ -758,8 +750,7 @@ int run(Options options, const std::shared_ptr<spdlog::logger>& logger,
 
     const double scoring_seconds = seconds_since(scoring_started);
     progress->clear();
-    if (top_tokens) { top_tokens->finish(); }
-    if (kl_reference) { kl_reference->finish(); }
+    reference_files.finish();
     if (options.save_tokens) {
         infernix::perplexity::write_file_staged(*options.save_tokens,
                                                 json{{"corpus_id", corpus.corpus_id},

@@ -61,6 +61,14 @@ struct PeftParts {
     bool whole     = false; // modules_to_save: PeftWholeWeight, for the model to check
 };
 
+// The two files an adapter path names: its directory's, or the file itself and the adapter_config.json beside it. Reads
+// no content and checks nothing (the adapter's constructor does).
+struct PeftLoraFiles {
+    std::filesystem::path weights;
+    std::filesystem::path config;
+};
+[[nodiscard]] PeftLoraFiles peft_lora_files(const std::filesystem::path& path);
+
 // A PEFT LoRA adapter as Hugging Face stores it: `adapter_model.safetensors` with `adapter_config.json` beside it.
 // The constructor validates the configuration and pairs the tensors; it refuses every feature that is not plain LoRA
 // on linear weights (DoRA, LoRA biases, modules_to_save, trainable tokens, layer replication, fan_in_fan_out,
