@@ -2095,6 +2095,14 @@ bool thinking_display_hidden(const Json& body) {
 }
 
 void parse_output_config(const Json& body, GenerationRequest& request) {
+    // Where the structured outputs beta had the format, before output_config.format; Anthropic still takes it.
+    if (const auto format = body.find("output_format"); format != body.end() && !format->is_null()) {
+        const auto config = body.find("output_config");
+        if (config != body.end() && config->is_object() && config->contains("format") && !config->at("format").is_null()) {
+            bad_request("output_format is the older name of output_config.format: send one of them", "output_format");
+        }
+        parse_json_output_format(*format, request, "output_format", JsonFormatProtocol::Anthropic);
+    }
     if (!body.contains("output_config") || body.at("output_config").is_null()) { return; }
     const Json& config = body.at("output_config");
     if (!config.is_object()) { bad_request("output_config must be an object", "output_config"); }

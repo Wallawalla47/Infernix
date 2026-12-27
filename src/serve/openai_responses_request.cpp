@@ -451,6 +451,7 @@ ToolCall parse_function_call_item(
         bad_request("function_call arguments must be a JSON string", "input");
     }
     call.arguments_json  = item.at("arguments").get<std::string>();
+    if (call.arguments_json.empty()) { call.arguments_json = "{}"; } // a call without parameters, as on Chat
     require_bounded_arguments(call.arguments_json, "input");
     const Json arguments = text::parse_ordered_json(call.arguments_json, false);
     if (arguments.is_discarded() || !arguments.is_object()) {

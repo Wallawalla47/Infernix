@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__)
@@ -59,6 +60,11 @@ int test_sse_transport() {
               "SSE transport did not emit the standard comment heartbeat on time");
     failures += check(!transport.poll(start + 9999ms) && writes.size() == 1,
                       "SSE heartbeat did not reset the quiet interval");
+
+    // A worker of the request's (it prepares a continuation's images) polls for the cancel alone: the stream is the owner's.
+    bool worker_cancelled = true;
+    std::thread([&] { worker_cancelled = transport.poll(start + 60s); }).join();
+    failures += check(!worker_cancelled && writes.size() == 1, "a poll from another thread wrote into the stream");
 
     transport.write("data: token\n\n", start + 10s);
     failures += check(!transport.poll(start + 14999ms) && writes.size() == 2,

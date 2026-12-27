@@ -1931,12 +1931,13 @@ identity of every tool the chain declared or loaded, kept by each record; and th
 capacity is refused before it runs, with HTTP 400 `response_store_capacity_exceeded` (`param: store`). One whose output
 then takes it past the capacity fails with the same code rather than silently pretending it was
 stored: generation has finished by then, but its output is not returned (an aggregate request gets
-only the error and a streamed one ends with `response.failed`). Repeat it with `store:false` or a
-larger `--response-store-max-mib`.
+only the error, with `x-should-retry: false` so that an SDK does not generate it again, and a streamed
+one ends with `response.failed`). Repeat it with `store:false` or a larger `--response-store-max-mib`.
 
 ### Responses input token count
 
-`POST /v1/responses/input_tokens` uses the same prompt path as Create and does not run generation.
+`POST /v1/responses/input_tokens` uses the same prompt path as Create and does not run generation; without `model` it
+counts for the served one.
 It accepts `model`, `input`, `instructions`, `previous_response_id`, reasoning, function tools and
 tool choice, supported text/truncation values, and the `preserve_thinking` extension. Parent lookup,
 call-ID normalization, template rendering, and media expansion are therefore identical to the
@@ -2104,7 +2105,8 @@ selected template, substituting the nearest value the template accepts as descri
 the Anthropic API, an effort is accepted with or without Thinking: with Thinking off (`disabled`, or
 `between_tools` on a user turn) the turn stays without Thinking and the effort, which the served
 models' templates read only while thinking, has no effect.
-`output_config.format` accepts JSON Schema output as described above.
+`output_config.format` accepts JSON Schema output as described above. `output_format`, its name in Anthropic's structured
+outputs beta, is read the same way; both at once are refused.
 
 User-defined tools support `name`, `description`, object `input_schema`, `input_examples`, and
 `strict`. `tool_choice` accepts `auto`, `none`, `any`, or named `tool`; `disable_parallel_tool_use`

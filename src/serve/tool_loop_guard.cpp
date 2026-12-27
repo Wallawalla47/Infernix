@@ -184,8 +184,8 @@ std::string tool_loop_note(const ToolLoop& loop) {
            "what is blocking you.]";
 }
 
-std::optional<GuardedRequest> apply_tool_loop_guard(const GenerationRequest& request,
-                                                    std::optional<float> server_presence_penalty) {
+std::optional<GuardedRequest> apply_tool_loop_guard(const GenerationRequest& request, std::optional<float> server_presence_penalty,
+                                                    const infernix::ModelSamplingDefaults& artifact) {
     const std::optional<ToolLoop> loop = trailing_tool_loop(request);
     if (!loop || !tool_loop_guard_fires(*loop)) { return std::nullopt; }
     GenerationRequest out = request;
@@ -198,8 +198,10 @@ std::optional<GuardedRequest> apply_tool_loop_guard(const GenerationRequest& req
     // Thinking on where the request left it to the server: an explicit choice (the field, an effort, or either as a
     // template kwarg) stands, and resolve_prompt_semantics would refuse a conflicting pair.
     if (!chose_thinking(request)) { out.enable_thinking = true; }
-    // Raised from the penalty the request would run with: its own, else the server's preset, else none.
-    const double inherited = request.sampling.presence_penalty.value_or(server_presence_penalty.value_or(0.0F));
+    // Raised from the penalty the request would run with: its own, else the server's preset, else the artifact's (of the
+    // two, the larger: the guard can turn thinking on).
+    const double inherited = request.sampling.presence_penalty.value_or(
+        server_presence_penalty.value_or(std::max(artifact.thinking.presence_penalty, artifact.non_thinking.presence_penalty)));
     out.sampling.presence_penalty = std::max(inherited, kToolLoopPresencePenalty);
     return GuardedRequest{.request = std::move(out), .loop = *loop};
 }

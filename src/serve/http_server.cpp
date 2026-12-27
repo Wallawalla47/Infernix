@@ -169,6 +169,7 @@ std::string response_request_id(const httplib::Response& response) {
 
 void write_openai_error(httplib::Response& response, const ApiError& error) {
     response.status = error.status;
+    if (error.never_retry) { response.set_header("x-should-retry", "false"); }
     if (error.retry_after_seconds > 0) {
         response.set_header("Retry-After", std::to_string(error.retry_after_seconds));
     }

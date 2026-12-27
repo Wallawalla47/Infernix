@@ -665,7 +665,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     // A conversation that ends in a repeated tool step (tool_loop_guard.h): the guarded request instead, which does not
     // fire again. A token constraint owns every output step, so it is left alone.
     if (options_.tool_loop_guard && request.token_constraint.empty()) {
-        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request, options_.sampling_overrides.presence_penalty)) {
+        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request, options_.sampling_overrides.presence_penalty, engine_->sampling_defaults())) {
             PreparedRequest out = prepare_impl(guarded->request, consumer_mode, std::move(observation),
                                                std::move(is_cancelled), cache_participation, deadline_policy, admitted);
             out.tool_loop = guarded->loop;
@@ -826,7 +826,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     }
     // The prompt Messages would run: the guard's note counts (tool_loop_guard.h).
     if (options_.tool_loop_guard && request.token_constraint.empty()) {
-        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request, options_.sampling_overrides.presence_penalty)) {
+        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request, options_.sampling_overrides.presence_penalty, engine_->sampling_defaults())) {
             return count_prompt_tokens(guarded->request, std::move(is_cancelled));
         }
     }
@@ -1038,7 +1038,7 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
             // thinking there, so the same history scores the same prompt (docs/serving.md, Teacher-forced scoring).
             std::optional<GuardedRequest> guarded;
             if (options_.tool_loop_guard && request.chat.token_constraint.empty()) {
-                guarded = apply_tool_loop_guard(request.chat, options_.sampling_overrides.presence_penalty);
+                guarded = apply_tool_loop_guard(request.chat, options_.sampling_overrides.presence_penalty, engine_->sampling_defaults());
             }
             const GenerationRequest& chat_turns = guarded ? guarded->request : request.chat;
             const ResolvedPromptSemantics semantics = resolve_prompt_semantics(chat_turns, options_);

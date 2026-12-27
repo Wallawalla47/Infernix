@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -74,7 +75,8 @@ public:
 
     // The protocol's own event for a quiet stream (candidates UE-05): a Chat chunk with an empty delta, a
     // repeated `response.in_progress`, Anthropic's `ping`. It runs on the thread that writes the stream's
-    // events, so it may number them; an empty result (an event not yet allowed) writes the SSE comment.
+    // events (the one that made this transport), so it may number them; an empty result (an event not yet allowed) writes the
+    // SSE comment. A poll from another thread (a worker that prepares a continuation's images) writes nothing.
     void set_heartbeat(std::function<std::string()> event) { heartbeat_event_ = std::move(event); }
 
 private:
@@ -84,6 +86,7 @@ private:
     std::atomic<bool>& cancelled_;
     Clock::duration heartbeat_interval_;
     Clock::time_point last_write_;
+    std::thread::id owner_ = std::this_thread::get_id();
     std::function<std::string()> heartbeat_event_;
 };
 

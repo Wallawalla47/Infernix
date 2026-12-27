@@ -404,7 +404,7 @@ int main() {
                         std::vector<std::string>{"int x;\\n\\treturn \\\"a\\\";" + pad, pad + "\\n", "a\\nb\\nc\\n"},
                     "plain results in a call's spelling");
             require(spelled(ListingText::Raw, 1000) == std::vector<std::string>{"a\nb\nc\n"}, "text calls: listings alone");
-            require(spelled(ListingText::JsonString, 10) == std::vector<std::string>{"int x;\\n\\t"}, "at most so many tokens");
+            require(spelled(ListingText::JsonString, 10) == std::vector<std::string>{std::string(10, 'x')}, "at most so many tokens, the last part first in them");
         }
         require(ngram_numbered_sources("18446744073709551615: a\n0: b\n1: c\n").empty(),
                 "line numbering cannot wrap uint64");
@@ -450,10 +450,9 @@ int main() {
             require(spelled(rs::ListingText::JsonString, 1000) ==
                         std::vector<std::string>{R"(if (a == \"b\\n\") {\n\tc();\n}\n)", R"(x\ny\nz)"},
                     "tool listings as a JSON string holds them");
-            require(spelled(rs::ListingText::Raw, first.size() + 2) == std::vector<std::string>{first, "x\n"} &&
-                        spelled(rs::ListingText::Raw, first.size()) == std::vector<std::string>{first} &&
-                        spelled(rs::ListingText::Raw, 0).empty(),
-                    "tool listings stop at the token budget");
+            require(spelled(rs::ListingText::Raw, 7) == std::vector<std::string>{first.substr(0, 2), "x\ny\nz"} &&
+                        spelled(rs::ListingText::Raw, 5) == std::vector<std::string>{"x\ny\nz"} && spelled(rs::ListingText::Raw, 0).empty(),
+                    "tool listings stop at the token budget, the newest result first in it");
         }
         // ingest_latest: the latest sources that leave room for the history and the output, and a copy runs through them.
         {

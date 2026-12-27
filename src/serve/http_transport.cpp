@@ -207,6 +207,7 @@ void SseTransport::write(const std::vector<std::string>& items, Clock::time_poin
 
 bool SseTransport::poll(Clock::time_point now) {
     if (cancelled_.load(std::memory_order_acquire)) { return true; }
+    if (std::this_thread::get_id() != owner_) { return false; } // the owner may be between two writes, or in one
     if (sink_.is_writable && !sink_.is_writable()) { return mark_cancelled(); }
     if (now - last_write_ < heartbeat_interval_) { return false; }
     const std::string event = heartbeat_event_ ? heartbeat_event_() : std::string();

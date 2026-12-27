@@ -730,8 +730,10 @@ void HttpServer::handle_response_input_tokens(const httplib::Request& req, httpl
     try {
         RequestLimits limits;
         limits.default_max_tokens = options_.default_max_tokens;
-        OpenAIResponsesPromptRequest request =
-            parse_openai_responses_input_tokens_request(parse_json_body(req), limits);
+        // The SDKs' input_tokens.count() takes the model as optional: the one that is served.
+        RequestJson body = parse_json_body(req);
+        if (body.is_object() && (!body.contains("model") || body.at("model").is_null())) { body["model"] = public_model_id_; }
+        OpenAIResponsesPromptRequest request = parse_openai_responses_input_tokens_request(body, limits);
         request.model = resolve_openai_model(request.model, public_model_id_, options_.any_model_name);
         OpenAIResponsesResolvedPrompt resolved =
             resolve_openai_responses_prompt(request, openai_responses_store_);

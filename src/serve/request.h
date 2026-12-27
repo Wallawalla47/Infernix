@@ -38,6 +38,8 @@ struct ApiError {
     std::optional<ContextLengthDetails> context_length;
     // A queue-pressure answer's Retry-After (seconds; 0 sends none): the server's admission window.
     std::uint32_t retry_after_seconds = 0;
+    // The same request would end the same way after the same work: x-should-retry: false, which the SDKs follow for a 500.
+    bool never_retry = false;
 };
 
 // The 500 for an exception a request's handling did not expect, with its message. `type` is the protocol's name for

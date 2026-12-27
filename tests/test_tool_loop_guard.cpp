@@ -121,6 +121,14 @@ int test_not_loops() {
     ends_user.messages.push_back(text_turn(ChatRole::User, "Why?"));
     failures += check(!trailing_tool_loop(ends_user) && !apply_tool_loop_guard(ends_user),
                       "a conversation ending in a user turn fired the guard");
+    // It raises the penalty the request would run with, the artifact's own included, and never lowers it.
+    GenerationRequest stuck = conversation();
+    for (int i = 0; i < 3; ++i) { add_step(stuck, {kBuild}); }
+    infernix::ModelSamplingDefaults artifact;
+    artifact.thinking.presence_penalty = 1.75F;
+    const auto kept = apply_tool_loop_guard(stuck, std::nullopt, artifact), raised = apply_tool_loop_guard(stuck);
+    failures += check(kept && kept->request.sampling.presence_penalty == 1.75F && raised && raised->request.sampling.presence_penalty == 1.5F,
+                      "the guard lowered the artifact's presence penalty, or did not raise none");
     // A result with an image is not compared (screenshots), and ends the count there.
     GenerationRequest screenshot = conversation();
     for (int i = 0; i < 3; ++i) {
