@@ -20,6 +20,7 @@ add_library(infernix_product_config STATIC
 infernix_internal_includes(infernix_product_config)
 target_link_libraries(infernix_product_config PRIVATE infernix::toml)
 
+
 add_library(infernix_product_logging STATIC
   logging/logging.cpp
   logging/pretty_format.cpp

@@ -319,7 +319,7 @@ int main() {
                               "the minimum match's range beside an automatic ngram window");
         }
     }
-    for (const auto& tail : std::vector<std::vector<std::string>>{{"--ngram-draft-tokens", "64"},
+    for (const auto& tail : std::vector<std::vector<std::string>>{{"--ngram-draft-tokens", "128"},
                                                                   {"--ngram-draft-tokens", "sometimes"},
                                                                   {"--ngram-min-match", "3"},
                                                                   {"--spec", "none"}}) {
@@ -505,7 +505,7 @@ int main() {
         for (const auto& tail : std::vector<std::vector<std::string>>{
                  {"--draft-tokens", std::to_string(neural_limit + 1)},
                  {"--ngram-draft-tokens", "-1"},
-                 {"--ngram-draft-tokens", "64"},
+                 {"--ngram-draft-tokens", "128"}, // a model may take fewer
                  {"--ngram-min-match", "65"}}) {
             std::vector<std::string> arguments{"infernix-serve",
                                                "model.ninfer",
@@ -605,7 +605,7 @@ int main() {
                       "a later tree table did not replace auto");
     for (const auto& tail : std::vector<std::vector<std::string>>{
              {"--draft-tree-nodes", "8"}, // below draft tokens + 2
-             {"--draft-tree-nodes", "65"}, // a model may take fewer: the option matrix
+             {"--draft-tree-nodes", "129"}, // a model may take fewer: the option matrix
              {"--draft-tree-nodes", "12,,0"},
              {"--draft-tree-nodes", "12,12,12,12,12,12,12,12,12"},
              {"--draft-tree-nodes", "12x"},
@@ -1119,6 +1119,12 @@ int main() {
                       "--ram-free-mib must default to 4 GiB");
     failures += check(parse({"infernix-serve", "model.ninfer", "--ram-free-mib", "6144"}).ram_free_bytes == (6144ULL << 20),
                       "--ram-free-mib must set the RAM left free");
+    // --keep-awake: the PC does not go to sleep while requests run unless it is off.
+    failures += check(parse({"infernix-serve", "model.ninfer"}).keep_awake &&
+                          !parse({"infernix-serve", "model.ninfer", "--keep-awake", "off"}).keep_awake &&
+                          parse({"infernix-serve", "model.ninfer", "--keep-awake", "on"}).keep_awake,
+                      "--keep-awake must default to on and parse off and on");
+
     // --ram-resize: the RAM tiers follow memory pressure unless it is off.
     failures += check(parse({"infernix-serve", "model.ninfer"}).ram_resize &&
                           !parse({"infernix-serve", "model.ninfer", "--ram-resize", "off"}).ram_resize &&

@@ -1744,8 +1744,8 @@ int test_common_objects() {
     const ApiError queue_answer =
         request_error_to_api_error(expired, "structured_outputs.grammar", {}, 30);
     failures += check(queue_answer.status == 503 && queue_answer.code == "request_queue_timeout" &&
-                          queue_answer.retry_after_seconds == 30,
-                      "a queue timeout maps to 503 with its Retry-After");
+                          queue_answer.retry_after_seconds == 1,
+                      "a queue timeout maps to 503 and asks the client back at once");
     const ApiError overloaded = request_error_to_api_error(
         infernix::RequestError(infernix::RequestErrorKind::Overloaded, "full"),
         "structured_outputs.grammar", {}, 30);
@@ -1763,8 +1763,8 @@ int test_common_objects() {
         write_anthropic_error(anthropic, queue_answer, "req_test");
         httplib::Response plain;
         write_openai_error(plain, request_error_to_api_error(expired));
-        failures += check(openai.status == 503 && openai.get_header_value("Retry-After") == "30" &&
-                              anthropic.get_header_value("Retry-After") == "30" &&
+        failures += check(openai.status == 503 && openai.get_header_value("Retry-After") == "1" &&
+                              anthropic.get_header_value("Retry-After") == "1" &&
                               !plain.has_header("Retry-After"),
                           "the error writers send Retry-After exactly when the answer carries one");
     }

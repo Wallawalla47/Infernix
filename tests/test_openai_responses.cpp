@@ -666,10 +666,37 @@ int test_response_output_history_round_trip() {
     int failures = 0;
     failures += check(
         built.output_history.size() == 1 && replay.prompt.input_turns.size() == 5 &&
-            built.output_items[0].at("encrypted_content") == outcome.reasoning &&
+            built.output_items[0].at("encrypted_content") == "infernix-reasoning:" + outcome.reasoning &&
             same_assistant_turn(replay.prompt.input_turns[1], built.output_history[0]) &&
             same_assistant_turn(replay.prompt.input_turns[1], plain_replay.prompt.input_turns[1]),
         "Reasoning Items did not round-trip without changing prompt or cache semantics");
+
+    // A client that keeps the opaque field alone sends an Item without `content`, or with a null or an empty one.
+    const auto resent = [&](const std::function<void(Json&)>& change) {
+        Json items = input;
+        for (Json& item : items) {
+            if (item.at("type") == "reasoning") { change(item); }
+        }
+        return Json{{"model", "m"}, {"input", std::move(items)}, {"store", false}};
+    };
+    const std::vector<std::function<void(Json&)>> forms{[](Json& item) { item.erase("content"); }, [](Json& item) { item["content"] = nullptr; },
+                                                        [](Json& item) { item["content"] = Json::array(); }};
+    for (std::size_t form = 0; form < forms.size(); ++form) {
+        bool same = false;
+        try {
+            const OpenAIResponsesCreateRequest alone = parse_openai_responses_create_request(resent(forms[form]), limits());
+            same = alone.prompt.input_turns.size() == 5 && same_assistant_turn(alone.prompt.input_turns[1], plain_replay.prompt.input_turns[1]);
+        } catch (const std::exception&) {}
+        failures += check(same, "the server's own encrypted_content, sent back alone, did not restore the reasoning");
+    }
+    failures += check(api_error([&] {
+                          (void)parse_openai_responses_create_request(resent([](Json& item) {
+                                                                          item.erase("content");
+                                                                          item["encrypted_content"] = "gAAAAABopaque";
+                                                                      }),
+                                                                      limits());
+                      }).code == "reasoning_content_not_supported",
+                      "another provider's encrypted_content without its content was not refused by name");
     const auto edit_item =
         std::find_if(built.output_items.begin(), built.output_items.end(), [](const Json& item) {
             return item.at("type") == "function_call" && item.at("name") == "Edit";
@@ -1103,6 +1130,33 @@ int test_custom_tools() {
     }
     failures += check(saw_added && delta == patch && saw_input_done && saw_item_done && saw_function_event,
                       "SSE streams a custom call's input through the custom_tool_call_input events");
+
+    // On the constrained route the call ends with its own last step, before the call after it begins (Codex starts a tool
+    // on its Item's end).
+    OpenAIResponsesEventStream constrained("resp_custom_constrained", 1, stream_request, {});
+    (void)constrained.start();
+    const std::string arguments = Json{{"input", patch}}.dump();
+    std::vector<std::string> first = constrained.tool_call_delta({.index = 0, .name = "apply_patch", .arguments = arguments.substr(0, 20)});
+    failures += check(first.size() == 1 && parse_event(first[0]).at("type") == "response.output_item.added",
+                      "a custom call's Item did not open alone with its first step");
+    std::vector<std::string> ended;
+    for (const std::string& wire : constrained.tool_call_delta({.index = 0, .arguments = arguments.substr(20), .complete = true})) {
+        const Json event = parse_event(wire);
+        ended.push_back(event.at("type").get<std::string>());
+        if (ended.back() == "response.output_item.done") {
+            failures += check(event.at("item").at("input") == patch && event.at("item").at("status") == "completed",
+                              "a custom call that ended carries other input");
+        }
+    }
+    failures += check(ended == std::vector<std::string>{"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
+                                                        "response.output_item.done"},
+                      "a custom call did not end with its own last step");
+    (void)constrained.tool_call_delta({.index = 1, .name = "shell", .arguments = "{}", .complete = true});
+    const OpenAIResponsesStreamFinish constrained_finish = constrained.finish(outcome);
+    failures += check(constrained_finish.events_before_terminal.empty() &&
+                          constrained_finish.response.body.at("output").at(0).at("input") == patch &&
+                          constrained_finish.response.body.at("output").at(1).at("type") == "function_call",
+                      "a finished turn repeated a call that had ended");
 
     const Json history = {
         {"model", "m"},
@@ -1560,6 +1614,14 @@ int test_client_tool_search_and_additional_tools() {
                           finished.response.body.at("output").at(0).at("id").get<std::string>() ==
                               done_id,
                       "a streamed client search call was not emitted as its Item");
+    OpenAIResponsesEventStream constrained("resp_client_constrained", 1, stream_request, {});
+    (void)constrained.start();
+    const std::vector<std::string> whole =
+        constrained.tool_call_delta({.index = 0, .name = "tool_search", .arguments = R"({"goal":"eta"})", .complete = true});
+    failures += check(whole.size() == 2 && parse_event(whole[1]).at("type") == "response.output_item.done" &&
+                          parse_event(whole[1]).at("item").at("arguments").at("goal") == "eta" &&
+                          constrained.finish(outcome).events_before_terminal.empty(),
+                      "a client search call did not end with its own last step, once");
 
     // The client answers with tool_search_output; the loaded function is callable afterwards.
     Json answered     = body;
@@ -1748,7 +1810,7 @@ int test_response_object() {
         check(response.at("reasoning").at("summary") == "concise" &&
                   json_unordered_eq(response.at("output")[0].at("summary"), summary) &&
                   response.at("output")[0].at("content")[0].at("text") == "thought" &&
-                  response.at("output")[0].at("encrypted_content") == "thought",
+                  response.at("output")[0].at("encrypted_content") == "infernix-reasoning:thought",
               "reasoning placeholders preserve raw reasoning in both replays");
     failures += check(response.at("max_output_tokens").is_null(),
                       "omitted output budget remains null in the response");
@@ -1792,7 +1854,7 @@ int test_response_object() {
                           limited.body.at("completed_at").is_null() &&
                           limited.body.at("output").size() == 1 &&
                           limited.body.at("output")[0].at("type") == "reasoning" &&
-                          limited.body.at("output")[0].at("encrypted_content") == "thought",
+                          limited.body.at("output")[0].at("encrypted_content") == "infernix-reasoning:thought",
                       "reasoning-only incomplete output does not invent an empty message");
 
     GenerationOutcome tools = sample_outcome();
@@ -2012,7 +2074,7 @@ int test_sse_sequence_and_failures() {
             failures += check(payload.at("output_index") == 0 &&
                                   payload.at("item").at("id") == reasoning_id &&
                                   json_unordered_eq(payload.at("item").at("summary"), summary) &&
-                                  payload.at("item").at("encrypted_content") == "thought",
+                                  payload.at("item").at("encrypted_content") == "infernix-reasoning:thought",
                               "reasoning output_item.done carries the complete raw mirror");
         } else if (type.starts_with("response.reasoning_summary_")) {
             failures +=
@@ -2071,7 +2133,7 @@ int test_sse_sequence_and_failures() {
             parse_event(wire.back())
                     .at("response")
                     .at("output")[0]
-                    .at("encrypted_content") == "thought" &&
+                    .at("encrypted_content") == "infernix-reasoning:thought" &&
             text_deltas == "answer",
         "SSE starts, reconstructs output, and terminates canonically");
     failures +=
@@ -2316,8 +2378,8 @@ int test_late_reasoning_stream() {
                               deltas[first_id] == "first" && deltas[late_id] == "second" &&
                               output[0].at("content").at(0).at("text") == "first" &&
                               output[2].at("content").at(0).at("text") == "second" &&
-                              output[0].at("encrypted_content") == "first" &&
-                              output[2].at("encrypted_content") == "second" &&
+                              output[0].at("encrypted_content") == "infernix-reasoning:first" &&
+                              output[2].at("encrypted_content") == "infernix-reasoning:second" &&
                               output[1].at("content").at(0).at("text") == "AB",
                           "late reasoning: each Item holds its own text, the message the joined text");
         Json input = output;

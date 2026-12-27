@@ -376,13 +376,20 @@ std::string parse_reasoning_item(const Json& item, Json& canonical) {
         !item.at("summary").is_array()) {
         bad_request("reasoning summary must be an array", "input");
     }
-    if (!item.contains("content") || !item.at("content").is_array()) {
-        bad_request("reasoning Item must contain a content array", "input");
+    // A client may keep the opaque field alone: ours holds the reasoning (kReasoningMirrorMark).
+    Json parts = item.value("content", Json());
+    if (parts.is_null() && has_encrypted) { parts = Json::array(); }
+    if (!parts.is_array()) { bad_request("reasoning Item must contain a content array", "input"); }
+    if (parts.empty() && has_encrypted) {
+        const std::string& blob = item.at("encrypted_content").get_ref<const std::string&>();
+        if (blob.starts_with(kReasoningMirrorMark) && blob.size() > kReasoningMirrorMark.size()) {
+            parts.push_back(Json{{"type", "reasoning_text"}, {"text", blob.substr(kReasoningMirrorMark.size())}});
+        }
     }
 
     std::string text;
     Json content = Json::array();
-    for (const Json& part : item.at("content")) {
+    for (const Json& part : parts) {
         if (!part.is_object() || !part.contains("type") || !part.at("type").is_string() ||
             part.at("type").get<std::string>() != "reasoning_text" || !part.contains("text") ||
             !part.at("text").is_string()) {

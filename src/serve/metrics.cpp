@@ -96,6 +96,7 @@ void Metrics::done(const GenerationOutcome& outcome, std::optional<double> wall_
     requests_.tool_required_arguments_missing += outcome.tool_call_parse.required_arguments_missing;
     requests_.tool_notation_calls += outcome.tool_call_parse.notation_calls;
     requests_.tool_repeated_call_text += outcome.tool_call_parse.repeated_call_text ? 1U : 0U;
+    requests_.repeated_answer_text += outcome.tool_call_parse.repeated_answer_text ? 1U : 0U;
     requests_.duration.observe(outcome.timings.total_seconds);
     if (wall_seconds) { requests_.wall.observe(*wall_seconds); }
     // A response of several generations (server-side tools) carries their summed queue wait.
@@ -220,7 +221,7 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready) const {
     COUNTER(device_memory_recoveries, "device_memory_recoveries_total",
             "Units that ran out of device memory, recovered by failing the running and paused requests.");
     COUNTER(workspace_overflow_recoveries, "workspace_overflow_recoveries_total",
-            "Units whose workspace arena was too small (an engine defect), recovered by failing the running and "
+            "Units that did not fit their workspace or plan (an engine defect), recovered by failing the running and "
             "paused requests.");
     COUNTER(prompt_tokens, "prompt_tokens_total",
             "Full input tokens counted once on initial binding.");
@@ -404,6 +405,8 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready) const {
             "(published as written; strict tools cannot).");
     counter("tool_call_repeated_text_total", requests.tool_repeated_call_text, 0U,
             "Requests ended inside a tool call whose text only repeated itself (finish reason: the output limit).");
+    counter("constrained_answer_repeated_text_total", requests.repeated_answer_text, 0U,
+            "Requests ended inside a string of a JSON answer that only repeated itself (finish reason: the output limit).");
     counter("tool_call_notation_total", requests.tool_notation_calls, 0U,
             "Generated tool calls read from an XML notation the model was not given (Inkling 2: a text block of "
             "<invoke name=...> calls).");

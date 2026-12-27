@@ -1,3 +1,10 @@
+# Windows kept awake while requests or downloads run: for infernix-serve and the launcher, with nothing of the Engine.
+add_library(infernix_keep_awake STATIC
+  keep_awake.cpp
+)
+infernix_internal_includes(infernix_keep_awake)
+target_link_libraries(infernix_keep_awake PUBLIC Threads::Threads)
+
 add_library(infernix_serve STATIC
   http_transport.cpp
   request_validation.cpp
@@ -42,4 +49,4 @@ infernix_internal_includes(infernix_serve)
 target_link_libraries(infernix_serve
   PUBLIC infernix_engine Threads::Threads infernix::json infernix::httplib
   PRIVATE infernix_product_config infernix_media_acquire infernix_media_decode infernix_media_pdf infernix_core
-          infernix_product_logging infernix_grammar infernix_text infernix_cuda_runtime)
+          infernix_product_logging infernix_keep_awake infernix_grammar infernix_text infernix_cuda_runtime)

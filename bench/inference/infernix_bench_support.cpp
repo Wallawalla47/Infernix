@@ -608,7 +608,7 @@ std::string usage_text(std::string_view program) {
         << "  --dynamic-ablation on|off  Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Flash-Next; a gated sidecar: each prompt stock unless its gate cuts it\n"
         << "  --spec-min-p <p>           MTP (Flash-Next: fixed --draft-tokens only), Flash-Next DFlash2\n"
         << "                             draft-confidence gate 0..1 (default 0: every draft)\n"
-        << "  --ngram-draft-tokens <n>   copy proposals 1..63; 0 disables (default: 0)\n"
+        << "  --ngram-draft-tokens <n>   copy proposals 1..63 (Muse Glimmer 1.5: 1..127); 0 disables (default: 0)\n"
         << "  --ngram-min-match <n>      copy admission 4..64 (default: 12)\n"
         << "  --ngram-tree-nodes <n>     tree columns 4..32 where copy sources diverge (default: 0 = off)\n"
         << "  --draft-tree-nodes <auto|list>  DFlash2 tree verification (default: off): auto\n"

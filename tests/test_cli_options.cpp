@@ -242,7 +242,7 @@ int run_tests() {
         failures +=
             check(rejects([&] {
                       (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", backend,
-                                   "--draft-tokens", "5", "--ngram-draft-tokens", "64"});
+                                   "--draft-tokens", "5", "--ngram-draft-tokens", "128"});
                   }),
                   "CLI admitted unsupported ngram width");
     }

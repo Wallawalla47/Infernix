@@ -215,9 +215,10 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     // Which drafter combinations a model supports is the model Program's decision (Qwen3.5
     // verifies copy proposals only beside a neural drafter; Qwen4 also alone).
     // Copies startup may choose by itself take the same minimum match.
-    if (copies && (options.ngram_draft_tokens > 63 || options.ngram_min_match < 4 ||
+    // The widest of any model (Muse Glimmer 1.5's): the Engine refuses what the artifact's own takes less of.
+    if (copies && (options.ngram_draft_tokens > 127 || options.ngram_min_match < 4 ||
                    options.ngram_min_match > 64)) {
-        throw std::invalid_argument("ngram drafts must be 1..63 with a minimum match of 4..64");
+        throw std::invalid_argument("ngram drafts must be 1..63 (Muse Glimmer 1.5: 1..127) with a minimum match of 4..64");
     }
     if (options.ngram_draft_tokens_auto && !speculation_requested(options)) {
         throw std::invalid_argument("--ngram-draft-tokens auto requires a --spec drafter or auto");
@@ -232,9 +233,9 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
             throw std::invalid_argument("automatic tree widths take no --draft-tree-nodes table");
         }
         for (const std::uint32_t nodes : options.draft_tree_nodes) {
-            if (nodes != 0 && (nodes < options.draft_tokens + 2U || nodes > 64U)) { // a model may take fewer
+            if (nodes != 0 && (nodes < options.draft_tokens + 2U || nodes > 128U)) { // a model may take fewer
                 throw std::invalid_argument(
-                    "--draft-tree-nodes entries must be 0 or in [draft tokens + 2, 64]");
+                    "--draft-tree-nodes entries must be 0 or in [draft tokens + 2, 128]");
             }
         }
     }

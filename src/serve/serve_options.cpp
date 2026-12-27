@@ -116,6 +116,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--device"},
     ServeOptionArity{"--ram-free-mib"},
     ServeOptionArity{"--ram-resize"},
+    ServeOptionArity{"--keep-awake"},
     ServeOptionArity{"--cpu-rates"},
     ServeOptionArity{"--expert-ram-mib"},
     ServeOptionArity{"--expert-ram-layout"},
@@ -610,6 +611,10 @@ std::string serve_usage_text(const char* argv0) {
            "                             available, until --ram-free-mib is, and take it\n"
            "                             back once --ram-free-mib plus 1 GiB stays free;\n"
            "                             off keeps their startup sizes\n"
+           "  --keep-awake on|off        on (default): Windows does not go to sleep while a\n"
+           "                             request runs, or within ten minutes of the last\n"
+           "                             one (an agent's tools run between its requests);\n"
+           "                             the screen may still turn off. No effect on Linux\n"
            "  --cpu-rates saved|measure  Qwen4 and Mistral 5 CPU expert teams. Saved\n"
            "                             (default) uses matching rates beside the expert\n"
            "                             state or measures on first use. Measure probes\n"
@@ -836,12 +841,13 @@ std::string serve_usage_text(const char* argv0) {
            "                             Mistral 5 Nano: one size, 4-32, for one-request\n"
            "                             rounds of --spec mtp (no auto). Muse Glimmer 1.5\n"
            "                             always verifies trees with --draft-tokens auto: N, a\n"
-           "                             multiple of 4 in 8-64 (default 64), only bounds a\n"
+           "                             multiple of 4 in 8-128 (default 128), only bounds a\n"
            "                             request's share of a round\n"
            "  --draft-tree-paths N       most branches per tree, 2-8 (default 8; Flash-Next,\n"
            "                             Qwen4-35B-A3B, Inkling 2 and Nano: at most 3; not\n"
            "                             Muse Glimmer 1.5)\n"
            "  --ngram-draft-tokens N     propose N verified ngram copies per round, 1-63 (0 off;\n"
+           "                             Muse Glimmer 1.5: 1-127;\n"
            "                             Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2: 1-15;\n"
            "                             Mistral 5 Nano: 1-15 in rounds of one request);\n"
            "                             auto: the window measured for the configuration, which\n"
@@ -1116,6 +1122,12 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
         }
         if (arg == "--weights") {
             options.weights = product::parse_dense_weights(require_value("--weights"));
+            continue;
+        }
+        if (arg == "--keep-awake") {
+            const std::string mode = require_value("--keep-awake");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--keep-awake must be on or off"); }
+            options.keep_awake = mode == "on";
             continue;
         }
         if (arg == "--gpu-step-trace") {

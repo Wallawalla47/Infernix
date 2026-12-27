@@ -257,7 +257,10 @@ int main() {
     outcome.tool_call_parse.required_arguments_missing = 3;
     outcome.tool_call_parse.notation_calls             = 2;
     outcome.tool_call_parse.repeated_call_text         = true;
+    outcome.tool_call_parse.repeated_answer_text       = true;
     metrics.done(outcome);
+    check(metrics.render(running, false).find("infernix_constrained_answer_repeated_text_total 1\n") != std::string::npos,
+          "a request that ended in a repeated JSON string is counted");
     check(metrics.render(running, false).find("infernix_tool_call_repeated_text_total 1\n") != std::string::npos,
           "a call ended for repeating its text must reach the metrics");
     check(metrics.render(running, false).find("infernix_tool_call_required_arguments_missing_total 3\n") !=

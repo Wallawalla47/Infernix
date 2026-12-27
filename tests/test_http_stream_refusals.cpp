@@ -177,8 +177,9 @@ int test_admission_refusals(RefusingBackend& backend, httplib::Client& client) {
             if (!result) { continue; }
             failures += check(result->status == (route.anthropic ? anthropic_status : openai_status),
                               what + ": status " + std::to_string(result->status));
-            failures += check(result->get_header_value("Retry-After") == std::to_string(kRetryAfter),
-                              what + ": no Retry-After of the admission window");
+            // A client whose wait expired comes back at once, one refused by a full queue after the admission window.
+            failures += check(result->get_header_value("Retry-After") == std::to_string(answer.status == 503 ? 1U : kRetryAfter),
+                              what + ": Retry-After is " + result->get_header_value("Retry-After"));
             failures += check(!event_stream(result) && result->get_header_value("Content-Type")
                                                            .starts_with("application/json"),
                               what + ": the refusal opened an event stream");
@@ -213,7 +214,7 @@ int test_queued_streams(RefusingBackend& backend, httplib::Client& client) {
         if (!result) { continue; }
         if (std::string_view(route.path) == "/v1/chat/completions") {
             failures += check(result->status == 503 && !event_stream(result) &&
-                                  result->get_header_value("Retry-After") == std::to_string(kRetryAfter),
+                                  result->get_header_value("Retry-After") == "1",
                               what + ": not the plain queue-timeout status: " + std::to_string(result->status));
             const Json body = Json::parse(result->body, nullptr, false);
             failures += check(body.is_object() && body.contains("error") &&

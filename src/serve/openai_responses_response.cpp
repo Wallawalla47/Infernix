@@ -258,11 +258,11 @@ Json reasoning_summary(const OpenAIResponsesCreateRequest& request) {
 }
 
 // Mirror raw reasoning into the opaque field requested by Harness. This is deliberately not
-// encryption; replayed prompt and cache semantics continue to come only from reasoning_text.
+// encryption. The mark tells it from another provider's blob when a client sends the field back alone.
 void add_reasoning_encrypted_content(Json& item, const OpenAIResponsesCreateRequest& request,
                                      const std::string& reasoning) {
     if (request.include_reasoning_encrypted_content) {
-        item["encrypted_content"] = reasoning;
+        item["encrypted_content"] = std::string(kReasoningMirrorMark) + reasoning;
     }
 }
 
@@ -800,6 +800,32 @@ public:
         return events;
     }
 
+    // Whether a streamed call of this kind ends with its last step. A hosted search's Item waits for its round.
+    [[nodiscard]] static bool completes_alone(CallKind kind) { return kind != CallKind::HostedSearch; }
+
+    // A call's arguments are whole: its done events (Codex starts a tool on its Item's end, before the calls after it).
+    std::vector<std::string> complete_call(std::size_t index) {
+        const StreamedCall& call = calls[index];
+        if (call.kind == CallKind::Function) { return complete_function(index, "completed"); }
+        std::vector<std::string> events;
+        if (call.kind == CallKind::Custom) {
+            append_custom_input(events, ids.function_calls[index], call.output_index, custom_tool_input(call.arguments));
+        }
+        events.push_back(sse(event("response.output_item.done",
+                                   Json{{"output_index", call.output_index}, {"item", streamed_item(index, "completed", false)}})));
+        return events;
+    }
+
+    // The custom tool's input, as OpenAI streams it (Codex reads the delta by item_id).
+    void append_custom_input(std::vector<std::string>& events, const std::string& item_id, int output_index, const std::string& input) {
+        if (!input.empty()) {
+            events.push_back(sse(event("response.custom_tool_call_input.delta",
+                                       Json{{"item_id", item_id}, {"output_index", output_index}, {"delta", input}})));
+        }
+        events.push_back(sse(event("response.custom_tool_call_input.done",
+                                   Json{{"item_id", item_id}, {"output_index", output_index}, {"input", input}})));
+    }
+
     // A function call's arguments are whole: its done events.
     std::vector<std::string> complete_function(std::size_t index, const char* status) {
         const StreamedCall& call = calls[index];
@@ -813,8 +839,8 @@ public:
     }
 
     // Streams a generation's calls, then the tool_search_output of each hosted search among them.
-    // Streamed calls are the generation's, and at most one more that the turn's end cut: a function
-    // call completed with its last step, the others complete here; the cut one closes incomplete.
+    // Streamed calls are the generation's, and at most one more that the turn's end cut: they completed
+    // with their last step, but a hosted search, which completes here; the cut one closes incomplete.
     std::vector<std::string> emit_calls(const OpenAIResponsesRound& round) {
         std::vector<std::string> events;
         const GenerationOutcome& outcome = *round.outcome;
@@ -848,7 +874,7 @@ public:
             const CallKind kind                     = call_kind(request, round, position);
             const std::string& item_id              = ids.function_calls[position];
             const bool streamed                     = position < calls.size();
-            if (streamed && kind == CallKind::Function) { continue; }
+            if (streamed && completes_alone(kind)) { continue; }
             const int output_index = streamed ? calls[position].output_index : next_output_index++;
             if (!streamed) {
                 events.push_back(sse(event(
@@ -857,16 +883,7 @@ public:
                          {"item", call_item(request, round, position, ids, "in_progress", true)}})));
             }
             if (kind == CallKind::Custom) {
-                // The custom tool's input, as OpenAI streams it (Codex reads the delta by item_id).
-                const std::string input = custom_tool_input(call.arguments_json);
-                if (!input.empty()) {
-                    events.push_back(sse(event(
-                        "response.custom_tool_call_input.delta",
-                        Json{{"item_id", item_id}, {"output_index", output_index}, {"delta", input}})));
-                }
-                events.push_back(sse(event(
-                    "response.custom_tool_call_input.done",
-                    Json{{"item_id", item_id}, {"output_index", output_index}, {"input", input}})));
+                append_custom_input(events, item_id, output_index, custom_tool_input(call.arguments_json));
             } else if (kind == CallKind::Function) {
                 if (!call.arguments_json.empty()) {
                     events.push_back(sse(event("response.function_call_arguments.delta",
@@ -1066,8 +1083,8 @@ std::vector<std::string> OpenAIResponsesEventStream::tool_call_delta(const infer
     }
     if (delta.complete) {
         call.complete = true;
-        if (call.kind == CallKind::Function) {
-            std::vector<std::string> done = s.complete_function(delta.index, "completed");
+        if (Impl::completes_alone(call.kind)) {
+            std::vector<std::string> done = s.complete_call(delta.index);
             events.insert(events.end(), std::make_move_iterator(done.begin()),
                           std::make_move_iterator(done.end()));
         }

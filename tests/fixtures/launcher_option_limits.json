@@ -98,6 +98,7 @@
     "muse_glimmer_text": {
       "--prefill-chunk": {"min": 1, "max": 2048, "default": 2048},
       "--top-k": {"max": 64},
+      "--ngram-draft-tokens": {"max": 127},
       "--host-context-mib": {"min": 1},
       "--cache-tap-ladder": {"min": 0},
       "--cache-tap-min-gap": {"min": 0},
@@ -150,6 +151,8 @@
     "--expert-tail-skip max qwen3_5_moe_text": "the 122B's experts a token, read with the artifact",
     "--expert-tail-skip max qwen4_exp_text": "refused once the artifact is open",
     "--expert-tail-skip max qwen4_moe_text": "refused once the artifact is open",
+    "--ngram-draft-tokens max qwen3_5_text": "refused once the artifact is open",
+    "--ngram-draft-tokens max qwen3_5_moe_text": "refused once the artifact is open",
     "--ngram-draft-tokens max qwen4_exp_text": "refused once the artifact is open",
     "--ngram-draft-tokens max qwen4_moe_text": "refused once the artifact is open",
     "--cache-taps-per-request max inkling2_loop_text": "documented for every model, checked by the Qwen starts",

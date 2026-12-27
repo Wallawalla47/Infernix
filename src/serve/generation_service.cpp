@@ -2,6 +2,7 @@
 #include "serve/generation_service.h"
 #include "serve/joined_threads.h"
 
+#include "serve/keep_awake.h"
 #include "product/media_acquire/acquire.h"
 #include "serve/documents.h"
 #include "serve/output_overlap.h"
@@ -48,6 +49,7 @@ struct RequestLifetime {
     std::shared_ptr<RequestCapacity> capacity;
     std::chrono::steady_clock::time_point started;
     std::chrono::steady_clock::time_point deadline;
+    KeepAwake::Hold awake;
 };
 
 std::uint32_t output_token_intervals(const GenerationOutcome& outcome) noexcept {
@@ -180,7 +182,9 @@ ApiError request_error_to_api_error(const infernix::RequestError& exception,
         error.status = 503;
         error.type   = "server_error";
         error.code   = "request_queue_timeout";
-        error.retry_after_seconds = retry_after_seconds;
+        // Back at once: this client has waited its whole window, and OpenAI's SDK obeys the header, so a lane that frees a
+        // second later stood empty for the rest of another window. A full queue (Overloaded) keeps the window.
+        error.retry_after_seconds = std::min(retry_after_seconds, 1U);
         break;
     case infernix::RequestErrorKind::Cancelled:
         error.param.clear();
@@ -229,7 +233,7 @@ using Clock = std::chrono::steady_clock;
         error.status = 503;
         error.type   = "server_error";
         error.code   = "request_queue_timeout";
-        error.retry_after_seconds = retry_after_seconds;
+        error.retry_after_seconds = std::min(retry_after_seconds, 1U); // as the queue's own timeout above
         break;
     case infernix::product::media_acquire::ErrorKind::Cancelled:
         throw_preparation_cancelled();
@@ -540,6 +544,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     }
     prefix_misses_ = std::make_unique<PrefixMissTracker>(std::move(windows));
     request_capacity_ = std::make_shared<RequestCapacity>(request_lifetime_capacity(options_));
+    if (options_.keep_awake) { keep_awake_ = std::make_shared<KeepAwake>(std::chrono::minutes(10)); }
     count_capacity_ = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.decision_lanes +
         options_.max_pending_requests);
@@ -550,8 +555,10 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
 std::shared_ptr<RequestLifetime>
 GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy, bool admitted,
                                             std::optional<Clock::time_point> shared_deadline) const {
-    return acquire_lifetime(request_capacity_, deadline_policy, "inference request queue is full",
-                            admitted, shared_deadline);
+    auto lifetime = acquire_lifetime(request_capacity_, deadline_policy, "inference request queue is full",
+                                     admitted, shared_deadline);
+    if (keep_awake_) { lifetime->awake = keep_awake_->hold(); }
+    return lifetime;
 }
 
 std::shared_ptr<RequestLifetime>

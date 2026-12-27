@@ -16,6 +16,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -37,6 +38,8 @@ void add_wire_function_identity(JsonObject& object, const OpenAIResponsesFunctio
 inline constexpr const char* kCustomToolInputParameter = "input";
 // The Engine-side function name of the `tool_search` tool.
 inline constexpr const char* kToolSearchFunctionName = "tool_search";
+// What a reasoning Item's encrypted_content starts with here; the raw reasoning follows it.
+inline constexpr std::string_view kReasoningMirrorMark = "infernix-reasoning:";
 
 // One thing a hosted tool search loads: the deferred functions of a namespace, or one top-level
 // deferred function or custom tool.

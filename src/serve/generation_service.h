@@ -26,6 +26,10 @@
 #include <vector>
 
 namespace infernix::serve {
+class KeepAwake;
+}
+
+namespace infernix::serve {
 
 struct RequestLifetime;
 struct RequestCapacity;
@@ -125,7 +129,7 @@ enum class GenerationConsumerMode : std::uint8_t {
 [[nodiscard]] infernix::product::media_acquire::Policy request_media_policy(const ServeOptions& options);
 
 // Translate Engine request failures into the shared protocol-neutral HTTP error contract. A
-// queue-pressure answer (429 overloaded, 503 queue timeout) carries retry_after_seconds as its
+// queue-pressure answer (429 overloaded; a 503 queue timeout, at most 1 s) carries retry_after_seconds as its
 // Retry-After.
 ApiError
 request_error_to_api_error(const infernix::RequestError& exception,
@@ -445,6 +449,7 @@ private:
     std::unique_ptr<infernix::Engine> engine_;
     // The recent contexts behind GenerationOutcome::prefix_miss.
     std::unique_ptr<PrefixMissTracker> prefix_misses_;
+    std::shared_ptr<KeepAwake> keep_awake_; // ServeOptions::keep_awake; held by every request
     std::shared_ptr<RequestCapacity> request_capacity_;
     // Token counting runs the whole preparation path on handler threads, so it has its own bound:
     // a flood of counts is rejected before it can occupy the threads generation prepares on.

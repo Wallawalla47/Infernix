@@ -104,6 +104,7 @@ Json tool_call_parse_json(const infernix::ToolCallParseDiagnostics& diagnostics)
                 {"fallback_reason",
                  infernix::tool_call_parse_fallback_reason_name(diagnostics.fallback_reason)},
                 {"repeated_call_text", diagnostics.repeated_call_text},
+                {"repeated_answer_text", diagnostics.repeated_answer_text},
                 {"tolerant_recovered", diagnostics.tolerant_recovered},
                 {"recovered_from_reasoning", diagnostics.recovered_from_reasoning}};
 }

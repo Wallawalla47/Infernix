@@ -7,6 +7,11 @@ infernix_add_test(infernix_media_pdf_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_media_pdf.cpp"
   LIBRARIES infernix_media_pdf)
 
+# One request to the system while something runs, withdrawn a while after it (and, on Windows, what the system then reports).
+infernix_add_test(infernix_keep_awake_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_keep_awake.cpp"
+  LIBRARIES infernix_keep_awake $<$<PLATFORM_ID:Windows>:powrprof>)
+
 infernix_add_test(infernix_prompt_input_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_prompt_input.cpp"
   LIBRARIES infernix_product_prompt_input)
