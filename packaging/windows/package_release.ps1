@@ -215,6 +215,36 @@ foreach ($dll in Get-ChildItem -LiteralPath $BuildDir -Filter '*.dll' -File | Wh
     $needed[$package] = $true
     if ($package -eq 'ffmpeg') { $ffmpegDlls += $dll.Name }
 }
+# The Visual C++ runtime goes beside the programs, where Windows looks first. Windows may hold none, or an older one that a
+# game or a tool left: before 14.40 its first lock ends a program of this toolset without a word (IC-D341). The files are the
+# redistributable ones of the Visual Studio that built the release, of its toolset's version or later.
+$runtimeDll = '^(msvcp140|vcruntime140|concrt140)[\w]*\.dll$'
+$runtimeDir = ''
+$runtimeDlls = @()
+for (;;) {
+    $missing = @(Get-ChildItem -LiteralPath $stage -File | Where-Object { $_.Extension -in '.exe', '.dll' } |
+                 ForEach-Object { Get-PeImports $_.FullName } |
+                 Where-Object { $_ -match $runtimeDll -and -not (Test-Path -LiteralPath "$stage\$_") } | Sort-Object -Unique)
+    if ($missing.Count -eq 0) { break }
+    if (-not $runtimeDir) {
+        $record = Get-ChildItem -LiteralPath "$BuildDir\..\..\CMakeFiles" -Directory -ErrorAction SilentlyContinue |
+                  ForEach-Object { "$($_.FullName)\CMakeCXXCompiler.cmake" } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        $compiler = if ($record -and (Get-Content -Raw -LiteralPath $record) -match 'set\(CMAKE_CXX_COMPILER "([^"]+)"\)') { $Matches[1] -replace '/', '\' } else { '' }
+        if ($compiler -notmatch '^(.+)\\Tools\\MSVC\\(\d+\.\d+\.\d+)\\') { throw "cannot tell which Visual C++ built this tree ($compiler): its runtime belongs in the release" }
+        $toolset = [Version]$Matches[2]
+        $runtimeDir = Get-ChildItem -LiteralPath "$($Matches[1])\Redist\MSVC" -Directory -ErrorAction SilentlyContinue |
+                      Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' -and [Version]$_.Name -ge $toolset } | Sort-Object { [Version]$_.Name } |
+                      ForEach-Object { Get-ChildItem -LiteralPath "$($_.FullName)\x64" -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue } |
+                      Select-Object -First 1 -ExpandProperty FullName
+        if (-not $runtimeDir) { throw "Visual Studio's redistributable runtime for toolset $toolset (or a later one) is not installed" }
+    }
+    foreach ($dll in $missing) {
+        if (-not (Test-Path -LiteralPath "$runtimeDir\$dll")) { throw "$dll is not in $runtimeDir" }
+        Copy-To "$runtimeDir\$dll" $stage
+        $runtimeDlls += $dll
+    }
+}
+if ($runtimeDlls) { Write-Host "Visual C++ runtime: $($runtimeDlls -join ', ') from $runtimeDir" }
 # Every DLL a shipped binary imports must ship beside it or belong to Windows: a library the build did not stage
 # (the launcher's libcurl, say) would otherwise leave a release that does not start.
 $system = "$env:SystemRoot\System32"

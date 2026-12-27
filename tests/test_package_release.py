@@ -236,6 +236,42 @@ def test_a_library_the_executables_import_but_the_build_did_not_stage_is_rejecte
     assert fixture.published() == []
 
 
+def visual_studio(fixture: Fixture, base: Path, *redists: str) -> Path:
+    """A Visual Studio of toolset 14.52.1 that built the fixture, with these redistributable runtimes."""
+    vc = base / "Visual Studio" / "VC"
+    record = fixture.build / "CMakeFiles" / "4.4.2"
+    record.mkdir(parents=True)
+    compiler = (vc / "Tools" / "MSVC" / "14.52.1" / "bin" / "Hostx64" / "x64" / "cl.exe").as_posix()
+    (record / "CMakeCXXCompiler.cmake").write_text(f'set(CMAKE_CXX_COMPILER "{compiler}")\n', encoding="utf-8")
+    for version in redists:
+        crt = vc / "Redist" / "MSVC" / version / "x64" / "Microsoft.VC145.CRT"
+        crt.mkdir(parents=True)
+        (crt / "msvcp140.dll").write_bytes(pe_image(["VCRUNTIME140_1.dll"], b"msvcp " + version.encode()))
+        (crt / "vcruntime140_1.dll").write_bytes(pe_image(["KERNEL32.dll"], b"vcruntime " + version.encode()))
+    return vc
+
+
+def test_the_release_brings_the_runtime_of_the_toolset_that_built_it(tmp_path: Path) -> None:
+    # IC-D341: with an older runtime than its toolset's a program ends at its first lock.
+    fixture = Fixture(tmp_path, imports=("pdfium.dll", "avcodec-62.dll", "MSVCP140.dll"))
+    visual_studio(fixture, tmp_path, "14.44.9", "14.52.1")
+    result = fixture.run()
+    assert result.returncode == 0, result.stderr + result.stdout
+    archive = next(fixture.out.glob("infernix-*-windows-x64.zip"))
+    with zipfile.ZipFile(archive) as packed:
+        files = {Path(name).name.lower(): packed.read(name) for name in packed.namelist()}
+    # The runtime that the programs import, and the one that it imports.
+    assert files["msvcp140.dll"].endswith(b"msvcp 14.52.1") and files["vcruntime140_1.dll"].endswith(b"vcruntime 14.52.1")
+
+
+def test_a_release_without_its_runtime_is_not_published(tmp_path: Path) -> None:
+    fixture = Fixture(tmp_path, imports=("pdfium.dll", "avcodec-62.dll", "MSVCP140.dll"))
+    visual_studio(fixture, tmp_path, "14.44.9")
+    result = fixture.run()
+    assert result.returncode != 0 and "redistributable runtime" in " ".join((result.stderr + result.stdout).split())
+    assert fixture.published() == []
+
+
 def test_a_new_port_revision_gets_its_own_source_archive_name(tmp_path: Path) -> None:
     fixture = Fixture(tmp_path)
     info = fixture.vcpkg / "installed" / "vcpkg" / "info"

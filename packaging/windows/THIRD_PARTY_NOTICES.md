@@ -30,6 +30,7 @@ package, under the file name given here.
 | `z.dll` or `libz.dll` | [zlib](https://zlib.net) | zlib licence | `zlib-LICENSE.txt` |
 | `jpeg62.dll` | [libjpeg-turbo](https://libjpeg-turbo.org) (JPEG image decoding) | IJG licence, BSD-3-Clause and zlib licence | `libjpeg-turbo-LICENSE.txt` |
 | `pdfium.dll` | [PDFium](https://pdfium.googlesource.com/pdfium/) (PDF documents), the build of [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) without V8 and XFA; it contains FreeType, HarfBuzz, ICU, Little CMS, libjpeg-turbo, OpenJPEG, libpng, zlib, Abseil, Highway, simdutf, fast_float, Dragonbox, AGG and LLVM libc code | BSD-3-Clause (PDFium); MIT (the packaging); each contained component's own | `pdfium\` (one file per component, and `pdfium-binaries-LICENSE.txt`) |
+| `msvcp140*.dll`, `vcruntime140*.dll` | Microsoft Visual C++ runtime, of the Visual Studio that built the release | Microsoft's licence terms for Visual Studio, whose list of distributable files names them | — |
 
 FFmpeg is used only through its DLLs, unmodified by Infernix, so it can be replaced by another build
 of the same FFmpeg major versions. Its corresponding source is published next to the Infernix
@@ -46,6 +47,4 @@ script and patches) that built these DLLs. The FFmpeg source is also available f
 ## Not included
 
 - The NVIDIA driver supplies `nvcuda.dll` and `nvml.dll`.
-- The Microsoft Visual C++ runtime comes from the Visual C++ Redistributable for Visual Studio
-  2015-2026, which Windows usually already has.
 - Models are downloaded separately and carry their own licences (see each model card).

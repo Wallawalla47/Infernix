@@ -105,8 +105,8 @@ On the IQ3_S GGUF, Strata, Basalt and llama.cpp compute with fewer bits than Inf
 
 1. Download `infernix-<version>-windows-x64.zip` from the
    [latest release](https://github.com/Wallawalla47/Infernix/releases/latest) and unzip it. You need an
-   RTX 50-series GPU with NVIDIA driver 580 or later (no CUDA toolkit), and the Visual C++ redistributable
-   if it is not installed already.
+   RTX 50-series GPU with NVIDIA driver 580 or later (no CUDA toolkit). Keep the zip's files together: the
+   programs need the DLLs beside them.
 2. Run `infernix-launcher.exe`. It opens `http://127.0.0.1:1234` in your browser.
 3. On **Discover**, pick a model (the [recommended ones](#models) are a good start) and press **Download**.
    The launcher also suggests the drafter and n-gram volume the model needs. Models you already have: add
@@ -252,7 +252,7 @@ MTP and DFlash2 drafters and the vision tower ([guide](docs/qwen4-35b-a3b.md)).
 
 **DSpine2 drafter** (optional, any Qwen4-35B-A3B artifact, 389 MB, for long agent sessions at one request):
 [Qwen4-35B-A3B-DSpine2-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix),
-Tencent's [DSpine2 drafter](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) in NVFP4 (`--draft-model FILE`; without
+Tencent's [DSpine2 drafter](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8/tree/52c91fbb36fb9e9e6de6300869b931fd9b18c97e) (its first version) in NVFP4 (`--draft-model FILE`; without
 it the bundled DFlash2 drafter runs). In the launcher, download it on **Discover** and choose it on the model's
 **Configure** page ([measurements](docs/qwen4-35b-a3b.md#tencents-dspine2-drafter)).
 
@@ -789,7 +789,8 @@ build succeeds and PDF documents are refused; `fetch_pdfium.py --archive FILE` u
 downloaded, and `PDFIUM_ROOT` names a tree elsewhere (run `build_native.bat configure` again after adding it).
 
 To run on another PC, copy the DLLs beside the executables; it needs an RTX 50-series GPU, NVIDIA driver 580
-or later and the Visual C++ redistributable. `packaging\windows\package_release.ps1` packs the server, launcher,
+or later and the latest Visual C++ redistributable (with one older than 14.40 the programs end at once, without a
+message). The release zip brings that runtime along. `packaging\windows\package_release.ps1` packs the server, launcher,
 DLLs and licences into a release zip ([third-party notices](packaging/windows/THIRD_PARTY_NOTICES.md)); it
 needs a clean build from a git checkout (or with `INFERNIX_BUILD_ID` set) whose executables carry that exact
 revision, with PDFium, and the FFmpeg source and port record of the installed vcpkg tree. It checks them all, and
