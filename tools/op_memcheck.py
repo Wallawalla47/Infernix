@@ -7,7 +7,7 @@ Runs each CTest entry labelled `gpu` and not `real` under `compute-sanitizer --t
 report to DIR (default: BUILD/op_memcheck) as NAME.txt, the program's own output beside it as NAME.log. An entry passes when its program
 does what it does without the checker (its exit code, or its skip code) and the checker names no error; a program that uses no GPU
 passes as "no kernel". CUDA calls that fail are the program's to judge: some tests ask for more memory than there is. Exit code 1 when
-an entry does not pass. The guards that the tests lay around their buffers find a
+an entry does not pass, when one that was asked for has not been built, and when there is none to run. The guards that the tests lay around their buffers find a
 write next to one; memcheck finds reads as well, and accesses far outside.
 
 It cannot see an access inside another live allocation (a view into one arena), nor a race."""
@@ -35,19 +35,23 @@ UNSUITED = {
 NOTICES = ("Duplicate entry kernels named",)
 
 
-def entries(build: Path, config: str, match: str, skip: str) -> list[dict]:
-    """The CTest entries to run: name, command, folder, variables, limit and skip code."""
+def entries(build: Path, config: str, match: str, skip: str) -> tuple[list[dict], list[str]]:
+    """The CTest entries to run (name, command, folder, variables, limit and skip code), and the names of those asked for that have no
+    program: CTest names a test that was registered and never built, without a command."""
     listed = subprocess.run(["ctest", "--test-dir", str(build), "-C", config, "-L", "gpu", "-LE", "real", "--show-only=json-v1"],
                             capture_output=True, text=True, encoding="utf-8", check=True)
-    found = []
+    found, unbuilt = [], []
     for test in json.loads(listed.stdout)["tests"]:
-        if "command" not in test or not re.search(match, test["name"]) or (skip and re.search(skip, test["name"])):
+        if not re.search(match, test["name"]) or (skip and re.search(skip, test["name"])):
+            continue
+        if "command" not in test:
+            unbuilt.append(test["name"])
             continue
         properties = {p["name"]: p["value"] for p in test.get("properties", [])}
         found.append({"name": test["name"], "command": test["command"], "cwd": properties.get("WORKING_DIRECTORY", str(build)),
                       "env": dict(v.split("=", 1) for v in properties.get("ENVIRONMENT", [])),
                       "seconds": float(properties.get("TIMEOUT", 900)), "skip": properties.get("SKIP_RETURN_CODE")})
-    return found
+    return found, unbuilt
 
 
 def errors(report: str) -> list[str]:
@@ -65,15 +69,21 @@ def main() -> int:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--list", action="store_true", help="name the entries and run nothing")
     args = parser.parse_args()
-    tests = entries(args.build, args.config, args.match, args.skip)
+    tests, unbuilt = entries(args.build, args.config, args.match, args.skip)
     if args.list:
         print("\n".join(t["name"] for t in tests))
+        print("\n".join(f"# not built: {name}" for name in unbuilt))
         print("\n".join(f"# left out: {name}, {why}" for name, why in UNSUITED.items() if re.search(args.skip or "$^", name)))
         return 0
+    if unbuilt:
+        print(f"{len(unbuilt)} not built, so not checked: {', '.join(unbuilt[:8])}{' ...' if len(unbuilt) > 8 else ''}", flush=True)
+    if not tests:
+        print("nothing to run: no entry that was built matches")
+        return 1
     sanitizer = shutil.which("compute-sanitizer") or shutil.which("compute-sanitizer", path=str(Path(os.environ.get("CUDA_PATH", "")) / "bin"))
     if not sanitizer:
         parser.error("compute-sanitizer is not on PATH (it comes with the CUDA toolkit)")
-    out = args.out or args.build / "op_memcheck"
+    out = (args.out or args.build / "op_memcheck").resolve() # each program runs in a folder of its own
     out.mkdir(parents=True, exist_ok=True)
     bad = []
     for test in tests:
@@ -99,8 +109,9 @@ def main() -> int:
             print(f"             {found.count(title)} x {title}", flush=True)
         if not good:
             bad.append(test["name"])
-    print(f"{len(tests) - len(bad)} of {len(tests)} clean" + (f"; look at {', '.join(bad)} in {out}" if bad else ""))
-    return 1 if bad else 0
+    print(f"{len(tests) - len(bad)} of {len(tests)} clean" + (f"; look at {', '.join(bad)} in {out}" if bad else "") +
+          (f"; {len(unbuilt)} not built" if unbuilt else ""))
+    return 1 if bad or unbuilt else 0
 
 
 if __name__ == "__main__":

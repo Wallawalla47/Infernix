@@ -5,9 +5,11 @@ review TX-15).
 
 `cuobjdump -sass BINARY` lists each kernel's instructions per architecture. Each kernel is keyed by
 its stable name (check_cuda_stack.py's: nvcc's per-file ids replaced by the file's name) and its
-architecture; its instructions are compared with addresses and encodings removed, which leaves
-the instruction text and its operands (branch targets are offsets inside the function, so they
-compare too). Exit status 0 when every kernel is identical, 1 when any differs, appears or goes.
+architecture; its instructions are compared with addresses removed: the text, its operands (branch
+targets are offsets inside the function, so they compare too) and the two 64-bit encoded words.
+An instruction listed without exactly two words (sm_70 and later encode every instruction in 128
+bits) is no evidence, and the comparison is refused. Exit status 0 when every kernel is identical,
+1 when any differs, appears or goes, or a listing is incomplete.
 
     python tools/cuda_stack/sass_identity.py BEFORE AFTER [--cuobjdump EXE] [--show N]
 """
@@ -37,31 +39,54 @@ def kernels(binary: Path, cuobjdump: str) -> dict[tuple[str, str], list[list[str
     text = subprocess.run([cuobjdump, "-sass", str(binary)], capture_output=True, text=True, check=True).stdout
     out: dict[tuple[str, str], list[list[str]]] = {}
     arch, current = "", None
+    name = ""
+    incomplete: list[str] = []
+    pending: str | None = None  # the address of the instruction whose second word may still follow
+
+    def settle() -> None:
+        nonlocal pending
+        if pending is not None:
+            body, words = current[-1].split(SEPARATOR, 1)
+            if len(words.split()) != 2:
+                incomplete.append(f"{name} ({arch}) at {pending}: {len(words.split())} of 2 encoded words for `{body}`")
+            pending = None
+
     for raw in text.splitlines():
         line = raw.strip()
         if line.startswith("code for "):
+            settle()
             arch, current = line[len("code for "):], None
         elif line.startswith("Function :"):
-            key = (arch, stable_name(line[len("Function :"):].strip()))
+            settle()
+            name = stable_name(line[len("Function :"):].strip())
             current = []
-            out.setdefault(key, []).append(current)
+            out.setdefault((arch, name), []).append(current)
         elif current is not None and line.startswith(ADDRESS):
             # `/*0040*/   IMAD R1, ... ;   /* 0x... */`: the instruction between the two comments.
-            body = line.split("*/", 1)[1]
+            address, body = line[len(ADDRESS):].split("*/", 1)
             words = ENCODING.findall(line)
             body = body.split("/*", 1)[0].strip()
             if body:
                 # The instruction's two 64-bit words are its machine code: the text, then both words (the second,
                 # which holds the control bits, is on the raw line that follows).
+                settle()
                 current.append(body + SEPARATOR + " ".join(words))
+                pending = address
             elif words and current:
                 current[-1] += " " + " ".join(words)
+            elif words:
+                incomplete.append(f"{name} ({arch}): encoded words {' '.join(words)} follow no instruction")
+    settle()
     # A function header alone is no parsed kernel: a listing in another format, or a truncated one, would otherwise
     # compare equal with nothing decoded.
     empty = sorted(f"{name} ({arch})" for (arch, name), instances in out.items() if any(not i for i in instances))
     if empty:
         shown = ", ".join(empty[:5]) + (f" and {len(empty) - 5} more" if len(empty) > 5 else "")
         raise SystemExit(f"{binary}: {len(empty)} function(s) with no decoded instruction: {shown}")
+    # Without both words the control bits are not compared, so equal text would pass for equal machine code.
+    if incomplete:
+        shown = "; ".join(incomplete[:5]) + (f" and {len(incomplete) - 5} more" if len(incomplete) > 5 else "")
+        raise SystemExit(f"{binary}: incomplete encodings, machine code cannot be compared: {shown}")
     return out
 
 

@@ -170,7 +170,11 @@ def cubin_accesses(cubin: Path) -> dict[str, dict[str, int]]:
             if len(code) != size:  # a section that extends past the end of the file was not read in full
                 raise SystemExit(f"{cubin}: section {name} declares {size} bytes at {offset} but the file holds "
                                  f"{len(code)}")
-            functions[stable_name(name[len(".text."):])] = opcode_counts(code)
+            # Two sections can share a key (nvcc's per-file ids are replaced by the file's name): neither may hide the
+            # other's stores or loads, whatever their order.
+            entry = functions.setdefault(stable_name(name[len(".text."):]), dict.fromkeys(LOCAL_OPCODES.values(), 0))
+            for key, count in opcode_counts(code).items():
+                entry[key] = max(entry[key], count)
     return functions
 
 

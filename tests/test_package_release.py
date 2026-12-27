@@ -303,6 +303,26 @@ def test_an_empty_executable_list_publishes_nothing(tmp_path: Path) -> None:
     assert fixture.published() == []
 
 
+@pytest.mark.parametrize("given, missing", [
+    (["-Executables", "missing.exe"], "missing.exe"),
+    (["-Executables", "infernix-serve.exe,missing.exe"], "missing.exe"),
+    (["-Executables", "infernix-serve.exe, missing.exe"], "missing.exe"),
+    # An unquoted list typed at a PowerShell prompt arrives as two arguments: the second binds to nothing.
+    (["-Executables", "infernix-serve.exe", "missing.exe"], None),
+])
+def test_executable_names_bind_through_powershell_file(tmp_path: Path, given: list[str], missing: str | None) -> None:
+    # IC-D453: `-File` hands the array parameter one string. The missing program stops the script before it stages.
+    fixture = Fixture(tmp_path / "with spaces")
+    result = fixture.run(*given)
+    report = "".join((result.stderr + result.stdout).split())  # PowerShell wraps its error text
+    assert result.returncode != 0
+    if missing is None:
+        assert "positionalparameter" in report, report
+    else:
+        assert f"\\{missing}notfound".replace(" ", "") in report and ",missing.exe" not in report, report
+    assert not fixture.out.exists()
+
+
 def test_a_dll_built_for_another_machine_is_not_shipped_as_x64(tmp_path: Path) -> None:
     # RX-885
     fixture = Fixture(tmp_path)
