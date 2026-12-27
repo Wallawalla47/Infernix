@@ -1013,6 +1013,18 @@ def qwen3_8_flash_next_dflash2(model, recipe, sources):
     _optional(model, recipe)
 
 
+def qwen4_35b_a3b_dflash2(model, recipe, sources):
+    """A Qwen4-35B-A3B DFlash2 drafter as a companion artifact (``tools.convert --components dflash2``), in the
+    formats of the drafter that the 35B artifacts bundle: each layer's MLP (gate/up and down) NVFP4 at 16-bit
+    activations, the other projections ``q8_g32_fp16``, the kernel projections, the selector's hidden projection,
+    norms and codebooks BF16. ``--spec dflash2 --draft-model FILE`` loads it in place of the bundled one."""
+
+    if set(model.components) != {"dflash2"} or model.config.get("architectures") != ["Qwen4MoeForCausalLM"]:
+        raise ValueError("this recipe converts a Qwen4-35B-A3B DFlash2 companion (--components dflash2)")
+    _dflash_drafters(model, recipe)
+    _dflash2_nvfp4_mlp(model, recipe)
+
+
 def _dspine(model, recipe, *, attention, output, mlp, features):
     """A DSpine drafter's projections (tools/convert/dspine.py): each role's format, ``q8_g32_fp16`` by absmax groups
     or ``nvfp4`` (MSE scales, 16-bit activations); the code bridge, norms and derived tables stay BF16. The context
@@ -1218,6 +1230,7 @@ RECIPES = {
     "qwen3_8_flash_next_nvfp4_qad_dense8": qwen3_8_flash_next_nvfp4_qad_dense8,
     "qwen3_8_flash_next_gsq_rco_iq3s": qwen3_8_flash_next_gsq_rco_iq3s,
     "qwen3_8_flash_next_dflash2": qwen3_8_flash_next_dflash2,
+    "qwen4_35b_a3b_dflash2": qwen4_35b_a3b_dflash2,
     "qwen4_35b_a3b_nvfp4": qwen4_35b_a3b_nvfp4,
     "qwen4_35b_a3b_nvfp4_dense8": qwen4_35b_a3b_nvfp4_dense8,
     "qwen4_35b_a3b_fp8": qwen4_35b_a3b_fp8,

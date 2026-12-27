@@ -11,6 +11,7 @@ from tools.convert.methods import cast_direct, grouped_absmax, grouped_mse, impo
 from tools.convert.model import Model, Parameter
 from tools.convert.official_recipes import (
     qwen3_8_flash_next_dflash2,
+    qwen4_35b_a3b_dflash2,
     qwen3_8_flash_next_fp8,
     qwen3_8_flash_next_nvfp4,
     qwen3_8_flash_next_nvfp4_dense8,
@@ -477,6 +478,20 @@ def test_dflash2_companion_takes_the_official_27b_drafter_quantization() -> None
     for key in TARGET_HEADS:
         assert recipe.policies[key] == "A16Only"
         assert key[0] not in recipe.selections
+
+
+def test_35b_dflash2_companion_takes_the_bundled_drafter_formats() -> None:
+    model = _companion()
+    with pytest.raises(ValueError, match="Qwen4-35B-A3B"):  # a Flash-Next drafter
+        qwen4_35b_a3b_dflash2(model, Recipe(model), {})
+    model.target = {"architectures": ["Qwen4MoeForCausalLM"]}
+    recipe = Recipe(model)
+    qwen4_35b_a3b_dflash2(model, recipe, {})
+    for name in D2_Q8:
+        assert _only(recipe.selections, name).format == ("nvfp4" if "/mlp/" in name else Q8), name
+    for name in (*D2_BF16_PROJECTIONS, *D2_DIRECT):
+        assert _only(recipe.selections, name).format == "bf16", name
+    assert recipe.aliases[f"{D2}/attention/context_key"] == f"{D2}/attention/key"
 
 
 def test_dflash2_companion_recipe_refuses_other_models() -> None:
