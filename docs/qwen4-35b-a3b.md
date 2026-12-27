@@ -34,9 +34,9 @@ feature's status (§16).
 - **GPU.** Built and tuned on an RTX 5090 (`sm_120a`, 32 GB).
 - **VRAM.** The Dense8 artifact's weights take 19.7 GiB with every routed expert resident, of which 205 MiB are its
   default route's 8-bit attention parent copies (19.5 GiB under `--a16-activations`). They take 20.3 GiB with the bundled drafters
-  and the proposal head that `--spec auto --lm-head-draft` loads. The experts stay resident when the card's size holds
-  them with a 6 GiB margin and no offload option is given; when what other programs hold at startup leaves too little
-  free VRAM for that, the start warns and runs with the experts offloaded instead of refusing (slower: they then
+  and the proposal head that `--spec auto --lm-head-draft` loads. The experts stay resident when the free VRAM holds
+  them beside the KV cache and the workspace, with half the default prompt chunk if need be, and no offload option is given;
+  otherwise the start warns and runs with the experts offloaded instead of refusing (slower: they then
   stream from RAM). What is left holds the KV cache. With INT8 KV,
   `--max-context auto` took (2026-12-06, an RTX 5090 without a display, two lanes, the default 4,096-token prefill
   chunk):
@@ -200,6 +200,12 @@ infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Q
 ```
 
 - `--max-context auto` takes the largest context one request can hold in the free VRAM; the lanes share that pool.
+  Where other programs hold so much of the card that fewer than 32,768 tokens would fit beside the experts, the experts go to RAM
+  instead, with a context of 262,144 tokens, and the log says so; if they do not fit there either, the start keeps the small context.
+  Measured on 2026-12-27 on an RTX 5090 with the VRAM of a 24 GB card left to it (`--vram-headroom-mib 8443`, one request, INT8 KV, `--spec auto`,
+  Dense8): with the experts in VRAM `--max-context auto` gives 56,512 tokens and prompts are read 2,048 tokens at a time; conversations, essays
+  and JSON lists decode 22 to 54 % faster than with the experts in RAM (18 GiB, 16.8 GiB of them cached in VRAM), edits of a file 1.4 to 2.7 times
+  as fast, since the copies are longer there. The first token of a 12,000-token prompt comes 10 % later. A card that really has 24 GB was not tried.
 - `--kv-dtype int8` stores the KV cache in 8 bits, about half the memory of `bf16`.
 - `--max-concurrency` is 1 unless given. For agents that start subagents take 4: in an agent replay (three sessions at once and eleven subagents, 130 requests, two
   seeds; Dense8, 160,000 tokens of context, RTX 5090, 2026-12-26) the first token came after 0.23 s on average with four lanes and

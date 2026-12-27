@@ -155,30 +155,57 @@ EngineOptions Qwen4Family::normalize(EngineOptions options, const OpenedArtifact
 
 ConstructedFamily<Qwen4Instance> Qwen4Family::construct(EngineOptions& options, DeviceContext& device,
                                                         const StartContext& start) {
-    ConstructedQwen4 made = [&] {
+    // Half the default prompt chunk needs about half its workspace, some hundred MiB that can keep the experts in VRAM on a card of 24 GB.
+    // Not on the reproducible routes, whose replies can depend on the chunk.
+    const auto narrower_chunk = [](EngineOptions asked) {
+        if (asked.prefill_chunk == 0 && asked.fast_paths && asked.purpose == EnginePurpose::Generation) { asked.prefill_chunk = kResidentPrefillChunk / 2; }
+        return asked;
+    };
+    const auto with_resident_experts = [&]() -> ConstructedQwen4 {
         try {
             return construct_qwen4(options, device, start.plan, start.slot_pool, start.shelf);
+        } catch (const ResidentExpertsRefused&) {
+            const EngineOptions narrower = narrower_chunk(options);
+            if (narrower.prefill_chunk == options.prefill_chunk) { throw; }
+            if (start.plan != nullptr) { *start.plan = {}; }
+            ConstructedQwen4 out = construct_qwen4(narrower, device, start.plan, start.slot_pool, start.shelf);
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "prompts are read %u tokens at a time, not %u: that leaves the routed experts room in VRAM", narrower.prefill_chunk, kResidentPrefillChunk);
+            return out;
+        }
+    };
+    ConstructedQwen4 made = [&] {
+        try {
+            return with_resident_experts();
         } catch (const ResidentExpertsRefused& resident) {
             // The card's size chose resident experts, but what other programs hold now leaves too little
             // room: the offloaded route, which needs less VRAM, is tried before refusing (RX-1076), and planned as it starts.
-            const bool automatic      = options.max_context_auto;
+            const EngineOptions asked = options;
             const std::string context = offload_resident_options(options);
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
-                               "the routed experts do not fit in VRAM beside what other programs "
-                               "hold now (%s): starting with them offloaded%s",
+                               "the routed experts do not fit in the VRAM that is free now (%s): starting with them offloaded%s",
                                resident.what(), context.c_str());
             const auto both = [&](const std::string& offloaded) {
                 return std::string(resident.what()) + "; with the experts offloaded: " + offloaded;
             };
             if (start.plan != nullptr) { *start.plan = {}; }
             try {
-                ConstructedQwen4 offloaded = construct_qwen4(options, device, start.plan, start.slot_pool, start.shelf, false);
+                ConstructedQwen4 offloaded = construct_qwen4(options, device, start.plan, start.slot_pool, start.shelf, ResidentExperts::Never);
                 if (start.plan != nullptr) {
+                    if (!start.plan->fits && resident.runs) { throw std::runtime_error(start.plan->error); }
                     if (!start.plan->fits) { start.plan->error = both(start.plan->error); }
-                    else if (automatic) { start.plan->max_context = options.max_context; } // what the start takes for auto
+                    else if (asked.max_context_auto) { start.plan->max_context = options.max_context; } // what the start takes for auto
                 }
                 return offloaded;
-            } catch (const std::exception& offloaded) { throw std::runtime_error(both(offloaded.what())); }
+            } catch (const std::exception& offloaded) {
+                if (!resident.runs) { throw std::runtime_error(both(offloaded.what())); }
+                // The small context is better than no server: too little RAM for the experts, say.
+                publish_diagnostic(asked.diagnostic_observer, DiagnosticLevel::Warning,
+                                   "with the experts offloaded it does not start (%s): they stay in VRAM, beside a small context", offloaded.what());
+                options = narrower_chunk(asked);
+                if (start.plan != nullptr) { *start.plan = {}; }
+                return construct_qwen4(options, device, start.plan, start.slot_pool, start.shelf, ResidentExperts::AnyContext);
+            }
         }
     }();
     if (start.plan != nullptr) { return {}; }

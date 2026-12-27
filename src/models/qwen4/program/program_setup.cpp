@@ -600,10 +600,19 @@ std::size_t ProgramImpl::workspace_bytes(const TextConfig& c, const ProgramOptio
     return bytes;
 }
 
+namespace {
+// The resident table's read: the one the start began, or one begun here; empty for a table read from its volume.
+std::shared_ptr<NgramTableRead> table_read(ProgramOptions& options, const NgramTableConfig& table) {
+    auto read = std::move(options.ngram_read);
+    if (options.ngram_in_ram && read == nullptr) { read = std::make_shared<NgramTableRead>(options.ngram_volume, table); }
+    return read;
+}
+} // namespace
+
 ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext& device, ProgramOptions options)
     : parameters_(parameters), device_(device), c_(parameters.model.config().text),
           options_(std::move(options)),
-          volume_(options_.ngram_volume, ngram_table(), options_.ngram_in_ram), hash_(c_.ple.ngram, 0),
+          volume_(options_.ngram_volume, ngram_table(), table_read(options_, ngram_table()).get()), hash_(c_.ple.ngram, 0),
           plan_(plan_device(options_, parameters.model.config(), dim(parameters.model.resources().public_token_count))) {
     const auto& head = parameters_.draft_head;
     mtp_             = parameters_.mtp.has_value();

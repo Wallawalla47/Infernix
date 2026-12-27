@@ -19,6 +19,7 @@
 
 #include "core/dtype.h"
 #include "core/kv_window_rows.h"
+#include "core/plan_exceeded.h"
 #include "infernix/ops/kv_cache_append.h"
 #include "infernix/ops/rows.h"
 #include "infernix/ops/sampling.h"
@@ -289,8 +290,8 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     // position lies within the row's reservation (reserve_units: its frontier plus max_width_).
     std::int32_t W = 2;
     for (std::int32_t r = 0; r < R; ++r) { W = std::max<std::int32_t>(W, row.path_length[r]); }
-    if (R * W > (neural ? plan_.neural_tree_columns : chain_width_)) {
-        throw std::logic_error("Qwen4: a tree's rows exceed a one-row round's columns");
+    if (!within_plan(R * W <= (neural ? plan_.neural_tree_columns : chain_width_))) {
+        throw PlanExceeded("Qwen4: a tree's rows exceed a one-row round's columns");
     }
 
     // Each path's drafts (verify_token's rows), and its side rows' copy-on-write pages: the lane's pages of the

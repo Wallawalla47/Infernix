@@ -546,7 +546,7 @@ void PrefixCache::write_blocks(std::span<const pc::NodeRef> nodes, cudaStream_t 
 void PrefixCache::poll() {
     while (!captures_.empty()) {
         PendingCapture& c = captures_.front();
-        const cudaError_t status = cudaEventQuery(c.events.back());
+        const cudaError_t status = event_state(c.events.back());
         if (status == cudaErrorNotReady) { break; }
         CUDA_CHECK(status);
         std::optional<std::uint32_t> tail_device;
@@ -587,7 +587,7 @@ void PrefixCache::poll() {
     }
     while (!writes_.empty()) {
         PendingWrite& w = writes_.front();
-        const cudaError_t status = cudaEventQuery(w.done);
+        const cudaError_t status = event_state(w.done);
         if (status == cudaErrorNotReady) { break; }
         CUDA_CHECK(status);
         // Deepest first (the nodes are a lane's path, root first): each joins the Device LRU as its pin drops, and
@@ -602,7 +602,7 @@ void PrefixCache::poll() {
     }
     while (!landing_.empty()) {
         RestoreBatch& batch       = landing_.front();
-        const cudaError_t status = cudaEventQuery(batch.events.back());
+        const cudaError_t status = event_state(batch.events.back());
         if (status == cudaErrorNotReady) { break; }
         CUDA_CHECK(status);
         finish_restore(batch);

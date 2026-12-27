@@ -188,6 +188,10 @@ void ProgramImpl::probe_ngram_volume() noexcept {
     ngram_reads_per_second_              = 0.0;
     if (options_.ngram_in_ram) {
         try {
+            char text[160];
+            std::snprintf(text, sizeof text, "n-gram table: read into RAM in %.1f s, %.1f s of them waited for after the weights",
+                          volume_.resident_read_seconds(), volume_.resident_waited_seconds());
+            diagnostic(text, DiagnosticLevel::Debug);
             if (const std::string why = volume_.resident_lock_failure(); !why.empty()) {
                 diagnostic("the n-gram table is in RAM but the OS would not lock it there (" + why +
                                "); it still serves rows, but under memory pressure the OS may page part of it out "

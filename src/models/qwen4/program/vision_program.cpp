@@ -5,6 +5,7 @@
 // prompt's last call is enqueued (or the lane is released).
 
 #include "models/qwen4/program/program_impl.h"
+#include "core/plan_exceeded.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -212,7 +213,7 @@ void ProgramImpl::vision_step(Lane& lane) {
             column += control.merged_count;
         }
         v.layout = std::make_unique<vx::VisionPassLayout>(vx::plan_vision_pass(config, *parameters_.vision, patches));
-        if (v.layout->bytes > arena.bytes) { throw std::logic_error("Qwen4: the Vision pass exceeds its window"); }
+        if (!within_plan(v.layout->bytes <= arena.bytes)) { throw PlanExceeded("Qwen4: the Vision pass exceeds its window"); }
         v.timer.emplace();
         lane.tower_wait = {.started = Clock::now(), .ahead = {}};
         v.pass = std::make_unique<vx::VisionTowerPass>(device_, config, *weights, std::move(items), arena, *v.layout,

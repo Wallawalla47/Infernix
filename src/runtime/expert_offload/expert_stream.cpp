@@ -326,9 +326,13 @@ bool ExpertStream::release_landed(bool wait) {
         const std::uint32_t l = ssd_held_.front();
         if (wait && !released) {
             CUDA_CHECK(cudaEventSynchronize(landed_[l]));
-        } else if (cudaEventQuery(landed_[l]) != cudaSuccess) {
-            (void)cudaGetLastError(); // cudaErrorNotReady
-            break;
+        } else {
+            const cudaError_t status = event_state(landed_[l]);
+            if (status == cudaErrorNotReady) {
+                (void)cudaGetLastError();
+                break;
+            }
+            CUDA_CHECK(status);
         }
         for (std::int32_t& s : ssd_slots_[l]) {
             if (s >= 0) { ssd_.release(s); }

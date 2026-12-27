@@ -60,11 +60,50 @@ constexpr KnownFp8Volume kKnownFp8Volumes[] = {
     {{0x59, 0xE5, 0xD7, 0x7E, 0x80, 0x2A, 0xC9, 0x5D, 0x8F, 0xAF, 0x0A, 0x80, 0x0B, 0x8F, 0x23, 0x01}, 0x3951},
 };
 
+double seconds_since(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
 } // namespace
 
-NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConfig& table, bool resident)
+NgramTableRead::NgramTableRead(std::filesystem::path path, const NgramTableConfig& table)
+    : path_(std::move(path)), table_(table), thread_([this] { run(); }) {}
+
+NgramTableRead::~NgramTableRead() {
+    stop_.store(true, std::memory_order_relaxed);
+    if (thread_.joinable()) { thread_.join(); }
+}
+
+void NgramTableRead::run() {
+    try {
+        const auto start = std::chrono::steady_clock::now();
+        const ReadOnlyFile file(path_, FileMapping::None);
+        auto rows = std::make_unique<ResidentHostBuffer>(NgramVolume::resident_bytes(table_));
+        // Each read keeps 16 reads of 8 MiB in flight on Windows.
+        constexpr std::size_t kPiece = std::size_t{256} << 20;
+        for (std::size_t at = 0; at < rows->size(); at += kPiece) {
+            if (stop_.load(std::memory_order_relaxed)) { return; }
+            const std::size_t bytes = std::min(kPiece, rows->size() - at);
+            if (file.read_direct(table_.header_bytes + at, std::span<std::byte>(rows->data() + at, bytes)) != bytes) {
+                throw std::runtime_error(path_.string() + ": short n-gram volume read");
+            }
+        }
+        read_ = {.rows = std::move(rows), .seconds = seconds_since(start)};
+    } catch (...) { failure_ = std::current_exception(); }
+}
+
+NgramTableRead::Table NgramTableRead::take() {
+    if (!thread_.joinable()) { throw std::logic_error("the n-gram table's read was taken before"); }
+    const auto start = std::chrono::steady_clock::now();
+    thread_.join();
+    if (failure_) { std::rethrow_exception(failure_); }
+    read_.waited = seconds_since(start);
+    return std::move(read_);
+}
+
+NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConfig& table, NgramTableRead* resident)
     : file_(path, FileMapping::None), table_(table) {
-    if (!resident) {
+    if (resident == nullptr) {
         tags_.assign(std::size_t{1} << kCacheBits, 0xFFFFFFFFU);
         cache_.assign((std::size_t{1} << kCacheBits) * table.row_bytes, std::byte{0});
     }
@@ -91,21 +130,13 @@ NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConf
         throw std::runtime_error(path.string() + ": n-gram volume does not belong to this artifact");
     }
     static_assert(kHeaderSize == 60);
-    if (resident) {
-        // The whole table in RAM: a block locked in the working set (only the CPU reads it), then 1 GiB
-        // unbuffered reads (each keeps 16 reads of 8 MiB in flight on Windows) straight into it.
-        const auto start = std::chrono::steady_clock::now();
-        resident_ = std::make_unique<ResidentHostBuffer>(resident_bytes(table));
-        constexpr std::size_t kPiece = std::size_t{1} << 30;
-        for (std::size_t at = 0; at < resident_->size(); at += kPiece) {
-            const std::size_t bytes = std::min(kPiece, resident_->size() - at);
-            if (file_.read_direct(table.header_bytes + at, std::span<std::byte>(resident_->data() + at, bytes)) != bytes) {
-                throw std::runtime_error(path.string() + ": short n-gram volume read");
-            }
-        }
-        counters_.reads   = table.blocks;
-        counters_.read_ns = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+    if (resident != nullptr) {
+        NgramTableRead::Table read = resident->take();
+        resident_                  = std::move(read.rows);
+        resident_seconds_          = read.seconds;
+        resident_waited_           = read.waited;
+        counters_.reads            = table.blocks;
+        counters_.read_ns          = static_cast<std::uint64_t>(read.seconds * 1e9);
     }
 }
 

@@ -517,8 +517,10 @@ int main() {
         // RAM residency: the whole table read at open into memory locked for the CPU (not page-locked for
         // the device); every call is served from it with the volume's bytes and no further reads.
         {
-            const q4::NgramVolume ram(path, table, true);
-            check(ram.resident(), "a resident table reports its residency");
+            q4::NgramTableRead reading(path, table);
+            const q4::NgramVolume ram(path, table, &reading);
+            check(ram.resident() && ram.resident_read_seconds() > 0.0 && ram.resident_waited_seconds() <= ram.resident_read_seconds() + 0.05,
+                  "a resident table reports its residency and its read");
             const auto opened = ram.counters();
             check(rows_match(rows, read(ram, rows)) && rows_match(shared, read(ram, shared)) &&
                       rows_match(many, read(ram, many)) && rows_match(large, read(ram, large)) &&
@@ -533,6 +535,30 @@ int main() {
                 (void)read(ram, {static_cast<std::uint32_t>(kRows)});
             } catch (const std::out_of_range&) { threw = true; }
             check(threw, "a resident row past the table throws out_of_range");
+        }
+
+        // A read that fails says so to the volume that takes it, one nobody takes ends with its owner, and none is taken twice.
+        {
+            const auto missing = infernix::test::unique_temp_path("infernix_ngram_missing_test.ngram");
+            q4::NgramTableRead absent(missing, table);
+            q4::NgramTableConfig longer = table;
+            longer.blocks += 1024;
+            q4::NgramTableRead cut(path, longer);
+            int refused = 0;
+            for (q4::NgramTableRead* read : {&absent, &cut}) {
+                try {
+                    (void)read->take();
+                } catch (const std::exception&) { ++refused; }
+            }
+            check(refused == 2, "a table read that failed was handed over");
+            { const q4::NgramTableRead dropped(path, table); }
+            q4::NgramTableRead once(path, table);
+            (void)once.take();
+            threw = false;
+            try {
+                (void)once.take();
+            } catch (const std::logic_error&) { threw = true; }
+            check(threw, "a table was handed over twice");
         }
 
         q4::NgramTableConfig wrong = table;

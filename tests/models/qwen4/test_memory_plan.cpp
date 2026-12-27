@@ -222,6 +222,39 @@ void test_auto_tier_beside_cap() {
             "a plan without a cap keeps none");
 }
 
+// A fixed prefix cache is set aside before the experts: where it is why they do not all fit, the start names the largest one that
+// keeps them in RAM (IC-204), and nowhere else.
+void test_fixed_prefix_cache_beside_experts() {
+    HostMemoryDemand d       = flash_next();
+    d.expert_cap.reset();
+    d.expert_pin_cap.reset();
+    d.pin_room.reset();
+    d.prefix_cache           = 0;
+    const std::uint64_t need = d.reserve + plan_host_memory(snapshot(0, 0), d).planned + plan_host_memory(snapshot(0, 0), d).full_need;
+    const auto largest       = [&](std::uint64_t available, std::uint64_t tier) {
+        HostMemoryDemand fixed = d;
+        fixed.prefix_cache     = tier;
+        return runtime::host_context_beside_experts(snapshot(available, 300 * kGiB), fixed);
+    };
+    const auto placed = [&](std::uint64_t available, std::uint64_t tier) {
+        HostMemoryDemand fixed = d;
+        fixed.prefix_cache     = tier;
+        return plan_host_memory(snapshot(available, 300 * kGiB), fixed).placement;
+    };
+    // 20 GiB beside the experts, 30 asked: the answer keeps them, 256 MiB more would not.
+    const auto fits = largest(need + 20 * kGiB, 30 * kGiB);
+    require(placed(need + 20 * kGiB, 30 * kGiB) == ExpertPlacement::Tier && fits.has_value(), "a prefix cache that displaces experts was not named");
+    require(placed(need + 20 * kGiB, *fits) == ExpertPlacement::Full && placed(need + 20 * kGiB, *fits + 256 * kMiB) == ExpertPlacement::Tier,
+            "the size named is not the largest that keeps every expert");
+    require(!largest(need + 20 * kGiB, 10 * kGiB), "a prefix cache with room beside the experts was named");
+    require(!largest(need - 5 * kGiB, 30 * kGiB) && !largest(need + 512 * kMiB, 30 * kGiB) && !largest(need + 20 * kGiB, 0),
+            "a prefix cache was blamed where the experts do not fit without it, or beside the least one");
+    // The room Windows leaves for page-locking counts as RAM does.
+    d.pin_room        = d.expert_banks + d.other_pinned + d.later_pinned + 12 * kGiB;
+    const auto pinned = largest(need + 40 * kGiB, 30 * kGiB);
+    require(pinned && *pinned < 12 * kGiB && placed(need + 40 * kGiB, *pinned) == ExpertPlacement::Full, "the page-lock room was left out");
+}
+
 // RX-457: the automatic Host tier beside weights that stay in VRAM and pin RAM (Inkling 2's vision tower offload). The
 // weights' pins are charged once: a plan reads RAM before the load and charges them; a start reads it after, where the
 // available RAM, the commit left and the process's page-lock use already hold them, so charging them again took the
@@ -1370,6 +1403,7 @@ int main() {
         test_starved_and_describe();
         test_expert_cap();
         test_auto_tier_beside_cap();
+        test_fixed_prefix_cache_beside_experts();
         test_resident_weights_host_tier();
         test_pin_room();
         test_display_headroom();

@@ -20,6 +20,7 @@
 #include "core/tensor.h"
 #include "core/vram_budget.h"
 #include "core/weight_view.h"
+#include "core/plan_exceeded.h"
 #include "models/ablate/gate.h"
 #include "models/ablate/request_gate.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -37,6 +38,7 @@
 #include "models/qwen4/execution/parameters.h"
 #include "models/qwen4/frontend/ngram_hash.h"
 #include "models/qwen4/expert_offload.h"
+#include "runtime/expert_offload/decode_promotions.h"
 #include "runtime/expert_offload/placement.h"
 #include "models/qwen4/program/calibrated_order.h"
 #include "models/qwen4/program/round_timing.h"
@@ -1193,6 +1195,8 @@ public:
     // failure may have published into is emptied. False when that fails (the device itself failed;
     // the Engine then fails everything).
     bool recover_after_failure(runtime::RecoveryCause cause) noexcept;
+    void release_lanes() noexcept;  // every lane that is not free
+    void forget_rounds() noexcept;  // an open transaction, pause or round, and what the last one left to the next
 
     void release_all() noexcept;
 
@@ -1230,7 +1234,7 @@ private:
 
     // Promotions per layer call (design section 19.2): one per decode round measured fastest; a
     // promotion moves as many PCIe bytes as serving the expert once zero-copy.
-    static constexpr std::size_t kDecodePromotionsPerLayer  = 1;
+    static constexpr std::size_t kDecodePromotionsPerLayer  = runtime::expert_offload::DecodePromotions::kPerLayer;
     // Once the frames are full, decode promotes only every kDecodePromotionInterval-th round on the
     // reference link (promotion_interval scales it to the measured one): a promotion moves as many
     // PCIe bytes as serving its expert once, and fewer of them measured faster at 512 tokens (design
@@ -1254,9 +1258,7 @@ private:
     // x8, 8K-token prefill: 25.4 GiB of 63.3 unpinned ran at 2,350 tok/s with 160 and 2,673 with 256;
     // 18.4 of 42.8 GiB unpinned (24.4 pinned) at 1,144 with 160 and 1,082 with 256.
     static constexpr std::uint32_t kStreamBounceMin = 64, kStreamBounceMax = 256;
-    // Promotions follow the tokens a round advances (the longest row's), not rounds: a verification
-    // round that advances four tokens promotes what four decode rounds would, so a speculative
-    // round's cache warms per token as plain decode does.
+    // The promotions a layer may make behind a round that advanced `tokens` (its longest row's): decode_promotions.h.
     std::size_t decode_budget(std::uint32_t tokens);
     // The interval at the measured link (design §19.3.12): a promotion's bytes cost less wall time
     // on a faster link, whose rounds leave it more idle, so it promotes proportionally more often
@@ -1265,7 +1267,10 @@ private:
         const double scaled = static_cast<double>(kDecodePromotionInterval) * kReferenceLinkBytesPerSecond / link_bytes_per_second_;
         return static_cast<std::uint64_t>(std::clamp(std::lround(scaled), 1L, 8L));
     }
-    std::uint64_t budget_tokens_ = 0;
+    runtime::expert_offload::DecodePromotions decode_promotions_;
+    // Whether decode promotes faster behind a text that turned to another kind (DecodePromotions::observe): Flash-Next with every expert in
+    // RAM. Where decode waits for the link already, as on the 122B, the copies hold its misses up (design §19.3.60).
+    [[nodiscard]] bool follows_text() const noexcept { return cpu_service_ && !tier_ && !offloaded_35b(); }
 
     // A decode or verification round's cache update (routes, LFRU, promotions) runs on the host
     // after its commit has enqueued its GPU work (the GDN fold, tail commits, the drafter's
@@ -2536,8 +2541,8 @@ private:
     }
     // The logits hold the widest round's columns (plan_device): a round past it is a policy error.
     void require_logit_columns(std::int32_t columns) const {
-        if (columns < 1 || columns > plan_.round_columns) {
-            throw std::logic_error("Qwen4: " + std::to_string(columns) + " logit columns exceed the plan's " +
+        if (!within_plan(columns >= 1 && columns <= plan_.round_columns)) {
+            throw PlanExceeded("Qwen4: " + std::to_string(columns) + " logit columns exceed the plan's " +
                                    std::to_string(plan_.round_columns));
         }
     }

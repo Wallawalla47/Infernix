@@ -14265,6 +14265,32 @@ column) differ by as much as the builds do.
   39.9 with both). The reading takes 38 µs an expert, and the team idles about 70 µs between two layers' requests. On Qwen4-35B-A3B a guess made before the experts of the layer before names 77 to 82 % of a round's experts. Open: how many of Flash-Next's
   *misses* such a guess names. It needs that guess on the device, a hint to the service and fixed parts in the team.
 
+### 19.3.60 Following a text that turns to another kind (2026-12-27; default; candidates IC-206, IC-208)
+
+**What was found.** Once the cache is full, a layer brings in one missed expert every few tokens (§19.3.12): most misses of a steady text
+are one-offs. But where the text turns to another kind the cache holds the wrong experts, and at that rate it needs hundreds of tokens
+to follow. In a session of a conversation, JSON lists and essays (`--route-trace`, replayed by `tools/expert_cache_replay`) the first
+essay behind JSON found 78.5 % of its experts in VRAM, 62.8 % in its first 100 rounds, a later one 90.4 %.
+
+**What changed.** `runtime/expert_offload/decode_promotions.h`, for this model with every expert in RAM: each round's share of experts found in VRAM
+enters two means, one over about 8 rounds and one over about 256. While the short one lies 5 points or more under the long one, and
+until it is within 1 point again, a layer brings in one expert for each token, three at most behind one round. The comparison is with the
+session's own usual share, because a small cache always finds less, and more loads there would only push each other out. A text whose
+experts never fit lowers the usual share too, which ends the faster rate.
+
+The replay: the first essay behind JSON 78.5 to 83.1 %, the second JSON list 75.6 to 81.1 %, the texts between them +1 to +2 points.
+
+Served, one request, stock memory clock, RTX 5090 at PCIe 5.0 x8, tok/s of replies of 512 tokens (medians; four starts before, two after): the first JSON list
+behind a conversation 213 to 250 (+17 %), the next one at the session's end 200 to 248 (+24 %), the essays behind JSON 137 to 170 and 135 to 168
+(+24 % both), a conversation behind long prompts 171 to 186 (+8 %), replies behind prompts of 64K and 96K tokens 179 to 195 (+9 %) and 163 to
+188 (+15 %), behind 16K and 48K -4 and +3 %, where single starts of the same build lie up to 28 % apart. Sampled repeats of the same prompts, which come when
+the cache has followed already, -0.1 to +4 %. First tokens -3 to +4 %.
+
+**Tried and dropped.** One expert a token without the limit of three a round: the essays gained as much, but the JSON lists lost up to 9 % and the first token
+behind one took 0.74 s instead of 0.23, since the copies that ten tokens a round asked for were still on the link. And the rule on Ornith-122B,
+whose decode waits for the link already: JSON lists 82 to 63 tok/s (-23 %), the next first token 0.09 to 0.58 s, essays +2 to +4 %. It is off
+there, on an offloaded Qwen4-35B-A3B, whose 8-bit form reads its misses over the link, and beside the SSD tier (neither tried).
+
 ## 20. Documentation and authority changes
 
 When the implementation lands:

@@ -66,6 +66,13 @@ struct ConstructedQwen4 {
 [[nodiscard]] std::vector<std::filesystem::path> dflash2_companions_beside(const std::filesystem::path& artifact_path,
                                                                            const artifact::Directory& target);
 
+// Where a start may keep the routed experts of a Qwen4 artifact.
+enum class ResidentExperts : std::uint8_t {
+    WithRoom,   // in VRAM where the card's size allows it, unless --max-context auto would find room for fewer than kResidentLeastContext tokens
+    AnyContext, // the same however small that context: the offloaded route does not start either
+    Never,      // in RAM
+};
+
 // With `plan` (Engine::plan) the construction stops at its VRAM check, before any weight is read:
 // the RAM plan and the device plan land in *plan, the chat template is compiled as the start's frontend
 // compiles it, and the result is empty. A start's memory refusals become EnginePlan::fits false; anything
@@ -78,21 +85,27 @@ struct ConstructedQwen4 {
 // free memory, takes it when the plan chose its experts' placement too instead of loading the artifact, and its
 // instance gives its Model back when it ends (a Model with a loop adapter is not kept); any other kept Model is freed
 // before the start reads the free memory.
-// With `resident_allowed` false the routed experts are offloaded even where the card's size would keep them resident.
 // A start, and a plan, whose resident route does not fit the free memory refuses with ResidentExpertsRefused before any
 // weight is read; the Engine then starts or plans again with them offloaded (RX-1076), after offload_resident_options.
 [[nodiscard]] ConstructedQwen4 construct_qwen4(const EngineOptions& options, DeviceContext& device,
                                                       EnginePlan* plan = nullptr,
                                                       std::shared_ptr<expert_offload::HostSlotPool> slot_pool = nullptr,
                                                       const std::shared_ptr<ModelShelf>& shelf = nullptr,
-                                                      bool resident_allowed = true);
+                                                      ResidentExperts experts = ResidentExperts::WithRoom);
 
 // The default prefill chunk with resident experts (EngineOptions::prefill_chunk 0).
 inline constexpr std::uint32_t kResidentPrefillChunk = 4096;
 
-// The automatic resident placement chose a route the free memory does not hold (RX-1076).
+// The least context --max-context auto takes beside resident experts: a coding agent's instructions and tools alone hold 15,000 to
+// 30,000 tokens. With other programs on the card the KV cache could be left a tenth of that, and a start that answered no such
+// request came up without a word (IC-122).
+inline constexpr std::uint32_t kResidentLeastContext = 32768;
+
+// The automatic resident placement chose a route the free memory does not hold (RX-1076), or with `runs` one that starts, with less
+// context than kResidentLeastContext.
 struct ResidentExpertsRefused : std::runtime_error {
-    using std::runtime_error::runtime_error;
+    explicit ResidentExpertsRefused(const std::string& what, bool resident_runs = false) : std::runtime_error(what), runs(resident_runs) {}
+    bool runs = false;
 };
 
 // The context --max-context auto becomes when the experts go to RAM after all: offloaded experts have no automatic one,

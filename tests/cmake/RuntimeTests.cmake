@@ -11,6 +11,10 @@ infernix_add_test(infernix_expert_landing_test GPU
   LIBRARIES infernix_engine infernix_model_runtime)
 set_tests_properties(infernix_expert_landing_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 60)
 
+infernix_add_test(infernix_decode_promotions_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_decode_promotions.cpp"
+  LIBRARIES infernix_runtime_support)
+
 infernix_add_test(infernix_prefix_cache_index_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_prefix_cache_index.cpp"
   LIBRARIES infernix_runtime_support)

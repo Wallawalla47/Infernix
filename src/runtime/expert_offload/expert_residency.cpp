@@ -605,7 +605,7 @@ void ExpertResidency::finish_demotions(cudaStream_t compute, bool wait) {
                 continue;
             }
         } else {
-            const cudaError_t status = cudaEventQuery(it->done);
+            const cudaError_t status = event_state(it->done);
             if (status == cudaErrorNotReady) {
                 ++it;
                 continue;
@@ -860,7 +860,7 @@ void ExpertResidency::publish_landed() {
     // again (DR-202).
     spare_events_.reserve(spare_events_.size() + in_flight_.size());
     for (auto it = in_flight_.begin(); it != in_flight_.end();) {
-        const cudaError_t status = cudaEventQuery(it->done);
+        const cudaError_t status = event_state(it->done);
         if (status == cudaErrorNotReady) {
             ++it;
             continue;
@@ -886,7 +886,7 @@ void ExpertResidency::publish_landed() {
 
 bool ExpertResidency::loads_landed() const {
     if (in_flight_.empty()) { return true; }
-    const cudaError_t status = cudaEventQuery(in_flight_.back().done); // one stream copies them in order
+    const cudaError_t status = event_state(in_flight_.back().done); // one stream copies them in order
     if (status == cudaErrorNotReady) { return false; }
     CUDA_CHECK(status);
     return true;

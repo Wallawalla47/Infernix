@@ -1,6 +1,7 @@
 #pragma once
 
 #include "infernix/ops/packed_rows.h"
+#include "core/plan_exceeded.h"
 
 #include <algorithm>
 #include <array>
@@ -183,7 +184,7 @@ template <class Cost>
         for (std::size_t b = 0; b < offers.size(); ++b) {
             if (counts[b] < offers[b].room && (shortest == offers.size() || counts[b] < counts[shortest])) { shortest = b; }
         }
-        if (shortest == offers.size()) { throw std::logic_error("Qwen4: a packed round has more columns than its requests have room"); }
+        if (!within_plan(shortest != offers.size())) { throw PlanExceeded("Qwen4: a packed round has more columns than its requests have room"); }
         ++counts[shortest];
     }
     return RoundColumns::pack(std::span<const std::int32_t>(counts.data(), offers.size()));

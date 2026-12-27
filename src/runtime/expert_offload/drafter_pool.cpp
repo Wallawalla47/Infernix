@@ -172,7 +172,7 @@ void DrafterExpertPool::step(cudaStream_t stream) {
     // Copies that landed: their experts join the route.
     for (Swap& swap : swaps_) {
         if (!swap.active) { continue; }
-        const cudaError_t state = cudaEventQuery(swap.landed);
+        const cudaError_t state = event_state(swap.landed);
         if (state == cudaErrorNotReady) { continue; }
         CUDA_CHECK(state);
         swap.active                                     = false;
@@ -181,7 +181,7 @@ void DrafterExpertPool::step(cudaStream_t stream) {
     }
     // The last drain's counts, once it has run.
     if (drain_pending_) {
-        const cudaError_t state = cudaEventQuery(drain_done_);
+        const cudaError_t state = event_state(drain_done_);
         if (state != cudaErrorNotReady) {
             CUDA_CHECK(state);
             drain_pending_     = false;

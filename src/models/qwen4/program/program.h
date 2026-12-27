@@ -56,6 +56,7 @@ namespace infernix::models::qwen4 {
 namespace execution {
 class Parameters;
 }
+class NgramTableRead;
 
 namespace detail {
 class ProgramImpl;
@@ -426,6 +427,8 @@ struct ProgramOptions {
     // The whole n-gram table read into RAM locked for the CPU at startup (EngineOptions::ngram_residency,
     // resolved by the RAM ledger); rows are then never read from the volume.
     bool ngram_in_ram = false;
+    // That read, when the start began it beside the weights; empty: the Program reads the table itself.
+    std::shared_ptr<NgramTableRead> ngram_read;
     // The expert cache's saved state (design §19.3.5 S4b): read at startup to fill the frames, written
     // at stop and every 10 minutes between requests. Empty: no file. The identity names the artifact the
     // state belongs to.

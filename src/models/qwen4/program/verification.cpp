@@ -4,6 +4,7 @@
 #include "core/gpu_steps.h"
 #include "models/qwen4/program/program_impl.h"
 #include "core/pinned_upload.h"
+#include "core/plan_exceeded.h"
 
 #include <array>
 #include <atomic>
@@ -86,9 +87,9 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
         Lane& lane = lanes_[lanes[b]];
         const auto n = static_cast<std::int32_t>(drafts_[b].size());
         const std::int32_t p = positions[b], first = round.begin(b), count = round.count(b);
-        if (n >= count || n > K) { throw std::logic_error("Qwen4: a row drafts more than its columns verify"); }
+        if (!within_plan(n < count && n <= K)) { throw PlanExceeded("Qwen4: a row drafts more than its columns verify"); }
         // Behind its pages the row's block table names pages of an earlier request, which may be another's by now.
-        if (count > column_room(lane)) { throw std::logic_error("Qwen4: a verification writes past its row's reserved pages"); }
+        if (!within_plan(count <= column_room(lane))) { throw PlanExceeded("Qwen4: a verification writes past its row's reserved pages"); }
         for (std::int32_t j = 0; j < count; ++j) {
             ids[first + j]     = verify_token(lane, static_cast<std::size_t>(b), p, p + j);
             pos[first + j]     = p + j;

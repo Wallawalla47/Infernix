@@ -5,6 +5,7 @@
 // logits its first token is sampled from, before any mask.
 
 #include "models/qwen4/program/program_impl.h"
+#include "core/plan_exceeded.h"
 
 #include "infernix/ops/target_logprobs.h"
 #include "infernix/ops/top_logprobs.h"
@@ -84,7 +85,7 @@ bool ProgramImpl::stage_constraints(std::span<const std::uint32_t> lanes, const 
     const auto columns   = static_cast<std::size_t>(round.columns());
     const auto begin     = [&](std::size_t row) { return static_cast<std::size_t>(round.begin(static_cast<std::int32_t>(row))); };
     const auto width     = [&](std::size_t row) { return static_cast<std::size_t>(round.count(static_cast<std::int32_t>(row))); };
-    if (columns > constraint_host_.size()) { throw std::logic_error("Qwen4: a constrained round is wider than its table"); }
+    if (!within_plan(columns <= constraint_host_.size())) { throw PlanExceeded("Qwen4: a constrained round is wider than its table"); }
     const std::size_t sets_total = static_cast<std::size_t>(options_.max_concurrency) * kSets;
     auto* const words            = static_cast<std::int32_t*>(constraint_.p);
     // Every upload stages its words at their offsets in constraint_pinned_ and is read by the SMs
@@ -301,8 +302,8 @@ ProgramImpl::ReadoutRecord& ProgramImpl::readout_record(std::int32_t column) con
 ops::SamplingMask ProgramImpl::grammar_mask(std::size_t row, std::span<const TokenId> drafts) {
     grammar_dead_[row] = 0;
     if (grammar_ == nullptr || !grammar_->constrained(row)) { return {}; }
-    if (drafts.size() + 1 > static_cast<std::size_t>(max_width_)) {
-        throw std::logic_error("Qwen4: a constrained row verifies more positions than its mask holds");
+    if (!within_plan(drafts.size() + 1 <= static_cast<std::size_t>(max_width_))) {
+        throw PlanExceeded("Qwen4: a constrained row verifies more positions than its mask holds");
     }
     const std::size_t words     = (static_cast<std::size_t>(token_domain_) + 31) / 32;
     const std::size_t offset    = row * static_cast<std::size_t>(max_width_) * words;

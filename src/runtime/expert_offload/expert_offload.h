@@ -30,6 +30,7 @@
 #include "infernix/types/memory.h"
 #include "ops/offloaded_sparse_moe/cpu/fetch_channel.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
+#include "runtime/expert_offload/decode_promotions.h"
 #include "runtime/expert_offload/elastic_frames.h"
 #include "runtime/expert_offload/expert_bank.h"
 #include "runtime/expert_offload/expert_residency.h"
@@ -186,7 +187,7 @@ public:
     // The rate the link-bound constants were fitted at (RTX 5090 on PCIe 5.0 x8).
     static constexpr double kReferenceLinkBytesPerSecond = 27.5e9;
     // Promotions per layer and token at the decode rate (a forced-token call takes one).
-    static constexpr std::size_t kDecodePromotionsPerLayer = 1;
+    static constexpr std::size_t kDecodePromotionsPerLayer = DecodePromotions::kPerLayer;
 
     // The priority of the streams beside the routed experts (the staging fork's here, the Program's shared-expert
     // and split streams): the device's greatest, which the decode graphs keep as node priorities
@@ -316,8 +317,7 @@ public:
     // advancing `tokens` positions; `live` (one flag per column, empty: every column) as defer's.
     void after_call(cudaStream_t compute, std::int32_t columns, std::uint32_t tokens, std::size_t promotions,
                     const TracedRound& round, std::span<const std::uint8_t> live = {});
-    // Promotions per layer for a round advancing `tokens` tokens: one per token while the frames fill,
-    // then every promotion_interval()-th token.
+    // Promotions per layer for a round advancing `tokens` tokens (decode_promotions.h).
     [[nodiscard]] std::size_t decode_budget(std::uint32_t tokens);
     [[nodiscard]] std::uint64_t promotion_interval() const noexcept;
 
@@ -479,7 +479,7 @@ private:
         bool pending = false;
     };
     Deferred deferred_;
-    std::uint64_t budget_tokens_ = 0;
+    DecodePromotions decode_promotions_;
 
     // Prompt credit (design §19.3.27), per lane: per key, the prompt tokens routed to it.
     struct PromptUses {

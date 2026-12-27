@@ -37,7 +37,8 @@ infernix_add_test(infernix_qwen4_round_timing_test CPU
 
 # How a shared round's columns divide among its requests (packed_round.h).
 infernix_add_test(infernix_qwen4_packed_round_test CPU
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_packed_round.cpp")
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_packed_round.cpp"
+  LIBRARIES infernix_core)
 
 infernix_add_test(infernix_qwen4_expert_cache_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_cache.cpp"
@@ -497,10 +498,17 @@ infernix_add_real_case(infernix_qwen4_thinking_budget_real_test
   LIBRARIES infernix_engine infernix_model_runtime)
 
 # A prefill chunk of 128 tokens: a prompt's last chunk and its tail in one call (offloaded experts), and a
-# --thinking-budget-message longer than the chunk (lossless: the reply of a start whose chunk holds it).
+# --thinking-budget-message longer than the chunk (lossless: the reply of a start whose chunk holds it); and the few tokens at a
+# prompt's end that run through the captured rounds.
 infernix_add_real_case(infernix_qwen4_small_chunks_real_test
   FAMILY qwen4
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_small_chunks_real.cpp"
+  LIBRARIES infernix_engine)
+
+# Where --max-context auto puts the experts of a Qwen4-35B-A3B as the free VRAM shrinks (plans alone).
+infernix_add_real_case(infernix_qwen4_resident_room_real_test
+  FAMILY qwen4
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_resident_room_real.cpp"
   LIBRARIES infernix_engine)
 
 # The default route's screened-lm-head (item 11): where the configuration is registered and the head can be screened, a
@@ -563,7 +571,8 @@ infernix_add_real_group(infernix_qwen4_core_group_real_test FAMILY qwen4 CASES
   media_reask
   vision_lend
   thinking_budget
-  small_chunks)
+  small_chunks
+  resident_room)
 # Test switches that stall, fail or squeeze the Engine (each case clears its own when it ends).
 infernix_add_real_group(infernix_qwen4_hooks_group_real_test FAMILY qwen4 CASES
   vram_pressure

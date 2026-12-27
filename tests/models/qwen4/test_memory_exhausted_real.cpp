@@ -89,7 +89,12 @@ INFERNIX_REAL_TEST(memory_exhausted) {
         // reported, not required. A table held in RAM gates no round (the FP8 Qwen4-35B-A3B's, 2026-12-13: none
         // fired), and a volume-read one only rounds whose rows its row cache misses.
         infernix::Engine engine(options, infernix::test::engine_host());
-        failures = infernix::test::memory_exhausted::run_all(engine, 700, 24, false, false, fault);
+        if (!fault.workspace) { // first: the steps below end with a stopped Engine
+            for (const auto& early : {infernix::test::memory_exhausted::Fault::before(), infernix::test::memory_exhausted::Fault::at_wait()}) {
+                failures += infernix::test::memory_exhausted::run_all(engine, 700, 24, false, false, early, {.swept_failures = 3});
+            }
+        }
+        failures += infernix::test::memory_exhausted::run_all(engine, 700, 24, false, false, fault);
     } catch (const std::exception& error) {
         fault.request(0);
         std::printf("  FAIL exception: %s\n", error.what());

@@ -1408,12 +1408,7 @@ void ExpertOffload::check_error(const std::string& model) {
 std::size_t ExpertOffload::decode_budget(std::uint32_t tokens) {
     // The fill phase: until this session promoted or landed as many experts as there are frames.
     const ExpertResidency::Stats& stats = residency_->stats();
-    if (stats.promotions + stats.landed < residency_->frames()) { return kDecodePromotionsPerLayer * tokens; }
-    const std::uint64_t interval = promotion_interval();
-    budget_tokens_ += tokens;
-    const std::uint64_t due = budget_tokens_ / interval;
-    budget_tokens_ %= interval;
-    return static_cast<std::size_t>(due) * kDecodePromotionsPerLayer;
+    return decode_promotions_.budget(tokens, stats.promotions + stats.landed < residency_->frames(), promotion_interval());
 }
 
 void ExpertOffload::trace_round(const TracedRound& round, std::uint32_t tokens, std::size_t budget,

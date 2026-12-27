@@ -422,11 +422,13 @@ Qwen4Instance::~Qwen4Instance() {
     if (shelf && shelf_key && model) { shelf->keep(std::move(*shelf_key), std::move(model)); }
 }
 
-// Whether a Qwen4 artifact's routed expert banks stay resident (LoadOptions::resident_experts): they fit the card with
-// the MTP drafter's, beside the dense weights and kResidentExpertMarginBytes for the KV pool, workspace and graphs, and no offload option
-// (CSF records, a stripe, an explicit RAM share, the tail skip) asks for the offloaded mode.
+// Whether a start tries to keep a Qwen4 artifact's routed expert banks resident (LoadOptions::resident_experts): they fit the card with
+// the MTP drafter's, beside the dense weights and kResidentExpertMarginBytes, and no offload option (CSF records, a stripe, an explicit RAM
+// share, the tail skip) asks for the offloaded mode. The plan of the KV pool, workspace and graphs then decides (ResidentExpertsRefused);
+// the margin only spares a card that could hold none of them that plan. It was 6 GiB, which kept a Qwen4-35B-A3B of 20.3 GiB off every
+// card of 24 GB (IC-122).
 namespace {
-constexpr std::uint64_t kResidentExpertMarginBytes = 6ULL << 30;
+constexpr std::uint64_t kResidentExpertMarginBytes = 1ULL << 30;
 
 bool resident_expert_banks(const EngineOptions& options, const models::qwen4::LoadPlan& plan,
                            const DeviceContext& device) {
@@ -485,7 +487,7 @@ std::string offload_resident_options(EngineOptions& options) {
 
 ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& device, EnginePlan* planned,
                                         std::shared_ptr<expert_offload::HostSlotPool> slot_pool,
-                                        const std::shared_ptr<ModelShelf>& shelf, bool resident_allowed) {
+                                        const std::shared_ptr<ModelShelf>& shelf, ResidentExperts experts) {
     EngineOptions options = requested; // --max-context auto resolves below (resident experts)
     const bool plan_only  = planned != nullptr;
     // An EngineHost's idle page-locked chunks are this start's to take: the plan counts them as free and pinnable.
@@ -565,7 +567,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // margin for KV, workspace and graphs (Qwen4-35B-A3B's 18 GB of NVFP4 experts on 32 GB, Flash-Next's 68 GB on 96 GB)
     // are bound in VRAM and read in place: no expert cache, RAM bank, CPU engine or SSD tier. The offload options have
     // nothing to act on there, so asking for one keeps the offloaded mode.
-    const bool resident_experts = resident_allowed && resident_expert_banks(options, plan, device);
+    const bool resident_experts = experts != ResidentExperts::Never && resident_expert_banks(options, plan, device);
     if (resident_experts) { plan = models::qwen4::plan_load(reader, qwen4_load(false, true)); }
     // --ngram-draft-tokens auto, and --spec auto without that option: copies of up to kAutoCopies tokens. Resident experts: on Dense8 (INT8 KV, RTX 5090, 2026-12-22) edits of a file the request holds decode 3 to 113 % faster than without copies
     // (28 to 35 % faster than with copies of seven) and other text as fast. Rounds of several requests copy no more than they
@@ -1206,6 +1208,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         }
     }
     const ExpertRamPlan ram = plan_expert_ram(options, demand, snapshot);
+    if (!prefix_auto && !exclusive) { warn_host_context_displaces_experts(options, snapshot, demand); }
     if (!plan_only) { reserve_expert_working_set(options, ram.demand); }
     const bool tier         = ram.tier;
     if (tier) {
@@ -1319,6 +1322,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         // A topped-up pool's floor maps whole KV chunks, so a few dozen pages past the bisection's edge may fit too.
         const std::optional<std::uint32_t> found = settle_fitting_context(
             *edge, upper, trial_plan(*edge).kv_settle_pages * kPagedKVPageSize, kPagedKVPageSize, fits);
+        if (experts == ResidentExperts::WithRoom && *found < std::min(upper, kResidentLeastContext)) {
+            throw ResidentExpertsRefused("--max-context auto would find room for " + std::to_string(*found) + " tokens beside them", true);
+        }
         options.max_context                          = *found;
         program_options.max_context                  = *found;
         program_options.kv_capacity_tokens           = explicit_kv ? options.kv_capacity.explicit_tokens : *found;
@@ -1412,6 +1418,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                                 device_plan.graph_bound, device_plan.expert_frame_bytes, device_plan.max_frames,
                                 elastic_frames, device_contributors(dense, device_plan));
     }
+
+    // From here on nothing is refused for its size: the table is read into RAM while the weights load, usually from another drive.
+    if (ngram_in_ram) { program_options.ngram_read = std::make_shared<models::qwen4::NgramTableRead>(volume, table); }
 
     // The Model the EngineHost kept, when the plan chose its placement too (a kept Model of another placement is freed
     // here, before the weights are read). From here the readings are the device's own: a kept Model in use holds this

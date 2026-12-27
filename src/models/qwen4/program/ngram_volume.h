@@ -18,24 +18,53 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace infernix::models::qwen4 {
 
+// The whole table read into RAM, begun before the volume that serves it exists, so it is read beside the weights and not after
+// them (IC-94): host memory kept in RAM for the CPU (ResidentHostBuffer: locked in the working set, not page-locked for the
+// device, since only read_rows' CPU copies read it, so it stays outside Windows' limit on page-locked memory), filled with large
+// unbuffered reads on a thread of its own.
+class NgramTableRead {
+public:
+    NgramTableRead(std::filesystem::path path, const NgramTableConfig& table);
+    ~NgramTableRead(); // a read still running ends within a piece (256 MiB)
+    NgramTableRead(const NgramTableRead&)            = delete;
+    NgramTableRead& operator=(const NgramTableRead&) = delete;
+
+    struct Table {
+        std::unique_ptr<ResidentHostBuffer> rows;
+        double seconds = 0.0; // the read, its memory included
+        double waited  = 0.0; // of them, what take() waited
+    };
+    // Waits for the table; throws the read's error. Once.
+    [[nodiscard]] Table take();
+
+private:
+    void run();
+
+    std::filesystem::path path_;
+    NgramTableConfig table_;
+    Table read_;
+    std::exception_ptr failure_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_; // the last member: it uses the others
+};
+
 class NgramVolume {
 public:
-    // Validates the header against the artifact's table geometry and volume id. With `resident`,
-    // the whole table is read into host memory kept in RAM for the CPU (ResidentHostBuffer: locked in
-    // the working set, not page-locked for the device, since only read_rows' CPU copies read it, so it
-    // stays outside Windows' limit on page-locked memory) with large unbuffered reads, and every
-    // read_rows call is served from RAM; the row cache is not allocated.
-    NgramVolume(const std::filesystem::path& path, const NgramTableConfig& table, bool resident = false);
+    // Validates the header against the artifact's table geometry and volume id. With `resident`, every
+    // read_rows call is served from the table it reads into RAM (taken here); the row cache is not allocated.
+    NgramVolume(const std::filesystem::path& path, const NgramTableConfig& table, NgramTableRead* resident = nullptr);
 
     // Host bytes a resident table takes: its blocks (the 4 KiB padding included).
     [[nodiscard]] static std::uint64_t resident_bytes(const NgramTableConfig& table) noexcept {
@@ -45,6 +74,9 @@ public:
     // Empty when a resident table is locked in RAM; otherwise the OS's reason (it still serves rows, but
     // Windows may page it out under memory pressure).
     [[nodiscard]] std::string resident_lock_failure() const { return resident_ ? resident_->lock_failure() : std::string(); }
+    // How long a resident table's read took, and how much of it the start waited for.
+    [[nodiscard]] double resident_read_seconds() const noexcept { return resident_seconds_; }
+    [[nodiscard]] double resident_waited_seconds() const noexcept { return resident_waited_; }
 
     [[nodiscard]] const NgramTableConfig& table() const noexcept { return table_; }
 
@@ -113,6 +145,7 @@ private:
     ReadOnlyFile file_;
     NgramTableConfig table_;
     std::unique_ptr<ResidentHostBuffer> resident_; // the whole table's blocks (RAM mode)
+    double resident_seconds_ = 0.0, resident_waited_ = 0.0;
     mutable std::vector<std::byte> ring_storage_; // kInFlight blocks, 4 KiB-aligned at ring_
     mutable std::byte* ring_ = nullptr;
     mutable std::vector<std::byte> parallel_storage_; // kReadThreads rings of kParallelInFlight blocks

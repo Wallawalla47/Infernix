@@ -33,6 +33,7 @@
 #include "infernix/engine.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +42,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -320,11 +322,13 @@ int coalesce(infernix::Engine& engine) {
     return failures + check(followed.generated_token_ids == reference, "coalesce: the follower equals an uncached run");
 }
 
-// Two sub-agents that start together: the leader's own part joins the walk's span behind the header they share. The
-// snapshot at the header's end is staged inside that span, and the follower waits for it (IC-D343). Only the reuse is
+// Two sub-agents that start together, each with a long task of its own: calls of hundreds of tokens walk the layers together, so the
+// leader's own part joins the walk's span behind the header they share. The
+// snapshot at the header's end is staged inside that span, and the follower, which comes `delay` ms later, while the walk runs, waits
+// for it (IC-D343); one that comes before it began had its own tap planned in time. Only the reuse is
 // checked: it computes its own part in one call where a cold run's calls lie elsewhere. (coalesce checks the tokens.)
-int coalesce_staged(infernix::Engine& engine) {
-    std::string header = "You keep the records of a small harbour.";
+int coalesce_staged(infernix::Engine& engine, int delay) {
+    std::string header = "You keep the records of harbour number " + std::to_string(delay) + "."; // each pair its own
     for (int berth = 1; berth <= 90; ++berth) {
         header += " Berth " + std::to_string(berth) + " takes ships of up to " + std::to_string(20 + berth * 7 % 90) + " metres.";
     }
@@ -338,16 +342,23 @@ int coalesce_staged(infernix::Engine& engine) {
         }
         return engine.prepare(std::move(input));
     };
-    infernix::PreparedPrompt first = ask("Which berths take a ship of eighty metres? Name the three with the most room left.");
-    infernix::PreparedPrompt second = ask("How many berths take no ship longer than thirty metres? Give their numbers in order.");
-    const std::uint32_t tokens = second.summary().prompt_tokens;
-    infernix::GenerationHandle leader   = engine.submit(std::move(first), greedy(1, true));
+    const auto task = [](std::string text, const char* ship, int hours) {
+        for (int day = 1; day <= 90; ++day) {
+            text += " On day " + std::to_string(day) + " the " + ship + " lay at berth " + std::to_string(day * hours % 90 + 1) + " for " + std::to_string(hours + day % 11) + " hours.";
+        }
+        return text;
+    };
+    infernix::PreparedPrompt first = ask(task("Which of these days broke the rules of the berths?", "grain ship", 7).c_str());
+    infernix::PreparedPrompt second = ask(task("Add up the hours of every berth below.", "oil tanker", 13).c_str());
+    const std::uint32_t tokens = second.summary().prompt_tokens, header_tokens = static_cast<std::uint32_t>(engine.tokenize_text(header).size());
+    infernix::GenerationHandle leader = engine.submit(std::move(first), greedy(1, true));
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
     infernix::GenerationHandle follower = engine.submit(std::move(second), greedy(4, true));
     const auto led      = leader.wait();
     const auto followed = follower.wait();
-    return check(led.reused_prompt_tokens == 0 && followed.reused_prompt_tokens + 100U >= tokens && tokens > 1200U,
-                 "coalesce: two sub-agents compute their header once (the second reused " +
-                     std::to_string(followed.reused_prompt_tokens) + " of " + std::to_string(tokens) + ")");
+    return check(led.reused_prompt_tokens < 64U && followed.reused_prompt_tokens + 64U >= header_tokens && header_tokens > 1200U && tokens > header_tokens + 1000U,
+                 "coalesce: two sub-agents, " + std::to_string(delay) + " ms apart, compute their header once (the second reused " +
+                     std::to_string(followed.reused_prompt_tokens) + " of " + std::to_string(tokens) + ", the header " + std::to_string(header_tokens) + ")");
 }
 
 int prefetch(infernix::Engine& engine) {
@@ -418,9 +429,17 @@ int run_mode(const char* artifact, const char* ngram, bool mtp, const std::vecto
         failures += cross(engine);
         if (!mtp) {
             failures += coalesce(engine);
-            failures += coalesce_staged(engine);
             failures += prefetch(engine);
         }
+    }
+    if (!mtp) {
+        // Calls of the start's own width: with offloaded experts they run as walks through the layers, which kChunk is too narrow for.
+        infernix::EngineOptions wide = options;
+        wide.prefill_chunk           = 0;
+        wide.max_context             = 16384;
+        wide.kv_capacity             = infernix::KvCapacityPolicy::explicit_capacity(32768);
+        infernix::Engine walking(wide, infernix::test::engine_host());
+        for (const int delay : {20, 60, 120, 200}) { failures += coalesce_staged(walking, delay); }
     }
     if (screened) {
         // screened-lm-head serves greedy rows from the LM head's 2-bit screen, whose known miss mode (more than eight

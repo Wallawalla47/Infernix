@@ -1,6 +1,7 @@
 // Execution: prefill calls, decode and verification rounds and their commits: ProgramImpl's members declared in program_impl.h.
 
 #include "models/qwen4/program/program_impl.h"
+#include "runtime/contract/recovery.h"
 
 #include <limits>
 
@@ -904,60 +905,71 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
 }
 
 bool ProgramImpl::recover_after_failure(runtime::RecoveryCause cause) noexcept {
-    abandon_commit_gate(); // a failed round's gated commit, before anything waits for the device
-    const bool shortage = cause == runtime::RecoveryCause::MemoryShortage;
-    const bool refill   = residency_ && (shortage || residency_->half_changed());
-    // What the prompt calls published before the wait that met the shortage may never have been computed.
-    clear_prefix_on_release_ = clear_prefix_on_release_ || (shortage && prefix_);
-    if (refill) { residency_->forget_loans(); } // the lanes below give back leases that end here
-    try {
-        for (std::uint32_t i = 0; i < options_.max_concurrency; ++i) {
-            if (lanes_[i].phase != Phase::Free) { release(i); }
+    struct Steps {
+        ProgramImpl& p;
+        void open_gates() { p.abandon_commit_gate(); }
+        bool needs_refill(runtime::RecoveryCause why) const {
+            return p.residency_ && (why == runtime::RecoveryCause::MemoryShortage || p.residency_->half_changed());
         }
-        transaction_lane_.reset();
-        pause_.reset(); // an open Pause the failure kept poll_context from collecting: in_transaction() would stay true
-        pending_transaction_ = 0;
-        round_width_         = 1;
-        deferred_.pending    = false; // the failed round's cache update
-        next_waits_          = {};    // a call that failed before its forward pass: its waits name the released lane's events
-        std::fill(grammar_held_.begin(), grammar_held_.end(), nullptr); // recorded before a mask's upload, which may have failed
-        device_.synchronize();
-        clear_front_exchange();
-        if (residency_) { residency_->abandon_round(); }
-        if (cpu_service_ && !cpu_service_->reset()) { return false; }
-        if (prefix_ && clear_prefix_on_release_) {
-            prefix_->clear();
-            prefix_withdrawal_ = {}; // its references would name the rebuilt index's entries
-            paused_captures_.clear();
-        } else if (prefix_) {
-            prefix_->drain();
+        void forget_loans() { p.residency_->forget_loans(); }
+        bool wait() {
+            p.device_.synchronize();
+            return true;
         }
-        clear_prefix_on_release_ = false;
-        if (refill) {
-            // Leases no released lane held (an idle resize met the shortage).
-            stream_lease_ = stream_wide_lease_ = stream_walk_lease_ = work_lease_ = {};
-            stream_ring_bytes_ = stream_wide_bytes_ = stream_walk_bytes_ = 0;
-            if (!residency_->rebuild(device_.stream)) { return false; }
-            if (frames_) { frames_->resync(); }
+        void release_requests(runtime::RecoveryCause why) {
+            // What the prompt calls published before the wait that met the shortage may never have been computed.
+            p.clear_prefix_on_release_ = p.clear_prefix_on_release_ || (why == runtime::RecoveryCause::MemoryShortage && p.prefix_);
+            p.release_lanes();
         }
-        if (shortage && drafter_pool_ && !drafter_pool_->reset(device_.stream)) { return false; }
-        return true;
-    } catch (...) {
-        return false;
+        void forget_rounds() {
+            p.forget_rounds();
+            std::fill(p.grammar_held_.begin(), p.grammar_held_.end(), nullptr); // recorded before a mask's upload, which may have failed
+            p.device_.synchronize(); // what the releases enqueued
+            p.clear_front_exchange();
+            if (p.residency_) { p.residency_->abandon_round(); }
+        }
+        bool reset_services() { return !p.cpu_service_ || p.cpu_service_->reset(); }
+        bool rebuild_stores(runtime::RecoveryCause why, bool refill) {
+            if (p.prefix_ && p.clear_prefix_on_release_) {
+                p.prefix_->clear();
+                p.prefix_withdrawal_ = {}; // its references would name the rebuilt index's entries
+                p.paused_captures_.clear();
+            } else if (p.prefix_) {
+                p.prefix_->drain();
+            }
+            p.clear_prefix_on_release_ = false;
+            if (refill) {
+                // Leases no released lane held (an idle resize met the shortage).
+                p.stream_lease_ = p.stream_wide_lease_ = p.stream_walk_lease_ = p.work_lease_ = {};
+                p.stream_ring_bytes_ = p.stream_wide_bytes_ = p.stream_walk_bytes_ = 0;
+                if (!p.residency_->rebuild(p.device_.stream)) { return false; }
+                if (p.frames_) { p.frames_->resync(); }
+            }
+            return why != runtime::RecoveryCause::MemoryShortage || !p.drafter_pool_ || p.drafter_pool_->reset(p.device_.stream);
+        }
+    };
+    return runtime::recover_program(Steps{*this}, cause);
+}
+
+void ProgramImpl::release_lanes() noexcept {
+    for (std::uint32_t i = 0; i < options_.max_concurrency; ++i) {
+        if (lanes_[i].phase != Phase::Free) { release(i); }
     }
+}
+
+void ProgramImpl::forget_rounds() noexcept {
+    transaction_lane_.reset();
+    pause_.reset(); // an open Pause the failure kept poll_context from collecting: in_transaction() would stay true
+    pending_transaction_ = 0;
+    round_width_         = 1; // an abandoned verification round leaves no width behind (candidates QA-16)
+    deferred_.pending    = false; // the failed round's cache update (shutdown settles the last one's first)
+    next_waits_          = {}; // a call that failed before its forward pass: its waits name the released lane's events
 }
 
 void ProgramImpl::release_all() noexcept {
     abandon_commit_gate(); // a failed round's gated commit, before anything waits for the device
-    for (std::uint32_t i = 0; i < options_.max_concurrency; ++i) {
-        if (lanes_[i].phase != Phase::Free) { release(i); }
-    }
-    transaction_lane_.reset();
-    pause_.reset(); // likewise an open Pause
-    pending_transaction_ = 0;
-    round_width_         = 1; // an abandoned verification round leaves no width behind (candidates QA-16)
-    deferred_.pending    = false; // after a failure the last round's cache update is dropped (shutdown settles it first)
-    next_waits_          = {};    // likewise the waits of a call that never ran
+    release_lanes();
+    forget_rounds();
     try { device_.synchronize(); } catch (...) {}
     if (clear_prefix_on_release_) { // a failed round may have published state it never computed
         if (prefix_) { prefix_->clear(); }
@@ -1089,14 +1101,7 @@ std::size_t ProgramImpl::decode_budget(std::uint32_t tokens) {
     // the saved state matches promotes little anyway, while one it does not match replaces the
     // seeded experts at the fill rate instead of the steady-state rate.
     const ExpertResidency::Stats& stats = residency_->stats();
-    if (stats.promotions + stats.landed < residency_->frames()) {
-        return kDecodePromotionsPerLayer * tokens;
-    }
-    const std::uint64_t interval = promotion_interval();
-    budget_tokens_ += tokens;
-    const std::uint64_t due = budget_tokens_ / interval;
-    budget_tokens_ %= interval;
-    return static_cast<std::size_t>(due) * kDecodePromotionsPerLayer;
+    return decode_promotions_.budget(tokens, stats.promotions + stats.landed < residency_->frames(), promotion_interval());
 }
 
 void ProgramImpl::defer_round(std::int32_t columns, std::uint32_t tokens, bool live, std::int32_t width,
@@ -1128,11 +1133,13 @@ void ProgramImpl::settle_round() {
                                                   static_cast<std::size_t>(deferred_.columns / width)));
     }
     const std::int32_t rows = deferred_.live ? deferred_.columns / deferred_.width : deferred_.columns;
+    const std::uint64_t routed = residency_->stats().decode_routed, hits = residency_->stats().decode_hits;
     residency_->after_round(device_.stream, deferred_.columns, budget,
                             deferred_.live ? std::span<const std::uint8_t>(live_.data(),
                                                                            static_cast<std::size_t>(deferred_.columns))
                                            : std::span<const std::uint8_t>{},
                             std::span<const std::int32_t>(deferred_.lanes.data(), static_cast<std::size_t>(rows)));
+    if (follows_text()) { decode_promotions_.observe(residency_->stats().decode_hits - hits, residency_->stats().decode_routed - routed); }
     if (drafter_pool_) { // the drafter pool: before the next round's drafts
         drafter_pool_->step(device_.stream);
         report_drafter_pool();
