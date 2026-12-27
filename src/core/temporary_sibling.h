@@ -15,7 +15,9 @@ namespace infernix {
 // Windows: 259 characters for the whole path), it is `infernix-<hash of the target's name>.<pid>-<n>.tmp`.
 //
 // A process that ends inside a save leaves its file. The constructor first removes such files of this target: names
-// of these patterns whose process no longer runs (one that still runs, this one included, may be writing its own).
+// of these patterns whose process no longer runs (one that still runs may be writing its own). This process knows its own:
+// a file with its id that no object here holds is an earlier process's of the same id, as in a container, whose server is
+// process 1 at every start (IC-D346).
 class TemporarySibling {
 public:
     // Throws std::system_error when the file cannot be created. `mode` is the POSIX creation mode (umask applies).
@@ -34,7 +36,10 @@ public:
 
 private:
     std::filesystem::path target_;
+    void release() noexcept; // this object's file is no longer one of the process's
+
     std::filesystem::path path_;
+    std::filesystem::path full_; // path_ as the process's files are known by
     bool owned_ = false;
 };
 

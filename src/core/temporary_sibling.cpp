@@ -15,6 +15,8 @@
 
 #include <charconv>
 #include <cstdint>
+#include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -66,6 +68,24 @@ bool parse_name(NativeView name, NativeView prefix, unsigned long& pid) noexcept
     }
     const auto parsed = std::from_chars(digits, digits + dash, pid);
     return parsed.ec == std::errc{};
+}
+
+// The files that objects of this process hold, by their full paths: a target may be named in more than one way. The mutex is
+// also held from a sweep to the entry of the file it makes room for, so that no other thread's new file is swept.
+struct Held {
+    std::mutex mutex;
+    std::set<std::filesystem::path> files;
+};
+Held& held() {
+    static Held* const instance = new Held; // outlives every object, a static one's too
+    return *instance;
+}
+
+// The path as every spelling of it comes out; empty when that cannot be told.
+std::filesystem::path full_path(const std::filesystem::path& path) {
+    std::error_code error;
+    std::filesystem::path full = std::filesystem::weakly_canonical(path, error);
+    return error ? std::filesystem::path() : full;
 }
 
 // `infernix-<8 hex digits>.`: the FNV-1a hash of the target's name stands for a name too long to add to.
@@ -132,6 +152,12 @@ TemporarySibling::TemporarySibling(const std::filesystem::path& target, unsigned
     const String named  = target.filename().native() + static_cast<std::filesystem::path::value_type>('.');
     const String hashed = hashed_prefix(target.filename().native());
     // Files earlier processes left in a save (they ended inside it).
+    const std::lock_guard lock(held().mutex);
+    const auto abandoned = [](const std::filesystem::path& file, unsigned long pid) {
+        if (pid != current_process()) { return !process_runs(pid); }
+        const std::filesystem::path full = full_path(file);
+        return !full.empty() && !held().files.contains(full);
+    };
     std::error_code error;
     for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
         unsigned long pid = 0;
@@ -140,7 +166,7 @@ TemporarySibling::TemporarySibling(const std::filesystem::path& target, unsigned
         // its own, DR-586).
         const std::filesystem::path name = it->path().filename();
         if ((parse_name(name.native(), named, pid) || parse_name(name.native(), hashed, pid)) &&
-            it->is_regular_file(ignored) && !process_runs(pid)) {
+            it->is_regular_file(ignored) && abandoned(it->path(), pid)) {
             std::filesystem::remove(it->path(), ignored);
         }
     }
@@ -153,6 +179,8 @@ TemporarySibling::TemporarySibling(const std::filesystem::path& target, unsigned
             if (create_exclusive(candidate, mode, failure)) {
                 path_  = std::move(candidate);
                 owned_ = true;
+                full_  = full_path(path_);
+                if (!full_.empty()) { held().files.insert(full_); }
                 return;
             }
             if (!failure) { continue; } // taken: the next n
@@ -167,7 +195,15 @@ TemporarySibling::~TemporarySibling() {
     if (owned_) {
         std::error_code ignored;
         std::filesystem::remove(path_, ignored);
+        release();
     }
+}
+
+void TemporarySibling::release() noexcept {
+    try {
+        const std::lock_guard lock(held().mutex);
+        held().files.erase(full_);
+    } catch (...) {} // the name stays known: a later file of that name would be kept
 }
 
 bool TemporarySibling::publish(std::error_code& error) noexcept {
@@ -175,6 +211,7 @@ bool TemporarySibling::publish(std::error_code& error) noexcept {
     std::filesystem::rename(path_, target_, error);
     if (error) { return false; }
     owned_ = false;
+    release();
     return true;
 }
 

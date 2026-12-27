@@ -63,7 +63,8 @@ int main() {
     try {
         // Not this object's: kept whatever happens.
         write(directory / "state.tmp", "user");
-        write(directory / (own + "0.tmp"), "taken");          // this process's (it runs): the next name is used
+        // This process's id, but no object's of it: an earlier process had the same one, as in a container (IC-D346).
+        write(directory / (own + "7.tmp"), "an earlier process 1");
         write(directory / "state.12x-0.tmp", "resembles");    // not the pattern
         write(directory / "other.2147483600-0.tmp", "other"); // another target's
         // A process that no longer runs (no process has this id): removed.
@@ -79,15 +80,21 @@ int main() {
         write(odd, "odd");
 #endif
         {
-            infernix::TemporarySibling temporary(target);
-            check(temporary.path() == directory / (own + "1.tmp"), "a taken name moves to the next: " + temporary.path().string());
+            infernix::TemporarySibling first(target);
+            check(first.path() == directory / (own + "0.tmp") && !std::filesystem::exists(directory / (own + "7.tmp")),
+                  "a file of this process's id that nothing here writes is removed");
+            write(first.path(), "taken");
+            // The same target by another spelling: the file that `first` holds stays, and the next name is used.
+            infernix::TemporarySibling temporary(directory / "." / "state");
+            check(read(first.path()) == "taken", "a file that this process is writing is kept");
+            check(temporary.path().filename() == own + "1.tmp", "a taken name moves to the next: " + temporary.path().string());
             check(std::filesystem::exists(temporary.path()) && std::filesystem::file_size(temporary.path()) == 0,
                   "the file is created empty");
             check(!std::filesystem::exists(directory / "state.2147483600-3.tmp"), "a dead process's leftover is removed");
         }
         check(!std::filesystem::exists(directory / (own + "1.tmp")), "an unpublished file is removed");
         check(read(directory / "state.tmp") == "user", "<target>.tmp is kept");
-        check(read(directory / (own + "0.tmp")) == "taken", "a running process's file is kept");
+        check(!std::filesystem::exists(directory / (own + "0.tmp")), "and the first one with its object");
         check(read(directory / "state.12x-0.tmp") == "resembles", "a name off the pattern is kept");
         check(read(directory / "other.2147483600-0.tmp") == "other", "another target's file is kept");
         check(read(wide) == "wide", "a name outside the ANSI code page is kept (and does not fail the save)");
