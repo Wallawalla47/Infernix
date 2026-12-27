@@ -571,8 +571,8 @@ def write_client_log(arm_dir):
     per-request counters in llama.cpp's `timings` names, which Strata and Basalt both return (cache_n =
     prompt tokens it reused, prompt_n the tokens it prefilled, draft_n / draft_n_accepted its drafts).
     Only counts are taken: the analysis times every engine on the client clock. A request's rounds are
-    its committed tokens less the accepted drafts (one committed token per round besides the accepted
-    ones, solo or in a batch slot). An engine without `timings` (Ignis) gives its usage instead: the
+    its committed tokens less the accepted drafts and the first token, which comes from the prompt (one
+    committed token per round besides the accepted ones, solo or in a batch slot). An engine without `timings` (Ignis) gives its usage instead: the
     cached prompt tokens from `prompt_tokens_details.cached_tokens`, the rest of the prompt as
     prefilled; its draft counts and rounds come from its own log (ignis_done_events), matched to the
     client row with the same completion length that finished nearest in time."""
@@ -603,7 +603,7 @@ def write_client_log(arm_dir):
         completion = u.get("completion_tokens") or t.get("predicted_n") or 0
         accepted = t.get("draft_n_accepted") or 0
         # A round count the engine did not report is left out (None), not written as zero rounds.
-        rounds = max(0, completion - accepted) if rounds_known else None
+        rounds = max(0, completion - accepted - 1) if rounds_known else None
         # Prompt size: the usage's, else the engine's own cached + prefilled counters.
         prompt_tokens = u.get("prompt_tokens")
         if not prompt_tokens and o.get("timings") and t.get("cache_n") is not None \

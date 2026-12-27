@@ -135,6 +135,12 @@ def test_build_identity_is_the_whole_logged_value(tmp_path):  # DR-270
         assert analyze.load_arm(str(tmp_path), "treatment")["build"] == want
 
 
+def test_rounds_without_drafts_count():  # IC-D367
+    assert analyze.decode_rounds({"engine_timing": {"decode": {"rounds": 100}}, "speculative": {"rounds": 90}}) == 100
+    assert analyze.decode_rounds({"speculative": {"rounds": 90, "fallback_steps": 10}}) == 100
+    assert analyze.decode_rounds({"speculative": {}}) is None and analyze.decode_rounds({}) is None
+
+
 def test_missing_round_counts_are_not_zero_rounds():  # DR-584
     rows = [{"completion": 11, "stream_s": 2.0, "rounds": 5}, {"completion": 11, "stream_s": 2.0, "rounds": None}]
     s = analyze.stream_rate(rows)

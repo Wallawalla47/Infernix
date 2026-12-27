@@ -2340,8 +2340,11 @@ int run_batch_case(DeviceExecutionView execution, const Geometry& geometry, KvCa
     const std::size_t q_column_elements  = std::size_t(kHeadDim) * geometry.q_heads,
                       kv_column_elements = std::size_t(kHeadDim) * geometry.kv_heads;
     const std::size_t columns            = std::size_t(width) * batch;
-    auto q = make_bf16_values(q_column_elements * columns, test_case.seed, -.25f, .25f);
-    auto k = make_bf16_values(kv_column_elements * columns, test_case.seed + 1u, -.25f, .25f);
+    // Queries and keys of unit RMS, as run_numerical_profile_cases has: with values in +-0.25 every key weighed the same to
+    // 2 %, and a kernel that never read the keys passed (IC-D347).
+    constexpr float kUnitRms = 1.7320508f;
+    auto q = make_bf16_values(q_column_elements * columns, test_case.seed, -kUnitRms, kUnitRms);
+    auto k = make_bf16_values(kv_column_elements * columns, test_case.seed + 1u, -kUnitRms, kUnitRms);
     auto v = make_bf16_values(kv_column_elements * columns, test_case.seed + 2u, -1.f, 1.f);
     inject_codec_edges(geometry, columns, k, v);
     std::vector<HostCache> initial;
@@ -2349,7 +2352,7 @@ int run_batch_case(DeviceExecutionView execution, const Geometry& geometry, KvCa
     // not require generating, encoding or copying nonexistent KV rows.
     for (int row = 0; row < pool_rows; ++row)
         initial.push_back(
-            make_cache(geometry, storage, maximum_visible + 3, test_case.seed + 20u + 3u * row));
+            make_cache(geometry, storage, maximum_visible + 3, test_case.seed + 20u + 3u * row, kUnitRms));
     auto expected = initial;
     BatchDeviceCache cache(initial, test_case.mapping, envelope.max_visible_keys);
     std::optional<BatchDeviceCache> control;
@@ -2502,8 +2505,19 @@ int run_batch_case(DeviceExecutionView execution, const Geometry& geometry, KvCa
                                   (test_case.bf16_prompt_split ? " bf16-prompt-split" : "");
         const auto output = copy_from_guarded<std::uint16_t>(dout, q.size());
         if (oracle_columns.empty()) {
-            failures += verify_attention(label, bf16_bits_to_double(output), reference,
-                                         attention_criterion(storage, test_case.fast_prompt_pv8));
+            // Each request's row alone: beside a row of few keys, whose output is large, a row of 30,000 could be all zeros
+            // and the whole call still within its limit.
+            const std::vector<double> values = bf16_bits_to_double(output);
+            const std::size_t row_elements   = q_column_elements * static_cast<std::size_t>(width);
+            for (int b = 0; b < batch; ++b) {
+                if (valid[b] == 0) continue; // verify_invalid_columns_zero's
+                const auto from = static_cast<std::ptrdiff_t>(static_cast<std::size_t>(b) * row_elements);
+                const auto to   = from + static_cast<std::ptrdiff_t>(row_elements);
+                failures += verify_attention(batch == 1 ? label : label + " row " + std::to_string(b) + " after " + std::to_string(contexts[b]),
+                                             std::vector<double>(values.begin() + from, values.begin() + to),
+                                             std::vector<double>(reference.begin() + from, reference.begin() + to),
+                                             attention_criterion(storage, test_case.fast_prompt_pv8));
+            }
         } else {
             failures += verify_attention(label + " (" + std::to_string(oracle_columns.size()) + " oracle columns)",
                                          bf16_bits_to_double(select_query_columns(output, q_column_elements,

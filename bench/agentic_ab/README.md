@@ -216,7 +216,8 @@ excess, as an agent client does, and the row records it (`max_tokens_retry`).
 None writes a request log of this kind, so after its arm the runner writes `request_log.jsonl`
 from the client's rows: prompt and output tokens from each response's `usage`; cached tokens,
 prefilled tokens and drafts from the engine's per-request `timings` in llama.cpp's names (`cache_n`,
-`prompt_n`, `draft_n`, `draft_n_accepted`), with verify rounds = output tokens − accepted drafts.
+`prompt_n`, `draft_n`, `draft_n_accepted`), with verify rounds = output tokens − accepted drafts − 1 (the
+first token comes from the prompt).
 Ignis gives no `timings`: its cached tokens come from `usage.prompt_tokens_details.cached_tokens`, and its
 drafts from its own log's `ignis.request.done` events, matched to the client row with the same output
 length that finished nearest in time.
@@ -252,7 +253,7 @@ prompt 24K tokens under `--max-context`.
   token over the time at least one request was streaming, at the batching the run produced: other
   requests' prefill during that time counts against it, as a user would see it.
 - **Output tok/s = decode rounds/s × tokens per round** (one request decoding). Rounds come from
-  the server's round counts. Tokens per round is speculative acceptance: it moves with what the
+  the server's round counts, those without drafts included. Tokens per round is speculative acceptance: it moves with what the
   model happened to write (a file copy accepts several times more than fresh reasoning). Each arm
   samples its own text, so acceptance also differs between repeated runs of one build.
 - **Output volume** is sampled, not controlled: the notes give each arm's completion and thinking

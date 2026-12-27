@@ -56,6 +56,10 @@ temperature other than 0 needs a `seed`. `warmup` (optional) replaces the first,
   round is the engine's cost. Tokens a round, `completion_tokens / rounds`, follows the text.
   Output tokens a second is all output tokens over the client's wall time for the workload.
 - Requests are paired by label within a block. The 95 % intervals resample blocks, not requests.
+- A sampled request gets another seed in each block, the same for A, B and C: a build that rounds otherwise
+  writes other texts, and which text accepts more drafts is luck. A greedy request writes one text for good, so
+  with any in the workload output tokens a second gets no verdict once B's texts differ from A's. Use sampled
+  requests, and enough of them. The report counts the replies that have A's text.
 - A metric is `not resolved` with fewer than 5 complete blocks, when C differs from A, when C's
   spread is wider than the effect, or when B's interval includes zero. Start with 8 blocks or more.
 - The run is refused if the requests, prompt token counts, GPU or memory clock under load differ,

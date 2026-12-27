@@ -215,11 +215,23 @@ def load_arm(run_dir, arm):
                 "ngram_accepted": spec.get("ngram_accepted_tokens") or 0,
                 "ngram_drafted": spec.get("ngram_drafted_tokens") or 0,
                 # None: the engine reported no round count (not the same as a request of zero rounds).
-                "rounds": spec.get("rounds"),
+                "rounds": decode_rounds(s),
             })
         reqs.append(r)
     return {"arm": arm, "requests": reqs, "events": events, "start": start,
             "throughput": thr, "meta": meta, "errors": errs, "build": logged_build(run_dir, arm) or "?"}
+
+
+def decode_rounds(record):
+    """Every decode round of a request_done record, with and without drafts, or None. The engine counts those
+    without in `fallback_steps`: `speculative.rounds` alone left 2 to 7 % of an MTP run's rounds out (IC-D367)."""
+    engine = ((record.get("engine_timing") or {}).get("decode") or {}).get("rounds")
+    if engine is not None:
+        return engine
+    spec = record.get("speculative") or {}
+    if spec.get("rounds") is None:
+        return None
+    return spec["rounds"] + (spec.get("fallback_steps") or 0)
 
 
 def mean(v):

@@ -288,6 +288,47 @@ def test_three_percent_is_resolved_through_noise_between_starts():
     assert ms_round(faster)["verdict"].startswith("B is better")
 
 
+def text_starts(seeded, blocks=8):
+    """Equal builds whose numerics differ: a reply's tokens a round follow its text alone, which the seed and
+    the rounding choose. `seeded`: every block has seeds of its own."""
+    starts = []
+    for block in range(1, blocks + 1):
+        for arm in serve_ab.ARMS:
+            requests, total, wall = {}, 0, 0.0
+            for i in range(6):
+                body = {"seed": i}
+                seed = serve_ab.body_of_block(body, block)["seed"] if seeded else body["seed"]
+                draw = random.Random("%d %s" % (seed, "B" if arm == "B" else "A"))
+                rounds = round(900 / draw.lognormvariate(math.log(2.2), 0.05))
+                requests["q%d" % i] = {"rounds": rounds, "ms_round": 5.0, "tokens_round": 900 / rounds, "ttft": 0.1,
+                                       "computed": 1, "prompt": 1, "completion": 900, "text": str(draw.random())}
+                total += 900
+                wall += rounds * 0.005
+            starts.append({"block": block, "arm": arm, "status": "ok", "requests": requests, "wall_seconds": wall})
+    return starts
+
+
+def test_other_texts_are_not_another_speed():  # IC-D348
+    def judged(starts, greedy=()):
+        return next(m for m in serve_ab.compare(starts, greedy)["metrics"] if m["metric"] == "tok_s")
+
+    # One seed for all blocks: eight repeats of one pair of texts, which the old tool called a difference.
+    repeated = judged(text_starts(seeded=False))
+    assert repeated["verdict"].startswith("B is ")
+    drawn = judged(text_starts(seeded=True))
+    assert drawn["verdict"].startswith("not resolved")
+    assert drawn["B"][2] - drawn["B"][1] > 0.02
+    # A greedy request cannot be drawn again.
+    assert judged(text_starts(seeded=False), ["q0"])["verdict"].startswith("no verdict")
+    assert serve_ab.compare(text_starts(seeded=True))["same_texts"] == {"B": (0, 48), "C": (48, 48)}
+
+
+def test_every_block_has_its_own_seeds():
+    body = {"messages": [], "temperature": 0.7, "seed": 3}
+    assert len({serve_ab.body_of_block(body, block)["seed"] for block in range(1, 9)}) == 8
+    assert body["seed"] == 3 and serve_ab.body_of_block({"temperature": 0}, 5) == {"temperature": 0}
+
+
 def test_equal_arms_are_not_resolved():
     row = ms_round(synthetic_starts(lambda arm, block: 1.0))
     assert row["verdict"].startswith("not resolved")

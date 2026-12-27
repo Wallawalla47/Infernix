@@ -3,7 +3,9 @@
 
 Arm A is the base, arm B the change, arm C a second run of A (the control). Every start is a
 fresh server that gets the same requests. A block holds one start of each arm; the order is
-A B C, then C B A, and so on. All numbers come from the server's request log
+A B C, then C B A, and so on. A sampled request's seed is the block's own (its `seed` plus the
+block's number times a stride, the same for A, B and C), so blocks are draws of texts as well as
+of starts. All numbers come from the server's request log
 (--request-log-jsonl). Requests are paired by label within a block, each block gives one number
 per metric, and the bootstrap resamples blocks. See bench/README.md.
 
@@ -20,6 +22,7 @@ expert state reset) is bench/agentic_ab/runner.py's.
 """
 import argparse
 import collections
+import hashlib
 import http.client
 import json
 import math
@@ -299,6 +302,9 @@ def request_metrics(records, ids):
             "computed": result["computed_prefill_tokens"],
             "prompt": result["prompt_tokens"],
             "completion": result["completion_tokens"],
+            # Whether two replies are one text (same_texts); None in a log without the ids.
+            "text": hashlib.sha256(json.dumps(result["generated_token_ids"]).encode()).hexdigest()[:16]
+            if result.get("generated_token_ids") is not None else None,
         }
     return out
 
@@ -380,7 +386,17 @@ def wait_quiet(machine, args):
                              "again when the machine is quiet" % (other or 0.0, args.quiet_timeout))
 
 
-def one_start(machine, args, arm, work, directory):
+SEED_STRIDE = 1000003
+
+
+def body_of_block(body, block):
+    """The request as block `block` sends it. With one seed for all blocks an arm repeats one text, and
+    what its texts happen to accept looks like the build's own speed, with an interval that more starts
+    only narrow (IC-D348). A greedy request has no seed: its text is one draw however many blocks run."""
+    return dict(body, seed=body["seed"] + SEED_STRIDE * block) if "seed" in body else body
+
+
+def one_start(machine, args, arm, work, directory, block):
     """A fresh server, the warm-up, the workload; returns the start's record."""
     os.makedirs(directory)
     request_log = os.path.join(directory, "request_log.jsonl")
@@ -405,7 +421,7 @@ def one_start(machine, args, arm, work, directory):
             "temperature": 0, "max_tokens": 8}, args.request_timeout)
 
         def send(item):
-            response_id = post(args.port, server.model_id, item["body"], args.request_timeout)
+            response_id = post(args.port, server.model_id, body_of_block(item["body"], block), args.request_timeout)
             with client_lock:
                 ids[response_id] = item["label"]
                 with open(os.path.join(directory, "client.jsonl"), "a", encoding="utf-8") as f:
@@ -535,8 +551,22 @@ def verdict(better, change, control, blocks):
     return "B is %s by %.2f %%" % ("better" if mean * better > 0 else "worse", abs(math.expm1(mean)) * 100)
 
 
-def compare(starts):
-    """Every metric's B and C against A over the blocks that have an accepted start of each arm."""
+def same_texts(complete, arm):
+    """(replies of `arm` with the text A wrote for that request in that block, replies compared)."""
+    pairs = [(block["A"]["requests"][label].get("text"), block[arm]["requests"][label].get("text"))
+             for block in complete for label in block["A"]["requests"]]
+    known = [(a, b) for a, b in pairs if a is not None and b is not None]
+    return sum(a == b for a, b in known), len(known)
+
+
+def greedy_labels(work):
+    items = list(work.get("requests") or []) + [r for loop in work.get("loops") or [] for r in loop["requests"]]
+    return [item["label"] for item in items if "seed" not in item["body"]]
+
+
+def compare(starts, greedy=()):
+    """Every metric's B and C against A over the blocks that have an accepted start of each arm. `greedy`:
+    the requests whose text every block repeats, with which tokens a second gets no verdict."""
     blocks = collections.defaultdict(dict)
     for s in starts:
         if s["status"] == "ok":
@@ -553,8 +583,12 @@ def compare(starts):
             row[arm] = interval(values) if values else None
         if better:
             row["verdict"] = verdict(better, row["B"], row["C"], row["blocks"])
+            if key == "tok_s" and greedy and same_texts(complete, "B") != same_texts(complete, "C"):
+                row["verdict"] = ("no verdict: B writes other texts than A, and %d greedy requests repeat theirs in "
+                                  "every block, so more blocks are no more texts" % len(greedy))
         out.append(row)
-    return {"complete_blocks": len(complete), "metrics": out}
+    return {"complete_blocks": len(complete), "metrics": out,
+            "same_texts": {arm: same_texts(complete, arm) for arm in ("B", "C")}}
 
 
 # ---------------------------------------------------------------------------------------
@@ -575,7 +609,7 @@ def percent(value):
 
 
 def write_report(out, config, starts, refused):
-    result = None if refused else compare(starts)
+    result = None if refused else compare(starts, config.get("greedy", ()))
     lines = ["# Served A/B", "", VERDICT_RULE, ""]
     for name, arm in config["arms"].items():
         lines.append("- %s: `%s %s`%s" % (name, arm["exe"], " ".join(arm["args"]),
@@ -587,6 +621,9 @@ def write_report(out, config, starts, refused):
         lines += ["Complete blocks: %d of %d." % (result["complete_blocks"], config["starts"]),
                   "Changes are against A, with 95 % intervals over blocks. For times, below zero is faster.", "",
                   "| metric | B against A | C against A | verdict |", "|---|---|---|---|"]
+        texts = result["same_texts"]
+        if texts["B"][1]:
+            lines[-2:-2] = ["Replies with A's text: B %d of %d, C %d of %d." % (*texts["B"], *texts["C"]), ""]
         for row in result["metrics"]:
             lines.append("| %s | %s | %s | %s |" % (row["name"], percent(row["B"]), percent(row["C"]),
                                                   row.get("verdict", "no verdict: follows the text or the cache")))
@@ -699,7 +736,7 @@ def run(args, machine, config, arms, work):
                     runner.log("=== block %d arm %s (%s)" % (block, arm, name))
                     record = {"block": block, "arm": arm, "dir": name}
                     try:
-                        record.update(one_start(machine, args, arms[arm], work, os.path.join(args.out, name)))
+                        record.update(one_start(machine, args, arms[arm], work, os.path.join(args.out, name), block))
                     except Exception as e:  # noqa: BLE001 - recorded, then the run stops
                         record.update(status="failed", error="%s: %s" % (type(e).__name__, e))
                     starts.append(record)
@@ -745,7 +782,7 @@ def main(argv=None, machine=None):
     args.out = os.path.abspath(args.out)
     arms, work = load_arms(args.arms), load_workload(args.workload)
     exes = {name: os.stat(arms[name]["exe"]) for name in ("A", "B")}
-    config = {"arms": {name: arms[name] for name in ("A", "B")},
+    config = {"greedy": greedy_labels(work), "arms": {name: arms[name] for name in ("A", "B")},
               "executables": {name: [s.st_size, s.st_mtime_ns] for name, s in exes.items()},
               "workload": work, "starts": args.starts, "expect_difference": args.expect_difference,
               "max_other_cpu": args.max_other_cpu}

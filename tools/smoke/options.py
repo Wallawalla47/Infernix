@@ -178,6 +178,9 @@ def arguments(row: Row, entries: dict) -> list[str]:
     return out
 
 
+SAME = ("row", "engine", "arguments", "files")  # what makes two lines of results.jsonl one row's
+
+
 def identity(exe: Path) -> dict:
     stat = exe.stat()
     return {"path": str(exe.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
@@ -226,18 +229,33 @@ def reply(exe: Path, args: list[str], seconds: int) -> dict:
             "said": " / ".join(said.strip().splitlines()[-3:])[-420:]}
 
 
+def named_files(command: list[str]) -> dict[str, list[int]]:
+    """Size and time of every file the arguments name: an artifact converted again under its name is another one."""
+    files = {}
+    for word in command:
+        path = Path(word)
+        try:
+            if path.is_absolute() and path.is_file():
+                stat = path.stat()
+                files[word] = [stat.st_size, stat.st_mtime_ns]
+        except OSError:
+            continue  # no path at all
+    return files
+
+
 def passed_before(results: Path) -> list[dict]:
+    """The rows whose last run with an engine, arguments and files passed: a later failure of the same outweighs it."""
     if not results.exists():
         return []
-    lines = []
+    last = {}
     for text in results.read_text(encoding="utf-8").splitlines():
         try:
             line = json.loads(text)
         except ValueError:
             continue  # a run killed while writing
-        if line.get("outcome") == "ok":
-            lines.append(line)
-    return lines
+        if line.get("outcome") in ("ok", "failed"):
+            last[json.dumps([line.get(field) for field in SAME], sort_keys=True)] = line
+    return [line for line in last.values() if line["outcome"] == "ok"]
 
 
 def selected(only: list[str], quick: bool) -> list[Row]:
@@ -264,8 +282,8 @@ def run(rows: list[Row], entries: dict, args: argparse.Namespace) -> int:
         if why is None:
             command = arguments(row, entries)
             line["arguments"] = command
-            if any(old.get("row") == row.name and old.get("engine") == engine and old.get("arguments") == command
-                   for old in before):
+            line["files"] = named_files(command)
+            if any(all(old.get(field) == line[field] for field in SAME) for old in before):
                 counts["ok"] += 1
                 print(f"ok      {head} (earlier run)", flush=True)
                 continue

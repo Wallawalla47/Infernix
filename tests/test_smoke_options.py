@@ -119,6 +119,21 @@ def test_second_run_skips_only_what_passed_on_the_same_engine(rig) -> None:
     os.utime(rig.engine, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))  # built again
     assert rig.sweep(entries, rows[:1]) == 0
     assert len(rig.calls()) == 5
+    # IC-D368: the artifact was converted again under its name.
+    Path(entries["a"]["path"]).write_text("another conversion", encoding="utf-8")
+    assert rig.sweep(entries, rows[:1]) == 0
+    assert len(rig.calls()) == 6
+
+
+def test_a_later_failure_outweighs_an_earlier_pass(tmp_path: Path) -> None:  # IC-D368
+    def line(outcome: str, row: str = "a") -> str:
+        return json.dumps({"row": row, "engine": {"size": 1}, "arguments": ["m"], "files": {}, "outcome": outcome})
+
+    results = tmp_path / "results.jsonl"
+    results.write_text("\n".join([line("ok"), line("ok", "b"), line("failed")]) + "\n", encoding="utf-8")
+    assert [old["row"] for old in options.passed_before(results)] == ["b"]
+    results.write_text("\n".join([line("failed"), line("ok"), line("not run")]) + "\n", encoding="utf-8")
+    assert [old["row"] for old in options.passed_before(results)] == ["a"]
 
 
 @pytest.mark.parametrize("name", ["good.infernix", "wrong.infernix", "slow.infernix"])
