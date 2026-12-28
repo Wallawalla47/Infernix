@@ -202,6 +202,7 @@ int main(int raw_argc, char** raw_argv) {
     int status = 0;
     {
         std::unique_ptr<Launcher> launcher;
+        options.port_wait = std::chrono::seconds(4);
         try {
             launcher = std::make_unique<Launcher>(options);
         } catch (const std::exception& error) {

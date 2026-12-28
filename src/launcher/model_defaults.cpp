@@ -31,6 +31,8 @@ const ScannedDrafter* best_drafter(const LibraryScan& scan, const ScannedModel& 
         // opt-in for long contexts at one request (12-23 % slower than Qwen4-35B-A3B's bundled DFlash2 on short prompts,
         // docs/maintainer/dspine2.md): never a default.
         if (drafter.kind == "dspine" || drafter.kind == "dspine2") { continue; }
+        // Nor a companion where the artifact brings its own DFlash2 drafter: the user may choose it.
+        if (model.has_dflash2) { continue; }
         // Several copies of compatible drafters: the newest file.
         if (best == nullptr || drafter.modified > best->modified) { best = &drafter; }
     }

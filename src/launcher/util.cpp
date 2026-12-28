@@ -182,17 +182,20 @@ FileRead read_once(const std::filesystem::path& path) {
         const bool absent = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
         return {absent ? FileState::Missing : FileState::Unreadable, {}};
     }
-    constexpr std::size_t kChunk = std::size_t{1} << 20;
+    constexpr std::size_t kChunk = std::size_t{1} << 20, kProbe = 4096;
     std::string text;
+    std::size_t known = 0; // the size it has now: read as such, then a little is asked for to find the end
     if (LARGE_INTEGER size{}; GetFileSizeEx(file, &size) != 0 && size.QuadPart > 0) {
-        text.reserve(static_cast<std::size_t>(size.QuadPart) + kChunk); // the last read's room included
+        known = static_cast<std::size_t>(size.QuadPart);
+        text.reserve(known + kProbe);
     }
     bool ok = true;
     for (;;) { // to the end, as the stream read: a file that grows meanwhile is read whole
-        const std::size_t at = text.size();
-        text.resize(at + kChunk);
+        const std::size_t at   = text.size();
+        const std::size_t want = at < known ? std::min(known - at, kChunk) : at == known ? kProbe : kChunk;
+        text.resize(at + want);
         DWORD got = 0;
-        ok        = ReadFile(file, text.data() + at, static_cast<DWORD>(kChunk), &got, nullptr) != 0;
+        ok        = ReadFile(file, text.data() + at, static_cast<DWORD>(want), &got, nullptr) != 0;
         text.resize(at + (ok ? got : 0));
         if (!ok || got == 0) { break; }
     }
@@ -259,7 +262,8 @@ void write_durable(const std::filesystem::path& temporary, std::string_view cont
     ok = ok && FlushFileBuffers(file) != 0;
     ok = CloseHandle(file) != 0 && ok;
 #else
-    const int file = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    // Settings hold keys and chats are private: their owner's alone.
+    const int file = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (file < 0) { throw std::runtime_error("cannot write " + path_utf8(temporary)); }
     bool ok = true;
     for (std::size_t at = 0; ok && at < content.size();) {

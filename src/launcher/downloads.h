@@ -11,6 +11,7 @@
 #include "serve/keep_awake.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -24,6 +25,18 @@
 #include <vector>
 
 namespace infernix::launcher {
+
+// How often a range of a download is asked for again. A server that answers wrongly gets six tries, a minute in all; one that cannot be
+// reached (the connection is down) an hour from its first failure on, and an answer ends that hour, a wrong one too.
+class DownloadRetries {
+public:
+    // How long to wait after a failure that ended at `now`; nothing: the file fails.
+    [[nodiscard]] std::optional<std::chrono::seconds> after(bool unreachable, std::chrono::steady_clock::time_point now) noexcept;
+
+private:
+    int answers_ = 0, outages_ = 0;
+    std::chrono::steady_clock::time_point out_since_;
+};
 
 // The folder a LoRA adapter repository downloads into: "owner--name". Every adapter's files have the same names and
 // adapters of one rank and module set the same sizes, so two owners' adapters of the same name need folders of their

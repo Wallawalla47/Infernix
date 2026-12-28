@@ -22,6 +22,7 @@ import {
   reloadChat,
   removeChat,
   renameChat,
+  saveAsNewChat,
   setChatModel,
   setChatSettings,
   sendMessage,
@@ -427,6 +428,31 @@ export async function run(): Promise<string[]> {
     );
     await sleep(900);
     check(db.get(id)?.messages.at(-1)?.content === "from the other tab", "...with nothing of the dropped copy saved after it");
+  }
+
+  // IC-131: a stale copy is saved as a chat of its own, with the reply that was still streaming into it; the stored chat stays.
+  {
+    const id = createDraft();
+    script = () => sse([delta("x"), finish, done]);
+    await converse(id, "to be copied");
+    const other = db.get(id) as Stored;
+    other.messages.push({ role: "user", content: "from the other tab", error: null });
+    other.revision += 1;
+    setChatModel(qc, id, "m1"); // refused (409): this copy is stale
+    await sleep(40);
+    script = (signal) => sse([delta("half an answer")], { hold: true, signal });
+    void sendMessage(qc, id, "asked on the stale copy", []);
+    await until(() => chatEntry(id)?.chat.messages.at(-1)?.content === "half an answer");
+    const copy = saveAsNewChat(qc, id);
+    check(copy !== null && copy !== id && chatEntry(id) === null, "IC-131: the copy takes the place of the stale chat on the page");
+    await until(() => copy !== null && db.get(copy) !== undefined);
+    const saved = copy === null ? undefined : db.get(copy);
+    check(
+      saved?.messages.at(-1)?.content === "half an answer" && saved.messages.at(-2)?.content === "asked on the stale copy",
+      "...with its last turn and what had arrived of the reply",
+    );
+    check(db.get(id)?.messages.at(-1)?.content === "from the other tab", "...and the stored chat is not touched");
+    if (copy !== null) await removeChat(qc, copy);
   }
 
   // A rename keeps the settings typed just before it: they are saved with it, not dropped with their timer.

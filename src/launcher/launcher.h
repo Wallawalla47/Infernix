@@ -66,6 +66,8 @@ struct LauncherOptions {
     // again while it is not. For tests, which have no address that comes and goes.
     std::function<bool(const std::string& host)> address_available;
     std::chrono::milliseconds address_retry = std::chrono::minutes(1);
+    // How long a start goes on trying a port that is taken: after "Install and restart" the launcher before may still be closing it.
+    std::chrono::milliseconds port_wait{0};
 };
 
 // The /v1/models list body for one page of model entries: OpenAI's `object` and `data`, Anthropic's
@@ -378,6 +380,13 @@ private:
     // The server's request rows already counted in the usage book ("<instance>:<id>").
     std::set<std::string> counted_rows_;
     std::deque<std::string> counted_order_;
+    // Whose the latest requests are and for which model, by id. The activity list is for display and forgets finished requests above a
+    // hundred, which a row of the server may still name; a request can have several rows (each question of a decision has one).
+    struct Caller {
+        std::string client;
+        std::optional<std::string> model_key;
+    };
+    std::map<std::uint64_t, Caller> callers_; // the latest 4,096 at most
 
     std::mutex pending_logs_mutex_;
     std::vector<LogRecord> pending_logs_;

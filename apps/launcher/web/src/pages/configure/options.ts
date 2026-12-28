@@ -758,7 +758,7 @@ const THINKING: FormSection = {
       flag: "--reasoning-loop",
       label: "Reasoning-loop guard",
       help: "Every 512 thinking tokens, checks whether the thinking keeps repeating whole passages, or one line with only its numbers changing. stop ends the reply as length; conclude closes the thinking and lets the model answer. Off by default.",
-      usage: "Turn on conclude if the model sometimes loops in its thinking and you still want an answer; use stop if a cut-off reply is acceptable. Off by default. Inkling 2 has no guard and refuses both.",
+      usage: "Turn on conclude if the model sometimes loops in its thinking and you still want an answer; use stop if a cut-off reply is acceptable. Off by default.",
       options: [
         { value: "stop", label: "stop" },
         { value: "conclude", label: "conclude" },

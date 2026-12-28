@@ -385,7 +385,14 @@ bool Launcher::bind(std::string& error) {
     const bool missing = !(options_.address_available ? options_.address_available(bound_host_)
                                                       : address_of_this_computer(bound_host_));
     const std::string host = missing ? "127.0.0.1" : bound_host_;
-    if (!server_.bind_to_port(host, bound_port_)) {
+    bool taken       = !server_.bind_to_port(host, bound_port_);
+    const auto until = std::chrono::steady_clock::now() + options_.port_wait;
+    while (taken && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        server_.stop(); // a listener whose port was taken takes no other try before this
+        taken = !server_.bind_to_port(host, bound_port_);
+    }
+    if (taken) {
         error = "cannot listen on " + host + ":" + std::to_string(bound_port_) +
                 " (another program, such as LM Studio, may use it; choose another with --port)";
         return false;

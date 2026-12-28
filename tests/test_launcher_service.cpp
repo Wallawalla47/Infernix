@@ -566,6 +566,39 @@ void test_a_load_is_not_a_pending_switch() {
     fs::remove_all(data, ignored);
 }
 
+// IC-232: a launcher that starts while the last one is still ending (a restart, an update) takes the port once it is free.
+void test_a_port_that_gets_free() {
+    const fs::path data = fresh_dir("infernix-launcher-service-port");
+    {
+        const int port = free_port();
+        httplib::Server before;
+        check(before.bind_to_port("127.0.0.1", port), "the port is held");
+        LauncherOptions options;
+        options.data_dir         = data;
+        options.host             = "127.0.0.1";
+        options.port             = port;
+        options.serve_executable = data / "no-infernix-serve";
+        options.open_browser     = false;
+        options.version          = "test";
+        std::string error;
+        {
+            options.port_wait = std::chrono::milliseconds(0);
+            Launcher refused(options);
+            check(!refused.bind(error) && error.find("cannot listen on") != std::string::npos, "a port that stays taken is refused: " + error);
+        }
+        options.port_wait = std::chrono::seconds(10);
+        std::thread ends([&] {
+            std::this_thread::sleep_for(600ms);
+            before.stop();
+        });
+        Launcher next(options);
+        check(next.bind(error), "IC-232: the port is taken once the last launcher has given it up: " + error);
+        ends.join();
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 // The requests and prompt tokens in Usage, and the client of each of its rows.
 Json counted(const Service& service) {
     Json total      = {{"requests", 0}, {"prompt_tokens", 0}, {"clients", Json::array()}};
@@ -607,13 +640,15 @@ void test_usage_of_an_attached_server() {
             server.add_row(nullptr);     // one that went to the server directly
             server.add_row("launcher-9"); // and one of another launcher
             check(server.read_again(), "the rows are read");
+            server.add_row("launcher-1"); // the first request's second row, as each question of a decision has one
+            check(server.read_again(), "a later row is read");
             const Json after = counted(service);
-            check(after["requests"] == 2 && after["prompt_tokens"] == 20, "the launcher's own requests count once each, got " + after.dump());
-            check(after["clients"] == Json::array({"127.0.0.1"}), "...for the client that sent them");
+            check(after["requests"] == 3 && after["prompt_tokens"] == 30, "the launcher's own rows count once each, got " + after.dump());
+            check(after["clients"] == Json::array({"127.0.0.1"}), "...all for the client that sent the requests, got " + after.dump());
         }
         Service again(data, Json::object());
         check(attach(again, server) && server.read_again(), "a new launcher attaches to the same server");
-        check(counted(again)["requests"] == 2, "IC-D22: nothing is counted a second time, got " + counted(again).dump());
+        check(counted(again)["requests"] == 3, "IC-D22: nothing is counted a second time, got " + counted(again).dump());
     }
     std::error_code ignored;
     fs::remove_all(data, ignored);

@@ -37,6 +37,8 @@ std::uint64_t Launcher::activity_begin(const Request& request, const ApiCall& ca
             record.label = request.get_header_value("X-Infernix-Request-Label");
         }
         id = record.id;
+        callers_[id] = {.client = record.key_name ? *record.key_name : record.client, .model_key = record.model_key};
+        if (callers_.size() > 4096) { callers_.erase(callers_.begin()); }
         activity_.push_back(std::move(record));
         // The oldest finished record goes first: one still running keeps its place, so its usage is still attributed
         // to its model and client when it ends (up to a hard bound).
@@ -163,12 +165,9 @@ void Launcher::absorb_metrics(const Json& metrics) {
             sample.decode_s          = row.value("decode_ms", 0.0) / 1000.0;
             sample.config_id         = serving;
             sample.client            = "unknown";
-            if (id) {
-                for (ProxyRecord& record : activity_) {
-                    if (record.id != *id) { continue; }
-                    if (record.model_key) { sample.config_id = *record.model_key; }
-                    sample.client = record.key_name ? *record.key_name : record.client;
-                }
+            if (const auto known = id ? callers_.find(*id) : callers_.end(); known != callers_.end()) {
+                if (known->second.model_key) { sample.config_id = *known->second.model_key; }
+                sample.client = known->second.client;
             }
             samples.push_back(std::move(sample));
             } catch (const Json::exception&) {}

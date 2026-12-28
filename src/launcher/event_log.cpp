@@ -76,15 +76,18 @@ bool rotate(const std::filesystem::path& path, int keep) {
     return true;
 }
 
-// The oldest of the queued lines beyond the bounds go.
+// What may wait to be written.
+constexpr std::size_t kPendingEvents = 20000, kPendingEventBytes = 16u << 20, kPendingRequests = 1000, kPendingRequestBytes = 64u << 20;
+
+// The oldest of the queued lines beyond the bounds go; the newest stays, however long it is.
 void keep_newest(std::vector<std::string>& lines, const std::size_t max_lines, const std::size_t max_bytes) {
     std::size_t bytes = 0;
     std::size_t first = lines.size();
-    while (first > 0 && lines.size() - first < max_lines && bytes + lines[first - 1].size() <= max_bytes) {
+    while (first > 0 && (first == lines.size() || (lines.size() - first < max_lines && bytes + lines[first - 1].size() <= max_bytes))) {
         --first;
         bytes += lines[first].size();
     }
-    lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(first));
+    if (first != 0) { lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(first)); }
 }
 
 } // namespace
@@ -257,8 +260,8 @@ void EventLog::requeue_locked(std::vector<std::string>& events, std::vector<std:
                            std::make_move_iterator(events.end()));
     pending_requests_.insert(pending_requests_.begin(), std::make_move_iterator(requests.begin()),
                              std::make_move_iterator(requests.end()));
-    keep_newest(pending_events_, 20000, 16u << 20);
-    keep_newest(pending_requests_, 1000, 64u << 20);
+    keep_newest(pending_events_, kPendingEvents, kPendingEventBytes);
+    keep_newest(pending_requests_, kPendingRequests, kPendingRequestBytes);
 }
 
 std::filesystem::path EventLog::dir() const {
@@ -343,6 +346,8 @@ void EventLog::add(std::string level, std::string category, std::string message,
         record.message  = std::move(message);
         record.fields   = std::move(fields);
         pending_events_.push_back(format_event_line(record));
+        // While a write stands, the lines wait here: no more than a failed batch may keep.
+        if (pending_events_.size() > kPendingEvents + kPendingEvents / 8) { keep_newest(pending_events_, kPendingEvents, kPendingEventBytes); }
         records_.push_back(record);
         while (records_.size() > kMemory) { records_.pop_front(); }
         listener = listener_;
@@ -354,6 +359,7 @@ void EventLog::add_request_body(const Json& record) {
     std::string line = record.dump(-1, ' ', false, Json::error_handler_t::replace);
     std::lock_guard lock(mutex_);
     pending_requests_.push_back(std::move(line));
+    keep_newest(pending_requests_, kPendingRequests, kPendingRequestBytes);
 }
 
 Json EventLog::page(std::uint64_t after, std::size_t limit) const {

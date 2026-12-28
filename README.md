@@ -831,7 +831,7 @@ docker build --build-arg INFERNIX_BUILD_ID="$(git describe --always --tags --dir
 ```
 
 ```bash
-docker run --rm --gpus device=0 -v /models:/models -p 8080:8080 infernix infernix-serve /models/<artifact>.infernix --host 0.0.0.0 --port 8080
+docker run --rm --gpus device=0 --ulimit memlock=-1 -v /models:/models -p 8080:8080 infernix infernix-serve /models/<artifact>.infernix --host 0.0.0.0 --port 8080
 ```
 
 Podman takes the same commands, with `--device nvidia.com/gpu=0` in place of `--gpus device=0`. A `--memory` limit

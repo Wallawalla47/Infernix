@@ -10,9 +10,10 @@ function(embed_bytes input name out_var)
   # A zero-length file is embedded as an absent one: C++ has no zero-sized array.
   if(hex_length GREATER 0)
     math(EXPR size "${hex_length} / 2")
-    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," bytes "${hex}")
-    # Break the initializer into lines of 32 bytes.
-    string(REGEX REPLACE "((0x[0-9a-f][0-9a-f],){32})" "\\1\n  " bytes "${bytes}")
+    # Lines of 32 bytes: CMake's expressions know no counted repetition, so the pattern is written out.
+    string(REPEAT "[0-9a-f]" 64 line)
+    string(REGEX REPLACE "(${line})" "\\1\n  " bytes "${hex}")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," bytes "${bytes}")
   else()
     set(size 0)
     set(bytes "0x00,")

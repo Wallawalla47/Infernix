@@ -102,7 +102,28 @@ function remarkDollarMath(this: { data: () => object }): void {
   (data.micromarkExtensions ??= []).push({ text: { [DOLLAR]: dollarMath } });
 }
 
+/** Models write `<br>` inside table cells, where Markdown has no line break. Exactly that tag becomes one; any other HTML stays text. */
+function remarkBreakTag() {
+  interface Node {
+    type: string;
+    value?: string;
+    children?: Node[];
+  }
+  const walk = (node: Node): void => {
+    for (const child of node.children ?? []) {
+      if (child.type === "html" && /^<br\s*\/?>$/i.test(child.value ?? "")) {
+        child.type = "break";
+        delete child.value;
+      } else {
+        walk(child);
+      }
+    }
+  };
+  return (tree: Node): void => walk(tree);
+}
+
 export const REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
+  remarkBreakTag,
   remarkGfm,
   [remarkMath, { singleDollarTextMath: false }],
   remarkDollarMath,

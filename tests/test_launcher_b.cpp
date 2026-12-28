@@ -115,6 +115,19 @@ void test_script_quoting_and_operators() {
     cmd = cmd_commands("cd /d C:\\x && infernix-serve.exe m.ninfer\r\n");
     check(cmd.size() == 1 && cmd[0].artifact == "m.ninfer", "a command after && is found");
 
+    // IC-233: a pasted PowerShell command: continued by backticks, the call operator, its environment variables and single quotes.
+    const std::string power = "$env:CUDA_VISIBLE_DEVICES = '1'\r\n# the 35B\r\n& 'D:\\in fernix\\infernix-serve.exe' 'D:\\m\\x.infernix' `\r\n"
+                              "  --max-context 65536 `\r\n  --chat-template \"D:\\it's.jinja\" `\r\n  --threads 4\r\n";
+    check(script_shell(power, "") == ScriptShell::Cmd && script_shell("infernix-serve m --threads 4", "start.ps1") == ScriptShell::Cmd,
+          "IC-233: PowerShell is recognised");
+    cmd = cmd_commands(power);
+    check(cmd.size() == 1 && cmd[0].artifact == "D:\\m\\x.infernix" &&
+              cmd[0].args == Args({"--max-context", "65536", "--chat-template", "D:\\it's.jinja", "--threads", "4"}),
+          "IC-233: every line of a PowerShell command is read");
+    cmd = cmd_commands("& 'D:\\x\\infernix-serve.exe' 'D:\\m\\x.infernix' --chat-template-kwargs '{\"a\": \"b c\"}' --prefix-cache-dir 'D:\\it''s\\' --threads 4\r\n");
+    check(cmd.size() == 1 && cmd[0].args == Args({"--chat-template-kwargs", "{\"a\": \"b c\"}", "--prefix-cache-dir", "D:\\it's\\", "--threads", "4"}),
+          "IC-233: quotes, a last backslash and an apostrophe in single quotes stay");
+
     // DR-642: the executable in command position, not any word.
     sh = sh_commands("echo infernix-serve example --max-context 8\necho \"run infernix-serve m\"\nexec infernix-serve real.ninfer\n");
     check(sh.size() == 1 && sh[0].artifact == "real.ninfer", "DR-642: printed examples are not launch commands (shell)");
@@ -399,6 +412,28 @@ HfFile hf_file(const std::string& path, std::uint64_t size, std::optional<std::s
 }
 
 const std::string kEmptyBlob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"; // git's blob id of an empty file
+
+// A range is asked for again after 2, 4, 8, 16 and 32 seconds; a sixth failure ends the file, unless the server cannot be reached: then
+// every 32 seconds for an hour (IC-108).
+void test_download_retries() {
+    using std::chrono::seconds;
+    const std::chrono::steady_clock::time_point start{};
+    DownloadRetries wrong;
+    for (int failures = 1; failures <= 5; ++failures) {
+        check(wrong.after(false, start) == seconds(1LL << failures), "a wait between two tries");
+    }
+    check(!wrong.after(false, start), "a server that answers wrongly six times ends the file");
+    DownloadRetries outage;
+    auto now = start;
+    for (int failures = 1; failures <= 100; ++failures) {
+        const auto wait = outage.after(true, now);
+        check(wait == seconds(1LL << std::min(failures, 5)), "an outage is waited out");
+        now += seconds(35);
+    }
+    check(outage.after(false, now) == seconds(2), "a busy server behind an outage is asked again");
+    check(outage.after(true, now + seconds(200)) == seconds(2), "...and the next outage has its own hour");
+    check(!outage.after(true, now + seconds(3800)), "an outage of an hour ends the file");
+}
 
 bool wait_state(Downloads& downloads, const std::string& id, const std::string& state) {
     const auto until = std::chrono::steady_clock::now() + 20s;
@@ -1709,6 +1744,7 @@ void test_update_rollback() {
 int main() {
     const infernix::test::OwnTempDirectory own_temp;
     test_script_quoting_and_operators();
+    test_download_retries();
     test_script_environment();
     test_script_surroundings();
     test_script_artifact_match();

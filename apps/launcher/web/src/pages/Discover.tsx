@@ -44,6 +44,7 @@ function isOfficial(entry: CatalogEntry): boolean {
 
 function needsLabel(needs: NonNullable<CatalogEntry["needs"]>, fit: ReturnType<typeof fitOnPc>): string {
   if (fit === "runs") return "Runs on this PC";
+  if (fit === "unconfirmed") return "Enough memory; needs an RTX 50-series card";
   if (fit === "gpu") return "Needs an RTX 50-series card";
   if (fit === "vram") return `Needs a ${needs.vram_gb} GB card`;
   if (fit === "ram") return `Needs ${needs.ram_gb} GB of RAM`;

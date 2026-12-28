@@ -5,6 +5,7 @@
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <random>
 #include <set>
@@ -26,6 +27,7 @@ namespace {
 
 constexpr std::uint64_t kChunkBytes = 64ull << 20;
 constexpr int kAttempts             = 6;
+constexpr std::chrono::seconds kOutage = std::chrono::hours(1);
 
 std::string new_id() {
     std::random_device device;
@@ -86,10 +88,17 @@ public:
             position.OffsetHigh = static_cast<DWORD>(offset >> 32);
             DWORD written       = 0;
             const DWORD take    = static_cast<DWORD>(std::min<std::size_t>(size, 1u << 30));
-            if (!WriteFile(handle_, data, take, &written, &position) || written == 0) { return false; }
+            if (!WriteFile(handle_, data, take, &written, &position) || written == 0) {
+                const DWORD code = GetLastError();
+                full_            = full_ || code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL || code == ERROR_DISK_QUOTA_EXCEEDED;
+                return false;
+            }
 #else
             const ssize_t written = ::pwrite(fd_, data, size, static_cast<off_t>(offset));
-            if (written <= 0) { return false; }
+            if (written <= 0) {
+                full_ = full_ || errno == ENOSPC || errno == EDQUOT;
+                return false;
+            }
 #endif
             offset += static_cast<std::uint64_t>(written);
             data += written;
@@ -97,6 +106,9 @@ public:
         }
         return true;
     }
+
+    // Whether a write failed because the disk, or the user's part of it, is full.
+    [[nodiscard]] bool full() const noexcept { return full_; }
 
     // What is written so far, on the disk.
     bool flush() {
@@ -121,12 +133,25 @@ public:
     }
 
 private:
+    std::atomic<bool> full_{false};
 #ifdef _WIN32
     HANDLE handle_ = nullptr;
 #else
     int fd_ = -1;
 #endif
 };
+
+} // namespace
+
+std::optional<std::chrono::seconds> DownloadRetries::after(bool unreachable, std::chrono::steady_clock::time_point now) noexcept {
+    if (unreachable && outages_ == 0) { out_since_ = now; }
+    outages_ = unreachable ? outages_ + 1 : 0;
+    answers_ += unreachable ? 0 : 1;
+    if (unreachable ? now - out_since_ >= kOutage : answers_ >= kAttempts) { return std::nullopt; }
+    return std::chrono::seconds(1LL << std::clamp(unreachable ? outages_ : answers_, 1, kAttempts - 1));
+}
+
+namespace {
 
 struct ChunkTransfer {
     PartFile* file           = nullptr;
@@ -137,6 +162,7 @@ struct ChunkTransfer {
     bool whole_file          = false;
     bool status_checked      = false;
     bool bad_status          = false;
+    bool write_failed        = false;
     const std::atomic<bool>* interrupt = nullptr;
     const std::atomic<bool>* abort     = nullptr;
     CURL* curl               = nullptr;
@@ -153,7 +179,10 @@ size_t write_chunk(char* data, size_t size, size_t count, void* user) {
         transfer->bad_status = !(status == 206 || (status == 200 && transfer->whole_file));
     }
     if (transfer->bad_status || transfer->written + bytes > transfer->expected) { return 0; }
-    if (!transfer->file->write(transfer->offset + transfer->written, data, bytes)) { return 0; }
+    if (!transfer->file->write(transfer->offset + transfer->written, data, bytes)) {
+        transfer->write_failed = true;
+        return 0;
+    }
     transfer->written += bytes;
     transfer->progress->done += bytes;
     return bytes;
@@ -1217,12 +1246,8 @@ bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::f
             const std::uint64_t bytes = std::min(kChunkBytes, size - begin);
             bool ok                   = false;
             std::string last_error;
-            for (int attempt = 0; attempt < kAttempts && !ok && !abort && !interrupt_; ++attempt) {
-                if (attempt > 0) {
-                    for (int waited = 0; waited < (1 << attempt) * 10 && !abort && !interrupt_; ++waited) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                    }
-                }
+            DownloadRetries retries;
+            while (!abort && !interrupt_) {
                 ChunkTransfer transfer;
                 transfer.file       = &out;
                 transfer.progress   = &file;
@@ -1272,8 +1297,22 @@ bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::f
                     fail("huggingface.co has no " + file.path + " in " + job.repo + " (HTTP 404)");
                     break;
                 }
+                if (transfer.write_failed) { // no other try writes it
+                    fail(out.full() ? "the disk is full: free some space on " + path_utf8(part.root_path()) + ", then resume the download"
+                                    : "cannot write to " + path_utf8(part));
+                    break;
+                }
                 last_error = transfer.bad_status ? "unexpected HTTP " + std::to_string(status) + " for a range request"
                                                  : std::string(curl_easy_strerror(code));
+                const bool unreachable = code == CURLE_COULDNT_RESOLVE_HOST || code == CURLE_COULDNT_RESOLVE_PROXY || code == CURLE_COULDNT_CONNECT ||
+                                         code == CURLE_OPERATION_TIMEDOUT || code == CURLE_RECV_ERROR || code == CURLE_SEND_ERROR ||
+                                         code == CURLE_GOT_NOTHING || code == CURLE_PARTIAL_FILE || code == CURLE_SSL_CONNECT_ERROR;
+                const auto now  = std::chrono::steady_clock::now();
+                const auto wait = retries.after(unreachable, now);
+                if (!wait) { break; }
+                for (const auto until = now + *wait; std::chrono::steady_clock::now() < until && !abort && !interrupt_;) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
             }
             if (ok) {
                 {

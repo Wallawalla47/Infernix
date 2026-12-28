@@ -1051,8 +1051,19 @@ void test_library() {
                 ScannedModel other_vocab = q35_full;
                 other_vocab.vocab_size   = 151936;
                 check(!drafter_fits(other_vocab, *dspine2.drafter), "a target of another vocabulary does not take it");
-                check(!drafter_fits(q35_full, companion) && bare.model && drafter_fits(*bare.model, companion),
-                      "a DFlash2 companion fits only the 35B without its bundled DFlash2 drafter");
+                check(drafter_fits(q35_full, companion) && bare.model && drafter_fits(*bare.model, companion),
+                      "a DFlash2 companion fits the 35B with and without a bundled DFlash2 drafter");
+                {
+                    // IC-278: offered, but not put into the settings of a model that brings its own.
+                    LibraryScan both;
+                    companion.path              = "Z:/elsewhere/companion.infernix";
+                    companion.compatible_models = {q35_full.key};
+                    both.drafters.push_back(companion);
+                    check(best_drafter(both, q35_full) == nullptr, "a bundled drafter stays the default beside a companion");
+                    ScannedModel without = q35_full;
+                    without.has_dflash2  = false;
+                    check(best_drafter(both, without) == &both.drafters.front(), "without one the companion is the default");
+                }
                 ScannedDrafter offered    = *dspine2.drafter;
                 offered.compatible_models = {q35_full.key};
                 LibraryScan offered_scan;

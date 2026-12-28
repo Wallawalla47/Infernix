@@ -1170,13 +1170,13 @@ bool muse_eight_bit(const ScannedModel& model) {
 bool drafter_fits(const ScannedModel& model, const ScannedDrafter& drafter) {
     if (!model.accepts_draft_model) { return false; }
     // The Qwen3.8-27B bundles its DFlash2 drafter and takes a standalone DSpine one (--spec dspine); Qwen4-35B-A3B takes
-    // Tencent's DSpine2 drafter, and a DFlash2 companion only when it bundles no DFlash2 drafter; the other models that
-    // take a drafter artifact take DFlash2 companions.
+    // Tencent's DSpine2 drafter and DFlash2 companions, also beside a DFlash2 drafter of its own (--spec auto prefers one that lies
+    // beside the artifact); the other models that take a drafter artifact take DFlash2 companions.
     const bool dflash2 = drafter.kind.find("dflash2") != std::string::npos;
     if (model.family == "qwen3.8-27b") {
         if (drafter.kind != "dspine") { return false; }
     } else if (model.family == "qwen4-35b-a3b") {
-        if (drafter.kind != "dspine2" && !(dflash2 && !model.has_dflash2)) { return false; }
+        if (drafter.kind != "dspine2" && !dflash2) { return false; }
     } else if (!dflash2) {
         return false;
     }

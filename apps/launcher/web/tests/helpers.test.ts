@@ -45,7 +45,8 @@ export async function run(): Promise<string[]> {
   const needs = { vram_gb: 24, ram_gb: 32 };
   check(fitOnPc(needs, pc(24564, 31.8)) === "runs" && fitOnPc(needs, pc(32607, 95.8)) === "runs", "a card and RAM of the size asked for");
   check(fitOnPc(needs, pc(16376, 95.8)) === "vram" && fitOnPc(needs, pc(24564, 15.8)) === "ram", "a card or RAM that is too small");
-  check(fitOnPc(needs, pc(24564, 95.8, false)) === "gpu" && fitOnPc(needs, pc(24564, 95.8, null)) === "runs", "a large card of another kind");
+  check(fitOnPc(needs, pc(24564, 95.8, false)) === "gpu" && fitOnPc(needs, pc(24564, 95.8, null)) === "unconfirmed", "a large card of another kind, or of one that cannot be read");
+  check(fitOnPc(needs, pc(16376, 95.8, null)) === "vram", "a shortfall is said whatever the card");
   check(
     fitOnPc(null, pc(24564, 95.8)) === null && fitOnPc(needs, null) === null && fitOnPc(needs, pc(0, 95.8)) === null,
     "nothing is claimed without the entry's figures or the PC's",

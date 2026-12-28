@@ -30,6 +30,11 @@ export function run(): string[] {
   expect("Only $5 here.", [], "Only $5 here.");
   expect("Inline $x^2$ maths.", ["x^2"]);
 
+  // `<br>` in a table cell is a line break, other HTML stays text, and code keeps the tag.
+  expect("| a |\n|---|\n| one<br>two<br/>three |", [], "one<br/>\ntwo<br/>\nthree");
+  expect("A <b>bold</b> word.", [], "&lt;b&gt;bold&lt;/b&gt;");
+  expect("`<br>`", [], "<code>&lt;br&gt;</code>");
+
   // More of the rule.
   expect("Between $5-$10 a day.", [], "$5-$10");
   expect("A $ x$ and a $x $ are text.", [], "A $ x$ and a $x $ are text.");

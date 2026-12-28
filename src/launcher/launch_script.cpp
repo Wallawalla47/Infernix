@@ -804,8 +804,71 @@ bool used_line(const std::vector<std::vector<std::string>>& commands, std::strin
 
 } // namespace
 
+// PowerShell: a backtick that continues a line, an environment variable of its form, or the call operator before a quoted program.
+static bool is_powershell(std::string_view text) {
+    static const std::regex marks(R"([ \t]`[ \t]*\r?\n|(^|\n)[ \t]*\$env:[A-Za-z_]|(^|\n)[ \t]*&[ \t]*["'$])", std::regex::icase);
+    return std::regex_search(text.begin(), text.end(), marks);
+}
+
+// A PowerShell command as the batch file it corresponds to: continued lines joined, `$env:NAME = "value"` as `set`, the call operator left
+// out, single quotes as double ones, and comments dropped.
+static std::string powershell_as_batch(std::string_view text) {
+    std::string joined;
+    for (std::string line : split_lines(text)) {
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) { line.pop_back(); }
+        if (!line.empty() && line.back() == '`') {
+            line.back() = ' ';
+            joined += line;
+        } else {
+            joined += line + "\n";
+        }
+    }
+    std::string out;
+    for (const std::string& line : split_lines(joined)) {
+        std::string body(trim(line));
+        if (body.starts_with("#")) { continue; }
+        static const std::regex variable(R"(\$env:([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.*))", std::regex::icase);
+        std::smatch match;
+        if (std::regex_match(body, match, variable)) {
+            std::string value = match[2].str();
+            if (value.size() >= 2 && (value.front() == '"' || value.front() == '\'') && value.back() == value.front()) {
+                value = value.substr(1, value.size() - 2);
+            }
+            out += "set \"" + match[1].str() + "=" + value + "\"\n";
+            continue;
+        }
+        if (body.starts_with("&")) { body = std::string(trim(body.substr(1))); }
+        std::string line_out;
+        bool quoted = false, literal = false; // in double quotes, where an apostrophe is a letter; in single ones, where all but it are
+        const auto before_quote = [&] {       // backslashes that stand before a quote are data: cmd reads two as one there
+            const std::size_t last = line_out.find_last_not_of('\\');
+            line_out.append(line_out.size() - (last == std::string::npos ? 0 : last + 1), '\\');
+        };
+        for (std::size_t i = 0; i < body.size(); ++i) {
+            const char c = body[i];
+            if (literal && c == '\'' && i + 1 < body.size() && body[i + 1] == '\'') {
+                line_out += c; // two are one apostrophe
+                ++i;
+            } else if (literal && (c == '\'' || c == '"')) {
+                before_quote();
+                line_out += c == '"' ? "\\\"" : "\"";
+                literal = c == '"';
+            } else if (c == '\'' && !quoted && !literal) {
+                line_out += '"';
+                literal = true;
+            } else {
+                if (c == '"') { quoted = !quoted; }
+                line_out += c;
+            }
+        }
+        out += line_out + "\n";
+    }
+    return out;
+}
+
 ScriptShell script_shell(std::string_view text, std::string_view file_name) {
     const std::string name = lower(file_name);
+    if (name.ends_with(".ps1") || (name.empty() && is_powershell(text))) { return ScriptShell::Cmd; } // read as one (powershell_as_batch)
     if (name.ends_with(".bat") || name.ends_with(".cmd")) { return ScriptShell::Cmd; }
     if (name.ends_with(".sh") || name.ends_with(".bash")) { return ScriptShell::Sh; }
     const std::string lowered = lower(without_bom(text));
@@ -828,6 +891,11 @@ ScriptShell script_shell(std::string_view text, std::string_view file_name) {
 std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShell shell, const TakesValue& takes_value,
                                                std::string_view server_name, const EnvLookup& inherited, bool pasted) {
     text = without_bom(text);
+    std::string batch; // of a PowerShell command
+    if (shell == ScriptShell::Cmd && is_powershell(text)) {
+        batch = powershell_as_batch(text);
+        text  = batch;
+    }
     // Logical lines: continuations joined, with nothing in between (batch: a trailing ^; shell: a
     // trailing \ that is not escaped, quoted or in a comment).
     std::vector<std::string> lines;

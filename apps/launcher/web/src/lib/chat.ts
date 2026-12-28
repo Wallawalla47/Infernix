@@ -792,8 +792,29 @@ function warnStale(qc: QueryClient, id: string): void {
     id: `chat-stale-${id}`,
     duration: 15_000,
     action: { label: "Load the saved chat", onClick: () => void reloadChat(qc, id) },
-    cancel: { label: "Keep this copy", onClick: () => undefined },
+    cancel: { label: "Save as a new chat", onClick: () => saveAsNewChat(qc, id) },
   });
+}
+
+/** Stores this page's copy of a chat that was changed or deleted elsewhere under an id of its own, and shows it: its turns would be kept
+ * nowhere else. The stored chat, if there is one, stays as it is. Returns the new id. */
+export function saveAsNewChat(qc: QueryClient, id: string): string | null {
+  const entry = store.entries[id];
+  if (!entry) return null;
+  stopReply(id);
+  const now = store.entries[id] ?? entry;
+  // A reply that still streams ends here, and what arrived is kept, as by Stop; without any the turns that it was to replace are.
+  const partial = now.reply === null ? undefined : now.chat.messages.find((message) => message.id === now.reply?.message_id);
+  const begun = partial !== undefined && (partial.content.length > 0 || (partial.reasoning ?? "").length > 0);
+  const chat: Chat = { ...(begun ? now.chat : storedChat(now)), id: newId(), revision: 0 };
+  putEntry({ chat, saved: false, reply: null });
+  cancelSaveTimer(id);
+  stale.delete(id);
+  failedSaves.delete(id);
+  dropEntry(id);
+  void persist(qc, chat.id);
+  if (typeof window !== "undefined" && lastOpen === id) window.location.hash = `#/chat?id=${encodeURIComponent(chat.id)}`;
+  return chat.id;
 }
 
 /** Replaces the page's copy of a chat with the stored one (what this page held and had not saved is dropped). The
