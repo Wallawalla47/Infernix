@@ -157,6 +157,13 @@ add_test(NAME infernix_json_schema_oracle_test
     ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_json_schema.py)
 set_property(TEST infernix_json_schema_oracle_test APPEND PROPERTY LABELS cpu)
 
+# Random schemas and values: what the constraint admits is valid for the independent validator.
+add_test(NAME infernix_random_schemas_test
+  COMMAND ${CMAKE_COMMAND} -E env
+    "INFERNIX_SCHEMA_PROBE=$<TARGET_FILE:infernix_json_schema_test>"
+    ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_random_schemas.py)
+set_property(TEST infernix_random_schemas_test APPEND PROPERTY LABELS cpu)
+
 add_test(NAME infernix_tokenizer_corpus_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_tokenizer_corpus.py)
 set_property(TEST infernix_tokenizer_corpus_test APPEND PROPERTY LABELS cpu)

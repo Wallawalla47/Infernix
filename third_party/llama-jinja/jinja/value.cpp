@@ -1088,6 +1088,18 @@ static value tail_match(const func_args& args, bool at_start) {
     args.ensure_count(2, 4);
     if (!is_val<value_string>(args.get_pos(0))) throw raised_exception("a string is required");
     const std::string text = args.get_pos(0)->as_string().str();
+    // An ASCII affix of the whole text: an ASCII byte is a character of its own, so its bytes tell, and a long message needs no
+    // index of its characters.
+    const auto unset = [&](size_t pos) {
+        const value v = args.get_pos(pos, mk_val<value_none>());
+        return v->is_none() || v->is_undefined();
+    };
+    if (is_val<value_string>(args.get_pos(1)) && unset(2) && unset(3)) {
+        const std::string affix = args.get_pos(1)->as_string().str();
+        if (std::all_of(affix.begin(), affix.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; })) {
+            return mk_val<value_bool>(at_start ? text.starts_with(affix) : text.ends_with(affix));
+        }
+    }
     const auto chars       = unicode::characters(text);
     const int64_t length   = static_cast<int64_t>(chars.size());
     const auto bound = [&](size_t pos, int64_t fallback) {

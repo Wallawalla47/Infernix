@@ -266,6 +266,9 @@ struct PromptOptions {
     // only (both refuse another); Inkling 2 also refuses an output constraint or a tool policy beside it (its output
     // session would have to start inside the answer), where Qwen's answer region takes them as a thinking-off turn does.
     bool open_answer = false;
+    // The request takes one token at most (a decision read off the prompt's end): nothing is prepared for drafting. The prompt does not
+    // change.
+    bool one_token = false;
     // The request's JSON output format (OutputConstraintKind::JsonObject or JsonSchema, as RequestOptions::constraint
     // carries it; unset for text and for other constraints), for a model whose prompt states it: Mistral 5 renders it
     // as its json_schema model setting. The Qwen and Inkling prompts do not change.

@@ -54,7 +54,7 @@ int main() {
             std::cout << "skip: the tokenizer.json is not the one the golden ids were made with\n";
             return 77;
         }
-        const auto pipeline = infernix::text::qwen_tokenizer_pipeline(tokenizer_json);
+        const auto pipeline = infernix::text::qwen_tokenizer_pipeline(tokenizer_json); // as the frontend's described_qwen
         if (pipeline != infernix::text::TokenizerPipeline::Qwen4) {
             std::cerr << "FAIL: Qwen4's tokenizer.json (ignore_merges) did not select the Qwen4 pipeline\n";
             return 1;

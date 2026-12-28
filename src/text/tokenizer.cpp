@@ -103,6 +103,12 @@ void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pi
 
 } // namespace
 
+static TokenizerPipeline described_qwen_pipeline(const Json& root) {
+    const bool whole_words = root.is_object() && root.contains("model") && root["model"].is_object() &&
+                             root["model"].value("ignore_merges", Json(false)) == Json(true);
+    return whole_words ? TokenizerPipeline::Qwen4 : TokenizerPipeline::Qwen;
+}
+
 TokenizerPipeline qwen_tokenizer_pipeline(std::string_view tokenizer_json) {
     Json root;
     try {
@@ -110,9 +116,7 @@ TokenizerPipeline qwen_tokenizer_pipeline(std::string_view tokenizer_json) {
     } catch (const nlohmann::json::exception& ex) {
         throw std::invalid_argument(std::string("malformed tokenizer.json: ") + ex.what());
     }
-    const bool whole_words = root.is_object() && root.contains("model") && root["model"].is_object() &&
-                             root["model"].value("ignore_merges", Json(false)) == Json(true);
-    return whole_words ? TokenizerPipeline::Qwen4 : TokenizerPipeline::Qwen;
+    return described_qwen_pipeline(root);
 }
 
 namespace {
@@ -829,10 +833,44 @@ struct LaterBpeCandidate {
     }
 };
 
+// The merged form of words an encode call has met. Text repeats its words, and merging one takes a search of its pairs in a heap: a
+// fixed table of the short ones, each at the place its bytes hash to, the later word taking it.
+class BpeWordMemo {
+public:
+    static constexpr std::size_t kText = 4096; // the shortest text that fills it often enough
+    static constexpr std::size_t kBytes = 15, kTokens = 6;
+    struct Word {
+        std::array<char, kBytes> bytes{};
+        std::uint8_t length = 0; // 0: empty
+        std::array<int, kTokens> ids{};
+        std::array<std::uint8_t, kTokens> ends{};
+        std::uint8_t tokens = 0;
+    };
+
+    // The place of a word that fits, or nullptr. It holds that word where `holds`.
+    [[nodiscard]] Word* place(std::string_view word, bool& holds) {
+        holds = false;
+        if (word.empty() || word.size() > kBytes) { return nullptr; }
+        if (words_.empty()) { words_.resize(kWords); }
+        std::array<std::uint64_t, 2> parts{};
+        std::memcpy(parts.data(), word.data(), word.size());
+        std::uint64_t hash = (parts[0] ^ (parts[1] + word.size()) * 0x9e3779b97f4a7c15ULL) * 0xff51afd7ed558ccdULL;
+        hash ^= hash >> 32U;
+        Word& found = words_[static_cast<std::size_t>(hash) % kWords];
+        holds       = found.length == word.size() && std::memcmp(found.bytes.data(), word.data(), word.size()) == 0;
+        return &found;
+    }
+
+private:
+    static constexpr std::size_t kWords = 4096;
+    std::vector<Word> words_;
+};
+
 // One encode call owns this scratch; words and ordinary-text segments reuse its capacity.
 struct BpeScratch {
     std::vector<BpeNode> nodes;
     std::vector<BpeCandidate> candidates;
+    BpeWordMemo memo;
 };
 
 std::array<int, 256> load_byte_token_ids(const std::unordered_map<std::string, int>& token_to_id) {
@@ -877,6 +915,18 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                 begin = end;
                 continue;
             }
+        }
+        bool known                    = false;
+        BpeWordMemo::Word* const memo = normalized.size() >= BpeWordMemo::kText ? scratch.memo.place(word, known) : nullptr;
+        if (known) {
+            for (std::size_t t = 0; t < memo->tokens; ++t) {
+                if (ids.size() == max_tokens) { return false; } // a token would be omitted
+                ids.push_back(memo->ids[t]);
+                if (token_ends != nullptr) { token_ends->push_back(begin + memo->ends[t]); }
+            }
+            if (word_ends != nullptr) { word_ends->push_back(EncodedWordEnd{.normalized_offset = end, .token_frontier = ids.size()}); }
+            begin = end;
+            continue;
         }
         auto& nodes = scratch.nodes;
         nodes.clear();
@@ -941,6 +991,17 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
             }
             push_candidate(left.previous, true);
             push_candidate(candidate.left, true);
+        }
+        std::size_t tokens = 0;
+        for (int node = nodes.empty() ? -1 : 0; node >= 0; node = nodes[static_cast<std::size_t>(node)].next, ++tokens) {
+            if (memo == nullptr || tokens >= BpeWordMemo::kTokens) { continue; }
+            memo->ids[tokens]  = nodes[static_cast<std::size_t>(node)].symbol;
+            memo->ends[tokens] = static_cast<std::uint8_t>(nodes[static_cast<std::size_t>(node)].end);
+        }
+        if (memo != nullptr) {
+            memo->length = tokens <= BpeWordMemo::kTokens ? static_cast<std::uint8_t>(word.size()) : 0;
+            memo->tokens = static_cast<std::uint8_t>(std::min(tokens, BpeWordMemo::kTokens));
+            std::copy(word.begin(), word.end(), memo->bytes.begin());
         }
         for (int node = nodes.empty() ? -1 : 0; node >= 0;
              node     = nodes[static_cast<std::size_t>(node)].next) {
@@ -1285,23 +1346,24 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     const Json tokenizer_config =
         read_json_asset(resources.tokenizer_config_json, tokenizer_config_label);
     const Json& model = require_object_field(root, "model", tokenizer_label);
-    pipeline_         = resources.pipeline;
+    pipeline_         = resources.described_qwen ? described_qwen_pipeline(root) : resources.pipeline;
     validate_pipeline(root, model, pipeline_);
 
     VocabMetadata vocab_metadata = load_vocab(model, tokenizer_label);
     decoded_token_bytes_         = std::move(vocab_metadata.id_to_token);
-    vocab_token_to_id_           = std::move(vocab_metadata.token_to_id);
+    // For this construction alone: some 25 MB for 250,000 tokens.
+    std::unordered_map<std::string, int> token_to_id = std::move(vocab_metadata.token_to_id);
     valid_token_ids_.resize(decoded_token_bytes_.size());
     for (const int id : vocab_metadata.occupied_ids) {
         valid_token_ids_.at(static_cast<std::size_t>(id)) = true;
     }
     added_tokens_ = load_added_tokens(root, tokenizer_label, decoded_token_bytes_,
-                                      vocab_metadata.occupied_ids, vocab_token_to_id_);
+                                      vocab_metadata.occupied_ids, token_to_id);
     if (pipeline_ == TokenizerPipeline::MuseGlimmer) {
         validate_muse_special_tokens(tokenizer_config, added_tokens_);
     } else {
         merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
-                                   vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_);
+                                   vocab_metadata.occupied_ids, token_to_id, added_tokens_);
     }
     for (std::size_t index = 0; index < added_tokens_.size(); ++index) {
         const std::string& content = added_tokens_[index].content;
@@ -1335,11 +1397,11 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
                 decode_byte_level_token(decoded_token_bytes_[index], static_cast<int>(index));
         }
     }
-    bpe_merge_rules_        = load_bpe_merge_rules(model, tokenizer_label, vocab_token_to_id_);
-    byte_token_ids_         = load_byte_token_ids(vocab_token_to_id_);
+    bpe_merge_rules_        = load_bpe_merge_rules(model, tokenizer_label, token_to_id);
+    byte_token_ids_         = load_byte_token_ids(token_to_id);
     default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
     if (pipeline_ != TokenizerPipeline::Qwen) { // model.ignore_merges (validate_pipeline): Qwen4 and Inkling
-        whole_words_.reserve(vocab_token_to_id_.size());
+        whole_words_.reserve(token_to_id.size());
         for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
             if (valid_token_ids_[index] && !added_token_ids[index]) {
                 whole_words_.emplace(decoded_token_bytes_[index], static_cast<int>(index));

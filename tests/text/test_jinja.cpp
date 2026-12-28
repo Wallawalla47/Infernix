@@ -556,6 +556,9 @@ int jinja2_language_parity() {
         {"DR-772b", "{{ 'banana'|replace(old='a', new='o') }}|{{ 'banana'|replace('a', 'o', count=2) }}|{{ 'banana'|replace(old='a', new='o', count=1) }}", "{}", "bonono|bonona|bonana"},
         {"DR-896", "{{ 'NoneA'|trim(none) }}|{{ ' a '|trim(chars=none) }}|{{ 'xax'|trim('x') }}|{{ ' a '|trim() }}", "{}", "NoneA|a|a|a"},
         {"DR-895a", "{{ 'abcdef'.startswith(('x', 'ab')) }}|{{ 'abcdef'.endswith(('x', 'ef')) }}|{{ 'abcdef'.startswith('cd', 2) }}|{{ 'abcdef'.startswith('cd', 3) }}|{{ 'abcdef'.endswith('cd', 0, 4) }}|{{ 'abcdef'.endswith('cd', 0, 3) }}", "{}", "True|True|True|False|True|False"},
+        {"RX-1382", "{{ 'aéb'.endswith('b') }}|{{ 'aéb'.endswith('éb') }}|{{ 'é'.startswith('') }}|{{ ''.endswith('a') }}|"
+                    "{{ 'ab'.startswith('abc') }}|{{ 'éab'.startswith('ab') }}|{{ 'ab'.startswith('b', 1) }}|{{ 'ab'.endswith('a', none, 1) }}",
+         "{}", "True|True|True|False|False|False|True|True"},
         {"DR-895b", "{{ 'abcdef'.startswith('', 10) }}|{{ 'abcdef'.startswith('f', -1) }}|{{ 'abcdef'.endswith('de', -2, -1) }}", "{}", "False|True|False"},
         {"DR-940a", "{{ 'a\nb'|indent(-2) }}|{{ 'a\nb'|indent(2) }}|{{ ''|indent(2, true) }}|{{ 'a\rb'|indent(2) }}|{{ 'a\r\nb'|indent(2) }}", "{}", "a\nb|a\n  b|  |a\n  b|a\n  b"},
         {"DR-940b", "{{ 'a\n\nb\n'|indent(2) }}|{{ 'a\n\nb'|indent(2, blank=true) }}|{{ 'a'|indent('>>') }}|{{ ''|indent(2) }}", "{}", "a\n\n  b\n|a\n  \n  b|a|"},

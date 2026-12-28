@@ -160,6 +160,7 @@ struct PreparedPromptData {
     // The request's live ngram index over token_ids and ngram_sources, present with
     // FrontendOptions::ngram_index_enabled. Preparation builds it so admission only moves it into the request.
     PreparedNgramIndexSlot ngram_index;
+    bool one_token = false; // PromptOptions::one_token: without an index, as no round can draft
     // Hybrid prefix-cache lookup keys over token_ids (program/prefix/block_keys.h): one chained
     // hash per full 64-token block and, with media, one cumulative Vision key per block.
     std::vector<std::uint64_t> block_hashes;

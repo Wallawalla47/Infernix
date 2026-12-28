@@ -120,14 +120,16 @@ void InputFile::read_exact(std::uint64_t offset, std::span<std::byte> destinatio
             if (got != destination.size()) { throw ArtifactError(path_.string() + ": unexpected EOF"); }
             return;
         }
-        // Otherwise through an aligned bounce buffer of at most 8 MiB per thread.
+        // Otherwise through an aligned bounce buffer of at most 8 MiB per thread, as large as its largest read needed: a thread that
+        // looks at headers alone keeps some kilobytes.
         constexpr std::size_t kBounce = 8ULL << 20;
-        thread_local std::vector<std::byte> storage(kBounce + kAlign);
-        const auto base     = reinterpret_cast<std::uintptr_t>(storage.data());
-        std::byte* bounce   = storage.data() + (kAlign - base % kAlign) % kAlign;
         const std::uint64_t first = offset - offset % kAlign;
         const auto skip     = static_cast<std::size_t>(offset - first);
         const std::size_t span = std::min<std::size_t>(kBounce, (skip + destination.size() + kAlign - 1) / kAlign * kAlign);
+        thread_local std::vector<std::byte> storage;
+        if (storage.size() < span + kAlign) { storage.resize(span + kAlign); }
+        const auto base     = reinterpret_cast<std::uintptr_t>(storage.data());
+        std::byte* bounce   = storage.data() + (kAlign - base % kAlign) % kAlign;
         const std::size_t got  = file_.read_direct(first, std::span<std::byte>(bounce, span));
         if (got <= skip) { throw ArtifactError(path_.string() + ": unexpected EOF"); }
         const std::size_t count = std::min(destination.size(), got - skip);

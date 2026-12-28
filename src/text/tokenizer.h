@@ -76,6 +76,8 @@ struct TokenizerResources {
     std::string_view generation_config_json;
     // The family's pipeline: an omitted description in tokenizer.json takes it, a present one must equal it.
     TokenizerPipeline pipeline = TokenizerPipeline::Qwen;
+    // Instead, the pipeline tokenizer.json describes (qwen_tokenizer_pipeline), without parsing the file for it alone.
+    bool described_qwen = false;
     // Host memory for the encodings of earlier texts' spans (EncodedSpanCache); 0 encodes every text in full. The ids
     // are the same either way.
     std::size_t span_cache_bytes = std::size_t{32} << 20U;
@@ -218,7 +220,6 @@ private:
     std::vector<std::string> decoded_token_bytes_;
     std::vector<bool> valid_token_ids_;
     std::vector<bool> special_token_ids_;
-    std::unordered_map<std::string, int> vocab_token_to_id_;
     BpeMergeTable bpe_merge_rules_;
     std::array<int, 256> byte_token_ids_{};
     // model.ignore_merges: a pre-tokenized word that is itself a vocabulary token (its raw bytes here) is emitted

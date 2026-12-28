@@ -982,9 +982,11 @@ GrammarSession::Masks GrammarSession::masks(std::span<const std::int32_t> drafts
         if (impl_->companion) { impl_->companion->discard(); }
     };
     try {
-        // One line after the other, each from the committed state to a position no draft follows: a companion goes back to that
-        // state only. A position on several lines is filled once.
-        std::array<std::uint8_t, 64> line{};
+        // One line after the other, each to a position no draft follows, from the last position it shares with the line before; with a
+        // companion, which goes back to the committed state only, from there. A position on several lines is filled once.
+        std::array<std::uint8_t, 64> line{}, standing{}; // standing: the positions the matcher has passed, the committed one first
+        std::array<int, 64> steps{};                     // the matcher's of each
+        std::size_t stands = 1;
         for (std::size_t last = 0; last <= drafts.size(); ++last) {
             if ((followed >> last & 1U) != 0) { continue; }
             std::size_t length = 0;
@@ -992,10 +994,21 @@ GrammarSession::Masks GrammarSession::masks(std::span<const std::int32_t> drafts
                 line[length++] = static_cast<std::uint8_t>(position);
                 if (position == 0) { break; }
             }
+            std::size_t from = 1;
+            if (impl_->companion) {
+                restart();
+            } else {
+                while (from < stands && from < length && standing[from] == line[length - 1U - from]) { ++from; }
+                int undone = 0;
+                for (std::size_t at = from; at < stands; ++at) { undone += steps[at]; }
+                impl_->rollback(undone);
+                advanced -= undone;
+            }
+            stands         = from;
             bool reachable = true;
-            while (length-- != 0) {
-                const std::size_t position = line[length];
-                if (position != 0) {
+            for (std::size_t at = 0; at < length; ++at) {
+                const std::size_t position = line[length - 1U - at];
+                if (at >= from) {
                     // Rejected proposals are expected; advance only through the allowed token set.
                     const auto draft                = drafts[position - 1];
                     const std::uint32_t* const legal = allowed[before(position)];
@@ -1004,12 +1017,16 @@ GrammarSession::Masks GrammarSession::masks(std::span<const std::int32_t> drafts
                         moved = impl_->advance(draft);
                     }
                     reachable = moved.has_value();
-                    advanced += moved.value_or(0);
+                    if (moved) {
+                        advanced += *moved;
+                        standing[stands] = static_cast<std::uint8_t>(position);
+                        steps[stands++]  = *moved;
+                    }
                 }
                 if ((filled >> position & 1U) == 0) { fill(position, reachable); }
             }
-            restart();
         }
+        restart();
     } catch (...) {
         restart();
         throw;

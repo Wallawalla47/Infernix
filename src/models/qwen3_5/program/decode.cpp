@@ -690,6 +690,7 @@ runtime::speculative::NgramTree ProgramImpl::ngram_tree(std::uint32_t lane, cons
 
 void ProgramImpl::take_ngram_index(RequestControl& request, const RequestBasePlanImpl& base) {
     if (!base.ngram_index || !base.ngram_index->index) {
+        if (base.prompt->one_token) { return; }
         throw std::logic_error("request plan carries no ngram index while ngram drafting is on");
     }
     request.ngram          = std::move(base.ngram_index->index);

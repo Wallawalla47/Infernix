@@ -9,10 +9,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace infernix::models::qwen3_5::frontend {
@@ -407,7 +411,7 @@ Json grammar_document(const Json& document, const Json& root, Json object) {
     return result;
 }
 
-void prepare_strict_parameters(Contract::Tool& tool) {
+void read_strict_parameters(Contract::Tool& tool) {
     const Json document = text::parse_ordered_json(text::prepare_json_schema(tool.schema_json));
     std::set<std::string> seen;
     const Json& root = resolve(document, document, seen);
@@ -487,6 +491,61 @@ void prepare_strict_parameters(Contract::Tool& tool) {
     tool.values_schema_json = grammar_document(document, root, std::move(values_object)).dump();
     if (rewritten)
         tool.grammar_schema_json = grammar_document(document, root, std::move(grammar_object)).dump();
+}
+
+// What the schemas of the latest strict tools were made into: a client sends the same ones with every request. A schema that is refused
+// is read again each time, as the message names its tool.
+class StrictTools {
+    struct Prepared {
+        std::vector<Contract::Parameter> parameters;
+        std::string grammar_schema_json, values_schema_json;
+        std::vector<std::string> required;
+    };
+    using Entry = std::pair<std::string, std::shared_ptr<const Prepared>>; // by the schema's text
+    static constexpr std::size_t kEntries = 512, kBytes = std::size_t{16} << 20U;
+
+    std::mutex mutex_;
+    std::list<Entry> entries_; // the latest first
+    std::unordered_map<std::string_view, std::list<Entry>::iterator> places_;
+    std::size_t bytes_ = 0; // of the texts
+
+public:
+    void prepare(Contract::Tool& tool) {
+        std::shared_ptr<const Prepared> known;
+        {
+            const std::lock_guard lock(mutex_);
+            if (const auto place = places_.find(tool.schema_json); place != places_.end()) {
+                entries_.splice(entries_.begin(), entries_, place->second);
+                known = place->second->second;
+            }
+        }
+        if (known) {
+            tool.parameters          = known->parameters;
+            tool.grammar_schema_json = known->grammar_schema_json;
+            tool.values_schema_json  = known->values_schema_json;
+            tool.required            = known->required;
+            return;
+        }
+        read_strict_parameters(tool);
+        if (tool.schema_json.size() > kBytes / 8) { return; }
+        auto made = std::make_shared<const Prepared>(
+            Prepared{tool.parameters, tool.grammar_schema_json, tool.values_schema_json, tool.required});
+        const std::lock_guard lock(mutex_);
+        if (places_.contains(tool.schema_json)) { return; }
+        entries_.emplace_front(tool.schema_json, std::move(made));
+        places_.emplace(entries_.front().first, entries_.begin());
+        bytes_ += tool.schema_json.size();
+        while (entries_.size() > kEntries || bytes_ > kBytes) {
+            bytes_ -= entries_.back().first.size();
+            places_.erase(entries_.back().first);
+            entries_.pop_back();
+        }
+    }
+};
+
+StrictTools& strict_tools() {
+    static StrictTools kept;
+    return kept;
 }
 } // namespace
 
@@ -598,7 +657,7 @@ select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& d
         for (auto& tool : selected->tools) {
             if (!tool.strict) continue;
             try {
-                prepare_strict_parameters(tool);
+                strict_tools().prepare(tool);
             } catch (const RequestError& error) {
                 if (error.kind() == RequestErrorKind::InvalidToolConstraint ||
                     error.source() == RequestErrorSource::Tools)

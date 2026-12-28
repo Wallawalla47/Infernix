@@ -11,6 +11,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 namespace infernix::product {
@@ -357,27 +358,29 @@ ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabl
 // Each run of tool results answers the calls of the assistant message before it: every result names
 // one of those calls, once. A result that names no call would read as an answer to the wrong one.
 void validate_tool_results(const std::vector<ChatMessage>& messages) {
+    std::size_t first = 0;                                   // of the run of results
+    std::unordered_set<std::string_view> called, answered;   // of that run
     for (std::size_t index = 0; index < messages.size(); ++index) {
         if (messages[index].role != ChatRole::Tool) { continue; }
-        std::size_t first = index;
-        while (first > 0 && messages[first - 1].role == ChatRole::Tool) { --first; }
+        const bool begins = index == 0 || messages[index - 1].role != ChatRole::Tool;
+        if (begins) { first = index; }
         if (first == 0 || messages[first - 1].role != ChatRole::Assistant ||
             messages[first - 1].tool_calls.empty()) {
             throw std::invalid_argument("message " + std::to_string(index) +
                                         " is a tool result that does not follow an assistant message with tool_calls");
         }
-        const std::vector<ToolCall>& calls = messages[first - 1].tool_calls;
-        const std::string& id              = messages[index].tool_call_id;
-        if (std::none_of(calls.begin(), calls.end(),
-                         [&](const ToolCall& call) { return call.id == id; })) {
+        if (begins) {
+            called.clear();
+            answered.clear();
+            for (const ToolCall& call : messages[first - 1].tool_calls) { called.insert(call.id); }
+        }
+        const std::string& id = messages[index].tool_call_id;
+        if (!called.contains(id)) {
             throw std::invalid_argument("message " + std::to_string(index) + " answers tool_call_id \"" +
                                         id + "\", which the preceding assistant message did not call");
         }
-        for (std::size_t other = first; other < index; ++other) {
-            if (messages[other].tool_call_id == id) {
-                throw std::invalid_argument("message " + std::to_string(index) +
-                                            " repeats the result of tool_call_id \"" + id + "\"");
-            }
+        if (!answered.insert(id).second) {
+            throw std::invalid_argument("message " + std::to_string(index) + " repeats the result of tool_call_id \"" + id + "\"");
         }
     }
 }

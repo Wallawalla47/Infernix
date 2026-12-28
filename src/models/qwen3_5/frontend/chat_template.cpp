@@ -291,6 +291,9 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
                        ? Json::object()
                        : text::parse_ordered_json(options.chat_template_kwargs_json);
     if (!context.is_object()) throw std::invalid_argument("chat_template_kwargs must be an object");
+    if (context.contains("reasoning_effort") && context.at("reasoning_effort").is_number()) {
+        throw std::invalid_argument("this model takes a reasoning_effort by name, not as a number");
+    }
     for (const auto& item : context.items()) {
         const auto& key = item.key();
         if (key == "messages" || key == "tools" || key == "add_generation_prompt" ||
@@ -345,10 +348,17 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     return context;
 }
 
-std::optional<std::size_t> containing_message(const PromptLayout& layout, text::ByteSpan region) {
-    for (std::size_t i = 0; i < layout.messages.size(); ++i) {
+// `from`: where the last region was found; the regions come in the messages' order, so the next one lies there or behind it. No two
+// messages hold the same bytes: where the search begins does not matter to its result.
+std::optional<std::size_t> containing_message(const PromptLayout& layout, text::ByteSpan region, std::size_t& from) {
+    const std::size_t count = layout.messages.size();
+    for (std::size_t step = 0; step < count; ++step) {
+        const std::size_t i = (from + step) % count;
         const auto& message = layout.messages[i];
-        if (region.begin >= message.content_begin && region.end <= message.content_end) return i;
+        if (region.begin >= message.content_begin && region.end <= message.content_end) {
+            from = i;
+            return i;
+        }
     }
     return std::nullopt;
 }
@@ -842,6 +852,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     std::vector<std::optional<std::size_t>> message_blocks(messages.size());
     std::vector<std::optional<text::ByteSpan>> content_regions(messages.size());
     std::vector<std::size_t> block_users(layout.messages.size());
+    std::size_t last_block = 0;
     std::vector<std::optional<text::ByteSpan>> extents(next_tag); // each input's output, from its first byte to its last
     for (const auto& region : output.regions) {
         auto& extent = extents.at(region.tag);
@@ -873,7 +884,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             if (index) include(layout.media_placeholders[*index].bytes);
         }
         content_regions[i] = extent;
-        if (extent) message_blocks[i] = containing_message(layout, *extent);
+        if (extent) message_blocks[i] = containing_message(layout, *extent, last_block);
         if (message_blocks[i]) ++block_users[*message_blocks[i]];
     }
     for (std::size_t i = 0; i < messages.size(); ++i) {

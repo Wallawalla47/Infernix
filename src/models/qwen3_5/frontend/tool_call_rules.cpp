@@ -6,6 +6,7 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 
 #include <algorithm>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -178,6 +179,9 @@ public:
         cursor_.reasoning = ReasoningCursor(reasoning_close_.has_value(), reasoning.separator, true);
         cursor_.call      = CallFraming(joined_);
         committed_        = {cursor_, names_};
+        by_name_.resize(shapes_->size());
+        std::iota(by_name_.begin(), by_name_.end(), 0U);
+        std::ranges::stable_sort(by_name_, {}, [&](std::uint32_t at) { return std::string_view((*shapes_)[at].name); });
         starts_.resize(shapes_->size());
         for (std::size_t at = 0; at < shapes_->size(); ++at) {
             starts_[at].assign((*shapes_)[at].parameters.size(), kNoMatcher);
@@ -507,10 +511,12 @@ private:
     };
 
     [[nodiscard]] const CallShape* shape(const std::string& name) const noexcept {
-        for (const CallShape& shape : *shapes_) {
-            if (shape.name == name) { return &shape; }
-        }
-        return nullptr;
+        const auto at = first_named(name);
+        return at != by_name_.end() && (*shapes_)[*at].name == name ? &(*shapes_)[*at] : nullptr;
+    }
+    // The first tool, in the names' order, whose name is not before `name`: those that begin with it stand from there on.
+    [[nodiscard]] std::vector<std::uint32_t>::const_iterator first_named(std::string_view name) const noexcept {
+        return std::ranges::lower_bound(by_name_, name, {}, [&](std::uint32_t at) { return std::string_view((*shapes_)[at].name); });
     }
 
     // The parameter names the call may give next off a deferred line, when they are a finite set (a strict call's
@@ -613,7 +619,7 @@ private:
             return false; // every name
         };
         if (function) {
-            for (const CallShape& shape : *shapes_) { visit(shape.name); }
+            for (auto at = first_named(prefix); at != by_name_.end() && (*shapes_)[*at].name.starts_with(prefix); ++at) { visit((*shapes_)[*at].name); }
         } else {
             const Names names{&names_};
             next_names(cursor_, names, visit);
@@ -913,6 +919,7 @@ private:
     bool quotes_rule_;
     bool open_; // a call may name a tool the request does not declare
     std::shared_ptr<const CallShapes> shapes_;
+    std::vector<std::uint32_t> by_name_; // their places, sorted by name
     std::vector<std::int32_t> eos_;
     Cursor cursor_;
     std::vector<std::string> names_;

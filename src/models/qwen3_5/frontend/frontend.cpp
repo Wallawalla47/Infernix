@@ -1167,9 +1167,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             std::chrono::duration<double>(Clock::now() - tokenize_started).count();
         fi::check_preparation_control(control, "tokenization");
         if (encoded.input_ids.size() > impl_->max_context) {
-            const std::size_t counted = fi::encode_rendered_chat(*impl_->tokenizer, rendered,
-                                                                fi::context_recount_limit(impl_->max_context))
-                                            .input_ids.size();
+            const std::size_t counted =
+                fi::count_rendered_chat(*impl_->tokenizer, rendered, fi::context_recount_limit(impl_->max_context));
             // The recount is a second encode: a cancellation or deadline reached during it outranks the context error.
             fi::check_preparation_control(control, "tokenization");
             throw_context_length_exceeded(counted, impl_->max_context);
@@ -1254,7 +1253,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     result.loop_cd_off = impl_->loop_cd && !result.starts_in_reasoning;
     impl_->assign_loop_depth(result, &options);
     detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
-    if (impl_->ngram_index_enabled) {
+    result.one_token = options.one_token;
+    if (impl_->ngram_index_enabled && !options.one_token) {
         fi::check_preparation_control(control, "ngram index");
         build_ngram_index(result);
     }
@@ -1278,7 +1278,7 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
         const fi::RenderedChat rendered =
             impl_->chat_template.render(messages, render_options(options), control);
         const std::uint32_t count = checked_token_count(
-            fi::encode_rendered_chat(*impl_->tokenizer, rendered).input_ids.size());
+            fi::count_rendered_chat(*impl_->tokenizer, rendered));
         fi::check_preparation_control(control, "tokenization");
         return count;
     }
