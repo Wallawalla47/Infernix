@@ -48,6 +48,7 @@ std::optional<ProgramImpl::GraphSlot> ProgramImpl::graph_slot(const DecodeGraph&
         const char* name;
         std::span<const DecodeGraph> slots;
         std::int32_t stride;
+        bool cut = false; // of cut_graphs_
     };
     const Family families[] = {
         {"decode", graphs_, 1},
@@ -66,12 +67,20 @@ std::optional<ProgramImpl::GraphSlot> ProgramImpl::graph_slot(const DecodeGraph&
         {"MTP catch-up", mtp_catch_graphs_, max_width_},
         {"DFlash2 proposal", dflash_propose_graphs_, 1},
         {"DFlash2 context", dflash_context_graphs_, max_width_},
+        {"cut decode", cut_graphs_.decode, 1, true},
+        {"cut screened decode", cut_graphs_.screened_decode, 1, true},
+        {"cut verify", cut_graphs_.verify, max_width_, true},
+        {"cut screened verify", cut_graphs_.screened_verify, max_width_, true},
+        {"cut tree", cut_graphs_.tree, max_width_, true},
+        {"cut screened tree", cut_graphs_.screened_tree, max_width_, true},
+        {"cut packed verify", cut_graphs_.packed, kPackedColumns, true},
+        {"cut screened packed verify", cut_graphs_.screened_packed, kPackedColumns, true},
     };
     for (const Family& family : families) {
         const std::ptrdiff_t at = runtime::expert_offload::route_trace_index(family.slots, &graph);
         if (at < 0 || family.stride <= 0) { continue; }
         const auto stride = static_cast<std::ptrdiff_t>(family.stride);
-        return GraphSlot{family.name, static_cast<std::int32_t>(at / stride + 1), static_cast<std::int32_t>(at % stride + 1)};
+        return GraphSlot{family.name, static_cast<std::int32_t>(at / stride + 1), static_cast<std::int32_t>(at % stride + 1), family.cut};
     }
     return std::nullopt;
 }
@@ -151,6 +160,21 @@ std::uint32_t ProgramImpl::reachable_graphs(const ProgramOptions& o, const Devic
                                .mtp              = d.mtp,
                                .dflash2          = d.dflash2});
     }
+    return n + (o.ablation_gate != nullptr ? cut_graphs(o, d, lanes) : 0U);
+}
+
+// Every forward once more, for the rounds in which a lane is cut (CutGraphs): all of them wait for their first use.
+std::uint32_t ProgramImpl::cut_graphs(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) {
+    const auto forwards = [&](std::int32_t columns) { return o.certified_head && columns <= ops::kCertifiedHeadMaxColumns ? 2U : 1U; };
+    std::uint32_t n     = 0;
+    for (std::int32_t batch = 1; batch <= lanes; ++batch) { n += forwards(batch); }
+    for (const VerifiedShape& v : verified_shapes(o, d, lanes)) {
+        // A one-row round's copies are wider than its drafter's rounds, up to the chains' widest.
+        const std::int32_t widest = v.rows == 1 ? std::max(v.widest, std::min(d.chain_width, d.max_width)) : v.widest;
+        for (std::int32_t W = 2; W <= widest; ++W) { n += forwards(v.rows * W); }
+        for (const std::int32_t columns : v.totals) { n += forwards(columns); }
+    }
+    if (d.tree_paths >= 2 && o.resident_experts) { n += tree_shapes(d.tree_paths, d.max_width, o.certified_head); }
     return n;
 }
 
@@ -266,6 +290,7 @@ void ProgramImpl::capture_graph_set() {
                                        .dflash2          = dflash2_};
         graph_set_.first_use        = first_use_graphs(graph_set_.first_use_rounds);
     }
+    if (gate_ != nullptr) { graph_set_.first_use += cut_graphs(options_, plan_, lanes); }
     // The plan priced exactly these (reachable_graphs): a capture that took another set would leave its executables
     // outside the fixed pool's reserve and the KV top-up's hold-back.
     if (graph_set_.captured + graph_set_.first_use != plan_.bytes.graph_bound) {
@@ -386,7 +411,7 @@ void ProgramImpl::prepare_graph(DecodeGraph& graph, const std::function<void()>&
         if (graph_set_.at_startup) {
             // The copy widths left out on purpose are no news; any other shape is one the startup capture forgot.
             const std::optional<GraphSlot> slot = graph_slot(graph);
-            if (slot && left_to_first_use(graph_set_.first_use_rounds, slot->rows, slot->columns)) {
+            if (slot && (slot->cut || left_to_first_use(graph_set_.first_use_rounds, slot->rows, slot->columns))) {
                 diagnostic("CUDA graph " + graph_label(graph) + " captured at its first use", DiagnosticLevel::Debug);
             } else {
                 diagnostic("CUDA graph " + graph_label(graph) +
@@ -404,14 +429,22 @@ void ProgramImpl::trace_graph(const DecodeGraph& graph, std::size_t free_before)
     std::ptrdiff_t at      = route_trace_index(graphs_, &graph);
     std::ptrdiff_t stride  = 1;
     if (at < 0) { at = route_trace_index(screened_graphs_, &graph); }
+    if (at < 0) { at = route_trace_index(cut_graphs_.decode, &graph); }
+    if (at < 0) { at = route_trace_index(cut_graphs_.screened_decode, &graph); }
     if (at < 0 && ((at = route_trace_index(verify_graphs_, &graph)) >= 0 ||
                    (at = route_trace_index(screened_verify_graphs_, &graph)) >= 0 ||
                    (at = route_trace_index(tree_graphs_, &graph)) >= 0 ||
-                   (at = route_trace_index(screened_tree_graphs_, &graph)) >= 0)) {
+                   (at = route_trace_index(screened_tree_graphs_, &graph)) >= 0 ||
+                   (at = route_trace_index(cut_graphs_.verify, &graph)) >= 0 ||
+                   (at = route_trace_index(cut_graphs_.screened_verify, &graph)) >= 0 ||
+                   (at = route_trace_index(cut_graphs_.tree, &graph)) >= 0 ||
+                   (at = route_trace_index(cut_graphs_.screened_tree, &graph)) >= 0)) {
         family = RouteTraceGraph::Verify;
         stride = max_width_;
     } else if (at < 0 && ((at = route_trace_index(packed_graphs_, &graph)) >= 0 ||
-                          (at = route_trace_index(screened_packed_graphs_, &graph)) >= 0)) {
+                          (at = route_trace_index(screened_packed_graphs_, &graph)) >= 0 ||
+                          (at = route_trace_index(cut_graphs_.packed, &graph)) >= 0 ||
+                          (at = route_trace_index(cut_graphs_.screened_packed, &graph)) >= 0)) {
         family = RouteTraceGraph::Verify;
         stride = kPackedColumns;
     } else if (at < 0 && ((at = route_trace_index(mtp_draft_graphs_, &graph)) >= 0 ||

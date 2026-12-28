@@ -580,6 +580,7 @@ PendingBatch ProgramImpl::decode_plain(std::span<const SequenceHandle> sequences
     if (screened) {
         stage_masks(batch, [](std::int32_t b) { return b; }, [](std::int32_t) { return std::span<const TokenId>{}; });
     }
+    choose_cut_round(lanes);
     DecodeGraph& graph  = decode_graph(batch, screened);
     const bool gated    = graph.executable.ready() && !decode_rows_cached(lanes, positions);
     stage_decode(lanes, positions);

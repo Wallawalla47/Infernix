@@ -829,6 +829,8 @@ public:
     // width, 208 graphs where 31 can run at eight resident DFlash2 lanes, and held 704 MiB more back from the
     // context the start could admit). capture_graph_set checks its captures against it.
     static std::uint32_t reachable_graphs(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes);
+    // Those of them that are CutGraphs.
+    static std::uint32_t cut_graphs(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes);
 
     // The workspace arena of a Program with `lanes` lanes and the plan's widths: the forward at its
     // widest call (a prefill chunk or the widest round), sampling, acceptance and the drafter. The
@@ -2382,8 +2384,21 @@ private:
 
     // ---- the graphed rounds by shape: each round and the startup capture (capture_graph_set) take a
     // shape's graph slot and record its body through these, so both capture the same kernels ----
+    // --dynamic-ablation and a gated --dynamic-lora: the forwards of rounds in which the gate cut a lane, whose kernels read a switch a
+    // lane. Every other round replays the sets above, captured with the plain kernels: a request the gate leaves alone decodes as
+    // without the option. These are captured at their first use, since a captured graph costs every round a little.
+    struct CutGraphs {
+        std::array<DecodeGraph, kMaximumConcurrency> decode, screened_decode;
+        std::vector<DecodeGraph> verify, screened_verify, tree, screened_tree, packed, screened_packed;
+    };
+    // Chooses between them for the round of these lanes, before its graph is asked for.
+    void choose_cut_round(std::span<const std::uint32_t> lanes) noexcept {
+        cut_round_ = gate_ != nullptr && std::ranges::any_of(lanes, [&](std::uint32_t lane) { return gate_lanes_host_[lane] != 0; });
+    }
     DecodeGraph& decode_graph(std::int32_t batch, bool screened) {
-        return (screened ? screened_graphs_ : graphs_)[static_cast<std::size_t>(batch - 1)];
+        const auto at = static_cast<std::size_t>(batch - 1);
+        if (cut_round_) { return (screened ? cut_graphs_.screened_decode : cut_graphs_.decode)[at]; }
+        return (screened ? screened_graphs_ : graphs_)[at];
     }
     // A decode round of `batch` rows (also the lossless route's eager round).
     void decode_graph_body(std::int32_t batch, bool screened) {
@@ -2391,7 +2406,9 @@ private:
         forward_call(batch, 1, batch, nullptr, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened);
     }
     DecodeGraph& verify_graph(std::int32_t batch, std::int32_t W, bool screened) {
-        return (screened ? screened_verify_graphs_ : verify_graphs_)[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)];
+        const std::size_t at = static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1);
+        if (cut_round_) { return (screened ? cut_graphs_.screened_verify : cut_graphs_.verify)[at]; }
+        return (screened ? screened_verify_graphs_ : verify_graphs_)[at];
     }
     // A verification round's forward over batch x W columns.
     void verify_graph_body(std::int32_t batch, std::int32_t W, bool screened) {
@@ -2405,7 +2422,9 @@ private:
         return static_cast<std::size_t>(rows - 1) * kPackedColumns + static_cast<std::size_t>(columns - 1);
     }
     DecodeGraph& packed_verify_graph(std::int32_t rows, std::int32_t columns, bool screened) {
-        return (screened ? screened_packed_graphs_ : packed_graphs_).at(packed_slot(rows, columns));
+        const std::size_t at = packed_slot(rows, columns);
+        if (cut_round_) { return (screened ? cut_graphs_.screened_packed : cut_graphs_.packed).at(at); }
+        return (screened ? screened_packed_graphs_ : packed_graphs_).at(at);
     }
     DecodeGraph& packed_commit_graph(std::int32_t rows, std::int32_t columns) {
         return packed_commit_graphs_.at(packed_slot(rows, columns));
@@ -2425,7 +2444,9 @@ private:
         return round.packed() ? packed_commit_graph(round.rows, round.columns()) : commit_graph(round.rows, round.width);
     }
     DecodeGraph& tree_graph(std::int32_t paths, std::int32_t W, bool screened) {
-        return (screened ? screened_tree_graphs_ : tree_graphs_)[static_cast<std::size_t>(paths - 1) * max_width_ + (W - 1)];
+        const std::size_t at = static_cast<std::size_t>(paths - 1) * max_width_ + (W - 1);
+        if (cut_round_) { return (screened ? cut_graphs_.screened_tree : cut_graphs_.tree)[at]; }
+        return (screened ? screened_tree_graphs_ : tree_graphs_)[at];
     }
     // A tree round's forward (verify_paths): its paths as rows of W columns over the lane's slot. The records view
     // holds the R rows of W columns a layer within the one-row round's storage (promote_path_row re-lays the
@@ -2504,6 +2525,7 @@ private:
     struct GraphSlot {
         const char* family;
         std::int32_t rows, columns;
+        bool cut = false; // one of CutGraphs, captured at its first use by design
     };
     [[nodiscard]] std::optional<GraphSlot> graph_slot(const DecodeGraph& graph) const;
     [[nodiscard]] std::string graph_label(const DecodeGraph& graph) const;
@@ -3995,6 +4017,8 @@ private:
     std::vector<DecodeGraph> tree_graphs_, screened_tree_graphs_;
     // A packed round's forward, screened forward and commit (packed_slot); empty without packed rounds.
     std::vector<DecodeGraph> packed_graphs_, screened_packed_graphs_, packed_commit_graphs_;
+    CutGraphs cut_graphs_;
+    bool cut_round_ = false; // this round's forward is one of cut_graphs_ (choose_cut_round)
     // The startup capture (capture_graph_set, candidates §23 NU-04):
     // whether it is capturing now (graphs upload instead of launching), whether it ran (a later capture is
     // reported), how many graphs it captured and the device memory they took.

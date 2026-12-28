@@ -34,6 +34,7 @@
 #include "models/engine_host.h"
 #include "infernix/engine.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -429,11 +430,18 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
         Outcome stock_single;
         {
             std::printf("engine: --dynamic-ablation on (two lanes)\n");
-            infernix::Engine engine(engine_options(artifact, sidecar, true, 2), infernix::test::engine_host());
+            std::atomic<int> cut_graphs{0}; // made for rounds in which the gate cut a lane
+            infernix::EngineOptions options = engine_options(artifact, sidecar, true, 2);
+            options.diagnostic_observer.callback = [&cut_graphs](const infernix::Diagnostic& d) {
+                if (d.message.find("CUDA graph cut ") != std::string::npos) { ++cut_graphs; }
+            };
+            infernix::Engine engine(options, infernix::test::engine_host());
             check(engine.load_summary().dynamic_ablation, "the load summary says the ablation is dynamic");
             // (c) the same tokens raw (stock), templated (cut, first by its probe, then by the table), raw again.
             const Outcome raw1 = run_raw(engine, raw);
+            check(cut_graphs == 0, "rounds without a cut lane replay the stock model's graphs");
             const Outcome cut1 = run(engine, single(false));
+            check(cut_graphs > 0, "a round with a cut lane has a graph of its own");
             const Outcome cut2 = run(engine, single(false));
             const Outcome raw2 = run_raw(engine, raw);
             describe("raw", raw1);

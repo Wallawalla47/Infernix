@@ -513,6 +513,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
     // On resident experts the shape's graph (tree_graph: the startup set holds every shape the plan allows); on
     // offloaded experts eagerly, as their graphs' memory would take expert frames from every round.
+    choose_cut_round(path_lanes);
     if (!tree_graphs_.empty() && testing::tree_capture()) {
         replay(tree_graph(R, W, screened), [&] { tree_graph_body(R, W, screened); });
     } else {

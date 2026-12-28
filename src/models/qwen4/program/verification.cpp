@@ -39,6 +39,14 @@ void ProgramImpl::allocate_verification(std::int32_t lanes, std::uint64_t& alloc
         tree_graphs_.resize(static_cast<std::size_t>(plan_.tree_paths) * max_width_);
         if (screened_head_) { screened_tree_graphs_.resize(tree_graphs_.size()); }
     }
+    if (options_.ablation_gate != nullptr) {
+        cut_graphs_.verify.resize(verify_graphs_.size());
+        cut_graphs_.screened_verify.resize(screened_verify_graphs_.size());
+        cut_graphs_.packed.resize(packed_graphs_.size());
+        cut_graphs_.screened_packed.resize(screened_packed_graphs_.size());
+        cut_graphs_.tree.resize(tree_graphs_.size());
+        cut_graphs_.screened_tree.resize(screened_tree_graphs_.size());
+    }
     const std::size_t cells = static_cast<std::size_t>(lanes) * max_width_;
     spec_layout_ = plan_.spec;
     allocate(spec_device_, 4ULL * spec_layout_.words, allocated);
@@ -129,6 +137,7 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     if (screened) {
         stage_masks(batch, [&](std::int32_t b) { return round.begin(b); }, [&](std::int32_t b) { return std::span<const TokenId>(drafts_[b]); });
     }
+    choose_cut_round(lanes);
     DecodeGraph& graph  = verify_graph(round, screened);
     const bool gated    = graph.executable.ready();
     if (!gated) {

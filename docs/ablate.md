@@ -251,9 +251,10 @@ these differences:
   On Inkling 2, `/v1/score` with `apply_chat_template` true is gated the same way (a cut window is scored again with the
   cut, and the response's `ablation_gate` says so); a raw prompt is scored stock. On the Qwen models `/v1/score` is not
   gated (above).
-- Speed: a stock request's prompt calls run the plain kernels; decode runs the cut kernels for every lane (one byte a
-  lane says whether its columns are cut, so the captured decode graphs serve both, and a stock column skips the cut
-  entirely, keeping the plain kernels' bits). A request waits for one stream synchronization at each of its user turns
+- Speed: a stock request's prompt calls run the plain kernels, and so do the Qwen4 family's decode rounds in which no request is cut.
+  In a round with a cut one, and in every round of Inkling 2, every lane runs the cut kernels (one byte a lane says whether its
+  columns are cut, and a stock column skips the cut entirely, keeping the plain kernels' bits). The Qwen4 family makes the CUDA
+  graphs of such rounds as they first come, some 10 ms each: the first cut reply after a start is that much later. A request waits for one stream synchronization at each of its user turns
   whose score is not known (one, for an agent's conversation; for a chat that reaches a fresh server, one per user
   turn, with the prompt call ending there); what that costs on a long multi-turn prompt was not measured. A cut
   request prefills its prompt twice (stock, then cut); the cut pass starts from the deepest cut

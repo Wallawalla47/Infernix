@@ -1362,10 +1362,12 @@ void Forward::embed_impl(A& a, const ForwardBatch* batch, Tensor& residual) {
 
 Forward::CutCall Forward::cut_call_for(const ForwardBatch& batch, bool eager) const {
     if (lane_cut_device_ == nullptr || (!parameters_.ablate && !parameters_.model.options().dynamic_lora)) { return CutCall::Always; }
-    if (!eager || batch.host_slots.empty()) { return CutCall::Switched; }
+    if (batch.host_slots.empty()) { return CutCall::Switched; }
     std::size_t cut = 0;
     for (const std::int32_t slot : batch.host_slots) { cut += lane_cut_host_[slot] != 0 ? 1U : 0U; }
-    return cut == 0 ? CutCall::None : cut == batch.host_slots.size() ? CutCall::All : CutCall::Switched;
+    if (cut == 0) { return CutCall::None; }
+    // A round that may be captured takes the switch as soon as one lane is cut: its graph serves every such round (candidates IC-103).
+    return eager && cut == batch.host_slots.size() ? CutCall::All : CutCall::Switched;
 }
 
 ops::DirectionCut Forward::ablate_cut(std::uint32_t layer, AblateParameters::Lane lane, const ForwardBatch* batch) const {

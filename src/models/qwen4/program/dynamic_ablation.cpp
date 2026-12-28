@@ -12,9 +12,9 @@
 // request: its lane's byte goes on, its keys become the cut's (ablate::cut_extras) and its prompt is prefilled again
 // from the deepest cut state the prefix cache holds (ablation_restart). Nothing is sampled before the decision.
 //
-// One set of decode graphs serves cut and stock lanes: the Forward's cut injects read one byte a lane
-// (ops::DirectionCut::lane_on) and a stock column gets the plain inject's bits. Prompt calls run the plain kernels for a
-// stock lane and the sidecar's cuts for a cut one (Forward::cut_call_for).
+// A round in which no lane is cut runs the plain kernels, from graphs of its own (ProgramImpl::CutGraphs). Beside a cut lane every
+// lane shares the graphs whose cut injects read one byte a lane (ops::DirectionCut::lane_on); a stock column gets the plain inject's
+// bits there. Prompt calls run the plain kernels for a stock lane and the sidecar's cuts for a cut one (Forward::cut_call_for).
 
 #include "models/qwen4/program/program_impl.h"
 
