@@ -45,9 +45,18 @@ using RowTokens = std::array<double, kMaxLaneRows>;
 }
 [[nodiscard]] inline RowTokens tree_rows(const DraftTree& tree, std::uint32_t depth = kMaxLaneColumns) noexcept {
     RowTokens out{};
-    for (std::uint32_t k = 0; k < kMaxLaneRows; ++k) {
-        out[k] = depth >= kMaxLaneColumns ? tree.expected((k + 1) * kRowColumns) : tree.expected((k + 1) * kRowColumns, depth);
+    if (depth >= kMaxLaneColumns) {
+        for (std::uint32_t k = 0; k < kMaxLaneRows; ++k) { out[k] = tree.expected((k + 1) * kRowColumns); }
+        return out;
     }
+    double tokens       = 0; // tree.expected(columns, depth) of every row's columns, in one pass
+    std::uint32_t taken = 0, row = 0;
+    for (std::uint32_t n = 0; n < tree.size() && row < kMaxLaneRows; ++n) {
+        if (tree.node(n).depth > depth) { continue; }
+        tokens += tree.node(n).reach;
+        if (++taken % kRowColumns == 0) { out[row++] = tokens; }
+    }
+    while (row < kMaxLaneRows) { out[row++] = tokens; }
     return out;
 }
 

@@ -98,6 +98,7 @@ struct BasePlanImpl {
     std::shared_ptr<const std::vector<PromptImage>> images; // null: a text prompt
     std::uint64_t image_key = 0;                            // the key of all of them, as the frontend's block extras carry it
     std::shared_ptr<const std::vector<std::vector<TokenId>>> listings; // PreparedPromptData::listings; null: none
+    std::shared_ptr<const runtime::speculative::RecordSources> records; // PreparedPromptData::records
     runtime::RequestPlanSummary summary;
     runtime::ResolvedExecutionOptions options;
     // The prefix cache's keys (frontend PreparedPromptData) and whether the request reuses and publishes.
@@ -449,6 +450,7 @@ struct Lane {
     std::shared_ptr<const std::vector<PromptImage>> images; // the prompt's images (null: none)
     std::uint64_t image_key = 0;                            // the key of all of them (BasePlanImpl)
     std::shared_ptr<const std::vector<std::vector<TokenId>>> listings; // the prompt's numbered tool listings (null: none)
+    std::shared_ptr<const runtime::speculative::RecordSources> records; // for the reply's lists (null: none)
     std::uint32_t prompt_tokens = 0;
     std::uint32_t processed     = 0; // positions whose state the lane holds
     // A resumed request rebuilding its state toward `replay_target`, its paused frontier (advance_replay).
@@ -680,6 +682,8 @@ private:
     void index_copies(std::uint32_t index, std::size_t end);
     // A drafter is bound: DSpark or a DFlash2 companion.
     [[nodiscard]] bool drafting() const noexcept { return drafter_ || dflash2_; }
+    // The tokens a record's draft needs to take a round (NgramProposer::follow_records): more than the seven that either drafter drafts.
+    [[nodiscard]] std::uint32_t least_record_draft() const noexcept { return drafting() ? static_cast<std::uint32_t>(ops::inkling2::kDSparkBlock) : 0U; }
     // The lane's block-table entries that positions [0, end) need (no more than its row).
     [[nodiscard]] std::uint32_t pages_through(std::uint64_t end) const noexcept {
         const std::uint64_t pages = (end + ops::inkling2::kKeyUnit - 1) / ops::inkling2::kKeyUnit;

@@ -135,6 +135,7 @@ void Program::index_tokens(Lane& l, std::uint32_t slot, std::size_t most) {
     if (l.fresh_index) { // the call that is running hides the comparison
         l.fresh_index = false;
         l.indexed     = runtime::speculative::begin_history(indexes_, slot, l.tokens, [&](std::size_t i) { return !lanes_[i].active; });
+        if (l.source && l.indexed >= l.prompt) { indexes_[slot]->follow_records(l.source->records); } // the index holds the whole prompt
     }
     std::size_t count        = std::min(most, l.tokens.size() - l.indexed);
     const std::size_t prompt = l.source ? l.prompt : 0;
@@ -142,6 +143,7 @@ void Program::index_tokens(Lane& l, std::uint32_t slot, std::size_t most) {
         const std::size_t rest = prompt - l.indexed;
         indexes_[slot]->append(std::span<const TokenId>(l.tokens).subspan(l.indexed, rest));
         indexes_[slot]->ingest_latest(l.source->listings, l.tokens.size());
+        indexes_[slot]->follow_records(l.source->records);
         l.indexed = prompt;
         count -= rest;
     }

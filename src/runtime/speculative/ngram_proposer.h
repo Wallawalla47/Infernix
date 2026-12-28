@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/speculative/ngram.h"
+#include "runtime/speculative/record_predictor.h"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -66,6 +68,7 @@ public:
         floor_         = end_;
         segment_start_ = end_;
         forget_place();
+        records_.reset();
         indexed_       = 0;
         pieces_.clear();
         sources_.clear();
@@ -77,6 +80,21 @@ public:
         std::size_t n = 0;
         for (const Piece& piece : pieces_) {
             if (piece.from != n || piece.at < live_begin()) { return n; }
+            if (boundaries_.empty()) { // the ring holds the history's tokens as they are: runs of it up to its end, 64 at a time
+                for (std::size_t i = 0; i < piece.count;) {
+                    constexpr std::size_t kBlock = 64;
+                    const auto from              = static_cast<std::size_t>((piece.at + i) & token_mask_);
+                    const std::size_t run        = std::min({static_cast<std::size_t>(piece.count) - i, history.size() - n, tokens_.size() - from});
+                    const Token *held = &tokens_[from], *wanted = history.data() + n;
+                    std::size_t same = 0;
+                    while (run - same >= kBlock && std::memcmp(held + same, wanted + same, kBlock * sizeof(Token)) == 0) { same += kBlock; }
+                    while (same < run && held[same] == wanted[same]) { ++same; }
+                    i += same;
+                    n += same;
+                    if (same < run || n == history.size()) { return n; }
+                }
+                continue;
+            }
             for (std::size_t i = 0; i < piece.count; ++i, ++n) {
                 if (n == history.size() || at(piece.at + i) != stored(history[n])) { return n; }
             }
@@ -88,8 +106,9 @@ public:
     // begins with the last one's text, at 131,072 tokens some 400,000 inserts (3 to 4 ms; going on takes 0.2). What the last history held beyond that stays as a
     // source of its own. An index that shares less than kLeastShared tokens, or whose ring the rest and an answer would
     // overrun, is emptied (0).
-    [[nodiscard]] std::size_t begin(std::span<const Token> history) {
-        const std::size_t kept = shared(history);
+    [[nodiscard]] std::size_t begin(std::span<const Token> history) { return begin(history, shared(history)); }
+    // `kept`: shared(history), where the caller has it.
+    [[nodiscard]] std::size_t begin(std::span<const Token> history, std::size_t kept) {
         if (kept < kLeastShared || end_ - live_begin() + (history.size() - kept) + kOutputRoom > tokens_.size()) {
             clear();
             return 0;
@@ -98,6 +117,7 @@ public:
         pieces_.back().count = kept - pieces_.back().from;
         indexed_             = kept;
         forget_place();
+        records_.reset();
         boundary(); // what follows here did not follow the last history's text
         return kept;
     }
@@ -119,11 +139,26 @@ public:
     void append(Token token) {
         extend_history(1);
         write(token);
+        if (records_) { records_->append(token); }
     }
     void append(std::span<const Token> tokens) {
         if (tokens.empty()) { return; }
         extend_history(tokens.size());
         write(tokens);
+        if (records_) {
+            for (const Token token : tokens) { records_->append(token); }
+        }
+    }
+
+    // From here on (the prompt's end) the history is a reply whose records are predicted too (record_predictor.h). Null: none.
+    // `reply`: what the history already has of it. `least`: the tokens a record's draft needs to take a round, where a drafter would
+    // draft as many itself (it is as sure as the records where the text is that plain).
+    void follow_records(std::shared_ptr<const RecordSources> sources, std::span<const Token> reply = {}, std::uint32_t least = 0) {
+        records_.reset();
+        least_record_ = least;
+        if (sources == nullptr) { return; }
+        records_.emplace(std::move(sources));
+        for (const Token token : reply) { records_->append(token); }
     }
 
 private:
@@ -281,26 +316,25 @@ public:
                 found.push_back({std::move(draft), matched});
             }
         }
-        if (Match carried = carry(history, longest, maximum); !carried.tokens.empty()) {
-            // The other sources stay beside it, but for the one it reads itself.
-            std::erase_if(found, [&](const Match& match) { return match.tokens == carried.tokens; });
-            std::stable_sort(found.begin(), found.end(), [](const Match& a, const Match& b) {
-                return a.matched != b.matched ? a.matched > b.matched : a.tokens.size() > b.tokens.size();
-            });
-            found.insert(found.begin(), std::move(carried));
-            if (found.size() > limit) { found.resize(limit); }
-            return found;
-        }
-        if (found.empty()) {
-            if (Match again = resume(history, maximum); !again.tokens.empty()) { found.push_back(std::move(again)); }
-            return found;
-        }
-        settle(source, longest);
         // propose() keeps the first of equals unless a later one is strictly better: a stable sort
         // by (matched, then draft length) descending puts its choice first.
         std::stable_sort(found.begin(), found.end(), [](const Match& a, const Match& b) {
             return a.matched != b.matched ? a.matched > b.matched : a.tokens.size() > b.tokens.size();
         });
+        // A draft that comes first; the other sources stay beside it, but for the one that says the same.
+        const auto lead = [&](Match first) {
+            std::erase_if(found, [&](const Match& match) { return match.tokens == first.tokens; });
+            found.insert(found.begin(), std::move(first));
+        };
+        if (Match carried = carry(history, longest, maximum); !carried.tokens.empty()) {
+            lead(std::move(carried));
+        } else if (found.empty()) {
+            if (Match again = resume(history, maximum); !again.tokens.empty()) { found.push_back(std::move(again)); }
+        } else {
+            settle(source, longest);
+        }
+        const Match copy = found.empty() ? Match{} : found.front();
+        if (Match known = over_copy(copy, history, maximum); !known.tokens.empty()) { lead(std::move(known)); }
         if (found.size() > limit) { found.resize(limit); }
         return found;
     }
@@ -309,6 +343,28 @@ public:
     // come back to it (resume()).
     [[nodiscard]] Match propose(std::span<const Token> history, std::uint32_t maximum,
                                 std::uint32_t minimum_match = 12) const {
+        Match copy  = propose_copy(history, maximum, minimum_match);
+        Match known = over_copy(copy, history, maximum);
+        return known.tokens.empty() ? copy : known;
+    }
+
+    // A copy of so many tokens is a text that is being written again: where the records say another next token, it is kept.
+    static constexpr std::uint32_t kWrittenAgain = 48;
+
+private:
+    // The reply's next records where they are the better draft than `copy`; else no tokens.
+    [[nodiscard]] Match over_copy(const Match& copy, std::span<const Token> history, std::uint32_t maximum) const {
+        if (!records_ || !at_end(history)) { return {}; }
+        Match known = records_->propose(maximum);
+        if (known.tokens.size() < std::min(least_record_, maximum)) { return {}; }
+        const auto [a, b] = std::mismatch(known.tokens.begin(), known.tokens.end(), copy.tokens.begin(), copy.tokens.end());
+        if (a == known.tokens.end()) { return {}; } // none, or the copy says the same and goes on
+        if (b != copy.tokens.end() && copy.matched >= kWrittenAgain) { return {}; }
+        known.matched = std::max(known.matched, b == copy.tokens.end() ? copy.matched : 0U);
+        return known;
+    }
+
+    [[nodiscard]] Match propose_copy(std::span<const Token> history, std::uint32_t maximum, std::uint32_t minimum_match) const {
         Match best;
         if (maximum == 0) { return best; }
         std::uint64_t source = 0;
@@ -359,6 +415,7 @@ public:
         return best;
     }
 
+public:
     // A resumed copy's match (counted up to kResumeCounted) and how far from the last source's place it is looked for, ahead and back.
     static constexpr std::uint32_t kResumeMatch = 4, kResumeCounted = 64;
     static constexpr std::uint64_t kResumeAhead = 64, kResumeBack = 32;
@@ -532,6 +589,8 @@ private:
     };
     std::vector<Piece> pieces_;
     std::size_t indexed_ = 0;
+    mutable std::optional<RecordPredictor> records_; // follow_records()
+    std::uint32_t least_record_ = 0;
     std::vector<std::uint64_t> sources_; // the hashes of ingest_latest()'s: one the ring has written over left it full, without room for any
 
     void extend_history(std::size_t count) {
@@ -809,7 +868,7 @@ template <class Free>
         if (const std::size_t n = indexes[i]->shared(history); n > most) { best = i, most = n; }
     }
     if (best != lane) { std::swap(indexes[lane], indexes[best]); }
-    return indexes[lane]->begin(history);
+    return indexes[lane]->begin(history, most);
 }
 
 } // namespace infernix::runtime::speculative

@@ -30,6 +30,7 @@ struct NgramMatch {
     std::uint32_t offset  = 0;
     NgramSourceKind kind  = NgramSourceKind::Text;
     bool archived         = false;
+    bool record           = false; // no copy: the next record of a list (record_predictor.h); `matched` tells the tokens that came as predicted
 };
 
 struct NgramArchiveLimits {

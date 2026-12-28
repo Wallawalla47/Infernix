@@ -763,6 +763,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             input.messages, impl_->max_context, runtime::speculative::ListingText::JsonString, [&](std::string_view text, std::size_t most) {
                 return impl_->tokenizer->encode(text, {.parse_added_tokens = false, .max_tokens = most});
             });
+        data->records = runtime::speculative::record_sources<text::Tokenizer>(input.messages, impl_->tokenizer);
     }
     data->stats.seconds          = std::chrono::duration<double>(Clock::now() - start).count();
     data->stats.tokenize_seconds = std::chrono::duration<double>(encoded - start).count();

@@ -10,6 +10,7 @@
 #include <iostream>
 #include <memory>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -118,8 +119,41 @@ std::size_t compare(NgramProposer& lazy, NgramProposer& eager, const std::vector
 
 } // namespace
 
+// How much of a history an index holds, compared in blocks, against one with a boundary token that never occurs, which compares each token:
+// histories that differ anywhere, from every length, in one piece and in several, and past the ring's end (IC-88).
+void shared_length() {
+    using infernix::runtime::speculative::NgramProposer;
+    std::mt19937 random(5);
+    for (int round = 0; round < 60; ++round) {
+        // Its ring's end comes after a few turns: the history and what follows, 1,100 to 7,000 tokens, in 8,192.
+        NgramProposer blocks(1U << 13U, 1U << 10U), each(1U << 13U, 1U << 10U);
+        each.set_boundaries({-7});
+        std::vector<NgramProposer::Token> history(1'100 + random() % 3'000);
+        for (auto& token : history) { token = static_cast<int>(random() % 50'000); }
+        for (NgramProposer* index : {&blocks, &each}) {
+            index->append(std::span<const NgramProposer::Token>(history).first(history.size() / 2));
+            index->append(std::span<const NgramProposer::Token>(history).subspan(history.size() / 2));
+        }
+        for (int turn = 0; turn < 40; ++turn) { // goes on in the same ring, past its end and from its start again
+            if (history.size() > 4'000) { history.resize(1'100); }
+            std::vector<NgramProposer::Token> next = history;
+            if (turn % 2 == 0) { next[next.size() - 1 - random() % 70] ^= 1; }
+            for (std::size_t i = random() % 300; i != 0; --i) { next.push_back(static_cast<int>(random() % 50'000)); }
+            require(blocks.shared(next) == each.shared(next), "the block comparison found another length");
+            const auto part = std::span<const NgramProposer::Token>(next).first(random() % next.size());
+            require(blocks.shared(part) == each.shared(part), "the block comparison read past the history");
+            const std::size_t kept = blocks.begin(next), same = each.begin(next);
+            require(kept == same, "the histories went on from different places");
+            blocks.append(std::span<const NgramProposer::Token>(next).subspan(kept));
+            each.append(std::span<const NgramProposer::Token>(next).subspan(same));
+            history = std::move(next);
+        }
+    }
+}
+
 int main() {
     try {
+        shared_length();
         std::mt19937 random(666);
 
         // Lazy and eager storage give the same proposals and candidates, through collisions and ring rollover, and the

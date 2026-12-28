@@ -1025,7 +1025,10 @@ public:
         // Then the prompt's numbered tool listings without their numbers (PreparedPromptData::ngram_sources), at which a
         // copy of listed code would end line by line.
         if (lane.prompt) {
-            lane.proposer->ingest_latest(qwen3_5::PreparedPromptAccess::view(*lane.prompt).ngram_sources, lane.history.size());
+            const auto& prompt = qwen3_5::PreparedPromptAccess::view(*lane.prompt);
+            lane.proposer->ingest_latest(prompt.ngram_sources, lane.history.size());
+            // Then the reply's records; what a replay brings of the reply stands in the index already and is read once more here.
+            lane.proposer->follow_records(prompt.records, std::span<const std::int32_t>(lane.history).subspan(std::min(prompt.token_ids.size(), lane.history.size())));
         }
     }
 

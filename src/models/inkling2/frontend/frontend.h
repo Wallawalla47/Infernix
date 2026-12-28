@@ -22,6 +22,7 @@
 #include "models/inkling2/model.h"
 #include "models/inkling2/ngram.h"
 #include "runtime/prefix_cache/tap_planner.h"
+#include "runtime/speculative/record_predictor.h"
 
 #include <cstdint>
 #include <memory>
@@ -82,6 +83,7 @@ struct PreparedPromptData {
     bool gate_thinking = true;
     // The numbered tool listings without their numbers, spelled as a tool call's JSON arguments hold them (ngram_listings.h).
     std::vector<std::vector<TokenId>> listings;
+    std::shared_ptr<const runtime::speculative::RecordSources> records; // for the reply's lists (record_predictor.h); null: none
     PromptPreparationStats stats;
 };
 

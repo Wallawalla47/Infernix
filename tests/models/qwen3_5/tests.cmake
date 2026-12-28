@@ -1,19 +1,20 @@
 infernix_add_test(infernix_ngram_proposer_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_proposer.cpp"
-  LIBRARIES infernix::json)
+  LIBRARIES infernix_runtime_support infernix::json)
 
 # The per-request index's lazy, recycled storage (Qwen3.5) proposes exactly what eagerly written storage does.
 infernix_add_test(infernix_ngram_storage_test CPU
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_storage.cpp")
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_storage.cpp"
+  LIBRARIES infernix_runtime_support)
 
 # N-gram trees on the host: the proposer's candidates and the tree rows they build.
 infernix_add_test(infernix_ngram_tree_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_tree.cpp"
-  LIBRARIES infernix_ops)
+  LIBRARIES infernix_runtime_support infernix_ops)
 
-infernix_add_test(infernix_ngram_archive_test CPU SOURCES
-  "${CMAKE_CURRENT_LIST_DIR}/test_ngram_archive.cpp"
-  "${PROJECT_SOURCE_DIR}/src/runtime/speculative/ngram.cpp")
+infernix_add_test(infernix_ngram_archive_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_archive.cpp"
+  LIBRARIES infernix_runtime_support)
 
 # Fast-path selection rules: where each path applies and which configurations qualify it, and the routes
 # --a8-activations gives each configuration.

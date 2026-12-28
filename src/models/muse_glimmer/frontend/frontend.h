@@ -8,6 +8,7 @@
 #include "models/muse_glimmer/frontend/output_session.h"
 #include "runtime/prefix_cache/tap_planner.h"
 #include "runtime/speculative/ngram.h"
+#include "runtime/speculative/record_predictor.h"
 
 #include <cstddef>
 #include <memory>
@@ -60,6 +61,7 @@ struct PreparedPromptData {
     };
     std::vector<CopySource> copy_sources;
     std::vector<std::vector<TokenId>> listings; // the numbered tool listings without their numbers (ngram_listings.h)
+    std::shared_ptr<const runtime::speculative::RecordSources> records; // for the reply's lists (record_predictor.h); null: none
     std::shared_ptr<const runtime::speculative::NgramSnapshot> copy_snapshot;
     [[nodiscard]] bool can_restore(std::uint32_t frontier) const noexcept {
         for (const auto& span : media_exclusions) {

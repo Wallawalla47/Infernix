@@ -388,6 +388,18 @@ std::uint32_t checked_token_count(std::size_t count) {
     return static_cast<std::uint32_t>(count);
 }
 
+// What the record predictor needs (record_sources, ngram_listings.h), from the Qwen processor's messages.
+std::shared_ptr<const runtime::speculative::RecordSources> record_sources(const std::vector<fi::ChatMessage>& messages,
+                                                                          const std::shared_ptr<const text::Tokenizer>& tokenizer) {
+    std::vector<std::string_view> texts;
+    for (const auto& message : messages) {
+        for (const auto& part : message.parts) {
+            if (part.kind == fi::ChatPartKind::Text) { texts.emplace_back(part.text); }
+        }
+    }
+    return runtime::speculative::record_sources<text::Tokenizer>(texts, tokenizer);
+}
+
 // The request's live ngram index over its final prompt tokens and tool sources, built on the
 // preparing thread so the Engine worker only moves it into the admitted request.
 void build_ngram_index(PreparedPromptData& prompt) {
@@ -395,6 +407,7 @@ void build_ngram_index(PreparedPromptData& prompt) {
     index->set_boundaries(prompt.ngram_boundaries);
     index->ingest(prompt.token_ids);
     for (const auto& source : prompt.ngram_sources) { index->ingest(source); }
+    index->follow_records(prompt.records);
     prompt.ngram_index.index = std::move(index);
 }
 
@@ -1076,6 +1089,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     result.prepare.instruction_role_lowerings  = role_lowerings;
     if (impl_->ngram_sources_enabled) {
         result.ngram_boundaries = impl_->ngram_boundaries;
+        result.records          = record_sources(messages, impl_->tokenizer);
         std::size_t remaining   = impl_->max_context;
         for (const auto& message : messages) {
             if (remaining == 0) { break; }

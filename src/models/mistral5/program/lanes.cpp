@@ -463,6 +463,7 @@ void Program::index_copies(std::uint32_t slot, std::size_t end) {
     auto& l = lanes_[slot];
     if (!l.indexed) {
         l.indexed = runtime::speculative::begin_history(proposers_, slot, l.tokens, [&](std::size_t i) { return !lanes_[i].active; });
+        if (l.indexed >= l.prompt) { proposers_[slot]->follow_records(l.source->records); } // the index holds the whole prompt
     }
     end = std::min(end, l.tokens.size());
     if (l.indexed >= end) { return; }
@@ -471,6 +472,7 @@ void Program::index_copies(std::uint32_t slot, std::size_t end) {
     if (l.indexed < l.prompt && end >= l.prompt) { // the prompt's end: its listings follow it
         proposer.append(tokens.subspan(l.indexed, l.prompt - l.indexed));
         proposer.ingest_latest(l.source->listings, l.tokens.size());
+        proposer.follow_records(l.source->records);
         l.indexed = l.prompt;
     }
     proposer.append(tokens.subspan(l.indexed, end - l.indexed));

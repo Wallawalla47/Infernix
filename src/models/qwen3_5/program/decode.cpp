@@ -250,7 +250,7 @@ void judge_round(RequestControl& request, const runtime::speculative::NgramPropo
         request.drafter_kept += (static_cast<float>(accepted) - request.drafter_kept) / static_cast<float>(request.drafter_rounds);
         return;
     }
-    request.copy_cooldown.observe(drafted, static_cast<std::uint32_t>(accepted), static_cast<std::uint32_t>(request.drafter_kept));
+    request.copy_cooldown.observe(match, drafted, static_cast<std::uint32_t>(accepted), static_cast<std::uint32_t>(request.drafter_kept));
 }
 
 // A row that verified its round's draft tree: the width controller learns its accepted path (the `accepted` + 1 of
@@ -744,7 +744,7 @@ runtime::speculative::NgramProposer::Match ProgramImpl::propose_ngram_one(std::u
             }
         }
     }
-    if (!execution_schedule.fixed_speculation && !request.copy_cooldown.admits(rested, match.matched, request.drafter_kept)) { match = {}; }
+    if (!execution_schedule.fixed_speculation && !request.copy_cooldown.admits(rested, match, request.drafter_kept)) { match = {}; }
     match = runtime::speculative::NgramProposer::finish_round(std::move(match), maximum, neural_drafts, beside_drafter);
     // A cursor is only a candidate. Next round rechecks it against committed ledger
     // tokens, including correction/bonus/control tokens, before skipping lookup.

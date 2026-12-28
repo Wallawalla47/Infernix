@@ -1,0 +1,254 @@
+// The drafts of a reply's next record (runtime/speculative/record_predictor.h), over a tokenizer that cuts a text into words, single
+// digits and marks. Replies are given token by token, as an engine does, and at each one the draft is held against what the reply goes
+// on with: lists of objects, tables and CSV rows whose fields count, repeat, come round or stand in a list of the prompt are drafted, a
+// field that follows no rule ends the draft, and prose, code and a list that ends get no wrong drafts, or few.
+
+#include "runtime/speculative/ngram_proposer.h"
+#include "runtime/speculative/record_predictor.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using infernix::TokenId;
+using infernix::runtime::speculative::may_hold_records;
+using infernix::runtime::speculative::NgramProposer;
+using infernix::runtime::speculative::RecordPredictor;
+using infernix::runtime::speculative::RecordSources;
+
+int failures = 0;
+
+void require(bool ok, const std::string& what) {
+    if (!ok) { throw std::runtime_error(what); }
+}
+
+// Words of letters with the space before them, digits alone, everything else by the character.
+class Words {
+public:
+    std::vector<TokenId> encode(std::string_view text) {
+        std::vector<TokenId> out;
+        for (std::size_t i = 0; i < text.size();) {
+            const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+            std::size_t end   = i;
+            if (text[end] == ' ' && end + 1 < text.size() && letter(text[end + 1])) { ++end; }
+            if (letter(text[end])) {
+                while (end < text.size() && letter(text[end])) { ++end; }
+            } else {
+                end = i + 1;
+            }
+            const std::string piece(text.substr(i, end - i));
+            const auto [known, added] = ids_.try_emplace(piece, static_cast<TokenId>(texts_.size()));
+            if (added) { texts_.push_back(std::make_unique<std::string>(piece)); }
+            out.push_back(known->second);
+            i = end;
+        }
+        return out;
+    }
+    std::string_view bytes(TokenId id) const { return id < 0 ? std::string_view{} : std::string_view(*texts_.at(static_cast<std::size_t>(id))); }
+
+private:
+    std::map<std::string, TokenId, std::less<>> ids_;
+    std::vector<std::unique_ptr<std::string>> texts_;
+};
+
+struct Score {
+    int tokens = 0, rounds = 0; // of the reply; a round verifies one draft and gives one token more than it kept
+    int drafted = 0, kept = 0;
+    [[nodiscard]] double a_round() const { return static_cast<double>(tokens) / rounds; }
+    [[nodiscard]] double right() const { return drafted == 0 ? 1.0 : static_cast<double>(kept) / drafted; }
+};
+
+Score replay(const std::string& reply, std::vector<std::string> prompt = {}, std::size_t most = 15) {
+    Words words;
+    auto sources    = std::make_shared<RecordSources>();
+    sources->bytes  = [&](TokenId id) { return words.bytes(id); };
+    sources->encode = [&](std::string_view text) { return words.encode(text); };
+    sources->texts  = std::move(prompt);
+    RecordPredictor predictor(sources);
+    const std::vector<TokenId> tokens = words.encode(reply);
+    Score score{.tokens = static_cast<int>(tokens.size())};
+    for (std::size_t at = 0; at < tokens.size();) {
+        const auto draft = predictor.propose(most);
+        std::size_t kept = 0;
+        while (kept < draft.tokens.size() && at + kept < tokens.size() && draft.tokens[kept] == tokens[at + kept]) { ++kept; }
+        require(draft.tokens.size() <= most, "a draft longer than was asked for");
+        score.drafted += static_cast<int>(draft.tokens.size());
+        score.kept += static_cast<int>(kept);
+        ++score.rounds;
+        for (std::size_t i = 0; i <= kept && at < tokens.size(); ++i) { predictor.append(tokens[at++]); }
+    }
+    return score;
+}
+
+std::string repeated(int count, const std::function<std::string(int)>& record) {
+    std::string out;
+    for (int i = 0; i < count; ++i) { out += record(i); }
+    return out;
+}
+
+std::string padded(int value, int width) {
+    std::string out = std::to_string(value);
+    return std::string(static_cast<std::size_t>(std::max(0, width - static_cast<int>(out.size()))), '0') + out;
+}
+
+void expect(const std::string& what, const Score& score, double a_round, double right) {
+    std::printf("  %-44s %5.2f tokens a round, %3.0f %% of the drafts right\n", what.c_str(), score.a_round(), 100 * score.right());
+    if (score.a_round() >= a_round && score.right() >= right) { return; }
+    std::fprintf(stderr, "FAIL: %s: wanted %.2f tokens a round, %.0f %% right%c", what.c_str(), a_round, 100 * right, 10);
+    ++failures;
+}
+
+void test_series() {
+    const char* colours[] = {"red", "green", "blue"};
+    expect("objects in one line, 98 to 160", replay("[" + repeated(62, [&](int i) {
+               return "{\"id\": " + std::to_string(98 + i) + ", \"name\": \"user_" + padded(98 + i, 3) + "\", \"price\": " + std::to_string(1 + i / 2) +
+                      (i % 2 == 0 ? ".00" : ".50") + ", \"colour\": \"" + colours[i % 3] + "\", \"active\": true}, ";
+           })), 8.5, 0.98);
+    expect("objects over several lines", replay("[\n" + repeated(40, [&](int i) {
+               return "  {\n    \"id\": " + std::to_string(1 + i) + ",\n    \"batch\": \"B-" + padded(7 + 5 * i, 4) + "\",\n    \"at\": {\"x\": " + std::to_string(i * 10) +
+                      ", \"y\": -" + std::to_string(3 + i) + "}\n  },\n";
+           })), 8.5, 0.98);
+    expect("CSV rows", replay("id,name,score\n" + repeated(60, [&](int i) { return std::to_string(i + 1) + ",item " + std::to_string(i + 1) + "," + std::to_string(100 - i) + "\n"; })), 8.0, 0.95);
+    expect("a table padded to its columns", replay("| id  | label    |\n|-----|----------|\n" + repeated(120, [&](int i) {
+               const std::string id = std::to_string(i + 1);
+               return "| " + id + std::string(4 - id.size(), ' ') + "| row " + id + std::string(5 - id.size(), ' ') + "|\n";
+           })), 9.5, 0.95);
+    // Values that wrap round: two equal steps, then a jump. Nothing tells them, and none may be drafted wrong again and again.
+    expect("prices and remainders that wrap round", replay("[" + repeated(60, [&](int i) {
+               return "{\"id\": " + std::to_string(i + 1) + ", \"pieces\": " + std::to_string(i * 7919 % 480) + ", \"price\": " + std::to_string(i * 6151 % 9000 / 100) + "." +
+                      padded(i * 6151 % 9000 % 100, 2) + ", \"unit\": \"box\"}, ";
+           })), 2.8, 0.97); // two of the four fields end each draft
+    // One field that nothing tells: the draft ends before it and goes on behind it.
+    const char* names[] = {"Ada", "Grace", "Edsger", "Barbara", "Donald", "Tony", "Niklaus", "Alan", "John", "Leslie", "Ken", "Dennis"};
+    expect("objects with a name that follows no rule", replay("[" + repeated(48, [&](int i) {
+               return "{\"id\": " + std::to_string(i + 1) + ", \"name\": \"" + names[(i * i * 7 + i / 5) % 12] + "\", \"kind\": \"person\", \"rank\": " + std::to_string(2 * i) + "}, ";
+           })), 4.5, 0.95);
+}
+
+// A list in the prompt, written as something else: values from its records, in another order, some left out.
+void test_lists_of_the_prompt() {
+    const char* first[] = {"Ada", "Grace", "Edsger", "Barbara", "Donald", "Tony", "Niklaus"};
+    const char* city[]  = {"Leeds", "Oslo", "Turin", "Basel", "Porto"};
+    const auto mail     = [&](int i) { return std::string(first[(i * 3) % 7]) + "." + std::to_string((i * 37) % 91) + "@example.org"; };
+    const auto amount   = [&](int i) { return std::to_string((i * 7919) % 1000) + "." + padded((i * 31) % 100, 2); };
+    const std::string prompt = "Turn this into a table.\n[" + repeated(40, [&](int i) {
+        return "{\"name\": \"" + std::string(first[i % 7]) + "\", \"address\": {\"mail\": \"" + mail(i) + "\", \"city\": \"" + city[(i * i) % 5] + "\"}, \"amount\": " + amount(i) + ", \"note\": \"a \\\"quoted\\\" word\"},\n";
+    }) + "]";
+    const auto table = [&](int records, const std::function<int(int)>& which) {
+        return "| City | Mail | Amount | Note |\n|---|---|---|---|\n" + repeated(records, [&](int k) {
+            const int i = which(k);
+            return "| " + std::string(city[(i * i) % 5]) + " | " + mail(i) + " | " + amount(i) + " | a \"quoted\" word |\n";
+        });
+    };
+    expect("a table of the prompt's records", replay(table(40, [](int k) { return k; }), {prompt}), 7.0, 0.95);
+    expect("the same without the prompt", replay(table(40, [](int k) { return k; })), 1.0, 0.8);
+    expect("backwards", replay(table(40, [](int k) { return 39 - k; }), {prompt}), 6.8, 0.95);
+    expect("tab-separated", replay(repeated(40, [&](int i) { return amount(i) + "\t" + first[i % 7] + "\t" + mail(i) + "\n"; }), {prompt}), 6.5, 0.95);
+    expect("objects with other names", replay("[" + repeated(40, [&](int i) { return "{\"to\": \"" + mail(i) + "\", \"sum\": " + amount(i) + ", \"where\": \"" + city[(i * i) % 5] + "\"}, "; }), {prompt}), 7.0, 0.95);
+    // The rows part from the list, and come back to it later: the columns are found again.
+    const Score mixed = replay(table(40, [](int k) { return k < 20 ? k : k == 20 ? 33 : k - 1; }), {prompt});
+    expect("one record out of its order", mixed, 4.4, 0.9);
+}
+
+void test_no_lists() {
+    expect("prose", replay("The first line of the hall was quiet, and nobody spoke. Then the door opened, and a man came in. He looked round, and he sat down.\n\n"
+                           "It was late, and the rain had stopped. \"Where is she?\" he asked. \"Gone,\" said the other one. \"She left at 10, or at 11.\"\n\n"
+                           "They waited, and the clock struck 12. Nobody came, and nobody rang. At 1 they left, one after the other.\n"), 1.0, 0.0);
+    const Score code = replay("int f(int a) {\n    int b = a + 1;\n    int c = b * 2;\n    if (c > 4) {\n        return c;\n    }\n    return b;\n}\n\n"
+                              "int g(int a, int b) {\n    int d = f(a);\n    int e = f(b);\n    return d - e;\n}\n");
+    require(code.drafted - code.kept <= 12, "code took " + std::to_string(code.drafted - code.kept) + " wrong drafts");
+    require(replay("").rounds == 0, "an empty reply");
+    require(!may_hold_records("a { b } { c } { d }") && !may_hold_records("{\"a\": 1}") && may_hold_records("[{\"a\": 1},\n{ \"a\": 2}, {\"a\": 3}]"), "texts with records");
+    // Broken lists in the prompt are read as far as they go.
+    for (const std::string broken : {"{{{{{\"a\": {\"b\": {\"a\": [{\"a\": ", "[{\"a\": 1}, {\"a\": 2}, {\"a\": \"no end", "[{\"a\": 1}, {\"a\": }, {\"a\": 3}, {\"a\": 4}]"}) {
+        (void)replay("1\t2\n2\t4\n3\t6\n4\t8\n5\t10\n", {broken});
+    }
+    // A number at the end of its range counts no further.
+    (void)replay(repeated(5, [](int i) { return "a " + std::to_string(999999999999999990LL + i) + " 99999999999999999999" + std::to_string(i) + "\n"; }));
+}
+
+// Beside a copy (NgramProposer): the counter that ends every copy does not end the draft, a control token ends the list, a history that
+// is not the reply's own end gets none, and a new history forgets the records.
+void test_beside_copies() {
+    Words words;
+    auto sources    = std::make_shared<RecordSources>();
+    sources->bytes  = [&](TokenId id) { return words.bytes(id); };
+    sources->encode = [&](std::string_view text) { return words.encode(text); };
+    const std::vector<TokenId> prompt = words.encode("Write ten rows of it please");
+    const auto row                    = [](int i) { return "{\"id\": " + std::to_string(i) + ", \"kind\": \"row\", \"open\": false}, "; };
+    std::vector<TokenId> history      = prompt;
+    NgramProposer with(1024, 256), without(1024, 256);
+    for (NgramProposer* p : {&with, &without}) { p->append(std::span<const TokenId>(prompt)); }
+    with.follow_records(sources);
+    for (const TokenId token : words.encode("[" + row(1) + row(2) + row(3) + row(4))) {
+        history.push_back(token);
+        with.append(token);
+        without.append(token);
+    }
+    const std::vector<TokenId> next = words.encode(row(5) + row(6));
+    const auto kept                 = [&](const std::vector<TokenId>& draft) {
+        return static_cast<std::size_t>(std::mismatch(draft.begin(), draft.end(), next.begin(), next.end()).first - draft.begin());
+    };
+    const auto draft = with.propose(history, 40, 4).tokens;
+    require(kept(without.propose(history, 40, 4).tokens) < 12 && kept(draft) == draft.size() && draft.size() == 40, "a counter ended the draft");
+    require(with.propose(history, 40, 4).record && !without.propose(history, 40, 4).record, "a record's draft is not told from a copy");
+    const auto several = with.propose_candidates(history, 40, 4, 4);
+    require(!several.empty() && several.front().tokens == draft && several.size() > 1, "a tree's first draft is not the records'");
+    std::vector<TokenId> other = history;
+    other.push_back(words.encode("x").front());
+    require(with.propose(other, 40, 4).tokens == without.propose(other, 40, 4).tokens, "a history that goes on otherwise got the reply's records");
+    // Where a drafter drafts as much itself, a shorter record's draft leaves it the round. Here a name that nothing tells ends each draft.
+    const char* names[]          = {"Ada", "Grace", "Edsger", "Barbara", "Donald", "Tony", "Niklaus"};
+    std::vector<TokenId> persons = prompt;
+    for (const TokenId token : words.encode("[" + repeated(7, [&](int i) {
+             return "{\"id\": " + std::to_string(i + 1) + ", \"kind\": \"person\", \"name\": \"" + names[(i * i * 3 + i / 2) % 7] + "\"}, ";
+         }))) { persons.push_back(token); }
+    const auto drafted = [&](bool records, std::uint32_t least, std::uint32_t most) {
+        NgramProposer p(1024, 256);
+        p.append(std::span<const TokenId>(prompt));
+        if (records) { p.follow_records(sources, {}, least); }
+        p.append(std::span<const TokenId>(persons).subspan(prompt.size()));
+        return p.propose(persons, most, 4).tokens;
+    };
+    const auto known = drafted(true, 0, 64), copy = drafted(false, 0, 64);
+    const auto size  = static_cast<std::uint32_t>(known.size());
+    require(size > 4 && size < 40 && known != copy, "the list's draft does not end at the name");
+    require(drafted(true, size, 64) == known, "a record's draft that is long enough was held back");
+    require(drafted(true, size + 1, 64) == copy, "a record's draft no longer than the drafter's took the round");
+    require(drafted(true, size + 1, 4) == drafted(true, 0, 4), "a round that has room for less held the draft back");
+    NgramProposer copied = with;
+    require(copied.propose(history, 40, 4).tokens == draft, "a copied index lost the records");
+    with.append(TokenId{-1});
+    history.push_back(-1);
+    require(with.propose(history, 40, 4).tokens.empty(), "records went on behind a control token");
+    copied.clear();
+    copied.append(std::span<const TokenId>(history).first(history.size() - 1));
+    require(copied.propose(std::span<const TokenId>(history).first(history.size() - 1), 40, 4).tokens ==
+                without.propose(std::span<const TokenId>(history).first(history.size() - 1), 40, 4).tokens,
+            "a new history kept the last one's records");
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_series();
+        test_lists_of_the_prompt();
+        test_no_lists();
+        test_beside_copies();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAIL: %s\n", error.what());
+        return 1;
+    }
+    if (failures != 0) { return 1; }
+    std::puts("PASS record predictor");
+    return 0;
+}

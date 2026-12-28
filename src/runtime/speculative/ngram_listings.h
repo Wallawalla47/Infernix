@@ -7,6 +7,7 @@
 
 #include "infernix/types/basic.h"
 #include "infernix/types/prompt.h"
+#include "runtime/speculative/record_predictor.h"
 
 #include <nlohmann/json.hpp>
 
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -131,6 +133,33 @@ template <class Encode>
     std::vector<std::vector<TokenId>> out;
     for (auto& result : std::views::reverse(results)) { std::ranges::move(result, std::back_inserter(out)); }
     return out;
+}
+
+// What the record predictor (record_predictor.h) needs: the conversation's texts that may hold lists of records, the latest last, at
+// most `most` bytes, and the tokenizer.
+template <class Tokenizer>
+[[nodiscard]] std::shared_ptr<const RecordSources> record_sources(std::span<const std::string_view> texts, std::shared_ptr<const Tokenizer> tokenizer,
+                                                                  std::size_t most = std::size_t{4} << 20U) {
+    auto out    = std::make_shared<RecordSources>();
+    out->bytes  = [tokenizer](TokenId token) { return tokenizer->is_special_token(token) ? std::string_view{} : tokenizer->decode_token_bytes(token); };
+    out->encode = [tokenizer](std::string_view text) { return tokenizer->encode(text, {.parse_added_tokens = false}); };
+    for (const std::string_view text : std::views::reverse(texts)) {
+        if (text.size() > most || !may_hold_records(text)) { continue; }
+        most -= text.size();
+        out->texts.emplace_back(text);
+    }
+    std::ranges::reverse(out->texts);
+    return out;
+}
+template <class Tokenizer>
+[[nodiscard]] std::shared_ptr<const RecordSources> record_sources(std::span<const ChatMessage> messages, std::shared_ptr<const Tokenizer> tokenizer) {
+    std::vector<std::string_view> texts;
+    for (const ChatMessage& message : messages) {
+        for (const MessagePart& part : message.parts) {
+            if (part.kind == MessagePartKind::Text) { texts.emplace_back(part.text); }
+        }
+    }
+    return record_sources<Tokenizer>(texts, std::move(tokenizer));
 }
 
 } // namespace infernix::runtime::speculative

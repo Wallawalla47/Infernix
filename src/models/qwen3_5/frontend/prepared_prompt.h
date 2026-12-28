@@ -6,6 +6,7 @@
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/vision_patches.h"
 #include "runtime/speculative/ngram_proposer.h"
+#include "runtime/speculative/record_predictor.h"
 
 #include <array>
 #include <cstddef>
@@ -155,6 +156,7 @@ struct PreparedPromptData {
     std::vector<TokenId> ngram_boundaries;
     std::vector<runtime::speculative::NgramSourceView> ngram_archive_sources;
     std::shared_ptr<const runtime::speculative::NgramSnapshot> ngram_snapshot;
+    std::shared_ptr<const runtime::speculative::RecordSources> records; // for the reply's lists (record_predictor.h); null: none
     // The request's live ngram index over token_ids and ngram_sources, present with
     // FrontendOptions::ngram_index_enabled. Preparation builds it so admission only moves it into the request.
     PreparedNgramIndexSlot ngram_index;

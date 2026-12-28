@@ -20,6 +20,7 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPrompt&& prompt, const runtime
     if (!data->listings.empty()) {
         base->listings = std::make_shared<const std::vector<std::vector<TokenId>>>(std::move(data->listings));
     }
+    base->records                         = std::move(data->records);
     base->tokens                          = std::move(data->token_ids);
     base->options                         = options;
     // A request that may not reuse history also publishes none. A background request (the Engine's idle next-turn
@@ -234,13 +235,15 @@ void ProgramImpl::index_copies(std::uint32_t index, std::size_t end) {
         proposer_fresh_[index] = false;
         lane.ngram_indexed     = static_cast<decltype(lane.ngram_indexed)>(
             runtime::speculative::begin_history(proposers_, index, lane.tokens, [&](std::size_t i) { return !lanes_[i].bound; }));
+        if (lane.ngram_indexed >= lane.prompt_tokens) { proposers_[index]->follow_records(lane.records, {}, least_record_draft()); } // the index holds the whole prompt
     }
     runtime::speculative::NgramProposer& proposer = *proposers_[index];
     end = std::min(end, lane.tokens.size());
     if (lane.ngram_indexed >= end) { return; }
-    if (lane.listings && lane.ngram_indexed < lane.prompt_tokens && end >= lane.prompt_tokens) { // the prompt's end: its listings follow it
+    if (lane.ngram_indexed < lane.prompt_tokens && end >= lane.prompt_tokens) { // the prompt's end: its listings follow it
         proposer.append(std::span<const TokenId>(lane.tokens).subspan(lane.ngram_indexed, lane.prompt_tokens - lane.ngram_indexed));
-        proposer.ingest_latest(*lane.listings, lane.tokens.size());
+        if (lane.listings) { proposer.ingest_latest(*lane.listings, lane.tokens.size()); }
+        proposer.follow_records(lane.records, {}, least_record_draft());
         lane.ngram_indexed = lane.prompt_tokens;
     }
     proposer.append(std::span<const TokenId>(lane.tokens).subspan(lane.ngram_indexed, end - lane.ngram_indexed));
@@ -315,6 +318,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             lane.images        = base.impl_->images;
             lane.image_key     = base.impl_->image_key;
             lane.listings      = base.impl_->listings;
+            lane.records       = base.impl_->records;
             lane.prompt_tokens = base.impl_->summary.prompt_tokens;
             lane.options       = base.impl_->options;
             lane.constraint    = base.impl_->constraint;
