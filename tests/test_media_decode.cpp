@@ -1874,30 +1874,108 @@ void test_media_rx1410() {
     }
 }
 
-// IC-D344: a photo stored as HEIC tiles is no picture of one tile. It is refused with the way out, or read whole.
+// IC-D344, IC-274: a photo stored as HEIC tiles is read whole where FFmpeg gives the grid, else refused; never one tile.
 void test_tiled_heic() {
     namespace md     = infernix::media::decode;
     const auto bytes = decode_base64(tiled_heic_fixtures::tiled_heic);
-    for (const bool pixels : {false, true}) {
-        int width = 0, height = 0;
-        std::string refusal;
+    if (!md::tiled_pictures_supported()) {
         try {
-            if (pixels) {
-                const md::Image image = md::decode_image(bytes, {});
-                width = image.width, height = image.height;
-            } else {
-                const md::ImageInfo info = md::inspect_image(bytes, {});
-                width = info.width, height = info.height;
-            }
+            (void)md::decode_image(bytes, {});
         } catch (const md::Error& error) {
             if (error.kind() != md::ErrorKind::InvalidInput) { throw; }
-            refusal = error.what();
+            std::cout << "tiled HEIC: " << error.what() << '\n';
+            return;
         }
-        if (refusal.empty() && (width != 128 || height != 128)) {
-            throw std::runtime_error("one tile was taken for the picture: " + std::to_string(width) + " x " + std::to_string(height));
-        }
-        if (!refusal.empty()) { std::cout << "tiled HEIC: " << refusal << '\n'; }
+        throw std::runtime_error("a tiled HEIC was read by a build that cannot join it");
     }
+    const md::ImageInfo info = md::inspect_image(bytes, {});
+    const md::Image image    = md::decode_image(bytes, {});
+    if (info.width != 128 || info.height != 128 || image.width != 128 || image.height != 128) {
+        throw std::runtime_error("the tiled HEIC has the wrong size: " + std::to_string(image.width) + " x " +
+                                 std::to_string(image.height));
+    }
+    expect_pixel(image, 32, 32, {220, 30, 30}, 16);
+    expect_pixel(image, 96, 32, {30, 200, 30}, 16);
+    expect_pixel(image, 32, 96, {30, 30, 220}, 16);
+    expect_pixel(image, 96, 96, {230, 220, 30}, 16);
+    // The limit holds for the joined picture, though every tile is under it.
+    md::Policy small;
+    small.max_decoded_pixels = 128 * 128 - 1;
+    try {
+        (void)md::decode_image(bytes, small);
+    } catch (const md::Error& error) {
+        if (error.kind() == md::ErrorKind::BudgetExceeded) { return; }
+        throw;
+    }
+    throw std::runtime_error("a tiled HEIC over the pixel limit was decoded");
+}
+
+// IC-274: the joining of tiles, on made-up tiles whose every pixel is its own number.
+void test_tile_join() {
+    namespace md    = infernix::media::decode;
+    const auto tile = [](std::initializer_list<int> values) {
+        md::Image image;
+        image.width  = 2;
+        image.height = 2;
+        for (const int value : values) { image.rgb.insert(image.rgb.end(), 3, static_cast<std::uint8_t>(value)); }
+        return image;
+    };
+    const std::vector<md::Image> tiles = {tile({1, 2, 3, 4}), tile({5, 6, 7, 8})};
+    md::TileGrid grid;
+    grid.canvas_width  = 5;
+    grid.canvas_height = 3;
+    grid.width         = 5;
+    grid.height        = 3;
+    grid.background    = {9, 9, 9};
+    // The first tile is named three times; the last column and row cut the tiles; (4, 2) has none.
+    grid.places = {{0, 0, 0}, {1, 2, 0}, {0, 4, 0}, {1, 0, 2}, {0, 2, 2}};
+    const auto expect = [&](const md::TileGrid& g, int width, int height, const std::vector<int>& values) {
+        const md::Image out = md::join_tiles(g, tiles, {});
+        if (out.width != width || out.height != height || out.rgb.size() != values.size() * 3) {
+            throw std::runtime_error("tile join: wrong size");
+        }
+        for (std::size_t i = 0; i < out.rgb.size(); ++i) {
+            if (out.rgb[i] != values[i / 3]) { throw std::runtime_error("tile join: wrong pixel " + std::to_string(i / 3)); }
+        }
+    };
+    expect(grid, 5, 3, {1, 2, 5, 6, 1, 3, 4, 7, 8, 3, 5, 6, 1, 2, 9});
+    md::TileGrid cropped = grid;
+    cropped.left         = 1;
+    cropped.top          = 1;
+    cropped.width        = 4;
+    cropped.height       = 2;
+    expect(cropped, 4, 2, {4, 7, 8, 3, 6, 1, 2, 9});
+    cropped.orientation = 6; // a quarter turn clockwise, after the crop
+    expect(cropped, 2, 4, {6, 4, 1, 7, 2, 8, 9, 3});
+    cropped.orientation = 2; // mirrored
+    expect(cropped, 4, 2, {3, 8, 7, 4, 9, 2, 1, 6});
+
+    const auto refused = [&](const char* what, const md::TileGrid& g, std::span<const md::Image> from, md::ErrorKind kind,
+                             const md::Policy& policy = {}) {
+        try {
+            (void)md::join_tiles(g, from, policy);
+        } catch (const md::Error& error) {
+            if (error.kind() != kind) { throw; }
+            return;
+        }
+        throw std::runtime_error(std::string("tile join accepted ") + what);
+    };
+    md::TileGrid bad = grid;
+    bad.places.push_back({0, 5, 0});
+    refused("a tile right of the canvas", bad, tiles, md::ErrorKind::InvalidInput);
+    bad.places.back() = {0, 0, -1};
+    refused("a tile above the canvas", bad, tiles, md::ErrorKind::InvalidInput);
+    bad.places.back() = {2, 0, 0};
+    refused("a tile it was not given", bad, tiles, md::ErrorKind::InvalidInput);
+    refused("an undecoded tile", grid, std::vector<md::Image>{tiles[0], md::Image{}}, md::ErrorKind::InvalidInput);
+    bad      = grid;
+    bad.left = 1;
+    refused("a shown area past the canvas", bad, tiles, md::ErrorKind::InvalidInput);
+    md::Policy policy;
+    policy.max_decoded_pixels = 19; // five placements of four pixels
+    refused("more placed pixels than the limit", grid, tiles, md::ErrorKind::BudgetExceeded, policy);
+    policy.max_decoded_pixels = 20;
+    (void)md::join_tiles(grid, tiles, policy);
 }
 
 // IC-D364: an AV1 clip is read, or refused by its codec's name.
@@ -1937,6 +2015,7 @@ int main() {
                 ++failures;
             }
         };
+        attempt("tile_join", test_tile_join);
         attempt("library_log_fragment_metadata", test_library_log_fragment_metadata);
         attempt("media_names_no_other_file", test_media_names_no_other_file);
         attempt("vfr_presentation_times", test_vfr_presentation_times);

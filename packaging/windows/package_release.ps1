@@ -103,8 +103,9 @@ $dllPackages = [ordered]@{
     '^libcurl\.dll$'                                          = 'curl'
     '^(lib)?z\.dll$'                                          = 'zlib'
     '^jpeg62\.dll$'                                           = 'libjpeg-turbo'
+    '^(lib)?dav1d(-\d+)?\.dll$'                              = 'dav1d'
 }
-$packageLicence = @{ ffmpeg = 'FFmpeg-LICENSE.txt'; curl = 'curl-LICENSE.txt'; zlib = 'zlib-LICENSE.txt'; 'libjpeg-turbo' = 'libjpeg-turbo-LICENSE.txt' }
+$packageLicence = @{ ffmpeg = 'FFmpeg-LICENSE.txt'; curl = 'curl-LICENSE.txt'; zlib = 'zlib-LICENSE.txt'; 'libjpeg-turbo' = 'libjpeg-turbo-LICENSE.txt'; dav1d = 'dav1d-LICENSE.txt' }
 
 # Licences of the code compiled into the executables (see THIRD_PARTY_NOTICES.md).
 $compiled = [ordered]@{

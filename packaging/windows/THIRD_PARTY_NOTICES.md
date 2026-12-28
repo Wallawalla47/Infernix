@@ -26,6 +26,7 @@ package, under the file name given here.
 | DLLs | Component | Licence | File in `licenses` |
 |---|---|---|---|
 | `avcodec-*.dll`, `avformat-*.dll`, `avutil-*.dll`, `swresample-*.dll`, `swscale-*.dll` | [FFmpeg](https://ffmpeg.org), built by vcpkg without GPL or non-free components | LGPL-2.1-or-later | `FFmpeg-LICENSE.txt` |
+| `dav1d.dll` | [dav1d](https://code.videolan.org/videolan/dav1d) (AV1 decoding, for FFmpeg) | BSD-2-Clause, with parts under the ISC licence | `dav1d-LICENSE.txt` |
 | `libcurl.dll` | [curl](https://curl.se) (TLS through Windows Schannel) | curl licence (MIT-style) | `curl-LICENSE.txt` |
 | `z.dll` or `libz.dll` | [zlib](https://zlib.net) | zlib licence | `zlib-LICENSE.txt` |
 | `jpeg62.dll` | [libjpeg-turbo](https://libjpeg-turbo.org) (JPEG image decoding) | IJG licence, BSD-3-Clause and zlib licence | `libjpeg-turbo-LICENSE.txt` |

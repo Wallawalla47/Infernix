@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -97,6 +98,30 @@ VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& polic
                         double target_fps, int min_frames, int max_frames, const VideoFit* fit = nullptr);
 
 Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy);
+
+// A picture stored as tiles (HEIC from a phone, AVIF): where each goes on a canvas and which part of the canvas is shown.
+struct TilePlacement {
+    std::size_t tile = 0; // one tile may be placed many times
+    int x            = 0; // of its top left corner on the canvas; it may reach past the right and bottom edges
+    int y            = 0;
+};
+struct TileGrid {
+    int canvas_width  = 0;
+    int canvas_height = 0;
+    int left          = 0; // the shown area
+    int top           = 0;
+    int width         = 0;
+    int height        = 0;
+    std::array<std::uint8_t, 3> background{}; // where no tile lies
+    int orientation = 1;                      // EXIF 1-8, applied to the shown area
+    std::vector<TilePlacement> places;
+};
+// The shown, oriented picture. Refuses (InvalidInput) a shown area or a tile's corner outside the canvas and a missing
+// tile; holds the shown area, and the sum of the placed tiles' areas, to Policy::max_decoded_pixels (BudgetExceeded).
+[[nodiscard]] Image join_tiles(const TileGrid& grid, std::span<const Image> tiles, const Policy& policy);
+// Whether this build's FFmpeg gives a tile grid's layout (FFmpeg 8+), so that inspect_image and decode_image join it;
+// without it they refuse such a picture. The tiles' codec needs a decoder too (AV1: libdav1d or libaom).
+[[nodiscard]] bool tiled_pictures_supported() noexcept;
 
 // The displayed size of a PNG or JPEG from its headers alone, nothing decoded or validated: inspect_image's for every
 // image that one accepts. nullopt for another format or a header that gives no size.

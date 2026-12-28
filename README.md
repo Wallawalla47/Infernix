@@ -773,7 +773,7 @@ Intervals, KV formats and methods: [Quality](docs/quality.md).
 ### Windows
 
 Prerequisites: Visual Studio 2026 (or 2022, MSVC 14.44) with its C++ CMake tools (they bring Ninja); the CUDA
-13.4 toolkit (CMake refuses an older one; later ones are untested: [build system](docs/maintainer/build-system.md)); FFmpeg, libjpeg-turbo and curl from vcpkg
+13.4 toolkit (CMake refuses an older one; later ones are untested: [build system](docs/maintainer/build-system.md)); FFmpeg with dav1d (`ffmpeg[dav1d]`), libjpeg-turbo and curl from vcpkg
 (`x64-windows`, at `C:\vcpkg`; adjust the paths at the top of `build_native.bat`); and Python 3.11 or later
 for the PDFium download.
 
@@ -812,7 +812,7 @@ cmake --build build -j
 
 The server is `build/apps/infernix-serve` and the launcher `build/apps/infernix-launcher`. The server loads
 `libpdfium.so` from the PDFium tree, so keep it in place or put the library on the loader path. Ubuntu 24.04's
-FFmpeg (6.1) refuses animated WebP images, which need FFmpeg 8.
+FFmpeg (6.1) refuses animated WebP images and HEIC photos stored as tiles, both of which need FFmpeg 8.
 
 Under WSL2, use the Windows NVIDIA driver (install none inside WSL) and keep models in the Linux filesystem
 (`/mnt/` reads are slow). Infernix plans RAM against the VM's memory (`.wslconfig`'s `memory=`), which Windows

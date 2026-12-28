@@ -1495,6 +1495,11 @@ OpenAI image and video sources may be HTTP(S) URLs or base64 data URLs. A `file`
 user or tool message is a PDF document, read as described in
 [Documents, PDFs and citations](#documents-pdfs-and-citations); `file_id` needs a Files API and is refused.
 
+A HEIC or AVIF picture stored as a grid of tiles (a phone's photos) is joined, cropped and turned as its file says,
+where the server's FFmpeg gives the grid (8.0 or newer) and has a decoder for the tiles; the pixel limit holds for the
+tiles together. AV1 (AVIF, and AV1 video) needs an FFmpeg built with libdav1d or libaom; the Windows release has the
+first. Where one of these is missing the request is refused as invalid media.
+
 Decoded media is shown as a viewer shows it. A video's pictures take the display matrix's rotation and
 reflection (a horizontally mirrored MP4 is mirrored, not turned 180 degrees), are stretched to the sample aspect
 ratio (an anamorphic 2:1 clip is twice as wide as it is coded), and convert from YUV with the matrix and range the

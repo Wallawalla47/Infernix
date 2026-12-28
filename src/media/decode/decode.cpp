@@ -15,6 +15,9 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+// A tile grid can be joined where libavformat gives its layout and its display matrix (lavf 61.9, first released in FFmpeg 8.0).
+#define INFERNIX_MEDIA_TILE_GRID (LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(61, 9, 100))
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -403,18 +406,90 @@ constexpr const char* kSelfContainedFormats =
     "rm,vc1,vvc,webm,wtv,yuv4mpegpipe";
 
 // A picture stored as tiles and a grid that joins them, as phones write HEIC: the reader gives each tile as a stream of its
-// own and leaves the joining to the program, so any one stream is a corner of the picture (IC-D344). FFmpeg before 7 refuses
-// such files itself.
+// own and leaves the joining to the program, so any one stream is a corner of the picture (IC-D344). Refused where it is not
+// joined: as a video, and on an FFmpeg that does not give the whole layout. FFmpeg before 7 refuses such files itself.
 void refuse_tiles([[maybe_unused]] const AVFormatContext& format) {
 #if LIBAVFORMAT_VERSION_MAJOR >= 61
     for (unsigned i = 0; i < format.nb_stream_groups; ++i) {
         const AVStreamGroup* const group = format.stream_groups[i];
         if (group != nullptr && group->type == AV_STREAM_GROUP_PARAMS_TILE_GRID && group->nb_streams > 1) {
-            throw_invalid_media("the picture is stored in tiles (HEIC from a phone, or AVIF), which is not supported: convert it to JPEG or PNG");
+            throw_invalid_media("the picture is stored in tiles (HEIC from a phone, or AVIF), which is not supported here: "
+                                "convert it to JPEG or PNG");
         }
     }
 #endif
 }
+
+#if INFERNIX_MEDIA_TILE_GRID
+// The tile grid that is the file's primary picture, or null when a single stream is. Thumbnails and the alpha, depth and
+// gain-map items are other streams or grids, which the file does not mark as its default.
+const AVStreamGroup* primary_grid(const AVFormatContext& format) {
+    const AVStreamGroup* only = nullptr;
+    unsigned grids            = 0;
+    for (unsigned i = 0; i < format.nb_stream_groups; ++i) {
+        const AVStreamGroup* const group = format.stream_groups[i];
+        if (group == nullptr || group->type != AV_STREAM_GROUP_PARAMS_TILE_GRID) { continue; }
+        if ((group->disposition & AV_DISPOSITION_DEFAULT) != 0) { return group; }
+        only = group;
+        ++grids;
+    }
+    if (grids == 0) { return nullptr; }
+    for (unsigned i = 0; i < format.nb_streams; ++i) {
+        const int disposition = format.streams[i]->disposition;
+        if ((disposition & AV_DISPOSITION_DEFAULT) != 0 && (disposition & AV_DISPOSITION_DEPENDENT) == 0) { return nullptr; }
+    }
+    if (grids != 1) { throw_invalid_media("the picture's tile grids name no primary one"); }
+    return only;
+}
+#endif
+
+// The decoder for a codec. FFmpeg's own AV1 decoder drives a GPU's and decodes nothing by itself, so AV1 takes one of the
+// libraries that do, where the build has one.
+const AVCodec* software_decoder(AVCodecID id) {
+    if (id == AV_CODEC_ID_AV1) {
+        for (const char* name : {"libdav1d", "libaom-av1"}) {
+            if (const AVCodec* codec = avcodec_find_decoder_by_name(name)) { return codec; }
+        }
+        throw_invalid_media("AV1 is not supported by this build's FFmpeg, which has no software decoder for it: convert the "
+                            "file (a video to H.264, HEVC or VP9, a picture to JPEG or PNG)");
+    }
+    const AVCodec* codec = avcodec_find_decoder(id);
+    if (codec == nullptr) { throw_invalid_media("media codec is not supported"); }
+    return codec;
+}
+
+// Refuses a grid that cannot be joined, before a tile is decoded or a pixel allocated. `sizes` holds each tile's width and
+// height, zeros for one that is not there.
+void require_tile_grid(const TileGrid& grid, std::span<const ImageInfo> sizes, std::uint64_t max_decoded_pixels) {
+    if (grid.width <= 0 || grid.height <= 0 || grid.left < 0 || grid.top < 0 ||
+        std::int64_t{grid.left} + grid.width > grid.canvas_width || std::int64_t{grid.top} + grid.height > grid.canvas_height) {
+        throw_invalid_media("the picture's tile grid shows an area outside its canvas");
+    }
+    if (grid.orientation < 1 || grid.orientation > 8 || grid.places.empty()) {
+        throw_invalid_media("the picture's tile grid is invalid");
+    }
+    const auto over_budget = [] { throw Error(ErrorKind::BudgetExceeded, "decoded media pixels exceed processor limit"); };
+    if (static_cast<std::uint64_t>(grid.width) * static_cast<std::uint64_t>(grid.height) > max_decoded_pixels) { over_budget(); }
+    // What the grid places is bounded too: it bounds the tiles decoded, and the copies of one tile named many times.
+    std::uint64_t placed = 0;
+    for (const TilePlacement& place : grid.places) {
+        if (place.tile >= sizes.size() || sizes[place.tile].width <= 0 || sizes[place.tile].height <= 0) {
+            throw_invalid_media("the picture's tile grid names a tile that is missing");
+        }
+        if (place.x < 0 || place.y < 0 || place.x >= grid.canvas_width || place.y >= grid.canvas_height) {
+            throw_invalid_media("the picture's tile grid places a tile outside its canvas");
+        }
+        const auto area = static_cast<std::uint64_t>(sizes[place.tile].width) * static_cast<std::uint64_t>(sizes[place.tile].height);
+        if (area > max_decoded_pixels - placed) { over_budget(); }
+        placed += area;
+    }
+}
+
+// A grid and its tiles, in the grid's order of streams; without pixels the tiles carry their sizes alone.
+struct GridPicture {
+    TileGrid layout;
+    std::vector<Image> tiles;
+};
 
 // Cores one video is decoded on. A minute of 1080p H.264 at 6 Mbit/s took 5.0 s on one core and 1.9 s on four (2026-12-27), so
 // ten minutes of it ran past the 30 s that a request's preparation may take. The frames are the same.
@@ -423,9 +498,11 @@ int video_threads() noexcept { return static_cast<int>(std::clamp(std::thread::h
 class Decoder {
 public:
     // `threads`: 1 for a still, whose one frame gains nothing.
+    // `still`: the input is one picture: its frame keeps the coded geometry and takes the high byte of a 16-bit RGB sample,
+    // as the native PNG path and Pillow do (RX-1426, RX-1416), and it may be a grid of tiles.
     Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels,
-            const std::function<void()>* checkpoint = nullptr, int threads = 1)
-        : max_decoded_pixels_(max_decoded_pixels), checkpoint_(checkpoint) {
+            const std::function<void()>* checkpoint = nullptr, int threads = 1, bool still = false)
+        : still_(still), max_decoded_pixels_(max_decoded_pixels), checkpoint_(checkpoint) {
         try {
             format_ = avformat_alloc_context();
             if (format_ == nullptr) { throw std::bad_alloc(); }
@@ -457,42 +534,34 @@ public:
             if (rc < 0) {
                 throw_invalid_media("failed to inspect media: " + av_error(rc));
             }
+            packet_ = av_packet_alloc();
+            frame_  = av_frame_alloc();
+            if (packet_ == nullptr || frame_ == nullptr) { throw std::bad_alloc(); }
+#if INFERNIX_MEDIA_TILE_GRID
+            if (still_) {
+                grid_ = primary_grid(*format_);
+                if (grid_ != nullptr) { return; } // read_grid opens a decoder for each tile
+            } else {
+                refuse_tiles(*format_);
+            }
+#else
             refuse_tiles(*format_);
+#endif
             // The best video stream that has a decoder here: a preferred stream this build cannot decode must not
             // hide a decodable one (DR-284).
             const AVCodec* codec = nullptr;
             stream_index_ = av_find_best_stream(format_, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
-            if (stream_index_ == AVERROR_DECODER_NOT_FOUND) { throw_invalid_media("media codec is not supported"); }
+            if (stream_index_ == AVERROR_DECODER_NOT_FOUND) {
+                for (unsigned i = 0; i < format_->nb_streams; ++i) {
+                    // Throws, naming AV1, when that is what the build lacks.
+                    if (format_->streams[i]->codecpar->codec_id == AV_CODEC_ID_AV1) { (void)software_decoder(AV_CODEC_ID_AV1); }
+                }
+                throw_invalid_media("media codec is not supported");
+            }
             if (stream_index_ < 0 || codec == nullptr) { throw_invalid_media("media has no decodable video stream"); }
             stream_ = format_->streams[stream_index_];
-            // FFmpeg's own AV1 decoder drives a GPU's and decodes nothing by itself; libdav1d and libaom, which do, are
-            // found before it where the build has them.
-            if (codec->id == AV_CODEC_ID_AV1 && std::string_view(codec->name) == "av1") {
-                throw_invalid_media("AV1 is not supported by this build's FFmpeg, which has no software decoder for it: convert the "
-                                    "file (a video to H.264, HEVC or VP9, a picture to JPEG or PNG)");
-            }
-            // The pixel budget before the decoder allocates a frame: the declared size here, and the decoder's own
-            // limit for a frame larger than declared (a 16383 x 16383 WebP would otherwise be allocated first).
-            if (const AVCodecParameters* parameters = stream_->codecpar;
-                parameters->width > 0 && parameters->height > 0 &&
-                static_cast<std::uint64_t>(parameters->width) * static_cast<std::uint64_t>(parameters->height) >
-                    max_decoded_pixels_) {
-                throw Error(ErrorKind::BudgetExceeded, "decoded media pixels exceed processor limit");
-            }
-            codec_ = avcodec_alloc_context3(codec);
-            if (codec_ == nullptr) { throw std::bad_alloc(); }
-            if ((rc = avcodec_parameters_to_context(codec_, stream_->codecpar)) < 0) {
-                throw_invalid_media("failed to open media codec: " + av_error(rc));
-            }
-            codec_->max_pixels = static_cast<std::int64_t>(std::min<std::uint64_t>(
-                max_decoded_pixels_, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
-            codec_->thread_count = threads;
-            if ((rc = avcodec_open2(codec_, codec, nullptr)) < 0) {
-                throw_invalid_media("failed to open media codec: " + av_error(rc));
-            }
-            packet_ = av_packet_alloc();
-            frame_  = av_frame_alloc();
-            if (packet_ == nullptr || frame_ == nullptr) { throw std::bad_alloc(); }
+            if (codec->id == AV_CODEC_ID_AV1) { codec = software_decoder(AV_CODEC_ID_AV1); }
+            open_codec(stream_->codecpar, codec, threads);
         } catch (...) {
             cleanup();
             throw;
@@ -527,9 +596,85 @@ public:
     // them and delivers no frame for them.
     [[nodiscard]] int hidden_packets() const noexcept { return hidden_packets_; }
 
-    // The decoder reads one still image: its frame keeps the coded geometry and takes the high byte of a 16-bit RGB
-    // sample, as the native PNG path and Pillow do (RX-1426, RX-1416).
-    void still() noexcept { still_ = true; }
+    // Whether the picture is a grid of tiles: read_grid reads it, and stream() is null.
+    [[nodiscard]] bool tiled() const noexcept {
+#if INFERNIX_MEDIA_TILE_GRID
+        return grid_ != nullptr;
+#else
+        return false;
+#endif
+    }
+
+    // The grid's display matrix, or null.
+    [[nodiscard]] const std::int32_t* grid_matrix() const noexcept {
+#if INFERNIX_MEDIA_TILE_GRID
+        if (grid_ != nullptr) {
+            const AVStreamGroupTileGrid* const tiles = grid_->params.tile_grid;
+            const AVPacketSideData* side =
+                av_packet_side_data_get(tiles->coded_side_data, tiles->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+            if (side != nullptr && side->size >= 9 * sizeof(std::int32_t)) {
+                return reinterpret_cast<const std::int32_t*>(side->data);
+            }
+        }
+#endif
+        return nullptr;
+    }
+
+    // Decodes every tile the grid names, once each. With `pixels` they are converted to RGB as any still is; without,
+    // only what the conversion would refuse is checked, as inspect_image does for other pictures.
+    [[nodiscard]] GridPicture read_grid(int orientation, bool pixels) {
+        GridPicture out;
+#if INFERNIX_MEDIA_TILE_GRID
+        const AVStreamGroupTileGrid& tiles = *grid_->params.tile_grid;
+        TileGrid& layout                   = out.layout;
+        layout.canvas_width                = tiles.coded_width;
+        layout.canvas_height               = tiles.coded_height;
+        layout.left                        = tiles.horizontal_offset;
+        layout.top                         = tiles.vertical_offset;
+        layout.width                       = tiles.width;
+        layout.height                      = tiles.height;
+        layout.background                  = {tiles.background[0], tiles.background[1], tiles.background[2]};
+        layout.orientation                 = orientation;
+        const std::size_t count            = grid_->nb_streams;
+        std::vector<ImageInfo> sizes(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            sizes[i] = {.width = grid_->streams[i]->codecpar->width, .height = grid_->streams[i]->codecpar->height};
+        }
+        std::vector<bool> wanted(count, false);
+        std::size_t remaining = 0;
+        layout.places.reserve(tiles.nb_tiles);
+        for (unsigned i = 0; i < tiles.nb_tiles; ++i) {
+            const std::size_t tile = tiles.offsets[i].idx;
+            layout.places.push_back({.tile = tile, .x = tiles.offsets[i].horizontal, .y = tiles.offsets[i].vertical});
+            if (tile < count && !wanted[tile]) {
+                wanted[tile] = true;
+                ++remaining;
+            }
+        }
+        require_tile_grid(layout, sizes, max_decoded_pixels_);
+        out.tiles.resize(count);
+        while (remaining > 0) {
+            if (checkpoint_ && *checkpoint_) { (*checkpoint_)(); }
+            const int rc = av_read_frame(format_, packet_);
+            throw_if_interrupted();
+            if (rc == AVERROR_EOF) { throw_invalid_media("the picture's tile grid names a tile that is missing"); }
+            if (rc < 0) { throw_invalid_media("failed while reading media: " + av_error(rc)); }
+            for (std::size_t i = 0; i < count; ++i) {
+                if (wanted[i] && grid_->streams[i]->index == packet_->stream_index) {
+                    out.tiles[i] = read_tile(grid_->streams[i]->codecpar, pixels);
+                    wanted[i]    = false;
+                    --remaining;
+                    break;
+                }
+            }
+            av_packet_unref(packet_);
+        }
+#else
+        (void)orientation;
+        (void)pixels;
+#endif
+        return out;
+    }
 
     // The color matrix a YUV frame is tagged with must be one the conversion has coefficients for: the refusal
     // conversion makes, without converting a pixel (so the SDK's count refuses what generation would; RX-1371).
@@ -594,14 +739,7 @@ public:
                 if (rc < 0) {
                     throw_invalid_media("failed to decode media frame: " + av_error(rc));
                 }
-                if (frame_->crop_top != 0 || frame_->crop_bottom != 0 || frame_->crop_left != 0 ||
-                    frame_->crop_right != 0) {
-                    const int crop = av_frame_apply_cropping(frame_, AV_FRAME_CROP_UNALIGNED); // exact rectangle, never widened for alignment
-                    if (crop < 0) {
-                        throw_invalid_media("failed to apply media display crop: " +
-                                            av_error(crop));
-                    }
-                }
+                apply_crop();
                 const bool keep_decoding = callback(index++, frame_);
                 av_frame_unref(frame_);
                 if (!keep_decoding) { return false; }
@@ -842,6 +980,58 @@ public:
     }
 
 private:
+    void open_codec(const AVCodecParameters* parameters, const AVCodec* codec, int threads) {
+        // The pixel budget before the decoder allocates a frame: the declared size here, and the decoder's own
+        // limit for a frame larger than declared (a 16383 x 16383 WebP would otherwise be allocated first).
+        if (parameters->width > 0 && parameters->height > 0 &&
+            static_cast<std::uint64_t>(parameters->width) * static_cast<std::uint64_t>(parameters->height) > max_decoded_pixels_) {
+            throw Error(ErrorKind::BudgetExceeded, "decoded media pixels exceed processor limit");
+        }
+        codec_ = avcodec_alloc_context3(codec);
+        if (codec_ == nullptr) { throw std::bad_alloc(); }
+        int rc = avcodec_parameters_to_context(codec_, parameters);
+        if (rc < 0) { throw_invalid_media("failed to open media codec: " + av_error(rc)); }
+        codec_->max_pixels = static_cast<std::int64_t>(std::min<std::uint64_t>(
+            max_decoded_pixels_, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+        codec_->thread_count = threads;
+        if ((rc = avcodec_open2(codec_, codec, nullptr)) < 0) {
+            throw_invalid_media("failed to open media codec: " + av_error(rc));
+        }
+    }
+
+    void apply_crop() {
+        if (frame_->crop_top == 0 && frame_->crop_bottom == 0 && frame_->crop_left == 0 && frame_->crop_right == 0) { return; }
+        const int crop = av_frame_apply_cropping(frame_, AV_FRAME_CROP_UNALIGNED); // exact rectangle, never widened for alignment
+        if (crop < 0) { throw_invalid_media("failed to apply media display crop: " + av_error(crop)); }
+    }
+
+    // The tile in packet_: one picture, from a decoder of its own (each tile stream has its own parameters).
+    Image read_tile(const AVCodecParameters* parameters, bool pixels) {
+        avcodec_free_context(&codec_);
+        open_codec(parameters, software_decoder(parameters->codec_id), 1);
+        int rc = avcodec_send_packet(codec_, packet_);
+        if (rc >= 0) { rc = avcodec_send_packet(codec_, nullptr); }
+        if (rc >= 0) { rc = avcodec_receive_frame(codec_, frame_); }
+        if (rc < 0) { throw_invalid_media("failed to decode a tile of the picture: " + av_error(rc)); }
+        apply_crop();
+        // The grid was checked and budgeted on the declared sizes, which are all inspect_image has when it lays out the
+        // picture: a tile that decodes to another size would make decode_image disagree, and hold more than was allowed.
+        if (frame_->width != parameters->width || frame_->height != parameters->height) {
+            throw_invalid_media("a tile of the picture does not have the size the file declares");
+        }
+        require_supported_colorspace(frame_);
+        Image tile;
+        if (pixels) {
+            tile = rgb(frame_, 1, false, false, checkpoint_ != nullptr ? *checkpoint_ : std::function<void()>{});
+        } else {
+            const ImageInfo size = display_size(frame_);
+            tile.width           = size.width;
+            tile.height          = size.height;
+        }
+        av_frame_unref(frame_);
+        return tile;
+    }
+
     // A YUV frame converts with the matrix and range it is tagged with (BT.709 and SMPTE 170M pictures of the same
     // samples differ); swscale's default (BT.601) and the pixel format's range stay where the frame carries no tag, as
     // FFmpeg's own converter does (candidates RX-287).
@@ -933,6 +1123,9 @@ private:
     std::array<int, 7> sws_key_{};
     bool sws_defaults_valid_ = false;
     bool still_              = false;
+#if INFERNIX_MEDIA_TILE_GRID
+    const AVStreamGroup* grid_ = nullptr; // the primary picture's tiles; format_ owns it
+#endif
     BufferCursor cursor_;
     int stream_index_                 = -1;
     std::uint64_t max_decoded_pixels_ = 0;
@@ -1024,6 +1217,10 @@ int frame_orientation(const AVFrame* frame, int stream_orientation) {
 int still_orientation(std::span<const std::uint8_t> bytes, const Decoder& decoder) {
     if (is_png(bytes)) { return tiff_orientation(png_exif_payload(bytes)); }
     if (const auto webp = webp_exif_payload(bytes); !webp.empty()) { return tiff_orientation(webp); }
+    if (decoder.tiled()) {
+        const std::int32_t* const matrix = decoder.grid_matrix();
+        return matrix != nullptr ? matrix_orientation(matrix, 1) : 1;
+    }
     return orientation_of(decoder.stream());
 }
 
@@ -1456,6 +1653,43 @@ void forward_library_log(void* context, int level, const char* format, std::va_l
 
 } // namespace
 
+bool tiled_pictures_supported() noexcept { return INFERNIX_MEDIA_TILE_GRID != 0; }
+
+Image join_tiles(const TileGrid& grid, std::span<const Image> tiles, const Policy& policy) {
+    std::vector<ImageInfo> sizes(tiles.size());
+    for (std::size_t i = 0; i < tiles.size(); ++i) {
+        const Image& tile = tiles[i];
+        if (tile.width > 0 && tile.height > 0 &&
+            tile.rgb.size() == static_cast<std::size_t>(tile.width) * static_cast<std::size_t>(tile.height) * 3U) {
+            sizes[i] = {.width = tile.width, .height = tile.height};
+        }
+    }
+    require_tile_grid(grid, sizes, policy.max_decoded_pixels);
+    // Only the shown area is built: each tile's part of it is copied to its place, over the background.
+    Image out;
+    out.width  = grid.width;
+    out.height = grid.height;
+    const auto width = static_cast<std::size_t>(grid.width);
+    out.rgb.resize(width * static_cast<std::size_t>(grid.height) * 3U);
+    for (std::size_t i = 0; i < out.rgb.size(); ++i) { out.rgb[i] = grid.background[i % 3]; }
+    for (const TilePlacement& place : grid.places) {
+        if (policy.checkpoint) { policy.checkpoint(); }
+        const Image& tile = tiles[place.tile];
+        const std::int64_t x0 = std::max<std::int64_t>(place.x, grid.left);
+        const std::int64_t y0 = std::max<std::int64_t>(place.y, grid.top);
+        const std::int64_t x1 = std::min(std::int64_t{place.x} + tile.width, std::int64_t{grid.left} + grid.width);
+        const std::int64_t y1 = std::min(std::int64_t{place.y} + tile.height, std::int64_t{grid.top} + grid.height);
+        if (x1 <= x0) { continue; }
+        for (std::int64_t y = y0; y < y1; ++y) {
+            if (policy.checkpoint && (y & 15) == 0) { policy.checkpoint(); }
+            const auto from = static_cast<std::size_t>((y - place.y) * tile.width + (x0 - place.x));
+            const auto to   = static_cast<std::size_t>((y - grid.top) * grid.width + (x0 - grid.left));
+            std::copy_n(tile.rgb.data() + 3 * from, 3 * static_cast<std::size_t>(x1 - x0), out.rgb.data() + 3 * to);
+        }
+    }
+    return apply_orientation(std::move(out), grid.orientation, policy.checkpoint);
+}
+
 bool animated_webp_supported() noexcept {
     const AVCodecID id = webp_anim_id();
     return id != AV_CODEC_ID_NONE && avcodec_find_decoder(id) != nullptr;
@@ -1480,9 +1714,13 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
     }
     const std::vector<std::uint8_t> poster = png_poster_without_animation(bytes);
     if (!poster.empty()) { bytes = poster; }
-    Decoder decoder(bytes, policy.max_decoded_pixels, &policy.checkpoint);
-    decoder.still();
+    Decoder decoder(bytes, policy.max_decoded_pixels, &policy.checkpoint, 1, true);
     const int orientation = still_orientation(bytes, decoder);
+    if (decoder.tiled()) {
+        const TileGrid grid = decoder.read_grid(orientation, false).layout;
+        return orientation >= 5 ? ImageInfo{.width = grid.height, .height = grid.width}
+                                : ImageInfo{.width = grid.width, .height = grid.height};
+    }
     ImageInfo result;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
@@ -1585,9 +1823,12 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     }
     const std::vector<std::uint8_t> poster = png_poster_without_animation(bytes);
     if (!poster.empty()) { bytes = poster; }
-    Decoder decoder(bytes, policy.max_decoded_pixels, &policy.checkpoint);
-    decoder.still();
+    Decoder decoder(bytes, policy.max_decoded_pixels, &policy.checkpoint, 1, true);
     const int orientation = still_orientation(bytes, decoder);
+    if (decoder.tiled()) {
+        const GridPicture grid = decoder.read_grid(orientation, true);
+        return join_tiles(grid.layout, grid.tiles, policy);
+    }
     Image result;
     const auto gif_transparent = gif_transparent_colour(bytes);
     decoder.frames([&](int index, const AVFrame* frame) {
