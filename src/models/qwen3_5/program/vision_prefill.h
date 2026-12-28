@@ -19,8 +19,8 @@ namespace infernix::models::qwen3_5::detail {
 class VisionHandoffState {
     friend class execution::VisionPrefillSession;
 
-    const execution::VisionPrefillSession* owner_ = nullptr;
-    std::uint64_t generation_                     = 0;
+    execution::VisionPrefillSession* owner_ = nullptr;
+    std::uint64_t generation_               = 0;
 };
 
 struct VisionUseSpan {

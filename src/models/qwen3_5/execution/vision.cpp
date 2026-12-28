@@ -459,7 +459,7 @@ VisionPrefillSession::VisionPrefillSession(
 }
 
 VisionPrefillSession::~VisionPrefillSession() {
-    if (progress_.rows) { (void)cudaStreamSynchronize(device_.stream); } // a step's copies into host memory
+    if (progress_.rows || parked_) { (void)cudaStreamSynchronize(device_.stream); } // copies into and out of host memory
     retire_handoff();
 }
 
@@ -482,24 +482,52 @@ bool VisionPrefillSession::encode(const VisionUseSpan& use, std::size_t layers) 
     timers_.back().start();
     // Encoding scratch can overwrite the prior handoff before the final projection.
     // Revoke that binding before enqueueing any work, including a failed encode.
-    handoff_.owner_ = nullptr;
-    ++handoff_.generation_;
+    displace();
     const bool whole = context_.step(VisionItemView{payload->data(), &control}, output, workspace_, workspace_plan_, progress_, layers);
     timers_.back().record_stop();
     if (whole) {
         progress_.layers = 0;
-        take_handoff(use, output.bytes());
+        take_handoff(use, 1, output.bytes());
     } else {
         encoding_ = use.prepared_item_index;
     }
     return whole;
 }
 
-void VisionPrefillSession::take_handoff(const VisionUseSpan& use, std::size_t bytes) noexcept {
+void VisionPrefillSession::displace() {
+    if (handoff_.owner_ != nullptr && handoff_.owner_ != this) { handoff_.owner_->park(); }
+    handoff_.owner_ = nullptr;
+    ++handoff_.generation_;
+}
+
+void VisionPrefillSession::park() {
+    if (!owns_handoff() || !preencoded_.empty() || !active_item_ || parked_item_ == active_item_) { return; }
+    if (parked_ && parked_->size() < active_handoff_bytes_) {
+        CUDA_CHECK(cudaStreamSynchronize(device_.stream)); // its last copies
+        parked_.reset();
+    }
+    parked_item_.reset();
+    if (!parked_) { parked_.emplace(active_handoff_bytes_); }
+    const Tensor rows = VisionContext::bind_output(workspace_, workspace_plan_, plan_.control->items[*active_item_ - plan_.control->prepared_item_begin].merged_count);
+    CUDA_CHECK(cudaMemcpyAsync(parked_->data(), rows.data, active_handoff_bytes_, cudaMemcpyDeviceToHost, device_.stream));
+    parked_item_ = active_item_;
+}
+
+// Pinned and read by the SMs, so another request's image never waits on the copy engine behind expert transfers (W7).
+void VisionPrefillSession::upload(const HostRows& rows, void* to) {
+    if (rows.page_locked()) {
+        upload_pinned(to, rows.data(), rows.size(), device_.stream);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(to, rows.data(), rows.size(), cudaMemcpyHostToDevice, device_.stream));
+    }
+}
+
+void VisionPrefillSession::take_handoff(const VisionUseSpan& first, std::size_t count, std::size_t bytes) noexcept {
     handoff_.owner_       = this;
     active_generation_    = handoff_.generation_;
-    active_item_          = use.prepared_item_index;
-    active_end_           = use.end;
+    active_item_          = first.prepared_item_index;
+    active_items_         = count;
+    active_end_           = (&first)[count - 1].end;
     active_handoff_bytes_ = bytes;
     handoff_peak_bytes_   = std::max(handoff_peak_bytes_, active_handoff_bytes_);
 }
@@ -507,7 +535,7 @@ void VisionPrefillSession::take_handoff(const VisionUseSpan& use, std::size_t by
 bool VisionPrefillSession::encode_ahead(std::uint32_t begin, std::uint32_t nominal_length) {
     const auto use = use_behind(begin);
     if (use == std::span<const VisionUseSpan>(plan_.uses).end() || use->begin >= std::uint64_t{begin} + nominal_length || holds(*use) ||
-        !preencoded_.empty() || (handoff_.owner_ != nullptr && handoff_.owner_ != this)) {
+        parked_item_ == use->prepared_item_index || !preencoded_.empty() || (handoff_.owner_ != nullptr && handoff_.owner_ != this)) {
         return false;
     }
     (void)encode(*use, context_.step_layers(plan_.control->items[use->control_index]));
@@ -527,49 +555,74 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
     const auto next_use         = use_behind(begin);
     const auto last_use         = std::span<const VisionUseSpan>(plan_.uses).end();
     const VisionUseSpan* active = nullptr;
+    std::size_t items = 0, merged = 0; // the pass's, and their rows
     if (next_use != last_use && next_use->begin < end) {
         active = &*next_use;
-        if (next_use + 1 != last_use) { end = std::min(end, (next_use + 1)->begin); }
+        auto use = next_use;
+        for (; use != last_use && use->begin < end && (items == 0 || !preencoded_.empty()); ++use, ++items) {
+            const std::size_t rows = plan_.control->items[use->control_index].merged_count;
+            if (items != 0 && merged + rows > workspace_plan_.max_merged_tokens) { break; }
+            merged += rows;
+        }
+        if (use != last_use) { end = std::min(end, use->begin); }
     }
     if (end <= begin) { throw std::logic_error("Vision chunk cap made no forward progress"); }
     if (active == nullptr) {
         return VisionChunk{static_cast<std::int32_t>(end - begin), nullptr, {}};
     }
-    const qwen3_5::VisionItemControl& control = plan_.control->items[active->control_index];
-    Tensor output = VisionContext::bind_output(workspace_, workspace_plan_, control.merged_count);
+    const qwen3_5::VisionItemControl* control = &plan_.control->items[active->control_index];
+    Tensor output = VisionContext::bind_output(workspace_, workspace_plan_, merged);
+    if (items > 1) {
+        joined_.scatter_indices.clear();
+        joined_.merged_count = merged;
+        for (std::size_t i = 0; i < items; ++i) {
+            const auto& scatter = plan_.control->items[active[i].control_index].scatter_indices;
+            joined_.scatter_indices.insert(joined_.scatter_indices.end(), scatter.begin(), scatter.end());
+        }
+        control = &joined_;
+    }
 
-    if (!holds(*active)) {
-        if (preencoded_.empty()) {
-            (void)encode(*active, context_.layers());
-        } else {
-            if (handoff_.generation_ == std::numeric_limits<std::uint64_t>::max()) {
-                throw std::overflow_error("Vision handoff generation exhausted");
+    if (!holds(*active, items)) {
+        if (handoff_.generation_ == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("Vision handoff generation exhausted");
+        }
+        if (!preencoded_.empty()) {
+            for (std::size_t i = 0; i < items; ++i) {
+                if (active[i].prepared_item_index >= preencoded_.size()) {
+                    throw std::logic_error("Vision item has no preencoded overlay embeddings");
+                }
+                const std::optional<HostRows>& ready = preencoded_[active[i].prepared_item_index];
+                if (!ready || ready->size() != plan_.control->items[active[i].control_index].merged_count * static_cast<std::size_t>(output.nb[1])) {
+                    throw std::logic_error("preencoded vision embeddings do not match the item");
+                }
             }
-            if (active->prepared_item_index >= preencoded_.size()) {
-                throw std::logic_error("Vision item has no preencoded overlay embeddings");
+            displace();
+            std::size_t at = 0;
+            for (std::size_t i = 0; i < items; ++i) {
+                const HostRows& ready = *preencoded_[active[i].prepared_item_index];
+                upload(ready, static_cast<std::byte*>(output.data) + at);
+                at += ready.size();
             }
-            const std::optional<HostRows>& ready = preencoded_[active->prepared_item_index];
-            if (!ready || ready->size() != output.bytes()) {
-                throw std::logic_error("preencoded vision embeddings do not match the item");
-            }
-            handoff_.owner_ = nullptr;
-            ++handoff_.generation_;
-            // Pinned and read by the SMs, so another request's image never waits on the copy engine
-            // behind expert transfers (W7).
-            if (ready->page_locked()) {
-                upload_pinned(output.data, ready->data(), ready->size(), device_.stream);
+            take_handoff(*active, items, output.bytes());
+        } else if (parked_item_ == active->prepared_item_index) {
+            displace();
+            if (parked_->page_locked()) {
+                upload_pinned(output.data, parked_->data(), output.bytes(), device_.stream);
             } else {
-                CUDA_CHECK(cudaMemcpyAsync(output.data, ready->data(), ready->size(), cudaMemcpyHostToDevice, device_.stream));
+                CUDA_CHECK(cudaMemcpyAsync(output.data, parked_->data(), output.bytes(), cudaMemcpyHostToDevice, device_.stream));
             }
-            take_handoff(*active, output.bytes());
+            take_handoff(*active, 1, output.bytes());
+        } else {
+            (void)encode(*active, context_.layers());
         }
     }
-    return VisionChunk{static_cast<std::int32_t>(end - begin), &control, output};
+    return VisionChunk{static_cast<std::int32_t>(end - begin), control, output};
 }
 
 void VisionPrefillSession::retire_handoff() noexcept {
     if (owns_handoff()) { handoff_.owner_ = nullptr; }
     active_item_.reset();
+    active_items_         = 0;
     active_generation_    = 0;
     active_handoff_bytes_ = 0;
 }

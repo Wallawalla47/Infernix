@@ -7,12 +7,15 @@
 #include "models/qwen3_5/program/program.h"
 #include <cstdlib>
 
+#include "models/host_rows.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -123,6 +126,34 @@ void test_handoff_lifetime(infernix::DeviceContext& device,
     require(prompt_a.media_payloads[0] && prompt_a.media_payloads[1] &&
                 prompt_b.media_payloads[0] && prompt_b.media_payloads[1],
             "Vision execution released durable prepared media");
+
+    // An overlay window's rows wait in host memory: a pass takes as many items as the handoff has room for (candidates IC-210).
+    std::vector<std::vector<std::uint16_t>> own;
+    session_a = make_session(prompt_a);
+    for (const std::uint32_t begin : {0U, 2U}) { own.push_back(read(session_a->prepare_chunk(begin, 2))); }
+    session_a.reset();
+    session_b.reset();
+    const auto encoded = [&] {
+        std::vector<std::optional<infernix::models::HostRows>> out(2);
+        for (std::size_t i = 0; i < 2; ++i) { std::memcpy(out[i].emplace(own[i].size() * 2).data(), own[i].data(), own[i].size() * 2); }
+        return out;
+    };
+    for (const std::size_t room : {std::size_t{1}, std::size_t{2}}) {
+        const auto wide = qwen::execution::VisionContext::plan_workspace(config, *parameters.vision, room, 256);
+        infernix::DeviceBuffer area(wide.capacity_bytes);
+        qwen::detail::VisionHandoffState taken;
+        qwen::execution::VisionPrefillSession session(device, parameters, infernix::DeviceSpan{area.p, area.bytes}, wide, prompt_a, plan, taken, peak_bytes);
+        session.set_preencoded(encoded(), {});
+        const auto pass = session.prepare_chunk(0, 5);
+        require(pass.length == (room == 2 ? 5 : 2) && pass.control != nullptr && pass.control->scatter_indices.size() == room,
+                "a pass over two encoded items reads them as the handoff has room");
+        auto expected = own[0];
+        if (room == 2) { expected.insert(expected.end(), own[1].begin(), own[1].end()); }
+        require(read(pass) == expected, "a pass over two items mixes up their rows");
+        require(read(session.prepare_chunk(2, 3)) == own[1], "a pass that begins at the second item has another's rows");
+        require(session.prepare_chunk(4, 1).control == nullptr, "text behind the items has rows");
+        require(session.prepare_chunk(0, 2).control->scatter_indices.size() == 1, "a pass that ends before the second item reads it");
+    }
 }
 
 // Steps of an encode (VisionPrefillSession::encode_ahead): the item's rows are those of an encode in one go, with the whole
@@ -157,7 +188,7 @@ void test_steps(infernix::DeviceContext& device, const qwen::execution::Paramete
         prompt.media_payloads.push_back(std::move(payload));
         return prompt;
     };
-    const auto prompt_a = make_prompt(5), prompt_b = make_prompt(7);
+    auto prompt_a = make_prompt(5), prompt_b = make_prompt(7);
     qwen::detail::VisionPrefillPlan plan;
     plan.control_plan     = std::make_shared<qwen::VisionControlPlan>(qwen::plan_vision_control(prompt_a, config));
     plan.control          = std::make_shared<qwen::VisionControl>(qwen::build_vision_control(prompt_a, *plan.control_plan, 0));
@@ -194,7 +225,10 @@ void test_steps(infernix::DeviceContext& device, const qwen::execution::Paramete
     require(a->active_handoff_bytes() != 0 && !b->encode_ahead(0, tokens), "a step took the handoff from a request that has not read it");
     require(rows(*a) == whole_a, "an item encoded in steps has other rows");
     require(rows(*b) == whole_b, "an item finished behind its first step has other rows");
+    // Without its pixels, so not by encoding again: its rows waited in host memory (candidates IC-273).
+    const auto pixels = std::exchange(prompt_a.media_payloads[0], nullptr);
     require(!a->encode_ahead(0, tokens) && rows(*a) == whole_a, "a request did not get its overwritten item back");
+    prompt_a.media_payloads[0] = pixels;
     // A request that has read its item leaves the handoff, not before.
     a->release_read(merged);
     require(a->active_handoff_bytes() != 0, "an item was given up before its last token");
@@ -204,6 +238,8 @@ void test_steps(infernix::DeviceContext& device, const qwen::execution::Paramete
     b = make_session(prompt_b);
     require(b->encode_ahead(0, tokens), "an item no one holds was not begun");
     b.reset();
+    require(!a->encode_ahead(0, tokens) && rows(*a) == whole_a, "an item left part way changed one that waits in host memory");
+    a = make_session(prompt_a); // without rows there
     require(a->encode_ahead(0, tokens) && rows(*a) == whole_a, "an item left part way changed another's");
 }
 

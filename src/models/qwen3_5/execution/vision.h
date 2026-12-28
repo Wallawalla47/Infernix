@@ -89,6 +89,8 @@ private:
     const VisionParameters& parameters_;
 };
 
+// A pass over a prompt with pictures: `embeddings` holds a row for each of `control`'s scatter indices. They are one item's, or
+// those of several items one after another (VisionPrefillSession::prepare_chunk).
 struct VisionChunk {
     std::int32_t length                       = 0;
     const qwen3_5::VisionItemControl* control = nullptr;
@@ -106,6 +108,10 @@ public:
     VisionPrefillSession(const VisionPrefillSession&)            = delete;
     VisionPrefillSession& operator=(const VisionPrefillSession&) = delete;
 
+    // The pass from `begin`, at most `nominal_length` tokens, with its pictures' rows in the handoff. It ends before an item the
+    // handoff has no room for beside those of the pass. An overlay window's rows wait in host memory, so as many items as fit go
+    // in together (candidates IC-210: with offloaded experts a pass of 4,096 tokens takes about as long as one of 16,384); an
+    // item that is encoded here has the handoff to itself, since its scratch lies over it.
     [[nodiscard]] VisionChunk prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length);
     // An encode takes the stream every request's rounds run on. While others write, the item of a request's next pass is
     // therefore encoded ahead of it, a step a unit. True: a step was enqueued, the unit's whole work. False: prepare_chunk may
@@ -137,12 +143,18 @@ private:
 
     // The first use that ends behind `position`.
     [[nodiscard]] std::span<const VisionUseSpan>::iterator use_behind(std::uint32_t position) const noexcept;
-    [[nodiscard]] bool holds(const VisionUseSpan& use) const noexcept {
-        return owns_handoff() && active_item_ == use.prepared_item_index;
+    // Whether the handoff holds the rows of `count` items from this use on.
+    [[nodiscard]] bool holds(const VisionUseSpan& use, std::size_t count = 1) const noexcept {
+        return owns_handoff() && active_item_ == use.prepared_item_index && active_items_ == count;
     }
+    // Takes the handoff for rows of this session. Another session's picture that no pass has read yet moves to host memory first.
+    void displace();
+    // Copies this session's item out of the handoff, unless its rows are in host memory already.
+    void park();
+    void upload(const HostRows& rows, void* to);
     // The next `layers` layers of a use's item, into the handoff with the last. Whether it is whole.
     bool encode(const VisionUseSpan& use, std::size_t layers);
-    void take_handoff(const VisionUseSpan& use, std::size_t bytes) noexcept;
+    void take_handoff(const VisionUseSpan& first, std::size_t count, std::size_t bytes) noexcept;
 
     DeviceContext& device_;
     DeviceSpan workspace_;
@@ -152,7 +164,8 @@ private:
     VisionHandoffState& handoff_;
     std::size_t& handoff_peak_bytes_;
     VisionContext context_;
-    std::optional<std::uint32_t> active_item_;
+    std::optional<std::uint32_t> active_item_; // the first of active_items_ items
+    std::size_t active_items_         = 0;
     std::uint64_t active_generation_  = 0;
     std::size_t active_handoff_bytes_ = 0;
     std::uint32_t active_end_         = 0; // the position behind the item's last token
@@ -160,6 +173,10 @@ private:
     VisionProgress progress_;
     std::vector<CudaEventTimer> timers_;
     std::vector<std::optional<HostRows>> preencoded_;
+    qwen3_5::VisionItemControl joined_; // the scatter indices of a pass with several items
+    // The item another session's took the handoff from, whole, until the prompt ends: its copies may still run.
+    std::optional<std::uint32_t> parked_item_;
+    std::optional<HostRows> parked_;
     std::optional<VisionOverlayWindowStats> overlay_stats_;
 };
 
