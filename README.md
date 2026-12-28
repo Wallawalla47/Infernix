@@ -20,10 +20,14 @@ It runs, newest first: **Muse Glimmer 1.5 30B**, **Mistral 5 Nano 95B**, **Qwen4
 
 ## At a glance
 
-**The newest models on one RTX 5090, 24-28 December 2026.** The agentic workload replays coding-agent sessions with tool calls. *Distance* is how far an engine's
-replies are from the model maker's own release, comparable within a group only. Lower is better except for speed; bold is the best of its group.
+**The newest models on one RTX 5090, 24-28 December 2026.** The agentic workload replays coding-agent sessions with tool calls. Lower is better
+except for speed; bold is the best of its group.
 
-| | Agentic workload | First token, mean | Reply speed, one request | Distance |
+**Distance from the original** measures how much an engine, with the weights it runs, changes the model's answers. While about 300 texts are written word by word,
+the probabilities that the engine gives every possible next word are compared with those of the model maker's own release, computed in 32-bit (the mean KL divergence).
+0 would be identical. At 0.020 the most likely next word is the same in about 96 of 100 places, at 0.053 in about 94. Compare it within a group only.
+
+| | Agentic workload | First token, mean | Reply speed, one request | Distance from the original |
 |---|---:|---:|---:|---:|
 | **[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b-infernix-vs-basalt-vllm-ninfer-all-and-sglang)**, 4-bit weights | | | | |
 | Infernix | **4.1 min** | **0.42 s** | **333 tok/s** | **0.020** |
