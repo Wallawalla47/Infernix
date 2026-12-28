@@ -68,13 +68,18 @@ Infernix's rows in this table are from builds of `main` that are newer than the 
 - **A launcher.** A web page to download, set up, load and switch models, with one OpenAI- and Anthropic-compatible
   address for all of them.
 - **A prefix cache that pays off.** In agentic replays it served 84-91 % of the prompt tokens, so most turns start
-  almost at once.
+  almost at once. With `--prefix-cache-file` it survives a restart.
 - **Fast without tuning.** It picks the fastest measured drafter for each model (`--spec auto`), the draft length
   (`--draft-tokens auto`) and the longest context your GPU holds (`--max-context auto`).
+- **Quick with repeated text.** What the conversation already holds is copied, and every token still verified: on Muse Glimmer 1.5 file
+  edits ran 1.2-2.3 times as fast. Builds newer than `windows-2026.12.25` continue lists the same way: a long JSON list was written
+  22-73 % faster on four of five models ([figures](docs/ngram.md)).
 - **Quality kept.** Every expert runs, and every word that the model could write stays possible. Activations keep at least the checkpoint's precision,
   with two exceptions: Qwen4-35B-A3B Dense8's dense layers read prompts at 8 bits (`--a16-activations` for 16), and Mistral 5 Nano's
   largest dense matrices are converted to 8 bits while loading (`--weights exact` keeps them). Measured
   [against each model's reference](#quality).
+- **Repeatable or exact on request.** With `--reproducible` a request gets the same answer every time on the same build and GPU,
+  whatever else is running. `--lossless` rounds every operation of the model correctly, for text and much more slowly.
 - **Many KV-cache formats.** Rotated INT8 (recommended), K8V4, FP8, NVFP4, K4V2, BF16 and **bf16p**, which packs BF16
   without loss so the same memory holds 1.31 times the tokens.
 - **The APIs agents use.** OpenAI Chat Completions and Responses and Anthropic Messages, with what Claude Code, Codex, Qwen
