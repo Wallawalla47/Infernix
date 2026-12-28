@@ -390,6 +390,9 @@ decoding; such a call computes its experts exactly on both sides, so an expert's
   the first two look good. It verifies the leading drafts that promise the most tokens for the measured time. Rounds of two to four
   requests verify one draft each, or none where the requests' acceptance and the measured times speak against it. Larger ones run plain.
 - **Copies.** In rounds of one request, up to seven tokens copied from the request's own text.
+- **Copies.** A round of one request verifies up to 15 tokens copied from its history (`--ngram-draft-tokens`), a round of two each
+  row's own copy, to 2, 4 or 7 tokens: six graphs, two for each depth. `CopyPolicy` compares the tokens a millisecond of all rows
+  with those of the ordinary round, from times of rounds of the same number of requests.
 - **Trees.** `--ngram-tree-nodes` and `--draft-tree-nodes` verify up to three paths, each as a row over the same lane. Both are options. With a KV format that has an exact window (`k4v2`, `nvfp4`, `k8v4`), the paths read the lane's window and keep the exact rows of their own columns apart; the accepted path's go to the window (`commit_path`). `bf16p` takes no trees.
 - **Output.** A draft is kept only if it equals the target's own draw, whose noise depends on the seed and the position. So the tokens are
   plain decoding's, greedy or sampled. `--fast-path sampled-mtp-drafts` uses rejection sampling instead, which keeps the distribution but

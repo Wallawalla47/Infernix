@@ -244,7 +244,8 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         }
         plan.slots = b.add_tensor(DType::I32, {lanes}, 256, "state slots");
         // A verification call also carries a step-major draft map.
-        const auto mapped = std::max({plan.columns(), lanes * (2 * plan.drafts + 1), 2 * plan.copies + 1, plan.decode_columns()});
+        const auto mapped = std::max({plan.columns(), lanes * (2 * plan.drafts + 1), 2 * plan.copies + 1,
+                                      2 * (2 * plan.pair_drafts() + 1), plan.decode_columns()});
         plan.locations = b.add_tensor(DType::I32, {mapped}, 256, "positions");
         plan.append = b.add_tensor(DType::I32, {mapped}, 256, "append slots");
         const auto outputs = plan.decode_columns();
@@ -313,7 +314,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
             // Only the active rows and the current depth are packed,
             // without padding to the configured depth. A lone copy reads
             // its drafts from the input IDs.
-            if (const int packed = std::max(plan.drafts * lanes, plan.tree_drafts() * plan.paths)) {
+            if (const int packed = std::max({plan.drafts * lanes, plan.tree_drafts() * plan.paths, 2 * plan.pair_drafts()})) {
                 plan.draft_ids = b.add_tensor(DType::I32, {packed}, 256, "proposal IDs");
             }
             plan.winners = b.add_tensor(DType::I32, {outputs}, 256, "target tokens");
@@ -417,10 +418,10 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
         masks_.resize(plan_.masks.region.bytes / 4);
         if (plan_.copies) {
             copy_pressure_ = {std::min(plan_.copies, kMaxDrafts), plan_.copies};
-            // Each index holds a whole context, up to 2^20 tokens.
+            // Each index holds a whole context, up to 2^20 tokens, and takes the memory that its histories reach.
             const auto tokens = std::min(std::size_t{1} << 20, std::bit_ceil(static_cast<std::size_t>(plan_.context) + 64));
             for (int i = 0; i < plan_.lanes; ++i) {
-                proposers_.push_back(std::make_unique<runtime::speculative::NgramProposer>(tokens, tokens / 2));
+                proposers_.push_back(std::make_unique<runtime::speculative::NgramProposer>(tokens, tokens / 2, /*lazy_storage=*/true));
             }
         }
     }

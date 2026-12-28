@@ -33,6 +33,7 @@ class Program;
 constexpr int kMaxLanes = 8;
 constexpr int kMaxDrafts = 7;
 constexpr int kMaxCopies = 15; // a one-row copy's; its trees keep to kMaxDrafts
+constexpr std::array<int, 3> kPairCopies{2, 4, kMaxDrafts}; // the depths of a round that copies for two requests, a graph each
 constexpr int kMaxVerifyColumns = kMaxLanes * (kMaxDrafts + 1);
 constexpr int kMaxPaths = 3;
 static_assert(kMaxCopies + 1 <= kMaxPaths * (kMaxDrafts + 1)); // a long copy fits what trees verify
@@ -111,7 +112,7 @@ struct Lane {
     SpeculativeStats speculation;
     // Copies: the tokens its slot's index holds, and their results.
     std::size_t indexed = 0;
-    runtime::speculative::CopyPolicy::Request copies;
+    runtime::speculative::CopyPolicy::Request copies, pair_copies; // in rounds of one request, and of two
     runtime::speculative::DraftDepthPolicy::Request depth;
     runtime::speculative::BatchDraftGate::Request batch_draft;
     ExpertCacheStats cache_at_admission;

@@ -1,8 +1,9 @@
 #pragma once
 
-// When a one-row round verifies a copy from the request's own history instead of its ordinary round (a drafter's
-// proposal, or a plain decode), and how many of its drafts (--ngram-draft-tokens). The choice maximizes expected tokens
-// per measured round time. It never decides a token: a copy's draft is kept only where it equals the target's draw.
+// When a round verifies a copy from a request's own history instead of its ordinary round (a drafter's proposal, or a plain
+// decode), and how many of its drafts (--ngram-draft-tokens). The choice maximizes expected tokens per measured round time.
+// It never decides a token: a copy's draft is kept only where it equals the target's draw. An instance times the rounds of
+// one number of requests.
 
 #include <algorithm>
 #include <array>
@@ -73,13 +74,56 @@ public:
         return turn == kProbe / 2 ? std::min(pick + 1, most) : pick;
     }
 
+    // A round of several requests: each one's copy, `available` 0 for one without.
+    struct Row {
+        const Request* request = nullptr;
+        std::uint32_t matched  = 0;
+        int available          = 0;
+    };
+    // The one of `depths` (ascending, each at most kMaxDrafts) to which the round verifies the rows' copies, each as far as it
+    // reaches; 0: the ordinary round. A row without a copy gives its one token meanwhile.
+    [[nodiscard]] int choose(std::span<const Row> rows, std::span<const int> depths, std::uint32_t context) {
+        const Costs& cost = costs_[context_bucket(context)];
+        if (depths.empty() || cost.ordinary_n == 0 || std::ranges::none_of(rows, [](const Row& r) { return r.available > 0; })) { return 0; }
+        double ordinary = 0;
+        for (const Row& r : rows) {
+            ordinary += r.available > 0 && r.request->copyable_rounds != 0 ? r.request->copyable_tokens
+                        : r.request->rounds != 0                           ? r.request->tokens
+                                                                           : 1.0 + 0.5 * cost.ordinary_drafts;
+        }
+        double best      = ordinary / cost.ordinary_ms * (1 + kMargin);
+        std::size_t pick = depths.size();
+        for (std::size_t d = 0; d < depths.size(); ++d) {
+            double tokens = 0;
+            for (const Row& r : rows) { tokens += expected_tokens(r.request->accept[match_bucket(r.matched)], std::min(r.available, depths[d])); }
+            const double rate = tokens / copy_ms(cost, depths[d]);
+            if (rate > best) {
+                best = rate;
+                pick = d;
+            }
+        }
+        if (pick == depths.size()) { return 0; }
+        const std::uint64_t turn = ++picks_ % kProbe; // as for one row
+        if (turn == 0) { return 0; }
+        return depths[turn == kProbe / 2 ? std::min(pick + 1, depths.size() - 1) : pick];
+    }
+
     // A copy round that verified `drafts` drafts and kept `accepted` of them.
     void observe_copy(Request& request, std::uint32_t matched, int drafts, int accepted, std::uint32_t context,
                       double ms) noexcept {
+        observe_kept(request, matched, drafts, accepted);
+        observe_copy_time(drafts, context, ms);
+    }
+    // Its two halves, for a round of several rows: each row's own drafts, and once the round to the depth `choose` gave.
+    static void observe_kept(Request& request, std::uint32_t matched, int drafts, int accepted) noexcept {
         double& p = request.accept[match_bucket(matched)];
         for (int j = 0; j < drafts && j <= accepted; ++j) { p += kWeight * ((j < accepted ? 1.0 : 0.0) - p); }
-        Costs& cost = costs_[context_bucket(context)];
-        average(cost.copy_ms[static_cast<std::size_t>(drafts)], ms, ++cost.copy_n[static_cast<std::size_t>(drafts)]);
+    }
+    void observe_copy_time(int drafts, std::uint32_t context, double ms) noexcept {
+        Costs& cost  = costs_[context_bucket(context)];
+        const auto k = static_cast<std::size_t>(drafts);
+        average(cost.copy_ms[k], round_time(ms, copy_ms(cost, drafts), cost.copy_n[k] == 0), cost.copy_n[k] + 1);
+        ++cost.copy_n[k];
     }
 
     // A copy of `offered` behind a match of `matched` tokens that a round did not run: the tokens it `gave` instead show what the copy

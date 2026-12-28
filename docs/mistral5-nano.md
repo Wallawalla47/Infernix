@@ -46,7 +46,8 @@ These were the fastest settings measured. All but the KV format are the defaults
   The routed experts stay in Mistral's MXFP4 in every set. The exact model is `--lossless`: the published weights with every
   operation rounded once. A lower KL is closer ([quality](#quality)).
 - **Drafting.** `--spec auto` drafts with the model's MTP layer on one to four lanes. One request gets two drafts a round and a
-  third when the drafter is confident, and copies of up to seven tokens from its own text. A draft is kept only if it equals
+  third when the drafter is confident. Rounds of one or two requests also copy up to seven tokens from each one's own text.
+  A draft is kept only if it equals
   the model's own choice, so the output is the same as without drafting, greedy or sampled.
 - **KV cache.** `--kv-dtype int8`; without it the server keeps 16-bit KV. With INT8, a context of 1,048,576 tokens takes 6.3 GiB. All of the
   [other formats](serving.md) work, and `fp8-blocked` is the format Mistral's engine uses.

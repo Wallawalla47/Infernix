@@ -690,7 +690,7 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
             speculative.backend     = SpeculativeBackend::DFlash2;
             speculative.draft_model = dflash2_companions.front();
             why = "the DFlash2 drafter beside the artifact, " + speculative.draft_model.filename().string() +
-                  ", Qwen3.8-Flash-Next's fastest measured";
+                  (drafters.dflash2 ? ", ahead of the artifact's own" : ", Qwen3.8-Flash-Next's fastest measured");
         } else if (drafters.dflash2) {
             // A bundled DFlash2 drafter (Qwen4-35B-A3B's): with Qwen's new MTP heads (2026-12-08), both at
             // --draft-tokens auto, it decoded 1.5-2.3x as fast as the MTP drafter on chat prompts at one lane; on

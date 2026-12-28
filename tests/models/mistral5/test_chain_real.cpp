@@ -589,6 +589,26 @@ void draft_rows(const char* path) {
             check(whole || (i != 2 && i != 4), "no copy of fifteen tokens was kept");
         }
     }
+    // Two requests in one round: both copy, or one beside a row of its own kind, each to its own depth.
+    options.max_concurrency = 2;
+    {
+        Engine engine = infernix::test::start_engine(options);
+        std::uint64_t copied = 0;
+        for (std::size_t i = 0; i < texts.size(); ++i) {
+            const std::size_t j = (i + 2) % texts.size();
+            auto a = engine.submit(engine.prepare_tokens(texts[i].input), texts[i].request);
+            auto b = engine.submit(engine.prepare_tokens(texts[j].input), texts[j].request);
+            const auto first = a.wait(), second = b.wait();
+            check(equals(texts[i], first) && equals(texts[j], second), "a reply copied beside another request differs from plain decoding");
+            std::printf("copies of two requests, replies %zu and %zu: %llu and %llu drafts\n", i, j,
+                        static_cast<unsigned long long>(first.speculative.ngram_drafted_tokens),
+                        static_cast<unsigned long long>(second.speculative.ngram_drafted_tokens));
+            copied += std::min(first.speculative.ngram_drafted_tokens, second.speculative.ngram_drafted_tokens);
+        }
+        check(copied != 0, "no two requests copied beside each other");
+        check(!engine.runtime_stats().device_main_kv_occupied_pages, "copies of two requests leaked pages");
+    }
+    options.max_concurrency = 1;
     models::mistral5::testing::set_long_copies(false);
     options.speculative.ngram_draft_tokens = 7;
     std::puts("PASS row depths, drafted grammar rows and history copies");

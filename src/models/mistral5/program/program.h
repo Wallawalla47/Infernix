@@ -52,15 +52,21 @@ struct ExpertTierPlan {
 // drafts were made before. Those are a copy's, or with `stages` (an
 // automatic length) the drafter's, a graph of its own a stage. Its
 // other rounds draft one token at most.
+// Last the rounds of two requests that copy, one a depth.
 inline int decode_graph_count(int lanes, int drafts, int copies, int context, int paths = 0, int tree_drafts = 0,
-                              int stages = 0, bool dynamic_lora = false) {
+                              int stages = 0, bool dynamic_lora = false, int pairs = 0) {
     if (stages) {
         copies = std::max(copies, drafts);
         drafts = std::min(drafts, 1);
     }
     const int targets = lanes * std::min(drafts + 1, context - 1) + std::min(copies, context - 2) +
-                        std::max(0, paths - 1) * std::min(tree_drafts, context - 2);
+                        std::max(0, paths - 1) * std::min(tree_drafts, context - 2) + pairs;
     return (targets * (dynamic_lora ? 2 : 1) + stages) * (context > 2048 ? 2 : 1);
+}
+
+// How many of kPairCopies a round of two requests can copy to.
+inline int pair_copy_depths(int lanes, int copies, int context) {
+    return lanes < 2 || context <= kMaxDrafts + 2 ? 0 : static_cast<int>(std::ranges::count_if(kPairCopies, [&](int k) { return k <= copies; }));
 }
 
 // A chain of automatic length drafts two tokens, and the rest only
@@ -158,6 +164,11 @@ struct ProgramLayout {
     // The longest round of one row whose drafts were made before it.
     int ready_drafts() const noexcept { return auto_drafts ? std::max(copies, drafts) : copies; }
     std::uint32_t copy_match = 0;
+    // The depths at which two requests' copies are verified in one round.
+    std::span<const int> pair_copies() const noexcept {
+        return std::span(kPairCopies).first(static_cast<std::size_t>(generation ? pair_copy_depths(lanes, copies, context) : 0));
+    }
+    int pair_drafts() const noexcept { return pair_copies().empty() ? 0 : pair_copies().back(); }
     int window() const noexcept { return std::max(drafts, copies); }
     // Trees: the most paths (0: none), the columns of each kind's tree
     // and the drafts of its longest path.
@@ -175,7 +186,7 @@ struct ProgramLayout {
     LayoutRegion held;
     std::size_t held_bytes = 0;
     int decode_columns() const noexcept {
-        return std::max({lanes * (drafts + 1), copies + 1, paths * (tree_drafts() + 1)});
+        return std::max({lanes * (drafts + 1), copies + 1, paths * (tree_drafts() + 1), 2 * (pair_drafts() + 1)});
     }
     int lanes = 1, pages_per_lane = 0;
     bool generation = false;
@@ -418,14 +429,17 @@ private:
     // draw needs the ordinary route.
     std::optional<int> draft_extent(const Lane& l, std::uint32_t remaining, std::size_t row,
                                     const runtime::TokenMaskProvider* masks) const;
-    // `copied` replaces a single row's MTP proposals. `ahead`: one row
-    // drafts first and verifies what propose_ahead chose.
+    // `copied` replaces the MTP proposals of one row, or of two: each
+    // row's own, `extents` long. `ahead`: one row drafts first and
+    // verifies what propose_ahead chose.
     PendingBatch speculate(std::span<const SequenceHandle> rows, std::span<const int> extents, int drafts,
-                           runtime::TokenMaskProvider* provider, std::span<const TokenId> copied = {},
+                           runtime::TokenMaskProvider* provider, std::span<const std::span<const TokenId>> copied = {},
                            const DraftPaths* paths = nullptr, bool ahead = false);
     void index_copies(std::uint32_t slot, std::size_t end);
     // The continuation of the lane's longest earlier match, or nothing.
     runtime::speculative::NgramMatch find_copy(SequenceHandle s, std::uint32_t remaining);
+    // The drafts a round can write behind the lane's pending token: in its pages and the context.
+    [[nodiscard]] int draft_room(const Lane& l) const noexcept;
     // Tree rounds (trees.cpp). Each choice returns no paths when the
     // chain is expected to be faster.
     [[nodiscard]] bool identity_drafts() const noexcept { return plan_.lanes == 1 && !prefix_ && !plan_.paths; }
@@ -492,7 +506,7 @@ private:
     PrefixCacheSaveControl save_control_;
     std::vector<Lane> lanes_;
     std::vector<std::unique_ptr<runtime::speculative::NgramProposer>> proposers_; // one a lane
-    runtime::speculative::CopyPolicy copy_policy_;
+    runtime::speculative::CopyPolicy copy_policy_, pair_policy_; // for rounds of one request, and of two
     runtime::speculative::CopyPressure copy_pressure_;      // the longest copy a round may verify now
     runtime::speculative::BatchDraftGate batch_gate_;       // a batch's one draft each, or none
     std::uint64_t paced_routed_ = 0, paced_hits_ = 0;       // cache_stats_ at the last round's end

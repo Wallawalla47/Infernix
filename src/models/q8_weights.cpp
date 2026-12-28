@@ -132,7 +132,26 @@ struct LoadSlot {
     CudaCompletionEvent done;
     bool busy = false;
 
-    LoadSlot(std::size_t bytes, DeviceContext& ctx) : host(bytes), device(bytes), done(ctx) {}
+    static constexpr std::size_t kPage = 4096;
+    LoadSlot(std::size_t bytes, DeviceContext& ctx) : host(bytes + 3 * kPage), device(bytes), done(ctx) {}
+
+    // Reads `bytes` at the artifact's `offset` into the pinned buffer and returns where they begin there. Objects begin at multiples of
+    // 256 bytes: the pages that cover them are read, straight from the drive and with many blocks in flight.
+    std::byte* read(const artifact::Reader& reader, std::uint64_t offset, std::size_t bytes) {
+        const auto base     = reinterpret_cast<std::uintptr_t>(host.data());
+        auto* const at      = static_cast<std::byte*>(host.data()) + (kPage - base % kPage) % kPage;
+        const auto segments = reader.segments(offset, bytes);
+        if (segments.size() != 1) { // across two files
+            reader.read_into(offset, {at, bytes});
+            return at;
+        }
+        const std::uint64_t first = segments[0].file_offset / kPage * kPage;
+        const auto skip           = static_cast<std::size_t>(segments[0].file_offset - first);
+        if (reader.read_direct(segments[0].file_index, first, {at, (skip + bytes + kPage - 1) / kPage * kPage}) < skip + bytes) {
+            throw artifact::ArtifactError("a weight's bytes end before their file does");
+        }
+        return at + skip;
+    }
 };
 
 } // namespace
@@ -242,9 +261,8 @@ LoadedMatrices load_matrices(const artifact::Reader& reader, const LoadMatrixPla
             const auto step = rows_per_tile(g);
             for (std::size_t at = 0; at < item.prefix_bytes; at += plan.slot_bytes) {
                 auto& slot = acquire();
-                auto* host = static_cast<std::byte*>(slot.host.data());
                 const auto count = std::min<std::size_t>(plan.slot_bytes, item.prefix_bytes - at);
-                reader.read_into(source.offset + at, {host, count});
+                auto* host = slot.read(reader, source.offset + at, count);
                 upload_pinned(base + item.offset - align_256(item.prefix_bytes) + at, host, count, stream);
                 slot.done.record(stream);
                 slot.busy = true;
@@ -254,8 +272,7 @@ LoadedMatrices load_matrices(const artifact::Reader& reader, const LoadMatrixPla
                 const auto n = std::min<std::size_t>(step, g.shape[0] - row);
                 const auto bytes = 2 * n * k;
                 const auto scales = mx ? bytes / 32 : 0;
-                auto* host = static_cast<std::byte*>(slot.host.data());
-                reader.read_into(source.offset + item.prefix_bytes + row * k * 2, {host, bytes});
+                auto* host = slot.read(reader, source.offset + item.prefix_bytes + row * k * 2, bytes);
                 if (mx) { read_scales(reader, item.scales, row * k / 32, {host + bytes, scales}); }
                 upload_pinned(slot.device.p, host, bytes + scales, stream);
                 const auto* src = static_cast<const std::uint16_t*>(slot.device.p);

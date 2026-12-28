@@ -15,6 +15,13 @@ DecodeGraphExecutable& Program::graph(int batch, int width, int bound, bool copi
         const int widths = std::min(plan_.tree_drafts(), plan_.context - 2);
         return family.at(chains + ((batch - 2) * widths + width - 2) * variants + (bound > 2048));
     }
+    if (copied && batch == 2) {
+        const int others = decode_graph_count(plan_.lanes, plan_.chain_drafts(), plan_.ready_drafts(), plan_.context,
+                                              plan_.paths, plan_.tree_drafts());
+        const auto depths = plan_.pair_copies();
+        const auto at = std::ranges::find(depths, width - 1) - depths.begin();
+        return family.at(others + at * variants + (bound > 2048));
+    }
     if (copied) {
         const int chains = decode_graph_count(plan_.lanes, plan_.chain_drafts(), 0, plan_.context);
         return family.at(chains + (width - 2) * variants + (bound > 2048));
@@ -26,7 +33,7 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
     if (!plan_.generation || model_.lossless || !graphs_.empty()) { throw std::logic_error("invalid Nano capture"); }
     const auto stream = device_.stream;
     graphs_.resize(decode_graph_count(plan_.lanes, plan_.chain_drafts(), plan_.ready_drafts(), plan_.context,
-                                      plan_.paths, plan_.tree_drafts()));
+                                      plan_.paths, plan_.tree_drafts(), 0, false, static_cast<int>(plan_.pair_copies().size())));
     if (model_.dynamic_lora) { stock_graphs_.resize(graphs_.size()); }
     graph_allowance_ = allowance;
     device_.synchronize();
@@ -90,6 +97,10 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
             capture(b, w, std::min(2048, plan_.context), true, true);
             if (plan_.context > 2048) { capture(b, w, plan_.context, true, true); }
         }
+    }
+    for (const int k : plan_.pair_copies()) {
+        capture(2, k + 1, std::min(2048, plan_.context), true);
+        if (plan_.context > 2048) { capture(2, k + 1, plan_.context, true); }
     }
     if (plan_.mtp && plan_.lanes == 1) {
         // The tables and positions of the round just verified still name its columns.

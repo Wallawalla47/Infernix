@@ -296,16 +296,20 @@ int Program::propose(const SparseMqaCall& target, bool runners, int from, int to
 }
 
 PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<const int> extents, int drafts,
-                                runtime::TokenMaskProvider* provider, std::span<const TokenId> copied,
+                                runtime::TokenMaskProvider* provider, std::span<const std::span<const TokenId>> copied,
                                 const DraftPaths* paths, bool ahead) {
     const int batch = paths ? paths->count : static_cast<int>(rows.size());
     // Every path of a tree is a row of its one lane.
     const auto seat = [&](int b) { return paths ? 0 : b; };
     // A copy is a deterministic proposal: it takes the target's own draw.
     const bool sampled = plan_.sampled_drafts && copied.empty() && !paths;
-    if (!copied.empty() && (batch != 1 || copied.size() != static_cast<std::size_t>(drafts))) {
-        throw std::logic_error("Mistral 5 copies draft one row");
+    if (!copied.empty() && (batch > 2 || copied.size() != rows.size() || (batch == 2 && drafts > plan_.pair_drafts()) ||
+                            !std::ranges::equal(copied, extents.first(copied.size()),
+                                                [](auto row, int extent) { return row.size() == static_cast<std::size_t>(extent); }))) {
+        throw std::logic_error("Mistral 5 copies draft one row or two");
     }
+    // Drafts the host has made, for more rows than one: they come with the anchors, and beside them for the acceptance.
+    const bool packed = paths || (!copied.empty() && batch > 1);
     int width = drafts + 1, columns = batch * width;
     const auto stream = device_.stream;
     const int vocab = model_.head.n;
@@ -387,7 +391,7 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
     std::array<TokenId, kMaxPaths * kMaxDrafts> proposed{};
     // A memset would wait in the copy queue behind expert uploads.
     const std::array<int, kMaxLanes> clear{};
-    if (paths) {
+    if (packed) {
         CUDA_CHECK(cudaMemsetAsync(faults.data, 0, faults.bytes(), stream));
     } else {
         grouped[3] = {faults.data, clear.data(), faults.bytes()};
@@ -400,25 +404,27 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
         auto previous = plan_.previous.bind(backing_).slice(1, 0, batch);
         ops::gather_listed_columns(plan_.carry.bind(backing_), std::span(slots).first(batch), previous, stream);
     }
-    if (paths) {
-        // A path shorter than the round repeats its last token. Those
+    if (packed) {
+        // Drafts that end before the round repeat their last token. Those
         // columns are never read.
         for (int b = 0; b < batch; ++b) {
             inputs[b * width] = params[2 * batch + b];
+            const std::span<const TokenId> own = paths ? std::span<const TokenId>(paths->drafts[b]) : copied[b];
             for (int j = 0; j < drafts; ++j) {
-                const auto& path = paths->drafts[b];
-                proposed[b * drafts + j] = inputs[b * width + j + 1] = path[std::min<std::size_t>(j, path.size() - 1)];
+                proposed[b * drafts + j] = inputs[b * width + j + 1] =
+                    own.empty() ? inputs[b * width] : own[std::min<std::size_t>(j, own.size() - 1)];
             }
         }
         grouped[2] = {ids.data, inputs.data(), columns * sizeof(int)};
         grouped[3] = {plan_.draft_ids.bind(backing_).data, proposed.data(), batch * drafts * sizeof(int)};
     } else if (batch == 1) {
+        const auto own = copied.empty() ? std::span<const TokenId>{} : copied[0];
         inputs[0] = params[2];
-        std::copy(copied.begin(), copied.end(), inputs.begin() + 1);
-        grouped[2] = {ids.data, inputs.data(), (1 + copied.size()) * sizeof(int)};
+        std::ranges::copy(own, inputs.begin() + 1);
+        grouped[2] = {ids.data, inputs.data(), (1 + own.size()) * sizeof(int)};
     }
     std::span<const PinnedUpload> beside = grouped;
-    if (paths) {
+    if (packed) {
         upload_pinned_group(grouped, stream);
         beside = {};
     }

@@ -490,6 +490,12 @@ runtime::speculative::NgramMatch Program::find_copy(SequenceHandle s, std::uint3
     return proposers_[s.lane]->propose(l.tokens, static_cast<std::uint32_t>(limit), plan_.copy_match);
 }
 
+int Program::draft_room(const Lane& l) const noexcept {
+    const auto held = (l.pages.size() + l.permit.pages()) * kPagedKVPageSize;
+    const auto end = std::min(held, static_cast<std::size_t>(plan_.context));
+    return static_cast<int>(end) - static_cast<int>(l.processed) - 1;
+}
+
 PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<const runtime::RoundBudget> budgets,
                              runtime::ExecutionTiming*, runtime::TokenMaskProvider* masks) {
     const auto start = Clock::now();
@@ -511,6 +517,11 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         }
     }
     const bool copying = plan_.copies && rows.size() == 1;
+    // Two requests: every row that has a copy verifies it, in one round.
+    using runtime::speculative::CopyPolicy;
+    const bool pair = rows.size() == 2 && !plan_.pair_copies().empty();
+    std::array<runtime::speculative::NgramMatch, 2> copies;
+    std::uint32_t pair_context = 0;
     const bool timed = plan_.paths && rows.size() == 1;
     runtime::speculative::NgramMatch copy;
     DraftPaths tree;
@@ -530,7 +541,38 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
             if (n) {
                 if (n <= kMaxDrafts) { tree = copy_tree(rows[0], copy, n, budgets[0].generated_tokens_remaining, masks); }
                 if (tree.count) { return verify_tree(); }
-                return speculate(rows, {&n, 1}, n, masks, std::span(copy.tokens).first(n));
+                const std::span<const TokenId> own = std::span(copy.tokens).first(n);
+                return speculate(rows, {&n, 1}, n, masks, {&own, 1});
+            }
+        }
+        if (pair) {
+            std::array<CopyPolicy::Row, 2> found{};
+            int room = kMaxDrafts, longest = 0;
+            // A row whose draw is not a drafted round's (a decision's choice, a masked step) keeps both on the ordinary route.
+            for (std::size_t i = 0; i < 2; ++i) {
+                if (!draft_extent(lane(rows[i]), budgets[i].generated_tokens_remaining, i, masks)) { room = 0; }
+            }
+            for (std::size_t i = 0; i < 2; ++i) {
+                const auto& l = lane(rows[i]);
+                copies[i]    = find_copy(rows[i], budgets[i].generated_tokens_remaining);
+                found[i]     = {&l.pair_copies, copies[i].matched, static_cast<int>(copies[i].tokens.size())};
+                room         = std::min(room, draft_room(l));
+                longest      = std::max(longest, found[i].available);
+                pair_context = std::max(pair_context, l.processed);
+            }
+            // The deepest round both rows have room for.
+            auto depths = plan_.pair_copies();
+            while (!depths.empty() && depths.back() > room) { depths = depths.first(depths.size() - 1); }
+            int n = pair_policy_.choose(found, depths, pair_context);
+            if (long_copies && longest) { n = depths.empty() ? 0 : depths.back(); }
+            if (n) {
+                std::array<std::span<const TokenId>, 2> kept;
+                std::array<int, 2> extents{};
+                for (std::size_t i = 0; i < 2; ++i) {
+                    extents[i] = std::min(n, found[i].available);
+                    kept[i]    = std::span<const TokenId>(copies[i].tokens).first(static_cast<std::size_t>(extents[i]));
+                }
+                return speculate(rows, extents, n, masks, kept);
             }
         }
         // A row verifies up to its own depth. The physical width is the
@@ -549,10 +591,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         // Those columns still write KV. They stay inside the context and
         // the pages the row holds, whose last one is rarely full.
         for (std::size_t i = 0; drafts && i < rows.size(); ++i) {
-            const auto& l = lane(rows[i]);
-            const auto held = (l.pages.size() + l.permit.pages()) * kPagedKVPageSize;
-            const auto end = std::min(held, static_cast<std::size_t>(plan_.context));
-            drafts = std::clamp(static_cast<int>(end) - static_cast<int>(l.processed) - 1, 0, drafts);
+            drafts = std::clamp(draft_room(lane(rows[i])), 0, drafts);
         }
         drafts = std::min(drafts, plan_.batch_drafts(static_cast<int>(rows.size())));
         // A row short of room verifies all it can, in one graph.
@@ -592,6 +631,22 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         depth_policy_.observe(lane(rows[0]).depth, std::span(odds_).first(proposed_), verified,
                               verified ? batch.licensed_[0] - 1 : 0, batch.timing_.elapsed_ns() * 1e-6, proposal_ms_,
                               proposal_end(0, plan_.drafts));
+    }
+    if (pair && batch.failures_[0] == runtime::PendingRowFailure::None && batch.failures_[1] == runtime::PendingRowFailure::None) {
+        const auto ms = batch.timing_.elapsed_ns() * 1e-6;
+        for (std::size_t i = 0; i < 2; ++i) {
+            auto& request    = lane(rows[i]).pair_copies;
+            const int tokens = batch.licensed_[i];
+            const auto& own  = copies[i];
+            if (batch.copied_) {
+                CopyPolicy::observe_kept(request, own.matched, batch.extents_[i], tokens - 1);
+                continue;
+            }
+            const auto gave = std::span(batch.tokens_).subspan(i * batch.width_, static_cast<std::size_t>(tokens));
+            pair_policy_.observe_offer(request, own.matched, own.tokens, gave);
+            pair_policy_.observe_ordinary(request, !own.tokens.empty(), batch.extents_[i], tokens, pair_context, ms);
+        }
+        if (batch.copied_) { pair_policy_.observe_copy_time(static_cast<int>(batch.width_) - 1, pair_context, ms); }
     }
     if ((copying || timed) && batch.failures_[0] == runtime::PendingRowFailure::None) {
         auto& l = lane(rows[0]);

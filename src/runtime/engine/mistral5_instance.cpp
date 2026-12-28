@@ -537,7 +537,9 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                                       ? std::min(o.speculative.ngram_draft_tokens, static_cast<std::uint32_t>(m::kMaxDrafts)) : 0U,
                                   o.speculative.draft_tree_nodes[0] ? o.speculative.draft_tokens : 0U)),
         o.speculative.draft_tokens_auto && plan.draft
-            ? m::proposal_stages(static_cast<int>(o.speculative.draft_tokens)) : 0, o.dynamic_lora())) : 0U;
+            ? m::proposal_stages(static_cast<int>(o.speculative.draft_tokens)) : 0, o.dynamic_lora(),
+        m::pair_copy_depths(static_cast<int>(o.max_concurrency), static_cast<int>(o.speculative.ngram_draft_tokens),
+                            static_cast<int>(o.max_context)))) : 0U;
     // With --gpu-step-trace 26 graphs took 366 MiB, 14 each (two lanes, --spec auto; RTX 5090, 2026-12-26): 20 a graph then.
     const auto graph_allowance = graphs * expert_offload::graph_executable_bytes(5);
     const auto fixed_room = after > headroom ? after - headroom : 0;
