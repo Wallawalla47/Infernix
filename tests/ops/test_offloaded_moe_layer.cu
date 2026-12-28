@@ -64,6 +64,7 @@ int g_stall_calls = 0, g_down_stalls = 0;
 // The idle-service latency checks (Config::idle) bound a call's time to a few milliseconds, which holds
 // only with the GPU to themselves, so CTest runs them as an entry of their own (--idle-only, run alone)
 // and every other check beside other tests (--no-idle). Without either flag everything runs.
+// --idle-only builds the layers of one, eight and 64 columns alone (test_layer).
 enum class IdleChecks { kAll, kSkip, kOnly };
 IdleChecks g_idle_checks = IdleChecks::kAll;
 
@@ -365,6 +366,10 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
                 moe::ExpertActivation activation = moe::ExpertActivation::kA4,
                 moe::NarrowA16 narrow = moe::NarrowA16::kExact, moe::WideA16 wide = moe::WideA16::kExact,
                 bool shared_input = false, bool sparse_wide = false) {
+    // The idle checks time the CPU service's wake-up, which the layer's shape does not change: a large call hides it
+    // (the CPU wakes while the GPU works) and one past a service's columns gives it no job. Their entry builds the layers of
+    // one, eight and 64 columns (the widest call the service takes) of every route, and no other.
+    if (g_idle_checks == IdleChecks::kOnly && columns != 1 && columns != 8 && columns != 64) { return; }
     const bool a16 = activation == moe::ExpertActivation::kA16;
     if (a16) {
         std::printf("--- W4A16 experts%s%s\n", narrow == moe::NarrowA16::kA4Residual ? ", two-term narrow route" : "",

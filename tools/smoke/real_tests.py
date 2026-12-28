@@ -324,9 +324,11 @@ def run_one(build: Path, chosen: Plan, out: Path) -> dict:
     junit = out / "junit" / f"{name}.xml"
     junit.parent.mkdir(parents=True, exist_ok=True)
     junit.unlink(missing_ok=True)
+    started = time.monotonic()
     done = subprocess.run(ctest_command() + ["--test-dir", str(build), "-C", "Release", "-R", f"^{re.escape(name)}$",
                                              "-V", "--output-junit", str(junit)],
                           env=environment, capture_output=True)
+    wall = time.monotonic() - started
     text = done.stdout.decode("utf-8", "replace") + done.stderr.decode("utf-8", "replace")
     (out / "logs").mkdir(parents=True, exist_ok=True)
     (out / "logs" / f"{name}.log").write_text(text, encoding="utf-8")
@@ -338,15 +340,18 @@ def run_one(build: Path, chosen: Plan, out: Path) -> dict:
     except (OSError, ElementTree.ParseError):
         case = None
     if case is None:
-        return {"outcome": "failed", "output": output, "note": f"ctest reported no result (exit {done.returncode})"}
+        return {"outcome": "failed", "output": output, "note": f"ctest reported no result (exit {done.returncode})",
+                "seconds": wall}
+    seconds = float(case.get("time") or wall)
     status = case.get("status")
     skip = case.find("skipped")
     reason = "" if skip is None else skip.get("message", "")
     if status == "run" and case.find("failure") is None:
-        return {"outcome": "passed", "output": output, "note": ""}
+        return {"outcome": "passed", "output": output, "note": "", "seconds": seconds}
     if status == "disabled" or (status == "notrun" and reason.startswith("SKIP_")):
-        return {"outcome": "not run", "output": output, "note": "disabled" if status == "disabled" else ""}
-    return {"outcome": "failed", "output": output, "note": reason or f"ctest status {status}"}
+        return {"outcome": "not run", "output": output, "note": "disabled" if status == "disabled" else "",
+                "seconds": seconds}
+    return {"outcome": "failed", "output": output, "note": reason or f"ctest status {status}", "seconds": seconds}
 
 
 def explain(chosen: Plan, result: dict) -> str:
@@ -379,6 +384,7 @@ def explain(chosen: Plan, result: dict) -> str:
 def run(build: Path, plans: list[Plan], out: Path) -> int:
     out.mkdir(parents=True, exist_ok=True)
     groups: dict[str, list[str]] = {"passed": [], "failed": [], "not run": [], "passed with a skipped arm": []}
+    timed: list[tuple[float, str]] = []
     for number, chosen in enumerate(plans, 1):
         name = chosen.test["name"]
         print(f"[{number}/{len(plans)}] {name}", flush=True)
@@ -389,13 +395,19 @@ def run(build: Path, plans: list[Plan], out: Path) -> int:
         detail = result["note"] if outcome in ("passed", "failed") else explain(chosen, result)
         groups[outcome].append(f"{name}: {detail}" if detail else name)
         print(f"  {outcome}" + (f": {detail}" if detail else ""), flush=True)
+        seconds = result.get("seconds")  # none for a test that was not started
+        if seconds is not None:
+            timed.append((seconds, name))
         with (out / "results.jsonl").open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"test": name, "outcome": outcome, "detail": detail,
+            handle.write(json.dumps({"test": name, "outcome": outcome, "detail": detail, "seconds": seconds,
                                      "variables": chosen.given}) + "\n")
     print("\n" + ", ".join(f"{len(names)} {outcome}" for outcome, names in groups.items()))
     for outcome in ("failed", "not run", "passed with a skipped arm"):
         if groups[outcome]:
             print(f"{outcome}:\n  " + "\n  ".join(groups[outcome]))
+    if timed:
+        longest = sorted(timed, reverse=True)[:10]
+        print("longest:\n  " + "\n  ".join(f"{seconds:8.1f} s  {name}" for seconds, name in longest))
     if groups["failed"]:
         return 1
     return 3 if groups["not run"] or groups["passed with a skipped arm"] or not plans else 0

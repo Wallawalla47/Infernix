@@ -58,7 +58,13 @@
 //                the end of the reply before it.
 //
 //   infernix_qwen4_prefix_cache_real_test [--mtp] [--plain] [--next-turn] [--ssd] [--ssd-scale] [--small-tier] [--echo]
-//   (default: all but --ssd-scale)
+//   [--window]   (default: all but --ssd-scale)
+//
+// --window runs what depends on the KV storage's exact window (the NVFP4 and K8V4 entries): the SSD tier, the two
+// drafter modes' resumes (Host and lane) and the small-chunk divergence, whose restored or resumed state has to give a
+// compared run's tokens. Of the rest: one context restores no snapshot (B shares none of A's); the burst sets its own
+// KV; persistence (X12) saves the images' bytes to a file and loads them, code that does not see the window; the
+// others (capture growth, echo, small tier, restore fault, write-through, next turn) compare no restored state's tokens.
 
 #include "real_test_env.h"
 #include "real_family.h"
@@ -1386,7 +1392,7 @@ INFERNIX_REAL_TEST(prefix_cache) {
     }
     const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
     bool plain = true, mtp = true, next_turn = true, ssd = true, ssd_scale = false, small_tier = true;
-    bool growth = true, echo = true;
+    bool growth = true, echo = true, window = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--capture-growth" || arg == "--echo") {
@@ -1395,6 +1401,7 @@ INFERNIX_REAL_TEST(prefix_cache) {
             continue;
         }
         growth = echo = false;
+        if (arg == "--window") { window = true; next_turn = false; small_tier = false; }
         if (arg == "--mtp") { plain = false; next_turn = false; ssd = false; small_tier = false; }
         if (arg == "--plain") { mtp = false; next_turn = false; ssd = false; small_tier = false; }
         if (arg == "--next-turn") { plain = false; mtp = false; ssd = false; small_tier = false; }
@@ -1421,11 +1428,11 @@ INFERNIX_REAL_TEST(prefix_cache) {
         if (plain) { failures += run_mode(artifact, ngram, false); }
         if (mtp) { failures += run_mode(artifact, ngram, true); }
         if (mtp) { failures += run_small_chunk_divergence(artifact, ngram); }
-        if (mtp) { failures += run_one_context(artifact, ngram); }
-        if (mtp) { failures += run_identical_burst(artifact, ngram); }
-        if (plain) { failures += run_persistence(artifact, ngram); }
-        if (plain) { failures += run_restore_fault(artifact, ngram); }
-        if (plain) { failures += run_write_through(artifact, ngram); }
+        if (mtp && !window) { failures += run_one_context(artifact, ngram); }
+        if (mtp && !window) { failures += run_identical_burst(artifact, ngram); }
+        if (plain && !window) { failures += run_persistence(artifact, ngram); }
+        if (plain && !window) { failures += run_restore_fault(artifact, ngram); }
+        if (plain && !window) { failures += run_write_through(artifact, ngram); }
         if (next_turn) {
             failures += run_next_turn(artifact, ngram, false);
             failures += run_next_turn(artifact, ngram, true);

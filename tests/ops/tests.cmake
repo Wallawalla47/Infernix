@@ -848,7 +848,8 @@ infernix_add_family_op_test(infernix_offloaded_moe_wide_test FAMILY offloaded_mo
 set_tests_properties(infernix_offloaded_moe_wide_test PROPERTIES TIMEOUT 900)
 # The layer test's idle-service checks, which bound a call's latency to 10 ms beyond the GPU's own:
 # beside other GPU tests the same call's time ranged 40-75 ms and the check failed five times
-# (2026-10-22), so they run alone; the rest of the layer test runs beside other tests.
+# (2026-10-22), so they run alone; the rest of the layer test runs beside other tests. This entry builds the
+# layers of one, eight and 64 columns only.
 add_test(NAME infernix_offloaded_moe_layer_idle_test COMMAND ${infernix_offloaded_moe_layer_test_COMMAND} --idle-only)
 set_property(TEST infernix_offloaded_moe_layer_idle_test APPEND PROPERTY LABELS gpu)
 set_tests_properties(infernix_offloaded_moe_layer_idle_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)

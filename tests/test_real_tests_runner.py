@@ -38,7 +38,8 @@ for line in spec.get("output", []):
 inner = {"run": "", "fail": '<failure message="Failed"/>',
          "notrun": '<skipped message="SKIP_RETURN_CODE=77"/>'}[spec["status"]]
 Path(args[args.index("--output-junit") + 1]).write_text(
-    '<testsuite><testcase name="%s" status="%s">%s</testcase></testsuite>' % (name, spec["status"], inner))
+    '<testsuite><testcase name="%s" status="%s" time="%s">%s</testcase></testsuite>'
+    % (name, spec["status"], spec.get("seconds", 1), inner))
 sys.exit(8 if spec["status"] == "fail" else 0)
 """
 
@@ -153,6 +154,21 @@ def test_an_executable_that_is_not_built_is_not_run(rig, capsys: pytest.CaptureF
     assert rig.run(scenario) == 3
     assert "not built" in capsys.readouterr().out
     assert not rig.ran("infernix_qwen3_5_c_real_test")
+
+
+def test_seconds_are_recorded_and_the_ten_longest_printed(rig, capsys: pytest.CaptureFixture) -> None:
+    # Twelve tests of 1.5 to 12.5 s, listed out of order; a failed one is timed too, one not built is not.
+    scenario = {f"infernix_qwen3_5_t{n:02d}_real_test": {**PASS, "seconds": n + 0.5} for n in (*range(2, 13), 1)}
+    scenario["infernix_qwen3_5_t07_real_test"]["status"] = "fail"
+    scenario["infernix_qwen3_5_u_real_test"] = {**PASS, "built": False, "target": "infernix_unbuilt"}
+    assert rig.run(scenario) == 1
+    out = capsys.readouterr().out
+    listed = re.findall(r"(?m)^ +([0-9.]+) s  (\S+)$", out.split("longest:")[1])
+    assert listed == [(f"{n}.5", f"infernix_qwen3_5_t{n:02d}_real_test") for n in range(12, 2, -1)]
+    lines = (rig.root / "out" / "results.jsonl").read_text(encoding="utf-8").splitlines()
+    seconds = {row["test"]: row["seconds"] for row in map(json.loads, lines)}
+    assert seconds["infernix_qwen3_5_t01_real_test"] == 1.5 and seconds["infernix_qwen3_5_t07_real_test"] == 7.5
+    assert seconds["infernix_qwen3_5_u_real_test"] is None
 
 
 def test_no_test_chosen_is_not_success(rig) -> None:

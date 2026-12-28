@@ -256,7 +256,8 @@ their sources and the Python version, so a tree computes it once per oracle chan
 `infernix_offloaded_moe_layer_test --no-idle` runs every layer check except the idle-service latency
 bounds, which `--idle-only` runs: CTest runs the former beside other tests and the latter alone
 (`infernix_offloaded_moe_layer_idle*_test`), since a bound of a few milliseconds holds only with the
-GPU to itself.
+GPU to itself. `--idle-only` builds the one- and eight-column layers alone: the bound is on the CPU
+service's wake-up, not on a layer's shape.
 
 `infernix_gdn_replay_fold_test --wide-only` likewise splits into one CTest entry per width and layer
 profile (`infernix_gdn_replay_fold_wide_w<width>_l<layers>_test`, from `--width 33|48|64 --layers
@@ -922,7 +923,14 @@ start where the second parted from the first, with an uncached run's tokens (Nan
 a reply to resume at its end and to go on as the reply would have, on the default route, and where replies are kept on the
 reproducible route too (Muse Glimmer) to equal an uncached run, also after a pause inside a reply; `next_turn` requires the idle prefill to
 compute the history as the next request renders it, after a text and after a tool call; `slow_grammar` requires a lone prompt to run
-beside its grammar's compile but for its last unit, while other requests are served. A family is a record in
+beside its grammar's compile but for its last unit, while other requests are served; `images` requires two pictures side by
+side to give their solo tokens, a second turn that resumes past a picture to equal an uncached run, also two of them at once, and the family's drafter,
+`--vision-offload on` and both to give the plain resident tokens (it is skipped without the family's vision artifact:
+`INFERNIX_INKLING2_VISION_ARTIFACT` for Inkling 2, the suite's own elsewhere); `ssd` requires a continuation whose entries a small
+Host tier gave up to be read back from the SSD tier with an uncached run's tokens, before and after a restart on the prefix cache
+file; `drafting` requires greedy drafted replies to equal plain ones with no top-k, a presence penalty, a one-token constraint, a
+grammar of one literal and output budgets that end inside a round, and seeded sampled ones to run. The drafter is each record's
+(`INFERNIX_QWEN4_DFLASH2` and `INFERNIX_TEST_MUSE_DFLASH2_ARTIFACT` name companions). A family is a record in
 `tests/models/conformance/family_record.h`; a scenario it does not support is named there with the reason.
 `infernix_frontend_contract_test` (CPU) holds the four chat frontends to the same rules: stops, raw output, cancellation at every point of a
 reply, thinking budgets and loop guards whatever the rounds, histories with a call or a result missing, tool declarations, calls and
@@ -1101,6 +1109,9 @@ skipped an arm.
 ```bash
 py -3.11 tools/smoke/real_tests.py --build build --artifacts LOCAL.json --out out/real
 ```
+
+Each line of `results.jsonl` holds the test's seconds (ctest's JUnit time; null when it was not started), and the run
+ends with the ten longest tests.
 
 `--list` prints each test and its unset variables. `--family` and `--only` narrow the choice. `--label` picks
 another CTest label, such as `artifact_pass`. The exit status is 1 on a

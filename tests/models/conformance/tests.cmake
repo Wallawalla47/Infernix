@@ -2,12 +2,12 @@
 # Engine, one entry a family. Each skips without its family's artifact variable (family_record.h).
 infernix_add_test(infernix_conformance_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_conformance_real.cpp"
-  LIBRARIES infernix_engine infernix_model_runtime
+  LIBRARIES infernix_engine infernix_model_runtime infernix_media_decode
   ARGS qwen3_5)
-set_tests_properties(infernix_conformance_real_test PROPERTIES TIMEOUT 1800)
+set_tests_properties(infernix_conformance_real_test PROPERTIES TIMEOUT 3000)
 foreach(family IN ITEMS qwen4 inkling2 mistral5 muse_glimmer)
   add_test(NAME infernix_conformance_${family}_real_test COMMAND infernix_conformance_real_test ${family})
-  set_tests_properties(infernix_conformance_${family}_real_test PROPERTIES LABELS "gpu;real" TIMEOUT 1800)
+  set_tests_properties(infernix_conformance_${family}_real_test PROPERTIES LABELS "gpu;real" TIMEOUT 3000)
 endforeach()
 
 # The four chat frontends held to the same rules of the public API (CPU only). Qwen's needs no model's files; the others

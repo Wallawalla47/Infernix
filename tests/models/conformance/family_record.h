@@ -7,6 +7,7 @@
 #include "infernix/engine.h"
 #include "memory_exhausted_recovery.h"
 #include "models/engine_host.h"
+#include "models/qwen4/dflash2_drafter.h"
 #include "real_test_env.h"
 
 #include <cstddef>
@@ -54,6 +55,15 @@ struct FamilyRecord {
     memory_exhausted::Coverage memory_coverage = {}; // what the memory scenario's sweep must reach
     std::span<const Absence> absent            = {};
     std::span<const Absence> absent_offloaded  = {}; // on an artifact whose routed experts are offloaded, as well
+    const char* vision_variable = nullptr; // names an artifact with the vision component; nullptr: the family takes no images
+    bool penalties_plain = false; // a request with a presence or frequency penalty decodes without drafts
+    // The drafter of the scenarios that draft. With draft_tokens_auto the count is the calibrated one, at most draft_tokens
+    // where that is not 0.
+    SpeculativeBackend drafter = SpeculativeBackend::None;
+    std::uint32_t draft_tokens = 0;
+    bool draft_tokens_auto     = false;
+    // Names a companion DFlash2 drafter ("bundled": the artifact's own); unset, the settings above run.
+    const char* drafter_variable = nullptr;
 };
 
 inline constexpr Absence kQwen35Absent[] = {{"memory", "infernix_qwen3_5_memory_exhausted_real_test runs its steps"},
@@ -72,7 +82,13 @@ inline constexpr Absence kNanoAbsent[]    = {{"packed_rows", "it reads the lane'
 inline constexpr Absence kMuseAbsent[]    = {{"packed_rows", "it reads the lane's flag at every release, with no seam for a planted one"}};
 
 inline constexpr FamilyRecord kFamilies[] = {
-    {.name = "qwen3_5", .artifact_variable = "INFERNIX_TEST_ARTIFACT", .pause_is_fast_path = true, .absent = kQwen35Absent},
+    {.name               = "qwen3_5",
+     .artifact_variable  = "INFERNIX_TEST_ARTIFACT",
+     .pause_is_fast_path = true,
+     .absent             = kQwen35Absent,
+     .vision_variable    = "INFERNIX_TEST_ARTIFACT",
+     .drafter            = SpeculativeBackend::DFlash2,
+     .draft_tokens       = 7},
     {.name              = "qwen4",
      .artifact_variable = "INFERNIX_QWEN4_ARTIFACT",
      .ngram_variable    = "INFERNIX_QWEN4_NGRAM",
@@ -80,24 +96,40 @@ inline constexpr FamilyRecord kFamilies[] = {
      .free_resume       = true,
      .pause_is_fast_path = true,
      .absent            = kQwen4Absent,
-     .absent_offloaded  = kQwen4OffloadedAbsent},
+     .absent_offloaded  = kQwen4OffloadedAbsent,
+     .vision_variable   = "INFERNIX_QWEN4_ARTIFACT",
+     .drafter           = SpeculativeBackend::Mtp,
+     .draft_tokens      = 4,
+     .drafter_variable  = "INFERNIX_QWEN4_DFLASH2"},
     {.name              = "inkling2",
      .artifact_variable = "INFERNIX_INKLING2_ARTIFACT",
      .kv                = KvCacheStorage::BFloat16,
      .neighbour_kept    = true,
      .cancel_aborts     = true,
-     .absent            = kInklingAbsent},
+     .absent            = kInklingAbsent,
+     .vision_variable   = "INFERNIX_INKLING2_VISION_ARTIFACT",
+     .penalties_plain   = true,
+     .drafter           = SpeculativeBackend::DSpark,
+     .draft_tokens      = 7,
+     .draft_tokens_auto = true},
     {.name              = "mistral5",
      .artifact_variable = "INFERNIX_TEST_MISTRAL5_FULL",
      .kv                = KvCacheStorage::BFloat16,
      .always_reasons    = true,
      .host_counts       = HostCounts::Rebuilds,
-     .absent            = kNanoAbsent},
+     .absent            = kNanoAbsent,
+     .vision_variable   = "INFERNIX_TEST_MISTRAL5_FULL",
+     .drafter           = SpeculativeBackend::Mtp,
+     .draft_tokens      = 3},
     {.name              = "muse_glimmer",
      .artifact_variable = "INFERNIX_TEST_MUSE_TARGET_ARTIFACT",
      .replies_exact     = true,
      .host_counts       = HostCounts::EveryDraw,
-     .absent            = kMuseAbsent},
+     .absent            = kMuseAbsent,
+     .vision_variable   = "INFERNIX_TEST_MUSE_TARGET_ARTIFACT",
+     .drafter           = SpeculativeBackend::DFlash2,
+     .draft_tokens_auto = true,
+     .drafter_variable  = "INFERNIX_TEST_MUSE_DFLASH2_ARTIFACT"},
 };
 
 inline constexpr std::uint32_t kContext = 8192;
@@ -126,6 +158,28 @@ inline EngineOptions start_options(const FamilyRecord& family, const char* artif
     };
     return options;
 }
+
+// The same with the family's drafter.
+inline EngineOptions drafted_options(const FamilyRecord& family, const char* artifact, std::uint32_t lanes) {
+    EngineOptions options                 = start_options(family, artifact, lanes);
+    options.speculative.backend           = family.drafter;
+    options.speculative.draft_tokens      = family.draft_tokens;
+    options.speculative.draft_tokens_auto = family.draft_tokens_auto;
+    if (family.drafter_variable != nullptr) {
+        // Muse's variable may name the target itself, whose own drafter an empty draft model selects.
+        if (const char* named = test_env(family.drafter_variable); named != nullptr && std::string_view(named) != artifact) {
+            options.speculative.draft_model = dflash2_draft_model(named);
+            if (family.drafter != SpeculativeBackend::DFlash2) {
+                options.speculative.backend      = SpeculativeBackend::DFlash2;
+                options.speculative.draft_tokens = 7;
+            }
+        }
+    }
+    return options;
+}
+
+// A scenario's result where its artifact is not named: reported as skipped, not passed.
+inline constexpr int kSkipped = -1;
 
 inline int check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "  ok  " : "  FAIL", what.c_str());

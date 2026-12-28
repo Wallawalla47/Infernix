@@ -329,9 +329,11 @@ infernix_add_real_case(infernix_qwen4_prefix_cache_real_test
   FAMILY qwen4
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_cache_real.cpp"
   LIBRARIES infernix_engine)
-# The same on NVFP4 and K8V4 KV, whose exact windows the lane images carry (the grouped case above runs INT8).
+# NVFP4 and K8V4 KV, whose exact windows the lane images carry: the scenarios that depend on them (--window in the
+# test's header). The grouped case above runs every scenario, on INT8.
 foreach(kv nvfp4 k8v4)
-  infernix_add_real_case(infernix_qwen4_prefix_cache_${kv}_real_test FAMILY qwen4 MEMBER prefix_cache SOLO)
+  infernix_add_real_case(infernix_qwen4_prefix_cache_${kv}_real_test FAMILY qwen4 MEMBER prefix_cache SOLO
+    ARGS --window)
   set_tests_properties(infernix_qwen4_prefix_cache_${kv}_real_test PROPERTIES ENVIRONMENT "INFERNIX_QWEN4_KV=${kv}")
 endforeach()
 
