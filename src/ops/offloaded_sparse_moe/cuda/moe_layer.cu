@@ -1814,6 +1814,7 @@ __device__ __forceinline__ void cpu_wait_body(const MoeDispatch& dispatch, const
         std::uint64_t since = global_ns();
         const std::uint64_t entered = since;
         const std::uint64_t limit = beat != nullptr ? source.heartbeat_timeout_ns : 2000000000ULL;
+        std::uint64_t poll        = entered + kErrorPollNs;
         while (answer == kAwaited) {
             const std::uint32_t word = *done, pulse = beat != nullptr ? *beat : 0; // one trip for both
             if (word == sequence) {
@@ -1834,6 +1835,14 @@ __device__ __forceinline__ void cpu_wait_body(const MoeDispatch& dispatch, const
                 report_error(source, offloaded_moe::kErrorHostStalled);
                 answer = kSilent;
                 break;
+            }
+            // The call has failed elsewhere: its answer is no longer of use, and the host may never give it.
+            if (now >= poll) {
+                poll = now + kErrorPollNs;
+                if (error_set(source)) {
+                    answer = kSilent;
+                    break;
+                }
             }
             __nanosleep(200);
         }

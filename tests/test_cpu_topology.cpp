@@ -9,6 +9,13 @@
 #include "core/cpu_topology.h"
 #include "runtime/expert_offload/placement.h"
 
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#endif
+
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -341,6 +348,21 @@ int main() {
     check(before != 0, "the thread's previous mask is reported");
     check(infernix::set_current_thread_cpus(before) == one, "the pinned mask is reported when restoring");
     check(infernix::set_current_thread_cpus(0) == 0, "an empty mask changes nothing");
+
+    // The round thread runs before ordinary work, and no other thread changes with it.
+    bool raised = false;
+#ifdef _WIN32
+    int priority = 0;
+    std::thread([&] {
+        raised   = infernix::raise_current_thread();
+        priority = ::GetThreadPriority(::GetCurrentThread());
+    }).join();
+    check(priority == THREAD_PRIORITY_ABOVE_NORMAL, "a raised thread is above normal");
+    check(::GetThreadPriority(::GetCurrentThread()) == THREAD_PRIORITY_NORMAL, "raising a thread left the others alone");
+#else
+    std::thread([&] { raised = infernix::raise_current_thread(); }).join();
+#endif
+    check(raised, "a thread may be raised");
 
     // A hybrid CPU's fastest and slowest cores (the round thread's and the host workers' placements): whole cores of
     // the topology as far as this process may run on them, apart, and both empty on a CPU of one class.

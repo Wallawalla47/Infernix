@@ -36,6 +36,7 @@
 #include "runtime/speculative/copy_offer.h"
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/ngram_tree.h"
+#include "runtime/speculative/round_times.h"
 #include "runtime/expert_offload/prefix_pressure.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_holds.h"
@@ -1651,6 +1652,10 @@ private:
     static void rate(double& value, double sample, std::uint64_t samples) noexcept {
         const double weight = std::max(kCostWeight, 1.0 / static_cast<double>(samples));
         value               = samples <= 1 ? sample : (1.0 - weight) * value + weight * sample;
+    }
+    // The same of a round's time, of which a stall counts for little (round_times.h). `expected`: an estimate for the first.
+    static void rate_ms(double& value, double ms, std::uint64_t samples, double expected = 0.0) noexcept {
+        rate(value, runtime::speculative::round_time(ms, samples <= 1 ? expected : value, samples <= 1), samples);
     }
 
     // A row that rides a round of several drafting rows with no drafts of its own: penalised (its counts take every

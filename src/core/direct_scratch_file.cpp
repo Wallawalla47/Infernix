@@ -96,6 +96,9 @@ struct DirectScratchFile::Impl {
     std::vector<Completion> done;
     std::uint32_t reads_in_flight  = 0;
     std::uint32_t writes_in_flight = 0;
+    // The reads issued since the oldest waiting write could have gone, and how many of them may pass it.
+    std::uint32_t passed = 0;
+    static constexpr std::uint32_t kReadsAhead = 32;
     std::size_t live               = 0; // batches submitted and not finished
     bool stopping                  = false;
     std::mutex waker_mutex; // `waker` and its calls
@@ -331,20 +334,24 @@ struct DirectScratchFile::Impl {
 
     // ---- scheduling -----------------------------------------------------------------------------
     // The next I/O this thread may issue (mutex held): a read below its depth, else a write below its
-    // depth while no read waits.
+    // depth while no read waits. A write that kReadsAhead reads have passed goes first, so steady reads slow the writes
+    // down and never stop them: what a write holds (a Host tier's slot) is free only when it has landed.
     bool take(Pending& out, Op& op) {
-        if (!reads.empty() && reads_in_flight < options.read_depth) {
+        const bool write_due = !writes.empty() && writes_in_flight < options.write_depth;
+        if (!reads.empty() && reads_in_flight < options.read_depth && !(write_due && passed >= kReadsAhead)) {
             out = reads.front();
             reads.pop_front();
             op = Op::Read;
             ++reads_in_flight;
+            passed = writes.empty() ? 0 : passed + 1;
             return true;
         }
-        if (reads.empty() && !writes.empty() && writes_in_flight < options.write_depth) {
+        if (write_due && (reads.empty() || passed >= kReadsAhead)) {
             out = writes.front();
             writes.pop_front();
             op = Op::Write;
             ++writes_in_flight;
+            passed = 0;
             return true;
         }
         return false;

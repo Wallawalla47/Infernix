@@ -111,6 +111,8 @@ struct MediaMemoryAccount {
     bool try_reserve(std::size_t bytes);
     void release(std::size_t bytes) noexcept;
     [[nodiscard]] std::size_t current() const;
+    // Whether try_reserve would have room now; `mutex` held.
+    [[nodiscard]] bool fits(std::size_t bytes) const noexcept { return bytes <= limit && live <= limit - bytes; }
 
     mutable std::mutex mutex;
     std::condition_variable changed;
@@ -190,7 +192,8 @@ public:
             }
             if (evicted) { continue; }
             std::unique_lock lock(state_->account->mutex);
-            state_->account->changed.wait_for(lock, std::chrono::milliseconds(10));
+            // A release between the attempt above and this lock has passed its notification: what is free says so.
+            state_->account->changed.wait_for(lock, std::chrono::milliseconds(10), [&] { return state_->account->fits(bytes); });
         }
         Payload* payload = nullptr;
         try {

@@ -29,6 +29,7 @@
 namespace infernix::models::mistral5 {
 
 inline constexpr int kMaxPrefillChunk = 16384;
+inline constexpr int kCpuJobs         = 16; // experts of one decode call the CPU serves at most
 
 [[nodiscard]] bool cpu_assist_requested(const EngineOptions& options);
 [[nodiscard]] std::uint64_t cpu_channel_bytes();

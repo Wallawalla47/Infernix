@@ -1001,6 +1001,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         // demotion copies its frame (its layer's pitch) into a slot of that size.
         HostExpertTier::Options tier;
         tier.ring = tier_ring_slots(options_, plan_.staging_slots);
+        tier.busiest_call = tier_cpu_jobs(options_) + static_cast<std::uint32_t>(plan_.staging_slots);
         const std::uint32_t lists = tier.ring + tier.prefetch + tier.demotion;
         const std::uint64_t keys  = static_cast<std::uint64_t>(store->layers()) * store->experts();
         // Pinned slots up to every key besides the lists; unpinned records for the keys they leave.
@@ -1282,6 +1283,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
                 // The banks' geometry (Flash-Next's, or Qwen4-35B-A3B's with its experts offloaded): the
                 // default, Flash-Next's, made the 35B's smaller records read as an incomplete layer.
                 .shape       = parameters_.layers.front().moe.bank->shape(),
+                .experts     = static_cast<int>(c_.moe.experts),
                 .records     = tier_.get(), // tier mode: SSD-only jobs read through the tier
                 .tier_csf_pitch = tier_ && tier_->csf() ? tier_->csf_pitch() : 0,
                 // Reported when it happens; check_device_error then stops the Engine with it.

@@ -55,7 +55,8 @@
 namespace infernix::models::qwen4::execution {
 
 std::uint64_t row_gate_timeout_ns() noexcept {
-    static const std::uint64_t limit = gpu_under_wddm() ? 500ULL * 1000 * 1000 : kPinnedGateTimeoutNs;
+    // Half of what Windows allows a kernel: the gate's own ends before the driver is reset.
+    static const std::uint64_t limit = gpu_under_wddm() ? wddm_reset_ns() / 2 : kPinnedGateTimeoutNs;
     return limit;
 }
 

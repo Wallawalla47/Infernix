@@ -158,6 +158,7 @@ public:
                 // starts measured (i9-13900K, RTX 5090, 2026-12-11).
                 const std::uint64_t placed = instance_.program->engine_thread_cpus();
                 expert_offload::place_engine_thread(placed != 0 ? placed : fast_core_cpus());
+                (void)raise_current_thread(); // a round's gates and results wait for this thread
                 startup.set_value();
             } catch (...) {
                 startup.set_exception(std::current_exception());

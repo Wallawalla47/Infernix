@@ -70,4 +70,20 @@ struct alignas(64) MissRequest {
     std::int32_t column[kMaxCpuJobs][kMaxCpuColumns]; // x column of each of the job's columns, with kAdaptedColumn
 };
 
+// Whether a request names only what the host has: one of its layers, at most `max_jobs` jobs, experts below `experts` (0: not
+// known) and x columns below `x_columns`. The service forms host addresses from these numbers, and they come from device memory,
+// which a kernel's fault can damage. Column counts are the service's own check, job by job.
+[[nodiscard]] inline bool request_valid(const MissRequest& r, int layers, int max_jobs, int experts, int x_columns) noexcept {
+    if (r.layer < 0 || r.layer >= layers || r.jobs < 0 || r.jobs > max_jobs) { return false; }
+    for (int j = 0; j < r.jobs; ++j) {
+        if (r.expert[j] < 0 || (experts > 0 && r.expert[j] >= experts)) { return false; }
+        const int columns = r.ncols[j] < 0 ? 0 : r.ncols[j] > kMaxCpuColumns ? kMaxCpuColumns : r.ncols[j];
+        for (int c = 0; c < columns; ++c) {
+            const std::int32_t at = r.column[j][c];
+            if (at < 0 || (at & ~kAdaptedColumn) >= x_columns) { return false; }
+        }
+    }
+    return true;
+}
+
 } // namespace infernix::ops::offloaded_moe

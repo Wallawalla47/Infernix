@@ -129,6 +129,10 @@ HostExpertTier::Options HostExpertTier::normalized(Options options) {
     if (!options.allocate) { options.allocate = pinned_allocate; }
     if (!options.release) { options.release = pinned_release; }
     if (options.slots_per_chunk == 0) { throw std::invalid_argument("SSD tier: slots per chunk must be positive"); }
+    if (options.busiest_call != 0 && options.busiest_call >= options.ring) {
+        throw std::invalid_argument("SSD tier: a ring of " + std::to_string(options.ring) + " slots cannot serve a call that holds " +
+                                    std::to_string(options.busiest_call));
+    }
     if (options.min_slots == 0) { options.min_slots = options.ring + options.prefetch + options.demotion + 1; }
     if (options.copy_threads == 0) {
         options.copy_threads = cpu_share(3, 2, 8);

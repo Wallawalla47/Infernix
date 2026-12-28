@@ -183,6 +183,25 @@ int main() {
         file.wait_idle();
         check(file.outstanding() == 0, "nothing outstanding once every batch was returned");
 
+        // A write behind a queue of reads that never runs empty: it waits for some of them, not for all.
+        constexpr std::size_t kReads = 600;
+        for (std::size_t i = 0; i < kReads; ++i) {
+            const std::uint64_t slab = 1 + i % (kSlabs - 1);
+            file.submit(DirectScratchFile::Batch{
+                .tag = 1000 + i,
+                .op  = DirectScratchFile::Op::Read,
+                .ios = {{.offset = slab * kSlab, .bytes = kSlab, .memory = scratch.p + slab * kSlab}}});
+            if (i == 8) {
+                file.submit(DirectScratchFile::Batch{
+                    .tag = 5, .op = DirectScratchFile::Op::Write, .ios = {{.offset = 0, .bytes = kSlab, .memory = memory.p}}});
+            }
+        }
+        const auto steady   = collect(file, kReads + 1);
+        const auto write_at = std::find_if(steady.begin(), steady.end(), [](const auto& c) { return c.tag == 5; });
+        check(steady.size() == kReads + 1 && write_at != steady.end() && write_at->ok, "the write among the reads completes");
+        check(write_at != steady.end() && static_cast<std::size_t>(write_at - steady.begin()) < kReads / 2,
+              "the write waited for every read");
+
         // Argument checks.
         const auto refused = [&](DirectScratchFile::Io io) {
             try {

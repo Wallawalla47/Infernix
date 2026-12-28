@@ -46,6 +46,11 @@ struct PhysicalCore {
 // The lowest logical CPU of a non-empty mask.
 [[nodiscard]] int first_cpu(std::uint64_t cpus) noexcept;
 
+// Lets the calling thread run before other programs' ordinary work: the GPU waits for it inside a round, at most as long as Windows
+// lets a kernel run (wddm_reset_ns). With every core busy (a build beside the server) an ordinary thread stood for half a second.
+// Best effort; does nothing on Linux, where it needs a right the process seldom has. False when it was refused.
+bool raise_current_thread() noexcept;
+
 // Restricts the calling thread to the logical CPUs of `cpus` (0: no change) and returns its previous
 // mask (0 when unknown or when the change failed).
 std::uint64_t set_current_thread_cpus(std::uint64_t cpus) noexcept;

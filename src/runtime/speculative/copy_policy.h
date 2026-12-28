@@ -13,6 +13,7 @@
 #include <span>
 
 #include "runtime/speculative/copy_offer.h"
+#include "runtime/speculative/round_times.h"
 
 namespace infernix::runtime::speculative {
 
@@ -93,7 +94,7 @@ public:
         average(request.tokens, tokens, ++request.rounds);
         if (copyable) { average(request.copyable_tokens, tokens, ++request.copyable_rounds); }
         Costs& cost = costs_[context_bucket(context)];
-        average(cost.ordinary_ms, ms, ++cost.ordinary_n);
+        average(cost.ordinary_ms, round_time(ms, cost.ordinary_ms, false), ++cost.ordinary_n);
         average(cost.ordinary_drafts, drafts, cost.ordinary_n);
     }
 
@@ -144,7 +145,9 @@ public:
         }
         Costs& cost  = costs_[context_bucket(context)];
         const auto c = static_cast<std::size_t>(std::clamp(columns, 0, kMaxTreeColumns));
-        average(cost.tree_ms[index(kind)][c], ms, ++cost.tree_n[index(kind)][c]);
+        const bool first      = cost.tree_n[index(kind)][c] == 0;
+        const double expected = first ? cost.ordinary_ms * (1 + kDraftCost * columns) : cost.tree_ms[index(kind)][c];
+        average(cost.tree_ms[index(kind)][c], round_time(ms, expected, first), ++cost.tree_n[index(kind)][c]);
     }
 
 private:

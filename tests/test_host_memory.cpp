@@ -99,7 +99,17 @@ void test_usage_counts_pins() {
                 " -> " + std::to_string(after.nonlocal_usage >> 20) + " MiB)");
 }
 
+// How long Windows lets a kernel run: the key's seconds, 2 without one, and a wait inside a kernel must end before that.
+void test_wddm_reset() {
+    constexpr std::uint64_t second = 1000000000;
+    static_assert(infernix::wddm_reset_ns(std::nullopt) == 2 * second && infernix::wddm_reset_ns(0U) == 2 * second);
+    static_assert(infernix::wddm_reset_ns(1U) == second && infernix::wddm_reset_ns(10U) == 10 * second);
+    static_assert(infernix::wddm_reset_ns(3600U) == 60 * second);
+    require(infernix::wddm_reset_ns() >= second && infernix::wddm_reset_ns() <= 60 * second, "this PC's reset time is out of range");
+}
+
 int main() {
+    test_wddm_reset();
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::cout << "no CUDA device: skipped\n";

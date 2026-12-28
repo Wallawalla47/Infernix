@@ -193,6 +193,20 @@ bool kernel_release_is_wsl(std::string_view release) noexcept {
     return contains("microsoft") || contains("wsl");
 }
 
+std::uint64_t wddm_reset_ns() noexcept {
+#ifdef _WIN32
+    static const std::uint64_t limit = [] {
+        DWORD value = 0, bytes = sizeof(value);
+        const bool set = ::RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", L"TdrDelay", RRF_RT_REG_DWORD,
+                                        nullptr, &value, &bytes) == ERROR_SUCCESS;
+        return wddm_reset_ns(set ? std::optional<std::uint32_t>(value) : std::nullopt);
+    }();
+    return limit;
+#else
+    return wddm_reset_ns(std::nullopt); // WSL cannot read the Windows key
+#endif
+}
+
 bool gpu_under_wddm() noexcept {
 #ifdef _WIN32
     return true;
@@ -459,7 +473,7 @@ std::string lock_resident(std::byte* at, std::size_t bytes) {
     }
     return "mlock of " + std::to_string(bytes >> 20) + " MiB failed: " + std::strerror(error) + ", RLIMIT_MEMLOCK " +
            limit_text + "; raise the memlock limit (LimitMEMLOCK=infinity in a systemd unit, `ulimit -l unlimited` in "
-                        "the launching shell, or a memlock line in /etc/security/limits.conf)";
+                        "the launching shell, a memlock line in /etc/security/limits.conf, or `docker run --ulimit memlock=-1`)";
 }
 
 } // namespace

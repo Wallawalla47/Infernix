@@ -89,6 +89,8 @@ public:
         // registered one than Flash-Next's for NVFP4 A16 banks, fp8_shape for block-FP8 banks, kMistral5Shape for
         // MXFP4 banks).
         ExpertShape shape = kFlashNextShape;
+        // The experts of a layer; a request for another is refused (request_valid). 0: not said.
+        int experts = 0;
         // Tiered requests (design §19.3.7): a job without a record pointer is read through `records`
         // (demanded before the other jobs run, computed after them); without a provider, or when a
         // read fails, the request is answered with an errno in the status word. The service keeps its

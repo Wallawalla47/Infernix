@@ -55,6 +55,13 @@ struct HostMemorySnapshot {
 // Whether Windows' WDDM schedules this process's GPU work, and resets the card when some of it does not yield within two
 // seconds (its default): on Windows, and under WSL2, where the card is the Windows host's.
 [[nodiscard]] bool gpu_under_wddm() noexcept;
+// How long Windows lets one kernel hold the GPU before it resets the driver (TdrDelay of its GraphicsDrivers key, 2 s without one).
+[[nodiscard]] std::uint64_t wddm_reset_ns() noexcept;
+// The same from the key's value; nullopt: it has none. A value of 0 or past a minute counts as the default or as a minute.
+[[nodiscard]] constexpr std::uint64_t wddm_reset_ns(std::optional<std::uint32_t> tdr_delay_seconds) noexcept {
+    const std::uint32_t seconds = tdr_delay_seconds.value_or(0) == 0 ? 2U : *tdr_delay_seconds;
+    return std::uint64_t{1000000000} * (seconds > 60U ? 60U : seconds);
+}
 
 // Keeps at least `bytes` of this process resident (Windows: a hard minimum working set), so a small
 // RAM reserve trims other programs before Infernix's own pageable memory. Empty on success and where

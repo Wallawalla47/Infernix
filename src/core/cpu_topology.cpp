@@ -166,6 +166,14 @@ std::vector<PhysicalCore> restrict_cores(std::vector<PhysicalCore> cores, std::u
 
 int first_cpu(std::uint64_t cpus) noexcept { return cpus == 0 ? -1 : std::countr_zero(cpus); }
 
+bool raise_current_thread() noexcept {
+#if defined(_WIN32)
+    return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0;
+#else
+    return true;
+#endif
+}
+
 std::uint64_t set_current_thread_cpus(std::uint64_t cpus) noexcept {
     if (cpus == 0) { return 0; }
 #if defined(_WIN32)

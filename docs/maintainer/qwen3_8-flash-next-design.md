@@ -1089,7 +1089,7 @@ Each exchange has the same structure:
   writes `agent_error`, skips the computation (outputs are undefined), and the engine worker turns
   that round into an Engine-wide failure ([engine architecture §7.4](engine-architecture.md)). Host
   agents have a 2 s watchdog on `round_done` progress. Exception (n-gram S2, §12.3): the gate
-  before `ple_embed` (`upload_pinned_when`) waits up to 500 ms on Windows and WSL2 or 120 s elsewhere,
+  before `ple_embed` (`upload_pinned_when`) waits up to 1 s on Windows and WSL2 (§12.3) or 120 s elsewhere,
   then reports through the device error word and skips its copy (a trap until 2026-10-31).
 
 ### 8.3 Per-layer kernel sequence and time budget
@@ -1480,7 +1480,7 @@ allocation:
 | `kv` | KV pages. The paged KV store is backed by frames, and a KV page size that divides 2,764,800 B is chosen per KV format: 4 KiB multiples whose count divides 675 = 3³ × 5². |
 | `loan` | A frame inside a KV or prefill reservation that currently holds a clean expert (§9.2) |
 | `prefill` | Prefill staging and workspace (§13) |
-| `vision` | Lent to a vision request: its output handoff (5,120 B per image token, held until its last prefill chunk is enqueued) and, only when the encode window does not fit `work_` in one step, the window's weight staging and activations (placement L, §19.3.2). Offloaded tower weights stay in pinned host RAM. |
+| `vision` | Lent to a vision request: its output handoff (5,120 B per image token, held until its last prefill chunk is enqueued) and, only when the encode window does not fit `work_` in one step, the window's weight staging and activations (placement L, §19.3.2). Images that do not fit one pass together are encoded in the fewest passes that do, one behind the other in the same window, each reading the tower's weights again (`divide_vision_window`); a request is refused only when its output or one image alone is too large. Offloaded tower weights stay in pinned host RAM. |
 
 The frame count is a startup decision (§15.1). In the primary configuration (`int8` KV, 262K
 context) the pool has 8,153 frames with recipe A and 9,675 with recipe B, of which the KV
@@ -2246,20 +2246,23 @@ and a trap names no site (#48's `cudaErrorIllegalInstruction`). The GGUF token e
 (`kErrorTokenId`, zeros for that column) and the CPU expert wait without a heartbeat (2 s, then
 `kErrorHostSilent`) changed the same way; no device trap remains.
 
-**Windows row waits (2026-12-24, #125; WSL2 since 2026-12-27).** `row_gate_timeout_ns` gives the GPU 500 ms from the start
-of polling at PLE, leaving headroom under WDDM's default two-second timeout. This applies to both
+**Windows row waits (2026-12-24, #125; WSL2 since 2026-12-27).** `row_gate_timeout_ns` gives the GPU half of Windows' own
+limit on a kernel from the start of polling at PLE: 1 s with the default of two seconds, else half of the registry's `TdrDelay`
+(`wddm_reset_ns`; WSL2 takes the default). It was 500 ms until 28 December 2026, when a build on every core of the test PC kept the
+round thread from publishing for longer than that and failed the round. The round thread and a prompt call's reader thread run above
+normal priority on Windows since then (`raise_current_thread`). The bound applies to both
 direct BF16 and encoded rows in gated prefill, plain decode and verification. Under WSL2 the Windows
 host's scheduler owns the card, so the same bound holds there. A Linux of its own keeps 120 s. The separate commit gate has no disk read and keeps its own bound. A slow host read can now
 cost the requests in the round there. The GPU records the recoverable fault and drains while
 the host finishes the read. This neither cancels I/O nor guarantees that WDDM can preempt the graph.
 The reset in #125 followed a stall of unknown origin. The Windows `expert_fault` Engine test delays
-one plain decode publication by 900 ms and checks the timeout, prefix eviction and next cold result.
+one plain decode publication past the bound and checks the timeout, prefix eviction and next cold result; a delay of 700 ms completes.
 
 A gated prompt call can need the whole bound for its ordinary reads: about ten blocks a token, 163,840
-for 16,384 tokens, which a drive below 328K reads/s does not read in 500 ms. So `rows_fit_gate` gates
-a prompt call only where those reads take at most half of the bound at the start's probed rate (an
-eighth with an SSD tier, whose expert reads may share the drive); another call reads its rows before
-the launch, with the same bits. At the bound of 500 ms a 16,384-token call is gated from 655K reads/s
+for 16,384 tokens, which a drive below 164K reads/s does not read in 1 s. So `rows_fit_gate` gates
+a prompt call only where those reads take at most 250 ms on Windows and WSL2, or 60 s elsewhere, at the start's probed rate (a
+quarter of that with an SSD tier, whose expert reads may share the drive); another call reads its rows before
+the launch, with the same bits. On Windows a 16,384-token call is gated from 655K reads/s
 and a 4,096-token call from 164K; at 120 s, from 2.7K and 0.7K. The same Engine test holds back a gated
 prompt call, then repeats it as on a drive of 20,000 reads/s.
 
@@ -7977,6 +7980,8 @@ measured results are under "Status" at the end of this section.
   `VirtualLock`s the rest, computes unpinned experts on the CPU and stages prompt copies through a
   pinned ring; the SGLang Windows fork copies experts from pageable memory; vLLM and upstream SGLang
   pin everything and fail; llama.cpp and KTransformers never pin expert weights.
+- **Read-ahead** (`HostExpertTier::Options::ahead`): a wide fetch request also reads the next layer's first experts that neither
+  RAM nor VRAM holds. Until 2026-12-28 those in VRAM were read too, for nothing (RX-1231); the table the device reads tells them.
 - **Residency** (§4.3): exclusive with shadows (a VRAM resident keeps its RAM copy only as a shadow;
   shadows are the first RAM victims). Slots carry pins (`H2D`, `Queue`, `D2H`, `Use`, `Prefetch`)
   and load serials, so a slot is never rewritten while read and never publishes stale bytes; the
@@ -14345,7 +14350,7 @@ When the implementation lands:
 | Prefix cache: drafter state wrong after a resume; copy-engine FIFO (restores ahead of inputs: H2D FIFO measured, §19.2; bulk D2H ahead of per-round readbacks: unverified, prefix M0) | Lower acceptance, invisible at C = 1 greedy; stalled rounds | Bitwise drafter oracle D1, `mtp_cells`, counters; restores after the call's inputs; M0 decides `download_pinned` (§19.3.1) |
 | Vision: M-RoPE plumbing in every attention call, invisible below 2,051 tokens; lending across three streams; new BF16 routes also change Qwen3.5 and Quasar vision | Silent output change; corrupt frames; slower images | Bitwise text logits against HEAD, index-key taps, a mandatory > 2K case; load serial, lease waits, C = 2 stress; routes measured first, Qwen3.5 requalified (§19.3.2) |
 | Q8: T > 8 costs rest on one measured MMA point; K1b's redundant partial reads; Phase 1b moves tg512 baselines | Smaller gains | M1 sweep with per-shape thresholds; last-arriver fallback; identical-id workloads (§19.3.3) |
-| N-gram gate under WDDM | A TDR resets the display and other sessions | Limit the GPU wait to 500 ms on Windows and WSL2 and fail the round through the error word (§12.3) |
+| N-gram gate under WDDM | A TDR resets the display and other sessions | Limit the GPU wait to half of Windows' reset time (1 s by default) and fail the round through the error word (§12.3) |
 | Gains near noise (n-gram) and a ±30 % C > 1 model (verification ~20 % optimistic) | Inconclusive steps | Measure-first gates (S0; S3 at ≥ 0.15 ms; concurrency S2 table); ABBA; S6 + S7 only if they beat the gate everywhere |
 | Tracks edit the same code | Conflicts, silent regressions | §19.3.0's rules and merge order: `ProgramImpl` declared in `program_impl.h` first (`54deaa2bc`); concurrency owns `cpu_plan`, `cpu_wait` and `stage_kernel` (S3-S5 before Q8 Phase 2 and prefix P7; one `cpu_wait` grid for copying and L2 warming); Q8 Phase 0 before S6, whose −1 skip covers the small dispatch and `moe_combine`; n-gram S1 owns `read_rows` (vision V6 adds no copy); vision's io-placement assertion and the text bit-identity gate after every merge; the prefix tier reserves Vision's pageable media budget (vision rev 2 pins only the tower) |
 | Concurrency S7: greedy output at C > 1 differs from C = 1 at near-ties once B·W > 8 | Concurrency-dependent output | Asked at the decision point after S5 (+20-30 % at C = 2, model); otherwise the gate stays (§19.3.5) |

@@ -742,12 +742,14 @@ public:
     // The SSD tier's ring: a call's CPU jobs hold their ring slots until the call's answer, and a pass's
     // fetched records until the pass has copied them, so it holds both with a pass to spare.
     static std::uint32_t tier_ring_slots(const ProgramOptions& o, std::int32_t staging_slots) {
-        const std::uint32_t cpu_cap =
-            o.cpu_expert_workers > 0 && o.cpu_expert_jobs > 0
-                ? std::min<std::uint32_t>(std::max(o.cpu_expert_jobs, o.cpu_assist_jobs),
-                                          static_cast<std::uint32_t>(ops::offloaded_moe::kMaxCpuJobs))
-                : 0U;
-        return std::max<std::uint32_t>(128, cpu_cap + 2U * static_cast<std::uint32_t>(staging_slots));
+        return std::max<std::uint32_t>(128, tier_cpu_jobs(o) + 2U * static_cast<std::uint32_t>(staging_slots));
+    }
+    // The experts of one call the CPU serves at most.
+    static std::uint32_t tier_cpu_jobs(const ProgramOptions& o) {
+        return o.cpu_expert_workers > 0 && o.cpu_expert_jobs > 0
+                   ? std::min<std::uint32_t>(std::max(o.cpu_expert_jobs, o.cpu_assist_jobs),
+                                             static_cast<std::uint32_t>(ops::offloaded_moe::kMaxCpuJobs))
+                   : 0U;
     }
 
     // The chunks of the KV backing that pages [0, pages) of every plane and the block tables need.
@@ -1702,7 +1704,7 @@ private:
     void probe_ngram_volume() noexcept;
 
     // Whether a prompt call of `width` tokens may read its n-gram rows behind the gate (run_rows_behind): on new
-    // text, at the probed rate, its reads take at most half of what the GPU waits (row_gate_timeout_ns), or an eighth
+    // text, at the probed rate, its reads take well under what the GPU waits (row_gate_timeout_ns), and under a quarter of that
     // where the SSD tier's expert reads may share the drive. A call past the wait fails every running request, and
     // a drive that is merely slow would do that on each long prompt; such a call reads its rows before the launch
     // (the same bits). A table in RAM always fits.

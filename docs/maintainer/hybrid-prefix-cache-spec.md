@@ -584,7 +584,8 @@ Storage and transfers:
   keeps those writes sequential and gap-free).
 - `core::DirectScratchFile` runs the transfers on its own threads: up to 8 reads in flight, then up
   to 2 writes, and no write is issued while a read waits, so a restore never queues behind
-  write-back. Consecutive SSD slabs over consecutive Host addresses go as one I/O of up to 8 MiB
+  write-back. After 32 reads have passed a waiting write it goes first: steady reads slow the write-back and cannot stop it, which
+  would keep its Host slots. Consecutive SSD slabs over consecutive Host addresses go as one I/O of up to 8 MiB
   (QD 8 of such I/Os reaches a PCIe 4.0 or 5.0 drive's sequential rate). A failed I/O is retried
   twice.
 - `runtime::prefix_cache::SsdTier` drives it for the index; completions are applied on the Engine

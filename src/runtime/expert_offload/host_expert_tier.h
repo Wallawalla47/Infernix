@@ -114,6 +114,9 @@ public:
         // The device's fetch channel this tier answers (owned by the caller; null: CPU demands only).
         // The ring must exceed the CPU jobs of one call plus the largest pass's fetched records.
         ops::offloaded_moe::FetchChannel* fetch = nullptr;
+        // Those two together. A call past the ring waits for slots that only its own end frees, so a smaller ring is refused at the
+        // start. 0: not said (a test's tier).
+        std::uint32_t busiest_call = 0;
         // The most layer calls one round makes (0: one per layer). A layer call demands each of its
         // experts once, so a round holds this many layers' worth of tickets; a layer walk's step
         // calls its layers once per chunk of the span.

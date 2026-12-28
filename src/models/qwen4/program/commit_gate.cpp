@@ -1,5 +1,6 @@
 // Gated n-gram reads: ProgramImpl's members declared in program_impl.h.
 
+#include "core/cpu_topology.h"
 #include "models/qwen4/program/ngram_gate_testing.h"
 #include "models/qwen4/program/program_impl.h"
 
@@ -111,7 +112,9 @@ bool ProgramImpl::rows_fit_gate(std::int32_t width) const noexcept {
     if (volume_.resident()) { return true; }
     const double assumed = testing::assumed_read_rate.load(std::memory_order_relaxed);
     const double rate    = assumed > 0.0 ? assumed : ngram_reads_per_second_;
-    const double limit   = static_cast<double>(execution::row_gate_timeout_ns()) * 1e-9 / (tier_ ? 8.0 : 2.0);
+    // Under WDDM a quarter of a second, or a sixteenth: at most half of the shortest wait row_gate_timeout_ns gives.
+    const double wait    = gpu_under_wddm() ? 0.5 : static_cast<double>(execution::row_gate_timeout_ns()) * 1e-9;
+    const double limit   = wait / (tier_ ? 8.0 : 2.0);
     return NgramVolume::prompt_read_seconds(static_cast<double>(width), rate) <= limit;
 }
 
@@ -125,6 +128,7 @@ void ProgramImpl::run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t w
         .expected    = reinterpret_cast<const std::uint32_t*>(static_cast<std::byte*>(io_device_.p) + io_layout_.gate)};
     std::exception_ptr failed;
     std::thread reader([&, word] {
+        (void)raise_current_thread(); // the GPU waits for these rows
         try {
             const nvtx::ScopedRange rows_range(nvtx::Name::PrefillPleRows, nvtx::Category::Prefill,
                                                static_cast<std::uint64_t>(width));

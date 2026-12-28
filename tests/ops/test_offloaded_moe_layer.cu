@@ -1204,8 +1204,82 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
             cuda_check(cudaMemset(d_frame_base + static_cast<std::size_t>(resident) * stride, 0, 3 * stride), "cudaMemset");
         }
     }
-    enum class Beat { kStill, kNone, kBeating };
-    for (const Beat beat : {Beat::kStill, Beat::kNone, Beat::kBeating}) {
+    // Requests that name what the host does not have (a damaged one): each is answered with an error, and the service goes on.
+    if (experts == 12 && g_idle_checks != IdleChecks::kOnly) {
+        moe::CpuMissService service(layers, {.workers = 2, .max_jobs = 2, .max_columns = 64, .cpus = {}, .activation = activation,
+                                             .narrow_a16 = narrow, .experts = experts});
+        const infernix::ops::MoeCpuChannel channel = service.channel(0);
+        moe::MissRequest& r                       = *channel.request;
+        std::uint32_t sequence                    = 0;
+        const auto ask = [&](std::int32_t layer, std::int32_t jobs, std::int32_t expert, std::int32_t column) {
+            r.layer = layer, r.jobs = jobs, r.tiered = 0, r.a8 = 0, r.a16 = 0, r.columns = 1;
+            for (int j = 0; j < 2; ++j) { r.expert[j] = expert, r.ncols[j] = 1, r.column[j][0] = column; }
+            sequence = moe::next_request(sequence, false);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            *reinterpret_cast<volatile std::uint32_t*>(&r.sequence) = sequence;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (*reinterpret_cast<const volatile std::uint32_t*>(channel.done) != sequence) {
+                if (std::chrono::steady_clock::now() > until) { return -1; }
+                std::this_thread::yield();
+            }
+            return static_cast<int>(*reinterpret_cast<const volatile std::uint32_t*>(channel.status));
+        };
+        check(ask(1, 1, 0, 0) == EINVAL && ask(-1, 1, 0, 0) == EINVAL, "a layer the service does not have");
+        check(ask(0, 3, 0, 0) == EINVAL && ask(0, -1, 0, 0) == EINVAL, "more jobs than the service takes");
+        check(ask(0, 1, experts, 0) == EINVAL && ask(0, 1, -1, 0) == EINVAL, "an expert the layer does not have");
+        check(ask(0, 1, 0, moe::kMaxCpuXColumns) == EINVAL && ask(0, 1, 0, -1) == EINVAL, "an x column past the request's");
+        check(ask(0, 1, 0, 0) == 0 && ask(0, 2, experts - 1, 0) == 0 && service.failure().empty(), "the service serves on");
+    }
+    // Two experts read from the SSD, the first of which lands only once the second one's outputs stand: the service computes what is here.
+    if (experts == 12 && g_idle_checks != IdleChecks::kOnly) {
+        struct Slow final : moe::RecordProvider {
+            const std::uint8_t* bank = nullptr;
+            std::uint64_t stride     = 0;
+            std::atomic<bool> first_here{false}, waited{false};
+            std::uint32_t demand(int, int expert) noexcept override { return static_cast<std::uint32_t>(expert); }
+            bool landed(std::uint32_t ticket) const noexcept override { return ticket != 0 || first_here.load(); }
+            const std::uint8_t* wait(std::uint32_t ticket, std::uint32_t& status) noexcept override {
+                status = 0;
+                if (!landed(ticket)) { waited = true; }
+                return bank + ticket * stride;
+            }
+            void done(std::uint32_t) noexcept override {}
+        } reads;
+        reads.bank   = host;
+        reads.stride = stride;
+        moe::CpuMissService service({{.records = nullptr, .record_stride = stride, .scales = scales.data()}},
+                                    {.workers = 2, .max_jobs = 2, .max_columns = 64, .cpus = {}, .activation = activation, .narrow_a16 = narrow, .records = &reads});
+        const infernix::ops::MoeCpuChannel channel = service.channel(0);
+        const std::size_t column                  = moe::kHidden;
+        for (std::size_t i = 0; i < column; ++i) { channel.x[i] = static_cast<std::uint16_t>(0x3f00U | (i * 37U % 128U) | (i % 3U == 0 ? 0x8000U : 0U)); }
+        auto* const y = const_cast<std::uint16_t*>(channel.y);
+        std::fill_n(y, 2 * moe::kMaxCpuColumns * column, std::uint16_t{0x7fc0}); // no output is a NaN
+        moe::MissRequest& r = *channel.request;
+        r.layer = 0, r.jobs = 2, r.tiered = 1, r.a8 = 0, r.a16 = 0, r.columns = 1;
+        for (int j = 0; j < 2; ++j) { r.expert[j] = j, r.ncols[j] = 1, r.column[j][0] = 0, r.record[j] = 0; }
+        const std::uint32_t sequence = moe::next_request(0, false);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        *reinterpret_cast<volatile std::uint32_t*>(&r.sequence) = sequence;
+        const auto written = [&](int job) {
+            const volatile std::uint16_t* out = y + static_cast<std::size_t>(job) * moe::kMaxCpuColumns * column;
+            for (std::size_t i = 0; i < column; ++i) {
+                if (out[i] == 0x7fc0) { return false; }
+            }
+            return true;
+        };
+        const auto until = [](const auto& there) {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!there() && std::chrono::steady_clock::now() < end) { std::this_thread::yield(); }
+            return there();
+        };
+        const bool second = until([&] { return written(1); });
+        reads.first_here  = true;
+        const bool all    = until([&] { return *reinterpret_cast<const volatile std::uint32_t*>(channel.done) == sequence; });
+        check(second && !reads.waited, "an expert whose record is here waited for a slower read");
+        check(all && written(0) && written(1) && *channel.status == 0, "both experts read from the SSD are computed");
+    }
+    enum class Beat { kStill, kNone, kBeating, kFailed };
+    for (const Beat beat : {Beat::kStill, Beat::kNone, Beat::kBeating, Beat::kFailed}) {
         if (experts != 12 || g_idle_checks == IdleChecks::kOnly) { break; }
         const bool heartbeat = beat != Beat::kNone;
         // A CPU channel whose host never answers and whose heartbeat stands still (or which has none:
@@ -1236,7 +1310,9 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
         source.cpu = {.request = request, .x = cx, .y = cy, .done = words, .status = words + 1,
                       .heartbeat = heartbeat ? words + 2 : nullptr, .sequence = sequence, .layer = 7, .max_jobs = 8,
                       .max_columns = 64};
-        *reinterpret_cast<volatile std::uint32_t*>(error_host) = 0;
+        // A call that has failed elsewhere: its error stands before the wait begins, and ends it.
+        constexpr std::uint32_t kEarlier = 3U << 16U | moe::kErrorDownStalled;
+        *reinterpret_cast<volatile std::uint32_t*>(error_host) = beat == Beat::kFailed ? kEarlier : 0U;
         source.error = error_device;
         // The beating host: a thread that advances the heartbeat word and never answers.
         std::atomic<bool> beating{beat == Beat::kBeating};
@@ -1256,11 +1332,16 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
         beater.join();
         const std::uint32_t error = *reinterpret_cast<volatile std::uint32_t*>(error_host);
         std::printf("silent CPU host (%s heartbeat): %s after %.2f s, error word %#x\n",
-                    beat == Beat::kStill ? "a still" : beat == Beat::kNone ? "no" : "a beating",
+                    beat == Beat::kStill ? "a still" : beat == Beat::kNone ? "no" : beat == Beat::kFailed ? "after an error, a still" : "a beating",
                     cudaGetErrorString(status), seconds, error);
         const std::uint32_t want = beat == Beat::kBeating ? moe::kErrorHostStalled : moe::kErrorHostSilent;
-        check(status == cudaSuccess && error == (7U << 16U | want),
-              "a silent or stalled CPU host fails the call through its error word, without a trap");
+        if (beat == Beat::kFailed) {
+            check(status == cudaSuccess && error == kEarlier, "a failed call's error is kept");
+            check(seconds < 0.5 * static_cast<double>(kSilentHeartbeatTimeoutNs) * 1e-9, "a failed call waited for its CPU answer");
+        } else {
+            check(status == cudaSuccess && error == (7U << 16U | want),
+                  "a silent or stalled CPU host fails the call through its error word, without a trap");
+        }
         cuda_check(cudaMemset(d_out, 0, 16), "a device that is still usable");
         cudaFree(sequence);
         cudaFreeHost(words);
@@ -1941,9 +2022,10 @@ void test_service_column_bound() {
     std::printf("CPU miss service: column counts outside 1..%d refused\n", moe::kMaxCpuColumns);
 }
 
-// A service thread that stops on an exception (here: a request for a layer it does not have)
-// reports it once through on_failure, with the request it was serving, and failure() keeps the
-// same text; the request is never answered.
+// A service thread that stops on an exception (here: the team refuses the job, as the bank names reference rows
+// that it was not set up for) reports it once through on_failure, with the request it was serving, and failure()
+// keeps the same text; the request is never answered. A request for what the host does not have is no such case: it
+// gets an error for an answer (request_valid).
 void test_service_failure_reported() {
     std::mt19937 rng(509);
     const fixtures::Expert expert = fixtures::random_expert(rng, false);
@@ -1952,7 +2034,7 @@ void test_service_failure_reported() {
     std::memcpy(host, expert.record.data(), moe::kRecordBytes);
     const std::vector<moe::ExpertScales> scales{expert.scales};
     std::vector<moe::CpuMissService::Layer> layers{{.records = host, .record_stride = moe::kRecordBytes,
-                                                    .scales = scales.data()}};
+                                                    .scales = scales.data(), .refs = host}};
     std::atomic<int> reports{0};
     std::mutex mutex;
     std::string reported;
@@ -1968,7 +2050,7 @@ void test_service_failure_reported() {
                                              }});
         const infernix::ops::MoeCpuChannel channel = service.channel(0);
         moe::MissRequest& request                  = *channel.request;
-        request.layer                              = 5;
+        request.layer                              = 0;
         request.jobs                               = 1;
         request.tiered                             = 0;
         request.expert[0]                          = 0;
@@ -1984,7 +2066,7 @@ void test_service_failure_reported() {
             const std::lock_guard<std::mutex> lock(mutex);
             check(!why.empty() && reported == why, "on_failure carries failure()'s text");
         }
-        check(why.find("serving layer 5 (1 experts)") != std::string::npos, "the failure names the request it was serving");
+        check(why.find("serving layer 0 (1 experts)") != std::string::npos, "the failure names the request it was serving");
         check(*reinterpret_cast<const volatile std::uint32_t*>(channel.done) == 0, "the failed request is not answered");
     }
     check(reports.load() == 1, "the failure is reported once, also through the service's destruction");

@@ -332,6 +332,7 @@ void CpuMissService::serve() {
         };
         std::vector<CpuExpertJob> jobs(static_cast<std::size_t>(jobs_));
         std::vector<CpuExpertJob> ready, read;
+        std::vector<char> taken; // of read_jobs, those computed or given up
         std::vector<std::uint32_t> tickets;
         std::vector<int> read_jobs, ready_columns;
         ready_columns.reserve(static_cast<std::size_t>(jobs_));
@@ -450,13 +451,16 @@ void CpuMissService::serve() {
             if (message && !message_landed(r, x)) { continue; } // stopped or reset
             serving_layer        = r.layer;
             serving_jobs         = r.jobs;
-            const Layer& layer   = layers_.at(static_cast<std::size_t>(r.layer));
-            const int count      = r.jobs;
+            // A request for what is not there gets an error for an answer, and no address is formed from it.
+            const bool valid   = request_valid(r, static_cast<int>(layers_.size()), jobs_, options_.experts,
+                                               message ? kMessageColumns : kMaxCpuXColumns);
+            const Layer& layer = layers_.at(valid ? static_cast<std::size_t>(r.layer) : 0U);
+            const int count    = valid ? r.jobs : 0;
             // One request's experts (payload: layer << 32 | job count).
             const nvtx::ScopedRange compute_range(
                 nvtx::Name::MoeCpuCompute, nvtx::Category::Moe,
                 (static_cast<std::uint64_t>(static_cast<std::uint32_t>(r.layer)) << 32) | static_cast<std::uint32_t>(count));
-            std::uint32_t status = 0;
+            std::uint32_t status = valid ? 0U : static_cast<std::uint32_t>(EINVAL);
             ready.clear();
             read_jobs.clear();
             tickets.clear();
@@ -527,14 +531,16 @@ void CpuMissService::serve() {
                 for (const CpuExpertJob& job : ready) { ready_columns.push_back(job.ncols); }
                 speed_.add(ready_columns, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
             }
-            if (!read_jobs.empty()) {
+            // The experts that had to be read: those whose records are here are computed while the others' are on their way.
+            taken.assign(read_jobs.size(), 0);
+            for (std::size_t left = read_jobs.size(); left != 0;) {
                 read.clear();
+                const std::size_t before = left;
                 for (std::size_t i = 0; i < read_jobs.size(); ++i) {
-                    std::uint32_t st = 0;
-                    while (!options_.records->landed(tickets[i])) {
-                        *volatile_beat = ++beat;
-                        relax();
-                    }
+                    if (taken[i] != 0 || !options_.records->landed(tickets[i])) { continue; }
+                    taken[i] = 1;
+                    --left;
+                    std::uint32_t st           = 0;
                     const std::uint8_t* record = options_.records->wait(tickets[i], st);
                     if (record == nullptr) {
                         status = st != 0 ? st : EIO;
@@ -547,9 +553,14 @@ void CpuMissService::serve() {
                     }
                     read.push_back(job);
                 }
-                team.run(std::span<const CpuExpertJob>(read.data(), read.size()), {volatile_beat, &beat});
-                for (const std::uint32_t t : tickets) { options_.records->done(t); }
+                if (left == before) {
+                    *volatile_beat = ++beat;
+                    relax();
+                } else if (!read.empty()) {
+                    team.run(std::span<const CpuExpertJob>(read.data(), read.size()), {volatile_beat, &beat});
+                }
             }
+            for (const std::uint32_t t : tickets) { options_.records->done(t); }
             *volatile_status = status;
             std::atomic_thread_fence(std::memory_order_release);
             *volatile_done = sequence;

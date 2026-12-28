@@ -152,7 +152,7 @@ an operator. Every failed phase remains an error regardless of its ordinary visi
 
 Serve owns request failure classification and severity. A prepared generation request receives one
 machine terminal: `request_done` immediately after `GenerationService::run()` returns, or
-`request_error` if it does not return an outcome. Response rendering, Responses storage, and terminal
+`request_error` if it does not return an outcome (its `completed` counts the generations of a server-side tool loop that had returned). Response rendering, Responses storage, and terminal
 transport happen after that transaction; their failures are operational `response` records and do
 not create a second request JSONL terminal.
 

@@ -32,6 +32,7 @@
 #include "real_family.h"
 #include "scope_exit.h"
 #include "runtime/expert_offload/expert_offload.h"
+#include "core/host_memory.h"
 #include "models/qwen4/program/ngram_gate_testing.h"
 #include "dflash2_drafter.h"
 #include "resident_experts.h"
@@ -130,8 +131,12 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
 #ifdef _WIN32
         using infernix::models::qwen4::testing::delay_next_ngram_publication;
         const infernix::test::ScopeExit disarm([] { delay_next_ngram_publication(std::chrono::milliseconds(0)); });
-        // A delay like the longest read observed in #125 should warn and still complete.
-        if (drafter == nullptr) { delay_next_ngram_publication(std::chrono::milliseconds(155)); }
+        // The GPU waits for half of what Windows allows a kernel. A host that a busy PC keeps waiting for less than that should
+        // warn and still complete (500 ms were the limit until 28 December 2026).
+        const auto limit = std::chrono::milliseconds(infernix::wddm_reset_ns() / 2 / 1000000);
+        const auto late  = limit + std::chrono::milliseconds(400);
+        const std::string timed_out = "GPU timed out waiting for n-gram rows after " + std::to_string(limit.count()) + " ms";
+        if (drafter == nullptr) { delay_next_ngram_publication(limit * 7 / 10); }
 #endif
         constexpr std::uint32_t kTokens = 48;
         const infernix::GenerationResult base = engine.generate(engine.prepare(story()), greedy(kTokens));
@@ -160,12 +165,12 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
             auto cold = story();
             cold.messages.front().parts.front().text = "List the first twenty prime numbers in descending order.";
             std::string error;
-            delay_next_ngram_publication(std::chrono::milliseconds(900));
+            delay_next_ngram_publication(late);
             try {
                 (void)engine.generate(engine.prepare(cold), greedy(kTokens));
             } catch (const std::exception& e) { error = e.what(); }
             delay_next_ngram_publication(std::chrono::milliseconds(0));
-            check(error.find("GPU timed out waiting for n-gram rows after 500 ms") != std::string::npos,
+            check(error.find(timed_out) != std::string::npos,
                   "late n-gram publication failed plain decode with the GPU timeout: " + error);
             const auto recovered = engine.generate(engine.prepare(story()), greedy(kTokens));
             check(recovered.reused_prompt_tokens == 0 && recovered.generated_token_ids == baseline,
@@ -191,16 +196,16 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
             const auto reference = engine.generate(engine.prepare(notes("harbour tides")), greedy(kTokens));
             // The hook reaches a gated prompt call: on this drive the call is gated, and a late read fails it.
             error.clear();
-            delay_next_gated_prompt_rows(std::chrono::milliseconds(900));
+            delay_next_gated_prompt_rows(late);
             try {
                 (void)engine.generate(engine.prepare(notes("mountain huts")), greedy(kTokens));
             } catch (const std::exception& e) { error = e.what(); }
             check(!gated_prompt_rows_delay_armed() &&
-                      error.find("GPU timed out waiting for n-gram rows after 500 ms") != std::string::npos,
+                      error.find(timed_out) != std::string::npos,
                   "late rows failed a gated prompt call with the GPU timeout: " + error);
             // The same delay on a drive of 20,000 reads a second: no gated call takes it, and the ids are the same.
             assume_ngram_read_rate(20000.0);
-            delay_next_gated_prompt_rows(std::chrono::milliseconds(900));
+            delay_next_gated_prompt_rows(late);
             const auto slow = engine.generate(engine.prepare(notes("harbour tides")), greedy(kTokens));
             check(gated_prompt_rows_delay_armed(), "on a slow drive the prompt call read its rows before the launch");
             check(slow.reused_prompt_tokens == 0 && slow.generated_token_ids == reference.generated_token_ids,

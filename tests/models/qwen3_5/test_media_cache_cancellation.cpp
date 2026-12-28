@@ -34,7 +34,16 @@ fi::MediaCacheKey key_of(int n) {
 
 } // namespace
 
+// What a payload's wait asks after every wake-up, and before it sleeps: a release that came first is not missed.
+void test_account_room() {
+    infernix::models::detail::MediaMemoryAccount account(100);
+    if (!account.try_reserve(80) || account.fits(21) || !account.fits(20) || account.fits(101)) { throw std::runtime_error("the account's room"); }
+    account.release(80);
+    if (!account.fits(100)) { throw std::runtime_error("the account's room after a release"); }
+}
+
 int main() try {
+    test_account_room();
     int failures = 0;
     fi::MediaPreprocessCache cache(64 * 8, 64 * 8, 1);
 

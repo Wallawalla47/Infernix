@@ -19,7 +19,7 @@ namespace eo = runtime::expert_offload;
 namespace moe = ops::offloaded_moe;
 using Service = moe::CpuMissService;
 using Mode = temporary_switches::OffloadSwitches::LinkShare;
-constexpr int kJobs = 16;
+constexpr int kJobs = kCpuJobs;
 constexpr int kWorkers = 16;
 // Pauses before the team parks, past the head, the sampling and the
 // drafting between two rounds' expert layers (+2.3 % decode).
@@ -206,7 +206,7 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
         .workers = static_cast<int>(placement.workers), .max_jobs = kJobs, .max_columns = kMaxVerifyColumns,
         .pcie_share = share, .wide_from = prompts ? kMaxVerifyColumns + 1 : 0, .wide_jobs = prompts ? moe::kMaxCpuJobs : 0,
         .spin_iterations = kSpins, .cpus = placement.cpus, .activation = moe::ExpertActivation::kA16,
-        .mxfp4 = true, .mxfp4_clamp = clamp, .shape = moe::kMistral5Shape, .records = tier_.get()});
+        .mxfp4 = true, .mxfp4_clamp = clamp, .shape = moe::kMistral5Shape, .experts = static_cast<int>(model_.config.moe.experts), .records = tier_.get()});
     cpu_->set_reference_rates(cpu.experts, cpu.columns);
     kept_cpu_rate_ = cpu.kept;
     if (prompts) {

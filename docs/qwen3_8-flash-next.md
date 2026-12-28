@@ -662,8 +662,8 @@ In plain decode and verification, a warning after a publication taking over 100 
 host time to publish the rows and the time spent reading the volume. Those intervals can overlap
 GPU work. The request summary reports GPU waits separately.
 
-During gated prefill, plain decode and verification the GPU stops polling for rows after 500 ms on
-Windows and WSL2, or 120 s elsewhere. The host still waits for the read to return. A GPU timeout reports
+During gated prefill, plain decode and verification the GPU stops polling for rows after 1 s on
+Windows and WSL2 (on Windows half of `TdrDelay`, if the registry sets one), or 120 s elsewhere. The host still waits for the read to return. A GPU timeout reports
 `GPU timed out waiting for n-gram rows`, fails the affected requests and clears the prefix cache.
 The Engine can serve subsequent requests. If this recurs, try `--ngram-residency ram` when the table
 fits alongside the experts. A CUDA error after a driver reset alone cannot identify a slow read.
