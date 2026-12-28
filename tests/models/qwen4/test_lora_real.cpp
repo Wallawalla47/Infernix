@@ -370,7 +370,7 @@ constexpr OracleModule kOracleModules[] = {
     {"linear_attn.out_proj", 0.36F},
     {"self_attn.q_proj", 0.36F},
     {"self_attn.k_proj", 0.36F},
-    {"self_attn.v_proj", 0.36F},
+    {"self_attn.v_proj", 1.2F}, // at 0.36 its effect is a third of the paths' own difference on the bit-exact NVFP4 artifact (0.020 against 0.068)
     {"self_attn.o_proj", 0.36F},
     {"shared_expert.gate_proj", 0.36F},
     {"shared_expert.up_proj", 0.36F},
@@ -808,8 +808,14 @@ INFERNIX_REAL_TEST(lora) {
             std::printf(failures == 0 ? "lora kinds: ok\n" : "lora kinds: %d failure(s)\n", failures);
             return failures == 0 ? 0 : 1;
         }
+        // lora modules [NAME...]: sections 3b and 3c of these modules of kOracleModules (all without a name) and nothing else.
+        const bool modules = argc > 1 && std::string(argv[1]) == "modules";
+        const auto wanted  = [&](const OracleModule& m) {
+            return !modules || argc == 2 || std::any_of(argv + 2, argv + argc, [&](const char* name) { return std::string(name) == m.name; });
+        };
         std::map<Route, Scores> base, adapted;
         for (const Route route : {Route::Default, Route::Reproducible, Route::Lossless}) {
+            if (modules) { break; }
             base[route] = score(route, {}, window);
             if (route != Route::Default) {
                 check(score(route, zero, window) == base[route],
@@ -829,6 +835,7 @@ INFERNIX_REAL_TEST(lora) {
         }
         // 3a. The strong adapter at full depth: each fast route's error against the lossless route with it, and the
         // adapter's effect on it against its effect on the lossless route.
+        if (!modules) {
         std::printf("  the strong adapter's effect on the lossless route: mean |dlogp| %.5f, top-1 agreement %.3f\n",
                     mean_gap(adapted[Route::Lossless], base[Route::Lossless]),
                     top1_agreement(adapted[Route::Lossless], base[Route::Lossless]));
@@ -844,11 +851,13 @@ INFERNIX_REAL_TEST(lora) {
             check(a.correlation >= 0.6 && a.deviation_ratio >= 0.8 && a.deviation_ratio <= 1.25,
                   std::string("3a. ") + route_name(route) + ": the adapter's effect follows the lossless route's");
         }
+        }
         // 3b. Each module alone on the last two layers (kOracleModules): each fast route's effect against the lossless
         // route's.
         std::map<Route, Scores> long_base;
         std::map<std::string, Scores> module_reproducible; // section 3c's prefill effects, by module
         for (const OracleModule& m : kOracleModules) {
+            if (!wanted(m)) { continue; }
             const std::vector<infernix::TokenId>& tokens = m.long_window ? long_window : window;
             std::map<Route, Scores>& plain               = m.long_window ? long_base : base;
             if (plain.empty()) {
@@ -879,16 +888,22 @@ INFERNIX_REAL_TEST(lora) {
             const std::vector<infernix::TokenId> start(window.begin(), window.begin() + kFirst);
             const std::vector<infernix::TokenId> forced(window.begin() + kFirst, window.begin() + kFirst + kForced);
             const std::vector<float> forced_plain = forced_logprobs({}, start, forced);
-            check_decode_effect("reproducible", forced_logprobs({.lora = strong}, start, forced), forced_plain,
-                                adapted[Route::Reproducible], base[Route::Reproducible], kFirst);
+            if (!modules) {
+                check_decode_effect("reproducible", forced_logprobs({.lora = strong}, start, forced), forced_plain,
+                                    adapted[Route::Reproducible], base[Route::Reproducible], kFirst);
+            }
             // Each module of section 3b alone (its bounds): a module whose decode term lands on the wrong rows, U
             // slots or scale moves the decode path unlike the prefill path, which the whole adapter can hide.
             for (const OracleModule& m : kOracleModules) {
-                if (m.long_window) { continue; }
+                if (m.long_window || !wanted(m)) { continue; }
                 const std::filesystem::path dir = g_dir / ("module_" + std::string(m.name));
                 check_decode_effect(std::string("reproducible, ") + m.name, forced_logprobs({.lora = dir}, start, forced),
                                     forced_plain, module_reproducible.at(m.name), base[Route::Reproducible], kFirst,
                                     m.min_correlation, m.min_ratio, m.max_ratio);
+            }
+            if (modules) {
+                std::printf(failures == 0 ? "lora modules: ok\n" : "lora modules: %d failure(s)\n", failures);
+                return failures == 0 ? 0 : 1;
             }
             if (const char* loop = ::infernix::test::test_env("INFERNIX_QWEN4_LOOP_ADAPTER"); loop != nullptr && *loop != '\0') {
                 check_decode_effect("reproducible, --loop-adapter",

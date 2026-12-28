@@ -7,6 +7,7 @@
 // whole head (the whole vocabulary, a frequency penalty).
 //   1. The default route without a drafter, one request at a time: both Engines run the same rounds, so the head alone could tell them apart.
 //   2. The reproducible route with DFlash2 drafts of seven tokens, four requests at once: its tokens do not depend on the rounds.
+// On both, a reply forced token by token and observed: its probabilities are normalized over the whole vocabulary, so they need the whole head's bits.
 // Resident experts only (Qwen4-35B-A3B): the default route's offloaded ones are placed by measured times.
 
 #include "real_family.h"
@@ -98,8 +99,14 @@ std::vector<Case> cases() {
     return out;
 }
 
-// Every case's tokens, `at_once` requests at a time, and the bytes of the head's copy.
-std::pair<std::vector<std::vector<infernix::TokenId>>, std::uint64_t> replies(const infernix::EngineOptions& options, std::size_t at_once) {
+struct Replies {
+    std::vector<std::vector<infernix::TokenId>> tokens;
+    std::vector<float> observed; // log-probabilities of the first reply's tokens, forced again
+    std::uint64_t copy = 0;      // the bytes of the head's copy
+};
+
+// Every case's tokens, `at_once` requests at a time.
+Replies replies(const infernix::EngineOptions& options, std::size_t at_once) {
     infernix::Engine engine(options, infernix::test::engine_host());
     const std::uint64_t copy = engine.load_summary().certified_head_bytes;
     std::vector<std::vector<infernix::TokenId>> out;
@@ -111,8 +118,19 @@ std::pair<std::vector<std::vector<infernix::TokenId>>, std::uint64_t> replies(co
         }
         for (auto& handle : handles) { out.push_back(handle.wait().generated_token_ids); }
     }
+    infernix::RequestOptions forced = all.front().request;
+    forced.execution.requested_output_tokens = static_cast<std::uint32_t>(out.front().size());
+    forced.stop.include_model_defaults       = false;
+    for (const infernix::TokenId token : out.front()) {
+        forced.execution.constraint.steps.push_back({token});
+        forced.execution.constraint.observe.push_back({token});
+    }
+    std::vector<float> observed;
+    for (const infernix::ConstrainedDraw& draw : engine.submit(ask(engine, all.front().text, false, false), forced).wait().constrained_draws) {
+        observed.insert(observed.end(), draw.observed_logprobs.begin(), draw.observed_logprobs.end());
+    }
     engine.stop();
-    return {std::move(out), copy};
+    return {std::move(out), std::move(observed), copy};
 }
 
 } // namespace
@@ -143,12 +161,12 @@ INFERNIX_REAL_TEST(certified_head) {
             }
             infernix::EngineOptions whole = certified;
             whole.head_screens            = false;
-            const auto [with, copy]       = replies(certified, drafts ? 4 : 1);
+            const auto [with, seen, copy] = replies(certified, drafts ? 4 : 1);
             if (copy == 0) {
                 std::printf("SKIP: this artifact's output head has no certified form\n");
                 return 77;
             }
-            const auto [without, none] = replies(whole, drafts ? 4 : 1);
+            const auto [without, exact, none] = replies(whole, drafts ? 4 : 1);
             failures += none == 0 ? 0 : 1;
             std::printf("%s: the head's copy %llu bytes, %llu without head screens\n", drafts ? "reproducible route, DFlash2, four at once" : "default route, no drafter",
                         static_cast<unsigned long long>(copy), static_cast<unsigned long long>(none));
@@ -157,6 +175,9 @@ INFERNIX_REAL_TEST(certified_head) {
                 std::printf("%s reply %zu, %zu tokens (%s)\n", same ? "  ok  " : "  FAIL", i, with[i].size(), all[i].name.c_str());
                 failures += same ? 0 : 1;
             }
+            const bool observed = !seen.empty() && seen.size() == with.front().size() && seen == exact;
+            std::printf("%s %zu observed log-probabilities of a forced reply\n", observed ? "  ok  " : "  FAIL", seen.size());
+            failures += observed ? 0 : 1;
         }
         if (failures == 0) { std::printf("PASS: the certified head gives the whole head's replies\n"); }
         return failures == 0 ? 0 : 1;
