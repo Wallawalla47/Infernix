@@ -304,9 +304,13 @@ enum class FastPath : std::uint8_t {
     // where it is closer to the exact products than three terms and faster; elsewhere a choice (2026-12-27). A cached reply holds other bits than a prompt that
     // repeats it (free-cache-resume).
     ReplyMlpBf16,
+    // Qwen4-35B-A3B with its experts in VRAM: a reply that reprints a long text verifies up to 127 copied tokens in one prompt call, where the default route
+    // takes copy rounds of at most 16 columns on decoding's kernels. Its tokens are still the model's own draws, from the logits that these tokens have in a
+    // prompt: a reply's text can part from the default route's (runtime/speculative/block_copies.h). Not registered anywhere: --fast-path block-copies.
+    BlockCopies,
 };
 
-inline constexpr std::array<FastPath, 55> kFastPaths{
+inline constexpr std::array<FastPath, 56> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -337,7 +341,7 @@ inline constexpr std::array<FastPath, 55> kFastPaths{
     FastPath::Q8DualInt8Input,     FastPath::Bf16PromptMma,
     FastPath::Mxfp4Bf16Prompt,     FastPath::AttentionA4Residual,
     FastPath::HeadA4Residual3,     FastPath::ReplyMlpA4Residual,
-    FastPath::ReplyMlpBf16};
+    FastPath::ReplyMlpBf16,        FastPath::BlockCopies};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -396,6 +400,7 @@ inline constexpr std::array<FastPath, 55> kFastPaths{
     case FastPath::HeadA4Residual3: return "head-a4-residual-3";
     case FastPath::ReplyMlpA4Residual: return "reply-mlp-a4-residual";
     case FastPath::ReplyMlpBf16: return "reply-mlp-bf16";
+    case FastPath::BlockCopies: return "block-copies";
     }
     return "unknown";
 }

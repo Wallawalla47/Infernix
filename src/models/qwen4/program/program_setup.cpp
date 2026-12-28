@@ -761,6 +761,12 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     allocate(grammar_masks_, grammar_mask_bytes(token_domain_, lanes, max_width_), allocated);
     grammar_host_ = PinnedHostBuffer(grammar_mask_bytes(token_domain_, lanes, max_width_));
     grammar_held_.assign(static_cast<std::size_t>(lanes) * static_cast<std::size_t>(max_width_), nullptr);
+    if (options_.block_copies) {
+        allocate(block_state_, plan_.block_state, allocated);
+        allocate(block_residuals_, plan_.block_residuals, allocated);
+        const auto tiles = static_cast<std::size_t>((runtime::speculative::BlockCopies::kLongest + max_width_) / max_width_ + 1);
+        block_results_   = PinnedHostBuffer(4 * tiles * (plan_.spec.commit - plan_.spec.licensed)); // spec_layout_ is filled later
+    }
     if (options_.causal_scoring) {
         allocate(score_residuals_, plan_.score_residuals, allocated);
         allocate(score_logits_, plan_.score_logits, allocated);

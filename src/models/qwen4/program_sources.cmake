@@ -25,6 +25,7 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/rounds.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/commit_gate.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/verification.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/block_round.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/mtp_program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/lanes.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/expert_state.cpp"

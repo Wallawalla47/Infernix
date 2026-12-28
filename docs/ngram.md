@@ -190,6 +190,44 @@ the KV and GDN state can flip a later greedy near-tie. Narrower multi-request ro
 still cross those thresholds. Weight and KV formats and prefill are unchanged. This
 does not promise identical floating-point results between different widths.
 
+## Lists
+
+A copy knows only what the text already holds: it ends at every counter, and it never begins where a list of the prompt is written in
+another form. Where copies are on, a reply that writes a list is therefore read as records of the same fields too: the objects of a JSON
+array, the rows of a table or of a CSV file, a series of statements. Each field goes on by a rule that its last records followed:
+
+- it stays the same, or comes round again;
+- it counts by equal steps, as a number or inside a text such as `user_017`;
+- it is the value of the next record of a list of JSON objects in the prompt, whatever the reply calls the field.
+
+The draft ends before the first field that follows none. It is verified like a copy: every token is the model's own draw, and the text is
+the one that the model writes without drafts. With Inkling 2's drafters a list's draft takes a round only where it is longer than the
+seven tokens that they draft themselves; on the Qwen3.5 family the same holds for every copy.
+
+Measured on 28 December 2026 (RTX 5090, tokens a second with and without, medians of two starts, the same texts):
+
+| Reply | Qwen3.8-27B | Muse Glimmer | Nano | Qwen4-35B-A3B | Inkling 2 |
+|---|---|---|---|---|---|
+| a JSON array of counted records | 815 -> 1,408 | 1,168 -> 1,610 | 396 -> 617 | 1,772 -> 2,160 | 484 -> 484 |
+| 60 records of JSON as a Markdown table | 747 -> 2,190 | 1,166 -> 2,927 | 514 -> 762 | 1,566 -> 2,416 | 687 -> 957 |
+| the same as CSV | 539 -> 2,011 | 1,017 -> 2,610 | 451 -> 714 | 1,365 -> 2,316 | 659 -> 902 |
+| 60 lines of a table as JSON, two of its four values follow no rule | 928 -> 948 | 1,310 -> 1,321 | 411 -> 467 | 1,743 -> 1,797 | 1,237 -> 1,235 |
+
+Ordinary replies are level.
+
+## Block copies
+
+A copy round of Qwen4-35B-A3B is at most 16 columns wide, each computed as decoding computes a token. With `--fast-path block-copies`,
+experts in VRAM and one request in the round, two whole copy rounds in a row are followed by a block: up to 127 copied tokens
+verified in one prompt call. The request's state is copied first (a buffer on the GPU). A block that is kept whole costs one call. One
+that ends early goes back to the copy and runs the kept tokens again, copy rounds follow it, and blocks that give fewer tokens a
+millisecond than copy rounds rest for 16 rounds, then twice as long each time.
+
+Every token is the model's own draw with the request's noise, from the logits that the token has in a prompt. Decoding rounds
+differently, so a reply can differ from the default route's and from `--reproducible`, which never takes blocks. The path is off by
+default. It is not for requests with penalties, a grammar, thinking turned off (`reasoning_effort: "none"`) or a thinking budget that
+is being closed, nor with MTP or `--kv-dtype bf16p`.
+
 ## N-gram trees
 
 A copy proposal follows one earlier occurrence of the text. When the text occurs several times

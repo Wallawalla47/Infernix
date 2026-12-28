@@ -736,6 +736,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::HeadA4Residual3:
     case FastPath::ReplyMlpA4Residual:
     case FastPath::ReplyMlpBf16: return false; // Muse Glimmer 1.5's
+    case FastPath::BlockCopies: return false; // the qwen4 family's
     // Qwen3.8-Flash-Next's two-row DFlash2 rounds; Qwen3.5's several-row DFlash2 rounds are
     // adaptive-speculation's.
     case FastPath::DFlash2Pairs:
@@ -745,7 +746,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // without MTP, two or more lanes. A looping loop adapter (--loop-adapter, two or more passes; 0 is the default
     // 3) is not: the group's call runs the stored layers' order, not a depth's visits with their entry and mixers.
     case FastPath::PrefillGroups:
-        return options.max_concurrency > 1 && !configuration.offloaded_experts &&
+        return options.max_concurrency > 1 &&
                options.speculative.backend != SpeculativeBackend::Mtp &&
                (options.loop_adapter_path.empty() || options.loop_passes == 1);
     // MTP rounds with resident experts and no n-gram copies (its sparse proposal rides the MTP

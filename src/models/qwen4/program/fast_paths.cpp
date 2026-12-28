@@ -988,6 +988,12 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::HeadA4Residual3:
     case FastPath::ReplyMlpA4Residual:
     case FastPath::ReplyMlpBf16: return false; // Muse Glimmer 1.5's
+    // The Program runs it where the experts are resident. MTP's cells follow decoding's columns, and a gated adapter's head
+    // terms are the decode graphs' alone.
+    case FastPath::BlockCopies:
+        return configuration.hidden == kQwen4MoeHidden && options.speculative.ngram_draft_tokens != 0 && !options.lossless &&
+               options.speculative.backend != SpeculativeBackend::Mtp && options.purpose == EnginePurpose::Generation &&
+               options.kv_cache != KvCacheStorage::Bf16Packed && !options.dynamic_lora();
     case FastPath::Q8DualInt8Input: return false; // Qwen3.6-35B-A3B only (the Qwen3.5 family's input projections)
     case FastPath::Bf16PromptMma:
     case FastPath::Mxfp4Bf16Prompt: return false; // Mistral 5 only

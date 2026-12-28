@@ -514,6 +514,7 @@ void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int3
         fb.residual_out = score_residuals(score_column_, cols);
         set_hidden_capture(fb, score_column_, cols);
     }
+    if (block_call_.columns != 0) { fb.residual_out = Tensor(block_residuals_.p, DType::BF16, {width_, cols}); } // block_round's
     // YC-01: a prefill chunk's or forced tokens' final residuals are read only at the logit column (the last) when
     // no MTP cells or residual export take them, so the last layer's MoE runs over its trailing columns alone.
     fb.trim_last_layer = verify == nullptr && !decode_round && prompt_call_trims(batch, logit_columns, chunk) &&

@@ -562,6 +562,7 @@ struct ProgramOptions {
     bool free_cache_resume = false;
     bool tool_call_holds   = false; // --cache-tool-hold-secs: a reply that ends in a tool call holds what its next turn resumes from
     bool preemption        = false;
+    bool block_copies      = false; // FastPath::BlockCopies (block_round.cpp)
     // prefill-groups (FastPath::PrefillGroups): prompts admitted together prefill their last units in one call also
     // where its routed-expert jobs take their kernels by their entry counts (Program::prefill_joins); without it only
     // where none does, and each prompt keeps its own calls' bits.

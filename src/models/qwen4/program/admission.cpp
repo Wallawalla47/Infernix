@@ -249,6 +249,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     lane.dflash_calibration = dflash_process_calibration_;
     lane.ngram_accept       = kNgramAcceptancePriors;
     lane.copy_cooldown      = {};
+    lane.block              = {};
     lane.copy_offer         = {};
     // A new request's drafter rounds start from the process's (copy_choice), its tree gain from the prior.
     lane.drafter_tokens     = process_drafter_tokens_;

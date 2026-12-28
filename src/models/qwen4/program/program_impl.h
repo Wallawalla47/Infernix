@@ -25,6 +25,7 @@
 #include "models/ablate/request_gate.h"
 #include "models/score_beginning.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "runtime/speculative/block_copies.h"
 #include "runtime/speculative/copy_cooldown.h"
 #include "runtime/speculative/copy_offer.h"
 #include "runtime/speculative/ngram_proposer.h"
@@ -481,6 +482,10 @@ struct DeviceLayout {
     // and its targets, log-probabilities and distributions, and the last prompt token's hidden states
     // (BF16 [H, layers], ScoreOptions::prompt_hidden_states) (ProgramImpl::causal_score).
     std::size_t score_residuals = 0, score_logits = 0, score_logits16 = 0, score_io = 0, score_hidden = 0;
+    // block-copies: a lane's state and a block's final residuals.
+    std::size_t block_state = 0, block_residuals = 0;
+    // Resident experts and several lanes: the area of a prompt call that is divided by layers (walk_bytes of one chunk).
+    std::size_t resident_walk = 0;
     // --dynamic-ablation: the gate probe's hidden states (BF16 [H, layers, kGateProbeColumns]) and the lanes' cut bytes.
     std::size_t gate_probe = 0, gate_lanes = 0;
     ProgramDevicePlan bytes;
@@ -710,6 +715,7 @@ public:
         // position by the proposal's match length (kNgramBuckets).
         std::array<double, kNgramBuckets> ngram_accept{};
         runtime::speculative::CopyCooldown copy_cooldown; // rests the copies after consecutive misses (RX-1465)
+        runtime::speculative::BlockCopies block;          // block-copies: when a copy goes on in one prompt call
         runtime::speculative::CopyOffer copy_offer; // the last round's copy, unless it was verified
         // The drafter's one-row rounds (copy_choice): EWMAs of their tokens and verified columns, over
         // `drafter_rounds` rounds, and over the `copyable_rounds` of them in which a copy was available (text a
@@ -907,7 +913,8 @@ public:
     // The positions one round may write past the lane's frontier: a verification's columns and the
     // MTP drafter's cells (design §19.3.13).
     std::uint32_t round_positions() const noexcept {
-        return static_cast<std::uint32_t>(std::max(max_width_, mtp_ ? mtp_k_ + 1 : 1)) + 1U;
+        const std::int32_t block = options_.block_copies ? runtime::speculative::BlockCopies::kLongest + 1 : 1;
+        return static_cast<std::uint32_t>(std::max({max_width_, mtp_ ? mtp_k_ + 1 : 1, block})) + 1U;
     }
 
     // The KV pages a binding of `base` whose prefill ends at `end` reserves: through one round past
@@ -3431,6 +3438,22 @@ private:
     [[nodiscard]] const NgramTableConfig& ngram_table() const noexcept {
         return options_.ngram_table ? *options_.ngram_table : c_.ple.table;
     }
+
+    // ---- block-copies (block_round.cpp) ----
+    // A one-row round that verifies a long copy in one prompt call, or nothing where an ordinary round runs.
+    std::optional<PendingBatch> block_round(std::span<const SequenceHandle> sequences, std::uint32_t index,
+                                            const runtime::RoundBudget& budget, Clock::time_point start);
+    CommitResult commit_block(PendingBatch&& pending, const runtime::CommitDecision& decision, Clock::time_point start);
+    // A lane's state (state_ranges) to its copy, or back.
+    void copy_block_state(std::uint32_t index, bool save);
+    DeviceBuffer block_state_, block_residuals_; // BF16 [S*H, kLongest + 1]
+    PinnedHostBuffer block_results_{1};          // each tile's licensed tokens, count and accepted drafts
+    std::vector<std::int32_t> block_history_;    // the lane's tokens and the copy behind them
+    struct Block {
+        std::int32_t columns = 0; // of the call that runs: it keeps its residuals
+        std::int32_t width   = 0; // of the round that waits for its commit (0: none)
+        std::uint64_t epoch  = 0; // the binding whose last round was a block, until it is timed
+    } block_call_;
 
     // ---- causal scoring (score.cpp) ----
     // While a scored prompt prefills, each call's final residuals land in score_residuals_ at its

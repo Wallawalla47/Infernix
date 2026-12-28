@@ -3,9 +3,11 @@
 // more than they give, contexts timed apart, and both rounds still probed while copies win.
 
 #include "runtime/speculative/batch_draft_gate.h"
+#include "runtime/speculative/block_copies.h"
 #include "runtime/speculative/copy_cooldown.h"
 #include "runtime/speculative/copy_policy.h"
 #include "runtime/speculative/copy_pressure.h"
+#include "runtime/speculative/round_times.h"
 
 #include <algorithm>
 #include <array>
@@ -145,6 +147,22 @@ void test_cooldown() {
     rest.observe(7, 1, 0);
     rest.observe(7, 1, 0);
     require(refused() == 0, "without a drafter's mean one kept draft is not enough");
+
+    // A list beside a drafter that keeps fourteen (Qwen3.8-27B, 28 December 2026): the last record matches weakly and goes on with its old
+    // values. That a predicted record was kept whole does not let it have the next round, and a miss of one does not rest the copies.
+    using infernix::runtime::speculative::NgramMatch;
+    NgramMatch copy{.tokens = std::vector<infernix::TokenId>(63, 1), .matched = 31}, record = copy;
+    record.record = true;
+    rest          = {};
+    require(!rest.admits(true, copy, 14.0F) && rest.admits(true, record, 14.0F), "beside a strong drafter a weak copy was let in, or a record was not");
+    rest.observe(record, 18, 18, 14);
+    require(!rest.admits(true, copy, 14.0F), "a record that was kept let the next weak copy in");
+    for (int miss = 0; miss < 3; ++miss) { rest.observe(record, 63, 2, 14); }
+    require(refused() == 0, "a record's misses rest the copies");
+    record.matched = CopyCooldown::kRecord - 1;
+    require(!rest.admits(true, record, 0.0F), "a record was drafted before the ones before it came as predicted");
+    rest.observe(copy, 63, 20, 14);
+    require(rest.admits(true, copy, 14.0F), "a copy that was worth its round does not let the next one in");
 
     // Beside a drafter that keeps nearly its whole block, a first copy waits for a long match; behind a good copy any match will do,
     // and a rest holds back all but the long ones.
@@ -301,6 +319,141 @@ void test_trees() {
     require(policy.tree_rate(request, Tree::Drafter, request.tokens, 4, 8, 100) > ordinary, "a drafter's tree");
 }
 
+// A round that stood for a reason of its own (another program on the card, a machine that slept) neither ends the copies nor makes
+// one of their lengths look dear for good; a cost that has really risen is learnt.
+void test_stalled_rounds() {
+    using infernix::runtime::speculative::round_time;
+    static_assert(round_time(90, 0, true) == 90 && round_time(29, 10, false) == 29);
+    static_assert(round_time(900, 10, false) == 30 && round_time(900, 10, true) == 10);
+    const auto copies = [](CopyPolicy& policy, CopyPolicy::Request& request) {
+        int taken = 0;
+        for (int i = 0; i < 80; ++i) {
+            const int k = policy.choose(request, 20, 7, 100);
+            if (k == 0) {
+                policy.observe_ordinary(request, true, 3, 3, 100, 20.0);
+            } else {
+                ++taken;
+                policy.observe_copy(request, 20, k, k, 100, 25.0);
+            }
+        }
+        return taken;
+    };
+    for (const bool first : {true, false}) { // the length's first time, or one of many
+        CopyPolicy policy;
+        CopyPolicy::Request request;
+        policy.observe_ordinary(request, true, 3, 3, 100, 20.0);
+        for (int i = 0; i < (first ? 0 : 20); ++i) { policy.observe_copy(request, 20, 7, 7, 100, 25.0); }
+        const double before = first ? 0 : policy.copy_rate(request, 20, 7, 100);
+        for (int k = first ? 1 : 7; k <= 7; ++k) { policy.observe_copy(request, 20, k, k, 100, 4000.0); }
+        require(first || policy.copy_rate(request, 20, 7, 100) > 0.7 * before, "one stalled copy round moved the mean by more than a quarter");
+        const int taken = copies(policy, request);
+        require(taken >= 60, "copies after a stalled round: " + std::to_string(taken) + " of 80");
+    }
+    {
+        CopyPolicy policy;
+        CopyPolicy::Request request;
+        for (int i = 0; i < 20; ++i) { policy.observe_ordinary(request, true, 3, 3, 100, 20.0); }
+        const double before = policy.ordinary_rate(request, 100);
+        policy.observe_ordinary(request, true, 3, 3, 100, 4000.0);
+        require(policy.ordinary_rate(request, 100) > 0.7 * before, "one stalled ordinary round");
+        for (int i = 0; i < 40; ++i) { policy.observe_ordinary(request, true, 3, 3, 100, 200.0); }
+        require(std::abs(policy.ordinary_rate(request, 100) - 3.0 / 200) < 0.1 * 3.0 / 200, "a cost that rose tenfold was not learnt");
+    }
+}
+
+// Rounds of two requests: one's copy is worth the round only where it gives more than the other loses by it, the deeper round only
+// where the copies reach it, and the rounds are timed by their depth.
+void test_two_rows() {
+    constexpr std::array<int, 3> kDepths{2, 4, 7};
+    // `rounds` rounds of two rows whose copies are kept with `kept` tokens each (-1: the row has none). An ordinary round gives
+    // `ordinary` tokens a row in 20 ms, a copy round takes 20 ms and `step` more a draft. The tokens a millisecond.
+    const auto rate = [&](std::array<int, 2> kept, int ordinary, double step, int rounds) {
+        CopyPolicy policy;
+        std::array<CopyPolicy::Request, 2> requests;
+        std::array<int, 8> chosen{};
+        double tokens = 0, ms = 0;
+        for (int r = 0; r < rounds; ++r) {
+            std::array<CopyPolicy::Row, 2> rows{};
+            for (std::size_t i = 0; i < 2; ++i) { rows[i] = {&requests[i], 20, kept[i] < 0 ? 0 : 7}; }
+            const int depth = policy.choose(rows, kDepths, 1000);
+            require(depth == 0 || std::ranges::find(kDepths, depth) != kDepths.end(), "a depth without a graph");
+            ++chosen[static_cast<std::size_t>(depth)];
+            const double took = depth == 0 ? 20 : 20 + step * depth;
+            for (std::size_t i = 0; i < 2; ++i) {
+                const int accepted = kept[i] < 0 ? 0 : std::min(depth, kept[i]);
+                tokens += depth == 0 ? ordinary : 1 + accepted;
+                if (depth == 0) {
+                    policy.observe_ordinary(requests[i], kept[i] >= 0, 0, ordinary, 1000, took);
+                } else {
+                    CopyPolicy::observe_kept(requests[i], 20, kept[i] < 0 ? 0 : depth, accepted);
+                }
+            }
+            if (depth != 0) { policy.observe_copy_time(depth, 1000, took); }
+            ms += took;
+        }
+        return std::pair{tokens / ms, chosen};
+    };
+    const auto [both, both_chosen] = rate({7, 7}, 1, 2, 800);
+    require(both_chosen[7] > 550 && both > 0.35, "two whole copies are not verified whole");
+    const auto [one, one_chosen] = rate({7, -1}, 1, 2, 800);
+    require(one_chosen[7] > 550 && one > 0.22, "one row's copy is not taken where the other gives one token anyway");
+    // Both rows draft well without copies: 4 tokens each against 8 and 1 in a longer round.
+    const auto [drafted, drafted_chosen] = rate({7, -1}, 4, 2, 800);
+    require(drafted_chosen[0] > 700 && drafted > 0.39, "a copy for one row takes the other's drafts away");
+    require(rate({2, 2}, 1, 4, 800).first > 0.15, "copies kept for two tokens cost what they give");
+    CopyPolicy policy;
+    CopyPolicy::Request request;
+    const std::array<CopyPolicy::Row, 2> none{CopyPolicy::Row{&request, 0, 0}, CopyPolicy::Row{&request, 0, 0}};
+    policy.observe_ordinary(request, false, 0, 1, 1000, 20);
+    require(policy.choose(none, kDepths, 1000) == 0, "a round without a copy copies");
+}
+
+// Blocks: none before two whole copies, whole ones grow, one that ends early makes way for copy rounds, and blocks slower than the copies
+// rest longer each time.
+void test_blocks() {
+    using infernix::runtime::speculative::BlockCopies;
+    // A text whose copies run `run` tokens and then miss one, reprinted for `total` tokens. A copy round of 16 columns takes 8 ms, a
+    // block `block_ms` and as much again when it ends early. The tokens a millisecond, and the blocks.
+    const auto reprint = [](int run, double block_ms, int total) {
+        BlockCopies policy;
+        double ms = 0;
+        int done = 0, blocks = 0, left = run;
+        while (done < total) {
+            const int drafts = policy.ready() ? policy.length(127) : 0;
+            const int offered = drafts != 0 ? drafts : 15, kept = std::min(offered, left);
+            left -= kept + 1;
+            if (left < 0) { left = run; }
+            done += kept + 1;
+            const double took = drafts == 0 ? 8.0 : kept == offered ? block_ms : 2 * block_ms;
+            ms += took;
+            if (drafts != 0) {
+                ++blocks;
+                policy.observe_block(drafts, kept);
+                policy.observe_block_time(took);
+            } else {
+                policy.observe_copy(15, kept, 15);
+                if (kept == 15) { policy.observe_copy_time(16, took); }
+            }
+        }
+        return std::pair{done / ms, blocks};
+    };
+    const auto [whole, whole_blocks] = reprint(100000, 14, 20000);
+    require(whole > 8.5 && whole_blocks > 150, "a whole reprint is not verified in blocks: " + std::to_string(whole));
+    const auto [edits, edit_blocks] = reprint(400, 14, 40000);
+    require(edits > 3.0 && edit_blocks > 100, "blocks between scattered edits give too little: " + std::to_string(edits));
+    // Blocks that cost more a token than copy rounds: nearly none after the first ones, and what they cost is small.
+    const auto [dear, dear_blocks] = reprint(100000, 80, 40000);
+    require(dear > 1.85 && dear_blocks < 20, "dear blocks go on: " + std::to_string(dear_blocks));
+    BlockCopies policy;
+    require(!policy.ready() && policy.length(40) == 0 && policy.length(127) == 63, "the first block");
+    policy.observe_copy(15, 15, 15);
+    require(!policy.ready(), "one whole copy is no reprint");
+    policy.observe_copy(15, 15, 15);
+    require(policy.ready(), "two whole copies are");
+    policy.observe_copy(7, 7, 15);
+    require(!policy.ready(), "a short copy ends the run");
+}
+
 void test_expected_tokens() {
     require(CopyPolicy::expected_tokens(1.0, 7) == 8.0 && CopyPolicy::expected_tokens(0.0, 7) == 1.0 &&
                 std::abs(CopyPolicy::expected_tokens(0.5, 2) - 1.75) < 1e-12,
@@ -321,6 +474,9 @@ int main() {
         test_accepted();
         test_expensive();
         test_trees();
+        test_stalled_rounds();
+        test_two_rows();
+        test_blocks();
         test_expected_tokens();
         std::puts("PASS copy policy");
         return 0;

@@ -338,6 +338,9 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
         positions[b] = static_cast<std::int32_t>(lane.state_tokens);
     }
     const auto row_count = static_cast<std::size_t>(batch);
+    if (options_.block_copies && batch == 1 && !budgets.empty()) {
+        if (std::optional<PendingBatch> block = block_round(sequences, lanes[0], budgets[0], start)) { return std::move(*block); }
+    }
     // Qwen4-35B-A3B's shared rounds with DFlash2 and --draft-tokens auto: every row its own drafts (packed_round.h).
     if (rows_packed_ && batch >= 2 && batch <= plan_.verify_rows) {
         const std::span<const std::uint32_t> packed_lanes(lanes.data(), row_count);
@@ -704,6 +707,7 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending, std::span<const runtime
             throw std::logic_error("Qwen4: a commit decision is invalid");
         }
     }
+    if (block_call_.width != 0) { return commit_block(std::move(pending), decisions[0], start); }
     if (round_width_ > 1) { return commit_verified(std::move(pending), decisions, start); }
     CommitResult out;
     out.row_count = rows.size();
@@ -802,6 +806,7 @@ DiscardResult ProgramImpl::discard(PendingBatch&& pending) noexcept {
     ContractAccess::consume(pending);
     pending_transaction_ = 0;
     round_width_         = 1;
+    block_call_               = {};
     deferred_.pending    = false;
     return out;
 }
@@ -977,6 +982,7 @@ void ProgramImpl::forget_rounds() noexcept {
     pause_.reset(); // an open Pause the failure kept poll_context from collecting: in_transaction() would stay true
     pending_transaction_ = 0;
     round_width_         = 1; // an abandoned verification round leaves no width behind (candidates QA-16)
+    block_call_               = {};
     deferred_.pending    = false; // the failed round's cache update (shutdown settles the last one's first)
     next_waits_          = {}; // a call that failed before its forward pass: its waits name the released lane's events
 }

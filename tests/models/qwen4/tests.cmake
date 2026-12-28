@@ -485,6 +485,12 @@ infernix_add_real_case(infernix_qwen4_ngram_tree_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_tree_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 
+# block-copies: reprints verified in prompt calls against the same replies in copy rounds.
+infernix_add_test(infernix_qwen4_block_copies_real_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_block_copies_real.cpp"
+  LIBRARIES infernix_engine)
+set_tests_properties(infernix_qwen4_block_copies_real_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;real" TIMEOUT 600)
+
 # Rounds several requests share, drafting (packed_round.h, dflash2-pairs), against each request alone under the lossless route's judgement.
 infernix_add_real_case(infernix_qwen4_shared_rounds_real_test
   FAMILY qwen4
