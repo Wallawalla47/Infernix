@@ -5,6 +5,7 @@
 //   superseded   a request that continues a snapshot and supersedes it fails: its own snapshot and block go, and the one
 //                it superseded is its lineage's resume point again.
 //   completed    the same request without a failure keeps both, the older one superseded.
+//   one_a_turn   a turn that took a snapshot at its prompt's end: the next turn, resumed at the reply's, supersedes that one.
 //   start        a reply that is its turn's only snapshot leaves the one the turn resumed from: another request with the turn's
 //                prompt starts there. A pause's snapshot passes it on to the reply's, and the idle pass keeps its own source.
 //   branch       where a prompt leaves the cached blocks well past its source is offered as a snapshot's place, but not while the Host
@@ -220,6 +221,40 @@ void start(bool pauses, bool background) {
     f.cache->index().note_hit(latest);
     check(index.snapshot(began).superseded, "the next turn supersedes it");
     f.cache->index().release_path(turn.path);
+}
+
+// A turn leaves a snapshot at its prompt's end and one at its reply's. The first stays while the turn may be asked for again, and
+// goes with the hit that continues the reply; one that marks a boundary, or a tier of few images, keeps it (candidates IC-207).
+void one_a_turn(pc::SnapshotKind kind, std::uint64_t host_bytes, bool goes) {
+    std::printf("== one a turn%s%s\n", kind == pc::SnapshotKind::Boundary ? ", a boundary" : "", goes ? "" : ", kept");
+    Fixture f(kImageBytes, host_bytes);
+    Fixture::Request turn;
+    paged::LaneUse use;
+    std::vector<DeviceKVPageLease> pages(4);
+    const std::uint32_t prompt = 2 * pc::kBlockTokens + 1;
+    std::uint64_t id = 200;
+    const auto capture = [&](pc::SnapshotKind as) {
+        f.publish_block(turn);
+        f.publish_block(turn);
+        use.path = turn.path;
+        const bool taken = paged::capture_lane(*f.cache, use,
+                                               {.id = ++id, .lane = 0, .frontier = static_cast<std::uint32_t>(turn.path.size()) * pc::kBlockTokens,
+                                                .kind = as, .ends = as == pc::SnapshotKind::Endpoint, .prompt = prompt},
+                                               f.tokens, pages, f.device.stream);
+        f.cache->drain();
+        const auto result = f.cache->capture_result(id);
+        if (!taken || !result || !result->created) { throw std::runtime_error("the capture published nothing"); }
+        return result->snapshot;
+    };
+    const pc::SnapshotRef began = capture(kind), ended = capture(pc::SnapshotKind::Endpoint);
+    pc::PrefixCacheIndex& index = f.cache->index();
+    check(!index.snapshot(began).superseded, "the turn's beginning stays after its reply");
+    index.note_hit(ended, true, false);
+    check(!index.snapshot(began).superseded, "and after a decision beside the conversation");
+    index.note_hit(ended);
+    check(index.snapshot(began).superseded == goes, goes ? "the next turn supersedes it" : "the next turn leaves it");
+    index.check_invariants();
+    index.release_path(turn.path);
 }
 
 // The idle pass takes two snapshots: its source stays behind the later one, where the next turn resumes, and that turn releases it.
@@ -602,6 +637,9 @@ int main() {
         start(true, false);
         start(false, true);
         pass_of_two();
+        one_a_turn(pc::SnapshotKind::Tap, std::uint64_t{8} << 20U, true);
+        one_a_turn(pc::SnapshotKind::Boundary, std::uint64_t{8} << 20U, false);
+        one_a_turn(pc::SnapshotKind::Tap, std::uint64_t{64} << 10U, false);
         full_tier();
         branch();
         undelivered();

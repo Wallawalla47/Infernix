@@ -183,6 +183,8 @@ public:
         // `supersedes` stays behind the new snapshot instead (PrefixCacheIndex::keep_behind): the turn it began may be asked
         // for again, until the next one resumes at the new snapshot. It gives way where the capture finds no room otherwise.
         bool keeps_source = false;
+        // An endpoint whose turn took a snapshot at its prompt's end (turn_start): that one stays behind this one likewise.
+        std::optional<runtime::prefix_cache::SnapshotRef> turn_start;
         // Set by capture(): the source gave way before the copy, so a publication that makes nothing retains it again.
         bool source_superseded = false;
     };
@@ -226,6 +228,13 @@ public:
     void forget_capture(std::uint64_t id) noexcept;
     // The capture results kept (testing::known_captures: an idle Program keeps none).
     [[nodiscard]] std::size_t known_captures() const noexcept { return published_.size(); }
+    // The published snapshot of capture `id` when it lies at the end of a prompt of `prompt` tokens: once the next turn resumes at
+    // the reply's endpoint nobody reads it, and it stayed for good beside that one (candidates IC-207). None where the Host tier
+    // holds fewer images than kImagesForOneATurn: there several conversations' starts compete for a few places, and a model of
+    // Muse Glimmer's agent replays lost more to the endpoints that fell than it won (113 against 98 s of prompt at 2 GiB, 17 images;
+    // 21 against 29 s at 4 GiB, 34 images; 27 December 2026).
+    static constexpr std::uint32_t kImagesForOneATurn = 32;
+    [[nodiscard]] std::optional<runtime::prefix_cache::SnapshotRef> turn_start(std::uint64_t id, std::uint32_t prompt) const;
 
     // ---- restores (one admission staged at a time) --------------------------------------------
     void open_restore(cudaStream_t producer);

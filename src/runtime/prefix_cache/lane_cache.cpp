@@ -194,6 +194,10 @@ bool capture_lane(PrefixCache& cache, LaneUse& use, const CaptureAt& at, std::sp
         const std::uint32_t from = cache.index().snapshot(*use.resume).frontier;
         if (from < at.frontier) { c.continuation.assign(tokens.begin() + from, tokens.begin() + at.frontier); }
     }
+    // The turn's own snapshot at its prompt's end has taken the source's place by then (`resume` is spent).
+    if (at.kind == pc::SnapshotKind::Endpoint && !at.background && !use.resume && at.prompt != 0 && at.frontier >= at.prompt && !use.captures.empty()) {
+        c.turn_start = cache.turn_start(use.captures.back(), at.prompt);
+    }
     if (!cache.capture(at.lane, std::move(c), std::span<const pc::NodeRef>(use.path).first(blocks), stream)) { return false; }
     use.captured = at.frontier;
     if (!at.background) { use.resume.reset(); } // the idle pass's latest snapshot, where the next turn resumes, keeps the source

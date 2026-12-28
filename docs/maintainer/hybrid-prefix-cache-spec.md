@@ -1679,6 +1679,14 @@ pause's snapshot, and its endpoint takes it over (`kept_source`). The link is no
 the source is an ordinary retained snapshot. On Qwen3.5 without a Host tier the source is kept only while a Device slot is free:
 its slot would else be another conversation's only snapshot.
 
+**One snapshot a turn (Mistral 5 Nano, Muse Glimmer 1.5 and Inkling 2; 2026-12-27).** A turn that took a snapshot at its
+prompt's end has two after its reply. The endpoint keeps the first behind it in the same way (`PrefixCache::Capture::turn_start`),
+so the hit that continues the reply supersedes it, as Qwen4's endpoints do with the opener tap. Until then it stayed retained
+beside the endpoint for good, though nobody whose replies come back reads it. A boundary stays, and so does every such snapshot
+where the Host tier holds fewer than 32 images (`kImagesForOneATurn`). Leaving out the snapshot at the
+prompt's end for a client known to send its replies back was tried on Muse Glimmer and dropped: it won 0.5 ms a turn, and
+the one turn in eleven whose reply did not come back token for token computed 328 tokens again, 21 ms. A request that leaves no endpoint (a decision, one token, the idle pass) keeps its own.
+
 The idle pass (§7.9) does not move the conversation on either: what it resumed from, the turn's tap, its reply's endpoint or its
 start, stays behind the pass's own snapshot until a client's request resumes there, and that hit supersedes the whole chain.
 The pass took its snapshot from the history as the next prompt will hold it, so a tap kept so is valued like a kept endpoint

@@ -511,6 +511,9 @@ void PrefixCache::poll() {
                 if (start.valid()) { index_->keep_behind(result.snapshot, start); }
             }
         }
+        if (result.created && c.capture.turn_start && index_->valid(*c.capture.turn_start)) {
+            index_->keep_behind(result.snapshot, *c.capture.turn_start);
+        }
         if (c.capture.anchor.valid()) { index_->unretain_node(c.capture.anchor); }
         if (!c.forgotten) { published_[c.capture.id] = result; }
         for (const cudaEvent_t event : {c.read, c.tail, c.done}) { recycle(event); }
@@ -619,6 +622,16 @@ std::optional<PrefixCache::CaptureResult> PrefixCache::capture_result(std::uint6
     const auto found = published_.find(id);
     if (found == published_.end()) { return std::nullopt; }
     return found->second;
+}
+
+std::optional<pc::SnapshotRef> PrefixCache::turn_start(std::uint64_t id, std::uint32_t prompt) const {
+    const auto found = published_.find(id);
+    if (found == published_.end() || !index_->valid(found->second.snapshot)) { return std::nullopt; }
+    if (index_->config().host_slabs < kImagesForOneATurn * (host_.image_slabs + 1U)) { return std::nullopt; }
+    // A boundary serves other conversations, and a snapshot of the history serves edits of it.
+    const pc::SnapshotView view = index_->snapshot(found->second.snapshot);
+    if (view.kind != pc::SnapshotKind::Tap || view.frontier + pc::kMinimumTapSeparation < prompt) { return std::nullopt; }
+    return found->second.snapshot;
 }
 
 void PrefixCache::forget_capture(std::uint64_t id) noexcept {

@@ -170,6 +170,10 @@ void ProgramImpl::capture_tap(std::uint32_t idx, std::uint32_t F, runtime::prefi
             if (from < F) { c.continuation.assign(lane.tokens.begin() + from, lane.tokens.begin() + F); }
         }
     }
+    // The turn's own snapshot at its prompt's end, which took the source's place, goes once the next turn resumes at this endpoint.
+    if (kind == pc::SnapshotKind::Endpoint && !lane.options.background && !p.resume && F >= lane.prompt_tokens && !p.captures.empty()) {
+        c.turn_start = prefix_->turn_start(p.captures.back(), lane.prompt_tokens);
+    }
     const std::uint64_t id = c.id;
     // The path's Device-only blocks go to the Host tier behind the image (the lane's next call waits only for the
     // image).
