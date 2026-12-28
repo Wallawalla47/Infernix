@@ -79,8 +79,8 @@ void HostPressure::report_trim(std::uint64_t available, std::uint64_t prefix) co
 
 void HostPressure::maintain(bool idle) {
     // One idle refill piece: the reads wait on this thread, and a request
-    // that arrives meanwhile waits behind them.
-    constexpr std::uint64_t kRefillBytes = 1ULL << 30;
+    // that arrives meanwhile waits behind them, 20 to 250 ms.
+    constexpr std::uint64_t kRefillBytes = 128ULL << 20;
     constexpr std::chrono::seconds kChunkGrowthSpacing{2};
     using Clock              = std::chrono::steady_clock;
     auto* tier               = experts_.tier;

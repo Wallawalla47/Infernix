@@ -304,11 +304,23 @@ std::filesystem::path directory_of(const std::filesystem::path& file) {
 
 std::filesystem::path kept_ssd_file(const std::filesystem::path& ssd_directory,
                                     const std::filesystem::path& prefix_cache_file) {
-    const std::string name = std::filesystem::absolute(prefix_cache_file).generic_string();
-    char hex[17]{};
-    std::snprintf(hex, sizeof(hex), "%016llx",
-                  static_cast<unsigned long long>(content_hash(reinterpret_cast<const std::byte*>(name.data()), name.size())));
-    return ssd_directory / (kKeptPrefix + std::string(hex) + ".bin");
+    const auto kept = [&](const std::string& name) {
+        char hex[17]{};
+        std::snprintf(hex, sizeof(hex), "%016llx",
+                      static_cast<unsigned long long>(content_hash(reinterpret_cast<const std::byte*>(name.data()), name.size())));
+        return ssd_directory / (kKeptPrefix + std::string(hex) + ".bin");
+    };
+    const std::string spelled = std::filesystem::absolute(prefix_cache_file).generic_string();
+#ifdef _WIN32
+    // Windows takes a path in any capitals: they all name one file. A file that is there under the path as it was written stays in use.
+    std::string folded = spelled;
+    for (char& c : folded) { c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c; }
+    const std::filesystem::path file = kept(folded), written = kept(spelled);
+    std::error_code ignored;
+    return !std::filesystem::exists(file, ignored) && std::filesystem::exists(written, ignored) ? written : file;
+#else
+    return kept(spelled);
+#endif
 }
 
 std::vector<KeptSsdFile> other_kept_ssd_files(const std::filesystem::path& ssd_directory,

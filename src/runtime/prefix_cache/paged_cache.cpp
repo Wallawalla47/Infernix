@@ -223,7 +223,9 @@ std::size_t PrefixCache::copy_image(std::uint32_t lane, std::span<const std::uin
         }
     };
     const auto live = [&](const LaneImagePart& part) {
-        return part.position_bytes == 0 ? part.bytes : std::min(part.bytes, std::size_t{frontier} * part.position_bytes);
+        if (part.position_bytes == 0) { return part.bytes; }
+        // In whole vectors, which one launch copies (copy_device_ranges).
+        return std::min(part.bytes, (std::size_t{frontier} * part.position_bytes + 15U) / 16U * 16U);
     };
     std::size_t needed = 0;
     for (const LaneImagePart& part : lanes_.parts) { needed += live(part); }

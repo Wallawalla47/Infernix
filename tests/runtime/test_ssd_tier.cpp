@@ -3,6 +3,7 @@
 // reads back exactly the bytes the Host slabs held (blocks and image), the measured read rate reaches
 // the cost model, and drain/abandon settle every transfer. CPU and disk only.
 #include "test_temp_path.h"
+#include "core/content_hash.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/periodic_save.h"
 #include "runtime/prefix_cache/persist_file.h"
@@ -358,6 +359,31 @@ SnapshotRef only_snapshot(const PrefixCacheIndex& index) {
 // in the prefix cache file, a restart reopens the kept file and takes it back without reading it, and its
 // first promotion reads exactly the bytes the Host slabs held. A slab overwritten after the save (a crash
 // after it) fails that promotion: the entry goes and nothing of it is used.
+// RX-313: a kept SSD file is named by its prefix-cache file, on Windows whatever the capitals its path is written with; one that is there
+// under the path as it was written stays in use.
+void test_kept_name(const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory);
+    const std::filesystem::path upper = directory / "Chats.Cache", lower = directory / "chats.cache";
+    require(kept_ssd_file(directory, upper) != kept_ssd_file(directory, directory / "other.cache"), "two prefix-cache files share a kept file");
+#ifdef _WIN32
+    const std::filesystem::path file = kept_ssd_file(directory, lower);
+    require(kept_ssd_file(directory, upper) == file, "a path in other capitals names another kept file");
+    // The name that an earlier version gave: the hash of the path as it was written.
+    const std::string written = std::filesystem::absolute(upper).generic_string();
+    char hex[17]{};
+    std::snprintf(hex, sizeof(hex), "%016llx",
+                  static_cast<unsigned long long>(content_hash(reinterpret_cast<const std::byte*>(written.data()), written.size())));
+    std::string name = file.filename().string();
+    name.replace(name.size() - 4 - 16, 16, hex);
+    std::ofstream(directory / name) << "kept";
+    require(kept_ssd_file(directory, upper) == directory / name && kept_ssd_file(directory, lower) == file, "a kept file under the written path was left behind");
+    std::ofstream(file) << "kept";
+    require(kept_ssd_file(directory, upper) == file, "the common name does not win once it is there");
+#else
+    require(kept_ssd_file(directory, upper) != kept_ssd_file(directory, lower), "two files of a system that tells capitals apart share a kept file");
+#endif
+}
+
 void test_kept_restart(const std::filesystem::path& directory) {
     std::filesystem::create_directories(directory);
     const std::filesystem::path kept = directory / "kept.bin";
@@ -1802,6 +1828,7 @@ int main() {
         test_packed_write_failures(directory / "packed-failures");
         test_refused_codec_posts(directory / "refused-codec");
         test_packed_partial(directory / "partial");
+        test_kept_name(directory / "kept-name");
         test_kept_restart(directory / "kept");
         test_stale_promotion_quote(directory / "stale-quote");
         test_room_wait(directory / "room");

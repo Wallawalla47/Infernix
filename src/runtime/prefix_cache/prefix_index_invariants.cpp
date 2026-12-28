@@ -107,6 +107,7 @@ void PrefixCacheIndex::check_invariants() const {
         invariant("free device slot count mismatch");
     }
     std::uint32_t occupied_snapshots = 0;
+    std::uint32_t warm_snapshots = 0;
     std::vector<std::uint32_t> retained(nodes_.size(), 0);
     std::uint32_t top_level = 0;
     for (std::uint32_t i = 0; i < snapshots_.size(); ++i) {
@@ -116,6 +117,7 @@ void PrefixCacheIndex::check_invariants() const {
         if (!snapshot_valid(snapshot)) { invariant("indexed snapshot is not valid"); }
         const bool is_warm = snapshot.device_slot != kNoId || snapshot.host != CopyState::Absent;
         if (is_warm != snapshot.warm_counted) { invariant("snapshot warmth is inconsistent"); }
+        warm_snapshots += is_warm ? 1U : 0U;
         const bool is_clean = snapshot.host == CopyState::Resident && snapshot.ssd == CopyState::Resident;
         if (is_clean != snapshot.clean_counted) { invariant("snapshot clean count is inconsistent"); }
         if (is_clean) { clean_image_slabs += snapshot_slab_count(snapshot); }
@@ -165,6 +167,7 @@ void PrefixCacheIndex::check_invariants() const {
             invariant("snapshot slot ownership is inconsistent");
         }
     }
+    if (warm_snapshots != warm_snapshots_) { invariant("warm snapshot count mismatch"); }
     if (occupied_snapshots != snapshot_count_) { invariant("snapshot count mismatch"); }
     if (top_level != top_snapshots_.size()) {
         invariant("top-level snapshot list is inconsistent");

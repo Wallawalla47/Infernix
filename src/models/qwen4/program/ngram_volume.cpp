@@ -105,7 +105,8 @@ NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConf
     : file_(path, FileMapping::None), table_(table) {
     if (resident == nullptr) {
         tags_.assign(std::size_t{1} << kCacheBits, 0xFFFFFFFFU);
-        cache_.assign((std::size_t{1} << kCacheBits) * table.row_bytes, std::byte{0});
+        cache_.reset(static_cast<std::byte*>(std::calloc(std::size_t{1} << kCacheBits, table.row_bytes)));
+        if (!cache_) { throw std::bad_alloc(); }
     }
     if (table.block_bytes < 4096 || table.block_bytes % 4096 != 0 || table.header_bytes % 4096 != 0) {
         throw std::runtime_error(path.string() + ": n-gram blocks and header must be whole 4 KiB pages");
@@ -166,7 +167,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
         if (rows[i] >= table_.rows) { throw std::out_of_range("n-gram row id outside the table"); }
         const std::size_t slot = slot_of(rows[i]);
         if (tags_[slot] == rows[i]) {
-            std::memcpy(out.data() + i * row_bytes, cache_.data() + slot * row_bytes, row_bytes);
+            std::memcpy(out.data() + i * row_bytes, cache_.get() + slot * row_bytes, row_bytes);
             ++counters_.hits;
         } else {
             misses_.push_back((static_cast<std::uint64_t>(rows[i] / table_.rows_per_block) << 32U) | i);
@@ -203,7 +204,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
             const auto i           = static_cast<std::size_t>(miss & 0xFFFFFFFFULL);
             const std::size_t slot = slot_of(rows[i]);
             fill_slot(slot, rows[i]);
-            std::memcpy(cache_.data() + slot * row_bytes, out.data() + i * row_bytes, row_bytes);
+            std::memcpy(cache_.get() + slot * row_bytes, out.data() + i * row_bytes, row_bytes);
         }
         counters_.reads += blocks;
         counters_.read_ns += static_cast<std::uint64_t>(
@@ -219,7 +220,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
                 std::memcpy(out.data() + i * row_bytes, row, row_bytes);
                 const std::size_t slot = slot_of(rows[i]);
                 fill_slot(slot, rows[i]);
-                std::memcpy(cache_.data() + slot * row_bytes, row, row_bytes);
+                std::memcpy(cache_.get() + slot * row_bytes, row, row_bytes);
             }
         });
     counters_.reads += offsets_.size();

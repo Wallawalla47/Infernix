@@ -1183,6 +1183,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
             };
             ssd.wait    = [tier = tier_.get()](std::int32_t slot) { return tier->stream_wait(slot); };
             ssd.release = [tier = tier_.get()](std::int32_t slot) { tier->stream_release(slot); };
+            ssd.landed  = [tier = tier_.get()](std::int32_t slot) { return tier->stream_landed(slot); };
             ssd.layer_cap = [tier = tier_.get()](std::uint32_t layer) { return tier->stream_layer_cap(layer); };
         }
         expert_stream_ = std::make_unique<ExpertStream>(c_.stored_layers(), c_.moe.experts, record_stride,

@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <cstdlib>
 #include <memory>
 #include <span>
 #include <string>
@@ -151,7 +152,11 @@ private:
     mutable std::vector<std::byte> parallel_storage_; // kReadThreads rings of kParallelInFlight blocks
     mutable std::byte* parallel_ring_ = nullptr;
     mutable std::vector<std::uint32_t> tags_; // row id per cache slot, UINT32_MAX when empty
-    mutable std::vector<std::byte> cache_;    // row codes per slot
+    // Row codes per slot, 1 to 2 GB: zero pages that the OS commits as rows arrive, not written at the start.
+    struct Freed {
+        void operator()(std::byte* p) const noexcept { std::free(p); }
+    };
+    std::unique_ptr<std::byte[], Freed> cache_;
     mutable std::atomic<std::uint64_t> cached_rows_{0}; // slots of tags_ that hold a row
     // Records `row` in `slot` (the cache's one writer: read_rows).
     void fill_slot(std::size_t slot, std::uint32_t row) const noexcept {

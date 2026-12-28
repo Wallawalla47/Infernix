@@ -1146,6 +1146,7 @@ private:
 
     std::uint32_t node_count_      = 0;
     std::uint32_t snapshot_count_  = 0;
+    std::uint32_t warm_snapshots_  = 0; // of them, those with warm_counted; the others are on the SSD alone
     std::uint32_t device_resident_ = 0;
     std::uint32_t free_slots_      = 0;
     std::uint64_t tick_            = 0;

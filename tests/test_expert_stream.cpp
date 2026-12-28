@@ -323,6 +323,56 @@ void csf_chunks() {
     }
 }
 
+// A slow read holds up no other record: expert 1's read of layer 0 lands only once expert 3's, behind it, has been taken, and every
+// slot holds its record.
+void slow_read_waits_alone() {
+    infernix::PinnedHostBuffer records{kLayers * kExperts * kStride};
+    auto* const bytes = static_cast<std::uint8_t*>(records.data());
+    for (std::uint32_t e = 0; e < kExperts; ++e) {
+        for (std::uint64_t i = 0; i < kStride; ++i) { bytes[e * kStride + i] = record_byte(0, e, i); }
+    }
+    std::vector<std::uint32_t> read; // by slot: the expert
+    bool other_taken = false, gave_up = false;
+    const auto here  = [&](std::int32_t slot) { return read[static_cast<std::size_t>(slot)] != 1 || other_taken; };
+    ExpertStream::SsdReads ssd{
+        .read      = [&](std::uint32_t, std::uint32_t e) { read.push_back(e); return static_cast<std::int32_t>(read.size() - 1); },
+        .wait      = [&](std::int32_t slot) -> const std::uint8_t* {
+            gave_up     = gave_up || !here(slot); // a queue that waits in order would stand here for ever
+            other_taken = other_taken || read[static_cast<std::size_t>(slot)] == 3;
+            return bytes + read[static_cast<std::size_t>(slot)] * kStride;
+        },
+        .release   = [](std::int32_t) {},
+        .landed    = here,
+        .layer_cap = [](std::uint32_t) { return 4U; }};
+    ExpertStream stream(
+        kLayers, kExperts, kStride,
+        [&](std::uint32_t l, std::uint32_t e) -> const std::uint8_t* { return l == 0 && (e == 1 || e == 3) ? nullptr : bytes + e * kStride; },
+        /*one_allocation=*/true, {}, {}, ssd);
+    std::vector<std::int32_t> residency(kLayers * kExperts, 0);
+    for (std::uint32_t e = 0; e < 4; ++e) { residency[e] = -1; }
+    const std::size_t tables = (kLayers * kExperts * sizeof(std::int32_t) + 255) / 256 * 256;
+    infernix::DeviceBuffer ring(tables + 2 * kHalf * kStride);
+    cudaStream_t compute = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
+    stream.begin({ring.p, ring.bytes}, residency.data(), compute, /*gated=*/false, /*ssd=*/true);
+    stream.before_experts(0, compute);
+    CUDA_CHECK(cudaStreamSynchronize(compute));
+    check(!gave_up, "slow read: a record behind it waited");
+    std::vector<std::int32_t> row(kExperts);
+    CUDA_CHECK(cudaMemcpy(row.data(), stream.slots(0), kExperts * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+    std::vector<std::uint8_t> slot(kStride);
+    for (std::uint32_t e = 0; e < 4; ++e) {
+        check(row[e] >= 0, "slow read: expert " + std::to_string(e) + " has no slot");
+        if (row[e] < 0) { continue; }
+        CUDA_CHECK(cudaMemcpy(slot.data(), stream.base() + static_cast<std::size_t>(row[e]) * stream.pitch(), kStride, cudaMemcpyDeviceToHost));
+        check(std::memcmp(slot.data(), bytes + e * kStride, kStride) == 0, "slow read: expert " + std::to_string(e) + "'s slot holds another record");
+    }
+    for (std::uint32_t l = 0; l < kLayers; ++l) { stream.after_experts(l, compute); }
+    stream.end(compute);
+    CUDA_CHECK(cudaStreamSynchronize(compute));
+    CUDA_CHECK(cudaStreamDestroy(compute));
+}
+
 // An ungated chunk whose first enqueue fails (layer 0's SSD-only expert 5, whose stream read fails) throws the
 // recoverable read error and ends the chunk itself: the stream is not left streaming, every read slot it took
 // goes back, and the next chunk begins and streams the record.
@@ -468,6 +518,7 @@ int main() {
     abandoned_chunk();
     csf_chunks();
     failed_first_enqueue();
+    slow_read_waits_alone();
     csf_aliases();
     CUDA_CHECK(cudaDeviceSynchronize());
     std::cout << (failures == 0 ? "expert stream checks passed\n" : "expert stream checks failed\n");

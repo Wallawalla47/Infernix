@@ -371,7 +371,7 @@ void ExpertStream::enqueue(std::uint32_t layer, std::uint32_t first) {
     // Runs of consecutive experts in consecutive slots and adjacent records of one allocation: one
     // copy per run (a copy may not span two pinned allocations, even adjacent ones), all enqueued as
     // one batch so the host does not wait on the copy queue.
-    CopyBatch copies(stream_);
+    CopyBatch copies(stream_, CopyBatch::Destinations::Distinct); // each expert has a slot of its own
     try {
         enqueue_copies(layer, row, lowest, copies);
     } catch (...) {
@@ -398,27 +398,36 @@ void ExpertStream::enqueue_copies(std::uint32_t layer, const std::int32_t* row, 
     ops::offloaded_moe::csf::InPlaceJobs expansions;
     std::vector<ops::offloaded_moe::csf::InPlaceJob>& jobs = expansions_;
     jobs.clear();
+    // A stream read's record, `at` of ssd_planned_[layer], once landed (the host waits for the drive here).
+    const auto copy_read = [&](std::size_t at) {
+        const std::uint8_t* source = ssd_.wait(ssd_slots_[layer][at]);
+        // As a failed read of a decode round (ExpertOffload::check_error): the unit's requests fail and the Engine
+        // keeps serving. The record is not copied and its layer's experts are not enqueued, so no kernel reads
+        // it; the caller ends the stream (end) on the way out.
+        if (source == nullptr) {
+            throw RecoverableExecutionError("expert stream: layer " + std::to_string(layer) +
+                                            ": an SSD-only expert's record could not be read");
+        }
+        const std::size_t bytes = host_strides_.empty() ? stride_ : host_strides_[layer];
+        copies.add(records_ + static_cast<std::size_t>(row[ssd_planned_[layer][at].first]) * stride_, source, bytes);
+        stats_.streamed += 1;
+        stats_.ssd += 1;
+        stats_.bytes += bytes;
+        ++stats_.copies;
+    };
+    late_.clear();
     for (std::uint32_t e = 0; e < experts_;) {
         if (row[e] < lowest) {
             ++e;
             continue;
         }
         if (next_ssd < ssd_planned_[layer].size() && ssd_planned_[layer][next_ssd].first == e) {
-            // A stream read: its record once landed (the host waits for the drive here).
-            const std::uint8_t* source = ssd_.wait(ssd_slots_[layer][next_ssd]);
-            // As a failed read of a decode round (ExpertOffload::check_error): the unit's requests fail and the Engine
-            // keeps serving. The record is not copied and its layer's experts are not enqueued, so no kernel reads
-            // it; the caller ends the stream (end) on the way out.
-            if (source == nullptr) {
-                throw RecoverableExecutionError("expert stream: layer " + std::to_string(layer) +
-                                                ": an SSD-only expert's record could not be read");
+            // One still on its way waits behind the records that are here.
+            if (ssd_.landed && !ssd_.landed(ssd_slots_[layer][next_ssd])) {
+                late_.push_back(next_ssd);
+            } else {
+                copy_read(next_ssd);
             }
-            const std::size_t bytes = host_strides_.empty() ? stride_ : host_strides_[layer];
-            copies.add(records_ + static_cast<std::size_t>(row[e]) * stride_, source, bytes);
-            stats_.streamed += 1;
-            stats_.ssd += 1;
-            stats_.bytes += bytes;
-            ++stats_.copies;
             ++next_ssd;
             ++e;
             continue;
@@ -483,6 +492,17 @@ void ExpertStream::enqueue_copies(std::uint32_t layer, const std::int32_t* row, 
         const std::uint32_t h = layer % kBounceParts;
         CUDA_CHECK(cudaEventRecord(bounced_[h], stream_));
         bounce_used_[h] = true;
+    }
+    // The copies above run while the drive reads the rest; each time one has landed, those that have too go with it.
+    while (!late_.empty()) {
+        copy_read(late_.front());
+        late_.erase(late_.begin());
+        std::erase_if(late_, [&](std::size_t at) {
+            if (!ssd_.landed(ssd_slots_[layer][at])) { return false; }
+            copy_read(at);
+            return true;
+        });
+        copies.flush();
     }
     if (csf != nullptr || tier_table_) {
         // Every enqueue of a CSF layer (every layer of a CSF tier) lands on the expansion stream, after its copies and

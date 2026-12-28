@@ -299,6 +299,80 @@ void test_loan_record_table(const ExpertStore& store) {
     cudaStreamDestroy(stream);
 }
 
+// The adaptive policy's swaps over a tier. The demotion list holds 4 records, and ten victims have no copy in RAM: the gate refuses
+// those past the fourth. The ten behind them have a copy, need no allowance and make room for their candidates in the same round.
+void test_refused_victims(const ExpertStore& store) {
+    namespace offload = infernix::runtime::expert_offload;
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) { throw std::runtime_error("victims: stream"); }
+    {
+        auto o     = options();
+        o.allocate = [](std::size_t bytes) -> void* {
+            void* p = nullptr;
+            return cudaHostAlloc(&p, bytes, cudaHostAllocDefault) == cudaSuccess ? p : nullptr;
+        };
+        o.release = [](void* p) { cudaFreeHost(p); };
+        HostExpertTier tier(store, o);
+        std::vector<std::uint32_t> ranked(kKeys - 1);
+        for (std::uint32_t k = 0; k < ranked.size(); ++k) { ranked[k] = k; }
+        (void)tier.prefill(ranked);
+
+        constexpr std::int32_t kColumns = 3;
+        const offload::ExpertLayout layout{.layers = kLayers, .experts = kExperts, .top_k = 8};
+        offload::ExpertResidency residency(layout, std::vector<const std::uint8_t*>(kLayers, nullptr), kRecord, kColumns, 0, {},
+                                           offload::ExpertResidency::VramPolicy::Adaptive);
+        residency.attach_tier(&tier);
+        auto vram = infernix::open_vram_budget_source(0);
+        (void)residency.resize(20, stream, *vram);
+        const expert_cache::SavedState warm{.counts = std::vector<std::uint32_t>(kKeys, 1), .ranked = ranked};
+        check(residency.warm_start(warm, 8, residency.frames(), stream) == 20, "victims: twenty experts start in VRAM");
+        const auto refill = tier.refill_over_seeds(ranked, [](std::uint32_t key) { return key < 10; });
+        // The refill may free the other ten as well and read them again: what counts is who holds a copy afterwards.
+        std::uint32_t copies = 0;
+        for (std::uint32_t k = 0; k < 20; ++k) { copies += (tier.record(k) != nullptr) == (k >= 10) ? 1U : 0U; }
+        check(refill.refilled >= 10 && copies == 20, "victims: the first ten have no copy in RAM, the next ten have one (" + std::to_string(copies) + " of 20)");
+
+        // Every column routes experts of layer 0 that are in RAM only: keys 20 to 39.
+        residency.before_round(stream, true);
+        std::vector<std::int32_t> routes(residency.route_stride() * kLayers, 0);
+        for (std::size_t i = 0; i < 8U * kColumns; ++i) { routes[i] = static_cast<std::int32_t>(20 + i % 20); }
+        for (std::uint32_t l = 1; l < kLayers; ++l) {
+            for (std::size_t i = 0; i < 8U * kColumns; ++i) { routes[l * residency.route_stride() + i] = -1; }
+        }
+        if (cudaMemcpyAsync(residency.route_log(), routes.data(), routes.size() * sizeof(routes[0]), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            throw std::runtime_error("victims: cannot write the routes");
+        }
+        residency.enqueue_route_download(stream, kColumns);
+        cudaStreamSynchronize(stream);
+        residency.after_round(stream, kColumns, 4);
+        cudaStreamSynchronize(stream);
+        residency.publish_promotions();
+        residency.before_round(stream);
+        std::uint32_t kept = 0, left = 0;
+        for (std::uint32_t k = 0; k < 20; ++k) { (k < 10 ? kept : left) += residency.host_table()[k] >= 0 ? 1U : 0U; }
+        std::printf("refused victims: %u without a copy stay, %u with one stay\n", kept, left);
+        check(kept >= 6, "victims: the gate refused those past the demotion list");
+        check(left == 0, "victims: a refused victim kept those behind it, which need no allowance");
+        tier.end_round();
+        cudaStreamSynchronize(stream);
+    }
+    cudaStreamDestroy(stream);
+}
+
+// D477: a ring that one call can fill is refused at the start.
+void test_ring_size(const ExpertStore& store) {
+    auto o         = options(); // ring 8
+    o.busiest_call = 8;
+    bool refused   = false;
+    try {
+        HostExpertTier tier(store, o);
+    } catch (const std::invalid_argument& error) { refused = std::string(error.what()).find("ring") != std::string::npos; }
+    check(refused, "a ring no larger than its busiest call was accepted");
+    o.busiest_call = 7;
+    HostExpertTier tier(store, o);
+    check(tier.pinned_slots() == o.slots, "a ring above its busiest call was refused");
+}
+
 // A layer walk's span opens the tier's round, lends its stream RAM slots and pins the records it copies. When the prompt
 // is cancelled no round follows that would end it: the residency closes it, and the RAM tier can then be resized.
 void test_abandoned_walk(const ExpertStore& store) {
@@ -642,6 +716,78 @@ void test_read_ahead(const ExpertStore& store) {
     check(fetch_all(device, 2, experts), "read-ahead: a request naming no read-ahead record lands whole");
     tier.end_round();
     tier.begin_round(32); // drains every read, the unadopted read-ahead included
+    tier.controller().check();
+    tier.end_round();
+}
+
+// The read-ahead leaves out the experts that VRAM holds: with keys 80..85 there, a wide request reads 86..91 ahead, which the next
+// request adopts, and nothing is read that no request names.
+void test_read_ahead_past_vram(const ExpertStore& store) {
+    infernix::ops::offloaded_moe::FetchChannel channel;
+    auto o      = options();
+    o.fetch     = &channel;
+    o.ahead_min = 16;
+    o.ahead     = 6;
+    HostExpertTier tier(store, o);
+    std::vector<std::uint32_t> ranked(kKeys);
+    for (std::uint32_t k = 0; k < kKeys; ++k) { ranked[k] = k; }
+    check(tier.prefill(ranked) == 50, "read-ahead past VRAM: keys 0-49 are in RAM");
+    DeviceSide device{channel.channel(0)};
+    tier.begin_round(32);
+    std::vector<std::int32_t> frames(kKeys, -1);
+    for (std::uint32_t k = 80; k < 86; ++k) { frames[k] = static_cast<std::int32_t>(k - 80); }
+    tier.set_in_vram(frames);
+    const std::uint64_t before = tier.stats().demand_reads;
+    std::vector<std::int32_t> experts;
+    for (std::int32_t e = 0; e < 20; ++e) { experts.push_back(e); }
+    check(fetch_all(device, 1, experts), "read-ahead past VRAM: the wide request's records land"); // 50..59 from the drive
+    experts.clear();
+    for (std::int32_t e = 6; e < 12; ++e) { experts.push_back(e); } // what the device asks for: 86..91
+    check(fetch_all(device, 2, experts), "read-ahead past VRAM: the guessed records land with their bytes");
+    tier.end_round();
+    tier.begin_round(32);
+    check(tier.stats().demand_reads - before == 16, "read-ahead past VRAM: an expert that VRAM holds was read");
+    tier.end_round();
+}
+
+// The ring full of records read on a guess, more of them waiting, and an expert that the CPU computes now: the first slot that comes
+// free is the CPU's.
+void test_demand_before_guesses(const ExpertStore& store) {
+    infernix::ops::offloaded_moe::FetchChannel channel;
+    auto o      = options(); // ring 8
+    o.fetch     = &channel;
+    o.ahead_min = 16;
+    o.ahead     = 16;
+    HostExpertTier tier(store, o);
+    std::vector<std::uint32_t> layer0(kExperts);
+    for (std::uint32_t k = 0; k < kExperts; ++k) { layer0[k] = k; }
+    check(tier.prefill(layer0) == kExperts, "demand before guesses: layer 0 is in RAM");
+    DeviceSide device{channel.channel(0)};
+    tier.begin_round(32);
+    const auto lands = [&](std::uint32_t ticket) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!tier.landed(ticket) && std::chrono::steady_clock::now() < until) { std::this_thread::yield(); }
+        return tier.landed(ticket);
+    };
+    const std::uint32_t held = tier.demand(2, 0); // a slot of the ring that the CPU gives back below
+    check(lands(held), "demand before guesses: the first demand lands");
+    std::vector<std::int32_t> experts;
+    for (std::int32_t e = 0; e < 20; ++e) { experts.push_back(e); }
+    check(fetch_all(device, 0, experts), "demand before guesses: the wide request served from RAM lands"); // layer 1's 16 guesses
+    std::this_thread::sleep_for(std::chrono::milliseconds(100)); // seven of them fill the ring
+    const std::uint32_t now = tier.demand(2, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    check(!tier.landed(now), "demand before guesses: the ring was not full");
+    tier.done(held);
+    const bool served = lands(now);
+    check(served, "demand before guesses: a guess took the CPU's slot");
+    if (served) {
+        std::uint32_t status = 0;
+        check(matches(tier.wait(now, status), 2 * kExperts + 1) && status == 0, "demand before guesses: the record's bytes");
+    }
+    tier.done(now);
+    tier.end_round();
+    tier.begin_round(32);
     tier.controller().check();
     tier.end_round();
 }
@@ -2496,6 +2642,7 @@ int main(int argc, char** argv) {
         check(store.straddling() == 1, "one straddling record");
         test_mixed_strides();
         test_stripe(store);
+        test_ring_size(store);
         {
             HostExpertTier tier(store, options());
             // Startup pre-fill: keys 0..49 fill the 50 resident slots, best first.
@@ -2610,6 +2757,7 @@ int main(int argc, char** argv) {
         test_slot_pool(store);
         test_round_ticket_recycled(store);
         if (argc > 1 && std::string_view(argv[1]) == "--fetch") {
+            test_refused_victims(store);
             test_loan_record_table(store);
             test_abandoned_walk(store);
             test_shortages(store);
@@ -2619,6 +2767,8 @@ int main(int argc, char** argv) {
             test_fetch_round_change_before_poll(store);
             test_closed_round_frees_waiting_records(store);
             test_read_ahead(store);
+            test_read_ahead_past_vram(store);
+            test_demand_before_guesses(store);
             test_read_ahead_failure(store);
             test_fetch_unpinned(store);
             test_fetch_shared_ticket(store);

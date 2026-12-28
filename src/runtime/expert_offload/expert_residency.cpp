@@ -716,6 +716,7 @@ const std::int32_t* ExpertResidency::table(std::uint32_t layer) const noexcept {
 void ExpertResidency::upload_table(cudaStream_t compute) {
     // SM-read, not a copy engine: the table must not wait behind this round's promotion copies.
     upload_pinned(table_device_.p, table_host_.data(), table_device_.bytes, compute);
+    if (tier_ != nullptr) { tier_->set_in_vram({host_table(), static_cast<std::size_t>(layers_) * experts_}); }
     table_dirty_ = false;
 }
 
@@ -1147,8 +1148,9 @@ void ExpertResidency::adaptive_round(const std::int32_t* routes, std::size_t use
         Pool& pool = pool_of(pair.in);
         const expert_cache::LfruPolicy& policy = pool.controller->policy();
         if (a.done[pair.in] != 0 || !policy.resident(pair.out) || policy.resident(pair.in)) { continue; }
-        // The SSD tier's eviction gate (its demotion allowance for victims without a host copy).
-        if (tier_ != nullptr && !evictable_(pair.out)) { break; }
+        // The SSD tier's eviction gate: its demotion allowance, which only victims without a host copy need. A refused
+        // one leaves the pairs behind it, whose victims may have a copy (until 28 December 2026 it ended the sweep).
+        if (tier_ != nullptr && !evictable_(pair.out)) { continue; }
         if (pool.controller->exchange(pair.in, pair.out, round_, pool.commands)) {
             a.done[pair.in] = 1;
             a.touched.push_back(pair.in);

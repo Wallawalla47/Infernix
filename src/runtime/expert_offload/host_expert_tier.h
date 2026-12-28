@@ -247,6 +247,9 @@ public:
     // A round boundary: admits the last round's landings (T10), refills the demotion list, then hands
     // the agent a fresh ring and opens the round. `allowance` is the boundary's demotion allowance (HostTier::begin_round).
     void begin_round(std::uint32_t allowance);
+    // The table of VRAM frames that the device reads from now on (a key's frame, or -1): the read-ahead leaves out the keys in it, which
+    // no request names. A hint only: a key that has left VRAM since is read when a request names it.
+    void set_in_vram(std::span<const std::int32_t> frames);
     // The round's kernels have completed (or it was abandoned): the agent stops spinning.
     void end_round() noexcept;
     // Whether a round is open: only then does the agent answer the device's fetch requests.
@@ -321,6 +324,10 @@ public:
     std::int32_t stream_read(std::uint32_t key);
     // The record of stream slot `slot` once its read has landed (waits), or null when it failed.
     const std::uint8_t* stream_wait(std::int32_t slot) noexcept;
+    // Whether stream_wait() returns at once.
+    [[nodiscard]] bool stream_landed(std::int32_t slot) const noexcept {
+        return stream_state_[static_cast<std::size_t>(slot)].load(std::memory_order_acquire) != 0;
+    }
     // Gives a stream slot back: its read has landed and nothing reads the slot any more.
     void stream_release(std::int32_t slot);
     // Stream slots lent now.
@@ -704,6 +711,7 @@ private:
     std::deque<std::uint32_t> holding_;      // tickets holding a ring slot, oldest first
     std::uint64_t round_ = 0;                // begin_round count
     bool open_           = false;            // a round is open: the agent spins
+    std::vector<bool> in_vram_;              // by key (set_in_vram); empty: not said
     std::vector<std::pair<std::uint32_t, std::uint8_t*>> prefill_jobs_; // (key, destination)
     std::uint32_t prefill_pending_ = 0;
     std::condition_variable prefill_done_;

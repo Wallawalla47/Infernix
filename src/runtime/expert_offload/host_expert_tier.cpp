@@ -1568,6 +1568,15 @@ void HostExpertTier::begin_round(std::uint32_t allowance) {
     wake_.notify_all();
 }
 
+void HostExpertTier::set_in_vram(std::span<const std::int32_t> frames) {
+    if (options_.fetch == nullptr || options_.ahead == 0) { return; }
+    if (frames.size() != keys()) { throw std::invalid_argument("host expert tier: a table of VRAM frames has one entry a key"); }
+    std::vector<bool> held(frames.size());
+    for (std::size_t k = 0; k < frames.size(); ++k) { held[k] = frames[k] >= 0; }
+    const std::lock_guard<std::mutex> lock(mutex_);
+    in_vram_.swap(held);
+}
+
 void HostExpertTier::start_fills(std::span<const expert_cache::Landing> landings, std::uint32_t used) {
     if (!unpinned_ || unpinned_free_.empty() || landings.empty() || used >= options_.ring || !fills_pending_.empty()) {
         return; // one batch at a time: an unfinished one keeps its ring slots
@@ -2356,7 +2365,8 @@ void HostExpertTier::agent_loop() {
                     std::lock_guard<std::mutex> lock(mutex_);
                     for (std::uint32_t e = 0; open_ && e < store_.experts() && ahead.size() < options_.ahead; ++e) {
                         const std::uint32_t k = key(next, e);
-                        if (round_ticket_of_key_[k].load(std::memory_order_acquire) != 0 || tier_.slot_of(k) >= 0) {
+                        if (round_ticket_of_key_[k].load(std::memory_order_acquire) != 0 || tier_.slot_of(k) >= 0 ||
+                            (!in_vram_.empty() && in_vram_[k])) {
                             continue;
                         }
                         const std::uint32_t t = new_ahead_ticket(k);
@@ -2376,7 +2386,8 @@ void HostExpertTier::agent_loop() {
                 }
             }
         }
-        waiting.insert(waiting.end(), demands.begin(), demands.end());
+        // The CPU's experts of the present call stand before records read on a guess for the next one: both take the ring's slots.
+        waiting.insert(std::ranges::find_if(waiting, [&](std::uint32_t t) { return tickets_[t].fetch == kAheadFetch; }), demands.begin(), demands.end());
         demands.clear();
         while (!waiting.empty()) {
             const std::uint32_t t = waiting.front();

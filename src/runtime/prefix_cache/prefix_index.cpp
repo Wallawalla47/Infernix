@@ -675,6 +675,7 @@ void PrefixCacheIndex::sync_snapshot(std::uint32_t index) {
         snapshot.occupied && (snapshot.device_slot != kNoId || snapshot.host != CopyState::Absent);
     if (warm != snapshot.warm_counted) {
         snapshot.warm_counted = warm;
+        warm_snapshots_ += warm ? 1U : ~0U;
         if (snapshot.anchor != kNoId) { adjust_warm(snapshot.anchor, warm ? +1 : -1); }
     }
     const bool clean =
@@ -1792,6 +1793,7 @@ void PrefixCacheIndex::remove_snapshot(std::uint32_t index) {
     // Out of the warm counts and the clean slab count while its anchor and slabs are still known.
     if (snapshot.warm_counted) {
         snapshot.warm_counted = false;
+        --warm_snapshots_;
         if (snapshot.anchor != kNoId) { adjust_warm(snapshot.anchor, -1); }
     }
     if (snapshot.clean_counted) {
@@ -2094,12 +2096,7 @@ PrefixIndexStats PrefixCacheIndex::stats() const noexcept {
     stats.held_snapshots          = static_cast<std::uint32_t>(
         std::count_if(holds_.begin(), holds_.end(), [](std::uint32_t held) { return held != kNoId; }));
     stats.ssd_free_slabs = static_cast<std::uint32_t>(free_ssd_slabs_.size());
-    if (config_.ssd_slabs != 0) {
-        stats.ssd_only_snapshots = static_cast<std::uint32_t>(
-            std::count_if(snapshots_.begin(), snapshots_.end(), [](const Snapshot& snapshot) {
-                return snapshot.occupied && !snapshot.warm_counted;
-            }));
-    }
+    if (config_.ssd_slabs != 0) { stats.ssd_only_snapshots = snapshot_count_ - warm_snapshots_; }
     return stats;
 }
 

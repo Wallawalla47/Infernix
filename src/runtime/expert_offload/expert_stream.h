@@ -70,6 +70,7 @@ public:
         std::function<std::int32_t(std::uint32_t layer, std::uint32_t expert)> read; // a slot, or -1: none free
         std::function<const std::uint8_t*(std::int32_t slot)> wait;                  // the landed record, or null
         std::function<void(std::int32_t slot)> release;
+        std::function<bool(std::int32_t slot)> landed; // whether wait() returns at once; none: they are taken in order
         // The reads a layer may hold now (a span's begin plans with it): the lent slots of the layer's
         // record size shared by the kReadAhead + 2 layers that hold reads at once (HostExpertTier::stream_layer_cap).
         std::function<std::uint32_t(std::uint32_t layer)> layer_cap;
@@ -239,6 +240,7 @@ private:
     // Stream reads: per layer the SSD-only experts planned (expert, ring slot), their stream slots
     // (-1: not requested yet), whether requested; the layers whose copies hold slots, oldest first.
     SsdReads ssd_;
+    std::vector<std::size_t> late_; // of ssd_planned_[layer], the reads an enqueue found on their way
     std::vector<std::vector<std::pair<std::uint32_t, std::int32_t>>> ssd_planned_;
     std::vector<std::vector<std::int32_t>> ssd_slots_;
     std::vector<std::uint8_t> ssd_requested_;
