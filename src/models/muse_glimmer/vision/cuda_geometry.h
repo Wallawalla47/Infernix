@@ -35,6 +35,8 @@ struct CudaAttentionSchedule {
 };
 
 [[nodiscard]] CudaAttentionSchedule make_cuda_attention_schedule(const TowerPlan& plan, bool global);
+// Its bounds alone: the rotations of the full and the window blocks are the same rows'.
+[[nodiscard]] std::vector<std::int32_t> make_cuda_segments(const TowerPlan& plan, bool global);
 
 struct CudaPoolTaps {
     std::uint32_t row[4];

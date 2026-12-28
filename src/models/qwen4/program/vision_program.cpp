@@ -111,11 +111,30 @@ void ProgramImpl::vision_make_room(const VisionAdmission* vision) {
     shrink_kv(true);
 }
 
+bool ProgramImpl::vision_divide(LaneVision& vision, std::uint64_t limit) const {
+    const auto& overlay       = parameters_.model.overlay_vision();
+    const std::size_t staging = overlay ? vx::vision_staging_align(overlay->layout.staging_bytes) : 0;
+    std::vector<std::size_t> patches;
+    for (const auto& item : vision.control.items) { patches.push_back(item.patch_count); }
+    auto divided = divide_vision_window(
+        vision.admission->window, limit, staging, options_.resident_experts ? 256U : residency_->lend_pitch(),
+        [&](std::size_t first, std::size_t count) {
+            return vx::plan_vision_pass(*parameters_.model.config().vision, *parameters_.vision, std::span(patches).subspan(first, count)).bytes;
+        });
+    if (!divided) { return false; }
+    diagnostic("the request's " + std::to_string(patches.size()) + " images and videos are encoded in " + std::to_string(divided->passes.size()) +
+                   " passes: one would take " + std::to_string(vision.admission->window.lease_bytes >> 20) + " MiB",
+               DiagnosticLevel::Debug);
+    auto admission    = std::make_shared<VisionAdmission>(*vision.admission);
+    admission->window = std::move(*divided);
+    vision.admission  = std::move(admission);
+    return true;
+}
+
 std::optional<BindingReservation> ProgramImpl::vision_lend(Lane& lane, std::uint32_t index) {
-    LaneVision& v                  = *lane.vision;
-    const VisionWindowPlan& window = v.admission->window;
-    if (window.items.empty()) { return std::nullopt; } // every item lies in the reused prefix
-    const std::uint64_t need = window.lease_bytes;
+    LaneVision& v = *lane.vision;
+    if (v.admission->window.items.empty()) { return std::nullopt; } // every item lies in the reused prefix
+    const std::uint64_t need = v.admission->window.lease_bytes;
     if (options_.resident_experts) {
         // The resident window: one lane holds it from its binding to its release (its handoff lives until the
         // prompt's last prefill call), so another lane's binding waits while it runs.
@@ -129,6 +148,7 @@ std::optional<BindingReservation> ProgramImpl::vision_lend(Lane& lane, std::uint
         // lane runs, so the Engine pauses a resident (reclaim_cache: the cache has nothing to give).
         BindingReservation wait{.reclaim_cache = false};
         if (need <= vision_lend_capacity() && vision_window_held_) { return wait; }
+        if (need > vision_lend_capacity() && vision_divide(v, vision_lend_capacity())) { return vision_lend(lane, index); }
         wait.capacity_possible = false;
         wait.refusal           = std::make_exception_ptr(RequestError(
             RequestErrorKind::MediaBudgetExceeded,
@@ -161,6 +181,7 @@ std::optional<BindingReservation> ProgramImpl::vision_lend(Lane& lane, std::uint
     for (std::uint32_t i = 0; i < options_.max_concurrency; ++i) {
         if (i != index && lanes_[i].phase != Phase::Free) { return out; }
     }
+    if (vision_divide(v, vision_lendable())) { return vision_lend(lane, index); }
     out.capacity_possible = false;
     out.refusal           = std::make_exception_ptr(RequestError(
         RequestErrorKind::MediaBudgetExceeded,
@@ -203,8 +224,9 @@ void ProgramImpl::vision_step(Lane& lane) {
         const DeviceSpan arena{static_cast<std::byte*>(memory.data) + staging, memory.bytes - staging};
         std::vector<std::size_t> patches;
         std::vector<vx::VisionTowerItem> items;
-        std::size_t column = 0;
-        for (std::size_t k = 0; k < v.control.items.size(); ++k) {
+        std::size_t column     = v.pass_column;
+        const std::size_t past = v.pass_item + window.passes.at(v.pass_index);
+        for (std::size_t k = v.pass_item; k < past; ++k) {
             const auto& control = v.control.items[k];
             patches.push_back(control.patch_count);
             const Tensor output(static_cast<std::byte*>(v.handoff.data) + 2ULL * out * column, DType::BF16,
@@ -214,8 +236,12 @@ void ProgramImpl::vision_step(Lane& lane) {
         }
         v.layout = std::make_unique<vx::VisionPassLayout>(vx::plan_vision_pass(config, *parameters_.vision, patches));
         if (!within_plan(v.layout->bytes <= arena.bytes)) { throw PlanExceeded("Qwen4: the Vision pass exceeds its window"); }
-        v.timer.emplace();
-        lane.tower_wait = {.started = Clock::now(), .ahead = {}};
+        if (v.pass_index == 0) {
+            v.timer.emplace();
+            lane.tower_wait = {.started = Clock::now(), .ahead = {}};
+        }
+        v.pass_item   = past;
+        v.pass_column = column;
         v.pass = std::make_unique<vx::VisionTowerPass>(device_, config, *weights, std::move(items), arena, *v.layout,
                                                        v.stream.get());
     }
@@ -232,6 +258,13 @@ void ProgramImpl::vision_step(Lane& lane) {
     v.timer->time([&] { return CudaEventTimer(device_); }, [&] { v.pass->advance(end); });
     if (!v.pass->done()) { return; }
     if (v.stream) { v.stream->finish(s); }
+    if (++v.pass_index < window.passes.size()) { // the next items', from the next step on, in the same window
+        v.pass.reset();
+        v.layout.reset();
+        v.weights.reset();
+        v.stream.reset();
+        return;
+    }
     if (window.lease && !options_.resident_experts) {
         // Only the handoff stays lent; the window's frames go back once compute reaches here. (The resident window
         // stays whole until the lane releases it.)

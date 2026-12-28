@@ -262,6 +262,8 @@ struct LaneVision {
     std::unique_ptr<qwen3_5::execution::VisionPassLayout> layout;
     std::unique_ptr<qwen3_5::execution::VisionTowerPass> pass;
     std::optional<VisionEncodeTimes> timer; // one interval per encode step (RX-341)
+    // The pass under way or next (VisionWindowPlan::passes), its first item and that item's first column of the handoff.
+    std::size_t pass_index = 0, pass_item = 0, pass_column = 0;
     bool encoded = false;
 };
 
@@ -4664,6 +4666,8 @@ private:
     // admission (no pages short); with every other lane idle the request is refused
     // (media_budget_exceeded). Failing a binding step instead would fail the Engine.
     [[nodiscard]] std::optional<BindingReservation> vision_lend(Lane& lane, std::uint32_t index);
+    // The lane's window in several passes that fit `limit` bytes, where one does not; false when none do.
+    [[nodiscard]] bool vision_divide(LaneVision& vision, std::uint64_t limit) const;
     // Before such a binding reserves its KV, on an otherwise idle Program whose frames cannot hold
     // the window: the elastic KV pool's idle top (Host-backed cached blocks first) returns to them.
     void vision_make_room(const VisionAdmission* vision);

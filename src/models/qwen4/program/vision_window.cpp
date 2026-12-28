@@ -53,6 +53,7 @@ VisionWindowPlan plan_vision_window(std::span<const VisionWindowItem> items, std
         attention_pairs += item.attention_pairs;
     }
     if (plan.items.empty()) { return plan; }
+    plan.passes        = {static_cast<std::uint32_t>(plan.items.size())};
     plan.handoff_bytes = 2ULL * out * plan.encoded_tokens;
     plan.window_bytes  = staging_bytes + pass_bytes;
     plan.seconds       = vision_seconds(patches, attention_pairs, hidden, depth);
@@ -79,6 +80,35 @@ VisionWindowPlan plan_vision_window(std::span<const VisionWindowItem> items, std
         plan.steps = (depth + plan.layers_per_step - 1) / plan.layers_per_step;
     }
     return plan;
+}
+
+std::optional<VisionWindowPlan> divide_vision_window(const VisionWindowPlan& plan, std::uint64_t limit, std::size_t staging_bytes,
+                                                     std::uint64_t frame_bytes,
+                                                     const std::function<std::size_t(std::size_t, std::size_t)>& pass_bytes) {
+    if (frame_bytes == 0) { throw std::invalid_argument("Vision window: bad geometry"); }
+    const std::uint64_t kept = (std::uint64_t{plan.handoff_bytes} + 255) / 256 * 256 + staging_bytes;
+    if (!plan.lease || plan.items.size() < 2 || kept >= limit) { return std::nullopt; }
+    VisionWindowPlan out = plan;
+    out.passes.clear();
+    std::size_t arena = 0;
+    for (std::size_t first = 0; first < plan.items.size();) {
+        std::size_t count = 0, bytes = 0;
+        while (first + count < plan.items.size()) {
+            const std::size_t more = pass_bytes(first, count + 1);
+            if (more > limit - kept) { break; }
+            bytes = more;
+            ++count;
+        }
+        if (count == 0) { return std::nullopt; }
+        out.passes.push_back(static_cast<std::uint32_t>(count));
+        arena = std::max(arena, bytes);
+        first += count;
+    }
+    out.window_bytes = staging_bytes + arena;
+    out.lease_bytes  = kept + arena;
+    out.frames       = static_cast<std::uint32_t>((out.lease_bytes + frame_bytes - 1) / frame_bytes);
+    out.steps        = plan.steps * static_cast<std::uint32_t>(out.passes.size());
+    return out;
 }
 
 VisualSlice visual_slice(std::span<const std::uint32_t> visual, std::uint32_t a, std::uint32_t b, std::uint32_t base,

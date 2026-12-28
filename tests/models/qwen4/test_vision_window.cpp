@@ -109,6 +109,35 @@ void check_attention_pricing() {
           "attention time scales with the actual layer count");
 }
 
+// RX-1113: items that do not fit one pass are encoded in the fewest that do, each item once and in order, and the lease holds the whole
+// handoff and the largest pass. The arenas here: 10 MiB an item kept, 100 MiB for the stage.
+void check_divided_window() {
+    constexpr std::size_t kMiB = 1 << 20;
+    const auto arena = [](std::size_t, std::size_t count) { return (100 + 10 * count) * (std::size_t{1} << 20); };
+    std::vector<q4::VisionWindowItem> items;
+    for (std::uint32_t i = 0; i < 7; ++i) { items.push_back({10 + 1100 * i, 1034 + 1100 * i, 4096, 1024, 4096ULL * 4096}); }
+    constexpr std::size_t kStaging = 5 * kMiB;
+    const q4::VisionWindowPlan whole = q4::plan_vision_window(items, 0, arena(0, 7), kStaging, 0, 256, 2048, 1152, 27);
+    const std::size_t handoff        = 2ULL * 2048 * 7 * 1024; // 28 MiB
+    check(whole.lease && whole.passes == std::vector<std::uint32_t>{7} && whole.lease_bytes == handoff + kStaging + 170 * kMiB, "one pass takes them all");
+    const auto sum = [](const q4::VisionWindowPlan& plan) {
+        std::uint32_t n = 0;
+        for (const std::uint32_t count : plan.passes) { n += count; }
+        return n;
+    };
+    for (std::size_t room = 110; room < 170; room += 5) { // MiB for one pass's arena
+        const std::uint64_t limit = handoff + kStaging + room * kMiB;
+        const auto divided        = q4::divide_vision_window(whole, limit, kStaging, 256, arena);
+        const std::size_t most    = (room - 100) / 10;
+        check(divided && sum(*divided) == 7 && divided->passes.size() == (7 + most - 1) / most && divided->lease_bytes <= limit &&
+                  divided->lease_bytes == handoff + kStaging + arena(0, most) && divided->handoff_bytes == whole.handoff_bytes &&
+                  divided->encoded_tokens == whole.encoded_tokens && divided->items == whole.items,
+              "seven items in passes of " + std::to_string(most));
+    }
+    check(!q4::divide_vision_window(whole, handoff + kStaging + 109 * kMiB, kStaging, 256, arena), "an item that does not fit alone is not divided");
+    check(!q4::divide_vision_window(whole, handoff, kStaging, 256, arena), "nor an output that does not fit");
+}
+
 // The Qwen4-35B-A3B tower's linears at their BF16 geometry (hidden 1,152, MLP 4,304, 27 layers, output 2,048).
 qwen::VisionConfig tower_config() {
     qwen::VisionConfig config;
@@ -405,6 +434,7 @@ int main() {
         check(threw, "a reused prefix ending inside an item is refused");
 
         check_attention_pricing();
+        check_divided_window();
         check_resident_window();
         check_step_split();
         check_step_times();

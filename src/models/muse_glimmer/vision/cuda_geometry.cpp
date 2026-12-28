@@ -46,7 +46,7 @@ std::vector<CudaEmbedRow> make_cuda_embed_schedule(const TowerPlan& p) {
     return out;
 }
 
-CudaAttentionSchedule make_cuda_attention_schedule(const TowerPlan& p, bool global) {
+std::vector<std::int32_t> make_cuda_segments(const TowerPlan& p, bool global) {
     const auto rows = p.raster.size();
     if (!rows || rows > std::numeric_limits<std::int32_t>::max() || p.rotary_wh1.size() != rows) {
         throw std::invalid_argument("invalid vision CUDA RoPE or attention row geometry");
@@ -57,18 +57,40 @@ CudaAttentionSchedule make_cuda_attention_schedule(const TowerPlan& p, bool glob
         throw std::invalid_argument("Muse CUDA window crosses a temporal boundary");
     }
     const auto& bounds = global ? p.global_end : p.window_end;
+    return {bounds.begin(), bounds.end()};
+}
+
+CudaAttentionSchedule make_cuda_attention_schedule(const TowerPlan& p, bool global) {
     CudaAttentionSchedule out;
-    out.bounds.assign(bounds.begin(), bounds.end());
+    out.bounds      = make_cuda_segments(p, global);
+    const auto rows = p.raster.size();
     constexpr auto quarter = kCudaVisionDim / 4, half = kCudaVisionDim / 2;
     std::array<float, quarter> inv{};
     for (std::size_t i = 0; i < inv.size(); ++i) { inv[i] = 1.0F / std::pow(10000.0F, float(i) / quarter); }
     out.cos.reserve(rows * half);
     out.sin.reserve(rows * half);
+    // A row's values are those of its two coordinates, and a picture has few of them: each one's quarter is computed where it first comes.
+    struct Axis {
+        std::array<std::uint16_t, quarter> cos, sin;
+    };
+    std::vector<Axis> axes;
+    std::vector<std::int32_t> at; // the coordinate's entry of `axes`, -1 for none yet
     for (const auto& point : p.rotary_wh1) {
-        for (std::size_t i = 0; i < half; ++i) {
-            const auto phi = float(point[i / quarter]) * inv[i % quarter];
-            out.cos.push_back(canon::f32_to_bf16_rn(std::cos(phi)));
-            out.sin.push_back(canon::f32_to_bf16_rn(std::sin(phi)));
+        for (const std::uint32_t coordinate : point) {
+            if (coordinate > rows) { throw std::invalid_argument("a vision patch lies outside its picture"); }
+            if (coordinate >= at.size()) { at.resize(std::size_t{coordinate} + 1, -1); }
+            if (at[coordinate] < 0) {
+                Axis& axis = axes.emplace_back();
+                for (std::size_t i = 0; i < quarter; ++i) {
+                    const auto phi = float(coordinate) * inv[i];
+                    axis.cos[i]    = canon::f32_to_bf16_rn(std::cos(phi));
+                    axis.sin[i]    = canon::f32_to_bf16_rn(std::sin(phi));
+                }
+                at[coordinate] = static_cast<std::int32_t>(axes.size() - 1);
+            }
+            const Axis& axis = axes[static_cast<std::size_t>(at[coordinate])];
+            out.cos.insert(out.cos.end(), axis.cos.begin(), axis.cos.end());
+            out.sin.insert(out.sin.end(), axis.sin.begin(), axis.sin.end());
         }
     }
     return out;

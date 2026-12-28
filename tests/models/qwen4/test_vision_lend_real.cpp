@@ -4,6 +4,8 @@
 // fit with every other lane idle is refused alone (media_budget_exceeded). A test hook
 // (qwen4::testing::set_vision_lend_limit) makes the cache that small:
 //
+//   divided       Six images whose pass the cache cannot hold whole are encoded in several (RX-1113): the ids of one pass. Six take longer
+//                 than one step may, so that their pass runs in a lent window (placement L), which is what a division makes smaller.
 //   refused       The window cannot be lent on an idle Engine: the image request fails with
 //                 MediaBudgetExceeded, and a text request then equals its solo run.
 //   deferred      The same while a long text request holds the other lane: the image request waits for it
@@ -30,6 +32,7 @@
 #include "models/engine_host.h"
 #include "infernix/engine.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -65,16 +68,18 @@ std::vector<std::uint8_t> gradient_ppm(int size, int phase) {
     return ppm;
 }
 
-infernix::PromptInput image_prompt() {
+infernix::PromptInput image_prompt(int images = 1) {
     infernix::ChatMessage user;
     user.role = infernix::ChatRole::User;
-    infernix::MessagePart media;
-    media.kind              = infernix::MessagePartKind::Media;
-    media.media.kind        = infernix::MediaKind::Image;
-    media.media.bytes       = gradient_ppm(1024, 17); // a screenshot-sized item: 1,024 merged tokens
-    media.media.media_type  = "image/x-portable-pixmap";
-    media.media.source_name = "screenshot.ppm";
-    user.parts.push_back(std::move(media));
+    for (int i = 0; i < images; ++i) {
+        infernix::MessagePart media;
+        media.kind              = infernix::MessagePartKind::Media;
+        media.media.kind        = infernix::MediaKind::Image;
+        media.media.bytes       = gradient_ppm(1024, 17 + 40 * i); // a screenshot-sized item: 1,024 merged tokens
+        media.media.media_type  = "image/x-portable-pixmap";
+        media.media.source_name = "screenshot.ppm";
+        user.parts.push_back(std::move(media));
+    }
     user.parts.push_back(infernix::MessagePart{.kind = infernix::MessagePartKind::Text,
                                                .text = "Describe the colours and layout of this image.",
                                                .media = {}});
@@ -158,6 +163,11 @@ INFERNIX_REAL_TEST(vision_lend) {
         options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(32768);
         options.kv_cache        = infernix::KvCacheStorage::Int8Group64;
         options.fast_paths      = false; // a request's ids do not depend on the other lane
+        static std::atomic<int> divisions{0}; // windows that were divided
+        options.diagnostic_observer.callback = [](const infernix::Diagnostic& d) {
+            if (d.message.find(" images and videos are encoded in ") != std::string::npos) { ++divisions; }
+            if (d.level >= infernix::DiagnosticLevel::Warning) { std::printf("        engine: %s\n", d.message.c_str()); }
+        };
         constexpr std::uint32_t kTokens = 24;
         // The default engine's image ids, which the offload engines below must give. That engine is destroyed first:
         // a resident model (Qwen4-35B-A3B's 21 GB) leaves no room for a second one beside it.
@@ -180,6 +190,25 @@ INFERNIX_REAL_TEST(vision_lend) {
         failures += check(text_solo.ids.has_value(), "the text request runs solo " + text_solo.what);
         failures += check(long_solo.ids.has_value(), "the long text request runs solo " + long_solo.what);
         if (!image_solo.ids || !text_solo.ids || !long_solo.ids) { return 1; }
+
+        std::printf("== divided\n");
+        {
+            const auto submit_six = [&] { return engine.submit(engine.prepare(image_prompt(6)), greedy(kTokens)); };
+            const Outcome whole   = solo(submit_six());
+            failures += check(whole.ids.has_value() && divisions == 0, "six images run solo in one pass " + whole.what);
+            // What one pass takes, as the refusal states it; three MiB less (an image's rows take more) leave no room for all six.
+            testing::set_vision_lend_limit(1);
+            const Outcome said  = solo(submit_six());
+            const std::size_t at = said.what.find("need ");
+            const std::uint64_t need = at == std::string::npos ? 0 : std::strtoull(said.what.c_str() + at + 5, nullptr, 10);
+            failures += check(refused(said) && need > 3, "a cache that lends nothing refuses them (" + said.what + ")");
+            if (need > 3) {
+                testing::set_vision_lend_limit((need - 3) << 20);
+                const Outcome divided = solo(submit_six());
+                failures += check(divisions == 1 && divided.ids == whole.ids, "in several passes they give the ids of one " + divided.what);
+            }
+            testing::set_vision_lend_limit(0);
+        }
 
         std::printf("== refused\n");
         testing::set_vision_lend_limit(1);

@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <utility>
@@ -53,6 +54,7 @@ struct VisionWindowPlan {
     std::uint32_t frames         = 0;     // lease_bytes in frames of frame_bytes
     std::uint32_t steps          = 0;     // admission steps (W: 1)
     std::uint32_t layers_per_step = 0;    // L: encoder layers per step
+    std::vector<std::uint32_t> passes;    // how many of `items` each pass encodes, in order: one pass unless divided
 };
 
 // Plans the window over `items` (prompt order) past `reused` tokens. `pass_bytes` is the pass arena
@@ -63,6 +65,14 @@ struct VisionWindowPlan {
                                                   std::size_t pass_bytes, std::size_t staging_bytes,
                                                   std::size_t work_capacity, std::uint64_t frame_bytes,
                                                   std::uint32_t out, std::uint32_t hidden, std::uint32_t depth);
+
+// `plan` for a cache that can lend no more than `limit` bytes: its items in the fewest passes, one behind the other in one
+// window, so that the lease (the whole handoff, the staging and the largest pass's arena) fits. An item is encoded alone in
+// either form, so the rows are the same. `pass_bytes(first, count)` is the arena of that many items from the first-th encoded
+// one on. Nothing: no division fits (an item of the request, or its output, is too large by itself).
+[[nodiscard]] std::optional<VisionWindowPlan> divide_vision_window(
+    const VisionWindowPlan& plan, std::uint64_t limit, std::size_t staging_bytes, std::uint64_t frame_bytes,
+    const std::function<std::size_t(std::size_t, std::size_t)>& pass_bytes);
 
 // The estimated tower time of items with these patch counts and attention pairs (per layer; `depth` layers).
 [[nodiscard]] double vision_seconds(std::uint64_t patches, std::uint64_t attention_pairs, std::uint32_t hidden,

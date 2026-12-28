@@ -242,23 +242,23 @@ void VisionTower::begin(const PromptMedia& item, std::uint32_t first_group, std:
     const std::uint32_t pool = layout.kind == Kind::Video ? kVideoPoolEdge : 1;
     const TowerPlan plan     = make_tower_plan({&grid, 1});
     const auto embed         = make_cuda_embed_schedule(plan);
-    const auto wide          = make_cuda_attention_schedule(plan, true);
+    const auto wide          = make_cuda_segments(plan, true);
     const auto local         = make_cuda_attention_schedule(plan, false);
     const auto merge         = make_cuda_merge_schedule(plan, {&grid, 1}, {&pool, 1});
     const auto upload        = [&](auto* to, const auto& from) { upload_pinned(to, from.data(), from.size() * sizeof(from[0]), stream); };
     upload_pinned(patches_, item.patches->data() + first_group * group * layout.patch_bytes(), n * layout.patch_bytes(), stream);
     upload(embed_, embed);
-    upload(wide_, wide.bounds);
+    upload(wide_, wide);
     upload(local_, local.bounds);
     upload(cosine_, local.cos); // both schedules share the rows' rotation
     upload(sine_, local.sin);
     upload(merge_, merge.taps);
-    const auto segments = [](std::int32_t* at, const auto& schedule) {
-        return Tensor(at, DType::I32, {static_cast<std::int32_t>(schedule.bounds.size())});
+    const auto segments = [](std::int32_t* at, const std::vector<std::int32_t>& bounds) {
+        return Tensor(at, DType::I32, {static_cast<std::int32_t>(bounds.size())});
     };
     geometry_ = CudaVisionGeometry{.embed_schedule = embed_,
                                    .global         = segments(wide_, wide),
-                                   .window         = segments(local_, local),
+                                   .window         = segments(local_, local.bounds),
                                    .cosine         = cosine_,
                                    .sine           = sine_,
                                    .merge_schedule = merge_,
