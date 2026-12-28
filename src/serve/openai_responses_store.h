@@ -74,6 +74,8 @@ public:
     // The record without refreshing its recency: for a request that may still be refused (RX-518).
     [[nodiscard]] std::shared_ptr<const StoredOpenAIResponse> peek(const std::string& id) const;
     void put(StoredOpenAIResponse response);
+    // The input and output Items the stored responses hold, by id, of those in `ids`: the latest response's where several have one.
+    [[nodiscard]] std::unordered_map<std::string, nlohmann::json> items(const std::vector<std::string>& ids) const;
     // Before a stored request runs: throws the capacity error (400 response_store_capacity_exceeded) when its
     // input alone (the context it extends, its input turns and items, its tool identities, and `echoed`, the request's
     // members that the response body repeats) exceeds the store's byte budget, so a request that could never be stored

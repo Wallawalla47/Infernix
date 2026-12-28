@@ -5,6 +5,7 @@
 #include "text/unicode.h"
 
 #include <algorithm>
+#include <chrono>
 #include <unordered_map>
 #include <utility>
 
@@ -33,6 +34,10 @@ namespace {
     }
     document_error(error.what(), "invalid_pdf");
 }
+
+// The turn is a tool's result. An agent sends its whole history again: a PDF in it that the server cannot read would refuse every later
+// turn as well, so there a note says why instead (as omit_tool_result_media's for pictures without vision). One the user attached is refused.
+bool notes_unread(const ChatTurn& turn) noexcept { return turn.role == ChatRole::Tool; }
 
 media::pdf::Error too_many_pages(std::size_t count, std::uint32_t max_pages) {
     return media::pdf::Error(media::pdf::ErrorKind::TooManyPages,
@@ -110,6 +115,8 @@ struct PdfInput {
     std::vector<PdfPageImage> images;          // per page, null for a page without an image
     std::size_t media_before = 0;              // the images and videos ahead of it in the request
     std::uint64_t uses       = 1;              // the parts that hold it
+    bool noted               = false;          // only tool results hold it (notes_unread)
+    std::string unmade;                        // why its page images could not be made
 };
 
 void append_header(std::string& text, const DocumentSource& document, std::string_view title) {
@@ -317,6 +324,26 @@ PdfCache::Entry* PdfCache::find(std::uint64_t hash, std::span<const std::uint8_t
     return nullptr;
 }
 
+PdfCache::Turn::Turn(PdfCache& cache, std::uint64_t hash, const std::function<void()>& checkpoint) : cache_(cache), hash_(hash) {
+    std::unique_lock lock(cache_.mutex_);
+    while (cache_.being_read_.contains(hash_)) {
+        cache_.turn_over_.wait_for(lock, std::chrono::milliseconds(50));
+        if (!checkpoint) { continue; }
+        lock.unlock();
+        checkpoint(); // throws for a request that has ended
+        lock.lock();
+    }
+    cache_.being_read_.insert(hash_);
+}
+
+PdfCache::Turn::~Turn() {
+    {
+        const std::lock_guard lock(cache_.mutex_);
+        cache_.being_read_.erase(hash_);
+    }
+    cache_.turn_over_.notify_all();
+}
+
 void PdfCache::trim() {
     while (bytes_ > capacity_bytes_ && !entries_.empty()) {
         bytes_ -= entries_.back().cost;
@@ -327,12 +354,18 @@ void PdfCache::trim() {
 std::shared_ptr<const std::vector<media::pdf::PageText>>
 PdfCache::text(std::span<const std::uint8_t> bytes, std::uint32_t max_pages, const std::function<void()>& checkpoint) {
     const std::uint64_t hash = hash_bytes(bytes);
-    {
+    const auto kept          = [&]() -> std::shared_ptr<const std::vector<media::pdf::PageText>> {
         const std::lock_guard lock(mutex_);
-        if (const Entry* entry = find(hash, bytes)) {
-            if (entry->text->size() > max_pages) { throw too_many_pages(entry->text->size(), max_pages); }
-            return entry->text;
-        }
+        const Entry* entry = find(hash, bytes);
+        if (entry == nullptr) { return nullptr; }
+        if (entry->text->size() > max_pages) { throw too_many_pages(entry->text->size(), max_pages); }
+        return entry->text;
+    };
+    if (auto text = kept()) { return text; }
+    std::optional<Turn> turn;
+    if (bytes.size() <= capacity_bytes_ / 2U) { // a larger one is not kept: nothing to wait for
+        turn.emplace(*this, hash, checkpoint);
+        if (auto text = kept()) { return text; }
     }
     auto text = std::make_shared<const std::vector<media::pdf::PageText>>(
         media::pdf::read_text(bytes, max_pages, checkpoint));
@@ -351,31 +384,47 @@ PdfCache::text(std::span<const std::uint8_t> bytes, std::uint32_t max_pages, con
     return text;
 }
 
+std::vector<PdfPageImage> PdfCache::cached_images(std::uint64_t hash, std::span<const std::uint8_t> bytes,
+                                                  std::span<const media::pdf::RenderRequest> pages, std::vector<std::size_t>& missing) {
+    std::vector<PdfPageImage> out(pages.size());
+    missing.clear();
+    const std::lock_guard lock(mutex_);
+    const Entry* entry = find(hash, bytes);
+    for (std::size_t position = 0; position < pages.size(); ++position) {
+        if (entry != nullptr) {
+            const auto cached = std::find_if(entry->images.begin(), entry->images.end(), [&](const auto& image) {
+                return same_request(image.first, pages[position]);
+            });
+            if (cached != entry->images.end()) {
+                out[position] = cached->second;
+                continue;
+            }
+        }
+        missing.push_back(position);
+    }
+    return out;
+}
+
 std::vector<PdfPageImage> PdfCache::images(std::span<const std::uint8_t> bytes,
                                            std::span<const media::pdf::RenderRequest> pages,
                                            const std::function<void()>& checkpoint) {
     const std::uint64_t hash = hash_bytes(bytes);
-    std::vector<PdfPageImage> out(pages.size());
-    std::vector<media::pdf::RenderRequest> missing;
     std::vector<std::size_t> missing_positions;
-    {
+    std::vector<PdfPageImage> out = cached_images(hash, bytes, pages, missing_positions);
+    if (missing_positions.empty()) { return out; }
+    const auto known = [&] {
         const std::lock_guard lock(mutex_);
-        const Entry* entry = find(hash, bytes);
-        for (std::size_t position = 0; position < pages.size(); ++position) {
-            if (entry != nullptr) {
-                const auto cached = std::find_if(entry->images.begin(), entry->images.end(), [&](const auto& image) {
-                    return same_request(image.first, pages[position]);
-                });
-                if (cached != entry->images.end()) {
-                    out[position] = cached->second;
-                    continue;
-                }
-            }
-            missing.push_back(pages[position]);
-            missing_positions.push_back(position);
-        }
+        return find(hash, bytes) != nullptr;
+    };
+    std::optional<Turn> turn;
+    if (known()) { // the images of a PDF the cache does not have are not kept: nothing to wait for
+        turn.emplace(*this, hash, checkpoint);
+        out = cached_images(hash, bytes, pages, missing_positions);
+        if (missing_positions.empty()) { return out; }
     }
-    if (missing.empty()) { return out; }
+    std::vector<media::pdf::RenderRequest> missing;
+    missing.reserve(missing_positions.size());
+    for (const std::size_t position : missing_positions) { missing.push_back(pages[position]); }
     std::vector<media::pdf::RenderedPage> rendered = media::pdf::render(bytes, missing, checkpoint);
     for (std::size_t index = 0; index < rendered.size(); ++index) {
         media::pdf::RenderedPage& page = rendered[index];
@@ -462,6 +511,7 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
     std::unordered_map<const DocumentSource*, PdfInput> pdfs;
     std::vector<PdfInput*> pdf_order;
     std::vector<const ContentPart*> other_media;
+    std::unordered_map<const DocumentSource*, std::string> unread; // why, for those of tool results that cannot be read
     PageImageBudget budget(options);
     std::uint32_t total_pages = 0;
     for (const ChatTurn& turn : request.messages) {
@@ -473,8 +523,14 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
             if (part.kind != ContentKind::Document || part.document->format != DocumentSource::Format::Pdf) { continue; }
             if (const auto read = pdfs.find(part.document.get()); read != pdfs.end()) {
                 ++read->second.uses;
+                read->second.noted = read->second.noted && notes_unread(turn);
                 continue;
             }
+            if (unread.contains(part.document.get())) { continue; }
+            const auto refuse = [&](std::string message, std::string code) {
+                if (!notes_unread(turn)) { document_error(std::move(message), std::move(code)); }
+                unread.emplace(part.document.get(), std::move(message));
+            };
             if (!media::pdf::available()) {
                 document_error("PDF documents need PDFium, and this build of Infernix has none",
                                "documents_not_supported");
@@ -493,15 +549,20 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
                                    "pdf_too_many_pages");
                 }
                 total_pages += static_cast<std::uint32_t>(input.text->size());
-            } catch (const media::pdf::Error& error) { pdf_error(error); }
+            } catch (const media::pdf::Error& error) {
+                if (!notes_unread(turn)) { pdf_error(error); }
+                unread.emplace(part.document.get(), error.what());
+                continue;
+            }
             input.sizes        = budget.allocate(*input.text);
             input.media_before = other_media.size();
+            input.noted        = notes_unread(turn);
             const bool has_text = std::any_of(input.text->begin(), input.text->end(),
                                               [](const media::pdf::PageText& page) { return !is_blank(page.text); });
             const bool has_images = std::any_of(input.sizes.begin(), input.sizes.end(),
                                                 [](const media::pdf::RenderSize& size) { return size.width != 0; });
             if (!has_text && !has_images) {
-                document_error(options.vision.prompt_tokens == 0
+                refuse(options.vision.prompt_tokens == 0
                                    ? "the PDF has no text layer (a scanned document?), and this server has no vision "
                                      "input to read its pages as images (start it with --vision)"
                                : std::ranges::none_of(*input.text, [&](const media::pdf::PageText& page) { return budget.smallest(page).width != 0; })
@@ -509,6 +570,7 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
                                    : "the PDF has no text layer (a scanned document?), and no room is left in the "
                                      "request's vision budget for its pages as images",
                                "pdf_no_text");
+                continue;
             }
             pdf_order.push_back(&pdfs.emplace(part.document.get(), std::move(input)).first->second);
         }
@@ -542,7 +604,10 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
             for (std::size_t index = 0; index < requests.size(); ++index) {
                 pdf->images[requests[index].number - 1U] = images[index];
             }
-        } catch (const media::pdf::Error& error) { pdf_error(error); }
+        } catch (const media::pdf::Error& error) {
+            if (!pdf->noted) { pdf_error(error); }
+            pdf->unmade = error.what();
+        }
     }
 
     auto registry = std::make_shared<CitationRegistry>();
@@ -608,12 +673,19 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
                 writer.text += search_result ? "\n</search_result>\n" : "\n</document>\n";
                 break;
             case DocumentSource::Format::Pdf: {
+                if (const auto reason = unread.find(&document); reason != unread.end()) {
+                    writer.text += "[This PDF could not be read: " + reason->second + ".]\n</document>\n";
+                    citable.reset();
+                    break;
+                }
                 const PdfInput& pdf = pdfs.at(&document);
                 for (std::size_t page = 0; page < pdf.text->size(); ++page) {
                     const media::pdf::PageText& text = (*pdf.text)[page];
                     writer.text += "<page number=\"" + std::to_string(text.number) + "\">\n";
                     if (pdf.images[page] != nullptr) {
                         writer.image(*pdf.images[page]);
+                    } else if (!pdf.unmade.empty() && pdf.sizes[page].width != 0) {
+                        writer.text += "[The image of this page could not be made: " + pdf.unmade + ".]\n";
                     } else if (is_blank(text.text)) {
                         // The model would otherwise see an empty page and not know it went unread.
                         writer.text += options.vision.prompt_tokens == 0 ? kPdfPageUnreadWithoutVision

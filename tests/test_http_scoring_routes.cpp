@@ -6,12 +6,16 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -234,6 +238,73 @@ void test_scoring_server() {
           "/v1/score refuses an unknown field before scoring");
 }
 
+// Ten questions over four lanes, one of which (the second) ends only once every other has: it can, because the others go on through the
+// lanes it leaves free. No more than four run at a time, and they are submitted in their order.
+class LanesBackend final : public LoopbackBackend {
+public:
+    LanesBackend() : LoopbackBackend(kModel) { options_.max_concurrency = 4; }
+    const infernix::EngineOptions& engine_options() const override { return options_; }
+    std::vector<infernix::TokenId> tokenize_text(std::string_view text) const override { // the labels are single tokens
+        return {static_cast<infernix::TokenId>(std::hash<std::string_view>{}(text) % 100000)};
+    }
+
+    PreparedRequest prepare(const GenerationRequest& request, GenerationConsumerMode, infernix::GenerationObservationOptions,
+                            std::function<bool()>) const override {
+        const std::lock_guard lock(mutex_);
+        PreparedRequest prepared;
+        prepared.prompt_tokens = static_cast<int>(asked.size()); // which question it is
+        asked.push_back(request.messages.empty() || request.messages.back().content.empty() ? std::string() : request.messages.back().content.back().text);
+        return prepared;
+    }
+
+    GenerationOutcome run(PreparedRequest& prepared, const StreamSink*, std::function<bool()>) override {
+        std::unique_lock lock(mutex_);
+        most = std::max(most, ++running_);
+        if (prepared.prompt_tokens == 1) {
+            changed_.wait_for(lock, std::chrono::seconds(5), [&] { return ended_ == 9; });
+            ended_before_the_long_one = ended_;
+        } else {
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            lock.lock();
+        }
+        ++ended_;
+        --running_;
+        changed_.notify_all();
+        return {};
+    }
+
+    mutable std::vector<std::string> asked;
+    int most = 0, ended_before_the_long_one = 0;
+
+private:
+    infernix::EngineOptions options_;
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    int running_ = 0, ended_ = 0;
+};
+
+void test_decide_fills_free_lanes() {
+    LanesBackend backend;
+    const LoopbackServer server(backend);
+    Json body;
+    body["model"] = kModel;
+    body["state"] = "the evidence";
+    for (int q = 0; q < 10; ++q) {
+        const std::string id                  = "q" + std::to_string(q);
+        body["questions"][id]["type"]         = "noul";
+        body["questions"][id]["instructions"] = "Is it so for number " + std::to_string(q) + "?";
+    }
+    const httplib::Result result = server.post("/v1/decide", body);
+    check(static_cast<bool>(result), "a decision of ten questions got no response");
+    check(backend.ended_before_the_long_one == 9,
+          "the questions behind a long one waited for it: " + std::to_string(backend.ended_before_the_long_one) + " of 9 had ended");
+    check(backend.most == 4, "ten questions over four lanes ran " + std::to_string(backend.most) + " at a time");
+    bool ordered = backend.asked.size() == 10;
+    for (std::size_t q = 0; ordered && q < 10; ++q) { ordered = backend.asked[q].find("number " + std::to_string(q) + "?") != std::string::npos; }
+    check(ordered, "the questions were not submitted in their order");
+}
+
 void test_decide_reads_evidence_once() {
     EvidenceBackend backend;
     backend.run_delay = std::chrono::milliseconds(60);
@@ -337,6 +408,7 @@ int main() {
         test_scoring_server();
         test_generation_server();
         test_decide_reads_evidence_once();
+        test_decide_fills_free_lanes();
         test_media_sources_read_once();
     } catch (const std::exception& exception) {
         std::cerr << "FAIL: " << exception.what() << '\n';

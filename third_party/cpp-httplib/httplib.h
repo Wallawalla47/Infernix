@@ -1935,7 +1935,13 @@ public:
   bool enqueue(std::function<void()> fn) override;
   void shutdown() override;
 
+  // Whether the calling worker, whose connection has been idle for some seconds, should close it because connections wait for a worker
+  // and none can be added: as many say yes as connections wait (Infernix IC-161), once no worker has taken one for 200 ms (one that starts
+  // or ends a job is about to). False outside a pool's worker.
+  static bool should_yield_idle();
+
 private:
+  bool claim_waiting();
   void worker(bool is_dynamic);
   void move_to_finished(std::thread::id id);
   void cleanup_finished_threads();
@@ -1957,6 +1963,8 @@ private:
 
   std::condition_variable cond_;
   std::mutex mutex_;
+  size_t yielding_ = 0; // workers that close an idle connection for a waiting one
+  std::chrono::steady_clock::time_point front_since_; // since when the first of jobs_ has been that
 };
 
 using Logger = std::function<void(const Request &, const Response &)>;
@@ -6474,9 +6482,11 @@ inline bool keep_alive(const std::atomic<socket_t> &svr_sock, socket_t sock,
     if (val < 0) {
       break; // Ssocket error
     } else if (val == 0) {
-      if (steady_clock::now() - start > timeout) {
+      const auto idle = steady_clock::now() - start;
+      if (idle > timeout) {
         break; // Timeout
       }
+      if (idle > seconds{5} && ThreadPool::should_yield_idle()) { break; }
     } else {
       return true; // Ready for read
     }
@@ -11750,9 +11760,12 @@ inline bool ThreadPool::enqueue(std::function<void()> fn) {
 #ifndef CPPHTTPLIB_NO_EXCEPTIONS
     } catch (const std::bad_alloc &) { return false; }
 #endif
+    if (jobs_.size() == 1) { front_since_ = std::chrono::steady_clock::now(); }
 
-    // Spawn a dynamic thread if no idle threads and under max
-    if (idle_thread_count_ == 0 &&
+    // Spawn a dynamic thread if more jobs wait than threads are idle, and under
+    // max (Infernix RX-1015: an idle thread already woken for one job counted
+    // for the next as well, which then waited for some thread to finish).
+    if (jobs_.size() > idle_thread_count_ &&
         threads_.size() + dynamic_threads_.size() < max_thread_count_) {
       cleanup_finished_threads();
 #ifndef CPPHTTPLIB_NO_EXCEPTIONS
@@ -11819,7 +11832,30 @@ inline void ThreadPool::cleanup_finished_threads() {
   finished_threads_.clear();
 }
 
+inline ThreadPool *&current_thread_pool() {
+  static thread_local ThreadPool *pool = nullptr;
+  return pool;
+}
+
+inline bool ThreadPool::should_yield_idle() {
+  ThreadPool *pool = current_thread_pool();
+  return pool != nullptr && pool->claim_waiting();
+}
+
+inline bool ThreadPool::claim_waiting() {
+  // Every idle connection asks each 10 ms: the lock is held for two comparisons.
+  std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+  if (!lock || jobs_.size() <= yielding_ + idle_thread_count_ ||
+      threads_.size() + dynamic_threads_.size() < max_thread_count_ ||
+      std::chrono::steady_clock::now() - front_since_ < std::chrono::milliseconds(200)) {
+    return false;
+  }
+  yielding_++;
+  return true;
+}
+
 inline void ThreadPool::worker(bool is_dynamic) {
+  current_thread_pool() = this;
   for (;;) {
     std::function<void()> fn;
     {
@@ -11846,6 +11882,8 @@ inline void ThreadPool::worker(bool is_dynamic) {
 
       fn = std::move(jobs_.front());
       jobs_.pop_front();
+      if (!jobs_.empty()) { front_since_ = std::chrono::steady_clock::now(); }
+      if (yielding_ > 0) { yielding_--; }
     }
 
     assert(true == static_cast<bool>(fn));

@@ -167,6 +167,34 @@ ChatTurn instruction_turn(const std::string& text) {
 
 } // namespace
 
+void resolve_item_references(RequestJson& body, const OpenAIResponsesStore& store) {
+    const auto input = body.is_object() ? body.find("input") : body.end();
+    if (!body.is_object() || input == body.end() || !input->is_array()) { return; }
+    const auto refers = [](const RequestJson& item) {
+        return item.is_object() && item.contains("type") && item.at("type") == "item_reference" && item.contains("id") && item.at("id").is_string();
+    };
+    std::vector<std::string> ids;
+    for (const RequestJson& item : *input) {
+        if (refers(item)) { ids.push_back(item.at("id").get<std::string>()); }
+    }
+    if (ids.empty()) { return; }
+    const std::unordered_map<std::string, nlohmann::json> stored = store.items(ids);
+    for (RequestJson& item : *input) {
+        if (!refers(item)) { continue; }
+        const std::string id = item.at("id").get<std::string>();
+        const auto found     = stored.find(id);
+        if (found == stored.end()) {
+            ApiError error;
+            error.status  = 404;
+            error.param   = "input";
+            error.code    = "item_not_found";
+            error.message = "Item with id '" + id + "' not found: it was not stored, or its response has left the store";
+            throw ApiException(std::move(error));
+        }
+        item = RequestJson(found->second);
+    }
+}
+
 OpenAIResponsesResolvedPrompt
 resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
                                 OpenAIResponsesStore& store) {
@@ -214,6 +242,8 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
     std::vector<ToolDefinition>& tools = resolved.generation.tools;
     // The first definition each name was loaded with, whether or not the request also declares the name.
     std::unordered_map<std::string, const ToolDefinition*> first_loaded;
+    std::unordered_map<std::string, std::size_t> places; // of each name in `tools`, the first one
+    for (std::size_t i = 0; i < tools.size(); ++i) { places.emplace(tools[i].name, i); }
     for (const ChatTurn& turn : resolved.generation.messages) {
         for (const ToolDefinition& loaded : turn.loaded_tools) {
             const auto earlier = first_loaded.find(loaded.name);
@@ -227,15 +257,12 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
                 continue;
             }
             first_loaded.emplace(loaded.name, &loaded);
-            const auto declared = std::find_if(
-                tools.begin(), tools.end(),
-                [&](const ToolDefinition& tool) { return tool.name == loaded.name; });
-            if (declared == tools.end()) {
+            if (const auto [declared, added] = places.emplace(loaded.name, tools.size()); added) {
                 ToolDefinition declaration = loaded;
                 declaration.deferred       = true;
                 declaration.cache_boundary_after.reset();
                 tools.push_back(std::move(declaration));
-            } else if (!same_loaded_tool_definition(*declared, loaded)) {
+            } else if (!same_loaded_tool_definition(tools[declared->second], loaded)) {
                 // The prompt carries the loaded block's schema while only the request's own declaration is
                 // enforced: two different ones would show the model a schema the constraint does not enforce
                 // (RX-765).

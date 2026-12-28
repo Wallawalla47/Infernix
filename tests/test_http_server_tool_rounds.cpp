@@ -11,6 +11,7 @@
 // for a byte comparison of two builds.
 
 #include "http_loopback_harness.h"
+#include "test_temp_path.h"
 
 #include "serve/http_server.h"
 
@@ -24,12 +25,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -62,7 +65,11 @@ std::string last_logged_finish(const test::LoopbackServer& server) {
 
 class ScriptedBackend final : public test::LoopbackBackend {
 public:
-    ScriptedBackend() : LoopbackBackend(kModel) {}
+    ScriptedBackend() : LoopbackBackend(kModel) { // the request log's first record names these
+        options_.context_cache.hybrid.device_snapshot_slots = 0;
+        options_.context_cache.host_capacity_bytes          = 0;
+    }
+    const infernix::EngineOptions& engine_options() const override { return options_; }
 
     // The next request's script: generation n's outcome, and how its continuations are answered.
     void script(std::function<GenerationOutcome(int)> outcome, Continuation continuation = Continuation::Prepare) {
@@ -131,6 +138,7 @@ public:
     }
 
 private:
+    infernix::EngineOptions options_;
     std::atomic<bool> hold_{false};
     mutable std::atomic<int> finished_{0};
     std::function<GenerationOutcome(int)> outcome_;
@@ -565,10 +573,61 @@ int test_responses(ScriptedBackend& backend, const test::LoopbackServer& server)
 
 } // namespace
 
+// The last request's terminal record of the server's request log.
+Json last_terminal(const std::filesystem::path& log) {
+    std::ifstream in(log);
+    Json last;
+    for (std::string line; std::getline(in, line);) {
+        const Json record = Json::parse(line, nullptr, false);
+        const std::string event = record.value("event", "");
+        if (event == "request_done" || event == "request_error") { last = record; }
+    }
+    return last;
+}
+
+// A response whose first generation returned and whose second could not be prepared, or failed: the request fails as before, and its
+// one record names the generation that ran. A failure of the first names none, nor does a response that finishes.
+int test_completed_in_failures(ScriptedBackend& backend, const test::LoopbackServer& server, const std::filesystem::path& log) {
+    int failures     = 0;
+    const auto throws = [](int) -> GenerationOutcome {
+        throw ApiException(ApiError{.status = 500, .type = "server_error", .message = "failed by the test", .code = "test_failure"});
+    };
+    for (const auto& [path, body, search] :
+         {std::tuple{"/v1/messages", anthropic_body(), kAnthropicSearch}, std::tuple{"/v1/responses", responses_body(), kResponsesSearch}}) {
+        for (const bool stream : {false, true}) {
+            Json request      = body;
+            request["stream"] = stream;
+            const std::string name = std::string(path) + (stream ? " streamed" : "");
+            const auto counts      = [&](const std::string& what, bool error, int generations) {
+                (void)server.post(path, request);
+                const Json record = last_terminal(log);
+                const GenerationOutcome one = generation({search});
+                const Json completed        = record.value("completed", Json::object());
+                failures += check(record.value("event", "") == (error ? "request_error" : "request_done") &&
+                                      completed.value("generations", 0) == generations &&
+                                      completed.value("completion_tokens", 0) == generations * one.completion_tokens &&
+                                      completed.value("prompt_tokens", 0) == generations * one.prompt_tokens,
+                                  name + ": " + what + " " + record.dump());
+            };
+            backend.script([&](int) { return generation({search}); }, Continuation::Refuse);
+            counts("a continuation that cannot be prepared", true, 1);
+            backend.script([&](int n) { return n == 0 ? generation({search}) : throws(n); });
+            counts("a second generation that fails", true, 1);
+            backend.script(throws);
+            counts("a first generation that fails", true, 0);
+            backend.script([&](int n) { return n == 0 ? generation({search}) : generation({}, "Sunny."); });
+            counts("a response that finishes", false, 0);
+        }
+    }
+    return failures;
+}
+
 int main() try {
     ScriptedBackend backend;
-    const test::LoopbackServer server(backend);
+    const std::filesystem::path log = infernix::test::unique_temp_path("tool_rounds.jsonl");
+    const test::LoopbackServer server(backend, std::chrono::seconds(30), [&](ServeOptions& options) { options.request_log_jsonl = log.string(); });
     int failures = 0;
+    failures += test_completed_in_failures(backend, server, log);
     failures += test_anthropic(backend, server);
     failures += test_responses(backend, server);
     if (failures != 0) {

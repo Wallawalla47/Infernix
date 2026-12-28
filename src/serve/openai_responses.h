@@ -116,6 +116,10 @@ void inherit_tool_identities(OpenAIResponsesCreateRequest& request, const OpenAI
 void check_openai_response_capacity(const OpenAIResponsesStore& store, const OpenAIResponsesCreateRequest& request,
                                     const OpenAIResponseContext& previous);
 
+// Puts the stored Items in the place of the `item_reference` Items that name them in `body`'s input, before it is parsed. An id the store
+// does not hold (never stored, or evicted since) refuses the request (item_not_found).
+void resolve_item_references(RequestJson& body, const OpenAIResponsesStore& store);
+
 OpenAIResponsesCreateRequest parse_openai_responses_create_request(const RequestJson& body,
                                                                    const RequestLimits& limits);
 

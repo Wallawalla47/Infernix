@@ -100,6 +100,8 @@ private:
         RequestLifecycle(const RequestLifecycle&)            = delete;
         RequestLifecycle& operator=(const RequestLifecycle&) = delete;
 
+        // A generation of a response that may run several has returned; a failure after it names it (CompletedGenerations).
+        void generated(const GenerationOutcome& outcome);
         void done(const GenerationOutcome& outcome);
         void failure(const RequestFailure& failure);
         // A failure after the request's record (a terminal event or the transfer that did not reach the client):
@@ -122,8 +124,12 @@ private:
 
         HttpServer* owner_ = nullptr;
         RequestLogContext context_;
+        [[nodiscard]] CompletedGenerations completed() const;
+
         std::atomic<State> state_{State::Pending};
         std::atomic<bool> response_failed_{false};
+        mutable std::mutex completed_mutex_; // the connection's release may report a failure from another thread
+        CompletedGenerations completed_;
     };
 
     [[nodiscard]] std::shared_ptr<RequestLifecycle> begin_request(RequestLogContext context);
@@ -159,7 +165,8 @@ private:
     [[nodiscard]] infernix::GenerationProgressObserver progress_observer(std::uint64_t request_id);
     void record_request_rejected(const RequestRejectionLogContext& context);
     void record_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
-    void record_request_failure(const RequestLogContext& context, const RequestFailure& failure);
+    void record_request_failure(const RequestLogContext& context, const RequestFailure& failure,
+                                const CompletedGenerations& completed);
     void record_response_failure(std::uint64_t request_id, const RequestFailure& failure);
     void record_throughput(const ThroughputReport& report);
     [[nodiscard]] std::string metrics_json_body() const;

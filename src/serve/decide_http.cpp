@@ -1,5 +1,6 @@
 #include "serve/http_server.h"
 
+#include "core/scoped_threads.h"
 #include "serve/decide.h"
 #include "serve/http_transport.h"
 #include "serve/openai_common.h"
@@ -7,10 +8,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -71,8 +75,8 @@ ApiError internal_error(std::string message, std::string code) {
 } // namespace
 
 void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& res) {
-    // The decision's --pending-timeout-ms window (DR-665): its evidence reads and its first wave of questions share
-    // it instead of each taking a fresh one; a later wave's window starts with the wave (RX-731).
+    // The decision's --pending-timeout-ms window (DR-665): its evidence reads and its first question share
+    // it instead of each taking a fresh one; a later question's window starts when it is submitted (RX-731).
     const std::chrono::steady_clock::time_point deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
     DecideRequest request;
@@ -102,7 +106,6 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
     }
 
     struct QuestionRun {
-        GenerationRequest generation;
         std::vector<infernix::MediaGeometry> media;
         std::optional<PreparedRequest> prepared;
         std::shared_ptr<RequestLifecycle> lifecycle;
@@ -116,14 +119,12 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
     const auto disconnected = [&req] { return client_disconnected(req); };
     std::vector<QuestionRun> runs(request.questions.size());
     const std::string evidence = decide_evidence(request);
-    for (std::size_t q = 0; q < runs.size(); ++q) {
-        runs[q].generation =
-            question_request(request, request.questions[q], decide_labels_, evidence, schedules[q]);
-        runs[q].generation.pending_deadline = deadline;
-    }
 
-    const auto prepare = [&](QuestionRun& run) {
+    // A question's request holds the evidence, pictures included: it is built when its turn comes and ends here.
+    const auto prepare = [&](std::size_t q, std::chrono::steady_clock::time_point pending) {
+        QuestionRun& run           = runs[q];
         const std::uint64_t req_id = ++request_seq_;
+        GenerationRequest generation;
         const RequestLogMetadata metadata{
             .http_request_id        = res.get_header_value("x-request-id"),
             .model                  = public_model_id_,
@@ -135,25 +136,27 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
             .proxy_id               = client_header_id(req, "x-infernix-proxy-id"),
         };
         try {
+            generation                  = question_request(request, request.questions[q], decide_labels_, evidence, schedules[q]);
+            generation.pending_deadline = pending;
             run.prepared.emplace(service_->prepare(
-                run.generation, GenerationConsumerMode::Aggregate,
+                generation, GenerationConsumerMode::Aggregate,
                 infernix::GenerationObservationOptions{.phase_timings = true,
                                                        .first_token   = first_token_observer(),
                                                        .progress      = progress_observer(req_id)},
                 disconnected));
             run.media = run.prepared->media;
             run.lifecycle = begin_request(make_request_log_context(
-                req_id, "decide", run.generation, metadata, *run.prepared));
+                req_id, "decide", generation, metadata, *run.prepared));
         } catch (const ApiException& exception) {
             run.prepared.reset(); // a throw after prepare (the log record's start): finish must not run it
             record_request_rejected(make_request_rejection_log_context(
-                req_id, "decide", run.generation, metadata, exception.error()));
+                req_id, "decide", generation, metadata, exception.error()));
             run.error = exception.error();
         } catch (const std::exception& exception) {
             run.prepared.reset(); // as above: no lifecycle to report its outcome to
             ApiError error = internal_error(exception.what(), "internal_error");
             record_request_rejected(make_request_rejection_log_context(
-                req_id, "decide", run.generation, metadata, error));
+                req_id, "decide", generation, metadata, error));
             run.error = std::move(error);
         }
     };
@@ -208,25 +211,79 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
         run.prepared.reset();
     };
 
+    // Questions `begin` to `end - 1` are submitted together. This server held them back while earlier ones ran, not the Engine's queue
+    // (RX-731): their pending window starts now, so waiting for a sibling's execution never spends it.
+    const auto submit = [&](std::size_t begin, std::size_t end) {
+        const auto pending = std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
+        for (std::size_t q = begin; q < end; ++q) { prepare(q, pending); }
+    };
+
     // The first question runs alone so that its prompt state is cached before its siblings
-    // submit: every later question over the same state then reuses the evidence prefix. The rest
-    // run in waves of the Engine's lane count, each wave fully submitted before any is awaited.
-    const std::size_t wave = std::max<std::size_t>(1, service_->engine_options().max_concurrency);
-    prepare(runs.front());
+    // submit: every later question over the same state then reuses the evidence prefix. The rest take the Engine's lanes, a waiting
+    // question as soon as one is free: a generated answer can be many times longer than its siblings'.
+    std::size_t lanes = std::max<std::size_t>(1, service_->engine_options().max_concurrency);
+    prepare(0, deadline);
     finish(runs.front(), request.questions.front(), schedules.front());
-    for (std::size_t begin = 1; begin < runs.size() && !disconnected(); begin += wave) {
-        const std::size_t end = std::min(runs.size(), begin + wave);
-        // A later wave was held back by this server while the earlier questions ran, not by the Engine's queue
-        // (RX-731): its pending window starts when it does, so waiting for a sibling's execution never spends it.
-        const std::chrono::steady_clock::time_point wave_deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
-        for (std::size_t q = begin; q < end; ++q) {
-            runs[q].generation.pending_deadline = wave_deadline;
-            prepare(runs[q]);
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<std::size_t> submitted; // whose answers no thread awaits yet
+    std::size_t running = 0;
+    bool closed         = false;
+    ScopedThreads waiting([&] {
+        {
+            const std::lock_guard lock(mutex);
+            closed = true;
         }
-        for (std::size_t q = begin; q < end; ++q) {
-            finish(runs[q], request.questions[q], schedules[q]);
+        changed.notify_all();
+    });
+    if (lanes > 1 && runs.size() - 1 > lanes) {
+        waiting.reserve(lanes);
+        const auto answer = [&] {
+            for (;;) {
+                std::unique_lock lock(mutex);
+                changed.wait(lock, [&] { return closed || !submitted.empty(); });
+                if (submitted.empty()) { return; }
+                const std::size_t q = submitted.front();
+                submitted.pop_front();
+                lock.unlock();
+                finish(runs[q], request.questions[q], schedules[q]);
+                lock.lock();
+                --running;
+                lock.unlock();
+                changed.notify_all();
+            }
+        };
+        while (waiting.size() < lanes && waiting.try_start(answer) == nullptr) {}
+    }
+    if (waiting.empty()) { // they all fit, they run one by one, or no thread could start
+        for (std::size_t begin = 1; begin < runs.size() && !disconnected(); begin += lanes) {
+            const std::size_t end = std::min(runs.size(), begin + lanes);
+            submit(begin, end);
+            for (std::size_t q = begin; q < end; ++q) { finish(runs[q], request.questions[q], schedules[q]); }
         }
+    } else {
+        lanes = waiting.size();
+        for (std::size_t next = 1; next < runs.size();) {
+            std::size_t free = 0;
+            {
+                std::unique_lock lock(mutex);
+                changed.wait(lock, [&] { return running < lanes; });
+                // Questions read at one position end in the same prompt call, and the Engine computes what stands in its queue
+                // together: the lanes of such a group are given out together again, not one by one as its answers come in.
+                changed.wait_for(lock, std::chrono::milliseconds(2), [&] { return running == 0; });
+                free = lanes - running;
+            }
+            if (disconnected()) { break; }
+            const std::size_t end = std::min(runs.size(), next + free);
+            submit(next, end);
+            {
+                const std::lock_guard lock(mutex);
+                running += end - next;
+                for (; next < end; ++next) { submitted.push_back(next); }
+            }
+            changed.notify_all();
+        }
+        waiting.join();
     }
 
     RequestJson answers         = RequestJson::object();

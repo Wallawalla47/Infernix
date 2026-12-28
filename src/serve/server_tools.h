@@ -74,6 +74,7 @@ struct ServerRoundCalls {
 // tools and ended its turn has its round appended to `continuation`, and the next generation runs, until one answers
 // or calls a client tool, or a limit ends the response. `prepared` ends holding the last generation's request (and
 // its ingress reservation); `rounds` receives each continued round. The protocol supplies
+//   void generated(const GenerationOutcome&)           a generation as it returns, before a step that can throw;
 //   ServerRoundCalls calls(const GenerationOutcome&)  classifies the calls and executes the server's;
 //   bool limit_reached()                               a limit of its own, read after calls();
 //   void keep()                                        a continued round, after it joined `rounds`;
@@ -86,6 +87,7 @@ void run_server_tool_rounds(GenerationBackend& service, PreparedRequest& prepare
                             std::span<const std::string> server_tool_names, Protocol& protocol) {
     for (;;) {
         GenerationOutcome outcome = service.run(prepared, sink, is_cancelled);
+        protocol.generated(outcome);
         ServerRoundCalls calls    = protocol.calls(outcome);
         // A generation continues only when its turn ended in server calls alone; a server call in a turn that also
         // calls a client tool, or that the output limit cut, still runs, so the history the client sends back

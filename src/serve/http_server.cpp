@@ -363,8 +363,22 @@ void HttpServer::RequestLifecycle::done(const GenerationOutcome& outcome) {
     owner_->live_requests_.end(context_.id);
 }
 
+void HttpServer::RequestLifecycle::generated(const GenerationOutcome& outcome) {
+    const std::lock_guard lock(completed_mutex_);
+    ++completed_.generations;
+    completed_.prompt_tokens += static_cast<std::uint64_t>(std::max(outcome.prompt_tokens, 0));
+    completed_.reused_prompt_tokens += outcome.reused_prompt_tokens;
+    completed_.completion_tokens += static_cast<std::uint64_t>(std::max(outcome.completion_tokens, 0));
+    completed_.seconds += outcome.timings.total_seconds;
+}
+
+CompletedGenerations HttpServer::RequestLifecycle::completed() const {
+    const std::lock_guard lock(completed_mutex_);
+    return completed_;
+}
+
 void HttpServer::RequestLifecycle::failure(const RequestFailure& failure) {
-    if (claim(State::Error)) { owner_->record_request_failure(context_, failure); }
+    if (claim(State::Error)) { owner_->record_request_failure(context_, failure, completed()); }
     owner_->live_requests_.end(context_.id);
 }
 
@@ -375,7 +389,7 @@ void HttpServer::RequestLifecycle::response_failure(const RequestFailure& failur
 
 void HttpServer::RequestLifecycle::transport_failure(const RequestFailure& failure) {
     if (claim(State::Error)) {
-        owner_->record_request_failure(context_, failure);
+        owner_->record_request_failure(context_, failure, completed());
         owner_->live_requests_.end(context_.id);
         return;
     }
@@ -459,15 +473,15 @@ void HttpServer::record_request_done(const RequestLogContext& context,
     run_recorder("operational log", [&] { operational_log_.request_done(context, outcome); });
 }
 
-void HttpServer::record_request_failure(const RequestLogContext& context,
-                                        const RequestFailure& failure) {
+void HttpServer::record_request_failure(const RequestLogContext& context, const RequestFailure& failure,
+                                        const CompletedGenerations& completed) {
     const bool cancelled = failure_counts_as_cancelled(failure);
     run_recorder("metrics", [&] { metrics_.failed(cancelled); });
     run_recorder("metrics history", [&] { metrics_json_history_.failure(context, cancelled); });
     run_recorder("console statistics", [&] {
         if (console_stats_) { console_stats_->request_failure(failure); }
     });
-    run_recorder("request log", [&] { request_jsonl_.write_request_error(context, failure.machine_message); });
+    run_recorder("request log", [&] { request_jsonl_.write_request_error(context, failure.machine_message, completed); });
     run_recorder("operational log", [&] { operational_log_.request_failure(context, failure); });
 }
 

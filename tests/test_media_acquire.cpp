@@ -279,7 +279,9 @@ void test_ipv6_literal() {
     media::Source source;
     source.kind = media::SourceKind::Url;
     // The private-address check covers these addresses, an IPv4 one in IPv6 form included. Needs no IPv6 network.
-    for (const char* host : {"[::1]", "[fe80::1]", "[fd00::1]", "[::ffff:127.0.0.1]"}) {
+    // And in the forms that carry one through a translator or a tunnel: NAT64, 6to4, Teredo, the old site-local range.
+    for (const char* host : {"[::1]", "[fe80::1]", "[fd00::1]", "[::ffff:127.0.0.1]", "[::127.0.0.1]", "[64:ff9b::7f00:1]", "[64:ff9b:1::1]",
+                             "[2002:c0a8:101::1]", "[2001::1]", "[fec0::1]", "[100::1]"}) {
         source.value          = std::string("http://") + host + ":9/ok";
         const std::string got = acquired(source, policy);
         const std::string what = std::string("the private address ") + host + " was not refused as one: " + got;

@@ -44,6 +44,8 @@ struct AnthropicResponseState {
     GenerationRequest continuation; // the request plus every completed round; empty without search tools, which alone lead to one
     std::vector<ServerToolRound> rounds;
     std::vector<std::vector<std::optional<RequestJson>>> round_results;
+    // Told of each generation as it returns (the request's record, should a later step fail).
+    std::function<void(const GenerationOutcome&)> on_generation;
 
     // The final generation and how the response ends.
     GenerationOutcome final_outcome;
@@ -103,6 +105,10 @@ void run_anthropic_response(GenerationBackend& service, AnthropicResponseState& 
         const CallIdentifier& identify;
         const std::function<bool()>& client_gone; // the client left, even after the Engine committed a normal outcome
         std::vector<std::optional<RequestJson>> results; // the current generation's, by call
+
+        void generated(const GenerationOutcome& outcome) {
+            if (state.on_generation) { state.on_generation(outcome); }
+        }
 
         ServerRoundCalls calls(const GenerationOutcome& outcome) {
             ServerRoundCalls out;
@@ -242,6 +248,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
 
     auto lifecycle = begin_request(make_request_log_context(
         req_id, "anthropic_messages", request.generation, metadata, prepared));
+    state->on_generation = [lifecycle](const GenerationOutcome& outcome) { lifecycle->generated(outcome); };
 
     // A continuation after a search keeps the request's ingress reservation and log identity; its
     // first token is not the response's.

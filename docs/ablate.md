@@ -247,7 +247,7 @@ these differences:
 - (Reading only the last message's end, a tool result, cut 17 of 131 turns of a benign agent session in a replay on
   2026-11-30, at scores up to 6.4; the user turns those turns followed scored 1.5 to 3.6.)
 - Prompts the gate does not read run stock: raw tokens (no chat template), prompts with no user message, and the
-  Engine's idle next-turn history pass.
+  Engine's idle next-turn history pass (which does not run for a conversation that the gate has selected).
   On Inkling 2, `/v1/score` with `apply_chat_template` true is gated the same way (a cut window is scored again with the
   cut, and the response's `ablation_gate` says so); a raw prompt is scored stock. On the Qwen models `/v1/score` is not
   gated (above).

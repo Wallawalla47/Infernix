@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace infernix::serve {
@@ -160,6 +161,33 @@ std::shared_ptr<const StoredOpenAIResponse> OpenAIResponsesStore::peek(const std
     std::lock_guard lock(mutex_);
     const auto found = records_.find(id);
     return found == records_.end() ? std::shared_ptr<const StoredOpenAIResponse>{} : found->second.response;
+}
+
+std::unordered_map<std::string, nlohmann::json> OpenAIResponsesStore::items(const std::vector<std::string>& ids) const {
+    std::vector<std::shared_ptr<const StoredOpenAIResponse>> responses; // the latest used first
+    {
+        std::lock_guard lock(mutex_);
+        responses.reserve(records_.size());
+        for (const std::string& id : lru_) {
+            if (const auto found = records_.find(id); found != records_.end()) { responses.push_back(found->second.response); }
+        }
+    }
+    const std::unordered_set<std::string> wanted(ids.begin(), ids.end());
+    std::unordered_map<std::string, nlohmann::json> out;
+    const auto take = [&](const nlohmann::json& item) {
+        const auto id = item.is_object() ? item.find("id") : item.end();
+        if (item.is_object() && id != item.end() && id->is_string() && wanted.contains(id->get_ref<const std::string&>())) {
+            out.try_emplace(id->get<std::string>(), item);
+        }
+    };
+    for (const auto& response : responses) {
+        if (out.size() == wanted.size()) { break; }
+        if (const auto output = response->response.find("output"); output != response->response.end() && output->is_array()) {
+            for (const nlohmann::json& item : *output) { take(item); }
+        }
+        for (const nlohmann::json& item : response->input_items) { take(item); }
+    }
+    return out;
 }
 
 void OpenAIResponsesStore::check_input_capacity(

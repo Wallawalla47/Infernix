@@ -571,7 +571,7 @@ std::vector<const ContentPart*> images_of(const GenerationRequest& request) {
 
 // Two requests rendering the same page at once (audit 2026-11-18 F-16): the page is cached and counted once, whichever
 // stores it first (the second appended a duplicate and counted its bytes again, so the cache evicted early). Each
-// render waits in its first checkpoint until both have missed the cache.
+// request waits in its first checkpoint until both have missed the cache. One of them draws the page; the other gets that image.
 int test_pdf_cache_concurrent_render() {
     if (!infernix::media::pdf::available()) { return 0; }
     infernix::serve::PdfCache cache(64ULL << 20);
@@ -594,6 +594,7 @@ int test_pdf_cache_concurrent_render() {
     first.join();
     second.join();
     const std::size_t image_bytes = images[0].empty() || !images[0][0] ? 0 : images[0][0]->size();
+    if (images[0] != images[1]) { return check(false, "a page two requests asked for at once was drawn twice"); }
     return check(arrived.load() == 2 && image_bytes != 0 && cache.retained_bytes() == text_bytes + image_bytes,
                  "a page two requests rendered at once was cached twice (retained " +
                      std::to_string(cache.retained_bytes() - text_bytes) + " bytes for a " +
@@ -879,6 +880,18 @@ int test_pdf() {
                                                   pdf_options(0, 0));
                       }) == "invalid_pdf",
                       "bytes that are not a PDF were accepted");
+
+    { // In a tool's result, which an agent sends again on every turn, a note says why instead; beside it a good PDF is read.
+        GenerationRequest request = pdf_request({std::vector<std::uint8_t>{'n', 'o', 't'}, pdf}, false);
+        for (infernix::serve::ChatTurn& turn : request.messages) { turn.role = infernix::ChatRole::Tool; }
+        const DocumentResolution noted = resolve_documents(request, pdf_options(0, 0));
+        std::string text;
+        for (const auto& turn : noted.request->messages) {
+            for (const auto& part : turn.content) { text += part.text; }
+        }
+        failures += check(text.find("[This PDF could not be read: ") != std::string::npos && text.find("It has two sentences.") != std::string::npos,
+                          "an unreadable PDF in a tool result: " + text);
+    }
 
     // Page citations: the sentences a tag names, located by page.
     DocumentResolution cited = resolve_documents(pdf_request({pdf}, true), pdf_options(0, 0));

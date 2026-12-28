@@ -48,6 +48,8 @@ struct ResponseRounds {
     std::vector<std::vector<std::string>> round_call_ids;
     std::vector<std::vector<std::optional<OpenAIToolSearchExecution>>> round_searches;
     std::size_t hosted_calls = 0;
+    // Told of each generation as it returns (the request's record, should a later step fail).
+    std::function<void(const GenerationOutcome&)> on_generation;
 
     GenerationOutcome final_outcome;
     std::vector<std::string> final_call_ids;
@@ -100,6 +102,10 @@ void run_openai_response(GenerationBackend& service, const OpenAIResponsesCreate
         const std::function<bool()>& client_gone; // the client left, even after the Engine committed a normal outcome
         std::vector<std::string> call_ids;                             // the current generation's, by call
         std::vector<std::optional<OpenAIToolSearchExecution>> searches; // likewise
+
+        void generated(const GenerationOutcome& outcome) {
+            if (state.on_generation) { state.on_generation(outcome); }
+        }
 
         ServerRoundCalls calls(const GenerationOutcome& outcome) {
             const std::size_t count = outcome.tool_calls.size();
@@ -363,16 +369,17 @@ Json paginated_input_items(const httplib::Request& request, const std::vector<Js
         throw ApiException(std::move(error));
     }
 
-    std::vector<Json> ordered = stored_items;
-    if (order == "desc") { std::reverse(ordered.begin(), ordered.end()); }
-    std::size_t begin = 0;
+    // The stored Items in the page's order: only the page's own are copied.
+    const std::size_t count = stored_items.size();
+    const auto at           = [&](std::size_t index) -> const Json& { return stored_items[order == "desc" ? count - 1 - index : index]; };
+    std::size_t begin       = 0;
     if (request.has_param("after")) {
         const std::string after = request.get_param_value("after");
-        const auto found = std::find_if(ordered.begin(), ordered.end(), [&](const Json& item) {
-            return item.contains("id") && item.at("id").is_string() &&
-                   item.at("id").get<std::string>() == after;
-        });
-        if (found == ordered.end()) {
+        while (begin < count && !(at(begin).contains("id") && at(begin).at("id").is_string() &&
+                                  at(begin).at("id").get_ref<const std::string&>() == after)) {
+            ++begin;
+        }
+        if (begin == count) {
             ApiError error;
             error.status  = 400;
             error.param   = "after";
@@ -380,12 +387,12 @@ Json paginated_input_items(const httplib::Request& request, const std::vector<Js
             error.message = "after does not identify an input Item in this response";
             throw ApiException(std::move(error));
         }
-        begin = static_cast<std::size_t>(std::distance(ordered.begin(), found)) + 1;
+        ++begin;
     }
-    const std::size_t end = std::min(ordered.size(), begin + static_cast<std::size_t>(limit));
+    const std::size_t end = std::min(count, begin + static_cast<std::size_t>(limit));
     Json data             = Json::array();
     for (std::size_t index = begin; index < end; ++index) {
-        Json item = ordered[index];
+        Json item = at(index);
         if (!include_image_urls) { redact_input_image_urls(item); }
         data.push_back(std::move(item));
     }
@@ -393,7 +400,7 @@ Json paginated_input_items(const httplib::Request& request, const std::vector<Js
                 {"data", data},
                 {"first_id", data.empty() ? Json(nullptr) : data.front().at("id")},
                 {"last_id", data.empty() ? Json(nullptr) : data.back().at("id")},
-                {"has_more", end < ordered.size()}};
+                {"has_more", end < count}};
 }
 
 } // namespace
@@ -406,7 +413,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         require_generation();
         RequestLimits limits;
         limits.default_max_tokens = options_.default_max_tokens;
-        const auto body           = parse_json_body(req);
+        auto body                 = parse_json_body(req);
+        resolve_item_references(body, openai_responses_store_);
         request                   = parse_openai_responses_create_request(body, limits);
         request.prompt.model = resolve_openai_model(request.prompt.model, public_model_id_, options_.any_model_name);
         resolved = resolve_openai_responses_prompt(request.prompt, openai_responses_store_);
@@ -492,6 +500,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         });
     };
     ResponseRounds rounds;
+    rounds.on_generation = [lifecycle](const GenerationOutcome& outcome) { lifecycle->generated(outcome); };
     // Only a hosted tool search continues the conversation; otherwise its copy is not needed.
     if (request.prompt.tool_search && request.prompt.tool_search->server) {
         rounds.continuation = std::move(resolved.generation);
@@ -733,6 +742,7 @@ void HttpServer::handle_response_input_tokens(const httplib::Request& req, httpl
         // The SDKs' input_tokens.count() takes the model as optional: the one that is served.
         RequestJson body = parse_json_body(req);
         if (body.is_object() && (!body.contains("model") || body.at("model").is_null())) { body["model"] = public_model_id_; }
+        resolve_item_references(body, openai_responses_store_);
         OpenAIResponsesPromptRequest request = parse_openai_responses_input_tokens_request(body, limits);
         request.model = resolve_openai_model(request.model, public_model_id_, options_.any_model_name);
         OpenAIResponsesResolvedPrompt resolved =

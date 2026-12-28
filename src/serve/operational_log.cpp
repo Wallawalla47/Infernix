@@ -314,6 +314,12 @@ OperationalRecord render_request_done(const RequestLogContext& context,
             << '/' << product::format_pretty_count(outcome.speculative.drafted_tokens) << " ("
             << product::format_pretty_percent(acceptance) << ')';
     }
+    // A drafter that stood still for a quarter of the reply or more: a penalty, a neighbour, a short answer or its own policy.
+    if (const std::uint64_t steps = outcome.speculative.rounds + outcome.speculative.fallback_steps;
+        outcome.speculative.backend != infernix::SpeculativeBackend::None && steps >= 16 && 4 * outcome.speculative.fallback_steps >= steps) {
+        out << " | " << product::format_pretty_count(outcome.speculative.fallback_steps) << " of " << product::format_pretty_count(steps)
+            << " steps without drafts";
+    }
     if (outcome.speculative.ngram_rounds != 0) {
         out << " | ngram "
             << product::format_pretty_count(outcome.speculative.ngram_accepted_tokens) << '/'

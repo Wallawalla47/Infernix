@@ -688,6 +688,21 @@ int main() {
                           std::string::npos,
                       "cancelled prefill rate must use completed work, not the remaining prompt");
     {
+        // IC-27: a reply that ran a quarter of its steps or more without drafts says so; a few of them, or a server without a drafter, do not.
+        GenerationOutcome plain;
+        plain.completion_tokens                = 60;
+        plain.speculative.backend              = infernix::SpeculativeBackend::DFlash2;
+        plain.speculative.rounds               = 10;
+        plain.speculative.fallback_steps       = 30;
+        const auto line                        = [&] { return render_request_done(context, plain).message; };
+        failures += check(line().find("30 of 40 steps without drafts") != std::string::npos, ("a request that hardly drafted does not say so: " + line()).c_str());
+        plain.speculative.fallback_steps = 2;
+        failures += check(line().find("without drafts") == std::string::npos, "two plain steps are no news");
+        plain.speculative.fallback_steps = 30;
+        plain.speculative.backend        = infernix::SpeculativeBackend::None;
+        failures += check(line().find("without drafts") == std::string::npos, "a server without a drafter names its drafts");
+    }
+    {
         // A response that continued after a server-side tool (issue #98): two generations of three tokens decoded
         // four in their 80 ms of decode, each first token coming from its generation's prefill.
         GenerationOutcome generation;
@@ -1100,6 +1115,13 @@ int main() {
     failures += check(error.at("event") == "request_error", "request error event mismatch");
     failures += check(error.at("error").at("message") == "generation failed",
                       "request error message missing");
+    failures += check(!error.contains("completed"), "an error before any generation finished names completed ones");
+    const Json later = Json::parse(format_request_error_json(
+        "serve-test", 4000, context, "tool failed",
+        {.generations = 2, .prompt_tokens = 300, .reused_prompt_tokens = 100, .completion_tokens = 40, .seconds = 1.5}));
+    failures += check(later.at("completed") == Json{{"generations", 2}, {"prompt_tokens", 300}, {"reused_prompt_tokens", 100},
+                                                    {"completion_tokens", 40}, {"seconds", 1.5}},
+                      "an error after two generations does not name them");
 
     const OperationalRecord internal_failure = render_request_failure(
         context,

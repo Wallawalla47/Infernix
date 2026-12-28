@@ -545,6 +545,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     out.instance = std::make_unique<MuseGlimmerInstance>(std::move(backing), std::move(draft_backing), bindings,
                                                          options, lora ? &*lora : nullptr, loras.always ? &*loras.always : nullptr, ablate ? &*ablate : nullptr, std::move(chat_template));
     auto& instance = *out.instance;
+    if (options.purpose == EnginePurpose::Generation) { report_unused_kept_ssd_files(options); }
     StartupPhaseScope initialize(options.startup_observer, StartupPhase::ProgramInitialize);
     std::unique_ptr<DFlash2Drafter> drafter;
     if (drafted) {

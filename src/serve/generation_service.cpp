@@ -994,6 +994,8 @@ void GenerationService::schedule_next_turn(PreparedRequest& prepared,
         outcome.finish_reason != infernix::FinishReason::StopString) {
         return;
     }
+    // The pass runs stock: a conversation that the gate has selected resumes from its own states and would never read this one's.
+    if (outcome.ablation_gate && outcome.ablated) { return; }
     try {
         infernix::ChatMessage reply;
         reply.role = ChatRole::Assistant;
@@ -1076,6 +1078,12 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     }
     if (tokens.empty()) { bad_request("the prompt encodes to no tokens", "prompt", "empty_prompt"); }
     outcome.prompt_tokens                       = static_cast<std::uint32_t>(tokens.size());
+    // A prompt that fills the window leaves no room for any continuation: refused before that is read.
+    if (tokens.size() >= engine_->options().max_context && !request.continuation.empty()) {
+        bad_request("the prompt alone is " + std::to_string(tokens.size()) + " tokens, which leaves a continuation no room in the scoring window of " +
+                        std::to_string(engine_->options().max_context),
+                    "continuation", "context_length_exceeded");
+    }
     const std::vector<infernix::TokenId> scored = engine_->tokenize_text(request.continuation);
     check_control();
     if (scored.empty()) {
@@ -1094,6 +1102,7 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     score_options.hidden_states_at_last_user_end = request.hidden_states_at_last_user_end;
     score_options.prompt_templated     = request.apply_chat_template; // --dynamic-ablation reads a templated prompt
     score_options.prompt_thinking      = prompt_thinking;
+    score_options.shared_prompt        = true; // several continuations of one prompt come as one request each
     infernix::ScoreResult result;
     {
         // The scoring Engine's turn, in arrival order (ScoreQueue): a request whose client disconnects, or that is

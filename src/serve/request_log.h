@@ -21,7 +21,7 @@ class logger;
 
 namespace infernix::serve {
 
-inline constexpr int kRequestLogSchemaVersion        = 34;
+inline constexpr int kRequestLogSchemaVersion        = 35;
 inline constexpr const char* kRequestLogArtifactType = "infernix_serve_request_log";
 
 struct ServerLogEnvironment {
@@ -34,6 +34,7 @@ struct ServerLogEnvironment {
     std::string cuda_compile_version;
     std::string cuda_runtime_version;
     std::string cuda_driver_version;
+    std::optional<std::uint32_t> tdr_delay_seconds; // Windows: after how long it resets a GPU that does not answer
 };
 
 // Pure JSON formatters are public to repository tests. Each return value is one complete JSON
@@ -61,7 +62,8 @@ std::string format_request_done_json(const std::string& server_instance_id,
                                      const GenerationOutcome& outcome);
 std::string format_request_error_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp_unix_ms,
-                                      const RequestLogContext& context, const std::string& message);
+                                      const RequestLogContext& context, const std::string& message,
+                                      const CompletedGenerations& completed = {});
 std::string format_throughput_json(const std::string& server_instance_id,
                                    std::uint64_t timestamp_unix_ms, const ThroughputReport& report);
 
@@ -98,7 +100,7 @@ public:
                                   const infernix::GenerationSchedulingObservation& observation);
     void write_request_rejected(const RequestRejectionLogContext& context);
     void write_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
-    void write_request_error(const RequestLogContext& context, const std::string& message);
+    void write_request_error(const RequestLogContext& context, const std::string& message, const CompletedGenerations& completed = {});
     void write_throughput(const ThroughputReport& report);
 
 private:

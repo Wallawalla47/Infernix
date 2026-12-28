@@ -80,6 +80,9 @@ void append_draft_signature(std::string& signature, const std::optional<artifact
 void report_unused_kept_ssd_files(const EngineOptions& options, const std::filesystem::path& ssd_directory,
                                   const std::filesystem::path& kept);
 
+// The same for a family whose cache takes its settings from the options as they are (lane_cache_config): nothing without a kept file.
+void report_unused_kept_ssd_files(const EngineOptions& options);
+
 // The LoadSummary's read and upload figures: a start that took a kept Model (`reused`) read and uploaded nothing.
 // `draft`: a DFlash2 companion's own materialization, loaded serially after the main one: its bytes, counts and upload
 // time add, the staging peak is the larger of the two (the staging is reused one after the other).

@@ -446,6 +446,35 @@ int test_typed_items_and_cache_markers() {
     return failures;
 }
 
+// IC-117: an input Item may name one that a stored response holds; it is read as if it had been sent.
+int test_item_references() {
+    OpenAIResponsesStore store(8, 1ULL << 20);
+    infernix::serve::StoredOpenAIResponse kept;
+    kept.id          = "resp_kept";
+    kept.response    = nlohmann::json{{"id", "resp_kept"},
+                                      {"output", nlohmann::json::array({{{"id", "fc_1"}, {"type", "function_call"}, {"call_id", "call_1"},
+                                                                         {"name", "look"}, {"arguments", "{}"}, {"status", "completed"}}})}};
+    kept.input_items = {{{"id", "msg_1"}, {"type", "message"}, {"role", "user"}, {"content", "What is there?"}}};
+    store.put(std::move(kept));
+    const Json tools = Json::array({Json{{"type", "function"}, {"name", "look"}, {"parameters", Json{{"type", "object"}}}}});
+    const Json result{{"type", "function_call_output"}, {"call_id", "call_1"}, {"output", "a door"}};
+    Json body{{"model", "m"}, {"tools", tools},
+              {"input", Json::array({Json{{"type", "item_reference"}, {"id", "msg_1"}}, Json{{"type", "item_reference"}, {"id", "fc_1"}}, result})}};
+    infernix::serve::resolve_item_references(body, store);
+    const auto request  = parse_openai_responses_create_request(body, limits());
+    const auto resolved = resolve_openai_responses_prompt(request.prompt, store);
+    int failures        = 0;
+    failures += check(resolved.generation.messages.size() == 3 && resolved.generation.messages[1].tool_calls.size() == 1 &&
+                          resolved.generation.messages[2].tool_call_id == "call_1",
+                      "the Items that references name were not read");
+    Json unknown{{"model", "m"}, {"input", Json::array({Json{{"type", "item_reference"}, {"id", "msg_gone"}}})}};
+    failures += check(api_code([&] { infernix::serve::resolve_item_references(unknown, store); }) == "item_not_found", "a reference to nothing was taken");
+    Json text{{"model", "m"}, {"input", "Hello"}};
+    infernix::serve::resolve_item_references(text, store);
+    failures += check(text.at("input") == "Hello", "a string input was changed");
+    return failures;
+}
+
 int test_prompt_cache_policy_after_history_resolution() {
     using Location = infernix::PromptCacheMarkerLocation;
     using Evidence = infernix::SharedCandidateEvidence;
@@ -624,7 +653,7 @@ int test_response_output_history_round_trip() {
              {"input", "Inspect both files"},
              {"include", Json::array({"reasoning.encrypted_content"})},
              {"reasoning", Json{{"effort", "low"}, {"summary", "auto"}}},
-             {"store", false}},
+             {"store", true}},
         limits());
     GenerationOutcome outcome;
     outcome.reasoning     = "I should inspect both paths.";
@@ -670,6 +699,11 @@ int test_response_output_history_round_trip() {
             same_assistant_turn(replay.prompt.input_turns[1], built.output_history[0]) &&
             same_assistant_turn(replay.prompt.input_turns[1], plain_replay.prompt.input_turns[1]),
         "Reasoning Items did not round-trip without changing prompt or cache semantics");
+    OpenAIResponsesCreateRequest unstored = source;
+    unstored.store                        = false;
+    const BuiltOpenAIResponse passing     = make_openai_response_object("resp_round_trip", 1, unstored, {}, outcome);
+    failures += check(passing.output_history.empty() && passing.output_items.size() == built.output_items.size(),
+                      "a response that is not stored keeps no history, and answers the same");
 
     // A client that keeps the opaque field alone sends an Item without `content`, or with a null or an empty one.
     const auto resent = [&](const std::function<void(Json&)>& change) {
@@ -1792,7 +1826,7 @@ int test_response_object() {
              {"input", "hello"},
              {"include", Json::array({"reasoning.encrypted_content"})},
              {"reasoning", Json{{"effort", "low"}, {"summary", "concise"}}},
-             {"store", false}},
+             {"store", true}},
         limits());
     OpenAIResponsesRuntimeValues runtime;
     runtime.temperature = 0.6F;
@@ -3075,6 +3109,7 @@ int main() try {
     failures += test_thinking_budget_request();
     failures += test_typed_items_and_cache_markers();
     failures += test_prompt_cache_policy_after_history_resolution();
+    failures += test_item_references();
     failures += test_contiguous_assistant_items();
     failures += test_response_output_history_round_trip();
     failures += test_assistant_item_boundaries_and_errors();

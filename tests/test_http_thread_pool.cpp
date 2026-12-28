@@ -123,6 +123,45 @@ int main() {
         check(eventually([&] { return ran.load() == 2; }), "...and runs");
         pool.shutdown();
     }
+    { // Every worker holds an idle connection and one more waits: one of them gives way, not both, and none before (IC-161).
+        httplib::ThreadPool pool(1, 2, 0, 1);
+        std::atomic<int> idle{0}, gave{0}, served{0};
+        std::atomic<bool> end{false};
+        const auto connection = [&] {
+            ++idle;
+            while (!end) {
+                if (httplib::ThreadPool::should_yield_idle()) {
+                    ++gave;
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
+        check(pool.enqueue(connection) && pool.enqueue(connection), "two idle connections");
+        check(eventually([&] { return idle.load() == 2; }), "both workers hold one");
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        check(gave == 0, "an idle connection gave way to nobody");
+        check(pool.enqueue([&] { ++served; }), "a third connection is queued");
+        check(eventually([&] { return served.load() == 1; }), "no idle connection gave way");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        check(gave == 1, "more than one idle connection gave way to one");
+        end = true;
+        pool.shutdown();
+        check(!httplib::ThreadPool::should_yield_idle(), "a thread outside a pool");
+    }
+    for (int round = 0; round < 200 && failures == 0; ++round) {
+        // Two jobs at once for one idle worker: the first runs until the second has (RX-1015). With the idle worker counted for
+        // both, the second waited for the first.
+        httplib::ThreadPool pool(1, 2, 0, 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1)); // the worker sleeps
+        Gate gate;
+        std::atomic<int> ran{0};
+        check(pool.enqueue([&] { gate.wait(); ++ran; }) && pool.enqueue([&] { ++ran; gate.release(); }), "two jobs are queued");
+        const bool both = eventually([&] { return ran.load() == 2; });
+        check(both, "a job waited for one that a woken worker had taken");
+        if (!both) { gate.release(); }
+        pool.shutdown();
+    }
     if (failures != 0) {
         std::printf("%d thread pool check(s) failed\n", failures);
         return 1;

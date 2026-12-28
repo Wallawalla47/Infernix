@@ -130,10 +130,8 @@ bool chose_thinking(const GenerationRequest& request) {
     return false;
 }
 
-} // namespace
-
-std::optional<ToolLoop> trailing_tool_loop(const GenerationRequest& request) {
-    const std::vector<std::string> steps = trailing_steps(request.messages).keys;
+// The loop that the steps end in.
+std::optional<ToolLoop> loop_of(const std::vector<std::string>& steps) {
     std::optional<ToolLoop> best;
     for (std::uint32_t period = 1; period <= kToolLoopMaxPeriod && 2 * period <= steps.size(); ++period) {
         std::size_t run = period; // steps[i] == steps[i - period] for every i in the run past its first cycle
@@ -163,6 +161,10 @@ std::optional<ToolLoop> trailing_tool_loop(const GenerationRequest& request) {
     return best;
 }
 
+} // namespace
+
+std::optional<ToolLoop> trailing_tool_loop(const GenerationRequest& request) { return loop_of(trailing_steps(request.messages).keys); }
+
 bool tool_loop_guard_fires(const ToolLoop& loop) noexcept {
     // Only the turn a cycle completes on: a cycle of several steps would otherwise fire on each of them.
     if (loop.period == 0 || loop.steps % loop.period != 0) { return false; }
@@ -186,7 +188,8 @@ std::string tool_loop_note(const ToolLoop& loop) {
 
 std::optional<GuardedRequest> apply_tool_loop_guard(const GenerationRequest& request, std::optional<float> server_presence_penalty,
                                                     const infernix::ModelSamplingDefaults& artifact) {
-    const std::optional<ToolLoop> loop = trailing_tool_loop(request);
+    const TrailingSteps steps          = trailing_steps(request.messages);
+    const std::optional<ToolLoop> loop = loop_of(steps.keys);
     if (!loop || !tool_loop_guard_fires(*loop)) { return std::nullopt; }
     GenerationRequest out = request;
     ContentPart note;
@@ -194,7 +197,7 @@ std::optional<GuardedRequest> apply_tool_loop_guard(const GenerationRequest& req
     note.type_raw = "text";
     note.text     = "\n\n" + tool_loop_note(*loop);
     // On the latest step's last tool result, before any text turn that came with it.
-    out.messages[trailing_steps(request.messages).last_result].content.push_back(std::move(note));
+    out.messages[steps.last_result].content.push_back(std::move(note));
     // Thinking on where the request left it to the server: an explicit choice (the field, an effort, or either as a
     // template kwarg) stands, and resolve_prompt_semantics would refuse a conflicting pair.
     if (!chose_thinking(request)) { out.enable_thinking = true; }

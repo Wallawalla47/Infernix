@@ -377,6 +377,7 @@ infernix::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.open_tool_names           = request.open_tool_names;
     input.options.declared_parameter_names  = semantics.declared_parameter_names;
     input.options.open_answer               = request.open_answer;
+    input.options.one_token                 = request.max_tokens == 1 && !request.readout_tokens.empty();
     if (request.constraint && (request.constraint->kind == infernix::OutputConstraintKind::JsonObject ||
                                request.constraint->kind == infernix::OutputConstraintKind::JsonSchema)) {
         input.options.response_format = request.constraint; // a prompt that states the format (Mistral 5)

@@ -101,6 +101,12 @@ void report_unused_kept_ssd_files(const EngineOptions& options, const std::files
     }
 }
 
+void report_unused_kept_ssd_files(const EngineOptions& options) {
+    const ContextCacheOptions& cache = options.context_cache;
+    if (!cache.enabled || cache.ssd_capacity_bytes == 0 || cache.hybrid.persistent_file.empty()) { return; }
+    report_unused_kept_ssd_files(options, cache.ssd_directory, prefix_cache::kept_ssd_file(cache.ssd_directory, cache.hybrid.persistent_file));
+}
+
 void fill_load_stats(LoadSummary& summary, const artifact::MaterializationStats& stats, bool reused,
                      std::chrono::steady_clock::time_point start, const artifact::MaterializationStats* draft) {
     summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

@@ -111,6 +111,16 @@ enum class RequestFailureClass : std::uint8_t {
     Internal,
 };
 
+// The generations of a response that had returned when a later step failed it (a server-side tool, its next generation): work the
+// Engine's counters hold and no other record would name.
+struct CompletedGenerations {
+    std::uint32_t generations         = 0;
+    std::uint64_t prompt_tokens       = 0;
+    std::uint64_t reused_prompt_tokens = 0;
+    std::uint64_t completion_tokens   = 0;
+    double seconds                    = 0; // their timings.total_seconds together
+};
+
 struct RequestFailure {
     RequestFailurePhase phase          = RequestFailurePhase::Generation;
     RequestFailureClass classification = RequestFailureClass::Internal;

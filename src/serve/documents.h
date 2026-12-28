@@ -38,6 +38,7 @@
 #include "serve/citations.h"
 #include "serve/request.h"
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -47,6 +48,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -109,9 +111,27 @@ private:
     // Under mutex_: the entry for these bytes, made the most recent; nullptr when none.
     [[nodiscard]] Entry* find(std::uint64_t hash, std::span<const std::uint8_t> bytes);
     void trim(); // under mutex_
+    // Out of what the cache has not yet of a PDF, one request makes its part while the others that need the same PDF wait, and find it
+    // kept: agents that work side by side send one file. A request that gives up while it waits leaves by its checkpoint.
+    class Turn {
+    public:
+        Turn(PdfCache& cache, std::uint64_t hash, const std::function<void()>& checkpoint);
+        ~Turn();
+        Turn(const Turn&)            = delete;
+        Turn& operator=(const Turn&) = delete;
+
+    private:
+        PdfCache& cache_;
+        std::uint64_t hash_;
+    };
+    // What the cache holds of `pages`; the others' positions in `missing`.
+    [[nodiscard]] std::vector<PdfPageImage> cached_images(std::uint64_t hash, std::span<const std::uint8_t> bytes,
+                                                          std::span<const media::pdf::RenderRequest> pages, std::vector<std::size_t>& missing);
 
     std::size_t capacity_bytes_;
     std::mutex mutex_;
+    std::condition_variable turn_over_;
+    std::set<std::uint64_t> being_read_; // the PDFs some request holds the turn of
     std::list<Entry> entries_; // most recent first
     std::size_t bytes_ = 0;
 };

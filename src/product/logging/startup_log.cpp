@@ -73,8 +73,8 @@ PhasePresentation phase_presentation(StartupPhase phase) noexcept {
     case StartupPhase::FrontendInitialize:
         return {"initializing frontend", "frontend ready", PhaseVisibility::Debug, false, false};
     case StartupPhase::ProgramInitialize:
-        return {"initializing runtime", "runtime initialized", PhaseVisibility::Debug, false,
-                false};
+        // Experts read into RAM, the prefix cache's memory, CUDA graphs: up to half a minute after "weights ready".
+        return {"preparing the model for requests", "model prepared", PhaseVisibility::Info, true, false};
     case StartupPhase::HostContextPin:
         return {"pinning host context", "host context pinned", PhaseVisibility::Transient, true,
                 false};
@@ -279,7 +279,9 @@ struct StartupLogRenderer::Impl {
                 return;
             }
             const std::string line = complete_line(presentation, event);
-            if (presentation.visibility == PhaseVisibility::Info) {
+            // A short preparation says nothing at its end: the next line follows at once.
+            const bool brief = event.phase == StartupPhase::ProgramInitialize && event.elapsed_ns < 2'000'000'000U;
+            if (presentation.visibility == PhaseVisibility::Info && !brief) {
                 logger->info("{}", line);
             } else {
                 logger->debug("{}", line);

@@ -1027,6 +1027,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         summary.peak_staging_bytes = std::max<std::uint64_t>(summary.peak_staging_bytes, 2 * plan.converted.slot_bytes);
     }
     summary.device_object_count += plan.converted.matrices.size();
+    if (o.purpose == EnginePurpose::Generation) { report_unused_kept_ssd_files(o); }
     StartupPhaseScope init(o.startup_observer, StartupPhase::ProgramInitialize);
     out.instance.reset(new Mistral5Instance{std::move(model), std::move(frontend), resolution, nullptr,
                                           shelf, std::move(shelf_key)});

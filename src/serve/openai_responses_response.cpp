@@ -388,8 +388,9 @@ void append_round(BuiltOpenAIResponse& built, const OpenAIResponsesCreateRequest
         }
     }
 
-    if (!final_round || !outcome.reasoning.empty() || !outcome.text.empty() ||
-        !outcome.tool_calls.empty() || status == "completed") {
+    // The turns a stored response keeps for the next request; without `store` nobody reads them.
+    if (request.store && (!final_round || !outcome.reasoning.empty() || !outcome.text.empty() ||
+                          !outcome.tool_calls.empty() || status == "completed")) {
         ChatTurn history;
         history.role              = ChatRole::Assistant;
         history.reasoning_content = outcome.reasoning;

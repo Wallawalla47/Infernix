@@ -381,6 +381,12 @@ int main(int argc, char** argv) {
                                .current       = 24ULL << 30,
                                .total         = 24ULL << 30,
                                .elapsed_ns    = 4'000'000'000});
+            for (const std::uint64_t elapsed : {1'000'000'000ULL, 12'300'000'000ULL}) { // the short one ends without a line
+                observer.callback({.phase = infernix::StartupPhase::ProgramInitialize, .status = infernix::StartupStatus::Begin});
+                observer.callback({.phase      = infernix::StartupPhase::ProgramInitialize,
+                                   .status     = infernix::StartupStatus::Complete,
+                                   .elapsed_ns = elapsed});
+            }
             observer.callback({.phase      = infernix::StartupPhase::EngineStartup,
                                .status     = infernix::StartupStatus::Complete,
                                .elapsed_ns = 3'000'000'000});
@@ -393,8 +399,10 @@ int main(int argc, char** argv) {
         startup_output = capture.finish();
     }
     failures += check(
-        line_count(startup_output) == 6 &&
+        line_count(startup_output) == 9 &&
             startup_output.find("starting engine") != std::string::npos &&
+            startup_output.find("preparing the model for requests\n") != std::string::npos &&
+            startup_output.find("model prepared | 12.3s\n") != std::string::npos &&
             startup_output.find("loading weights | 16.0 GiB") != std::string::npos &&
             startup_output.find("weights ready | 16.0 GiB | 2.0s | 8.00 GiB/s") !=
                 std::string::npos &&

@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -181,12 +182,18 @@ bool private_address(const sockaddr* address) {
         IN6_IS_ADDR_MULTICAST(&a) || (a.s6_addr[0] & 0xfeU) == 0xfcU) {
         return true;
     }
-    if (IN6_IS_ADDR_V4MAPPED(&a)) {
+    const auto embedded = [&](std::size_t at) { // an IPv4 address inside
         std::uint32_t v4 = 0;
-        std::memcpy(&v4, &a.s6_addr[12], sizeof(v4));
+        std::memcpy(&v4, &a.s6_addr[at], sizeof(v4));
         return private_ipv4(v4);
-    }
-    return false;
+    };
+    const auto begins = [&](std::initializer_list<std::uint8_t> prefix) { return std::equal(prefix.begin(), prefix.end(), a.s6_addr); };
+    if (IN6_IS_ADDR_V4MAPPED(&a) || begins({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})) { return embedded(12); } // ::/96 is the old form
+    if (begins({0x00, 0x64, 0xff, 0x9b, 0x00, 0x01})) { return true; }                                     // a network's own NAT64
+    if (begins({0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0})) { return embedded(12); }                 // NAT64
+    if (begins({0x20, 0x02})) { return embedded(2); }                                                      // 6to4
+    return begins({0x20, 0x01, 0x00, 0x00}) || begins({0x01, 0x00, 0, 0, 0, 0, 0, 0}) ||                   // Teredo, discard-only
+           (a.s6_addr[0] == 0xfe && (a.s6_addr[1] & 0xc0U) == 0xc0U);                                      // site-local
 }
 
 struct UrlParts {

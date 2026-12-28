@@ -24,6 +24,7 @@
 
 #ifdef _WIN32
 #include <process.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -705,7 +706,8 @@ std::string format_server_start_json(
              {"compute_capability_minor", environment.compute_capability_minor},
              {"cuda_compile_version", environment.cuda_compile_version},
              {"cuda_runtime_version", environment.cuda_runtime_version},
-             {"cuda_driver_version", environment.cuda_driver_version}};
+             {"cuda_driver_version", environment.cuda_driver_version},
+             {"tdr_delay_seconds", environment.tdr_delay_seconds ? Json(*environment.tdr_delay_seconds) : Json(nullptr)}};
     record["argv"] = options.startup_argv;
     record["config"] =
         options.config_path ? Json{{"path", *options.config_path}, {"arguments", options.config_arguments}}
@@ -841,10 +843,17 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
 
 std::string format_request_error_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp, const RequestLogContext& context,
-                                      const std::string& message) {
+                                      const std::string& message, const CompletedGenerations& completed) {
     Json record       = event_base(server_instance_id, timestamp, "request_error");
     record["request"] = request_json(context);
     record["error"]   = Json{{"message", message}};
+    if (completed.generations != 0) {
+        record["completed"] = Json{{"generations", completed.generations},
+                                   {"prompt_tokens", completed.prompt_tokens},
+                                   {"reused_prompt_tokens", completed.reused_prompt_tokens},
+                                   {"completion_tokens", completed.completion_tokens},
+                                   {"seconds", completed.seconds}};
+    }
     return dump_record(record);
 }
 
@@ -1088,6 +1097,15 @@ ServerLogEnvironment query_server_log_environment(int device) {
     if (cudaDriverGetVersion(&driver_version) == cudaSuccess) {
         environment.cuda_driver_version = cuda_version_string(driver_version);
     }
+#ifdef _WIN32
+    // How long Windows lets the GPU work on one thing before it resets it; 2 s where nothing is set.
+    DWORD delay = 2, bytes = sizeof(delay);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", L"TdrDelay", RRF_RT_REG_DWORD, nullptr, &delay,
+                     &bytes) != ERROR_SUCCESS) {
+        delay = 2;
+    }
+    environment.tdr_delay_seconds = static_cast<std::uint32_t>(delay);
+#endif
     cudaDeviceProp properties{};
     if (cudaGetDeviceProperties(&properties, device) == cudaSuccess) {
         environment.gpu_name                  = properties.name;
@@ -1182,9 +1200,9 @@ void JsonlRequestLog::write_request_done(const RequestLogContext& context,
 }
 
 void JsonlRequestLog::write_request_error(const RequestLogContext& context,
-                                          const std::string& message) {
+                                          const std::string& message, const CompletedGenerations& completed) {
     if (!enabled()) { return; }
-    append(format_request_error_json(server_instance_id_, unix_time_ms(), context, message));
+    append(format_request_error_json(server_instance_id_, unix_time_ms(), context, message, completed));
 }
 
 void JsonlRequestLog::write_throughput(const ThroughputReport& report) {

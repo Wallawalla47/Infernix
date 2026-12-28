@@ -701,15 +701,15 @@ parse_loaded_tools(const Json& tools,
                                                                       "tools"};
     std::vector<ToolDefinition> loaded;
     std::vector<std::string> locations;
+    std::unordered_map<std::string, std::size_t> places; // of each name in `loaded`
     const auto add = [&](ParsedFunctionTool parsed, const std::string& location) {
         parsed.definition.deferred     = false;
         parsed.definition.schema_param = "input";
-        for (std::size_t i = 0; i < loaded.size(); ++i) {
-            if (loaded[i].name != parsed.definition.name) { continue; }
+        if (const auto [place, added] = places.emplace(parsed.definition.name, loaded.size()); !added) {
             // A repeated definition is the same tool once; a different one is a conflict.
-            if (same_loaded_tool_definition(loaded[i], parsed.definition)) { return; }
+            if (same_loaded_tool_definition(loaded[place->second], parsed.definition)) { return; }
             bad_request("loaded tool '" + parsed.definition.name + "' is defined differently at " +
-                            locations[i] + " and " + location,
+                            locations[place->second] + " and " + location,
                         "input", "tool_definition_conflict");
         }
         locations.push_back(location);
