@@ -380,7 +380,7 @@ from FP4-Local 0.018, top-1 agreement 95.2 %).
 ### NVIDIA NVFP4-QAD checkpoint
 
 Recipes `qwen3_8_flash_next_nvfp4_qad` (exact) and `qwen3_8_flash_next_nvfp4_qad_dense8` import
-[nvidia/Qwen3.8-Flash-Next-NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4-QAD), NVIDIA's
+nvidia/Qwen3.8-Flash-Next-NVFP4-QAD (on 28 December 2026 its repository was no longer public; I do not know why), NVIDIA's
 quantization-aware distillation of its NVFP4 release (100 updates), bit-exactly
 ([design §6.1.3](maintainer/qwen3_8-flash-next-design.md#613-recipes-qwen3_8_flash_next_nvfp4_qad-e-and-qwen3_8_flash_next_nvfp4_qad_dense8)):
 
@@ -434,6 +434,12 @@ with `--expert-a4-activations` (the same 4-bit expert arithmetic), lower than bo
 prefill experts); with `--a8-activations`, which runs on the default route only, 3.4139 (its 8-bit routes and the
 `expert-a4-residual` fast path its 16-bit-bank configuration registers; the default arithmetic scores 3.4422 there
 too).
+
+Lower perplexity does not make it closer to Qwen's model. In [Basalt's test](https://github.com/jesdga95/basalt/pull/406) against the BF16 release (100 chunks of WikiText-2, in
+Basalt) this checkpoint is at a mean KL divergence of 0.083 and NVIDIA's NVFP4 release at 0.062, while its perplexity is below the BF16 model's own (3.15 against 3.27): the
+distillation moved it. That is why NVIDIA's NVFP4 Dense8 is the recommended conversion again since 28 December 2026; it also decoded 3 % faster with DFlash2 (below). [FP4-Local](#nvidia-fp4-local-checkpoint) is the one recommended for
+quality: measured in Infernix, it is closer to Qwen's FP8 model than Dense8. The distance was
+not measured in Infernix. NVIDIA reported task scores level with the BF16 model's.
 
 **Speed** (RTX 5090 on PCIe 5.0 x8, INT8 KV, one request, `infernix_bench --expert-state off`, two interleaved runs
 each against FP4-Local in the matching mode, 2026-11-17): MTP auto decode after a 4K prompt 250.8 / 249.4 tok/s

@@ -314,8 +314,8 @@
       "title": "Qwen3.8-Flash-Next NVIDIA NVFP4 Dense8",
       "family": "qwen3.8-flash-next",
       "kind": "model",
-      "description": "NVIDIA's NVFP4 experts and FP8 n-gram table bit-exact, dense projections in 8 bits: about 22 % faster than the bit-exact conversion at the same quality (perplexity 4.654 against 4.666). The one benchmarked against Strata.",
-      "recommended": false,
+      "description": "NVIDIA's NVFP4 experts and FP8 n-gram table bit-exact, dense projections in 8 bits: about 22 % faster than the bit-exact conversion at the same quality (perplexity 4.654 against 4.666). The one benchmarked against Strata and Basalt. Its repository also holds the n-gram volume.",
+      "recommended": true,
       "source_repo": "nvidia/Qwen3.8-Flash-Next-NVFP4",
       "tags": [
         "NVFP4",
@@ -511,8 +511,8 @@
       "title": "Qwen3.8-Flash-Next NVIDIA FP4-Local",
       "family": "qwen3.8-flash-next",
       "kind": "model",
-      "description": "NVIDIA's quantization-aware-distilled FP4 checkpoint bit-exact (NVFP4 experts, MXFP8 dense, its own NVFP4 n-gram volume), the closest conversion to the official FP8 one.",
-      "recommended": false,
+      "description": "Recommended for quality. NVIDIA's quantization-aware-distilled FP4 checkpoint bit-exact (NVFP4 experts, MXFP8 dense, its own NVFP4 n-gram volume): closer to the official FP8 model than NVFP4 Dense8 (KL divergence 0.042 against 0.049), and a little slower without a drafter.",
+      "recommended": true,
       "source_repo": "nvidia/Qwen3.8-Flash-Next-FP4-Local",
       "tags": [
         "NVFP4",
@@ -555,8 +555,8 @@
       "title": "Qwen3.8-Flash-Next NVIDIA NVFP4-QAD Dense8",
       "family": "qwen3.8-flash-next",
       "kind": "model",
-      "description": "NVIDIA's quantization-aware distillation (NVFP4 routed and shared experts, MXFP8 GDN and attention) bit-exact, its BF16 mixers, PLE projections and lm_head in 8 bits. Perplexity 3.4385 against 3.5095 for NVIDIA NVFP4 Dense8 on the same build.",
-      "recommended": true,
+      "description": "NVIDIA's quantization-aware distillation (NVFP4 routed and shared experts, MXFP8 GDN and attention) bit-exact, its BF16 mixers, PLE projections and lm_head in 8 bits. Perplexity 3.4385 against 3.5095 for NVIDIA NVFP4 Dense8 on the same build, but further from Qwen's own model in Basalt's test (KL divergence 0.083 against 0.062). NVIDIA's source repository is not public at the moment.",
+      "recommended": false,
       "source_repo": "nvidia/Qwen3.8-Flash-Next-NVFP4-QAD",
       "tags": [
         "NVFP4",
