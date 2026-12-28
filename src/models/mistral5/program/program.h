@@ -130,6 +130,7 @@ struct ProgramLayout {
     LayoutRegion exchange;   // ops::latent_front's between decode calls (empty: none)
     TensorRegion rows, slots, locations, append, configs, sampled, counts, masks, nonfinite;
     TensorRegion read_ids, read_count, read_work, read_record; // ops::readout_logits of a prompt's column
+    TensorRegion head_ranks, head_slack, head_masks; // ops::certified_head_logits' of a round's columns
     TensorRegion packed_failures;
     LayoutRegion sample;
     LayoutRegion capture_stage; // one lane's snapshot image, on its way to the Host
@@ -185,6 +186,8 @@ struct ProgramLayout {
     // block every held_bytes (core/kv_window_rows.h).
     LayoutRegion held;
     std::size_t held_bytes = 0;
+    // The words a round's results take at the front of Program::results_.
+    int result_words() const noexcept { return 2 * (decode_columns() + batch_rows()) + 4 * kMaxDrafts; }
     int decode_columns() const noexcept {
         return std::max({lanes * (drafts + 1), copies + 1, paths * (tree_drafts() + 1), 2 * (pair_drafts() + 1)});
     }
@@ -408,7 +411,7 @@ private:
     // `row` and `column` place a grouped prompt's maps beside the others'.
     // `beside`: up to five uploads of the caller's, taken in the same launch.
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false,
-                            int row = 0, int column = 0, std::span<const PinnedUpload> beside = {});
+                            int row = 0, int column = 0, std::span<const PinnedUpload> beside = {}, bool staged = false);
     // A lane's whole remaining prompt, or 0 when it must run alone.
     [[nodiscard]] int group_unit(SequenceHandle s) const noexcept;
     [[nodiscard]] int group_limit() const noexcept;
@@ -480,6 +483,9 @@ private:
     WorkspaceArena main_, expert_;
     std::size_t vision_peak_ = 0, image_peak_ = 0;
     CudaCompletionEvent ready_, done_, gates_ready_, gates_done_;
+    CudaCompletionEvent proposed_told_; // tell_proposals'
+    void tell_proposals(int batch, int drafts);
+    [[nodiscard]] int* proposed_ids() const noexcept { return static_cast<int*>(results_->data()) + plan_.result_words(); }
     std::optional<VisionEvents> vision_events_;
     std::unique_ptr<PinnedHostBuffer> flags_;
     StateViews state_;
@@ -584,10 +590,21 @@ private:
     [[nodiscard]] bool adapts_prompt(const Lane& l) const { return !model_.dynamic_lora || l.gate.cut(); }
     [[nodiscard]] bool gated_round(std::span<const SequenceHandle> rows);
     [[nodiscard]] ops::LoraLaneMask head_lanes(const Tensor& selectors, int width) const;
+    // Whether a decode round of these rows and columns takes ops::certified_head_logits, which gives its draws the whole head's values.
+    [[nodiscard]] bool certified_round(std::span<const SequenceHandle> rows, int columns);
+    void decode_head(std::span<const SequenceHandle> rows, int columns, std::span<const std::uint8_t> masked);
+    // What the card holds of ProgramLayout::head_ranks, head_slack and head_masks: a round sends them only where they change.
+    struct HeadInputs {
+        std::array<int, ops::kCertifiedHeadMaxColumns> ranks{}, masks{};
+        std::array<float, ops::kCertifiedHeadMaxColumns> slack{};
+        friend bool operator==(const HeadInputs&, const HeadInputs&) = default;
+    };
+    std::optional<HeadInputs> head_inputs_;
     [[nodiscard]] ExpertStream experts_beside() {
         return {device_.transfer_stream, ready_, done_};
     }
     int proposed_ = 0;                     // its drafts, and its time
+    bool staged_columns_ = false;          // propose_ahead sent the round's rows, slots and positions; run takes them over
     double proposal_ms_ = 0;
 };
 

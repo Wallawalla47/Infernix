@@ -746,6 +746,12 @@ computed. Greedy draws, draws from at most twenty tokens, presence penalties, th
 draw from the whole vocabulary, a frequency penalty, token constraints, an adapted head and prompts compute the whole
 head. It is no fast path and couples no requests: `--reproducible` runs it too, with the same tokens.
 
+Mistral 5 Nano's 8-bit head needs no copy (2026-12-28). It is stored by bits: the top five of every code together, which
+bound the logit, and the low three apart, which join them where a token is computed. That holds the same weights and
+takes 26 MB more than the head row by row. Its whole head, for the other draws, has the same bits as before. A round took
+2.6 % less than with the whole head (one request) and 2.7 % less (two), with the same tokens
+([figures](mistral5_nano-design.md#169-the-exact-head-28-december)).
+
 Evidence: the op test (`infernix_ops_sampling_test certified_head`) holds every bound and every kept row to the whole
 head's on columns made to break them (along a row's own quantization error, clones, zeros, NaN, infinities, masks) and
 fails when the bound is halved. On the 35B's real head all 28,923 recorded columns, 7.2 billion logits, had no wrong
@@ -760,9 +766,8 @@ weights leave, and a start that does not fit with it is planned again without.
 Elsewhere it gained nothing, so those models compute the whole head: Dense8's 8-bit head (3.90 against 3.90 ms a
 round); Inkling 2 (8.84 against 8.83 ms: 2,500 to 33,000 tokens a column lie above the bar, on the 35B 250 to 800);
 offloaded experts, whose cache gives up the room (the FP8 35B 6.24 against 6.27 ms, Qwen3.8-Flash-Next NVFP4-QAD 11.77
-against 11.77 ms, within the spread of their starts). Mistral 5 Nano's default head is 8-bit too, and the heads of the
-NVFP4 27B and 122B, of Muse Glimmer 1.5's NVFP4 weights and of Qwen3.6-35B-A3B have 4 or 6 bits a weight against the
-copy's 5.5: not built there.
+against 11.77 ms, within the spread of their starts). The heads of the NVFP4 27B and 122B, of Muse Glimmer 1.5's NVFP4
+weights and of Qwen3.6-35B-A3B have 4 or 6 bits a weight against the copy's 5.5: not built there.
 
 Until 2026-12-27 a fast path, `screened-lm-head`, gave each column the 128 best tokens of a 2-bit copy without such a
 bound, by default on several models. Verification makes up for a miss in a drafter's screen; nothing did there, and

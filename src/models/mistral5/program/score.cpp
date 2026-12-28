@@ -270,6 +270,13 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         }
         auto sample = std::max(ops::sampling_workspace_capacity_bytes(vocab, 1, draws),
                                ops::vocabulary_filter_workspace_bytes(vocab));
+        if (trunk.split_head) {
+            constexpr int most = ops::kCertifiedHeadMaxColumns;
+            plan.head_ranks = b.add_tensor(DType::I32, {most}, 256, "best rows a draw reads");
+            plan.head_slack = b.add_tensor(DType::FP32, {most}, 256, "slack of a presence penalty");
+            plan.head_masks = b.add_tensor(DType::I32, {most}, 256, "columns' legal tokens");
+            sample = std::max(sample, ops::certified_head_workspace_bytes(trunk.head.k, std::min(outputs, most)));
+        }
         if (plan.auto_drafts) {
             plan.confidence = b.add_tensor(DType::FP32, {4, plan.drafts}, 256, "one row's draft confidence");
         }
@@ -362,7 +369,7 @@ std::size_t ProgramLayout::device_bytes() const {
 Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& device)
     : model_(trunk), plan_(std::move(plan)), device_(device), arena_(plan_.bytes),
       backing_{arena_.p, arena_.bytes}, main_(plan_.main.bind(backing_)), expert_(plan_.experts.bind(backing_)),
-      ready_(device), done_(device), gates_ready_(device), gates_done_(device) {
+      ready_(device), done_(device), gates_ready_(device), gates_done_(device), proposed_told_(device) {
     if (trunk.vision) { vision_events_.emplace(device); }
     if (plan_.dynamic_ablation && plan_.generation) {
         if (!trunk.gate) { throw std::logic_error("missing Nano ablation gate"); }
@@ -407,7 +414,7 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
         pool_.emplace(pages, plan_.state.page_bundle());
         if (kv_) { pool_->set_backed_pages(kv_->base_pages()); }
         results_ = std::make_unique<PinnedHostBuffer>(
-            (2 * (plan_.decode_columns() + plan_.batch_rows()) + 4 * kMaxDrafts) * sizeof(int));
+            (plan_.result_words() + kMaxLanes * kMaxDrafts) * sizeof(int));
         read_back_ = std::make_unique<PinnedHostBuffer>(ops::kReadoutRecord * sizeof(float));
         if (const auto shadows = static_cast<std::uint32_t>(plan_.shadow_pages())) {
             auto permit = pool_->reserve(shadows);

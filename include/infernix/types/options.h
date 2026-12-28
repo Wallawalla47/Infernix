@@ -415,7 +415,8 @@ struct EngineOptions {
     // screened full head (FP8, NVFP4 and row-split Q8 heads under DFlash2 and DSpine, fitted at load), Muse Glimmer 1.5's likewise under
     // DFlash2, Qwen4's MTP proposal head, its LM head for a DSpine2 drafter without a shortlist, Mistral 5's indexed proposals without a
     // confidence cut, and Inkling 2's LM head for a DFlash2 drafter without a shortlist. They change drafts, never the output (verification decides).
-    // For replies, a 5-bit copy of the output head with a bound of every logit (ops/certified_head.h; LoadSummary::certified_head_bytes): a round
+    // For replies, a 5-bit copy of the output head, or Mistral 5's 8-bit one stored by bits, with a bound of every logit (ops/certified_head.h;
+    // LoadSummary::certified_head_bytes): a round
     // computes every row that its draws can read, with the head itself, so the tokens are the whole head's.
     bool head_screens                  = true;
     // Run every fast path qualified for this configuration (model geometry, activation precision

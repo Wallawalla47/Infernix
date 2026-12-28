@@ -3,6 +3,7 @@
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/cast.h"
 #include "infernix/ops/projection_fp32.h"
+#include "infernix/ops/certified_head.h"
 #include "infernix/ops/screened_head.h"
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/rows.h"
@@ -93,6 +94,7 @@ void Program::read_results(std::span<const PinnedResult> results) {
 int Program::propose_ahead(SequenceHandle s, int drafts, std::span<const PinnedUpload> inputs) {
     const auto stream = device_.stream;
     const auto target = page_call({&s, 1}, 0, drafts + 1, true, 0, 0, inputs);
+    staged_columns_ = true; // the columns of every narrower verification are its first ones
     const auto& request = lane(s).depth;
     const bool logarithm = model_.draft->proposal && model_.draft->proposal->screen;
     const int variants = plan_.context > 2048 ? 2 : 1, stages = plan_.stages();
@@ -311,6 +313,7 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
     // Drafts the host has made, for more rows than one: they come with the anchors, and beside them for the acceptance.
     const bool packed = paths || (!copied.empty() && batch > 1);
     int width = drafts + 1, columns = batch * width;
+    staged_columns_ = false; // of a round that failed between its proposal and its verification
     const auto stream = device_.stream;
     const int vocab = model_.head.n;
     static_assert(kMaxPaths <= kMaxLanes);
@@ -448,18 +451,27 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
     auto winners = plan_.winners.bind(backing_).slice(0, 0, columns);
     auto offered = batch == 1 ? ids.slice(0, 1, drafts)
                               : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
+    // Proposals drawn before the verification are told here, those drawn inside its graph there (forward_body).
+    if (masked && copied.empty() && (ahead || (batch == 1 && plan_.draft_min_p > 0))) { tell_proposals(batch, drafts); }
     run(rows, width, true, true, true, provider, !copied.empty() || paths || ahead, paths, beside);
     std::array<std::uint64_t, kMaxLanes> dead{};
     std::array<int, kMaxVerifyColumns> unpackable;
     PendingBatch result;
     if (masked) {
-        // A grammar advances over the host's copy of the proposals. They
-        // are drawn inside the round, so its masks follow the forward.
+        // A grammar advances over the host's copy of the proposals, which come while the card verifies them.
         std::array<TokenId, kMaxLanes * kMaxDrafts> proposed{};
-        CUDA_CHECK(cudaMemcpyAsync(proposed.data(), offered.data, offered.bytes(), cudaMemcpyDeviceToHost, stream));
-        sync();
+        if (copied.empty()) {
+            const auto from = std::chrono::steady_clock::now();
+            proposed_told_.synchronize();
+            wait_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count();
+            std::copy_n(proposed_ids(), batch * drafts, proposed.begin());
+        } else {
+            for (std::size_t b = 0; b < copied.size(); ++b) { std::ranges::copy(copied[b], proposed.begin() + static_cast<std::ptrdiff_t>(b) * drafts); }
+        }
         const int stride = (vocab + 31) / 32;
         auto* words = static_cast<std::uint32_t*>(plan_.masks.bind(backing_).data);
+        std::array<std::uint8_t, ops::kCertifiedHeadMaxColumns> own{};
+        const bool certified = certified_round(rows, columns);
         for (int b = 0; b < batch; ++b) {
             const int first = b * width * stride;
             const auto mask = std::span(masks_).subspan(first, (params[b] + 1) * stride);
@@ -468,7 +480,9 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
             provider->uploaded(b, mask.size_bytes());
             sampling[b].mask = {words + first, stride};
             upload_pinned(words + first, mask.data(), mask.size_bytes(), stream);
+            if (certified) { std::fill_n(own.begin() + b * width, params[b] + 1, std::uint8_t{1}); }
         }
+        if (certified) { decode_head(rows, columns, std::span(own).first(columns)); }
     }
     if (need_argmax) { ops::argmax(logits, winners, vocab, stream); }
     auto out = plan_.sampled.bind(backing_).slice(0, 0, columns).view({width, batch});

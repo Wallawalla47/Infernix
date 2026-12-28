@@ -129,6 +129,9 @@ void confidence_cut(EngineOptions options, const std::vector<Trial>& cases) {
 // The two comparisons below run in steps, so that starts on the same weights follow each other and take the model the last one
 // kept (models/engine_host.h): the plans, which read the free memory, before the first start of the process; the plain
 // replies; then the drafted ones.
+// What the output head stored by bits (ops::SplitHead) takes beyond the same head row by row, which scoring and --no-head-screens keep.
+constexpr std::uint64_t kHeadByBits = 262144ULL * (3072 / 64 * (736 + 384) / 16 + 4 - (3072 + 3072 / 32 * 2));
+
 struct AutomaticDepth {
     struct History {
         RequestOptions request;
@@ -171,7 +174,7 @@ AutomaticDepth plan_automatic_depth(EngineOptions options) {
     }
     auto scoring = automatic;
     scoring.purpose = EnginePurpose::CausalScoring;
-    check(Engine::plan(scoring).vram.weights_bytes == plain.vram.weights_bytes, "scoring loaded a draft");
+    check(Engine::plan(scoring).vram.weights_bytes == plain.vram.weights_bytes - kHeadByBits, "scoring loaded a draft");
     auto invalid = automatic;
     invalid.speculative.draft_tokens_auto = false;
     bool refused = false;
@@ -941,12 +944,12 @@ void chains(const char* path, bool indexed_test) {
         const auto direct = Engine::plan(unscreened);
         const bool screened = std::getenv("INFERNIX_TEST_MISTRAL5_SCREENED") != nullptr;
         const auto plane = 131072ULL * (3072 / 4 + 3072 / 64 * 2);
-        check(direct.fits && indexed.vram.weights_bytes == direct.vram.weights_bytes + (screened ? plane : 0),
+        check(direct.fits && indexed.vram.weights_bytes == direct.vram.weights_bytes + kHeadByBits + (screened ? plane : 0),
               "proposal screen plan");
         if (screened) {
             auto cut = mtp;
             cut.speculative.draft_min_p = 0.5F;
-            check(Engine::plan(cut).vram.weights_bytes == direct.vram.weights_bytes,
+            check(Engine::plan(cut).vram.weights_bytes == direct.vram.weights_bytes + kHeadByBits,
                   "cut must use the complete indexed head");
         }
         check(full.fits && indexed.fits && indexed.vram.weights_bytes >=

@@ -180,6 +180,12 @@ add_test(NAME infernix_mistral5_gate_real_test COMMAND infernix_mistral5_chain_r
 set_tests_properties(infernix_mistral5_gate_real_test PROPERTIES ENVIRONMENT "INFERNIX_TEST_MISTRAL5_GATE=1"
   LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 400)
 
+# The output head by bits: the replies of an Engine that keeps it row by row and computes all of it, token for token.
+infernix_add_test(infernix_mistral5_split_head_real_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_split_head_real.cpp"
+  LIBRARIES infernix_engine)
+set_tests_properties(infernix_mistral5_split_head_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300)
+
 infernix_add_test(infernix_mistral5_logits_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_logits_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix::json)

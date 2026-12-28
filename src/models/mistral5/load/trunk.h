@@ -1,5 +1,6 @@
 #pragma once
 
+#include "infernix/ops/certified_head.h"
 #include "models/mistral5/load/ffn.h"
 #include "models/mistral5/load/gdp.h"
 #include "models/mistral5/load/latent.h"
@@ -41,6 +42,10 @@ struct TrunkPlan {
     // BF16 matrices packed after the load, and a bound on their bytes.
     std::vector<artifact::ObjectHandle> packed_objects;
     std::uint64_t packed_bytes = 0;
+    // The 8-bit output head stored by bits (ops::SplitHead): its bytes, 0 for a head as the set holds it. `head_source` is then the head's conversion alone,
+    // whose rows leave the device once they are stored so.
+    std::uint64_t split_head_bytes = 0;
+    LoadMatrixPlan head_source;
     // What a call runs with --lora or --dynamic-lora: with both, the two adapters joined, and `always_lora` the --lora adapter alone for a call without a
     // request that the gate selected (models/lora_pair.h; empty otherwise).
     LoraBinding lora, always_lora;
@@ -102,6 +107,10 @@ struct TextTrunk {
     std::unique_ptr<AddressReservation> reservation;
     std::vector<LayerParameters> layers;
     Weight embedding, head;
+    // The head by bits: then `head` keeps its shape and format alone. Its rounds whose draws read the best rows alone compute few others
+    // (Program::certified_round). Empty without one; a geometry's is never read.
+    ops::SplitHead split_head;
+    DeviceBuffer split_storage;
     bool exact = false; // every dense matrix as the checkpoint stores it
     WideRead readout;
     std::optional<DraftBlock> draft;
@@ -114,7 +123,7 @@ struct TextTrunk {
 
     [[nodiscard]] std::uint64_t device_weight_bytes() const noexcept {
         return backing.stats().device_capacity_bytes + converted.storage.bytes + packed.storage.bytes + constants.bytes +
-               adapter_bytes();
+               split_storage.bytes + adapter_bytes();
     }
 
     [[nodiscard]] std::uint64_t pinned_weights() const {
@@ -132,6 +141,7 @@ struct TrunkOptions {
     bool draft = false;
     bool indexed_head = false;
     bool screen = false;
+    bool split_head = false; // where the set holds the head in 8 bits and no adapter changes it
     std::filesystem::path lora_path;
     std::filesystem::path ablate_path;
     std::filesystem::path gated_lora_path; // --dynamic-lora, under ablate_path's gate

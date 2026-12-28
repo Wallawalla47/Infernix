@@ -424,7 +424,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             .vision = o.enable_vision ? std::optional(o.vision_offload) : std::nullopt,
             .stream_experts = streamed, .draft = o.speculative.backend == SpeculativeBackend::Mtp,
             .indexed_head = o.speculative.proposal_head == ProposalHead::Optimized,
-            .screen = o.head_screens && !o.speculative.draft_min_p,
+            .screen = o.head_screens && !o.speculative.draft_min_p, .split_head = o.head_screens && o.purpose == EnginePurpose::Generation,
             .lora_path = streamed ? std::filesystem::path{} : o.lora_path,
             .ablate_path = streamed ? std::filesystem::path{} : o.ablate_sidecar_path,
             .gated_lora_path = streamed ? std::filesystem::path{} : o.dynamic_lora_path});
@@ -443,8 +443,10 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     WeightConversionSummary conversion;
     conversion.weight_set = o.dense_weights == DenseWeights::Dense8 ? "dense8"
                           : o.dense_weights == DenseWeights::Mixed8 ? "mixed8" : "exact";
-    conversion.matrices = plan.converted.matrices.size();
-    for (const auto& item : plan.converted.matrices) {
+    conversion.matrices = plan.converted.matrices.size() + plan.head_source.matrices.size();
+    auto matrices = plan.converted.matrices;
+    matrices.insert(matrices.end(), plan.head_source.matrices.begin(), plan.head_source.matrices.end());
+    for (const auto& item : matrices) {
         const auto count = item.geometry.elements;
         conversion.bf16_bytes += 2 * count;
         conversion.encoded_bytes += item.geometry.bytes;
@@ -463,6 +465,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (shelf && !planned) {
         models::LoadOptions load;
         load.ablate = o.ablate_sidecar_path;
+        load.certified_head = plan.split_head_bytes != 0;
         load.dynamic_lora = o.dynamic_lora();
         load.vision = o.enable_vision;
         load.vision_offload = o.enable_vision && o.vision_offload != VisionOffload::Off;
@@ -521,8 +524,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     plan.direct.later_pinned_bytes += channel;
     const auto headroom = expert_offload::display_headroom(vram.display, false, o.vram_headroom_bytes);
     const auto arch = std::string(models::architecture_name(models::Architecture::Mistral5));
-    const auto allocations = std::array<std::uint64_t, 8>{plan.direct.device_capacity_bytes, plan.converted.bytes,
-        plan.packed_bytes, plan.constant_bytes(), plan.lora_bytes(), plan.cut_bytes(), assist ? sizeof(std::uint32_t) : 0,
+    const auto allocations = std::array<std::uint64_t, 9>{plan.direct.device_capacity_bytes, plan.converted.bytes,
+        plan.packed_bytes, plan.constant_bytes(), plan.split_head_bytes, plan.lora_bytes(), plan.cut_bytes(), assist ? sizeof(std::uint32_t) : 0,
         streamed ? sizeof(std::uint32_t) : 0};
     const auto required = planned_start_device_bytes(allocations);
     const auto free = free_device_bytes(vram);
@@ -867,6 +870,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const bool by_call = o.a8_activations || candidate(o, FastPath::Mxfp4Bf16Prompt) || candidate(o, FastPath::Bf16PromptMma) ||
                          candidate(o, FastPath::Q8DualInt8);
     summary.request_invariant = !by_call && !o.expert_a4_activations && o.expert_tail_skip == 0;
+    // What the form by bits takes beyond the head's rows.
+    summary.certified_head_bytes = plan.split_head_bytes ? plan.split_head_bytes - plan.head_source.matrices.front().geometry.bytes : 0;
     if (!o.lossless) {
         summary.fast_paths_applicable.emplace_back("bf16-prompt-mma");
         summary.fast_paths_applicable.emplace_back("mxfp4-bf16-prompt");

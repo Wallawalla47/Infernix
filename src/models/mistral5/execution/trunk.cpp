@@ -321,6 +321,11 @@ void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& log
         }
         return;
     }
+    if (trunk.split_head) {
+        ops::split_head_logits(hidden, trunk.split_head, logits, stream);
+        finish();
+        return;
+    }
     if (head.qtype != QType::BF16) {
         ops::projection_fp32(hidden, head, logits, stream);
         finish();

@@ -44,12 +44,12 @@ std::size_t TrunkPlan::constant_bytes() const {
 }
 
 std::size_t TrunkPlan::device_bytes() const {
-    return direct.device_capacity_bytes + converted.bytes + packed_bytes + constant_bytes() + lora_bytes() + cut_bytes();
+    return direct.device_capacity_bytes + converted.bytes + packed_bytes + constant_bytes() + split_head_bytes + lora_bytes() + cut_bytes();
 }
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options) {
     const auto& [lossless, reference, a8, a4_prompt, vision, stream_experts, draft, indexed, screen,
-                 lora_path, ablate_path, gated_lora_path] = options;
+                 split, lora_path, ablate_path, gated_lora_path] = options;
     if (a4_prompt && (lossless || a8)) { throw std::invalid_argument("invalid Mistral 5 A4 combination"); }
     if (a8 && lossless) { throw std::invalid_argument("native A8 and lossless execution are exclusive"); }
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
@@ -77,9 +77,6 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
     }
     plan.embedding = binder.parameter("text/token_embedding", {cfg.vocab_size, cfg.hidden},
                                        artifact::Residency::HostPinned, QType::BF16);
-    const auto mode = set == WeightSet::Dense8 ? ProjectionForm::Q8 : ProjectionForm::Stored;
-    plan.head = projection(binder, plan.converted, {{"text/output_head", cfg.vocab_size}},
-                           cfg.hidden, "text/final_hidden", mode);
     plan.readout = bind_readout(binder);
     plan.constants.reserve(cfg.blocks_of(Mixer::Gdp));
     for (const auto& block : cfg.blocks) {
@@ -113,6 +110,11 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
                                                [&](auto adapter) { return bind_lora(cfg, plan.layers, std::move(adapter), lossless); });
     if (bound.lora) { plan.lora = std::move(*bound.lora); }
     if (bound.always) { plan.always_lora = std::move(*bound.always); }
+    // Behind the adapters: one that changes the head keeps the row-split form, whose sums its terms join.
+    const bool by_bits = split && !lossless && set == WeightSet::Dense8 && !plan.lora.tokens && !plan.always_lora.tokens;
+    plan.head = projection(binder, by_bits ? plan.head_source : plan.converted, {{"text/output_head", cfg.vocab_size}}, cfg.hidden, "text/final_hidden",
+                           set == WeightSet::Dense8 ? ProjectionForm::Q8 : ProjectionForm::Stored);
+    if (by_bits) { plan.split_head_bytes = ops::split_head_bytes(static_cast<std::int32_t>(cfg.vocab_size), static_cast<std::int32_t>(cfg.hidden)); }
     if (!gated_lora_path.empty()) {
         if (lossless) { throw std::invalid_argument("Nano conditional LoRA requires native execution"); }
         plan.ablate = bind_gate(ablate_path, static_cast<std::uint32_t>(cfg.blocks.size()), cfg.hidden);
@@ -165,7 +167,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
             if (selected.at(item.object.index)) { plan.draft_weight_bytes += item.bytes; }
         }
     }
-    plan.direct.later_pinned_bytes += 2 * plan.converted.slot_bytes;
+    plan.direct.later_pinned_bytes += 2 * std::max(plan.converted.slot_bytes, plan.head_source.slot_bytes); // one load after the other
     return plan;
 }
 
@@ -229,7 +231,21 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
         }
     }
     trunk.embedding = device_native_weight(artifact::bind_view(plan.embedding, trunk.backing));
-    trunk.head = projection_weight(plan.head, trunk.backing, trunk.converted);
+    if (plan.split_head_bytes) {
+        const auto rows = load_matrices(reader, plan.head_source, device, stop);
+        trunk.head = projection_weight(plan.head, trunk.backing, rows);
+        const void* stored = trunk.head.qdata; // a geometry's
+        if (device) {
+            if (!ops::split_head_supported(trunk.head)) { throw std::logic_error("Mistral 5 output head has no form by bits"); }
+            trunk.split_storage = DeviceBuffer(plan.split_head_bytes);
+            ops::split_head_pack(trunk.head, trunk.split_storage.p, nullptr);
+            stored = trunk.split_storage.p;
+            trunk.head.qdata = trunk.head.scales = trunk.head.payload = nullptr; // `rows` ends here
+        }
+        trunk.split_head = ops::split_head(stored, trunk.head.n, trunk.head.k);
+    } else {
+        trunk.head = projection_weight(plan.head, trunk.backing, trunk.converted);
+    }
     trunk.readout = wide_read(plan.readout, trunk.backing);
     if (plan.draft) { trunk.draft = draft_operands(*plan.draft, trunk.backing, trunk.converted); }
     std::size_t i = 0;

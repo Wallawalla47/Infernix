@@ -867,6 +867,7 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
 }
 
 void Program::fail_all_cleanup() noexcept {
+    head_inputs_.reset(); // the failed round may not have sent them
     close_tier_round();
     route_columns_ = 0;
     pending_ = 0;

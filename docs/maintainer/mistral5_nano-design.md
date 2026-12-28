@@ -325,10 +325,17 @@ do not depend on where its experts are or on the draft beside it. Longer calls s
 - The checkpoint-scaled matrices run as Q8, as MXFP8 with the stored scales (`--reference`, `--a8-activations`) or as BF16. The default
   inputs are BF16.
 - The shared and dense feed-forwards apply the clamped square to the FP32 sum.
-- The head gives FP32 logits, of every token in every round. Until 2026-12-27 decode and verification rounds could
-  take their candidates from the head's stored 2-bit screen (`screened-lm-head`). A token that the screen ranked too
-  low could not be drawn, so the path was removed; nothing reads the artifact's `screen/output_head` any more.
+- The head gives FP32 logits. With `dense8` it is stored by bits (`ops::SplitHead`, `ops/certified_head.h`, which holds
+  the proof): a round bounds every logit from the codes' top five bits and computes, from all eight, each token that its
+  draws can read. That serves greedy draws, `top_k`, presence penalties, thinking's bans and grammars. A draw from the
+  whole vocabulary, a frequency penalty, token constraints and prompts compute every token, with the same bits as the
+  head row by row, which `mixed8`, `exact`, `--lossless`, scoring, `--no-head-screens` and an adapter of the head keep.
+- Until 2026-12-27 rounds could take their candidates from the head's stored 2-bit screen (`screened-lm-head`). A token
+  that the screen ranked too low could not be drawn, so the path was removed; nothing reads the artifact's
+  `screen/output_head` any more.
 - The proposal head has a screen of its own for drafts.
+- A round whose requests have a grammar writes its proposals to the host before it verifies them, so the host fills the
+  masks while the trunk runs, and the head, which reads them, follows without a pause.
 
 ### 9.10 Vision tower
 
@@ -708,7 +715,8 @@ The selection alone, four columns in a graph for 160,000 tokens, cold L2: 79 →
 behind 160,000, with the same ids in all 15 cases.
 
 With the head's screen on two lanes, under tool constraints and with top-k: agent conversations of 19,000 to 67,000 tokens, two lanes, `dense8`,
-36 replies of up to 250 tokens (four kinds of sampling with tool constraints, two of them also without), main before the change and after it in both orders:
+36 replies of up to 250 tokens (four kinds of sampling with tool constraints, two of them also without), main before the change and after it in both orders.
+That screen of the head was removed on 27 December (section 16.9):
 
 | | Before | The selection | And the screen |
 |---|---:|---:|---:|
@@ -717,6 +725,30 @@ With the head's screen on two lanes, under tool constraints and with top-k: agen
 
 Every reply had the same tokens in all three builds and both passes. A round was 27.6 to 31.4 % faster by reply. The screen takes 67 of 7,672
 expert frames with two lanes. First tokens of fresh prompts of 9,000 to 67,000 tokens were between 1.6 % sooner and 0.6 % later (one pass).
+
+### 16.9 The exact head (28 December)
+
+The 2-bit screen of the output head could keep a token out of a reply, so it went on 27 December (section 9.9), and a round took 5.5 % longer
+with the whole head. The head by bits won half of that back, with the grammar masks filled beside the trunk and one upload less a round.
+Six agent prompts, INT8 KV, 160,000 tokens of context, two lanes, replies of 1,200 (one request) and 700 tokens (two at once), top-k 20 at
+temperature 1, two starts of each build in mirrored order on a quiet PC, RTX 5090:
+
+| | With the 2-bit screen (`80c5188cb`) | Whole head (`23fcd8fb2`) | By bits |
+|---|---:|---:|---:|
+| One request, a round | 5.69 ms | 6.01 | 5.85 |
+| One request, a reply | 364 tok/s | 345 | 355 |
+| Two at once, a round | 5.94 ms | 6.27 | 6.10 |
+| Two at once, a reply | 266 tok/s | 252 | 259 |
+
+- All 18 replies had the same tokens in the six starts, and starts of one build differed by 0.3 % at most. 62 further replies with every kind of
+  draw, tools and required calls, one and two at once, were the whole head's token for token.
+- **The operator alone**, real head and recorded columns of drafted rounds, 1, 4, 8 and 16 columns: 391, 433, 498 and 605 µs against 500, 524,
+  980 and 1,675 for the whole head row by row. On average 4,544 of the 262,144 rows of a column are computed. The whole head by bits, for the
+  other draws, takes 535, 557, 733 and 1,490 µs: 6 to 7 % longer up to four columns and shorter from eight.
+- **Why five bits.** Four keep 12,000 rows a column in the median and 49,000 on average, and read as much in the end. A separate 5-bit copy
+  would take 555 MB from the expert cache, and the round was no faster with it. Projections onto 64 fixed directions tighten the bound by a sixth
+  for 34 MB: not built.
+- **What is left** is 0.16 ms a round: the bound reads 580 MB of codes, scales and norms.
 
 ## 17. Tried and left out
 

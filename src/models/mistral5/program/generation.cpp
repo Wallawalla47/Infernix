@@ -3,6 +3,7 @@
 
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/cast.h"
+#include "infernix/ops/certified_head.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/readout_logits.h"
 #include "infernix/ops/screened_head.h"
@@ -41,7 +42,7 @@ void Program::recount(int index) {
 // Main and draft pages belong to the same lease. Every compact row
 // carries its own table selector, absolute positions and physical slots.
 SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify,
-                                 int row, int column, std::span<const PinnedUpload> beside) {
+                                 int row, int column, std::span<const PinnedUpload> beside, bool staged) {
     const int batch = static_cast<int>(rows.size());
     const int n = batch * width;
     if (batch < 1 || row < 0 || row + batch > plan_.lanes || width < 1 || column < 0 || column + n > plan_.columns() ||
@@ -101,9 +102,9 @@ SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift
             physical[at] = static_cast<int>(page) * kPagedKVPageSize + t % kPagedKVPageSize;
         }
     }
-    std::array<PinnedUpload, kMaxGroupedUploads> inputs{{{selectors.data, slots.data(), selectors.bytes()},
-                                                         {append.data, physical.data(), mapped_bytes},
-                                                         {positions.data, absolute.data(), ramp ? 0 : mapped_bytes}}};
+    std::array<PinnedUpload, kMaxGroupedUploads> inputs{{{selectors.data, slots.data(), staged ? 0 : selectors.bytes()},
+                                                         {append.data, physical.data(), staged ? 0 : mapped_bytes},
+                                                         {positions.data, absolute.data(), ramp || staged ? 0 : mapped_bytes}}};
     if (beside.size() > inputs.size() - 3) { throw std::logic_error("too many Mistral 5 inputs beside a page map"); }
     std::copy(beside.begin(), beside.end(), inputs.begin() + 3);
     upload_pinned_group(inputs, stream);
@@ -278,7 +279,10 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     const bool verify = decode && width > 1;
     // With a one-row confidence cut or a copy the proposals are already
     // materialized and the selected graph verifies just their prefix.
-    if (verify && !copied && !(batch == 1 && plan_.draft_min_p > 0)) { propose(sparse); }
+    if (verify && !copied && !(batch == 1 && plan_.draft_min_p > 0)) {
+        propose(sparse);
+        tell_proposals(batch, width - 1);
+    }
     const auto ids = plan_.ids.bind(backing_).slice(0, 0, n);
     for (std::size_t i = 0; i < state_.attention.size(); ++i) {
         auto& layer = state_.attention[i].layer;
@@ -354,12 +358,77 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     auto hidden = prompt_rows(PromptRows::Hidden, n);
     trunk_forward(model_, ids, call, hidden, nullptr, main_, expert_, device_.execution_view(),
                   experts_beside());
-    if (head) {
+    if (head && !(decode && model_.split_head)) { // a decode round's follows its graph (decode_head)
         const int scores = verify ? n : batch;
         auto logits = plan_.logits.bind(backing_).slice(1, 0, scores);
         const auto lanes = decode ? head_lanes(selectors, scores / batch) : ops::LoraLaneMask{}; // a prompt's lane is decided eagerly
         const bool adapted = !model_.dynamic_lora || (decode ? !stock_decode : selected);
         vocabulary_logits(model_, hidden.slice(1, n - scores, scores), logits, main_, stream, adapted ? &lanes : nullptr);
+    }
+}
+
+// Every row must read only the best of its logits: a greedy one its argmax, a drawn one its best top_k; neither a token constraint, whose
+// observed logits are any, nor a draw from the whole vocabulary. A presence penalty moves a token by its own size, which decode_head allows
+// for; a frequency penalty grows with a token's count.
+bool Program::certified_round(std::span<const SequenceHandle> rows, int columns) {
+    if (!model_.split_head || columns > ops::kCertifiedHeadMaxColumns || plan_.sampled_drafts) { return false; }
+    return std::ranges::all_of(rows, [&](auto s) {
+        const auto& request = lane(s).options;
+        const auto& d = request.sampling;
+        return request.constraint.empty() && !(d.temperature > 0 && d.top_k == 0) && d.frequency_penalty == 0;
+    });
+}
+
+// The head of a decode round, behind its graph: which kernels it takes follows from what the round's rows draw. `masked`: a
+// verification's columns with a grammar, whose tokens are on the device by now, or none.
+void Program::decode_head(std::span<const SequenceHandle> rows, int columns, std::span<const std::uint8_t> masked) {
+    const auto stream = device_.stream;
+    const auto hidden = plan_.hidden.bind(backing_).slice(1, 0, columns);
+    auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
+    if (!certified_round(rows, columns)) {
+        vocabulary_logits(model_, hidden, logits, main_, stream);
+        return;
+    }
+    // Every column gets the most that a row needs. An open reasoning bans up to three of the best tokens behind the head, and one is spare.
+    constexpr int kBanned = 4, kDrawn = 20; // kDrawn: the most a draw with top_k reads
+    int ranks = 1;
+    float slack = 0;
+    for (const auto s : rows) {
+        const auto& d = lane(s).options.sampling;
+        ranks = std::max(ranks, d.temperature > 0 ? std::min(static_cast<int>(d.top_k), kDrawn) : 1);
+        slack = std::max(slack, std::abs(d.presence_penalty));
+    }
+    HeadInputs own;
+    own.ranks.fill(ranks + kBanned);
+    own.slack.fill(slack);
+    for (int c = 0; c < ops::kCertifiedHeadMaxColumns; ++c) { own.masks[c] = c < static_cast<int>(masked.size()) && masked[c] ? c : -1; }
+    if (head_inputs_ != own) {
+        head_inputs_.reset();
+        upload_pinned_group(std::array<PinnedUpload, 3>{{{plan_.head_ranks.bind(backing_).data, own.ranks.data(), sizeof(own.ranks)},
+                                                         {plan_.head_slack.bind(backing_).data, own.slack.data(), sizeof(own.slack)},
+                                                         {plan_.head_masks.bind(backing_).data, own.masks.data(), sizeof(own.masks)}}}, stream);
+        head_inputs_ = own;
+    }
+    const auto needs = plan_.head_ranks.bind(backing_).slice(0, 0, columns), lead = plan_.head_slack.bind(backing_).slice(0, 0, columns),
+               legal = plan_.head_masks.bind(backing_).slice(0, 0, columns);
+    const ops::CertifiedHeadRows allowed{plan_.masks.bind(backing_).slice(1, 0, columns), legal};
+    WorkspaceArena work(plan_.sample.bind(backing_));
+    ops::certified_head_logits(hidden, model_.split_head, model_.head.n, needs, lead, logits, work, stream,
+                               masked.empty() ? nullptr : &allowed);
+    if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
+}
+
+// The round's proposals for the host, in proposed_ids(), and the event behind them: a grammar's masks are filled beside the verification.
+void Program::tell_proposals(int batch, int drafts) {
+    const auto offered = batch == 1 ? plan_.ids.bind(backing_).slice(0, 1, drafts) : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
+    const PinnedResult ids{proposed_ids(), offered.data, offered.bytes()};
+    store_pinned_group({&ids, 1}, device_.stream);
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(device_.stream, &capture));
+    if (capture == cudaStreamCaptureStatusNone) {
+        proposed_told_.record(device_.stream);
+    } else {
+        proposed_told_.record_external(device_.stream);
     }
 }
 
@@ -431,7 +500,8 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     const PinnedUpload tokens{ids.data, input.data(), ids.bytes()};
     if (decode && !verify) { beside = {&tokens, 1}; }
     const int lead = decode ? width : std::min(width, plan_.chunk); // a pair's first chunk, or the whole call
-    auto sparse = paths ? path_call(rows.front(), *paths) : page_call(rows, 0, lead, verify, 0, 0, beside);
+    const bool sent = std::exchange(staged_columns_, false) && verify && batch == 1 && !paths;
+    auto sparse = paths ? path_call(rows.front(), *paths) : page_call(rows, 0, lead, verify, 0, 0, beside, sent);
     std::array<GdpState, 32> sequence;
     std::span<GdpState> recurrent = state_.recurrent;
     if (!decode) {
@@ -569,6 +639,20 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
                 (void)cudaStreamSynchronize(stream);
             }
             throw;
+        }
+    }
+    if (decode && head && model_.split_head) {
+        bool masked = false;
+        for (std::size_t i = 0; masks && i < rows.size(); ++i) { masked |= masks->constrained(i); }
+        const bool certified = certified_round(rows, n);
+        if (masked && certified && verify) {
+            // The grammar advances over the round's drafts, so its masks come first (speculate).
+        } else if (masked && certified) {
+            // A plain round's masks are filled with its draw (draw).
+            auto logits = plan_.logits.bind(backing_).slice(1, 0, n);
+            vocabulary_logits(model_, plan_.hidden.bind(backing_).slice(1, 0, n), logits, main_, stream);
+        } else {
+            decode_head(rows, n, {});
         }
     }
     if (plan_.drafts && !verify && !segments.empty()) {
