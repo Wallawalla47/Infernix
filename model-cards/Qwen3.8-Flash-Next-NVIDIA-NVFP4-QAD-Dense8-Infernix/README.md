@@ -30,6 +30,14 @@ tags:
 > card were made with AI (mostly Claude Opus 5.5). It is hobby work and is likely to be neither
 > complete nor entirely accurate.
 
+> [!NOTE]
+> **No longer the recommended Flash-Next conversion (28 December 2026).** Use
+> [NVIDIA NVFP4 Dense8](https://huggingface.co/Wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix), or
+> [NVIDIA FP4-Local](https://huggingface.co/Wallawalla47/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix) for quality. This one has the lower
+> perplexity, but in [Basalt's test](https://github.com/jesdga95/basalt/pull/406) its checkpoint is further from Qwen's
+> own model than NVIDIA's NVFP4 release (mean KL divergence 0.083 against 0.062). NVIDIA's source repository was no longer
+> public on that day; I do not know why, and I found no report of a fault. The files here still work and are unchanged.
+
 > [!IMPORTANT]
 > **You also need a PLE n-gram volume, which is not in this repository.** The recommended one is
 > the 52 GB FP8 volume
@@ -321,8 +329,9 @@ arithmetic:
 
 Storing the BF16 classes in 8 bits cost no measurable quality on these texts: this artifact is within
 0.1 % of the bit-exact one overall and in every domain. Its perplexity is 2.0 % lower than NVIDIA NVFP4 Dense8's,
-the conversion it replaces as the recommended one, and lower in every domain. Lower perplexity on this corpus is
-not proof of better answers: NVIDIA's own task evaluations found no statistically established gain from QAD.
+and lower in every domain. Lower perplexity on this corpus is not proof of better answers: NVIDIA's own task evaluations
+found no statistically established gain from QAD, and in Basalt's test the checkpoint's perplexity is even below that of
+Qwen's BF16 model while its predictions are further from it.
 
 ## Performance
 
@@ -354,7 +363,7 @@ level. DFlash2, plain decode and two concurrent requests were measured on the bi
 The [bit-exact card](https://huggingface.co/Wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix#performance)
 has those rows.
 
-**Against NVIDIA NVFP4 Dense8**, the conversion this one replaces as Infernix's recommended Flash-Next model. Both ran
+**Against NVIDIA NVFP4 Dense8**, the recommended Flash-Next conversion. Both ran
 on one build (commit `b5242057`, 2026-11-17 evening) with the same settings and the same n-gram volume file, three
 runs each in alternating order. Each run measured an 8,192-token prefill before the decode test, which costs decode
 about 7 % against decode-only runs (the bit-exact artifact's DFlash2 decode was 259.5 tok/s this way, 280.2 without
