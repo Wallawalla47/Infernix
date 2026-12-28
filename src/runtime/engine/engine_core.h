@@ -2808,11 +2808,12 @@ private:
                 prefill_view[lane].reset();
             }
         }
-        // A lane whose grammar still compiles beside its prefill would wait for it at the mask of
-        // its prompt's last position, holding this thread. While another lane has work it yields
-        // the prefill turn instead, so that wait never stalls the others (constrained-decoding §3.2). Alone it goes on, and a
-        // compile about to end is waited for in the prompt's last unit, beside the GPU's work; but for a slow one it stays off
-        // that unit, and that one only, and this thread goes on admitting, cancelling and stopping (IC-D269).
+        // A lane whose grammar still compiles beside its prefill would wait for it at the mask of its prompt's last position,
+        // holding this thread. It runs its prompt up to that unit and stays off it (constrained-decoding §3.2): while another
+        // lane has work, so that the wait never stalls the others, and alone for a slow compile, so that this thread goes on
+        // admitting, cancelling and stopping (IC-D269). Alone, a compile about to end is waited for in that unit, beside the
+        // GPU's work. A prompt that keeps the others' out while it runs (Qwen4's layer walk) does not begin before another
+        // lane's prompt: it would hold that one up until its compile ends (IC-211).
         const auto has_work = [&](std::uint32_t lane) {
             const auto& request = slots_[lane];
             return request && request->sequence &&
@@ -2825,10 +2826,15 @@ private:
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (!prefill_view[lane] || !prefill_view[lane]->output.constraint_pending()) { continue; }
             const auto& waiting = prefill_view[lane];
-            bool yields = waiting->sequence && waiting->is_prefilling() && waiting->output.constraint_slow() &&
-                          instance_.program->prefill_may_complete(*waiting->sequence);
-            for (std::uint32_t other = 0; other < max_concurrency_ && !yields; ++other) { yields = other != lane && has_work(other); }
-            if (yields) { prefill_view[lane].reset(); }
+            if (!waiting->sequence || !waiting->is_prefilling()) { continue; }
+            bool work = false, prompts = false; // of other lanes
+            for (std::uint32_t other = 0; other < max_concurrency_; ++other) {
+                if (other == lane || !has_work(other)) { continue; }
+                work    = true;
+                prompts = prompts || slots_[other]->is_prefilling();
+            }
+            const bool ends = instance_.program->prefill_may_complete(*waiting->sequence) && (work || waiting->output.constraint_slow());
+            if (ends || (prompts && instance_.program->prefill_excludes(*waiting->sequence))) { prefill_view[lane].reset(); }
         }
         // The owner's (or the recovering lane's) while it can run; a blocked one leaves the permit to the
         // lane it waits behind (Scheduler::prefill_turn).

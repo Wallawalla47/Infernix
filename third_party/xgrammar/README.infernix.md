@@ -17,7 +17,9 @@ The prepared-grammar cache shares one budget and single-flight mechanism across 
 its miss factory covers validation, conversion and output framing within the cold-compile limit.
 Cache access reports hit, build or an in-flight wait to the caller without adding another cache;
 `HasCachedGrammar` tells whether a key has an entry (ready or in flight) without building, so the
-adapter can validate a miss's grammar on the submit thread and compile it on a worker.
+adapter can validate a miss's grammar on the submit thread and compile it on a worker. A compile whose
+`CompileProgress` its caller cancels ends before its next token mask with `CompileCancelled`, and the
+cache forgets it.
 JSON adaptations preserve literal data in cache keys, reject unsupported unions, resolve local
 JSON Pointers and carry typed errors with schema locations. String grammars constrain decoded
 Unicode values before JSON encoding; property-name exclusion also covers escaped spellings.

@@ -462,6 +462,8 @@ public:
                                                   runtime::TokenMaskProvider* masks = nullptr);
     // Whether the lane's next unit may complete its prompt (runtime/contract/program.h).
     [[nodiscard]] bool prefill_may_complete(SequenceHandle sequence) const;
+    // No prompt keeps another lane's out (runtime/contract/program.h).
+    [[nodiscard]] bool prefill_excludes(SequenceHandle) const noexcept { return false; }
     // KJ-02: whether `companion`'s next prefill pass may join `units`' in one prompt call. Only with the
     // prefill-groups fast path (its prompts couple: a lane's MLP runs over the group's columns, whose dense kernels go
     // by the call's width), two or more lanes, text prompts, no MTP and no offloaded experts; each lane's whole

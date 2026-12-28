@@ -62,6 +62,8 @@ concept EngineProgramContract = requires(typename Types::Program& program, const
     // still compiling holds up (constrained-decoding §3.2). Answered by what sizes the unit; true where the unit may still
     // grow. A Replay's units draw nothing.
     { view.prefill_may_complete(sequence) } -> std::same_as<bool>;
+    // Whether the sequence's prompt, once it goes on, keeps other lanes' prompts out until it ends (Qwen4's layer walk).
+    { view.prefill_excludes(sequence) } -> std::same_as<bool>;
     // Prompt calls that take several lanes' prefill units (engine-architecture "Prefill groups").
     { program.prefill_joins(sequences, sequence) } -> std::same_as<bool>;
     program.advance_prefill_group(sequences, nullptr, nullptr);

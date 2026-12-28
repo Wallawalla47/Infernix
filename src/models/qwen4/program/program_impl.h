@@ -1098,6 +1098,7 @@ public:
     PrefillProgress advance_prefill(SequenceHandle sequence, runtime::TokenMaskProvider* masks);
     // Program::prefill_may_complete (rounds.cpp).
     [[nodiscard]] bool prefill_may_complete(SequenceHandle sequence) const;
+    [[nodiscard]] bool prefill_excludes(SequenceHandle sequence) const;
 
     // A prefill call's routes into the residency: the lane's prompt uses (note_prompt_routes), then the
     // round's policies. TEMPORARY (INFERNIX_TMP_CONTINUING_PROMPT=<fraction>, candidates CF-01): a prompt

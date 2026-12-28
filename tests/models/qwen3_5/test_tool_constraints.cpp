@@ -775,13 +775,15 @@ void values_grammar() {
     const auto deferred = infernix::text::GrammarCompiler::Compile::Deferred;
     const auto first    = contract(schema({{"type", "integer"}}), true);
     const auto second   = contract(schema({{"type", "integer"}, {"minimum", 1}}), true);
-    const auto observe  = [&](const frontend::ToolCallOutputContract& bound) {
-        return frontend::compile_tool_grammar(fresh, bound, kToolCall, {}, {}, {}, deferred)->observation().cache;
+    const auto session  = [&](const frontend::ToolCallOutputContract& bound) {
+        return frontend::compile_tool_grammar(fresh, bound, kToolCall, {}, {}, {}, deferred);
     };
-    require(observe(*first) == infernix::ConstraintCacheAccess::Built, "a request's new grammars were not built");
-    require(observe(*second) == infernix::ConstraintCacheAccess::Built,
+    // Each stays open: a compile that no request waits for any more is cancelled, and the next request builds again.
+    const auto one = session(*first), two = session(*second);
+    require(one->observation().cache == infernix::ConstraintCacheAccess::Built, "a request's new grammars were not built");
+    require(two->observation().cache == infernix::ConstraintCacheAccess::Built,
             "a new values grammar beside a known session grammar was reported as a cache hit");
-    require(observe(*second) != infernix::ConstraintCacheAccess::Built, "a known values grammar was reported as built");
+    require(session(*second)->observation().cache != infernix::ConstraintCacheAccess::Built, "a known values grammar was reported as built");
 }
 
 // A JSON answer beside the calls is the request's schema whether or not its grammar compiles (with required calls it

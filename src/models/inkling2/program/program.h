@@ -473,6 +473,8 @@ public:
                                                   runtime::TokenMaskProvider* masks = nullptr);
     // Whether the lane's next unit may complete its prompt (runtime/contract/program.h).
     [[nodiscard]] bool prefill_may_complete(SequenceHandle sequence) const;
+    // No prompt keeps another lane's out (runtime/contract/program.h).
+    [[nodiscard]] bool prefill_excludes(SequenceHandle) const noexcept { return false; }
     // The Engine's prefill companions (engine-architecture "Prefill order"): whether `companion`'s next prefill unit may
     // join the prompt call of `units` (the lanes already in it, the first the primary, each prefilling): the unit
     // completes its prompt and the call stays within the prefill chunk, whatever the unit's width (joining finishes

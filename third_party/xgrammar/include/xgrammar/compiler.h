@@ -60,6 +60,14 @@ struct CompileProgress {
   std::atomic<int64_t> began_ns{0};  // steady_clock, when the pass began
   std::atomic<uint32_t> total{0};
   std::atomic<uint32_t> done{0};
+  // Set by the caller when nobody wants the result any more: the compile then ends with CompileCancelled, before its
+  // next mask at the latest.
+  std::atomic<bool> cancelled{false};
+};
+
+/*! \brief A compile that ended because its CompileProgress was cancelled. The cache keeps no entry of it (Infernix). */
+struct CompileCancelled : std::runtime_error {
+  CompileCancelled() : std::runtime_error("the grammar compile was cancelled") {}
 };
 
 /*!

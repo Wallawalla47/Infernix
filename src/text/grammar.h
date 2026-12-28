@@ -279,4 +279,6 @@ void fail_next_grammar_enqueue(bool armed) noexcept;
 void fail_next_grammar_worker_launch(bool armed) noexcept;
 // The next deferred compile begins only after so many milliseconds; 0 disarms.
 void delay_next_grammar_compile(int milliseconds) noexcept;
+// Whether no compile has taken that delay yet.
+[[nodiscard]] bool grammar_compile_delay_pending() noexcept;
 } // namespace infernix::testing

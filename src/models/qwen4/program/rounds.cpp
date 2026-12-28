@@ -22,6 +22,15 @@ bool ProgramImpl::prefill_may_complete(SequenceHandle sequence) const {
     return lane.next_call + 1 >= lane.calls.size() || pair_ready(lane);
 }
 
+bool ProgramImpl::prefill_excludes(SequenceHandle sequence) const {
+    const std::uint32_t index = lane_of(sequence);
+    const Lane& lane          = lanes_[index];
+    if (lane.phase != Phase::Prefill) { return false; }
+    if (walk_.active) { return walk_.lane == index; }
+    // Not exact (walk_span_end decides once the calls are fitted): a prompt of this many tokens may walk.
+    return expert_stream_ && !c_.loops() && lane.prefill_end - lane.state_tokens >= static_cast<std::uint32_t>(stream_min_columns());
+}
+
 PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::TokenMaskProvider* masks) {
     const GrammarScope grammar(*this, masks);
     const auto start  = Clock::now();

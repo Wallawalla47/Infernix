@@ -819,6 +819,8 @@ public:
                                                   runtime::TokenMaskProvider* masks = nullptr);
     // Whether the lane's next unit may complete its prompt (runtime/contract/program.h).
     [[nodiscard]] bool prefill_may_complete(SequenceHandle sequence) const;
+    // Whether the rest of the lane's prompt may run as a layer walk, which keeps other prompts out (runtime/contract/program.h).
+    [[nodiscard]] bool prefill_excludes(SequenceHandle sequence) const;
     // The Engine's prefill companions (engine-architecture "Prefill groups"): whether `companion`'s next prefill unit
     // may join the prompt call of `units` (the lanes already in it, the first the primary, each prefilling). Every
     // lane's unit must complete its prompt as advance_prefill would run it alone: its last call, or its pair call (the

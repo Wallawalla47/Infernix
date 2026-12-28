@@ -1135,6 +1135,7 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
 CompiledGrammar GrammarCompilerSub::CompilePreparedGrammar(
     const std::function<Grammar()>& factory, CompileProgress* progress) {
   Permit permit(compilation_slots_);
+  if (progress != nullptr && progress->cancelled.load(std::memory_order_relaxed)) throw CompileCancelled();
   return CompileImpl(factory(), progress);
 }
 
@@ -1169,7 +1170,11 @@ CompiledGrammar GrammarCompilerSub::CompileImpl(Grammar grammar_unoptimized, Com
     adaptive_token_mask_cache_mutex.emplace();
   }
 
+  const auto cancelled = [&] {
+    return progress != nullptr && progress->cancelled.load(std::memory_order_relaxed);
+  };
   auto add_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule) {
+    if (cancelled()) return;
     auto grammar_matcher = GrammarMatcherForTokenMaskCache(
         compiled_grammar_impl->grammar,
         state,
@@ -1228,6 +1233,7 @@ CompiledGrammar GrammarCompilerSub::CompileImpl(Grammar grammar_unoptimized, Com
   if (max_threads_ > 1) {
     thread_pool->Join();
   }
+  if (cancelled()) throw CompileCancelled();  // some masks may be missing
 
   PopulateRepeatMasks(
       compiled_grammar_impl->grammar, tokenizer_info_, &compiled_grammar_impl->adaptive_token_mask_cache
@@ -1523,11 +1529,18 @@ class GrammarCompiler::Impl {
       built = true;
       return no_cache_compiler_.CompilePreparedGrammar(factory, progress);
     };
-    auto result = !cache_enabled_
-                      ? build()
-                      : grammar_level_cache_.Get(
-                            GrammarCompilerCacheKeys::PreparedGrammarKey{key},
-                            [&](const auto&) { return build(); }, access ? &waited : nullptr);
+    auto result = [&] {
+      if (!cache_enabled_) return build();
+      const GrammarCompilerCacheKeys::PreparedGrammarKey entry{key};
+      try {
+        return grammar_level_cache_.Get(
+            entry, [&](const auto&) { return build(); }, access ? &waited : nullptr
+        );
+      } catch (const CompileCancelled&) {
+        grammar_level_cache_.Forget<CompileCancelled>(entry);
+        throw;
+      }
+    }();
     if (access)
       *access = built    ? CompilationCacheAccess::kBuilt
                 : waited ? CompilationCacheAccess::kWaited

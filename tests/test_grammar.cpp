@@ -419,6 +419,32 @@ void check_deferred_compile() {
         require(task.get() == mask(*expected_shared), "a shared deferred compile changed a mask");
     }
 
+    // A compile whose requests have gone ends, and its worker takes the next one; one that somebody still waits for goes on. A new
+    // request of an abandoned key gets the whole grammar.
+    {
+        const auto grammar_of = [](const char* word) { return infernix::OutputConstraint::grammar("root ::= \"" + std::string(word) + "\" [0-9]{1,3}"); };
+        const auto slowly     = [&](const char* word) {
+            infernix::testing::delay_next_grammar_compile(20'000);
+            auto session = deferred_compiler.compile(grammar_of(word), {}, {}, Compile::Deferred);
+            while (infernix::testing::grammar_compile_delay_pending()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            return session;
+        };
+        const auto begin = std::chrono::steady_clock::now();
+        auto first = slowly("left"), second = slowly("gone"); // both workers
+        auto sharer = deferred_compiler.compile(grammar_of("gone"), {}, {}, Compile::Deferred);
+        auto queued = deferred_compiler.compile(grammar_of("next"), {}, {}, Compile::Deferred);
+        second.reset();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(sharer->pending() && queued->pending(), "a compile ended although a request waits for it");
+        sharer.reset();
+        require(allows(mask(*queued), 'n'), "a queued compile did not get the worker of an abandoned one");
+        first.reset();
+        auto again = deferred_compiler.compile(grammar_of("left"), {}, {}, Compile::Deferred);
+        auto now   = deferred_compiler.compile(grammar_of("gone"), {}, {});
+        require(allows(mask(*again), 'l') && !allows(mask(*again), 'g') && allows(mask(*now), 'g') && again->failure() == nullptr, "an abandoned key does not compile again");
+        require(std::chrono::steady_clock::now() - begin < std::chrono::seconds(10), "an abandoned compile held its worker");
+    }
+
     // Shutdown with compiles queued behind both workers: every session either got its grammar or
     // fails at its first position with the compile's error.
     // A 40K-token vocabulary makes each compile slow enough that compiles queue behind the two workers.

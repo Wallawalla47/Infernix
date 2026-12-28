@@ -239,6 +239,20 @@ class LRUCacheImpl {
 
   std::unordered_map<Key, Entry>& GetMap() { return map_; }
 
+  /*! \brief Removes the node of `key`, if there is one and `remove` agrees to its value (Infernix). */
+  template <typename Remove>
+  void LRURemove(const Key& key, const Remove& remove) {
+    const auto found = map_.find(key);
+    if (found == map_.end() || !remove(found->second.value)) return;
+    for (auto iter = lru_list_.begin(); iter != lru_list_.end(); ++iter) {
+      if (*iter == &*found) {
+        lru_list_.Erase(iter);
+        break;
+      }
+    }
+    map_.erase(found);
+  }
+
  private:
   std::unordered_map<Key, Entry> map_;
   List<std::pair<const Key, Entry>*> lru_list_;
@@ -288,6 +302,23 @@ class ThreadSafeLRUCache {
   bool Contains(const Key& key) {
     const auto lock_map = std::shared_lock{map_mutex_};
     return cache_.GetMap().count(key) != 0;
+  }
+
+  // Forgets the key's entry if its build ended with an exception of type Error, so that the next Get builds it again;
+  // an entry of another outcome, or one still being built, stays (Infernix: a cancelled compile is no result).
+  template <typename Error>
+  void Forget(const Key& key) {
+    const auto lock_map = std::unique_lock{map_mutex_};
+    cache_.LRURemove(key, [](const std::shared_future<SizedValue>& value) {
+      if (value.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+      try {
+        (void)value.get();
+      } catch (const Error&) {
+        return true;
+      } catch (...) {
+      }
+      return false;
+    });
   }
 
   // The miss factory runs synchronously and is never retained by the cache.

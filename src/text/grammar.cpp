@@ -222,11 +222,22 @@ struct DeferredGrammar {
     ConstraintCacheAccess cache;
 };
 
+// Held by every session that waits for a deferred compile: when the last of them is gone (its request ended, or was
+// cancelled), the compile is cancelled, which frees its worker for the next one.
+struct Demand {
+    std::shared_ptr<xgrammar::CompileProgress> progress;
+    explicit Demand(std::shared_ptr<xgrammar::CompileProgress> of) : progress(std::move(of)) {}
+    Demand(const Demand&)            = delete;
+    Demand& operator=(const Demand&) = delete;
+    ~Demand() { progress->cancelled.store(true, std::memory_order_relaxed); }
+};
+
 // The deferred compile a request takes: its own, or one another request's compile of the same key that is still
 // queued or running, which it shares (joined: it reports waited and no compile time of its own).
 struct Deferral {
     std::shared_future<DeferredGrammar> compile;
     std::shared_ptr<const xgrammar::CompileProgress> progress;
+    std::shared_ptr<const Demand> demand;
     bool joined = false;
 };
 
@@ -255,6 +266,7 @@ public:
         {
             std::lock_guard lock(jobs_mutex);
             stopping = true;
+            for (auto& [key, one] : running) { one.progress->cancelled.store(true, std::memory_order_relaxed); }
         }
         jobs_ready.notify_all();
         for (auto& worker : workers) { worker.join(); }
@@ -265,14 +277,16 @@ public:
     // nullopt when the cache holds the key (a hit, or a synchronous compile in flight), for the caller's synchronous
     // path; else a new one of build()'s grammar, built and validated here on the caller's thread. The library's own
     // in-flight entry exists only once a worker starts the compile; `running` covers the queued wait as well, so a
-    // key is never compiled twice and only its first request reports a build. A compile error the library reports
-    // becomes a RequestError of `error_kind` when one is given, as compile()'s own path reports it.
+    // key is never compiled twice and only its first request reports a build. One whose requests have all gone is ending
+    // (Demand): a new request of its key gets a compile of its own, which begins when that one has ended. A compile error
+    // the library reports becomes a RequestError of `error_kind` when one is given, as compile()'s own path reports it.
     std::optional<Deferral> defer(const std::string& key, const std::function<xgrammar::Grammar()>& build,
                                   std::optional<RequestErrorKind> error_kind) {
         {
             std::lock_guard lock(jobs_mutex);
-            if (const auto found = running.find(key); found != running.end()) { return Deferral{found->second.compile, found->second.progress, true}; }
-            if (compiler.HasCachedGrammar(key)) { return std::nullopt; }
+            bool ending = false;
+            if (auto shared = join(key, ending)) { return shared; }
+            if (!ending && compiler.HasCachedGrammar(key)) { return std::nullopt; }
         }
         auto grammar  = build(); // outside the lock: an error leaves nothing behind
         auto progress = std::make_shared<xgrammar::CompileProgress>();
@@ -282,20 +296,33 @@ public:
                 struct Finished {
                     Impl& impl;
                     const std::string& key;
+                    const xgrammar::CompileProgress* own;
                     ~Finished() {
                         std::lock_guard lock(impl.jobs_mutex);
-                        impl.running.erase(key);
+                        // Not a later compile's of this key.
+                        if (const auto found = impl.running.find(key); found != impl.running.end() && found->second.progress.get() == own) { impl.running.erase(found); }
                     }
-                } finished{*this, key};
-                if (const int delay = g_delay_compile.exchange(0); delay != 0) { std::this_thread::sleep_for(std::chrono::milliseconds(delay)); }
+                } finished{*this, key, progress.get()};
+                if (const int delay = g_delay_compile.exchange(0); delay != 0) {
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay);
+                    while (std::chrono::steady_clock::now() < until && !progress->cancelled.load(std::memory_order_relaxed)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                }
                 const auto started = std::chrono::steady_clock::now();
                 xgrammar::CompilationCacheAccess access;
                 auto compiled = [&] {
-                    try {
-                        return compiler.CompileCachedGrammar(key, [&] { return grammar; }, &access, progress.get());
-                    } catch (const xgrammar::LogFatalError& error) {
-                        if (!error_kind) { throw; }
-                        throw RequestError(*error_kind, error.what());
+                    for (;;) {
+                        try {
+                            if (progress->cancelled.load(std::memory_order_relaxed)) { throw xgrammar::CompileCancelled(); }
+                            return compiler.CompileCachedGrammar(key, [&] { return grammar; }, &access, progress.get());
+                        } catch (const xgrammar::LogFatalError& error) {
+                            if (!error_kind) { throw; }
+                            throw RequestError(*error_kind, error.what());
+                        } catch (const xgrammar::CompileCancelled&) {
+                            // Its own, or that of the compile of this key it joined, which was ending: then again, for itself.
+                            if (progress->cancelled.load(std::memory_order_relaxed)) { throw; }
+                        }
                     }
                 }();
                 return DeferredGrammar{
@@ -303,19 +330,21 @@ public:
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(),
                     cache_access(access)};
             });
-        auto result = job.get_future().share();
+        auto result       = job.get_future().share();
+        const auto demand = std::make_shared<const Demand>(progress);
         {
             std::lock_guard lock(jobs_mutex);
             if (stopping) { throw std::logic_error("grammar compiler is stopping"); }
             // Another request may have taken the key while this one built its grammar.
-            if (const auto found = running.find(key); found != running.end()) { return Deferral{found->second.compile, found->second.progress, true}; }
-            if (compiler.HasCachedGrammar(key)) { return std::nullopt; }
+            bool ending = false;
+            if (auto shared = join(key, ending)) { return shared; }
+            if (!ending && compiler.HasCachedGrammar(key)) { return std::nullopt; }
             // The key, the queue entry and a worker to take it are one transaction: a failure leaves no key naming a
             // compile that never runs, or a queued compile no worker will take.
             if (g_fail_enqueue.exchange(false)) { throw std::bad_alloc(); }
             jobs.push_back(std::move(job));
             try {
-                running.emplace(key, Running{result, progress});
+                running.insert_or_assign(key, Running{result, progress, demand}); // in place of one that is ending
             } catch (...) {
                 jobs.pop_back();
                 throw;
@@ -337,27 +366,32 @@ public:
             }
         }
         jobs_ready.notify_one();
-        return Deferral{std::move(result), std::move(progress), false};
+        return Deferral{std::move(result), std::move(progress), demand, false};
     }
 
     // The synchronous path: `key` compiled now, waiting for the deferred compile of it another request runs if there
     // is one (waited), else through the library's cache.
     xgrammar::CompiledGrammar compile_now(const std::string& key, const std::function<xgrammar::Grammar()>& build,
                                           ConstraintCacheAccess& access) {
-        std::shared_future<DeferredGrammar> shared;
+        std::optional<Deferral> shared;
         {
             std::lock_guard lock(jobs_mutex);
-            if (const auto found = running.find(key); found != running.end()) { shared = found->second.compile; }
+            bool ending = false;
+            shared      = join(key, ending);
         }
-        if (shared.valid()) {
-            auto compiled = shared.get().grammar;
+        if (shared) {
+            auto compiled = shared->compile.get().grammar;
             access        = ConstraintCacheAccess::Waited;
             return compiled;
         }
-        xgrammar::CompilationCacheAccess library;
-        auto compiled = compiler.CompileCachedGrammar(key, build, &library);
-        access        = cache_access(library);
-        return compiled;
+        for (;;) {
+            try {
+                xgrammar::CompilationCacheAccess library;
+                auto compiled = compiler.CompileCachedGrammar(key, build, &library);
+                access        = cache_access(library);
+                return compiled;
+            } catch (const xgrammar::CompileCancelled&) {} // a deferred compile of this key that was ending: again, for itself
+        }
     }
 
     std::shared_ptr<const std::vector<std::string>> vocab;
@@ -375,6 +409,19 @@ public:
     xgrammar::GrammarCompiler compiler;
 
 private:
+    // Under jobs_mutex: the key's deferred compile, shared with the requests that wait for it. None, with `ending` set, when
+    // they have all gone.
+    std::optional<Deferral> join(const std::string& key, bool& ending) {
+        const auto found = running.find(key);
+        if (found == running.end()) { return std::nullopt; }
+        auto demand = found->second.demand.lock();
+        if (!demand) {
+            ending = true;
+            return std::nullopt;
+        }
+        return Deferral{found->second.compile, found->second.progress, std::move(demand), true};
+    }
+
     void work() {
         std::unique_lock lock(jobs_mutex);
         for (;;) {
@@ -396,7 +443,8 @@ private:
     // The deferred compiles queued or running, by key, until the cache holds their result.
     struct Running {
         std::shared_future<DeferredGrammar> compile;
-        std::shared_ptr<const xgrammar::CompileProgress> progress;
+        std::shared_ptr<xgrammar::CompileProgress> progress;
+        std::weak_ptr<const Demand> demand; // the waiting requests'
     };
     std::unordered_map<std::string, Running> running;
     std::size_t idle = 0;
@@ -410,8 +458,8 @@ public:
         : matcher(std::in_place, grammar), vocabulary(vocab), words((vocab + 31) / 32) {}
 
     Impl(Deferral compile, int vocab)
-        : deferred(std::move(compile.compile)), progress(std::move(compile.progress)), joined(compile.joined), vocabulary(vocab),
-          words((vocab + 31) / 32) {
+        : deferred(std::move(compile.compile)), progress(std::move(compile.progress)), demand(std::move(compile.demand)), joined(compile.joined),
+          vocabulary(vocab), words((vocab + 31) / 32) {
         observed.cache = joined ? ConstraintCacheAccess::Waited : ConstraintCacheAccess::Built;
     }
 
@@ -423,6 +471,7 @@ public:
     // A deferred compile until the matcher exists (or the compile failed).
     std::shared_future<DeferredGrammar> deferred;
     std::shared_ptr<const xgrammar::CompileProgress> progress; // of that compile
+    std::shared_ptr<const Demand> demand;                      // keeps it going
     bool joined = false; // the deferred compile is another request's
     std::exception_ptr failure;
     int vocabulary;
@@ -547,12 +596,13 @@ class GrammarPart::Impl {
 public:
     Impl(const xgrammar::CompiledGrammar& compiled, int vocab) : grammar(compiled), vocabulary(vocab) {}
     Impl(Deferral compile, int vocab)
-        : deferred(std::move(compile.compile)), progress(std::move(compile.progress)), joined(compile.joined), vocabulary(vocab),
-          cache(joined ? ConstraintCacheAccess::Waited : ConstraintCacheAccess::Built) {}
+        : deferred(std::move(compile.compile)), progress(std::move(compile.progress)), demand(std::move(compile.demand)), joined(compile.joined),
+          vocabulary(vocab), cache(joined ? ConstraintCacheAccess::Waited : ConstraintCacheAccess::Built) {}
 
     std::optional<xgrammar::CompiledGrammar> grammar;
     std::shared_future<DeferredGrammar> deferred; // until the deferred compile is taken up
     std::shared_ptr<const xgrammar::CompileProgress> progress;
+    std::shared_ptr<const Demand> demand;         // keeps it going
     bool joined = false;                          // the deferred compile is another request's
     std::exception_ptr failure;
     int vocabulary;
@@ -1043,4 +1093,5 @@ namespace infernix::testing {
 void fail_next_grammar_enqueue(bool armed) noexcept { text::g_fail_enqueue.store(armed); }
 void fail_next_grammar_worker_launch(bool armed) noexcept { text::g_fail_worker.store(armed); }
 void delay_next_grammar_compile(int milliseconds) noexcept { text::g_delay_compile.store(milliseconds); }
+bool grammar_compile_delay_pending() noexcept { return text::g_delay_compile.load() != 0; }
 } // namespace infernix::testing

@@ -176,7 +176,8 @@ values grammar, and since 2026-12-04 a tool request no session grammar at all, s
 runs on one of the compiler's two workers (`text::GrammarCompiler::Compile::Deferred`) while the
 request is admitted and prefilled; the request's first mask waits for it. A request whose key another
 request's deferred compile has taken (queued for a worker or running) shares that compile: its first mask
-waits for it, and it reports `waited` and no compile time of its own. A cache hit and an assistant
+waits for it, and it reports `waited` and no compile time of its own. When every request that waits for a compile
+has gone, it ends before its next token mask, or before it begins, and its worker takes the next one. A cache hit and an assistant
 continuation (checked against the grammar during submit) take the synchronous path, which also waits for
 such a shared compile. Strict tools' argument-representation analysis is request preparation and uses
 the same schema reduction as the grammar.
@@ -185,16 +186,18 @@ Where the first mask is filled decides the overlap: both families fill it once t
 is enqueued, just before the sampler (Qwen3.5 through `PrefillContext::before_first_sample`, the
 zero-suffix sample too), so the compile overlaps the whole prefill. Until 2026-11-08 Qwen3.5 filled it
 before the step that reaches the prompt's end, so a short prompt (one step) overlapped nothing. A lane whose
-compile is still running yields the prefill turn while another lane has work, so the wait never holds
-another request; it then waits as it did before admission, holding its lane. A lane alone goes on with its
-prompt. A compile about to end (within 0.25 s by the token masks made so far, `GrammarSession::slow()`) is
-waited for in the prompt's last unit as above; for a slower one the lane runs its prompt up to that unit and stays
-off it, so the Engine's thread goes on admitting, cancelling and stopping, and a request that arrives is served (until
-2026-12-25 it waited in the unit, for minutes at worst). The Program says whether the lane's next unit may complete its
+compile is still running goes on with its prompt up to the unit that ends it, in the ordinary order beside the
+other lanes, and stays off that one while another lane has work, so the wait never holds another request (until
+2026-12-27 it stayed off every unit then, and its prompt began when the compile had ended). In a lane alone, a
+compile about to end (within 0.25 s by the token masks made so far, `GrammarSession::slow()`) is waited for in the
+prompt's last unit as above; for a slower one the lane stays off that unit too, so the Engine's thread goes on
+admitting, cancelling and stopping, and a request that arrives is served (until 2026-12-25 it waited in the unit, for
+minutes at worst). The Program says whether the lane's next unit may complete its
 prompt (`prefill_may_complete`), from what sizes the unit. A compile that outlasts the prompt therefore costs up to that
 one unit's time, less the 0.25 s, beside waiting in it; a shorter one costs nothing. On Qwen4 with offloaded experts a long
 prompt is one walk of the layers, which waits before its last step: other lanes decode meanwhile, but a prompt that
-arrives waits for the walk, and so for the compile. A compile that fails on
+arrives waits for the walk, and so for the compile. Such a prompt does not begin beside a compile while another
+lane has a prompt of its own to run (`prefill_excludes`). A compile that fails on
 the worker (no request error is expected there: validation ran before) leaves every mask position dead,
 so the request fails at its first position with that compile's error.
 
