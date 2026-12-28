@@ -75,6 +75,8 @@ I did not establish what vLLM and SGLang compute from their code. vLLM's distanc
 
 What remains at 16 bits is mostly the weights' own four bits. The options cost speed in prompts ([figures](muse-glimmer.md#more-precise-activations)).
 
+**Scored again** on 28 December, on the build of the README's speeds (`23fcd8fb2`): both Infernix files have the same means to four decimals, INT8 the same scores at every position. NVFP4's replies moved by at most 0.0001 in a kind of text (WikiText 0.0368, code 0.0084: the README has these).
+
 **Limits.** SGLang was scored one token at a time, though it drafts in the speed tests; the others drafted, Basalt in windows of 4 tokens. The passages are short; long prompts were not measured for the other engines.
 
 ### Mistral 5 Nano
@@ -112,14 +114,13 @@ The order is the same in all four kinds of text and on both paths. All of these 
 runs them as they are, and what differs is the other layers and the arithmetic. Infernix's default stores the large dense layers in 8 bits, as Basalt's and NInfer-all's files do;
 `--weights exact` keeps the published 16.
 
-**Limits.** Infernix was scored on `windows-2026.12.25`. The speed-up that came after it ([figures](performance/engine-comparison.md#mistral-5-nano-infernix-vs-basalt-and-ninfer-all)) was not
-scored: it selects the same keys, and its screened output head is approximate but wrote the same replies in the replay. The passages are 512 tokens long, so Nano's sparse attention, which
+**Limits.** Infernix's default was scored on `windows-2026.12.25` and again on `1a362f0a2`, the build of the README's speeds: the same scores at every position. The passages are 512 tokens long, so Nano's sparse attention, which
 starts to select above 2,048 tokens, is not exercised. Each engine drafts in the decode path as described
 for Qwen4-35B-A3B.
 
 ### Qwen4-35B-A3B
 
-24 December 2026; Infernix's two FP8 setups 27 December, on `bb2f6a52e`. Unlike the older sections below, the reference here is not Infernix: it is Qwen's own BF16
+24 December 2026; Infernix's two FP8 setups 27 December, on `bb2f6a52e`; all four of Infernix's again on 28 December ([below](#scored-again)). Unlike the older sections below, the reference here is not Infernix: it is Qwen's own BF16
 release computed by Hugging Face Transformers in FP32. An engine's distance therefore holds everything that separates it from the official model: the rounding of the
 weights, the precision of the activations, the 8-bit KV cache and its arithmetic. No engine's logits are rounded before scoring.
 
@@ -180,8 +181,9 @@ Infernix FP8 and Basalt MXFP8 differ in their weights as well as their arithmeti
 pack rounds nearly all of them to 8 bits. `--weights dense8` makes Infernix round its own. That gives up a little under half of its lead in replies; in prompts the two are
 then level.
 
-The build of 24 December gave the same FP8 scores for prompts at every position, and 0.0238 for replies against 0.0241 now (+0.0003 [−0.0002, +0.0009]), which is no
-measurable change. Reply scores move by a few 0.0001 between runs: [the guide](qwen4-35b-a3b.md#dense8-at-load---weights-dense8) has 0.0255 for `--weights dense8` from another run, 0.0253 here.
+<a name="scored-again"></a>
+**Scored again** on `23fcd8fb2`, the build of the README's speeds: every setup's prompts and Dense8's replies have the same scores at every position. The means of the other replies are 0.0241 (FP8, as before), 0.0253 (FP8 with 8-bit dense
+layers, as before) and 0.0515 (non-Dense8, against 0.0514: +0.0001 [−0.0008, +0.0009], no measurable change; by kind 0.0669, 0.1128, 0.0134 and 0.0129, the same top word in 93.8 %: the README has these). Reply scores move by a few 0.0001 between runs: [the guide](qwen4-35b-a3b.md#dense8-at-load---weights-dense8) has 0.0255 for `--weights dense8` from another run, 0.0253 here.
 
 **Longer prompts.** Basalt reads prompts of 1,024 tokens and more with 4-bit activations, which 512-token passages do not reach. On 24 WikiText passages of 4,096
 tokens, at the positions Basalt scores: Infernix FP8 0.0186, non-Dense8 0.0440, Dense8 0.0496, Basalt NVFP4 0.0613.
