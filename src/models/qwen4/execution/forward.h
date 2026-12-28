@@ -261,6 +261,8 @@ struct ForwardBatch {
     // A generation round (decode or verification), not a prefill chunk, forced token or scored
     // position: the only calls ForwardExperts::tail_skip_rank and mult_cost_params apply to.
     bool decode_round = false;
+    // A prompt-form call over tokens of a reply (block-copies): the prompt kernels, in the 16-bit class that decoding keeps (reply_class).
+    bool reply_tokens = false;
     // A round whose draws read the best rows of its logit columns alone (at most ops::kCertifiedHeadMaxColumns): the head is ops::certified_head_logits, whose
     // best rows are the whole head's (Parameters::certified_head).
     bool screened_head = false;
@@ -912,6 +914,7 @@ private:
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;
     bool eager_chunk_ = false;
+    bool reply_call_  = false; // ForwardBatch::reply_tokens, for the length of run()
     // The call runs its loop's core once (LoopConfig::prompt_split on a prompt call): see split_state and tap_visit.
     bool split_call_ = false;
     // The low-rank updates of the visit whose mixer and MoE layer_impl runs (LoopVisitParameters::updates), else null:

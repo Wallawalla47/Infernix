@@ -84,6 +84,19 @@ struct ForwardFastPaths {
     bool a8_experts_prompts_only = false;
 };
 
+// The flags of a prompt-form call over a reply's own tokens (ForwardBatch::reply_tokens): `fast` without what computes prompts below the 16-bit class
+// that decoding keeps. Its experts take 16-bit activations (expert_b16_prompt, else the exact route), its Q8 projections two int8 limbs (q8-dual-int8) and
+// its mixers 16-bit operands, also where prompts run --a8-activations' routes, Dense8's default. (An artifact whose banks are 8- or 4-bit in decoding
+// has no such call.)
+[[nodiscard]] constexpr ForwardFastPaths reply_class(ForwardFastPaths fast) noexcept {
+    fast.expert_a4_terms   = 0;
+    fast.expert_a4_h_terms = 0;
+    fast.prefill_routes    = static_cast<ops::LinearRoutes>(static_cast<std::uint16_t>(fast.prefill_routes) &
+                                                            ~static_cast<std::uint16_t>(ops::LinearRoutes::Q8Int8));
+    fast.a8_hc_prefill     = false;
+    return fast;
+}
+
 // router-mma's narrowest call: prefill chunks and walk calls, never decode or verification rounds.
 inline constexpr std::int32_t kRouterMmaMinColumns = 256;
 

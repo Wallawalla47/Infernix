@@ -3461,13 +3461,16 @@ private:
     std::optional<PendingBatch> block_round(std::span<const SequenceHandle> sequences, std::uint32_t index,
                                             const runtime::RoundBudget& budget, Clock::time_point start);
     CommitResult commit_block(PendingBatch&& pending, const runtime::CommitDecision& decision, Clock::time_point start);
+    // The staged tokens of a reply in one prompt-form call (ForwardBatch::reply_tokens); with `residuals` every column's final residual is kept.
+    void run_block(std::int32_t columns, bool residuals);
     // A lane's state (state_ranges) to its copy, or back.
     void copy_block_state(std::uint32_t index, bool save);
     DeviceBuffer block_state_, block_residuals_; // BF16 [S*H, kLongest + 1]
     PinnedHostBuffer block_results_{1};          // each tile's licensed tokens, count and accepted drafts
     std::vector<std::int32_t> block_history_;    // the lane's tokens and the copy behind them
     struct Block {
-        std::int32_t columns = 0; // of the call that runs: it keeps its residuals
+        bool runs            = false; // a call of run_block, whose residuals `columns` keeps (0: none)
+        std::int32_t columns = 0;
         std::int32_t width   = 0; // of the round that waits for its commit (0: none)
         std::uint64_t epoch  = 0; // the binding whose last round was a block, until it is timed
     } block_call_;

@@ -442,6 +442,47 @@ int main() {
     selection.paths = {FastPath::PrefillGroups};
     failures += check(!selection.request_invariant(), "prefill-groups couples the prompts of a group");
     failures += check(infernix::parse_fast_path("prefill-groups") == FastPath::PrefillGroups, "prefill-groups parses");
+    // block-copies: Qwen4-35B-A3B's NVFP4 artifacts with copies, not the FP8 one (the bit-exact artifact's configuration), a loop adapter, MTP or
+    // --reproducible; it couples a request to the others and to time.
+    {
+        infernix::EngineOptions copies;
+        copies.speculative.backend            = infernix::SpeculativeBackend::DFlash2;
+        copies.speculative.ngram_draft_tokens = 15;
+        infernix::EngineOptions none = copies, with_mtp = copies, looped = copies;
+        none.speculative.ngram_draft_tokens = 0;
+        with_mtp.speculative.backend        = infernix::SpeculativeBackend::Mtp;
+        looped.loop_adapter_path            = "loop.safetensors";
+        for (const DenseKernels dense : {DenseKernels::Q8, DenseKernels::Bf16}) {
+            for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
+                                  KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value}) {
+                const FastPathConfiguration q35{dense, false, kv, 2048};
+                FastPathConfiguration fp8 = q35;
+                fp8.fp8_experts           = true;
+                failures += check(q::fast_path_qualified(FastPath::BlockCopies, q35) && q::fast_path_applies(FastPath::BlockCopies, q35, copies),
+                                  "block-copies is the default on " + q::describe(q35));
+                failures += check(!q::fast_path_applies(FastPath::BlockCopies, fp8, copies) && !q::fast_path_applies(FastPath::BlockCopies, q35, none) &&
+                                      !q::fast_path_applies(FastPath::BlockCopies, q35, with_mtp) &&
+                                      !q::fast_path_applies(FastPath::BlockCopies, q35, looped) &&
+                                      !q::fast_path_qualified(FastPath::BlockCopies, {dense, false, kv}),
+                                  "block-copies stays off FP8 experts, starts without copies, MTP, loop adapters and Flash-Next");
+            }
+        }
+        selection.paths = {FastPath::BlockCopies};
+        failures += check(!selection.request_invariant(), "block-copies couples a request to the others");
+        // Its calls keep decoding's 16-bit class where prompts run Dense8's 8-bit routes, and nothing else changes.
+        infernix::models::qwen4::execution::ForwardFastPaths prompts;
+        prompts.expert_b16_prompt = prompts.expert_b16_decode = prompts.router_mma = prompts.qsa_parent_q8 = prompts.a8_hc_prefill = true;
+        prompts.expert_a4_terms = prompts.expert_a4_h_terms = 2;
+        prompts.dense_routes   = infernix::ops::LinearRoutes::Q8SlicedK;
+        prompts.prefill_routes = infernix::ops::LinearRoutes::Q8Int8 | infernix::ops::LinearRoutes::Q8DualInt8;
+        const auto block       = infernix::models::qwen4::execution::reply_class(prompts);
+        failures += check(block.expert_a4_terms == 0 && block.expert_a4_h_terms == 0 && !block.a8_hc_prefill &&
+                              block.prefill_routes == infernix::ops::LinearRoutes::Q8DualInt8,
+                          "a block's call takes no 8-bit route of the prompts");
+        failures += check(block.expert_b16_prompt && block.expert_b16_decode && block.router_mma && block.qsa_parent_q8 &&
+                              block.dense_routes == prompts.dense_routes,
+                          "and keeps their 16-bit ones");
+    }
     // f16-accumulate-prefill acts on the 8-bit-code dense projections (recipe C's row FP8, FP4-Local's
     // MXFP8, Dense8's Q8) only, sets its route flag, couples a prompt to its call boundaries, and is
     // qualified only where it measured faster (FP4-Local, INT8 KV; the owner's decision, 2026-10-25) and on the

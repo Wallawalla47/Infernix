@@ -615,6 +615,20 @@ constexpr std::array kQualified{
     Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
     Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // block-copies on Qwen4-35B-A3B's NVFP4 artifacts, every KV format it runs on, by the owner's decision (2026-12-28) ahead of a gate; the evidence is in
+    // model-quality.md section 6.7. fast_path_applies keeps it off the FP8 artifact, which shares the bit-exact one's configuration.
+    Qualification{FastPath::BlockCopies, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::BlockCopies, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::BlockCopies, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::BlockCopies, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::BlockCopies, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::BlockCopies, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::BlockCopies, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::BlockCopies, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::BlockCopies, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::BlockCopies, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::BlockCopies, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::BlockCopies, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
     // Qwen3.8-Flash-Next's MTP rounds of two or more rows (mtp-rows), on every configuration adaptive-speculation (its
     // two-row MTP rounds) is registered on, by the owner's decision (2026-12-08). Measured on the QAD Dense8 artifact
     // (RTX 5090, 2026-12-08; infernix_decode_quality_gen, INT8 KV, 16 segments of 512 + 256 tokens, MTP auto, generated
@@ -989,9 +1003,9 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::ReplyMlpA4Residual:
     case FastPath::ReplyMlpBf16: return false; // Muse Glimmer 1.5's
     // The Program runs it where the experts are resident. MTP's cells follow decoding's columns, and a gated adapter's head
-    // terms are the decode graphs' alone.
+    // terms are the decode graphs' alone. With a loop adapter a prompt's call may run the loop's core once (--loop-prompt-split), which a reply must not.
     case FastPath::BlockCopies:
-        return configuration.hidden == kQwen4MoeHidden && options.speculative.ngram_draft_tokens != 0 && !options.lossless &&
+        return configuration.hidden == kQwen4MoeHidden && !configuration.fp8_experts && options.loop_adapter_path.empty() && options.speculative.ngram_draft_tokens != 0 && !options.lossless &&
                options.speculative.backend != SpeculativeBackend::Mtp && options.purpose == EnginePurpose::Generation &&
                options.kv_cache != KvCacheStorage::Bf16Packed && !options.dynamic_lora();
     case FastPath::Q8DualInt8Input: return false; // Qwen3.6-35B-A3B only (the Qwen3.5 family's input projections)
@@ -1045,6 +1059,7 @@ bool FastPathSelection::request_invariant() const noexcept {
         // and grouped prompts share between requests. ggml-bf16-prefill routes a prompt's GGUF projections by its calls' widths, whose
         // boundaries prefix-cache resumes move; f16-accumulate-prefill likewise its FP8 and MXFP8 projections,
         // and router-mma the router.
+        // block-copies runs in rounds of one request alone, and as measured round times favour it.
         // prefill-groups gives a grouped prompt's expert jobs the other prompts' entries. expert-fp8-decode rounds an expert by where it
         // lies, which the requests before decided.
         // q8-dual-int8 couples nothing: it routes by the projection's shape, not the call's width, so every prefill
@@ -1060,7 +1075,7 @@ bool FastPathSelection::request_invariant() const noexcept {
                path == FastPath::ExpertFp8Pair || path == FastPath::ExpertFp8Pair2H1 || path == FastPath::ExpertFp8Decode ||
                path == FastPath::Fp8A8Pair || path == FastPath::Fp8A8PairBlock32 ||
                path == FastPath::GgmlBf16Prefill || path == FastPath::F16AccumulatePrefill ||
-               path == FastPath::RouterMma || path == FastPath::PrefillGroups;
+               path == FastPath::RouterMma || path == FastPath::PrefillGroups || path == FastPath::BlockCopies;
     });
 }
 

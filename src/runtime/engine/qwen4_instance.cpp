@@ -691,8 +691,13 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // --a8-activations' routes (LOSSY; Dense8's default route, resolved above; design §19.3.31;
     // models::qwen4::A8Routes), from the stored formats: a --fast-path candidate or an --a8-activations that does
     // not apply is refused before any weight is read, by a start and by Engine::plan alike.
-    const models::qwen4::FastPathSelection fast =
-        models::qwen4::select_fast_paths(plan.config(), options);
+    models::qwen4::FastPathSelection fast = models::qwen4::select_fast_paths(plan.config(), options);
+    if (!resident_experts && fast.selected(FastPath::BlockCopies)) { // a block of 128 columns would fetch its experts over the link
+        if (std::ranges::find(options.fast_path_candidates, FastPath::BlockCopies) != options.fast_path_candidates.end()) {
+            throw std::invalid_argument("--fast-path block-copies needs every routed expert in VRAM");
+        }
+        std::erase(fast.paths, FastPath::BlockCopies);
+    }
     const models::qwen4::A8Routes a8 = options.a8_activations
                                                ? models::qwen4::a8_activation_routes(plan.config(), fast)
                                                : models::qwen4::A8Routes{};
@@ -828,7 +833,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     program_options.free_cache_resume            = fast.selected(FastPath::FreeCacheResume);
     program_options.tool_call_holds              = options.context_cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() > 0;
     program_options.preemption                   = fast.selected(FastPath::Preemption);
-    program_options.block_copies                 = fast.selected(FastPath::BlockCopies) && resident_experts;
+    program_options.block_copies                 = fast.selected(FastPath::BlockCopies);
     program_options.prefill_groups               = fast.selected(FastPath::PrefillGroups);
     program_options.sampled_mtp_drafts           = fast.selected(FastPath::SampledMtpDrafts);
     program_options.certified_head               = plan.certified_head_bytes() != 0;

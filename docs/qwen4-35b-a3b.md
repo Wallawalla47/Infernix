@@ -435,7 +435,8 @@ against the engine before 2026-12-06 was not measured.
 
 N-gram copies (`--ngram-draft-tokens`, alone or beside DFlash2; with every expert in RAM or VRAM `--spec auto` and `auto` copy up to
 15 tokens, [measurements](ngram.md#automatic-window); on the FP8 artifact edits of files run 71 % and reprinted listings 31 % faster
-with them, code 0.6 % slower and other text 2 to 7 % faster: INT8 KV, RTX 5090, 105 prompts twice, 2026-12-26) and their trees (`--ngram-tree-nodes`) run as on
+with them, code 0.6 % slower and other text 2 to 7 % faster: INT8 KV, RTX 5090, 105 prompts twice, 2026-12-26), with the experts in VRAM
+long copies in [blocks](ngram.md#block-copies) of up to 127 tokens, and their trees (`--ngram-tree-nodes`) run as on
 Qwen3.8-Flash-Next ([n-gram trees](ngram.md#n-gram-trees)); with the experts in VRAM their tree rounds replay CUDA
 Graphs captured at startup, as DFlash2 trees' do. `--draft-tree-nodes N` (with `--spec dflash2`, `N` from
 `draft tokens + 2` to 32) or `auto` lets a one-request round verify a tree of DFlash2 drafts in place of its chain: the

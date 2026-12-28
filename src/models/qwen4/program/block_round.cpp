@@ -4,7 +4,8 @@
 // The lane's state is copied first. The call runs over the pending token and the copy as a prompt's does, and keeps every column's final
 // residual. The head and the acceptance then take them in tiles of a verification round's width, with the draws that decoding makes at
 // those positions. A copy kept whole leaves the lane where the call left it. Any other goes back to the copied state and runs the call
-// again over the tokens that were kept. So the reply's tokens are the target's own draws, from the prompt's arithmetic.
+// again over the tokens that were kept. So the reply's tokens are the target's own draws. The calls run the prompt kernels in the 16-bit class that
+// decoding keeps (execution::reply_class), whatever class prompts run in: they round otherwise than a decode round, not more coarsely.
 
 #include "models/qwen4/program/program_impl.h"
 
@@ -31,6 +32,19 @@ void ProgramImpl::copy_block_state(std::uint32_t index, bool save) {
     }
     if (at > block_state_.bytes) { throw std::logic_error("Qwen4: a lane's state is larger than its planned copy"); }
     copy_device_ranges(copies, device_.stream);
+}
+
+void ProgramImpl::run_block(std::int32_t columns, bool residuals) {
+    const struct Call {
+        Block& block;
+        ~Call() {
+            block.runs    = false;
+            block.columns = 0;
+        }
+    } call{block_call_};
+    block_call_.runs    = true;
+    block_call_.columns = residuals ? columns : 0;
+    run(1, columns, unread_logit_columns(), nullptr);
 }
 
 std::optional<PendingBatch> ProgramImpl::block_round(std::span<const SequenceHandle> sequences, std::uint32_t index,
@@ -65,13 +79,7 @@ std::optional<PendingBatch> ProgramImpl::block_round(std::span<const SequenceHan
     settle_round();
     copy_block_state(index, true);
     stage_sequence(index, begin, T, block_history_);
-    {
-        const struct Columns { // forward_call keeps this call's residuals
-            std::int32_t& columns;
-            ~Columns() { columns = 0; }
-        } keep{block_call_.columns = T};
-        run(1, T, unread_logit_columns(), nullptr);
-    }
+    run_block(T, true);
 
     auto* const config = static_cast<ops::SamplingConfig*>(host_configs_.data());
     *config            = lane.sampling;
@@ -177,7 +185,7 @@ CommitResult ProgramImpl::commit_block(PendingBatch&& pending, const runtime::Co
             // The kept tokens again, from the state before the block. Their keys and values take the block's places.
             copy_block_state(index, false);
             stage_sequence(index, static_cast<std::int32_t>(lane.state_tokens), static_cast<std::int32_t>(k), lane.history);
-            run(1, static_cast<std::int32_t>(k), unread_logit_columns(), nullptr);
+            run_block(static_cast<std::int32_t>(k), false);
         }
         lane.state_tokens += k;
         if (dflash2_) { context_advanced(lane, k); }

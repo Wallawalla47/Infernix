@@ -93,6 +93,7 @@ int main() {
     options.speculative.draft_tokens_auto  = true;
     options.speculative.ngram_draft_tokens = 15;
     options.speculative.ngram_min_match    = 12;
+    options.fast_path_exclusions           = {FastPath::BlockCopies};
     if (!test::resident_experts(options)) {
         std::printf("skip: the artifact's experts are not resident\n");
         return 77;
@@ -110,7 +111,7 @@ int main() {
         for (const Tokens& prompt : prompts) { copied.push_back(reply(engine, prompt, 1200)); }
         check(std::ranges::all_of(copied, [](const Reply& r) { return r.blocks == 0; }), "without the path no round is wider than a copy round");
     }
-    options.fast_path_candidates = {FastPath::BlockCopies};
+    options.fast_path_exclusions.clear(); // the default
     Engine engine = test::start_engine(options);
     for (std::size_t i = 0; i < prompts.size(); ++i) {
         const Reply block      = reply(engine, prompts[i], 1200);

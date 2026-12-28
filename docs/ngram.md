@@ -48,7 +48,7 @@ acceptance by match length). With several requests a request takes its copy, at 
 its expected tokens beat its drafter block's, and the round shares out its drafts as the drafter's
 rounds do. A copy stands only while it equals the model's own draws, so the output is plain
 decoding's token for token ([N-gram copies](inkling2-mini.md#n-gram-copies)). Inkling has no
-archive and no `auto` window; its n-gram trees verify each path on a lane of its own
+archive; its n-gram trees verify each path on a lane of its own
 ([Inkling 2 trees](maintainer/tree-verification.md#inkling-2-trees)).
 
 The Qwen4 family (Qwen3.8-Flash-Next and Qwen4-35B-A3B), Inkling 2 and Mistral 5 Nano learn a copy's acceptance from the copies
@@ -62,7 +62,8 @@ token for token. It has the [archive](#retain-sources-through-compaction) and n-
 
 `--ngram-draft-tokens auto` lets startup choose the window and the minimum match (12) the configuration was
 measured fastest with, and logs the result. `--ngram-min-match N` sets another minimum match beside it. `--spec auto`, the default, takes it by itself unless
-`--ngram-draft-tokens` is given; `0` turns copies off.
+`--ngram-draft-tokens` is given; `0` turns copies off. **A start that names its drafter (`--spec dflash2`, `mtp`, ...) copies only with
+`--ngram-draft-tokens` beside it.**
 
 | Model | Copies of up to | Where |
 |---|---:|---|
@@ -217,16 +218,39 @@ Ordinary replies are level.
 
 ## Block copies
 
-A copy round of Qwen4-35B-A3B is at most 16 columns wide, each computed as decoding computes a token. With `--fast-path block-copies`,
-experts in VRAM and one request in the round, two whole copy rounds in a row are followed by a block: up to 127 copied tokens
-verified in one prompt call. The request's state is copied first (a buffer on the GPU). A block that is kept whole costs one call. One
+A copy round of Qwen4-35B-A3B is at most 16 columns wide, each computed as decoding computes a token. On its NVFP4 artifacts with
+every expert in VRAM, wherever copies run and one request is in the round, two whole copy rounds in a row are followed by a block
+(the fast path `block-copies`, the default since 28 December 2026): up to 127 copied tokens verified in one prompt call. The request's
+state is copied first (a buffer on the GPU). A block that is kept whole costs one call. One
 that ends early goes back to the copy and runs the kept tokens again, copy rounds follow it, and blocks that give fewer tokens a
 millisecond than copy rounds rest for 16 rounds, then twice as long each time.
 
-Every token is the model's own draw with the request's noise, from the logits that the token has in a prompt. Decoding rounds
-differently, so a reply can differ from the default route's and from `--reproducible`, which never takes blocks. The path is off by
-default. It is not for requests with penalties, a grammar, thinking turned off (`reasoning_effort: "none"`) or a thinking budget that
-is being closed, nor with MTP or `--kv-dtype bf16p`.
+Every token is the model's own draw with the request's noise. A block runs the prompt kernels in the 16-bit class that decoding keeps,
+also on the Dense8 artifacts, whose prompts run in the 8-bit class: experts on 16-bit activations, dense projections on two 8-bit limbs,
+mixers on 16-bit operands. It rounds otherwise than a decode round, so where two tokens are nearly tied a reply can part from the one
+that copy rounds give, and whether a block runs depends on measured round times and on the other requests. `--reproducible` never takes
+blocks, and `--no-fast-path block-copies` turns them off. They are not for requests with penalties, a grammar, thinking turned off
+(`reasoning_effort: "none"`) or a thinking budget that is being closed, nor for a start with MTP, a loop adapter, a gated LoRA or
+`--kv-dtype bf16p`.
+
+Measured on 28 December 2026 (RTX 5090, INT8 KV, one request, greedy, tokens a second with copy rounds alone and with blocks, medians of two
+starts each):
+
+| Reply | Dense8 | Bit-exact |
+|---|---|---|
+| a text of 3,000 tokens reprinted with its dates changed | 2,281 -> 3,382 | 1,644 -> 3,051 |
+| one of 12,000 tokens | 2,211 -> 3,607 | 1,701 -> 3,423 |
+| one of 6,000 tokens, whose copies end more often | 1,031 -> 1,188 (-5 and +42 % in the two pairs) | 982 -> 1,134 |
+
+The 6,000-token edit gives different texts from start to start on Dense8, without blocks too. Ordinary replies are level (-0.4
+to +0.7 % where the text was the same), JSON +1.1 and -2.3 %, twelve chats two at a time +1.7 and +0.3 %.
+
+Of 36 edits with a known result (Dense8; 12 texts, greedy and with two seeds) 35 gave the same answer with and without blocks; 30 were
+right to the last character with them and 29 without. Four edits on each of 15 other settings (the other NVFP4 artifacts, the other five KV
+formats, 16- and 4-bit prompts, pictures enabled, no drafter, DSpine2, dynamic ablation, a prefill chunk of 128, two requests at once)
+were all right, with the same answers both ways. The thinking before the answer had another length in 14 of the 36, 13 of them sampled, and
+in 3 of the others; sampled replies differ from start to start without blocks too. Blocks take 72 MiB of VRAM with one lane: 0.8 % fewer tokens of KV cache
+under `--max-context auto`.
 
 ## N-gram trees
 

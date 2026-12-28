@@ -345,8 +345,8 @@ ops::offloaded_moe::ExpertActivation Forward::expert_call_activation(const MoePa
     // A prompt call (an eager chunk) of a 16-bit bank whose prompts run W4A4 takes the W4A4 routes on the checkpoint's
     // scales; decode-form and verification calls keep the bank's 16-bit routes (qwen4_35b_a3b-design.md §9.4). A W4A4
     // bank whose decode runs W4A16 (MoeConfig::a16_decode) takes the 16-bit routes in decode-form and verification calls
-    // and keeps W4A4 in prompt calls.
-    if (eager_chunk_ && p.prompt_scales != nullptr) { return ops::offloaded_moe::ExpertActivation::kA4; }
+    // and keeps W4A4 in prompt calls. A prompt-form call over a reply's tokens is no prompt here (ForwardBatch::reply_tokens).
+    if (eager_chunk_ && !reply_call_ && p.prompt_scales != nullptr) { return ops::offloaded_moe::ExpertActivation::kA4; }
     if (!eager_chunk_ && p.decode_scales != nullptr) { return ops::offloaded_moe::ExpertActivation::kA16; }
     return p.bank->activation;
 }
@@ -710,6 +710,19 @@ void Forward::run(const ForwardBatch& batch, Tensor& logits, const ForwardTap* t
     // (finish_impl's null-logits finish, as a layer walk's chunks run it). A scored prompt's calls and a prompt's inner
     // calls pass one (candidates RX-304, RX-1346).
     Tensor* const out = logits.data != nullptr ? &logits : nullptr;
+    // Another request's layer walk may go on after this call, on the prompts' own paths.
+    struct ReplyScope {
+        Forward& forward;
+        const ForwardFastPaths prompts;
+        ~ReplyScope() {
+            forward.fast_       = prompts;
+            forward.reply_call_ = false;
+        }
+    } reply_scope{*this, fast_};
+    if (batch.reply_tokens) {
+        fast_       = reply_class(fast_);
+        reply_call_ = true;
+    }
     begin_call(batch, out);
     run_impl(work_, &batch, call_shape(batch), finish_shape(batch, out), out, tap);
 }
