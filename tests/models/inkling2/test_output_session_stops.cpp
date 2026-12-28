@@ -254,10 +254,77 @@ void repeated_answer_text(const std::shared_ptr<const infernix::text::Tokenizer>
 
 } // namespace
 
+// --reasoning-loop: thinking that only repeats itself ends the turn (stop) or is closed by the control, after which the model may not think
+// again (conclude); at one token whatever the rounds verify, and not where it does not repeat (PF-04).
+void reasoning_loop(const std::shared_ptr<const infernix::text::Tokenizer>& tokenizer) {
+    std::vector<TokenId> ids{kMessage, kThinking};
+    for (int i = 0; i < 6000; ++i) { ids.push_back(i % 5 == 0 ? kHello : kX); } // one word that repeats: a periodic tail
+    const auto drive = [&](infernix::ReasoningLoopAction action, std::uint32_t width) {
+        auto guarded         = settings(tokenizer, false);
+        guarded.thinking.loop = action;
+        ink::OutputSession session(std::move(guarded));
+        std::size_t at = 0;
+        infernix::runtime::OutputDecision last;
+        while (at < ids.size() && !last.finished() && session.pending_control_tokens().empty()) {
+            const std::uint32_t most = std::min<std::uint32_t>(width, session.model_token_budget_remaining(1U << 20));
+            const std::size_t take   = std::min<std::size_t>(most, ids.size() - at);
+            last = session.preview_model(std::span<const TokenId>(ids).subspan(at, take), 1U << 20, FinishReason::OutputLimit);
+            (void)session.commit_preview();
+            at += last.accepted_tokens;
+        }
+        return std::pair(std::move(session), last);
+    };
+    std::uint32_t alone = 0;
+    for (const std::uint32_t width : {1U, 3U, 8U, 100U}) {
+        const auto [session, last] = drive(infernix::ReasoningLoopAction::Stop, width);
+        const auto stats           = session.thinking_stats();
+        check(last.finish_reason == FinishReason::OutputLimit && stats.loop_detected && !stats.applied, "stop ends a turn whose thinking loops");
+        if (width == 1) { alone = stats.loop_thinking_tokens; }
+        check(alone != 0 && stats.loop_thinking_tokens == alone, "a round's width moved the guard");
+    }
+    check(!drive(infernix::ReasoningLoopAction::Off, 8).first.thinking_stats().loop_detected, "the guard fired though it is off");
+    auto [session, last] = drive(infernix::ReasoningLoopAction::Conclude, 8);
+    check(!last.finished() && last.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl, "conclude asks for the control");
+    const std::vector<TokenId> control(session.pending_control_tokens().begin(), session.pending_control_tokens().end());
+    (void)session.preview_control(control, 1U << 20);
+    (void)session.commit_preview();
+    check(session.thinking_stats().applied && session.reasoning_ban().close == kThinking, "after it the turn thinks no more");
+    const std::vector<TokenId> answer{kMessage, kText, kHello, kEnd, kTurnEnd};
+    const auto end = session.preview_model(answer, 1U << 20, FinishReason::OutputLimit);
+    (void)session.commit_preview();
+    check(end.finish_reason == FinishReason::StopToken, "and it answers");
+
+    // An answer behind a thinking block is drafted in whole rounds wherever the block ended, on a check of the guard too, and in the same
+    // way however the rounds were cut.
+    for (const std::uint32_t thought : {40U, 505U, 510U, 511U, 512U, 1020U}) {
+        std::vector<TokenId> turn{kMessage, kThinking};
+        for (std::uint32_t i = 0; i + 1 < thought; ++i) { turn.push_back(static_cast<TokenId>(i % 7 == 0 ? kHello : i % 3 == 0 ? kX : kQuote)); }
+        turn.insert(turn.end(), {kEnd, kMessage, kText, kHello});
+        std::uint32_t first = 0;
+        for (const std::uint32_t width : {1U, 5U, 64U}) {
+            auto guarded          = settings(tokenizer, false);
+            guarded.thinking.loop = infernix::ReasoningLoopAction::Stop;
+            ink::OutputSession answering(std::move(guarded));
+            infernix::runtime::OutputDecision step;
+            for (std::size_t at = 0; at < turn.size() && !step.finished(); at += step.accepted_tokens) {
+                const std::uint32_t most = std::min<std::uint32_t>(width, answering.model_token_budget_remaining(1U << 20));
+                step = answering.preview_model(std::span<const TokenId>(turn).subspan(at, std::min<std::size_t>(most, turn.size() - at)), 1U << 20,
+                                               FinishReason::OutputLimit);
+                (void)answering.commit_preview();
+            }
+            const std::uint32_t room = answering.model_token_budget_remaining(1U << 20);
+            if (width == 1) { first = room; }
+            check(!step.finished() && room >= 128 && room == first,
+                  "an answer behind " + std::to_string(thought) + " tokens of thinking has rounds of " + std::to_string(room));
+        }
+    }
+}
+
 int main() {
     try {
         const auto tokenizer = make_tokenizer();
         stop_across_blocks(tokenizer);
+        reasoning_loop(tokenizer);
         thinking_cap_width(tokenizer);
         close_does_not_fit(tokenizer);
         repeated_call_text(tokenizer);

@@ -3,6 +3,7 @@
 #include "models/call_loop.h"
 #include "models/json_argument_stream.h"
 #include "models/output_text.h"
+#include "models/reasoning_loop.h"
 #include "models/tool_parameter_types.h"
 #include "models/turn_grammar.h"
 #include "runtime/contract/execution.h"
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -37,6 +39,7 @@ struct State {
     std::string call_name, call_arguments;
     JsonArgumentStream call_stream;
     bool call_cut_short = false; // it ended before its arguments did: the grammar refuses the token that did it, read here first
+    LoopGuard loop;                          // over every thinking block of the turn (ThinkingControlOptions::loop)
     CallLoopGuard call_loop;                 // over the turn's calls
     JsonAnswerLoopGuard answer_loop;         // over a JSON answer's strings
     bool terminal                  = false;
@@ -385,13 +388,18 @@ bool notation_arguments(const NotationInvoke& call, const DeclaredTool& tool, st
 
 class OutputSession::Impl {
 public:
+    LoopHistory loop_history; // the committed thinking's words
+    [[nodiscard]] bool guarded(const State& state) const noexcept {
+        return !raw && s.thinking.loop != ReasoningLoopAction::Off && !state.loop.detected && !state.applied;
+    }
+
     explicit Impl(Settings settings) : s(std::move(settings)) {
         if (s.tokenizer == nullptr) { throw std::invalid_argument("inkling2 output session: no tokenizer"); }
         if (s.thinking.budget && *s.thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
         }
-        if (s.thinking.loop != ReasoningLoopAction::Off) {
-            throw std::invalid_argument("the reasoning-loop guard is not available for Inkling 2 yet");
+        if (s.output.raw && s.thinking.loop != ReasoningLoopAction::Off) {
+            throw std::invalid_argument("Inkling 2: the reasoning-loop guard needs split output; raw output does not follow thinking");
         }
         // Raw output is one content channel, with no thinking accounting: a reasoning stop could never match and a
         // thinking budget would not be enforced. Refused rather than ignored (RX-956, RX-968).
@@ -856,6 +864,8 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         }
         StopMatch match;
         m.feed_token(state, token, m.preview_output, count, &match);
+        if (thinking && state.phase == Phase::Reasoning && m.guarded(state)) { state.loop.read(m.s.tokenizer->decode_token_bytes(token)); }
+        if (thinking && state.phase != Phase::Reasoning) { state.loop.close(state.model_thinking_tokens); }
         if (thinking && budget && state.phase != Phase::Reasoning && state.model_thinking_tokens >= *budget) {
             state.spent = true;
         }
@@ -881,16 +891,20 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         m.terminalize(state, m.preview_output);
         return complete(count, limit_reason);
     }
-    if (budget && !state.applied && !state.spent && state.phase == Phase::Reasoning &&
-        state.model_thinking_tokens == *budget) {
+    if (!state.applied && !state.spent && state.phase == Phase::Reasoning) {
+        const bool used  = budget && state.model_thinking_tokens == *budget;
+        const bool loops = !used && m.guarded(state) && m.loop_history.loops(state.loop, state.model_thinking_tokens);
         // The control and one model token after it must fit the output budget; otherwise the turn ends at its limit.
         const std::uint64_t remaining = total_budget_remaining - count;
-        if (remaining < m.s.thinking_control->size() + 1U) {
+        if ((used || loops) &&
+            (remaining < m.s.thinking_control->size() + 1U || (loops && m.s.thinking.loop == ReasoningLoopAction::Stop))) {
             m.terminalize(state, m.preview_output);
-            return complete(count, limit_reason);
+            return complete(count, loops ? FinishReason::OutputLimit : limit_reason);
         }
-        state.control_pending = true;
-        return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
+        if (used || loops) {
+            state.control_pending = true;
+            return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
+        }
     }
     return complete(count, FinishReason::None);
 }
@@ -900,11 +914,14 @@ std::uint32_t OutputSession::model_token_budget_remaining(std::uint32_t total_bu
     const State& state = impl_->committed;
     if (state.control_pending) { return 0; }
     const std::optional<std::uint32_t> budget = impl_->s.thinking.budget;
-    if (!budget || state.applied || state.spent || impl_->raw) { return total_budget_remaining; }
+    const bool guard                          = impl_->guarded(state);
+    if ((!budget && !guard) || state.applied || state.spent || impl_->raw) { return total_budget_remaining; }
     // A round may open a thinking block (its opener is not a thinking token) and then fill what is left of the
     // budget: the budget is reached at a round's last token at the latest.
     // (wide: the opener's extra position on a budget of 2^32 - 1 must not wrap to a zero licence)
-    const std::uint32_t left = *budget - std::min(*budget, state.model_thinking_tokens);
+    // The loop guard looks at the thinking at a round's end, at the same token whatever the rounds verify.
+    std::uint32_t left = budget ? *budget - std::min(*budget, state.model_thinking_tokens) : std::numeric_limits<std::uint32_t>::max();
+    if (guard) { left = std::min(left, tokens_to_loop_check(state.loop.next_check, state.model_thinking_tokens)); }
     const std::uint64_t cap  = state.phase == Phase::Reasoning ? left : std::uint64_t{left} + 1U;
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(total_budget_remaining, cap));
 }
@@ -985,6 +1002,7 @@ PublishedOutput OutputSession::commit_preview() {
     }
     Impl& m = *impl_;
     std::swap(m.committed, m.preview);
+    m.loop_history.commit(m.committed.loop, m.guarded(m.committed) && !m.committed.terminal);
     m.preview_ready       = false;
     PublishedOutput output = std::move(m.preview_output);
     m.preview_output.clear();
@@ -1007,7 +1025,8 @@ runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
     // the budget used up (spent), the model may not open another thinking block, which would think uncapped to the
     // output limit. Every later column refuses the thinking opener. The ban never lifts: its close is the opener itself,
     // which no column can draw (a drafted opener in a verify column's overlay is a draft that column 0 already refused).
-    if (impl_->s.thinking.budget && (state.applied || state.spent) && state.phase != Phase::Reasoning) {
+    // The loop guard's control closes it for the turn as well.
+    if ((state.applied || state.spent) && state.phase != Phase::Reasoning) {
         return {.close = impl_->s.markers.thinking, .ends = {impl_->s.markers.thinking, -1}, .withheld = -1};
     }
     if (impl_->s.thinking.end_turn_in_thinking || state.phase != Phase::Reasoning) { return {}; }
@@ -1072,7 +1091,11 @@ ThinkingBudgetStats OutputSession::thinking_stats() const noexcept {
     return ThinkingBudgetStats{.configured_budget     = impl_->s.thinking.budget,
                                .model_thinking_tokens = impl_->committed.model_thinking_tokens,
                                .injected_tokens       = impl_->committed.injected_tokens,
-                               .applied               = impl_->committed.applied};
+                               .applied               = impl_->committed.applied,
+                               .loop_detected         = impl_->committed.loop.detected,
+                               .loop_thinking_tokens  = impl_->committed.loop.tokens,
+                               .loop_coverage         = impl_->committed.loop.coverage,
+                               .loop_run_on_chars     = impl_->committed.loop.run_on_chars};
 }
 
 std::optional<std::string> OutputSession::matched_stop_string() const {

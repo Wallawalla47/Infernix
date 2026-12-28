@@ -451,7 +451,7 @@ qwen35-moe	--reasoning-loop stop	ok
 qwen35-moe-offloaded	--reasoning-loop stop	ok
 flash-next	--reasoning-loop stop	ok
 qwen4-moe	--reasoning-loop stop	ok
-inkling2	--reasoning-loop stop	refused: Inkling 2: --reasoning-loop stop and conclude: this model has no reasoning-loop guard (use off)
+inkling2	--reasoning-loop stop	ok
 mistral5	--reasoning-loop stop	ok
 muse-glimmer	--reasoning-loop stop	ok
 qwen35-dense	--media-cache-mib 256	ok
@@ -459,7 +459,7 @@ qwen35-moe	--media-cache-mib 256	ok
 qwen35-moe-offloaded	--media-cache-mib 256	ok
 flash-next	--media-cache-mib 256	ok
 qwen4-moe	--media-cache-mib 256	ok
-inkling2	--media-cache-mib 256	refused: Inkling 2: --media-cache-mib sizes the media pipeline of the Qwen models, Mistral 5 and Muse Glimmer 1.5
+inkling2	--media-cache-mib 256	ok
 mistral5	--media-cache-mib 256	ok
 muse-glimmer	--media-cache-mib 256	ok
 qwen35-dense	--media-live-mib 256	ok
@@ -467,7 +467,7 @@ qwen35-moe	--media-live-mib 256	ok
 qwen35-moe-offloaded	--media-live-mib 256	ok
 flash-next	--media-live-mib 256	ok
 qwen4-moe	--media-live-mib 256	ok
-inkling2	--media-live-mib 256	refused: Inkling 2: --media-live-mib sizes the media pipeline of the Qwen models, Mistral 5 and Muse Glimmer 1.5
+inkling2	--media-live-mib 256	ok
 mistral5	--media-live-mib 256	ok
 muse-glimmer	--media-live-mib 256	ok
 qwen35-dense	--media-preprocess-threads 2	ok
@@ -475,7 +475,7 @@ qwen35-moe	--media-preprocess-threads 2	ok
 qwen35-moe-offloaded	--media-preprocess-threads 2	ok
 flash-next	--media-preprocess-threads 2	ok
 qwen4-moe	--media-preprocess-threads 2	ok
-inkling2	--media-preprocess-threads 2	refused: Inkling 2: --media-preprocess-threads sizes the media pipeline of the Qwen models, Mistral 5 and Muse Glimmer 1.5
+inkling2	--media-preprocess-threads 2	ok
 mistral5	--media-preprocess-threads 2	ok
 muse-glimmer	--media-preprocess-threads 2	ok
 qwen35-dense	--ablate sidecar.safetensors --dynamic-ablation on	ok

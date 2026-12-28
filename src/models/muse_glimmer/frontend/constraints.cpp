@@ -74,12 +74,13 @@ LengthBounds take_length_bounds(std::string& schema) {
 //   names cannot refuse it;
 // - a strict string whose schema bounds its length alone is counted (`bounds`, by tool);
 // - after a parameter the message may end without the closing tags that are left, as the reader takes it (kCallClosing). The model
-//   often wants to: refused, it opens parameters it made up, and at times never finds its way out of one.
+//   often wants to: refused, it opens parameters it made up, and at times never finds its way out of one. A call without parameters may
+//   end so behind its `</atem:invoke>`.
 // Outside a message to a tool it looks at the messages' markers alone.
 class CallCompanion final : public text::GrammarStateConstraint {
     using Words = std::vector<std::uint32_t>;
     using ToolBounds = std::map<std::string, LengthBounds, std::less<>>;
-    static constexpr std::string_view kName = "<atem:parameter name=\"", kValueEnd = "</atem:parameter>";
+    static constexpr std::string_view kName = "<atem:parameter name=\"", kValueEnd = "</atem:parameter>", kInvokeEnd = "</atem:invoke>";
     enum class At : std::uint8_t { Header, Tags, Value };
     struct Cursor {
         At at = At::Header;
@@ -87,6 +88,7 @@ class CallCompanion final : public text::GrammarStateConstraint {
         std::shared_ptr<const std::vector<std::string>> given; // the call's names, as they are spelled; null: none yet
         std::string closing;                                   // what the call wrote since its last parameter, while that begins kCallClosing
         bool closable = false;                                 // ...which it does
+        std::string bare;                                      // of a call without parameters: what may begin its `</atem:invoke>`
         const LengthBounds* bounds = nullptr;                  // the called tool's counted parameters; null: none
         std::optional<BoundedText> text;                       // the counted value being read (`tail` is empty then)
         bool tagged = false;                                   // ...whose tag still lacks its `>`
@@ -119,7 +121,15 @@ class CallCompanion final : public text::GrammarStateConstraint {
     // Reads a call's `bytes`; false where they end a name it has given, or leave a counted value's bounds.
     static bool read(Cursor& c, std::string_view bytes) {
         c.tail += bytes;
-        if (c.closable) { follow(c, bytes); }
+        if (c.closable) {
+            follow(c, bytes);
+        } else if (c.at == At::Tags && !c.given && c.closing.empty()) {
+            c.bare += bytes;
+            if (seek(c.bare, kInvokeEnd)) {
+                c.closing = kCallClosing.substr(0, 1 + kInvokeEnd.size()); // with the line break that a call without parameters may lack
+                follow(c, std::string_view(c.bare).substr(kInvokeEnd.size()));
+            }
+        }
         for (;;) {
             if (c.at == At::Value && c.text) {
                 if (c.tagged) { // the grammar writes nothing before it

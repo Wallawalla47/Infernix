@@ -5,7 +5,7 @@
 //   <atem:function_calls>\n<atem:invoke name="NAME">\n<atem:parameter name="KEY">VALUE</atem:parameter>\n</atem:invoke>\n</atem:function_calls>
 //
 // Strict: the body is one such call to the tool the message names, all of it, and anything else is text. Where the model ends the message
-// right after a parameter it closed, or within the closing tags that are left (kCallClosing), the call is whole: Muse Glimmer 1.5 ends
+// right after a parameter it closed or its `</atem:invoke>`, or within the closing tags that are left (kCallClosing), the call is whole: Muse Glimmer 1.5 ends
 // about one call in three so. Tolerant
 // (--tolerant-tool-calls) also reads what a model meant by a body it framed badly, as the other parsers do (docs/serving.md):
 //

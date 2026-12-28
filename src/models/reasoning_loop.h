@@ -20,6 +20,7 @@
 // repeats, a few times per passage; the loop's line repeats once per line, so on that reading a
 // passage counts from kLoopFoldedRepeats occurrences and the guard fires at kLoopFoldedCoverage.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -30,6 +31,7 @@
 namespace infernix::models {
 
 inline constexpr std::uint32_t kLoopCheckTokens   = 512;   // reasoning tokens between two checks
+inline constexpr std::uint32_t kLoopClosedRoom    = 128;   // the least between the end of a block of reasoning and the next check: a round's tokens
 // The reasoning tokens a round may still hold before the guard's next check, at least one.
 [[nodiscard]] constexpr std::uint32_t tokens_to_loop_check(std::uint32_t next, std::uint32_t tokens) noexcept {
     return next > tokens ? next - tokens : 1U;
@@ -109,6 +111,9 @@ struct LoopGuard {
         append_words(bytes, partial, round);
         append_tail(bytes, tail);
     }
+    // The reasoning closed after `reasoning_tokens`. A round of what follows may open it again and may then hold no more than is left to the
+    // next check, which would keep every round of an answer that short.
+    void close(std::uint32_t reasoning_tokens) noexcept { next_check = std::max(next_check, reasoning_tokens + kLoopClosedRoom); }
 };
 
 class LoopHistory {

@@ -253,6 +253,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         const bool in_call = !m.raw && (state.parser.phase() == Phase::Name || state.parser.phase() == Phase::Args);
         StopMatch match;
         m.feed_token(state, token, m.preview_output, count, &match);
+        if (in_reasoning && state.parser.phase() != Phase::Reasoning) { state.loop.close(state.canonical_reasoning_tokens); }
         if (thinking && budget && state.parser.phase() != Phase::Reasoning && state.model_thinking_tokens >= *budget) {
             state.spent = true;
         }

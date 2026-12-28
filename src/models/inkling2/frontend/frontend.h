@@ -10,8 +10,7 @@
 // (PromptOptions::reasoning_effort, enable_thinking false = "none", or a chat_template_kwargs reasoning_effort string
 // or number in [0, 0.99]). A turn's output may be constrained (constraints.h): a content constraint, a tool policy
 // (required, named, strict, parallel false or ToolConstraintMode::Basic's protection of every call), or both. It
-// refuses what later milestones add: video, continuing a final assistant message, the next-turn history prefill and the
-// reasoning-loop guard.
+// refuses what later milestones add: video, continuing a final assistant message and the next-turn history prefill.
 
 #include "infernix/types/basic.h"
 #include "infernix/types/cancellation.h"

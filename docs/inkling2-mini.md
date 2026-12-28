@@ -122,14 +122,13 @@ otherwise. An option is refused before the model loads, the options only `infern
 |---|---|
 | Video input | the request is refused; images work |
 | `/v1/decide`'s generated types (`number`, `scalar`, `point`, `box`) | the request is refused (`question_type_unsupported`): they spell a number one digit a step, and Inkling's tokenizer writes digits in groups of up to three, so the answer would be noise. `noul`, `choice` and `score` work |
-| A request ending in an assistant message (prefill) | the request is refused: only a new assistant turn is rendered |
-| `--reasoning-loop stop` or `conclude` | refused: the model has no reasoning-loop guard |
+| A request ending in an assistant message (prefill) | the reply goes on behind its text, under a JSON format or tool grammar too (the message must begin what the grammar allows). A message without answer text, or with tool calls, is refused |
 | `--preserve-thinking`, `--tolerant-tool-calls on`, `--tool-parameter-names declared` | refused: Qwen template and tool-call options. The template renders the history's reasoning as given |
 | N-gram options other than copies and their trees: `--ngram-volume`, `--ngram-archive-mib`, `--ngram-session-mib`, `--ngram-residency` | refused: [n-gram copies](#n-gram-copies) of 1 to 15 drafts from the request's own text work, and their [trees](#trees) |
 | The MTP and DFlash backends | `--spec mtp` and `dflash` are refused: the model drafts with DSpark or a [DFlash2 companion](#dflash2-drafting). `--spec dflash2` without `--draft-model` is refused, and so is `--draft-model` with `--spec dspark` or `off`. So is `--spec-min-p`; a `--draft-tree-nodes` size is refused with DSpark, whose drafts verify as a chain ([trees](#trees) need the DFlash2 companion; `auto` verifies chains there) |
 | `--lm-head-draft` when no drafter runs | refused: no DSpark in the artifact and no DFlash2 companion, `--spec off` or `--lossless` |
 | Offloaded-expert options: `--expert-state`, `--expert-ram-mib`, `--expert-ram-layout`, `--expert-pin-mib`, `--expert-csf`, `--expert-stripe`, `--expert-tail-skip`, `--route-trace` | refused: the experts stay in VRAM |
-| Qwen kernel, fast-path and media options: `--use-original-int8-prefill-kernel`, `--use-original-nvfp4-prefill-kernel`, `--prefill-split-workspace-mib`, `--no-fast-path` and `--fast-path` with a name other than `free-cache-resume`, `prompt-int8-scores`, `prompt-pv16` and `expert-a4-residual-3`, `--media-cache-mib`, `--media-live-mib`, `--media-preprocess-threads`, `--context-cost-presets` | refused: Inkling has its own prompt route and image path, registers fast paths of its own (`free-cache-resume` with the prefix cache, `prompt-int8-scores` with `--kv-dtype int8`, `expert-a4-residual-3` with `--a16-activations`; `prompt-pv16` is an opt-in, [below](#routes-and-precision)), and its prefix cache weighs a read against a re-prefill with a fixed fit of its own rates, which presets do not calibrate |
+| Qwen kernel and fast-path options: `--use-original-int8-prefill-kernel`, `--use-original-nvfp4-prefill-kernel`, `--prefill-split-workspace-mib`, `--no-fast-path` and `--fast-path` with a name other than `free-cache-resume`, `prompt-int8-scores`, `prompt-pv16` and `expert-a4-residual-3`, `--context-cost-presets` | refused: Inkling has its own prompt route, registers fast paths of its own (`free-cache-resume` with the prefix cache, `prompt-int8-scores` with `--kv-dtype int8`, `expert-a4-residual-3` with `--a16-activations`; `prompt-pv16` is an opt-in, [below](#routes-and-precision)), and its prefix cache weighs a read against a re-prefill with a fixed fit of its own rates, which presets do not calibrate |
 | Sizing options that a start would not use: `--vram-headroom-mib` and `--vram-past-budget` without `--max-context auto` or `--kv-capacity auto`; `--ram-free-mib` without the automatic Host tier and without `--ram-resize auto`; `--vision-max-merged` without `--vision` | refused |
 | `--kv-capacity N` below `--max-context` | refused: the pool holds at least one request's whole context |
 | Generation options on a `--causal-scoring` start (`--prefix-cache-file`, `--host-context-mib`, `--ssd-context-gib`, `--lm-head-draft`, the sizing options) | not refused: scoring runs without them, and the start lists them as unused in its log, as the other models do |
@@ -152,9 +151,9 @@ for token.
   be accepted verify more of theirs. How many drafts a round verifies is the number their calibrated
   drafts make fastest on the verify times the rounds measure (a batch size whose drafted rounds turn
   out slower than its plain ones decodes plainly, trying drafts again now and then). Each request's
-  tokens are still its plain decoding's. A request with presence or frequency penalties decodes plainly
-  but no longer holds back the requests beside it: under `--draft-tokens auto` they draft and it rides
-  their round with one token (two requests, one penalised: the other's reply 41 % faster, the
+  tokens are still its plain decoding's. A request with presence or frequency penalties drafts in the rounds it has to
+  itself, each of its columns under the penalties of the drafts before it, and does not hold back the requests beside it:
+  under `--draft-tokens auto` they draft and it rides their round with one token (two requests, one penalised: the other's reply 41 % faster, the
   penalised one's 1 % slower). A request with a token constraint, forced tokens pending or less than
   a block of context left decodes plainly, and so does every request beside it in that round; so does
   a round under `--no-cuda-graph`.
@@ -331,8 +330,8 @@ infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtyp
 - Several requests decoding together: a request takes its copy (at most 7 drafts, the round's group of 8 columns) when
   the copy's expected tokens beat its drafter block's, and the round's drafts are shared out as the drafter's are.
   Without a drafter any copy is taken; with a fixed `--draft-tokens K`, copies of at least K.
-- A request with presence or frequency penalties or a token constraint decodes plainly, as with the drafters (one with
-  penalties rides beside copying requests when copies are the only drafts, as with the drafters). A request
+- A request with a token constraint decodes plainly, as with the drafters. One with presence or frequency penalties copies
+  in the rounds it has to itself and rides beside copying requests when copies are the only drafts. A request
   under a JSON grammar or the reasoning ban copies: each column samples under its own mask.
 - Sources are the request's own prompt and output, and its tool results spelled as a call's JSON arguments hold them, the
   numbered file listings without their numbers; there is no archive shared between requests. The index takes about
@@ -512,7 +511,8 @@ Measured quality per format: [design §7.6](maintainer/inkling2_mini-design.md#7
 [structured messages](cli.md#structured-messages) and the HTTP APIs. An image takes one token per
 40-pixel cell. `--vision-max-merged N` (64 to 32,768, the default) caps the tokens of one image; a
 larger image is downscaled to whole cells that fit. `--vision-offload on` keeps the tower in pinned
-RAM and streams it through a small VRAM window for each image.
+RAM and streams it through a small VRAM window for each image. A processed image is kept for later requests, up to
+`--media-cache-mib` (1,024) in RAM: a chat sends its images again on every turn. `--media-live-mib` bounds what all requests hold.
 
 ## Reasoning and tools
 
@@ -535,9 +535,8 @@ over HTTP) to a level; without one it uses 0.9.
   thinking closes early enough to leave a quarter of the limit for the answer (`--no-thinking-answer-room`
   turns this off). Because the lowest effort still thinks, the budget, the answer room and
   `--end-in-thinking` apply to every request, including those sent with thinking off.
-- The checkpoint's card warns that the model can get stuck in long reasoning loops. Infernix's
-  `--reasoning-loop` guard is not available here, so set an output limit and a thinking budget for agent
-  work.
+- The checkpoint's card warns that the model can get stuck in long reasoning loops. For agent work turn on
+  `--reasoning-loop conclude` (or `stop`), or set an output limit and a thinking budget.
 - Tool calls work through the OpenAI and Anthropic APIs. `--preserve-thinking` and
   `--tolerant-tool-calls on` are Qwen options and are refused.
 

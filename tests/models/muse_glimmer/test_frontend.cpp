@@ -1635,6 +1635,13 @@ void unwritten_closing_tags(const muse::Frontend& f) {
         require(got.legal && got.finished && got.content.empty() && got.calls.size() == 1 && got.calls[0].arguments_json == R"({"text":"a\n"})",
                 std::string("a call that ends after its parameter and '") + written + "'");
     }
+    // A call without parameters: from its own closing tag on.
+    for (const char* written : {"</atem:invoke>", "</atem:invoke>\n", "</atem:invoke>\n</atem:func", "</atem:invoke>\n</atem:function_calls>"}) {
+        const auto got = run(open("note") + written + "<|eot|>");
+        require(got.legal && got.finished && got.content.empty() && got.calls.size() == 1 && got.calls[0].arguments_json == "{}",
+                std::string("a call without parameters that ends after '") + written + "'");
+    }
+    require(!run(open("note") + "</atem:inv<|eot|>").legal && !run(open("set") + "</atem:invoke><|eot|>").legal, "a call without parameters that ends elsewhere");
     const std::string next = "<|eom|><|start|>assistant";
     auto got = run(open("note") + text + next + open("set") + city + "\n" + days + "<|eot|>");
     require(got.legal && got.calls.size() == 2 && got.calls[1].arguments_json == R"({"city":"Paris","days":3})", "a call after one without its closing tags");

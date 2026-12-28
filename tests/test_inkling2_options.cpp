@@ -103,9 +103,6 @@ void test_refused_options() {
     refused({"--fast-path", "f16-accumulate-prefill"}, "--fast-path");
     refused({"--no-fast-path", "f16-accumulate-prefill"}, "--no-fast-path");
     refused({"--context-cost-presets", "presets.json"}, "--context-cost-presets");
-    refused({"--media-cache-mib", "512"}, "--media-cache-mib");
-    refused({"--media-live-mib", "512"}, "--media-live-mib");
-    refused({"--media-preprocess-threads", "4"}, "--media-preprocess-threads");
     refused({"--vision-max-merged", "4096"}, "--vision-max-merged");
     // Offloaded experts.
     refused({"--expert-tail-skip", "7"}, "--expert-tail-skip");
@@ -163,7 +160,8 @@ void test_refused_options() {
     // An explicit Host tier keeps the reserve free only under --ram-resize auto.
     refused({"--host-context-mib", "4096", "--ram-resize", "off", "--ram-free-mib", "8192"}, "--ram-free-mib");
     // The server's thinking and tool options.
-    refused({"--reasoning-loop", "stop"}, "--reasoning-loop");
+    accepted({"--reasoning-loop", "stop"});
+    accepted({"--reasoning-loop", "conclude"});
     refused({"--preserve-thinking"}, "--preserve-thinking");
     refused({"--tolerant-tool-calls", "on"}, "--tolerant-tool-calls on");
     accepted({"--tolerant-tool-calls", "off"}); // what Inkling 2's parser does anyway

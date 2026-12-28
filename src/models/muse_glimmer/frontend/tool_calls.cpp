@@ -210,6 +210,7 @@ GeneratedToolCall parse_atem(std::string_view recipient, std::string_view input,
     }
     if (ended && after.data() != nullptr && kCallClosing.starts_with(after)) { return {std::move(name), args.json()}; }
     if (!consume(body, kInvokeCloser)) { malformed("unterminated ATEM invocation"); }
+    if (ended && kCallClosing.substr(1 + kInvokeCloser.size()).starts_with(body)) { return {std::move(name), args.json()}; }
     body = trim(body);
     if (!consume(body, kCallsCloser) || !trim(body).empty()) { malformed("invalid ATEM closing wrapper"); }
     return {std::move(name), args.json()};

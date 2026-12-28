@@ -182,14 +182,18 @@ double repeated_passage_coverage(std::span<const LoopWord> words, LoopWordForm f
         hash      = (hash - word(i - 1) * top) * kBase + word(i + kLoopPassageWords - 1);
         hashes[i] = hash;
     }
+    // Only passages that reach into the window are asked about: they alone are counted, over the whole history.
+    const std::size_t window_start = n - kLoopWindowWords;
+    const std::size_t first = window_start >= kLoopPassageWords - 1 ? window_start - (kLoopPassageWords - 1) : 0;
     std::unordered_map<std::uint64_t, std::uint32_t> counts;
-    counts.reserve(passages);
-    for (const std::uint64_t h : hashes) { ++counts[h]; }
+    counts.reserve(passages - first);
+    for (std::size_t i = first; i < passages; ++i) { counts.emplace(hashes[i], 0U); }
+    for (const std::uint64_t h : hashes) {
+        if (const auto wanted = counts.find(h); wanted != counts.end()) { ++wanted->second; }
+    }
 
     // Mark the window's words that lie inside a repeated passage (a difference array over starts).
-    const std::size_t window_start = n - kLoopWindowWords;
     std::vector<int> delta(kLoopWindowWords + 1, 0);
-    const std::size_t first = window_start >= kLoopPassageWords - 1 ? window_start - (kLoopPassageWords - 1) : 0;
     for (std::size_t i = first; i < passages; ++i) {
         if (counts[hashes[i]] < repeats) { continue; }
         const std::size_t begin = std::max(i, window_start) - window_start;

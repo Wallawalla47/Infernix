@@ -51,9 +51,11 @@ void report(const EngineOptions& options, const std::string& text) {
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "%s", text.c_str());
 }
 
-// --vision-max-merged: image tokens (cells) an image may take; zero is the compiled default.
+// --vision-max-merged: image tokens (cells) an image may take; zero is the compiled default. No prompt holds more than the context, so the
+// tower and its buffers are no larger (up to 960 MiB less at 8,192 tokens, calculated).
 std::uint32_t vision_max_cells(const EngineOptions& options) {
-    return options.vision_max_merged_tokens == 0 ? 32768U : options.vision_max_merged_tokens;
+    const std::uint32_t most = options.vision_max_merged_tokens == 0 ? 32768U : options.vision_max_merged_tokens;
+    return options.max_context == 0 ? most : std::min(most, std::max(options.max_context, 64U));
 }
 
 models::inkling2::FrontendOptions frontend_options(const models::inkling2::Model& model, const EngineOptions& options) {
@@ -61,6 +63,9 @@ models::inkling2::FrontendOptions frontend_options(const models::inkling2::Model
             .thinking_budget_message = options.thinking_budget_message,
             .vision                  = model.config().vision,
             .vision_max_cells        = vision_max_cells(options),
+            .media_cache_bytes       = options.media_cache_bytes,
+            .media_live_bytes        = options.media_live_bytes,
+            .media_preprocess_threads = options.media_preprocess_threads,
             .grammar_cache_bytes     = options.grammar_cache_bytes,
             .listings                = options.speculative.ngram_draft_tokens != 0};
 }

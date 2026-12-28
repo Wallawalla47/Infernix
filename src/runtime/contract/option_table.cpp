@@ -26,7 +26,6 @@ constexpr OptionModels kOffload = kMoeOff | kFlash | kQwen4Moe | kMistral5;
 constexpr std::string_view kOffloadedExperts = "applies to models with offloaded experts";
 constexpr std::string_view kDenseWeights     = "requires Mistral 5 or Qwen4-35B-A3B";
 constexpr std::string_view kQwenPromptKernel = "selects a Qwen3.5 prompt-attention kernel";
-constexpr std::string_view kMediaPipeline    = "sizes the media pipeline of the Qwen models, Mistral 5 and Muse Glimmer 1.5";
 constexpr std::string_view kNgramVolume      = "configures the Qwen4 models' n-gram embedding volume";
 constexpr std::string_view kNgramArchive =
     "sizes the cross-request n-gram archive, which this model does not have (its copies come from the request's own "
@@ -128,12 +127,9 @@ constexpr std::array kRules = {
                "sizes the Qwen3.5 prefix cache's Device snapshots; this model's cache has no Device snapshot slots",
                [](const EngineOptions& o) { return o.context_cache.hybrid.device_snapshot_slots.value_or(0U) != 0; }},
     // The media pipeline (models/media_cache.h).
-    OptionRule{"--media-cache-mib", kQwenModels | kMistral5 | kMuse, kInkling, kMediaPipeline,
-               [](const EngineOptions& o) { return o.media_cache_bytes != kDefaultMediaCacheBytes; }},
-    OptionRule{"--media-live-mib", kQwenModels | kMistral5 | kMuse, kInkling, kMediaPipeline,
-               [](const EngineOptions& o) { return o.media_live_bytes != kDefaultMediaLiveBytes; }},
-    OptionRule{"--media-preprocess-threads", kQwenModels | kMistral5 | kMuse, kInkling, kMediaPipeline,
-               [](const EngineOptions& o) { return o.media_preprocess_threads != 0; }},
+    OptionRule{"--media-cache-mib", kAll, 0, "", nullptr},
+    OptionRule{"--media-live-mib", kAll, 0, "", nullptr},
+    OptionRule{"--media-preprocess-threads", kAll, 0, "", nullptr},
     // Qwen4's n-gram embedding volume.
     OptionRule{"--ngram-volume", kQwen4Models, kInkling | kMistral5 | kMuse, kNgramVolume,
                [](const EngineOptions& o) { return !o.ngram_volume_path.empty(); }, kQwen35Models},
@@ -194,7 +190,7 @@ constexpr std::array kRules = {
                "on recovers malformed tool calls; this model's tool-call parser has no tolerant mode", nullptr},
     OptionRule{"--tool-parameter-names", kQwenModels | kMistral5, kInkling | kMuse,
                "declared limits the constrained tool route's parameter names; this model's has no such policy", nullptr},
-    OptionRule{"--reasoning-loop", kAll & ~kInkling, kInkling, "stop and conclude: this model has no reasoning-loop guard (use off)", nullptr},
+    OptionRule{"--reasoning-loop", kAll, 0, "", nullptr},
     OptionRule{"--no-thinking", kAll & ~kMistral5, kMistral5,
                "and --reasoning-effort none would refuse every request: this model has no reasoning-off mode (use --reasoning-effort "
                "low, its fastest effort)", nullptr},

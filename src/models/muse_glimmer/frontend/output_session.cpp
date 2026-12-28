@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -21,12 +23,39 @@ OutputChannel channel(Phase phase) {
     return phase == Phase::Reasoning ? OutputChannel::Reasoning : OutputChannel::Content;
 }
 
+// Text that grows with the turn and is copied with its state for every preview: the copies share the bytes, each with its own length. Only
+// the state that was copied last goes on, so what a discarded preview wrote behind a state's length is dropped by its next append.
+class GrowingText {
+public:
+    void append(std::string_view more) {
+        if (!bytes_) { bytes_ = std::make_shared<std::string>(); }
+        bytes_->resize(size_);
+        bytes_->append(more);
+        size_ = bytes_->size();
+    }
+    void clear() { // the bytes may be another state's
+        bytes_.reset();
+        size_ = 0;
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    operator std::string_view() const noexcept { return bytes_ ? std::string_view(*bytes_).substr(0, size_) : std::string_view(); }
+    [[nodiscard]] std::string take() {
+        std::string out(static_cast<std::string_view>(*this));
+        clear();
+        return out;
+    }
+
+private:
+    std::shared_ptr<std::string> bytes_;
+    std::size_t size_ = 0;
+};
+
 struct State {
     Phase phase = Phase::Header;
     // A rendered generation suffix already supplies <|start|>assistant.
     std::string header = "assistant";
     std::string recipient;
-    std::string tool_body;
+    GrowingText tool_body;
     std::optional<CallStream> call; // a constrained turn's open call
     bool call_named     = false;    // it went out: tool_body is what was published of its arguments (its text before that)
     bool call_cut_short = false;    // it ended before its arguments did: the grammar refuses the token that did it, read here first
@@ -229,7 +258,7 @@ struct OutputSession::Impl {
         s.tool_body.append(rest);
         publish_step(p, {}, std::move(rest), true);
         std::vector<GeneratedToolCall> one;
-        one.push_back({.name = std::exchange(s.recipient, {}), .arguments_json = std::exchange(s.tool_body, {})});
+        one.push_back({.name = std::exchange(s.recipient, {}), .arguments_json = s.tool_body.take()});
         publish_calls(p, std::move(one), false);
         s.call.reset();
     }
@@ -240,7 +269,7 @@ struct OutputSession::Impl {
         s.answered                    = true;
         s.diagnostics.fallback_reason = reason;
         s.phase = Phase::User;
-        (void)feed(p, std::exchange(s.tool_body, {}), {});
+        (void)feed(p, s.tool_body.take(), {});
         s.recipient.clear();
     }
 
@@ -395,7 +424,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     const auto count = std::min<std::size_t>(tokens.size(), remaining);
     for (const auto id : tokens.first(count)) {
         ++decision.accepted_tokens;
+        const bool reasoning   = p.next.phase == Phase::Reasoning;
         decision.finish_reason = i.token(p, id);
+        if (reasoning && p.next.phase != Phase::Reasoning) { p.next.loop.close(p.next.thought); }
         if (!decision.finished() && p.next.answer_loop.detected()) {
             p.next.diagnostics.repeated_answer_text = true;
             decision.finish_reason                  = FinishReason::OutputLimit;

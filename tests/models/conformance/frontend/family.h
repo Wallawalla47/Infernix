@@ -178,9 +178,7 @@ struct Inkling {
     using Frontend = models::inkling2::Frontend;
     static constexpr std::string_view name = "inkling2";
 
-    static constexpr Note absent[] = {
-        {"cuts/loop-guard-stop", "no reasoning-loop guard yet (inkling2/frontend/output_session.cpp:427)"},
-        {"cuts/loop-guard-conclude", "no reasoning-loop guard yet (inkling2/frontend/output_session.cpp:427)"}};
+    static constexpr Note absent[] = {{"", ""}};
     static constexpr Note differs[] = {
         {"raw/stop-token", "raw output always publishes the stop token (inkling2/frontend/output_session.cpp)"},
         {"history/result-without-call", "no check pairs a result with a call (tools/chat_templates/inkling2.jinja:54)"},

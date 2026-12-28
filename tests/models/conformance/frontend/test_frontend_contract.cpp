@@ -311,12 +311,6 @@ struct Rules {
         judge("cuts/thinking-budget", [&] {
             return same_at_every_cut({.budget = 40}, open_thought(repeated("one two three four five ", 40)), false);
         });
-        // A family without the guard must refuse it, not run it unguarded.
-        if (Judge::find(judge.absent, "cuts/loop-guard-stop") != nullptr) {
-            judge("cuts/loop-guard-refused", [&] {
-                return expect(refuses([&] { (void)session({}, {}, {.loop = ReasoningLoopAction::Stop}); }), "the guard is taken");
-            });
-        }
         judge("cuts/loop-guard-stop",
               [&] { return same_at_every_cut({.loop = ReasoningLoopAction::Stop}, open_thought(thinking_loop()), true); });
         judge("cuts/loop-guard-conclude",
