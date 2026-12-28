@@ -1,4 +1,5 @@
-// certified_head (include/infernix/ops/certified_head.h) against the whole head, bit for bit: bf16_p12 heads of width 2,048.
+// certified_head (include/infernix/ops/certified_head.h) against the whole head, bit for bit: bf16_p12 heads of width 2,048 with their copy, and q8_g32_fp16 heads
+// of width 3,072 stored by bits (SplitHead), whose reference is projection_fp32 on the row-split head they were made of. Their whole head has its bits too.
 //
 // - The copy, decoded here from its bytes: R_g >= |w_g - w^_g| of every group and N >= |w| + |w - w^| of every row, in FP64.
 // - The bound: u[r, t] >= e[r, t] for every row of every column, also where x points along a row's own residual, the direction in which Cauchy-Schwarz
@@ -98,8 +99,9 @@ struct Head {
     std::string label;
     int K = 0, V = 0;
     std::vector<float> w; // the represented values [V][K]
-    std::unique_ptr<Device<std::uint8_t>> planes;
+    std::unique_ptr<Device<std::uint8_t>> planes, scales;
     Weight weight;
+    ops::SplitHead split; // a q8 head's
     std::unique_ptr<Device<std::uint8_t>> storage;
     ops::CertifiedHeadScreen screen;
     std::vector<float> copy; // w^ [rows][K], decoded from the stored bytes
@@ -127,7 +129,85 @@ std::vector<std::uint16_t> make_rows(int V, int K, std::uint32_t seed) {
     return bits;
 }
 
+// The rows as q8_g32_fp16: a group's scale is its peak / 127 as binary16. h.w holds what the codes represent.
+void pack_q8(Head& h, const std::vector<std::uint16_t>& rows) {
+    h.w.resize(rows.size());
+    std::vector<std::uint8_t> codes(rows.size()), scales(rows.size() / 32 * 2);
+    parallel_for(static_cast<std::size_t>(h.V) * (h.K / 32), [&](std::size_t b, std::size_t e) {
+        for (std::size_t g = b; g < e; ++g) {
+            float peak = 0.0F;
+            for (int i = 0; i < 32; ++i) { peak = std::max(peak, std::fabs(qw::bf16_to_f32(rows[g * 32 + i]))); }
+            const std::uint16_t word = qw::f32_to_f16(peak / 127.0F);
+            const float s            = qw::f16_to_f32(word);
+            std::memcpy(&scales[g * 2], &word, 2);
+            for (int i = 0; i < 32; ++i) {
+                int c = s > 0.0F ? static_cast<int>(std::clamp(std::nearbyint(qw::bf16_to_f32(rows[g * 32 + i]) / s), -127.0F, 127.0F)) : 0;
+                if (g % 4099 == 0 && i == 5) { c = -128; } // no converter writes it, but the format holds it
+                codes[g * 32 + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(c));
+                h.w[g * 32 + i]   = static_cast<float>(c) * s;
+            }
+        }
+    });
+    h.planes  = std::make_unique<Device<std::uint8_t>>(codes);
+    h.scales  = std::make_unique<Device<std::uint8_t>>(scales);
+    Weight& w = h.weight;
+    w.qtype = QType::Q8_G32_FP16, w.layout = QuantLayout::RowSplit, w.ndim = 2;
+    w.shape[0] = w.padded_shape[0] = w.n = h.V;
+    w.shape[1] = w.padded_shape[1] = w.k = h.K;
+    w.group_size = 32, w.group = 32, w.qdata = h.planes->p, w.scales = h.scales->p;
+}
+
+// A split head from its bytes: every code and scale is the row-split head's; w^ is the weight with its low bits at their middle; R and N hold.
+void check_split(Head& h) {
+    const auto bytes = h.storage->host();
+    const auto* top  = bytes.data() + (static_cast<const std::uint8_t*>(h.split.top) - h.storage->p);
+    const auto* low  = bytes.data() + (static_cast<const std::uint8_t*>(h.split.low) - h.storage->p);
+    std::vector<float> norms(static_cast<std::size_t>(h.V));
+    std::memcpy(norms.data(), bytes.data() + (reinterpret_cast<const std::uint8_t*>(h.split.norms) - h.storage->p), norms.size() * 4);
+    h.copy.assign(static_cast<std::size_t>(h.V) * h.K, 0.0F);
+    const int groups = h.K / 64;
+    std::atomic<int> wrong{0}, short_r{0}, short_n{0};
+    std::atomic<std::int64_t> wide{0};
+    parallel_for(static_cast<std::size_t>(h.V), [&](std::size_t from, std::size_t to) {
+        for (std::size_t row = from; row < to; ++row) {
+            const int r = static_cast<int>(row % 16), g = r % 8, half = r / 8;
+            double square = 0.0, miss = 0.0;
+            for (int group = 0; group < groups; ++group) {
+                const std::size_t at = row / 16 * groups + group;
+                const auto* t = top + at * 736;
+                const auto* l = low + at * 384;
+                const auto word = [](const std::uint8_t* p) { std::uint32_t v; std::memcpy(&v, p, 4); return v; };
+                const auto f16  = [](const std::uint8_t* p) { std::uint16_t v; std::memcpy(&v, p, 2); return qw::f16_to_f32(v); };
+                double own = 0.0;
+                for (int k = 0; k < 64; ++k) {
+                    const int lane = 4 * g + k % 16 / 4, b = k % 4, q = k / 32 * 4 + half * 2 + k % 32 / 16;
+                    const unsigned nibble = word(t + 16 * lane + 4 * (q / 2)) >> (8 * b + 4 * (q & 1)) & 15U;
+                    const unsigned high   = word(t + 512 + 4 * lane) >> (8 * b + q) & 1U;
+                    const unsigned m      = (word(l + 8 * lane) >> (8 * b + q) & 1U) | (word(l + 8 * lane + 4) >> (8 * b + q) & 1U) << 1 | (word(l + 256 + 4 * lane) >> (8 * b + q) & 1U) << 2;
+                    const float s         = f16(t + 640 + 8 * g + 4 * half + 2 * (k / 32));
+                    const float have      = static_cast<float>(static_cast<int>((high << 4 | nibble) * 8 + m) - 128) * s;
+                    const double seen     = 8.0 * s * (static_cast<double>(high << 4 | nibble) - 15.5625);
+                    const std::size_t i   = row * h.K + group * 64 + k;
+                    wrong += have != h.w[i];
+                    h.copy[i] = static_cast<float>(seen);
+                    own += (static_cast<double>(h.w[i]) - seen) * (static_cast<double>(h.w[i]) - seen);
+                    square += static_cast<double>(h.w[i]) * h.w[i];
+                }
+                const double claimed = f16(t + 704 + 4 * g + 2 * half);
+                short_r += claimed < std::sqrt(own);
+                wide += claimed > std::sqrt(own) * 1.002 + 1e-7;
+                miss += own;
+            }
+            short_n += norms[row] < std::sqrt(square) + std::sqrt(miss);
+        }
+    });
+    check(wrong == 0, h.label + ": " + std::to_string(wrong) + " weights are not the row-split head's");
+    check(short_r == 0 && short_n == 0, h.label + ": a stored norm is below its own");
+    check(wide < static_cast<std::int64_t>(h.V) * groups / 100, h.label + ": R claims far more than its error at " + std::to_string(wide) + " groups");
+}
+
 void pack(Head& h, const std::vector<std::uint16_t>& rows) {
+    if (h.K == 3072) { return pack_q8(h, rows); }
     h.w.resize(rows.size());
     parallel_for(rows.size(), [&](std::size_t b, std::size_t e) { for (std::size_t i = b; i < e; ++i) { h.w[i] = qw::bf16_to_f32(rows[i]); } });
     const Device<std::uint16_t> source(rows);
@@ -194,6 +274,15 @@ Head make_head(const std::string& label, int K, int V, std::uint32_t seed, const
     Head h;
     h.label = label, h.K = K, h.V = V;
     pack(h, rows != nullptr ? *rows : make_rows(V, K, seed));
+    if (K == 3072) {
+        check(ops::split_head_supported(h.weight), label + " is supported");
+        h.storage  = std::make_unique<Device<std::uint8_t>>(ops::split_head_bytes(V, K) + 256);
+        auto* base = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(h.storage->p) + 255) / 256 * 256);
+        ops::split_head_pack(h.weight, base, nullptr);
+        h.split = ops::split_head(base, V, K);
+        check_split(h);
+        return h;
+    }
     check(ops::certified_head_supported(h.weight), label + " is supported");
     h.storage = std::make_unique<Device<std::uint8_t>>(ops::certified_head_screen_bytes(V, K) + 256);
     auto* base = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(h.storage->p) + 255) / 256 * 256);
@@ -204,6 +293,23 @@ Head make_head(const std::string& label, int K, int V, std::uint32_t seed, const
 }
 
 // The whole head's logits, as the engine computes them without this Op.
+void certified(const Head& h, const Tensor& x, int valid, const Tensor& ranks, const Tensor& slack, Tensor& to, WorkspaceArena& work, cudaStream_t stream,
+               const ops::CertifiedHeadRows* rows = nullptr) {
+    if (h.split) {
+        ops::certified_head_logits(x, h.split, valid, ranks, slack, to, work, stream, rows);
+    } else {
+        ops::certified_head_logits(x, h.weight, h.screen, valid, ranks, slack, to, work, stream, rows);
+    }
+}
+
+void bounds_of(const Head& h, const Tensor& x, Tensor& bounds, WorkspaceArena& work) {
+    if (h.split) {
+        ops::testing::split_head_bounds(x, h.split, bounds, work, nullptr);
+    } else {
+        ops::testing::certified_head_bounds(x, h.screen, h.V, bounds, work, nullptr);
+    }
+}
+
 std::vector<float> whole(const Head& h, const Device<std::uint16_t>& x, int T, Device<float>& out) {
     Tensor logits(out.p, DType::FP32, {h.V, T});
     const Tensor column(x.p, DType::BF16, {h.K, T});
@@ -325,7 +431,7 @@ struct Rig {
         Device<std::uint32_t> masks(masked ? c.masks : std::vector<std::uint32_t>(1));
         Tensor to(logits.p, DType::FP32, {h.V, T});
         const ops::CertifiedHeadRows rows{Tensor(masks.p, DType::I32, {words_of(h), std::max(1, static_cast<std::int32_t>(c.masks.size()) / words_of(h))}), Tensor(slots.p, DType::I32, {T})};
-        ops::certified_head_logits(Tensor(x.p, DType::BF16, {h.K, T}), h.weight, h.screen, valid, Tensor(ranks.p, DType::I32, {T}), Tensor(slack.p, DType::FP32, {T}), to, work, nullptr,
+        certified(h, Tensor(x.p, DType::BF16, {h.K, T}), valid, Tensor(ranks.p, DType::I32, {T}), Tensor(slack.p, DType::FP32, {T}), to, work, nullptr,
                                    masked ? &rows : nullptr);
         cuda(cudaDeviceSynchronize(), "certified head");
         std::vector<float> host(static_cast<std::size_t>(h.V) * T);
@@ -373,7 +479,7 @@ void cases(const Head& h, int rounds, std::uint32_t seed) {
             const Device<std::uint16_t> x(c.x);
             const auto full = whole(h, x, T, rig.out);
             Tensor bounds(rig.logits.p, DType::FP32, {h.V, T});
-            ops::testing::certified_head_bounds(Tensor(x.p, DType::BF16, {h.K, T}), h.screen, h.V, bounds, rig.work, nullptr);
+            bounds_of(h, Tensor(x.p, DType::BF16, {h.K, T}), bounds, rig.work);
             cuda(cudaDeviceSynchronize(), "bounds");
             std::vector<float> u(static_cast<std::size_t>(h.V) * T);
             cuda(cudaMemcpy(u.data(), rig.logits.p, u.size() * 4, cudaMemcpyDeviceToHost), "bounds");
@@ -385,6 +491,23 @@ void cases(const Head& h, int rounds, std::uint32_t seed) {
         }
     }
     std::cout << h.label << ": " << columns << " columns, " << computed / columns << " rows computed a column (the hard kinds compute all)\n";
+}
+
+// A residual column of row `row` with a little of its neighbour's direction, so that the neighbour, a row of the same share, scores four fifths of what the bound
+// adds above the row's copy: below the row's logit, and above half of its bound. A bound that is halved then loses the row, whatever the share's first is.
+std::vector<std::uint16_t> beside_rival(const Head& h, int row, std::vector<std::uint16_t> x) {
+    const int other      = row ^ 1;
+    const float* const w = h.w.data() + static_cast<std::size_t>(row) * h.K;
+    const float* const s = h.copy.data() + static_cast<std::size_t>(row) * h.K;
+    const float* const n = h.w.data() + static_cast<std::size_t>(other) * h.K;
+    double own = 0.0, seen = 0.0, has = 0.0, square = 0.0;
+    for (int k = 0; k < h.K; ++k) {
+        const double v = qw::bf16_to_f32(x[k]);
+        own += w[k] * v, seen += s[k] * v, has += n[k] * v, square += static_cast<double>(n[k]) * n[k];
+    }
+    const double more = (seen + 0.8 * (own - seen) - has) / square;
+    for (int k = 0; k < h.K; ++k) { x[k] = bf16_bits(static_cast<float>(qw::bf16_to_f32(x[k]) + more * n[k])); }
+    return x;
 }
 
 // Along row r's residual the bound has nothing to spare; its thirty-one neighbours, one share's rows with it, are the only others allowed. Some neighbour is
@@ -401,7 +524,7 @@ void tightness(const Head& h, std::uint32_t seed) {
         for (int t = 0; t < 16; ++t) {
             const int row = 8192 + static_cast<int>(rng() % static_cast<unsigned>(h.V - 8192 - 64));
             c.kinds.push_back(Residual), c.about.push_back(row), c.ranks.push_back(1), c.slack.push_back(0.0F), c.slots.push_back(t);
-            const auto x = make_column(h, Residual, row, rng);
+            const auto x = beside_rival(h, row, make_column(h, Residual, row, rng));
             c.x.insert(c.x.end(), x.begin(), x.end());
             c.masks[static_cast<std::size_t>(t) * words + row / 32] = 0xFFFFFFFFU;
         }
@@ -409,7 +532,7 @@ void tightness(const Head& h, std::uint32_t seed) {
         const auto full = whole(h, x, 16, rig.out);
         judge(h, c, full, rig.run(c, x, h.V), h.V, true);
         Tensor bounds(rig.logits.p, DType::FP32, {h.V, 16});
-        ops::testing::certified_head_bounds(Tensor(x.p, DType::BF16, {h.K, 16}), h.screen, h.V, bounds, rig.work, nullptr);
+        bounds_of(h, Tensor(x.p, DType::BF16, {h.K, 16}), bounds, rig.work);
         cuda(cudaDeviceSynchronize(), "bounds");
         std::vector<float> u(static_cast<std::size_t>(h.V) * 16);
         cuda(cudaMemcpy(u.data(), rig.logits.p, u.size() * 4, cudaMemcpyDeviceToHost), "bounds");
@@ -438,6 +561,27 @@ void tightness(const Head& h, std::uint32_t seed) {
     check(lost_halved > 0, h.label + ": the test notices a best row that a halved bound loses");
 }
 
+// Every row of a split head has the bits of the row-split head it was made of, at every width.
+void whole_split(const Head& h, std::uint32_t seed) {
+    Rig rig(h);
+    std::mt19937 rng(seed);
+    std::int64_t wrong = 0, values = 0;
+    for (const int T : {1, 2, 3, 4, 5, 7, 8, 9, 13, 16}) {
+        const Case c = make_case(h, T, rng, false, 3 * T);
+        const Device<std::uint16_t> x(c.x);
+        const auto want = whole(h, x, T, rig.out);
+        Tensor to(rig.logits.p, DType::FP32, {h.V, T});
+        ops::split_head_logits(Tensor(x.p, DType::BF16, {h.K, T}), h.split, to, nullptr);
+        cuda(cudaDeviceSynchronize(), "split head");
+        std::vector<float> got(want.size());
+        cuda(cudaMemcpy(got.data(), rig.logits.p, got.size() * 4, cudaMemcpyDeviceToHost), "logits");
+        for (std::size_t i = 0; i < want.size(); ++i) { wrong += !same_bits(want[i], got[i]); }
+        values += static_cast<std::int64_t>(want.size());
+    }
+    std::cout << h.label << ": the whole head by bits differs from the row-split one in " << wrong << " of " << values << " logits\n";
+    check(wrong == 0, h.label + ": the whole head by bits");
+}
+
 void replay(const Head& h, std::uint32_t seed) {
     Rig rig(h);
     std::mt19937 rng(seed);
@@ -451,7 +595,7 @@ void replay(const Head& h, std::uint32_t seed) {
     cudaGraphExec_t exec = nullptr;
     cuda(cudaStreamCreate(&stream), "stream");
     cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "capture");
-    ops::certified_head_logits(Tensor(x.p, DType::BF16, {h.K, T}), h.weight, h.screen, h.V, Tensor(ranks.p, DType::I32, {T}), Tensor(slack.p, DType::FP32, {T}), to, rig.work, stream);
+    certified(h, Tensor(x.p, DType::BF16, {h.K, T}), h.V, Tensor(ranks.p, DType::I32, {T}), Tensor(slack.p, DType::FP32, {T}), to, rig.work, stream);
     cuda(cudaStreamEndCapture(stream, &graph), "end capture");
     cuda(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
     for (int i = 0; i < 12; ++i) {
@@ -485,7 +629,7 @@ void timing(const Head& h, const std::vector<std::uint16_t>& columns, int rank, 
     std::mt19937 rng(9);
     const std::size_t have = columns.size() / static_cast<std::size_t>(h.K);
     for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 12, 16}) {
-        double own = 0.0, full = 0.0;
+        double own = 0.0, full = 0.0, split = 0.0;
         std::int64_t computed = 0;
         for (int call = 0; call < calls; ++call) {
             Case c;
@@ -509,7 +653,8 @@ void timing(const Head& h, const std::vector<std::uint16_t>& columns, int rank, 
             };
             const Tensor column(x.p, DType::BF16, {h.K, T});
             full += best([&] { ops::projection_fp32(column, h.weight, to, nullptr); });
-            own += best([&] { ops::certified_head_logits(column, h.weight, h.screen, h.V, Tensor(ranks.p, DType::I32, {T}), Tensor(slack.p, DType::FP32, {T}), to, rig.work, nullptr); });
+            if (h.split) { split += best([&] { ops::split_head_logits(column, h.split, to, nullptr); }); }
+            own += best([&] { certified(h, column, h.V, Tensor(ranks.p, DType::I32, {T}), Tensor(slack.p, DType::FP32, {T}), to, rig.work, nullptr); });
             if (call < 4) {
                 std::vector<float> got(static_cast<std::size_t>(h.V) * T);
                 cuda(cudaMemcpy(got.data(), rig.logits.p, got.size() * 4, cudaMemcpyDeviceToHost), "logits");
@@ -517,7 +662,9 @@ void timing(const Head& h, const std::vector<std::uint16_t>& columns, int rank, 
             }
         }
         std::cout << h.label << " [" << h.V << ", " << h.K << "], k " << rank << ", T " << T << ": " << own / calls << " us against the whole head's " << full / calls << " ("
-                  << 100.0 * (own / full - 1.0) << " %), " << computed / (4 * T) << " rows computed a column\n";
+                  << 100.0 * (own / full - 1.0) << " %), " << computed / (4 * T) << " rows computed a column";
+        if (h.split) { std::cout << "; the whole head by bits " << split / calls << " us"; }
+        std::cout << "\n";
     }
 }
 
@@ -562,8 +709,9 @@ INFERNIX_OP_TEST(certified_head) {
             every_column(make_head("real rows", K, static_cast<int>(rows.size() / static_cast<std::size_t>(K)), 0, &rows), columns);
         } else {
             std::uint32_t seed = 11;
-            for (int i = 0; i < 3; ++i) {
-                const Head h = make_head("head " + std::to_string(i), 2048, 33008, seed);
+            for (const int K : {2048, 3072, 2048, 3072}) {
+                const Head h = make_head((K == 3072 ? "by bits " : "packed ") + std::to_string(K), K, 33008, seed);
+                if (h.split) { whole_split(h, seed + 4); }
                 cases(h, 6, seed + 1);
                 tightness(h, seed + 2);
                 replay(h, seed + 3);

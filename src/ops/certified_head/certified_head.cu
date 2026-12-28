@@ -11,8 +11,10 @@
 //            takes as many as there are, all of them if need be: no list, no capacity, no fallback. A row is read once for the tile's eight columns, so
 //            columns whose best rows lie close together (the ones behind a wrong draft) cost one more read of the head at the most, not one each.
 //
-// The exact values come from a scorer that repeats the whole head's arithmetic for sixteen rows and eight columns. test_certified_head.cpp holds it to the whole
-// head's bits.
+// The exact values come from scorers that repeat the whole head's arithmetic for sixteen rows and eight columns: the packed head's four K slices, or the lane sums of
+// projection_fp32's narrow and tall kernels. test_certified_head.cpp holds both to the whole head's bits.
+//
+// A SplitHead takes the same kernels without a copy: its own top five bits are the copy, and its scorer puts the low three back. split_kernel is its whole head.
 
 #include "infernix/ops/certified_head.h"
 
@@ -38,6 +40,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace infernix::ops {
@@ -47,21 +50,22 @@ using bf16 = __nv_bfloat16;
 
 constexpr int kGroup      = 64;
 constexpr int kTileRows   = 16;
-constexpr int kShares     = 512; // CTAs of `first` and `sift` a tile of eight columns: 262,144 rows are one load a lane and column
+constexpr int kShares     = 512; // CTAs of `first` a tile of eight columns: 262,144 rows are one load a lane and column. `sift` takes a scorer's own kSiftShares
 constexpr int kUnit       = 4;   // rows a lane reads at once; a share takes every kShares-th unit
 constexpr int kTeam       = 4;   // warps of a share, and of a bound tile's K
 constexpr int kTeamThreads = kTeam * 32;
 constexpr float kCentre   = 15.5F;
+constexpr float kSplitCentre = 15.5625F; // (128 - 3.5) / 8: eight times the top five bits less this is the code, the low three at their middle
 constexpr float kRounding = 0x1p-9F; // of N X: every FP32 rounding of the bound and of the head (the header's proof needs 2^-12)
 
 __device__ __forceinline__ float none() { return __int_as_float(0xff800000); }
 
 // What the bound takes of a column's group.
 struct ColumnGroup {
-    float unit;    // Y
-    float centre;  // 15.5 sum q
+    float unit;    // Y; of a split head 8 Y
+    float centre;  // 15.5 sum q; of a split head 15.5625 sum q over the group's first 32 values, whose weights have a scale of their own
     float norm;    // X_g, rounded up
-    float unused;
+    float second;  // of a split head the other 32 values' centre
 };
 
 struct Columns {
@@ -77,7 +81,7 @@ constexpr int kPrepareThreads = 256;
 // Eight lanes a group, eight values each. Fragment order inside a group: value 16 h + 4 t + b lies at 16 t + 4 h + b, so lane t of a quad reads its four words
 // (h = 0..3) with one load.
 __global__ void __launch_bounds__(kPrepareThreads)
-    prepare_kernel(const bf16* __restrict__ x, int K, int columns, float shrink, std::int8_t* __restrict__ codes, ColumnGroup* __restrict__ groups,
+    prepare_kernel(const bf16* __restrict__ x, int K, int columns, bool split, float shrink, std::int8_t* __restrict__ codes, ColumnGroup* __restrict__ groups,
                    float* __restrict__ tails) {
     pdl::enter();
     __shared__ float partial[2][kPrepareThreads / 32];
@@ -120,12 +124,15 @@ __global__ void __launch_bounds__(kPrepareThreads)
         }
         square += own;
 #pragma unroll
-        for (int offset = 4; offset > 0; offset >>= 1) {
-            sum += __shfl_xor_sync(0xffffffffU, sum, offset);
-            own += __shfl_xor_sync(0xffffffffU, own, offset);
-        }
+        for (int offset = 2; offset > 0; offset >>= 1) { sum += __shfl_xor_sync(0xffffffffU, sum, offset); } // of the 32 values the octet belongs to
+        const int others = __shfl_xor_sync(0xffffffffU, sum, 4);
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) { own += __shfl_xor_sync(0xffffffffU, own, offset); }
         if (octet == 0) {
-            groups[static_cast<std::size_t>(column) * (K / kGroup) + group] = {unit, kCentre * static_cast<float>(sum), sqrtf(own) * (1.0F + 0x1p-15F) * shrink, 0.0F};
+            const float norm = sqrtf(own) * (1.0F + 0x1p-15F) * shrink;
+            groups[static_cast<std::size_t>(column) * (K / kGroup) + group] =
+                split ? ColumnGroup{8.0F * unit, kSplitCentre * static_cast<float>(sum), norm, kSplitCentre * static_cast<float>(others)}
+                      : ColumnGroup{unit, kCentre * static_cast<float>(sum + others), norm, 0.0F};
         }
     }
 #pragma unroll
@@ -163,8 +170,13 @@ struct BoundParams {
 struct HeldBlock {
     uint4 low;  // the low four bits of the lane's 32 codes: words of rows g, g + 8 (K 0-31), g, g + 8 (K 32-63); a byte's low nibble is of the first half
     unsigned high; // their fifth bits: bit 8 b + q is byte b of fragment register q
-    uint2 scales;  // binary16 S, R of row g, then of row g + 8
+    uint2 scales;  // binary16 S, R of row g, then of row g + 8; of a split head the row's two scales
+    unsigned rests; // a split head's binary16 R of row g, then of row g + 8
 };
+
+// Bytes of a split head's blocks of sixteen rows and 64 values. Top: the fifth to eighth bits (512, a held block's `low`), the eighth ones (128, `high`), the scales
+// (64) and R (32). Low: two bits (256, eight bytes a lane) and the third (128), each word's bit 8 b + q as in `high`.
+constexpr int kSplitTopBytes = 736, kSplitLowBytes = 384;
 
 __device__ __forceinline__ float half_of(unsigned word, int h) {
     return __half2float(__ushort_as_half(static_cast<unsigned short>(h == 0 ? word & 0xFFFFU : word >> 16)));
@@ -174,20 +186,22 @@ constexpr int kBoundRowWarps = 2, kBoundAhead = 6;
 constexpr int kBoundThreads  = kBoundRowWarps * kTeamThreads;
 constexpr int kBoundRows     = kBoundRowWarps * kTileRows;
 
-template <int NT>
+template <int NT, bool Split>
 __global__ void __launch_bounds__(kBoundThreads) bound_kernel(BoundParams p) {
+    constexpr int kBlockBytes = Split ? kSplitTopBytes : kCertifiedBlockBytes;
     __shared__ float partial[(kTeam - 1) * kBoundRowWarps * NT * 128];
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int slice = warp / kBoundRowWarps, row_warp = warp % kBoundRowWarps;
     const int tile  = static_cast<int>(blockIdx.x) * kBoundRowWarps + row_warp;
     const int groups = p.K / kGroup, first = slice * groups / kTeam, last = (slice + 1) * groups / kTeam;
     const bool active = tile * kTileRows < p.rows;
-    const std::uint8_t* const own = p.blocks + static_cast<std::size_t>(tile) * groups * kCertifiedBlockBytes;
+    const std::uint8_t* const own = p.blocks + static_cast<std::size_t>(tile) * groups * kBlockBytes;
     const auto load = [&](HeldBlock& into, int group) {
-        const std::uint8_t* block = own + group * kCertifiedBlockBytes;
+        const std::uint8_t* block = own + group * kBlockBytes;
         into.low    = ld_nc_na<uint4>(block + 16 * lane);
         into.high   = ld_nc_na<unsigned>(block + 512 + 4 * lane);
         into.scales = ld_nc_na<uint2>(block + 640 + 8 * g);
+        if constexpr (Split) { into.rests = ld_nc_na<unsigned>(block + 704 + 4 * g); }
     };
     HeldBlock held[kBoundAhead];
     if (active) {
@@ -208,15 +222,32 @@ __global__ void __launch_bounds__(kBoundThreads) bound_kernel(BoundParams p) {
             const unsigned top = q <= 4 ? block.high << (4 - q) : block.high >> (q - 4);
             a[q]               = (low & kLow) | (top & kTop);
         }
+        // Row g's and row g + 8's; of a split head `r` is the second scale and the rests stand apart.
         const float s0 = half_of(block.scales.x, 0), r0 = half_of(block.scales.x, 1), s1 = half_of(block.scales.y, 0), r1 = half_of(block.scales.y, 1);
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
             const uint4 b = *reinterpret_cast<const uint4*>(p.columns.codes + static_cast<std::size_t>(nt * 8 + g) * p.K + group * kGroup + 16 * t);
             int c0, c1, c2, c3;
             mma_s8s8_k32_zero(c0, c1, c2, c3, a[0], a[2], a[1], a[3], b.x, b.y);
-            mma_s8(c0, c1, c2, c3, a[4], a[6], a[5], a[7], b.z, b.w);
+            int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            if constexpr (Split) {
+                mma_s8s8_k32_zero(d0, d1, d2, d3, a[4], a[6], a[5], a[7], b.z, b.w);
+            } else {
+                mma_s8(c0, c1, c2, c3, a[4], a[6], a[5], a[7], b.z, b.w);
+            }
             const float4 x0 = *reinterpret_cast<const float4*>(p.columns.groups + static_cast<std::size_t>(nt * 8 + 2 * t) * groups + group);
             const float4 x1 = *reinterpret_cast<const float4*>(p.columns.groups + static_cast<std::size_t>(nt * 8 + 2 * t + 1) * groups + group);
+            if constexpr (Split) {
+                const float e0 = half_of(block.rests, 0), e1 = half_of(block.rests, 1);
+                const auto add = [](float sum, float first, float second, float rest, const float4& of, int c, int d) {
+                    return fmaf(rest, of.z, fmaf(second * of.x, static_cast<float>(d) - of.w, fmaf(first * of.x, static_cast<float>(c) - of.y, sum)));
+                };
+                acc[nt][0] = add(acc[nt][0], s0, r0, e0, x0, c0, d0);
+                acc[nt][1] = add(acc[nt][1], s0, r0, e0, x1, c1, d1);
+                acc[nt][2] = add(acc[nt][2], s1, r1, e1, x0, c2, d2);
+                acc[nt][3] = add(acc[nt][3], s1, r1, e1, x1, c3, d3);
+                continue;
+            }
             acc[nt][0] = fmaf(r0, x0.z, fmaf(s0 * x0.x, static_cast<float>(c0) - x0.y, acc[nt][0]));
             acc[nt][1] = fmaf(r0, x1.z, fmaf(s0 * x1.x, static_cast<float>(c1) - x1.y, acc[nt][1]));
             acc[nt][2] = fmaf(r1, x0.z, fmaf(s1 * x0.x, static_cast<float>(c2) - x0.y, acc[nt][2]));
@@ -290,6 +321,7 @@ struct Tile {
 
 // A bf16_p12 head as bf16_p12_direct.cuh sums it with four K slices.
 struct PackedScorer {
+    static constexpr int kSiftShares = kShares;
     const std::uint8_t* codes;
     const std::uint8_t* nibbles;
     const unsigned* words;
@@ -374,6 +406,164 @@ struct PackedScorer {
     }
 };
 
+__device__ __forceinline__ float butterfly(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) { v += __shfl_xor_sync(0xffffffffU, v, offset); }
+    return v;
+}
+
+// Where the eight values from 8 `chunk` of row g or g + 8 of a tile lie: `octet` of block `group`, in two lanes' words (t = first, first + 1).
+struct SplitPlace {
+    int group, half, second, first;
+    __device__ __forceinline__ explicit SplitPlace(int chunk) : group(chunk / 8), half(chunk % 8 / 4), second(chunk % 4 / 2), first(chunk % 2 * 2) {}
+};
+
+// Those eight values' words, for rows g and g + 8 alike.
+struct SplitWords {
+    uint2 nibbles[2]; // .x row g, .y row g + 8
+    unsigned high[2];
+    uint2 low[2];
+    unsigned third[2];
+    uint2 scales;
+
+    __device__ __forceinline__ void load(const std::uint8_t* top, const std::uint8_t* low_blocks, int g, const SplitPlace& at) {
+        const std::uint8_t* const block = top + at.group * kSplitTopBytes;
+        const std::uint8_t* const rest  = low_blocks + at.group * kSplitLowBytes;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int lane = 4 * g + at.first + j;
+            nibbles[j]     = __ldg(reinterpret_cast<const uint2*>(block + 16 * lane + 8 * at.half));
+            high[j]        = __ldg(reinterpret_cast<const unsigned*>(block + 512 + 4 * lane));
+            low[j]         = __ldg(reinterpret_cast<const uint2*>(rest + 8 * lane));
+            third[j]       = __ldg(reinterpret_cast<const unsigned*>(rest + 256 + 4 * lane));
+        }
+        scales = __ldg(reinterpret_cast<const uint2*>(block + 640 + 8 * g));
+    }
+
+    // The represented weights of row g (h = 0) or g + 8: an int8 code times its group's scale, exactly.
+    __device__ __forceinline__ void weights(int h, const SplitPlace& at, float (&w)[8]) const {
+        constexpr unsigned kOnes = 0x01010101U;
+        const int q       = 4 * at.half + 2 * h + at.second;
+        const float scale = half_of(h == 0 ? scales.x : scales.y, at.half);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const unsigned nibble = ((h == 0 ? nibbles[j].x : nibbles[j].y) >> (4 * at.second)) & 0x0F0F0F0FU;
+            const unsigned bytes  = nibble << 3 | (high[j] >> q & kOnes) << 7 | (low[j].x >> q & kOnes) | (low[j].y >> q & kOnes) << 1 | (third[j] >> q & kOnes) << 2;
+#pragma unroll
+            for (int b = 0; b < 4; ++b) { w[4 * j + b] = static_cast<float>(static_cast<int>(bytes >> (8 * b) & 0xFFU) - 128) * scale; }
+        }
+    }
+};
+
+// A split head as projection_fp32.cu's narrow and tall kernels sum its row-split form: lane l adds the 8-element chunks l, l + 32, ... in order, then the
+// butterfly. A warp takes four rows, one after another, each for the columns that want it.
+struct SplitScorer {
+    static constexpr int kSiftShares = 4 * kShares; // a warp computes its rows one after another, and the sift waits for the share with the most of them
+    const std::uint8_t* top;
+    const std::uint8_t* low;
+
+    __device__ __forceinline__ void score(Tile& s, const bf16* x, int K, int first, int) const {
+        const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
+#pragma unroll 1
+        for (int i = warp; i < kTileRows; i += kTeam) {
+            const unsigned wanted = s.wanted[i];
+            if (wanted == 0U) { continue; }
+            const int row          = s.row[i], h = row % kTileRows / 8;
+            const std::size_t tile = static_cast<std::size_t>(row / kTileRows) * (K / kGroup);
+            float sum[8]           = {};
+            constexpr int kAhead   = 4;
+            SplitWords held[kAhead];
+#pragma unroll
+            for (int a = 0; a < kAhead; ++a) {
+                const int chunk = lane + 32 * a;
+                if (chunk < K / 8) { held[a].load(top + tile * kSplitTopBytes, low + tile * kSplitLowBytes, row % 8, SplitPlace(chunk)); }
+            }
+#pragma unroll 1
+            for (int from = lane; from < K / 8; from += 32 * kAhead) {
+#pragma unroll
+                for (int a = 0; a < kAhead; ++a) {
+                    const int chunk = from + 32 * a;
+                    if (chunk >= K / 8) { continue; }
+                    float w[8];
+                    held[a].weights(h, SplitPlace(chunk), w);
+                    if (chunk + 32 * kAhead < K / 8) { held[a].load(top + tile * kSplitTopBytes, low + tile * kSplitLowBytes, row % 8, SplitPlace(chunk + 32 * kAhead)); }
+#pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        if ((wanted >> c & 1U) == 0U) { continue; }
+                        const uint4 xp = __ldcg(reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(first + c) * K + chunk * 8));
+                        const bf16* xv = reinterpret_cast<const bf16*>(&xp);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) { sum[c] = fmaf(w[j], __bfloat162float(xv[j]), sum[c]); }
+                    }
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const float v = butterfly(sum[c]);
+                if (lane == 0) { s.value[i][c] = v; }
+            }
+        }
+    }
+};
+
+// The whole of a split head: a CTA a tile of sixteen rows and up to eight columns, a warp a pair of rows, whose words come together.
+constexpr int kSplitThreads = 256, kSplitColumns = 8;
+
+template <int Columns>
+__global__ void __launch_bounds__(kSplitThreads) split_kernel(const std::uint8_t* __restrict__ top, const std::uint8_t* __restrict__ low, const bf16* __restrict__ x, int K,
+                                                              int first, int count, int rows, float* __restrict__ out) {
+    extern __shared__ uint4 staged[]; // [Columns][K / 8]
+    constexpr int kSplitAhead = 2; // chunks in flight
+    const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, g = tid >> 5, chunks = K / 8;
+    const int row0         = static_cast<int>(blockIdx.x) * kTileRows + g;
+    const std::size_t tile = static_cast<std::size_t>(blockIdx.x) * (K / kGroup);
+    const std::uint8_t* const own  = top + tile * kSplitTopBytes;
+    const std::uint8_t* const rest = low + tile * kSplitLowBytes;
+    SplitWords held[kSplitAhead];
+#pragma unroll
+    for (int a = 0; a < kSplitAhead; ++a) {
+        const int chunk = lane + 32 * a;
+        if (chunk < chunks) { held[a].load(own, rest, g, SplitPlace(chunk)); }
+    }
+    for (int i = tid; i < count * chunks; i += kSplitThreads) { staged[i] = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(first) * K)[i]; }
+    __syncthreads();
+    float sum[2][Columns] = {};
+#pragma unroll 1
+    for (int from = lane; from < chunks; from += 32 * kSplitAhead) {
+#pragma unroll
+        for (int a = 0; a < kSplitAhead; ++a) {
+            const int chunk = from + 32 * a;
+            if (chunk >= chunks) { continue; }
+            float w[2][8];
+            held[a].weights(0, SplitPlace(chunk), w[0]);
+            held[a].weights(1, SplitPlace(chunk), w[1]);
+            if (chunk + 32 * kSplitAhead < chunks) { held[a].load(own, rest, g, SplitPlace(chunk + 32 * kSplitAhead)); }
+#pragma unroll
+            for (int c = 0; c < Columns; ++c) {
+                if (c >= count) { continue; }
+                const uint4 xp = staged[c * chunks + chunk];
+                const bf16* xv = reinterpret_cast<const bf16*>(&xp);
+                float v[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { v[j] = __bfloat162float(xv[j]); }
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) { sum[h][c] = fmaf(w[h][j], v[j], sum[h][c]); }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int c = 0; c < Columns; ++c) {
+            const float v = butterfly(sum[h][c]);
+            if (lane == 0 && c < count) { out[static_cast<std::size_t>(first + c) * rows + row0 + 8 * h] = v; }
+        }
+    }
+}
+
 // ---- first and sift
 
 struct ShareParams {
@@ -386,8 +576,9 @@ struct ShareParams {
     const float* bars; // [T]
 };
 
-// The lane's rows of a share: unit `share + kShares * (tid + kTeamThreads * pass)`.
-__device__ __forceinline__ int unit_row(int share, int tid, int pass) { return (share + kShares * (tid + kTeamThreads * pass)) * kUnit; }
+// The lane's rows of a share: unit `share + Shares * (tid + kTeamThreads * pass)`.
+template <int Shares>
+__device__ __forceinline__ int unit_row(int share, int tid, int pass) { return (share + Shares * (tid + kTeamThreads * pass)) * kUnit; }
 
 // The logits' column length need not be a multiple of four: a unit past the end reads -infinity.
 __device__ __forceinline__ void load_unit(float (&v)[kUnit], const float* column, int row, int rows) {
@@ -400,7 +591,8 @@ __device__ __forceinline__ void load_unit(float (&v)[kUnit], const float* column
     for (int i = 0; i < kUnit; ++i) { v[i] = row + i < rows ? __ldcg(column + row + i) : none(); }
 }
 
-__global__ void __launch_bounds__(kTeamThreads) first_kernel(ShareParams p, PackedScorer scorer) {
+template <class Scorer>
+__global__ void __launch_bounds__(kTeamThreads) first_kernel(ShareParams p, Scorer scorer) {
     __shared__ Tile s;
     __shared__ float2 best[kTeam][8];
     pdl::enter();
@@ -411,8 +603,8 @@ __global__ void __launch_bounds__(kTeamThreads) first_kernel(ShareParams p, Pack
 #pragma unroll
     for (int c = 0; c < 8; ++c) { top[c] = none(), at[c] = -1; }
 #pragma unroll 1
-    for (int pass = 0; unit_row(share, 0, pass) < p.rows; ++pass) {
-        const int row = unit_row(share, tid, pass);
+    for (int pass = 0; unit_row<kShares>(share, 0, pass) < p.rows; ++pass) {
+        const int row = unit_row<kShares>(share, tid, pass);
         float v[8][kUnit];
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
@@ -482,7 +674,8 @@ __global__ void __launch_bounds__(kBarThreads) bar_kernel(const float* firsts, c
     }
 }
 
-__global__ void __launch_bounds__(kTeamThreads) sift_kernel(ShareParams p, PackedScorer scorer) {
+template <class Scorer>
+__global__ void __launch_bounds__(kTeamThreads) sift_kernel(ShareParams p, Scorer scorer) {
     __shared__ Tile s;
     __shared__ unsigned queue[kTeamThreads * kUnit]; // the columns a row is computed for << 24 | row: every row of a pass, if need be
     __shared__ int found[kTeam];
@@ -490,8 +683,8 @@ __global__ void __launch_bounds__(kTeamThreads) sift_kernel(ShareParams p, Packe
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5, share = static_cast<int>(blockIdx.x);
     const int first = static_cast<int>(blockIdx.y) * 8, here = min(8, p.columns - first);
 #pragma unroll 1
-    for (int pass = 0; unit_row(share, 0, pass) < p.rows; ++pass) {
-        const int row = unit_row(share, tid, pass);
+    for (int pass = 0; unit_row<Scorer::kSiftShares>(share, 0, pass) < p.rows; ++pass) {
+        const int row = unit_row<Scorer::kSiftShares>(share, tid, pass);
         float v[8][kUnit];
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
@@ -564,12 +757,6 @@ struct FitRows {
 
     __device__ __forceinline__ float at(std::int64_t row, int k, int K) const { return __bfloat162float(rows[row * K + k]); }
 };
-
-__device__ __forceinline__ float butterfly(float v) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) { v += __shfl_xor_sync(0xffffffffU, v, offset); }
-    return v;
-}
 
 // The smallest binary16 that is not below `v` (infinity past its range).
 __device__ __forceinline__ __half half_up(double v) {
@@ -674,6 +861,93 @@ __global__ void norm_kernel(FitRows in, int row0, int count, int head_rows, int 
     if (lane == 0) { norms[at] = float_up(sqrt(square) + sqrt(miss)); }
 }
 
+// ---- A head by bits
+
+struct Q8Rows {
+    const std::int8_t* codes; // [n][padded_k]
+    const __half* scales;     // [n][padded_k / 32]
+    int padded_k;
+};
+
+// One CTA a block of sixteen rows and 64 values: a warp a row, two values a lane.
+__global__ void __launch_bounds__(kFitThreads) split_pack_kernel(Q8Rows in, int K, std::uint8_t* top, std::uint8_t* low) {
+    __shared__ unsigned char code[kTileRows][kGroup];
+    __shared__ __half rests[kTileRows];
+    const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, i = tid >> 5, group = static_cast<int>(blockIdx.x);
+    const std::size_t tile = blockIdx.y, row = tile * kTileRows + i;
+    const __half* const scales = in.scales + row * (in.padded_k / 32) + 2 * group;
+    double miss = 0.0;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int k      = 2 * lane + j;
+        const unsigned c = static_cast<unsigned>(static_cast<int>(in.codes[row * in.padded_k + group * kGroup + k]) + 128);
+        // What the top five bits leave out of the weight; exact in FP64.
+        const double rest = (static_cast<double>(c & 7U) - 3.5) * static_cast<double>(__half2float(scales[k / 32]));
+        miss += rest * rest;
+        code[i][k] = static_cast<unsigned char>(c);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) { miss += __shfl_xor_sync(0xffffffffU, miss, offset); }
+    if (lane == 0) { rests[i] = half_up(sqrt(miss) * (1.0 + 0x1p-40)); }
+    __syncthreads();
+    const std::size_t at      = tile * (K / kGroup) + group;
+    std::uint8_t* const block = top + at * kSplitTopBytes;
+    std::uint8_t* const rest  = low + at * kSplitLowBytes;
+    if (tid < 32) {
+        const int g = lane >> 2, t = lane & 3;
+        unsigned nibbles[4] = {}, high = 0, planes[3] = {};
+#pragma unroll 1
+        for (int q = 0; q < 8; ++q) { // as fit_kernel's registers
+            const int r = g + (q & 2 ? 8 : 0), k0 = (q & 4 ? 32 : 0) + (q & 1 ? 16 : 0) + 4 * t;
+#pragma unroll 1
+            for (int b = 0; b < 4; ++b) {
+                const unsigned c = code[r][k0 + b];
+                nibbles[q / 2] |= (c >> 3 & 15U) << (8 * b + (q & 1 ? 4 : 0));
+                high |= (c >> 7) << (8 * b + q);
+#pragma unroll
+                for (int p = 0; p < 3; ++p) { planes[p] |= (c >> p & 1U) << (8 * b + q); }
+            }
+        }
+        *reinterpret_cast<uint4*>(block + 16 * lane)         = make_uint4(nibbles[0], nibbles[1], nibbles[2], nibbles[3]);
+        *reinterpret_cast<unsigned*>(block + 512 + 4 * lane) = high;
+        *reinterpret_cast<uint2*>(rest + 8 * lane)           = make_uint2(planes[0], planes[1]);
+        *reinterpret_cast<unsigned*>(rest + 256 + 4 * lane)  = planes[2];
+    } else if (tid < 40) {
+        const int g = tid - 32;
+        __half* const to = reinterpret_cast<__half*>(block + 640 + 8 * g);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const __half* const from = in.scales + (tile * kTileRows + g + 8 * h) * (in.padded_k / 32) + 2 * group;
+            to[2 * h] = from[0], to[2 * h + 1] = from[1];
+            reinterpret_cast<__half*>(block + 704 + 4 * g)[h] = rests[g + 8 * h];
+        }
+    }
+}
+
+// N of a row: |w| + |w - w^|, the second from the stored R.
+__global__ void split_norm_kernel(Q8Rows in, int count, int K, const std::uint8_t* top, float* norms) {
+    const int lane = static_cast<int>(threadIdx.x), row = static_cast<int>(blockIdx.x);
+    if (row >= count) { return; }
+    double square = 0.0, miss = 0.0;
+    for (int k = lane; k < K; k += static_cast<int>(blockDim.x)) {
+        const double w = static_cast<double>(in.codes[static_cast<std::size_t>(row) * in.padded_k + k]) *
+                         static_cast<double>(__half2float(in.scales[static_cast<std::size_t>(row) * (in.padded_k / 32) + k / 32]));
+        square += w * w;
+    }
+    const int g = row % 8, h = row % kTileRows / 8;
+    for (int group = lane; group < K / kGroup; group += static_cast<int>(blockDim.x)) {
+        const std::uint8_t* const block = top + (static_cast<std::size_t>(row / kTileRows) * (K / kGroup) + group) * kSplitTopBytes;
+        const double r                  = static_cast<double>(__half2float(reinterpret_cast<const __half*>(block + 704 + 4 * g)[h]));
+        miss += r * r;
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        square += __shfl_xor_sync(0xffffffffU, square, offset);
+        miss += __shfl_xor_sync(0xffffffffU, miss, offset);
+    }
+    if (lane == 0) { norms[row] = float_up(sqrt(square) + sqrt(miss)); }
+}
+
 // ---- Host side
 
 void require(bool condition, const std::string& message) {
@@ -700,16 +974,24 @@ Scratch allocate(Allocator& a, std::int32_t hidden, std::int32_t columns) {
     return s;
 }
 
+// What the bounds read: a head's copy, or a split head's top bits.
+struct BoundSource {
+    const void* blocks;
+    const float* norms;
+    std::int32_t rows;
+    bool split;
+};
+
 PackedScorer scorer_of(const Weight& head) {
     return {static_cast<const std::uint8_t*>(head.qdata), static_cast<const std::uint8_t*>(head.qhigh), static_cast<const unsigned*>(head.scales),
             static_cast<const unsigned*>(head.escapes)};
 }
 
 // The bounds of every row, in the logits' storage.
-void launch_bounds(const Tensor& x, const CertifiedHeadScreen& screen, std::int32_t valid_rows, std::int32_t out_rows, const Scratch& s, float* out, float shrink,
+void launch_bounds(const Tensor& x, const BoundSource& screen, std::int32_t valid_rows, std::int32_t out_rows, const Scratch& s, float* out, float shrink,
                    const CertifiedHeadRows* rows, cudaStream_t stream) {
     const std::int32_t K = x.ne[0], T = x.ne[1], padded = (T + 7) / 8 * 8;
-    CUDA_CHECK(pdl::launch_consumer({dim3(padded), dim3(kPrepareThreads), 0, stream}, prepare_kernel, static_cast<const bf16*>(x.data), K, T, shrink,
+    CUDA_CHECK(pdl::launch_consumer({dim3(padded), dim3(kPrepareThreads), 0, stream}, prepare_kernel, static_cast<const bf16*>(x.data), K, T, screen.split, shrink,
                                     static_cast<std::int8_t*>(s.codes.data), static_cast<ColumnGroup*>(s.groups.data), static_cast<float*>(s.tails.data)));
     const BoundParams bound{.blocks     = static_cast<const std::uint8_t*>(screen.blocks),
                             .norms      = screen.norms,
@@ -724,16 +1006,72 @@ void launch_bounds(const Tensor& x, const CertifiedHeadScreen& screen, std::int3
                             .mask_words = rows != nullptr ? rows->masks.ne[0] : 0,
                             .out        = out};
     const pdl::LaunchConfig all{dim3((screen.rows + kBoundRows - 1) / kBoundRows), dim3(kBoundThreads), 0, stream};
-    CUDA_CHECK(T <= 8 ? pdl::launch_consumer(all, bound_kernel<1>, bound) : pdl::launch_consumer(all, bound_kernel<2>, bound));
+    if (screen.split) {
+        CUDA_CHECK(T <= 8 ? pdl::launch_consumer(all, bound_kernel<1, true>, bound) : pdl::launch_consumer(all, bound_kernel<2, true>, bound));
+    } else {
+        CUDA_CHECK(T <= 8 ? pdl::launch_consumer(all, bound_kernel<1, false>, bound) : pdl::launch_consumer(all, bound_kernel<2, false>, bound));
+    }
 }
 
 std::atomic<float> test_shrink{1.0F};
+
+BoundSource source_of(const CertifiedHeadScreen& screen) { return {screen.blocks, screen.norms, screen.rows, false}; }
+BoundSource source_of(const SplitHead& head) { return {head.top, head.norms, head.rows, true}; }
+
+template <class Scorer>
+void launch_certified(const Tensor& x, const BoundSource& screen, const Scorer& scorer, std::int32_t head_rows, std::int32_t valid_rows, const Tensor& ranks,
+                      const Tensor& slack, Tensor& logits, WorkspaceArena& workspace, cudaStream_t stream, const CertifiedHeadRows* rows) {
+    const std::int32_t K = x.ne[0], T = x.ne[1];
+    require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && T >= 1 && T <= kCertifiedHeadMaxColumns &&
+                x.numel() == static_cast<std::int64_t>(K) * T && aligned(x.data, 16),
+            "x must be contiguous BF16 [K, T] with T in [1, 16]");
+    require(valid_rows >= 1 && valid_rows <= head_rows && head_rows < (1 << 24), "valid_rows must be in [1, V]");
+    require(logits.data != nullptr && logits.dtype == DType::FP32 && logits.is_contiguous() && logits.ne[0] == head_rows && logits.ne[1] == T &&
+                logits.numel() == static_cast<std::int64_t>(head_rows) * T,
+            "logits must be contiguous FP32 [V, T]");
+    require(ranks.data != nullptr && ranks.dtype == DType::I32 && ranks.numel() == T && slack.data != nullptr && slack.dtype == DType::FP32 && slack.numel() == T,
+            "ranks I32 [T] and slack FP32 [T]");
+    require(rows == nullptr || (rows->masks.data != nullptr && rows->masks.dtype == DType::I32 && rows->masks.is_contiguous() &&
+                                std::int64_t{32} * rows->masks.ne[0] >= valid_rows && rows->slots.data != nullptr && rows->slots.dtype == DType::I32 && rows->slots.numel() == T),
+            "the rows that exist must be I32 masks [at least valid_rows / 32, n] and slots [T]");
+    auto scope      = workspace.scope();
+    const Scratch s = allocate(workspace, K, T);
+    launch_bounds(x, screen, valid_rows, head_rows, s, static_cast<float*>(logits.data), test_shrink.load(), rows, stream);
+    const ShareParams share{.x       = static_cast<const bf16*>(x.data),
+                            .K       = K,
+                            .columns = T,
+                            .rows    = head_rows,
+                            .logits  = static_cast<float*>(logits.data),
+                            .firsts  = static_cast<float*>(s.firsts.data),
+                            .bars    = static_cast<const float*>(s.bars.data)};
+    const dim3 shares(kShares, static_cast<unsigned>((T + 7) / 8));
+    CUDA_CHECK(pdl::launch_consumer({shares, dim3(kTeamThreads), 0, stream}, first_kernel<Scorer>, share, scorer));
+    CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kBarThreads), 0, stream}, bar_kernel, share.firsts, static_cast<const std::int32_t*>(ranks.data),
+                                    static_cast<const float*>(slack.data), static_cast<float*>(s.bars.data)));
+    CUDA_CHECK(pdl::launch_consumer({dim3(Scorer::kSiftShares, shares.y), dim3(kTeamThreads), 0, stream}, sift_kernel<Scorer>, share, scorer));
+}
+
+template <int Columns>
+void launch_split(const SplitHead& head, const Tensor& x, std::int32_t first, std::int32_t count, Tensor& logits, cudaStream_t stream) {
+    const std::size_t shared = static_cast<std::size_t>(count) * static_cast<std::size_t>(head.hidden) * sizeof(bf16);
+    static const bool wide = cudaFuncSetAttribute(split_kernel<Columns>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSplitColumns * 3072 * static_cast<int>(sizeof(bf16))) == cudaSuccess;
+    if (!wide) { throw std::runtime_error("split_head: shared memory"); }
+    split_kernel<Columns><<<static_cast<unsigned>(head.rows / kTileRows), kSplitThreads, shared, stream>>>(
+        static_cast<const std::uint8_t*>(head.top), static_cast<const std::uint8_t*>(head.low), static_cast<const bf16*>(x.data), head.hidden, first, count, head.rows,
+        static_cast<float*>(logits.data));
+    CUDA_CHECK(cudaGetLastError());
+}
 
 } // namespace
 
 void testing::certified_head_bounds(const Tensor& x, const CertifiedHeadScreen& screen, std::int32_t rows, Tensor& bounds, WorkspaceArena& workspace, cudaStream_t stream) {
     auto scope = workspace.scope();
-    launch_bounds(x, screen, rows, rows, allocate(workspace, x.ne[0], x.ne[1]), static_cast<float*>(bounds.data), 1.0F, nullptr, stream);
+    launch_bounds(x, source_of(screen), rows, rows, allocate(workspace, x.ne[0], x.ne[1]), static_cast<float*>(bounds.data), 1.0F, nullptr, stream);
+}
+
+void testing::split_head_bounds(const Tensor& x, const SplitHead& head, Tensor& bounds, WorkspaceArena& workspace, cudaStream_t stream) {
+    auto scope = workspace.scope();
+    launch_bounds(x, source_of(head), head.rows, head.rows, allocate(workspace, x.ne[0], x.ne[1]), static_cast<float*>(bounds.data), 1.0F, nullptr, stream);
 }
 
 void testing::shrink_certified_bound(float factor) noexcept { test_shrink.store(factor); }
@@ -800,36 +1138,69 @@ std::size_t certified_head_workspace_bytes(std::int32_t hidden, std::int32_t max
 void certified_head_logits(const Tensor& x, const Weight& head, const CertifiedHeadScreen& screen, std::int32_t valid_rows, const Tensor& ranks,
                            const Tensor& slack, Tensor& logits, WorkspaceArena& workspace, cudaStream_t stream, const CertifiedHeadRows* rows) {
     require(certified_head_supported(head), "the head's format or width has no certified form");
-    const std::int32_t K = head.k, T = x.ne[1];
-    require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && x.ne[0] == K && T >= 1 && T <= kCertifiedHeadMaxColumns &&
-                x.numel() == static_cast<std::int64_t>(K) * T && aligned(x.data, 16),
-            "x must be contiguous BF16 [K, T] with T in [1, 16]");
-    require(screen && screen.hidden == K && screen.rows == screen_rows(head.n) && screen.norms != nullptr, "the screen must be the head's");
-    require(valid_rows >= 1 && valid_rows <= head.n && head.n < (1 << 24), "valid_rows must be in [1, V]");
-    require(logits.data != nullptr && logits.dtype == DType::FP32 && logits.is_contiguous() && logits.ne[0] == head.n && logits.ne[1] == T &&
-                logits.numel() == static_cast<std::int64_t>(head.n) * T,
+    require(x.ne[0] == head.k, "x must be [K, T]");
+    require(screen && screen.hidden == head.k && screen.rows == screen_rows(head.n) && screen.norms != nullptr, "the screen must be the head's");
+    launch_certified(x, source_of(screen), scorer_of(head), head.n, valid_rows, ranks, slack, logits, workspace, stream, rows);
+}
+
+bool split_head_supported(const Weight& head) noexcept {
+    return head.qdata != nullptr && head.scales != nullptr && head.qtype == QType::Q8_G32_FP16 && head.layout == QuantLayout::RowSplit && head.qhigh == nullptr &&
+           head.k == 3072 && head.n > 0 && head.n % kTileRows == 0 && head.padded_shape[1] % 32 == 0;
+}
+
+std::size_t split_head_bytes(std::int32_t rows, std::int32_t hidden) {
+    require(rows > 0 && rows % kTileRows == 0 && hidden > 0 && hidden % 256 == 0, "a split head has whole tiles of rows and a K of whole warps of chunks");
+    const std::size_t blocks = static_cast<std::size_t>(rows / kTileRows) * static_cast<std::size_t>(hidden / kGroup);
+    return (blocks * kSplitTopBytes + 255) / 256 * 256 + (blocks * kSplitLowBytes + 255) / 256 * 256 + static_cast<std::size_t>(rows) * sizeof(float);
+}
+
+SplitHead split_head(const void* storage, std::int32_t rows, std::int32_t hidden) {
+    const std::size_t blocks = static_cast<std::size_t>(rows / kTileRows) * static_cast<std::size_t>(hidden / kGroup);
+    const auto* const top    = static_cast<const std::byte*>(storage);
+    const auto* const low    = top + (blocks * kSplitTopBytes + 255) / 256 * 256;
+    return {.rows = rows, .hidden = hidden, .top = top, .low = low, .norms = reinterpret_cast<const float*>(low + (blocks * kSplitLowBytes + 255) / 256 * 256)};
+}
+
+void split_head_pack(const Weight& head, void* storage, cudaStream_t stream) {
+    require(split_head_supported(head) && storage != nullptr && aligned(storage, 256), "the head has no form by bits");
+    const SplitHead to = split_head(storage, head.n, head.k);
+    const Q8Rows from{static_cast<const std::int8_t*>(head.qdata), static_cast<const __half*>(head.scales), head.padded_shape[1]};
+    auto* const top = static_cast<std::uint8_t*>(storage);
+    split_pack_kernel<<<dim3(static_cast<unsigned>(head.k / kGroup), static_cast<unsigned>(head.n / kTileRows)), kFitThreads, 0, stream>>>(
+        from, head.k, top, const_cast<std::uint8_t*>(static_cast<const std::uint8_t*>(to.low)));
+    CUDA_CHECK(cudaGetLastError());
+    split_norm_kernel<<<head.n, 32, 0, stream>>>(from, head.n, head.k, top, const_cast<float*>(to.norms));
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+void split_head_logits(const Tensor& x, const SplitHead& head, Tensor& logits, cudaStream_t stream) {
+    const std::int32_t T = x.ne[1];
+    require(head && x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && x.ne[0] == head.hidden && T >= 1 &&
+                x.numel() == static_cast<std::int64_t>(head.hidden) * T && aligned(x.data, 16),
+            "x must be contiguous BF16 [K, T]");
+    require(logits.data != nullptr && logits.dtype == DType::FP32 && logits.is_contiguous() && logits.ne[0] == head.rows && logits.ne[1] == T &&
+                logits.numel() == static_cast<std::int64_t>(head.rows) * T,
             "logits must be contiguous FP32 [V, T]");
-    require(ranks.data != nullptr && ranks.dtype == DType::I32 && ranks.numel() == T && slack.data != nullptr && slack.dtype == DType::FP32 && slack.numel() == T,
-            "ranks I32 [T] and slack FP32 [T]");
-    require(rows == nullptr || (rows->masks.data != nullptr && rows->masks.dtype == DType::I32 && rows->masks.is_contiguous() &&
-                                std::int64_t{32} * rows->masks.ne[0] >= valid_rows && rows->slots.data != nullptr && rows->slots.dtype == DType::I32 && rows->slots.numel() == T),
-            "the rows that exist must be I32 masks [at least valid_rows / 32, n] and slots [T]");
-    auto scope      = workspace.scope();
-    const Scratch s = allocate(workspace, K, T);
-    launch_bounds(x, screen, valid_rows, head.n, s, static_cast<float*>(logits.data), test_shrink.load(), rows, stream);
-    const ShareParams share{.x       = static_cast<const bf16*>(x.data),
-                            .K       = K,
-                            .columns = T,
-                            .rows    = head.n,
-                            .logits  = static_cast<float*>(logits.data),
-                            .firsts  = static_cast<float*>(s.firsts.data),
-                            .bars    = static_cast<const float*>(s.bars.data)};
-    const PackedScorer scorer = scorer_of(head);
-    const dim3 shares(kShares, static_cast<unsigned>((T + 7) / 8));
-    CUDA_CHECK(pdl::launch_consumer({shares, dim3(kTeamThreads), 0, stream}, first_kernel, share, scorer));
-    CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kBarThreads), 0, stream}, bar_kernel, share.firsts, static_cast<const std::int32_t*>(ranks.data),
-                                    static_cast<const float*>(slack.data), static_cast<float*>(s.bars.data)));
-    CUDA_CHECK(pdl::launch_consumer({shares, dim3(kTeamThreads), 0, stream}, sift_kernel, share, scorer));
+    for (std::int32_t first = 0; first < T; first += kSplitColumns) {
+        const std::int32_t count = std::min(kSplitColumns, T - first);
+        if (count == 1) {
+            launch_split<1>(head, x, first, count, logits, stream);
+        } else if (count == 2) {
+            launch_split<2>(head, x, first, count, logits, stream);
+        } else if (count <= 4) {
+            launch_split<4>(head, x, first, count, logits, stream);
+        } else {
+            launch_split<8>(head, x, first, count, logits, stream);
+        }
+    }
+}
+
+void certified_head_logits(const Tensor& x, const SplitHead& head, std::int32_t valid_rows, const Tensor& ranks, const Tensor& slack, Tensor& logits,
+                           WorkspaceArena& workspace, cudaStream_t stream, const CertifiedHeadRows* rows) {
+    require(head && x.ne[0] == head.hidden, "x must be [K, T]");
+    launch_certified(x, source_of(head), SplitScorer{static_cast<const std::uint8_t*>(head.top), static_cast<const std::uint8_t*>(head.low)}, head.rows, valid_rows, ranks,
+                     slack, logits, workspace, stream, rows);
 }
 
 } // namespace infernix::ops
