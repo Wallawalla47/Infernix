@@ -770,8 +770,37 @@ int test_tools() {
                       "a run with a repeated id was accepted");
     failures += check(results_refused(Json::array({result("c1", "x"), result("other", "z")})),
                       "a result naming no call was accepted");
+    // IC-D424: an empty or shared call id skips no order check.
+    const auto two_calls = [&](const char* first, const char* second, Json results) {
+        Json body        = base_request();
+        body["messages"] = Json::array({Json{{"role", "user"}, {"content", "go"}},
+                                        Json{{"role", "assistant"},
+                                             {"content", nullptr},
+                                             {"tool_calls", Json::array({call(first, "a"), call(second, "b")})}}});
+        for (Json& item : results) { body["messages"].push_back(std::move(item)); }
+        return api_error([&] { (void)parse(body); });
+    };
+    failures += check(two_calls("", "c2", Json::array({result("c2", "y")})).code == "invalid_tool_history",
+                      "a second call's result alone was accepted beside an empty first id");
+    failures += check(two_calls("", "b", Json::array({result("b", "y")})).code == "invalid_tool_history" &&
+                          two_calls("c1", "c1", Json::array({result("c1", "x")})).code == "invalid_tool_history",
+                      "one result of two calls was accepted without an id that tells which");
+    // Calls that share an id, answered one for one, are matched by position, as sent.
+    for (const char* id : {"c1", ""}) {
+        Json body        = base_request();
+        body["messages"] = Json::array({Json{{"role", "user"}, {"content", "go"}},
+                                        Json{{"role", "assistant"},
+                                             {"content", nullptr},
+                                             {"tool_calls", Json::array({call(id, "a"), call(id, "b")})}},
+                                        result(id, "x"), result(id, "y")});
+        const auto turns = parse(body).generation.messages;
+        failures += check(turns.size() == 4 && turns[2].content.at(0).text == "x" && turns[3].content.at(0).text == "y",
+                          "results in the order of calls that share an id were refused or changed");
+    }
+    failures += check(two_calls("", "c2", Json::array({result("c2", "y"), result("", "x")})).status == 0,
+                      "two results in reverse order with one empty id were refused");
 
-    Json mixed_assistant        = base_request();
+    Json mixed_assistant       = base_request();
     mixed_assistant["messages"] = Json::array(
         {Json{{"role", "user"}, {"content", "inspect"}},
          Json{{"role", "assistant"},

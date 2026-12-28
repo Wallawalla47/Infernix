@@ -8,6 +8,8 @@ tokenizer.
 
 ## 1. Prepare a corpus
 
+`prepare_corpus.py` and `extend_corpus.py` need `tokenizers`, `prepare_corpus.py` also NumPy and `pyarrow`.
+
 ```powershell
 py -3.11 tools/freq_corpus/prepare_corpus.py --raw RAW_DIR --tokenizer tokenizer.json --out CORPUS_DIR --train-tokens 12000000
 ```

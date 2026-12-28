@@ -1,10 +1,14 @@
 #include "media/pdf/pdf.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -103,10 +107,47 @@ void test_filled_form_field() {
                           " dark pixels)");
 }
 
+// One slow page of another document does not hold a request past its deadline: it looks at its checkpoint while it waits for PDFium.
+void test_waiting_behind_a_slow_page() {
+    if (!pdf::available()) { return; }
+    std::string text = "BT /F 1 Tf ";
+    for (int line = 0; line < 240'000; ++line) { text += "1 0 0 1 " + std::to_string(line % 600) + " " + std::to_string(line % 790) + " Tm (word) Tj "; }
+    text += "ET";
+    const std::vector<std::uint8_t> slow = make_pdf({
+        "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>",
+        "<< /Length " + std::to_string(text.size()) + " >>\nstream\n" + text + "\nendstream", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"});
+    using Clock = std::chrono::steady_clock;
+    std::atomic<bool> reading{false}, read{false};
+    Clock::duration page{};
+    std::thread first([&] {
+        const auto begin = Clock::now();
+        (void)pdf::read_text(slow, 4, [&] { reading = true; });
+        page = Clock::now() - begin;
+        read = true;
+    });
+    while (!reading) { std::this_thread::yield(); }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5)); // it is in its page now
+    bool gave_up = false, before_the_page_ended = false;
+    try {
+        (void)pdf::read_text(slow, 4, [] { throw std::runtime_error("the deadline has passed"); });
+    } catch (const std::runtime_error&) {
+        gave_up               = true;
+        before_the_page_ended = !read;
+    }
+    first.join();
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(page).count();
+    std::cout << "the slow page took " << took << " ms\n";
+    expect(gave_up, "a request past its deadline read its document");
+    if (took > 200) { expect(before_the_page_ended, "a request past its deadline waited for another document's page"); }
+    expect(pdf::read_text(slow, 4).size() == 1, "the turn of the request that gave up is not passed on");
+}
+
 } // namespace
 
 int main() {
     try {
+        test_waiting_behind_a_slow_page();
         test_render_size_scale_cap();
         test_page_text_controls();
         test_filled_form_field();

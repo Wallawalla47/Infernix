@@ -10,8 +10,10 @@ as mean_kld_top where an arm has it. It also reads llama-perplexity's final summ
 set beside ours line by line (the statistics port's check) or stand for an engine that only prints one.
 
   table ARM... [--json OUT]           one row per arm
-  paired A B                          A - B per statistic, resampling both on the same chunks
-  printout-diff OURS THEIRS           llama-perplexity summaries (text files) side by side, value by value
+  paired A B                          A - B per statistic, resampling both on the same chunks; mean KLD and
+                                      KLD 99.9% only between arms whose KL has one definition (kld_definition)
+  printout-diff OURS THEIRS           llama-perplexity summaries (text files) side by side, value by value; an inf
+                                      or nan is INVALID, never the same
   head BASE N OUT                     a base file of BASE's first N chunks
 """
 
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -241,8 +244,15 @@ def same_reference(a: Arm, b: Arm) -> bool | None:
     return id_a == id_b
 
 
+def observed_kl(arm: Arm) -> bool:
+    """Whether the arm's kld is the observed tokens plus one bucket (infernix-certify decode --observed-only), not the
+    full KL. An arm that records no definition (an engine's own tool, an adapter) holds the full one."""
+    return arm.meta.get("kld_definition") == "observed_bucket"
+
+
 def paired(a: Arm, b: Arm, resamples: int = RESAMPLES, seed: int = SEED) -> dict[str, dict[str, float]]:
-    """A - B on the same positions: both resampled with the same chunk draws."""
+    """A - B on the same positions: both resampled with the same chunk draws. Between a full KL and an observed one
+    there is no mean_kld or p999_kld: mean_kld_top, the observed form of both, is what compares them."""
     if not same_positions(a, b):
         raise ValueError(f"{a.name} and {b.name} hold different positions")
     if not np.array_equal(a.nll_base, b.nll_base, equal_nan=True):
@@ -254,7 +264,8 @@ def paired(a: Arm, b: Arm, resamples: int = RESAMPLES, seed: int = SEED) -> dict
     weights, inverse = _weights(a.chunk, resamples, seed)
     da, db = resampled(a, weights, inverse), resampled(b, weights, inverse)
     pa, pb = point(a), point(b)
-    return {m: _interval(pa[m] - pb[m], da[m] - db[m]) for m in pa if m in pb}
+    withheld = ("mean_kld", "p999_kld") if observed_kl(a) != observed_kl(b) else ()
+    return {m: _interval(pa[m] - pb[m], da[m] - db[m]) for m in pa if m in pb and m not in withheld}
 
 
 def restrict(arm: Arm, to: Arm) -> Arm:
@@ -294,7 +305,8 @@ def same_outputs(a: Arm, b: Arm, prefix: bool = False) -> bool | None:
 
 # ------------------------------------------------------------------------- llama-perplexity's printout
 
-_NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+# inf and nan as C's printf writes them ("-nan(ind)" is MSVC's): a number that is skipped looks absent.
+_NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\b(?:inf|nan)\b(?:\(ind\))?)")
 
 
 def parse_printout(text: str) -> dict[str, tuple[float, float | None]]:
@@ -315,18 +327,28 @@ def parse_printout(text: str) -> dict[str, tuple[float, float | None]]:
         values, errors = _NUMBER.findall(value_text), _NUMBER.findall(error_text)
         if not values:
             continue
-        out[" ".join(label.split())] = (float(values[0]), float(errors[0]) if errors else None)
+        out[" ".join(label.split())] = (float(values[0].removesuffix("(ind)")),
+                                        float(errors[0].removesuffix("(ind)")) if errors else None)
     return out
+
+
+def _finite(entry: tuple[float, float | None] | None) -> bool:
+    """A printed line's numbers are all finite (one that is absent is not a number at all)."""
+    return entry is None or all(v is None or math.isfinite(v) for v in entry)
 
 
 def printout_point(text: str) -> dict[str, dict[str, float]]:
     """An engine that only prints llama-perplexity's summary: its statistics with llama.cpp's own ± (one
-    standard error, shown as value +- 1.96 se), the 99.9 % without an interval."""
+    standard error, shown as value +- 1.96 se), the 99.9 % without an interval. A statistic printed with an inf or nan
+    is NaN, with "invalid" holding what was printed."""
     parsed = parse_printout(text)
     if "Mean KLD" not in parsed:
         raise ValueError("no KL-divergence summary in the printout")
 
     def row(value: float, se: float | None) -> dict[str, float]:
+        if not _finite((value, se)):
+            printed = f"{value:g}" + ("" if se is None else f" ± {se:g}")
+            return {"value": float("nan"), "low": float("nan"), "high": float("nan"), "invalid": printed}
         if se is None:
             return {"value": value, "low": float("nan"), "high": float("nan")}
         return {"value": value, "low": value - 1.96 * se, "high": value + 1.96 * se}
@@ -346,7 +368,8 @@ def printout_diff(ours: str, theirs: str) -> list[tuple[str, tuple | None, tuple
             raise ValueError(f"no KL-divergence summary in the {side} printout: nothing to compare")
     rows = []
     for label in list(dict.fromkeys(list(b) + list(a))):
-        rows.append((label, a.get(label), b.get(label), a.get(label) == b.get(label)))
+        # inf equals inf: two results that are both broken are not two that agree
+        rows.append((label, a.get(label), b.get(label), a.get(label) == b.get(label) and _finite(a.get(label))))
     return rows
 
 
@@ -445,6 +468,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{a.name} - {b.name}")
         if same_reference(a, b) is None:
             print("  reference: unverified (an arm records no reference identity; it predates RX-1405)")
+        if observed_kl(a) != observed_kl(b):
+            print("  mean_kld, p999_kld: withheld (one arm's KL is over the observed tokens plus one bucket, the "
+                  "other's is not); mean_kld_top compares them where both have it")
+        elif observed_kl(a):
+            print("  mean_kld, p999_kld: the KL over the observed tokens plus one bucket, in both arms")
+        if "kld_definition" not in a.meta or "kld_definition" not in b.meta:
+            print("  KL definition: unverified: an arm records no kld_definition (taken as the full KL)")
         for m, row in paired(a, b).items():
             print(f"  {m:13s} {_format(row)}")
         return 0
@@ -454,7 +484,8 @@ def main(argv: list[str] | None = None) -> int:
         print(error, file=sys.stderr)
         return 2
     for label, ours, theirs, same in rows:
-        print(f"{'same' if same else 'DIFF'}  {label:32s} ours {ours}  llama.cpp {theirs}")
+        verdict = "same" if same else "DIFF" if _finite(ours) and _finite(theirs) else "INVALID"
+        print(f"{verdict}  {label:32s} ours {ours}  llama.cpp {theirs}")
     return 0 if all(same for *_, same in rows) else 1
 
 

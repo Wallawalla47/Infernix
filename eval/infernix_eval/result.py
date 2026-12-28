@@ -38,9 +38,26 @@ class DatasetResult:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DatasetResult":
+        """ValueError or TypeError for a record whose values are not of the fields' types."""
         value = dict(data)
-        value["counts"] = ResultCounts(**value["counts"])
-        return cls(**value)
+        counts = value["counts"] = ResultCounts(**value["counts"])
+        result = cls(**value)
+        whole = [counts.completed, counts.scored, counts.failed, counts.skipped]
+        if counts.planned is not None:
+            whole.append(counts.planned)
+        if any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in whole):
+            raise ValueError("the counts are not whole non-negative numbers")
+        if not isinstance(result.metrics, dict):
+            raise ValueError("metrics is not an object")
+        if result.primary_metric is not None and not isinstance(result.primary_metric, str):
+            raise ValueError("primary_metric is not a string")
+        if result.identity is not None and (not isinstance(result.identity, str) or not result.identity):
+            raise ValueError("identity is not a non-empty string")
+        if isinstance(result.duration_seconds, bool) or not isinstance(result.duration_seconds, (int, float)):
+            raise ValueError("duration_seconds is not a number")
+        if not isinstance(result.artifacts, list):
+            raise ValueError("artifacts is not a list")
+        return result
 
 
 def write_summary(
@@ -117,7 +134,7 @@ def run_provenance(results: list[DatasetResult]) -> dict[str, Any]:
     identities = sorted({result.identity for result in completed if result.identity})
     if len(identities) > 1:
         status = "mixed"
-    elif not completed or any(result.identity is None for result in completed):
+    elif not completed or not all(result.identity for result in completed):
         status = "unverified"
     else:
         status = "verified"

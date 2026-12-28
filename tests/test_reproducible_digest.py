@@ -342,3 +342,75 @@ def test_repeatable_option_tokens_keep_a_path_with_spaces_whole(tmp_path, monkey
                                      "--b=--max-concurrency", "--b=2"])
     assert rd.main() == 0
     assert seen == {"a": ["--draft-model", companion], "b": ["--max-concurrency", "2"]}
+
+
+def test_no_run_starts_when_one_of_them_would_replace_an_input(tmp_path, monkeypatch, capsys):
+    """IC-D429: a request file named like a process's log was removed before that process was started."""
+    out = tmp_path / "out"
+    body = json.dumps([{"label": "greedy", "body": {"messages": []}}, {"label": "warm", "body": {"messages": []}}])
+    other = json.dumps([{"label": "other", "body": {"messages": []}}])
+    plain = tmp_path / "requests.json"
+    plain.write_text(body, encoding="utf-8")
+    started = []
+    monkeypatch.setattr(rd, "run_process", lambda *a, **k: started.append(a))
+
+    def refused(*argv, path, content):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        monkeypatch.setattr("sys.argv", ["reproducible_digest.py", "--serve", "s", "--out", str(out), *argv])
+        assert rd.main() == 2 and not started
+        assert "same file" in capsys.readouterr().err
+        assert path.read_text(encoding="utf-8") == content
+        path.unlink()
+
+    one = ["--model", "m.infernix"]
+    for name in ("a.jsonl", "b.serve.log"):
+        refused(*one, "--requests", str(out / name), path=out / name, content=body)
+    refused(*one, "--requests", str(plain), "--b-warmup", str(out / "a.jsonl"), path=out / "a.jsonl", content=other)
+    # A later run's log, and a further argument's file: the first run must not start either.
+    models = tmp_path / "models.json"
+    models.write_text(json.dumps([{"label": "27b", "model": "a.infernix"}, {"label": "fn", "model": "b.infernix"}]),
+                      encoding="utf-8")
+    nested = out / "fn" / "lossless" / "b.jsonl"
+    several = ["--models", str(models), "--route", "both", "--requests", str(plain)]
+    refused(*several, f"--a=--ngram-volume={nested}", path=nested, content="volume")
+    refused(*several, "--expert-state", str(out / "fn" / "lossless" / "a.expert-state"),
+            path=out / "fn" / "lossless" / "a.expert-state", content="state")
+    # --record naming a log of the run it records: not written yet, so only the two plans can show it.
+    monkeypatch.setattr("sys.argv", ["reproducible_digest.py", "--serve", "s", "--out", str(out), *one,
+                                     "--requests", str(plain), "--record", str(out / "a.jsonl")])
+    assert rd.main() == 2 and not started
+
+
+def test_each_run_is_counted_once(tmp_path, monkeypatch, capsys):
+    """IC-D436: a run that differed and failed two conditions was subtracted three times ("-4 of 2")."""
+    requests = tmp_path / "requests.json"
+    requests.write_text(json.dumps([{"label": label, "body": {}} for label in ("x", "y")]), encoding="utf-8")
+    warmup = tmp_path / "warmup.json"
+    warmup.write_text(json.dumps([{"label": "warm", "body": {}}]), encoding="utf-8")
+    state = {"differs": True}
+
+    def fake(tag, args, out, model, route, serve, extra, port, warm, reqs, at_once, cold):
+        ids = [2] if tag == "b" and state["differs"] else [1]
+        write_log(out / f"{tag}.jsonl", [done(label, ids) for label in ("x", "y")])
+        return out / f"{tag}.jsonl"
+
+    monkeypatch.setattr(rd, "run_process", fake)
+    base = ["reproducible_digest.py", "--serve", "s", "--model", "m.infernix", "--requests", str(requests),
+            "--route", "both", "--out", str(tmp_path / "out")]
+
+    def run(*extra):
+        monkeypatch.setattr("sys.argv", [*base, *extra])
+        return rd.main(), capsys.readouterr().out
+
+    status, report = run("--b-warmup", str(warmup), "--b-require-warm-prefix", "--b-concurrent")
+    assert status == 1  # the difference outranks the failed conditions
+    assert ("0 of 2 runs the same; different: reproducible, lossless; failed: reproducible, lossless" in report)
+    state["differs"] = False
+    status, report = run("--b-warmup", str(warmup), "--b-require-warm-prefix")
+    assert status == 2 and "0 of 2 runs the same; different: -; failed: reproducible, lossless" in report
+    status, report = run()
+    assert status == 0 and "2 of 2 runs the same; different: -; failed: -" in report
+    monkeypatch.setattr(rd, "baseline_key", lambda entry, route, extra: {})
+    status, report = run("--record", str(tmp_path / "base.json"))
+    assert status == 0 and "2 of 2 runs gave their digests" in report and "runs the same" not in report

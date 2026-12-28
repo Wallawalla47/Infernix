@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import base64
 import copy
+from dataclasses import replace
 import json
 from math import prod
+import os
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +19,7 @@ import torch
 from safetensors.torch import save_file
 
 from tools.artifact.codecs.mxfp4_expert import decode_mxfp4_expert_bank_words
+from tools.artifact.layouts import row_split_geometry
 from tools.artifact.reader import Artifact
 from tools.convert.__main__ import main
 from tools.artifact.codecs.mxfp4_expert import decode_mxfp4
@@ -882,6 +885,130 @@ def test_the_verifier_refuses_a_changed_mtp_router(tmp_path):
     _rewrite(tmp_path / "source", lambda t: _bump(t, "mtp_layers.0.gate.weight"))
     with pytest.raises(AssertionError, match="differ"):
         verify(tmp_path / "source", out)
+
+
+def _verify_with_uses(monkeypatch, source, out, change):
+    """The verifier's result on the artifact `out` read with its Uses changed by `change`."""
+    from tools.convert import verify_mistral5 as verifier
+
+    class Changed(Artifact):
+        def __init__(self, path):
+            super().__init__(path)
+            uses = [dict(use) for use in self.directory.uses]
+            change(uses)
+            self.directory = replace(self.directory, uses=tuple(uses))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(verifier, "Artifact", Changed)
+        return verifier.verify(source, out)
+
+
+def _use(uses, parameter, source_input=None):
+    return next(u for u in uses if u["parameter"] == parameter and source_input in (None, u["input"]))
+
+
+@pytest.mark.parametrize("experts", ["q2_g64_fp16", "mxfp4_e2m1_g32_e8m0"])
+def test_the_verifier_refuses_missing_and_unknown_uses_and_policies(tmp_path, monkeypatch, experts):
+    _checkpoint(tmp_path / "source")
+    out = tmp_path / "tiny.infernix"
+    _main(tmp_path, out, "--mtp-forms", f"experts={experts}", components="text,mtp")
+    packed = experts.startswith("mxfp4")
+    expert = "mtp/moe/experts" if packed else "mtp/moe/experts/0/up"
+
+    def omit(parameter, source_input=None):
+        return lambda uses: uses.remove(_use(uses, parameter, source_input))
+
+    cases = [(omit(*pair), "Uses differ") for pair in (
+        ("mtp/stem",), ("text/output_head", "text/final_hidden"), ("text/output_head", "mtp/final_hidden"),
+        ("text/blocks/0/gdp/query",), (expert,))]
+    cases += [
+        (lambda uses: _use(uses, "text/output_head", "text/final_hidden").update(input="text/other"), "Uses differ"),
+        (lambda uses: uses.append({**_use(uses, "mtp/stem"), "input": "mtp/other"}), "Uses differ"),
+        (lambda uses: _use(uses, "mtp/stem").pop("activation_policy"), "A16Only"),
+        (lambda uses: _use(uses, "text/blocks/0/gdp/query").pop("activation_policy"), "missing activation policy"),
+    ]
+    assert _verify_with_uses(monkeypatch, tmp_path / "source", out, lambda uses: None)["mtp_a16"] > 0
+    for change, message in cases:
+        with pytest.raises(AssertionError, match=message):
+            _verify_with_uses(monkeypatch, tmp_path / "source", out, change)
+
+
+def test_the_verifier_refuses_non_finite_drafting_values(tmp_path):
+    from tools.convert.verify_mistral5 import verify
+
+    _, out = _convert(tmp_path, components="text,mtp")
+    with Artifact(out) as artifact:
+        obj = _object(artifact, "mtp/stem")
+        geometry = row_split_geometry(obj.format, obj.shape)
+        begin = artifact.payload_offset + obj.offset + geometry.scale_offset
+    original = out.read_bytes()
+    # FP16 NaN and infinity: in one group's scale, and in every group's.
+    for word, count in [(b"\x00\x7e", 1), (b"\x00\x7c", 1), (b"\x00\x7e", geometry.scale_bytes // 2),
+                        (b"\x00\x7c", geometry.scale_bytes // 2)]:
+        changed = bytearray(original)
+        changed[begin:begin + 2 * count] = word * count
+        out.write_bytes(changed)
+        with pytest.raises(AssertionError, match="mtp/stem.*not finite"):
+            verify(tmp_path / "source", out)
+    out.write_bytes(original)
+    verify(tmp_path / "source", out)
+
+    def poison(tensors):
+        tensors["mtp_linear.weight"] = tensors["mtp_linear.weight"].clone()
+        tensors["mtp_linear.weight"][0, 0] = float("inf")
+
+    _rewrite(tmp_path / "source", poison)
+    with pytest.raises(AssertionError, match="mtp/stem.*mtp_linear.weight holds non-finite"):
+        verify(tmp_path / "source", out)
+
+
+# 2^-30 is above and 2^-50 below the cutoff the verifier once had; both decode to zero, within the rescue scale.
+@pytest.mark.parametrize("factor", [0.0, 2.0 ** -50, 2.0 ** -30])
+def test_the_verifier_bounds_a_zero_or_tiny_drafting_matrix(tmp_path, factor):
+    from tools.convert.verify_mistral5 import verify
+
+    def shrink(tensors):
+        tensors["mtp_linear.weight"] = tensors["mtp_linear.weight"] * factor
+
+    right = tmp_path / "right"
+    right.mkdir()
+    _, out = _convert(right, components="text,mtp", scale=shrink)
+    assert verify(right / "source", out)["mtp_draft_error"]["near_dead"] == 1
+    # An artifact of the unshrunk matrix is not this checkpoint's.
+    wrong = tmp_path / "wrong"
+    wrong.mkdir()
+    _, other = _convert(wrong, components="text,mtp")
+    with pytest.raises(AssertionError, match="mtp/stem: decoded values differ"):
+        verify(right / "source", other)
+
+
+def test_the_verifiers_report_may_not_replace_what_it_read(tmp_path, monkeypatch):
+    from tools.convert.verify_mistral5 import main as verify_main
+
+    _, out = _convert(tmp_path)
+    source = tmp_path / "source"
+    linked = tmp_path / "linked.json"
+    os.link(out, linked)
+    arguments = ["--model", str(source), "--artifact", str(out), "--report"]
+    for target in (out, linked, source / "params.json", source / "consolidated-00001-of-00001.safetensors"):
+        before = target.read_bytes()
+        with pytest.raises(SystemExit, match="would overwrite an input"):
+            verify_main([*arguments, str(target)])
+        assert target.read_bytes() == before
+
+    report = tmp_path / "report.json"
+    report.write_text("old", encoding="utf-8")
+
+    def refuse(*_):
+        raise OSError("injected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", refuse)
+        with pytest.raises(OSError, match="injected"):
+            verify_main([*arguments, str(report)])
+    assert report.read_text(encoding="utf-8") == "old" and not list(tmp_path.glob(".report.json.*"))
+    verify_main([*arguments, str(report)])
+    assert json.loads(report.read_text(encoding="utf-8"))["direct"] > 0
 
 
 def _rewrite(source, change):

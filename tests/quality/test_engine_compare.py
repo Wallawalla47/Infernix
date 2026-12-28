@@ -311,7 +311,7 @@ def test_infernix_on_another_artifact_is_an_engine(tmp_path):
     argv = engine.argv
     assert argv[:3] == ["certify.exe", "decode", "dense8.infernix"]
     assert argv[argv.index("--llama-base") + 1] == str(tmp_path / "reference.kld")
-    assert argv[argv.index("--out") + 1] == str(tmp_path / "E-Infernix-Dense8-decode")
+    assert argv[argv.index("--out") + 1] == str(tmp_path / "E-Infernix-Dense8-decode.arm")  # IC-D432
     assert argv[argv.index("--threads") + 1] == "8" and "--kv-dtype" in argv
     assert argv[argv.index("--logits-dtype") + 1] == "bf16"
     # The prompt protocol runs certify's prefill arm.
@@ -765,3 +765,131 @@ def test_a_selection_naming_no_step_is_refused_not_reported_as_success(tmp_path,
     assert engine_compare.run(config, only={"no-such-step"}) == 2
     assert engine_compare.run(config, dry_run=True, only={known, "typo"}) == 2
     assert "typo" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("graphs", [True, False])
+@pytest.mark.parametrize("matching", [True, False])
+@pytest.mark.parametrize("chunks", [40, 41])
+def test_a_shorter_check_run_has_no_table_of_its_own(tmp_path, chunks, matching, graphs):
+    # IC-D431: beyond 40 chunks the concurrency and graph checks hold a subset of the positions, and their roles have no
+    # row name. A strided engine beside them keeps its own section.
+    config = _config(tmp_path, arms="split", spec=[], paths=[], decode_cuda_graph=graphs,
+                     engines=[{"name": "s4", "kind": "rows-command", "argv": ["b"], "protocol": "P"}])
+    rng = np.random.default_rng(11)
+    kld = rng.exponential(1e-3, chunks * 100)
+    _meta(tmp_path, "reference.kld", chunks=chunks)
+    steps = engine_compare.plan(config)[0]
+    for step in steps:
+        if step.role in ("reference", "engine"):
+            continue
+        short = step.role in ("invariance", "graphs")
+        n = 4000 if short else kld.size
+        digests = "values"
+        if not matching and (step.role == "invariance" or step.id.endswith("-graphs")):
+            digests = ["other"] * 40
+        _arm(tmp_path, step.id, kld[:n], np.ones(n, dtype=bool), chunks=40 if short else chunks, digests=digests)
+    keep = np.arange(kld.size) % 4 == 0
+    chunk = np.repeat(np.arange(chunks), 100)
+    llama_kld.write_positions(tmp_path / "E-s4.rows", chunk[keep], np.arange(kld.size)[keep], kld[keep],
+                              np.zeros(keep.sum()), np.ones(keep.sum(), dtype=bool), np.full(keep.sum(), 2.0),
+                              np.full(keep.sum(), 2.0))
+    _meta(tmp_path, "E-s4.rows", arm="llama_rows")
+    _meta(tmp_path, "E-s4", arm="engine", engine="s4", positions=str(tmp_path / "E-s4.rows"))
+    _sealed(config)
+    result = engine_compare.report(config, resamples=50)
+    assert list(result["subsets"]) == ["E-s4"] and "## On the positions of s4" in result["markdown"]
+    assert [c["passed"] for c in result["checks"]] == [matching] * (1 if graphs else 2)
+    check = engine_compare.main(["report", str(tmp_path / "config.json"), "--resamples", "50", "--check"])
+    assert check == (0 if matching else 1)
+
+
+def _scorer(rows=2, logits="fp32", reference="1;1"):
+    """A stand-in for infernix-certify's prefill/decode: its rows and metadata at --out."""
+    def run(argv, **kwargs):
+        if argv[1:] == ["--version"]:
+            return type("R", (), {"returncode": 0, "stdout": "v1\n"})()
+        out = argv[argv.index("--out") + 1]
+        llama_kld.write_positions(out, np.zeros(rows), np.arange(rows), np.full(rows, 1e-3), np.zeros(rows),
+                                  np.ones(rows), np.full(rows, 2.0), np.full(rows, 2.0))
+        meta = {"arm": "llama_decode", "rows": rows, "logits_dtype": logits, "round_logits": "none",
+                "kld_definition": "full", "llama_base_identity": reference}
+        Path(out + ".json").write_text(json.dumps(meta), encoding="utf-8")
+        return type("R", (), {"returncode": 0})()
+    return run
+
+
+@pytest.mark.parametrize("logits", ["bf16", "fp32"])
+def test_an_infernix_engine_keeps_its_scorers_record(tmp_path, monkeypatch, logits):
+    # IC-D432: the wrapper's E-q.json replaced the scorer's, so a cut CSV passed and a BF16 run was labelled FP32.
+    config = _config(tmp_path, decode=False, spec=[], paths=[], logits="fp32",
+                     engines=[{"name": "q", "kind": "infernix", "protocol": "D", "artifact": "q.infernix",
+                               "args": ["--logits-dtype", logits]}])
+    step = engine_compare.plan(config)[0][-1]
+    monkeypatch.setattr(engine_compare.subprocess, "run", _scorer(logits=logits))
+    with open(tmp_path / "log", "wb") as log:
+        assert engine_compare._run_engine(config, step, log) == 0
+    wrapper = json.loads((tmp_path / "E-q.json").read_text(encoding="utf-8"))
+    assert wrapper["logits"] == logits
+    assert json.loads((tmp_path / "E-q.arm.json").read_text(encoding="utf-8"))["kld_definition"] == "full"
+    assert engine_compare._payload(config, step)
+    assert engine_compare._arm_stats(config, step.id, 10)[0].kld.size == 2
+    path = tmp_path / "E-q.arm.positions.csv"
+    path.write_text("".join(path.read_text(encoding="utf-8").splitlines(keepends=True)[:-1]), encoding="utf-8")
+    assert not engine_compare._payload(config, step)
+    with pytest.raises(ValueError, match="declares 2"):
+        engine_compare._arm_stats(config, step.id, 10)
+    # An earlier attempt's record is not this one's.
+    monkeypatch.setattr(engine_compare.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
+    with open(tmp_path / "log", "wb") as log:
+        assert engine_compare._run_engine(config, step, log) != 0
+    assert not (tmp_path / "E-q.arm.json").exists() and not (tmp_path / "E-q.json").exists()
+
+
+def test_an_engine_with_an_observed_kl_is_refused(tmp_path):
+    # IC-D433: in the plan where its arguments ask for it, in the report where its rows say so.
+    engine = {"name": "q", "kind": "infernix", "artifact": "q.infernix", "args": ["--observed-only"]}
+    with pytest.raises(ValueError, match="engine q: a KL over the observed tokens"):
+        engine_compare.plan(_config(tmp_path, engines=[engine]))
+    config = _config(tmp_path, engines=[{"name": "q", "kind": "positions", "prefix": str(tmp_path / "q")}])
+    rows = 2
+    llama_kld.write_positions(str(tmp_path / "q"), np.zeros(rows), np.arange(rows), np.full(rows, 1e-3), np.zeros(rows),
+                              np.ones(rows), np.full(rows, 2.0), np.full(rows, 2.0))
+    _meta(tmp_path, "q", rows=rows, kld_definition="observed_bucket")
+    _meta(tmp_path, "E-q", arm="engine", positions=str(tmp_path / "q"))
+    with pytest.raises(ValueError, match="E-q: a KL over the observed tokens"):
+        engine_compare._arm_stats(config, "E-q", 50)
+
+
+def test_an_engine_scored_against_another_reference_is_not_set_beside_the_floor(tmp_path, monkeypatch):
+    # IC-D432: the scorer's record names the reference file it read.
+    config = _config(tmp_path, decode=False, spec=[], paths=[], twin_seeds=[1],
+                     engines=[{"name": "q", "kind": "infernix", "artifact": "q.infernix"}])
+    _meta(tmp_path, "reference.kld", chunks=1)
+    for arm_id in ("P-twin-s1", "P-default-int8"):
+        _arm(tmp_path, arm_id, np.full(2, 1e-3), np.ones(2, dtype=bool), chunks=1, llama_base_identity="1;1")
+    step = engine_compare.plan(config)[0][-1]
+    monkeypatch.setattr(engine_compare.subprocess, "run", _scorer(reference="2;2"))
+    with open(tmp_path / "log", "wb") as log:
+        assert engine_compare._run_engine(config, step, log) == 0
+    with pytest.raises(ValueError, match="another reference"):
+        engine_compare.report(_sealed(config), resamples=10)
+
+
+@pytest.mark.parametrize("engines", [
+    [("Demo", "positions"), ("demo", "positions")],          # one file on Windows
+    [("Engine A", "positions"), ("engine/a", "positions")],  # one after formatting, but for the case
+    [("a", "rows-command"), ("a.rows", "positions")],        # a's scorer writes the other's record
+    [("q", "infernix"), ("Q.ARM", "positions")],
+])
+def test_two_engines_that_would_write_one_file_are_refused(tmp_path, engines):
+    # IC-D435
+    entries = [{"name": name, "kind": kind, "argv": ["x"], "prefix": "p", "artifact": "q.infernix"}
+               for name, kind in engines]
+    with pytest.raises(ValueError, match="(?i)" + "E-" + engines[0][0].replace(" ", "-")) as refused:
+        engine_compare.plan(_config(tmp_path, engines=entries))
+    assert all(name in str(refused.value) for name, _ in engines)
+
+
+def test_engine_names_that_share_a_beginning_are_distinct(tmp_path):
+    entries = [{"name": name, "kind": "rows-command", "argv": ["x"]} for name in ("Demo", "Demo2", "Demo.b")]
+    assert _ids(engine_compare.plan(_config(tmp_path, engines=entries))[0])[-3:] == ["E-Demo", "E-Demo2", "E-Demo.b"]

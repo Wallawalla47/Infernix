@@ -173,6 +173,18 @@ int test_envelope_and_field_policy() {
     body["output_config"] = Json{{"format", Json{{"type", "json_schema"}}}};
     failures += check(api_param([&] { (void)parse(body); }) == "output_config.format.schema",
                       "malformed schema was accepted");
+    // The structured outputs beta had the format at the top level.
+    const Json format     = Json{{"type", "json_schema"}, {"schema", Json{{"type", "object"}, {"additionalProperties", false}}}};
+    body                  = base_request();
+    body["output_config"] = Json{{"format", format}};
+    const auto expected   = parse(body).generation;
+    body                  = base_request();
+    body["output_format"] = format;
+    const auto beta       = parse(body).generation;
+    failures += check(expected.constraint.has_value() && beta.constraint.has_value() && beta.constraint->source == expected.constraint->source,
+                      "the beta's output_format was ignored");
+    body["output_config"] = Json{{"format", format}};
+    failures += check(api_param([&] { (void)parse(body); }) == "output_format", "two output formats were accepted");
     body              = base_request();
     body["container"] = "container_1";
     failures += check(api_code([&] { (void)parse(body); }) == "container_not_supported",
@@ -1359,6 +1371,20 @@ int test_streamed_tool_calls() {
     };
     append(stream.content_delta("Checking."));
     append(stream.tool_call_delta({.index = 0, .name = "Edit", .arguments = R"({"zeta":)"}));
+    {
+        // Text of the round in which the call ends (a call after it that turned out to be text) waits for the call's block.
+        AnthropicMessagesStream late(identity, 10);
+        (void)late.start();
+        (void)late.tool_call_delta({.index = 0, .name = "Edit", .arguments = "{"});
+        const bool waits  = late.content_delta("<not a call>").empty();
+        const auto closes = late.tool_call_delta({.index = 0, .arguments = "}", .complete = true});
+        std::vector<std::string> kinds;
+        for (const std::string& wire : closes) { kinds.push_back(parse_event(wire).at("type")); }
+        if (check(waits && kinds == std::vector<std::string>{"content_block_delta", "content_block_stop", "content_block_start", "content_block_delta"},
+                  "text of the round in which a call ends opens its block inside the call's") != 0) {
+            return 1;
+        }
+    }
     append(stream.tool_call_delta({.index = 0, .arguments = R"("last"})", .complete = true}));
     append(stream.tool_call_delta({.index = 1, .name = "tool_search_tool_regex", .arguments = R"({"pattern":"x"})",
                                    .complete = true}));

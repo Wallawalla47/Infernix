@@ -316,7 +316,7 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
     const int ratio = Mqa ? 1 : block_size;
     const int group = heads / kv_heads;
     const int p     = positions[t];
-    const int count = counts[t];
+    const int count = counts != nullptr ? counts[t] : -1;
     const int total = count < 0 ? p + 1 : count * ratio + (p + 1) % ratio;
     const std::int32_t* table = tables + static_cast<std::int64_t>(table_rows[t / width]) * table_stride;
     const std::int32_t* list  = selected + static_cast<std::size_t>(t) * top_blocks;

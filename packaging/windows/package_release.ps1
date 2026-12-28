@@ -4,12 +4,19 @@
 # corresponding source of the FFmpeg DLLs (LGPL) as a second zip. A DLL the notices do not cover
 # stops the packaging.
 #
-#   powershell -ExecutionPolicy Bypass -File packaging\windows\package_release.ps1 [-Executables infernix-serve.exe,infernix.exe]
+#   powershell -ExecutionPolicy Bypass -File packaging\windows\package_release.ps1
+#   powershell -ExecutionPolicy Bypass -File packaging\windows\package_release.ps1 -Executables "infernix-serve.exe,infernix.exe"
+#
+# The first packages the server and the launcher. -Executables takes one quoted, comma-separated string
+# (`-File` passes no arrays); from a PowerShell prompt an array works too.
 #
 # Output in -OutDir (default dist): infernix-<version>-windows-x64.zip and ffmpeg-<version>[-r<port revision>]-source.zip,
 # published together only after the build id, the PDFium and vcpkg DLLs, the imports of every shipped
 # binary and the FFmpeg port and source archive have been checked. If either archive cannot be put in
 # place, the earlier release is restored.
+# No positional parameters: an unquoted list typed at a PowerShell prompt reaches `-File` as separate arguments,
+# and its second name must not become -BuildDir.
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$BuildDir    = '',
     [string]$OutDir      = '',
@@ -118,6 +125,8 @@ $compiled = [ordered]@{
     'apps\launcher\assets\THIRD_PARTY_LICENSES.txt'               = 'launcher-web-ui-LICENSES.txt'
 }
 
+# `powershell -File` hands an array parameter one string, so names are also split at commas.
+$Executables = @($Executables | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() })
 # A release ships runnable programs: an empty list (or a blank name) would publish the DLLs alone (RX-887).
 if (@($Executables).Count -eq 0 -or @($Executables | Where-Object { -not $_ -or $_ -notlike '*.exe' }).Count -gt 0) {
     throw "-Executables must name one or more .exe files (given: '$($Executables -join "', '")')"

@@ -440,7 +440,7 @@ bool continuation_belongs(const std::filesystem::path& path, std::size_t index, 
 } // namespace
 
 void place_expert_banks(ScannedModel& model, std::optional<std::uint64_t> vram_total) {
-    constexpr std::uint64_t kResidentMarginBytes = 7ULL << 30;
+    constexpr std::uint64_t kResidentMarginBytes = 1ULL << 30; // qwen4_instance.cpp kResidentExpertMarginBytes
     if (model.family != "qwen4-35b-a3b" || model.offloaded_experts || !vram_total) { return; }
     if (model.bytes + kResidentMarginBytes > *vram_total) { model.offloaded_experts = true; }
 }
@@ -479,6 +479,19 @@ const ScannedModel* LibraryScan::model(std::string_view key) const {
         if (m.key == key) { return &m; }
     }
     return nullptr;
+}
+
+void keep_running_model(LibraryScan& scan, const LibraryScan& before, std::string_view running) {
+    if (running.empty() || scan.model(running) != nullptr) { return; }
+    const ScannedModel* const known = before.model(running);
+    if (known == nullptr) { return; }
+    for (const ScannedDir& dir : scan.dirs) {
+        const std::filesystem::path within = known->path.lexically_relative(dir.path);
+        if (!dir.exists && !within.empty() && *within.begin() != "..") {
+            scan.models.push_back(*known);
+            return;
+        }
+    }
 }
 
 const ScannedDrafter* LibraryScan::drafter(std::string_view key) const {

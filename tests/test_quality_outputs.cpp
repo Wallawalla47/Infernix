@@ -14,6 +14,8 @@
 //    file (an unfinished one leaves an earlier reference as it was); stored target log-probabilities are checked
 //    against their top tokens; a token dump is written through a staged file; one physical document is one corpus
 //    stream; the report's files and the corpus documents are outputs' collisions.
+// 5. IC-D425/426/430: an adapter's two files are inputs; a comparison is read to its end before the new reference is
+//    published; an unlisted target's probability counts towards the row's mass.
 
 #include "infernix/types/basic.h"
 #include "corpus.h"
@@ -435,6 +437,88 @@ void writer_publication() {
     require(!fs::exists(dir.path / "bad.ref") && !fs::exists(dir.path / "bad.ref.tmp"), "refused rows publish nothing");
 }
 
+// IC-D426: a comparison holding other windows than the run is found before the new reference takes its name.
+void comparison_before_publication() {
+    TempDir dir;
+    const fs::path earlier = dir.path / "earlier.ref";
+    write_reference(earlier);
+    const std::vector<char> original = bytes_of(earlier);
+    // One window beyond the run's; a missing end marker; bytes after it.
+    const fs::path longer = dir.path / "longer.ref";
+    {
+        ReferenceWriter writer(longer, kHeader);
+        writer.write(window());
+        writer.write(window());
+        writer.finish();
+    }
+    const fs::path unmarked = dir.path / "unmarked.ref";
+    write_reference(unmarked);
+    fs::resize_file(unmarked, fs::file_size(unmarked) - 4);
+    const fs::path trailing = dir.path / "trailing.ref";
+    write_reference(trailing);
+    std::ofstream(trailing, std::ios::binary | std::ios::app) << "x";
+
+    const std::pair<fs::path, std::string> bad[] = {
+        {longer, "more windows"}, {unmarked, "truncated"}, {trailing, "bytes after its end marker"}};
+    for (const auto& [comparison, needle] : bad) {
+        for (const fs::path& save : {earlier, dir.path / "absent.ref"}) {
+            {
+                ReferenceFiles files = open_reference_files(save, comparison, kHeader);
+                files.save->write(files.compare->next());
+                refused([&] { files.finish(); }, needle, comparison.filename().string());
+            }
+            require(bytes_of(earlier) == original, "a failed comparison replaced the saved reference");
+            require(!fs::exists(dir.path / "absent.ref"), "a failed comparison published a reference");
+        }
+    }
+    // A matching comparison publishes.
+    {
+        ReferenceFiles files = open_reference_files(dir.path / "absent.ref", earlier, kHeader);
+        files.save->write(files.compare->next());
+        files.finish();
+    }
+    require(bytes_of(dir.path / "absent.ref") == original, "a clean comparison publishes the reference");
+}
+
+// IC-D425: an adapter selection is two files, neither of them the path the command line names, and both are inputs.
+void adapter_files_are_inputs() {
+    TempDir dir;
+    const fs::path lora = dir.path / "lora";
+    const fs::path loop = dir.path / "loop";
+    fs::create_directories(lora);
+    fs::create_directories(loop);
+    const std::array<fs::path, 4> files{lora / "adapter_model.safetensors", lora / "adapter_config.json",
+                                        loop / "ckpt_1.safetensors", loop / "ckpt_1.json"};
+    for (const fs::path& file : files) { std::ofstream(file) << "original"; }
+    const auto refuses = [&](const fs::path& out, const fs::path& lora_path, const fs::path& loop_path) {
+        const std::vector<NamedPath> inputs = load_inputs(dir.path / "model.infernix", lora_path, loop_path);
+        refused([&] { refuse_output_collisions(export_files(std::nullopt, out), inputs); }, "is the same file",
+                "--save-tokens " + out.string());
+    };
+    for (const fs::path& selection : {lora, files[0]}) {
+        refuses(files[0], selection, {});
+        refuses(files[1], selection, {});
+        refuses(lora / "." / "adapter_config.json", selection, {});
+    }
+    for (const fs::path& selection : {loop, files[2]}) {
+        refuses(files[2], {}, selection);
+        refuses(files[3], {}, selection);
+    }
+    // The sidecar, which no option names.
+    refuses(dir.path / "model.infernix.ngram", {}, {});
+    // An export whose staging file (<out>.tmp, truncated on creation) is another name of an input.
+    std::error_code link_error;
+    fs::create_hard_link(files[1], dir.path / "d.tmp", link_error);
+    if (!link_error) { refuses(dir.path / "d", lora, {}); }
+    // A new file beside the adapter's passes.
+    refuse_output_collisions(export_files(std::nullopt, lora / "tokens.json"),
+                             load_inputs(dir.path / "model.infernix", lora, loop));
+    for (const fs::path& file : files) {
+        const std::vector<char> data = bytes_of(file);
+        require(std::string(data.begin(), data.end()) == "original", "an input changed");
+    }
+}
+
 // DR-485: a stored target log-probability must agree with the row's top tokens for the token the run scores.
 void reference_targets() {
     const fs::path path = "ref";
@@ -448,13 +532,26 @@ void reference_targets() {
     };
     check(-0.3F, 11);
     check(-1.5F, 12);
-    check(-2.0F, 99); // outside the listed tokens, below the last one
-    check(-1.5F, 99); // tied with the last listed token
+    check(-4.0F, 99); // outside the listed tokens, below the last one and within the mass they leave
     refused([&] { check(-0.5F, 11); }, "is listed with log-probability", "a target stored away from its listed entry");
     refused([&] { check(-0.5F, 12); }, "is listed with log-probability", "a second listed target");
     refused([&] { check(-0.5F, 99); }, "is outside the top tokens", "an unlisted target more probable than the cutoff");
     refused([&] { check_reference_targets(with_target(-0.3F), std::vector<infernix::TokenId>{11, 12}, 2, path); },
             "target tokens", "a different number of targets");
+
+    // IC-D430: an unlisted target's probability comes on top of the listed ones. 0.60 + 0.35 leave 0.05.
+    const auto beside = [&](double first, double second, double target, infernix::TokenId id) {
+        ReferenceWindow row = window();
+        row.top_logprobs    = {static_cast<float>(std::log(first)), static_cast<float>(std::log(second))};
+        row.target_logprobs = {static_cast<float>(std::log(target))};
+        check_reference_targets(row, std::vector<infernix::TokenId>{id}, 2, path);
+    };
+    refused([&] { beside(0.60, 0.35, 0.30, 3); }, "above 1", "three tokens of 125 %");
+    beside(0.60, 0.35, 0.03, 3);
+    beside(0.60, 0.35, 0.35, 12);   // listed: counted once
+    beside(0.50, 0.20, 0.20, 3);    // tied with the last listed token
+    beside(0.60, 0.35, 0.0505, 3);  // 1.0005: inside the rounding allowance
+    refused([&] { beside(0.60, 0.35, 0.052, 3); }, "above 1", "a sum of 1.002");
 }
 
 // DR-479/159/476/486: one physical document is one stream; the report's files and the corpus documents are not
@@ -541,6 +638,8 @@ int main() {
         reference_rows();
         writer_publication();
         reference_targets();
+        comparison_before_publication();
+        adapter_files_are_inputs();
         documents_reports_and_dumps();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "quality outputs test: %s\n", error.what());

@@ -11,7 +11,7 @@ import torch
 
 from ..formats import QuantFormat
 from ..layouts import RowSplitGeometry, _format, row_split_geometry
-from ._tensor_bytes import Payload, _payload_length, _payload_tensor
+from ._tensor_bytes import Payload, _flat_words, _payload_length, _payload_tensor
 
 _PACK_TEMP_BYTES = 256 * 1024 * 1024
 Plane: TypeAlias = bytes | bytearray | memoryview | torch.Tensor
@@ -137,7 +137,7 @@ def encode_row_split(
     planes = RowPlanes(
         base.reshape(-1),
         high.reshape(-1),
-        scales.contiguous().view(torch.uint8).reshape(-1),
+        _flat_words(scales).view(torch.uint8),
         geometry.n,
     )
     payload = assemble_row_planes(planes, spec, geometry.k)

@@ -692,6 +692,8 @@ int run_tests() {
                  {"prompt = \"x\"\nmax-new = [1, 2]", "'max-new' takes one value, not an array"},
                  {"prompt = \"x\"\n[cli]\nmodel = 1", "'model' takes the artifact path as a string"},
                  {"model = \"m.infernix\"\nprompt = \"a\\u0000b\"", "contains a NUL character"},
+                 {"prompt = \"x\"\nmodel = \"m.infernix\\u0000.old\"", ":2:1: 'model' contains a NUL character"},
+                 {"prompt = \"x\"\n[cli]\nmodel = \"m.infernix\\u0000.old\"", ":3:1: 'model' contains a NUL character"},
                  {"prompt = \"x\"", "a model path (.infernix or .ninfer) is required"}}) {
             std::string error;
             try {

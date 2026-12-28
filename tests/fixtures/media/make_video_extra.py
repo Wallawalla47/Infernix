@@ -1,7 +1,8 @@
 """Writes tests/fixtures/media/video_extra.h: tiny clips for tests/test_media_decode.cpp (defect-fix round DR-2026-12-16:
 DR-393 eight frames sampled to four, RX-588 a container duration below the real frame count, DR-473 a long audio track
 beside a short video, DR-598 a stream whose size changes, DR-700 a 30-degree display matrix, DR-285 a BT.2020
-constant-luminance tag, DR-834 an H.264 frame-side orientation, FD-39 an MP4 trimmed by a stream copy).
+constant-luminance tag, DR-834 an H.264 frame-side orientation, FD-39 an MP4 trimmed by a stream copy, a transport stream cut
+between two key frames).
 
 py -3.11 -I tests/fixtures/media/make_video_extra.py tests/fixtures/media/video_extra.h    (ffmpeg 8.1 on PATH)
 
@@ -72,6 +73,13 @@ def build(directory):
     run(*source("0x2060c0", "16x16", 12, 10), "-c:v", "mpeg4", "-g", "12", "-bf", "0", *BITEXACT, str(directory / "whole.mp4"))
     run("-ss", "0.55", "-i", str(directory / "whole.mp4"), "-c", "copy", *BITEXACT, str(directory / "trimmed.mp4"))
     out["trimmed_mp4"] = (directory / "trimmed.mp4").read_bytes()
+    # A transport stream of 44 H.264 frames in 11 s with key frames at 0 and 40, cut behind the first: as a recorder or a broadcast
+    # begins, with packets that need a key frame it does not have. The last four can be shown. FFmpeg looks at the first 7 s before it
+    # opens a decoder: the key frame lies behind them, so the decoder begins without its parameters and refuses each packet.
+    run(*source("0x2060c0", "32x32", 44, 4), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "40", "-keyint_min", "40",
+        "-sc_threshold", "0", "-bf", "0", *BITEXACT, "-f", "mpegts", "-pat_period", "5", "-sdt_period", "5", str(directory / "whole.ts"))
+    whole = (directory / "whole.ts").read_bytes()
+    out["cut_ts"] = whole[len(whole) // 188 // 8 * 188:]
     return out
 
 

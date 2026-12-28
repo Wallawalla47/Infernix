@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <optional>
@@ -140,7 +141,11 @@ OpenAIPromptCachePolicy parse_openai_prompt_cache_policy(const RequestJson& body
         if (!body.at(field).is_string()) {
             bad_request(std::string(field) + " must be a string", field);
         }
-        if (maximum && body.at(field).get_ref<const std::string&>().size() > *maximum) {
+        // Characters: the bytes that begin a code point.
+        const auto characters = [](const std::string& text) {
+            return static_cast<std::size_t>(std::ranges::count_if(text, [](char c) { return (static_cast<unsigned char>(c) & 0xC0U) != 0x80U; }));
+        };
+        if (maximum && characters(body.at(field).get_ref<const std::string&>()) > *maximum) {
             bad_request(std::string(field) + " must be at most " + std::to_string(*maximum) +
                             " characters",
                         field);

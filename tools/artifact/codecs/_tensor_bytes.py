@@ -34,6 +34,13 @@ def _payload_tensor(payload: Payload, device: torch.device) -> torch.Tensor:
     return host if device.type == "cpu" else host.to(device)
 
 
+def _flat_words(tensor: torch.Tensor) -> torch.Tensor:
+    """The elements in logical order with a stride of one, on the tensor's device, which a view as bytes needs. A
+    one-element tensor counts as contiguous whatever its stride, so ``contiguous()`` alone leaves it."""
+    flat = tensor.detach().contiguous().reshape(-1)
+    return flat if flat.stride(0) == 1 else flat.clone(memory_format=torch.contiguous_format)
+
+
 def _exact_uint8_matrix(
     tensor: torch.Tensor, shape: tuple[int, int], label: str
 ) -> torch.Tensor:

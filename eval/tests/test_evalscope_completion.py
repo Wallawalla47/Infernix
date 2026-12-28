@@ -21,7 +21,7 @@ from unittest import mock
 
 from infernix_eval.backends.base import RunContext, WorkPlan
 from infernix_eval.backends.evalscope import _DATASET_COUNTS, EvalScopeBackend
-from infernix_eval.config import JobConfig, RequestConfig, TargetConfig
+from infernix_eval.config import ConfigError, JobConfig, RequestConfig, TargetConfig
 from infernix_eval.events import EventSink
 from infernix_eval.secrets import ResolvedTarget
 
@@ -60,8 +60,9 @@ GOOD = {"model_output": {"error": None, "choices": [{"message": {"content": "ok"
 BAD = {"model_output": {"error": "connection refused", "choices": []}}
 
 
-def run_job(root: Path, job: JobConfig, total, run_task, retention="all", resume=False, identity=None):
-    """Execute backend.run and backend.normalize the way the coordinator does."""
+def run_job(root: Path, job: JobConfig, total, run_task, retention="all", resume=False, identity=None, confirm=True):
+    """Execute backend.run and backend.normalize the way the coordinator does; `confirm` is its closing identity
+    check passing (False: the process was killed, or the check found another model)."""
     job_dir = root / "backends" / job.id
     job_dir.mkdir(parents=True, exist_ok=True)
     backend = EvalScopeBackend()
@@ -72,9 +73,13 @@ def run_job(root: Path, job: JobConfig, total, run_task, retention="all", resume
     )
     sink = EventSink(root / "events.jsonl", logging.getLogger("test-evalscope"))
     try:
-        with stub_evalscope(run_task):
-            run = backend.run(context, sink)
-        return backend.normalize(context, run)
+        try:
+            with stub_evalscope(run_task):
+                run = backend.run(context, sink)
+            return backend.normalize(context, run)
+        finally:
+            if confirm and identity is not None:
+                backend.confirm_resume_cache(context)
     finally:
         sink.close()
 
@@ -130,6 +135,217 @@ class BfclCoverageTest(unittest.TestCase):
             result = run_job(Path(tmp), self.bfcl_job(), 5106, task)
         self.assertNotEqual(result.status, "completed")
         self.assertNotIn("overall", result.metrics)
+
+
+class BfclContradictionTest(unittest.TestCase):
+    """IC-D446: the official score needs unambiguous coverage."""
+
+    def run_report(self, report):
+        job = JobConfig("bfcl", "evalscope", "bfcl_v4", "api", 1, None, 1, {}, {})
+        with tempfile.TemporaryDirectory() as tmp:
+            return run_job(Path(tmp), job, 5106, lambda cfg: report)
+
+    def assert_withheld(self, report):
+        result = self.run_report(report)
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.primary_metric, "accuracy")
+        self.assertNotIn("overall", result.metrics)
+
+    def test_a_repeated_subtotal_does_not_fill_a_short_subset(self):
+        counts = dict(_DATASET_COUNTS["bfcl_v4"])
+        counts["simple_python"] = 200
+        report = bfcl_report(counts, top_num=4906)
+        report["bfcl_v4"]["metrics"][0]["categories"].append(
+            {"subsets": [{"name": "simple_python", "score": 0.9, "num": 200}]}
+        )
+        self.assert_withheld(report)
+
+    def test_a_bad_or_short_total_withholds_the_official_score(self):
+        for total in (-1, 4906):
+            with self.subTest(total=total):
+                self.assert_withheld(bfcl_report(dict(_DATASET_COUNTS["bfcl_v4"]), top_num=total))
+
+    def test_views_that_disagree_or_overcount_withhold_it(self):
+        for count in (-1, 399, 401):
+            with self.subTest(count=count):
+                report = bfcl_report(dict(_DATASET_COUNTS["bfcl_v4"]))
+                report["bfcl_v4"]["metrics"].append(
+                    {"categories": [{"subsets": [{"name": "simple_python", "score": 0.9, "num": count}]}]}
+                )
+                self.assert_withheld(report)
+
+    def test_two_views_of_the_same_rows_are_one_coverage(self):
+        report = bfcl_report(dict(_DATASET_COUNTS["bfcl_v4"]))
+        report["bfcl_v4"]["metrics"] *= 2
+        result = self.run_report(report)
+        self.assertEqual((result.status, result.primary_metric), ("completed", "overall"))
+
+
+class BooleanOptionTest(unittest.TestCase):
+    """IC-D452."""
+
+    def test_a_quoted_or_numeric_value_is_not_a_boolean(self):
+        for key in ("allow_network_downloads", "ignore_errors", "collect_perf", "is_fc_model", "underscore_to_dot",
+                    "debug", "shuffle"):
+            for value in ("false", "true", 0, 1):
+                with self.subTest(key=key, value=value):
+                    job = JobConfig("j", "evalscope", "aime25", "api", 1, None, 1, {}, {key: value})
+                    with self.assertRaisesRegex(ConfigError, key):
+                        EvalScopeBackend().validate(job, TARGET)
+            for value in (True, False):
+                EvalScopeBackend().validate(
+                    JobConfig("j", "evalscope", "aime25", "api", 1, None, 1, {}, {key: value}), TARGET
+                )
+
+    def test_a_quoted_false_does_not_acknowledge_a_download(self):
+        job = JobConfig("b", "evalscope", "bfcl_v4", "api", 1, None, 1, {},
+                        {"subset_list": ["memory_vector"], "allow_network_downloads": "false"})
+        with mock.patch.object(EvalScopeBackend, "_require_package"):
+            with self.assertRaisesRegex(ConfigError, "allow_network_downloads"):
+                EvalScopeBackend().validate(job, TARGET, for_run=True)
+
+
+class NeedleGridTest(unittest.TestCase):
+    """IC-D454: the cells that were scored must be the cells that were planned."""
+
+    def job(self, limit=None, repeats=1):
+        grid = {"context_lengths_num_intervals": 2, "document_depth_percent_intervals": 2}
+        return JobConfig("n", "evalscope", "needle_haystack", "api", 1, limit, repeats, {},
+                         {"subset_list": ["english"], "dataset_args": {"extra_params": grid}})
+
+    @staticmethod
+    def cell(length, depth, score, num=1, subsets=("english",)):
+        return {"name": f"Context#{length} Depth#{depth}", "num": num * len(subsets), "score": score,
+                "categories": [{"subsets": [{"name": s, "num": num, "score": score} for s in subsets]}]}
+
+    def grid(self):
+        return [self.cell(1000, 0, 1.0), self.cell(1000, 100, 0.0),
+                self.cell(2000, 0, 1.0), self.cell(2000, 100, 0.0)]
+
+    def run_cells(self, cells, job=None):
+        job = job or self.job()
+        total = EvalScopeBackend().plan(job, TARGET).total
+        with tempfile.TemporaryDirectory() as tmp:
+            report = {"needle_haystack": {"score": 0.0, "num": 1, "metrics": cells}}
+            return run_job(Path(tmp), job, total, lambda cfg: report)
+
+    def test_the_whole_grid_completes_in_any_order(self):
+        for cells in (self.grid(), self.grid()[::-1]):
+            result = self.run_cells(cells)
+            self.assertEqual((result.status, result.metrics["accuracy"]), ("completed", 0.5))
+
+    def test_a_repeated_cell_does_not_stand_in_for_a_missing_one(self):
+        result = self.run_cells(self.grid()[:3] + [self.grid()[2]])
+        self.assertEqual(result.status, "failed")
+        self.assertIn("twice", result.error)
+
+    def test_a_cell_off_the_grid_does_not_either(self):
+        result = self.run_cells(self.grid()[:3] + [self.cell(3000, 100, 1.0)])
+        self.assertEqual(result.status, "failed")
+        self.assertIn("context lengths", result.error)
+
+    def test_one_language_cannot_cover_for_the_other(self):
+        job = JobConfig("n", "evalscope", "needle_haystack", "api", 1, None, 1, {},
+                        {"dataset_args": {"extra_params": {"context_lengths_num_intervals": 2,
+                                                           "document_depth_percent_intervals": 1}}})
+        cells = [self.cell(1000, 0, 1.0, num=2), self.cell(2000, 0, 1.0, subsets=("english", "chinese"))]
+        result = self.run_cells(cells, job)
+        self.assertEqual(result.status, "failed")
+        self.assertIn("chinese 1/2", result.error)
+
+    def test_repeats_and_limits_are_complete_runs(self):
+        repeated = [self.cell(n, d, 1.0, num=2) for n in (1000, 2000) for d in (0, 100)]
+        self.assertEqual(self.run_cells(repeated, self.job(repeats=2)).status, "completed")
+        self.assertEqual(self.run_cells(self.grid()[:2], self.job(limit=2)).status, "completed")
+
+
+class UnicodeRecordTest(unittest.TestCase):
+    """IC-D445: a record ends at a line feed only."""
+
+    def test_line_separators_inside_an_answer_do_not_split_the_record(self):
+        job = JobConfig("gpqa", "evalscope", "gpqa_diamond", "api", 1, None, 1, {}, {})
+        answer = {"model_output": {"error": None, "choices": [{"message": {"content": "a\u2028b\u2029c\u0085d"}}]}}
+        records = [json.dumps(answer, ensure_ascii=False), json.dumps(answer), json.dumps(BAD)]
+        for end in ("\n", "\r\n"):
+            for retention in ("all", "errors", "none"):
+                with self.subTest(end=end, retention=retention), tempfile.TemporaryDirectory() as tmp:
+                    def run_task(cfg):
+                        directory = Path(cfg["work_dir"]) / "predictions" / "model"
+                        directory.mkdir(parents=True, exist_ok=True)
+                        (directory / "data.jsonl").write_bytes("".join(r + end for r in records).encode("utf-8"))
+                        return {"gpqa_diamond": {"score": 0.5, "num": 198, "metrics": []}}
+
+                    result = run_job(Path(tmp), job, 198, run_task, retention=retention)
+                    job_dir = Path(tmp) / "backends" / "gpqa"
+                    saved = json.loads((job_dir / "prediction-failures.json").read_text(encoding="utf-8"))
+                    self.assertEqual(result.counts.failed, 1)
+                    self.assertEqual([item["line"] for item in saved], [3])
+                    if retention == "errors":
+                        kept = (job_dir / "predictions" / "model" / "data.jsonl").read_text(encoding="utf-8")
+                        self.assertEqual([json.loads(r) for r in kept.split("\n") if r], [BAD])
+
+
+class UnconfirmedCacheTest(unittest.TestCase):
+    """IC-D443: predictions are continued from only once the closing identity check has passed them."""
+
+    def job(self):
+        return JobConfig("aime", "evalscope", "aime25", "api", 1, None, 1, {}, {})
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.job_dir = self.root / "backends" / "aime"
+        self.seen = []  # the rows each attempt was given to continue from (None: it started again)
+
+    def attempt(self, row, confirm, identity="A", fails=False, resume=True):
+        def run_task(cfg):
+            path = Path(cfg["work_dir"]) / "predictions" / "model" / "data.jsonl"
+            self.seen.append(path.read_text(encoding="utf-8").split() if "use_cache" in cfg else None)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(row + "\n")
+            if fails:
+                raise RuntimeError("the evaluator died")
+            return {"aime25": {"score": 0.5, "num": 30, "metrics": []}}
+
+        try:
+            run_job(self.root, self.job(), 30, run_task, resume=resume, identity=identity, confirm=confirm)
+        except RuntimeError as error:
+            if not fails:
+                raise
+            self.assertIn("died", str(error))
+
+    def rows(self, directory):
+        return (self.job_dir / directory / "model" / "data.jsonl").read_text(encoding="utf-8").split()
+
+    def test_an_unconfirmed_first_attempt_is_not_continued(self):
+        self.attempt("1", confirm=False, fails=True, resume=False)
+        self.attempt("2", confirm=True)
+        self.assertEqual(self.seen, [None, None])
+        self.assertEqual(self.rows("predictions-unverified"), ["1"])
+        self.assertEqual(self.rows("predictions"), ["2"])
+
+    def test_an_interrupted_attempt_that_passed_the_check_is_continued(self):
+        self.attempt("1", confirm=True, fails=True, resume=False)
+        self.attempt("2", confirm=True)
+        self.assertEqual(self.seen, [None, ["1"]])
+
+    def test_an_unconfirmed_attempt_does_not_cost_the_checked_rows_before_it(self):
+        self.attempt("1", confirm=True, resume=False)
+        self.attempt("2", confirm=False, fails=True)  # the model may have been another for a while
+        self.attempt("3", confirm=True)
+        self.assertEqual(self.seen, [None, ["1"], ["1"]])
+        self.assertEqual(self.rows("predictions-unverified"), ["1", "2"])
+        self.assertEqual(self.rows("predictions"), ["1", "3"])
+        self.assertFalse((self.job_dir / "resume-checked").exists())
+
+    def test_a_stamp_from_before_the_check_was_recorded_is_unverified(self):
+        self.attempt("1", confirm=True, resume=False)
+        (self.job_dir / "predictions-model.json").write_text(json.dumps({"identity": "A"}), encoding="utf-8")
+        self.attempt("2", confirm=True)
+        self.assertEqual(self.seen, [None, None])
+        self.assertEqual(self.rows("predictions-unverified"), ["1"])
 
 
 class CustomBfclAndIfbenchEvidenceTest(unittest.TestCase):
@@ -519,7 +735,9 @@ class IdentityTest(unittest.TestCase):
     def test_an_infernix_server_is_identified_by_its_build_artifact_and_options(self):
         """IC-D28: the /v1/models entry of a rebuilt server, or of one with another KV format, is the same."""
         job = JobConfig("j", "evalscope", "aime25", "api", 1, None, 1, {}, {})
-        engine = {"model": "m", "kv": "int8", "build": "a;size=1;mtime=2", "artifact": "m.infernix;size=3;mtime=4"}
+        serving = {"version": 1, "max_thinking_budget": 512}
+        engine = {"model": "m", "kv": "int8", "build": "a;size=1;mtime=2", "artifact": "m.infernix;size=3;mtime=4",
+                  "serving": serving}
 
         def identity(facts):
             with self.infernix_server(facts) as target:
@@ -528,11 +746,13 @@ class IdentityTest(unittest.TestCase):
         first = identity(engine)
         self.assertIsNotNone(first)
         self.assertEqual(first, identity(dict(engine)))  # restarted: another port and start time, the same server
-        for change in ({"build": "b;size=1;mtime=5"}, {"kv": "nvfp4"}, {"artifact": "m.infernix;size=3;mtime=9"}):
+        for change in ({"build": "b;size=1;mtime=5"}, {"kv": "nvfp4"}, {"artifact": "m.infernix;size=3;mtime=9"},
+                       {"serving": {**serving, "max_thinking_budget": 2048}}):
             self.assertNotEqual(first, identity({**engine, **change}), change)
         # An older server, one that does not know its build, and one without the endpoint cannot be verified.
         self.assertIsNone(identity({"model": "m", "kv": "int8"}))
         self.assertIsNone(identity({**engine, "build": None}))
+        self.assertIsNone(identity({key: value for key, value in engine.items() if key != "serving"}))  # IC-D442
         self.assertIsNone(identity(None))
 
     def test_alias_only_listing_is_unverified(self):

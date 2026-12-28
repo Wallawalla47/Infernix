@@ -16,18 +16,22 @@ VOCAB = 6
 STRATA = 5
 
 
-def load_script(name: str, monkeypatch):
-    """Loads tools/freq_corpus/<name>.py with stand-ins for the optional tokenizers and pyarrow packages."""
+def load_script(name: str, monkeypatch, real_tokenizers: bool = False, older_tokenizers: bool = False):
+    """Loads tools/freq_corpus/<name>.py with stand-ins for the optional tokenizers and pyarrow packages
+    (real_tokenizers: the installed tokenizers package; older_tokenizers: one from before 1.0)."""
 
     class FakeEncoding:
         def __init__(self, ids):
             self.ids = ids
 
     class FakeTokenizer:
+        """As tokenizers 1.x: what from_file returns only compiles; the compiled form encodes. Before 1.0 it encoded itself."""
+
         @staticmethod
         def from_file(path):
-            return FakeTokenizer()
+            return FakeCompiled() if older_tokenizers else types.SimpleNamespace(compile=FakeCompiled)
 
+    class FakeCompiled:
         def get_vocab_size(self, with_added_tokens=True):
             return VOCAB
 
@@ -42,7 +46,8 @@ def load_script(name: str, monkeypatch):
     pyarrow = types.ModuleType("pyarrow")
     parquet = types.ModuleType("pyarrow.parquet")
     pyarrow.parquet = parquet
-    monkeypatch.setitem(sys.modules, "tokenizers", tokenizers)
+    if not real_tokenizers:
+        monkeypatch.setitem(sys.modules, "tokenizers", tokenizers)
     monkeypatch.setitem(sys.modules, "pyarrow", pyarrow)
     monkeypatch.setitem(sys.modules, "pyarrow.parquet", parquet)
     spec = importlib.util.spec_from_file_location(f"freq_corpus_{name}", ROOT / "tools" / "freq_corpus" / f"{name}.py")
@@ -317,9 +322,9 @@ def extension_inputs(tmp_path: Path, larger_name: str = "larger.jsonl") -> tuple
     return measured, larger
 
 
-def run_extension(module, monkeypatch, measured, larger, out_a, out_b):
+def run_extension(module, monkeypatch, measured, larger, out_a, out_b, tokenizer="t.json"):
     monkeypatch.setattr(sys, "argv", ["extend_corpus", "--measured", str(measured), "--larger", str(larger), "--stratum",
-                                      "code", "--tokenizer", "t.json", "--first-tokens", "6", "--out-a", str(out_a),
+                                      "code", "--tokenizer", str(tokenizer), "--first-tokens", "6", "--out-a", str(out_a),
                                       "--out-b", str(out_b)])
     module.main()
 
@@ -393,3 +398,80 @@ def test_rank_puts_a_special_token_named_only_by_the_config_first(tmp_path, monk
                    config_special=(3,))
     order = np.fromfile(out / "rank.order.i32", dtype="<i4")
     assert set(order[:2].tolist()) == {0, 3}
+
+
+@pytest.mark.parametrize("names", [("part", "sub/../part"), ("sub/../part", "part")])
+def test_extension_refuses_two_spellings_of_one_new_part(tmp_path, monkeypatch, names):
+    # IC-D428: neither part exists yet, so identity cannot say they are one; both reported records and one survived.
+    module = load_script("extend_corpus", monkeypatch)
+    measured, larger = extension_inputs(tmp_path)
+    (tmp_path / "sub").mkdir()
+    with pytest.raises(ValueError, match="same file"):
+        run_extension(module, monkeypatch, measured, larger, f"{tmp_path}/{names[0]}", f"{tmp_path}/{names[1]}")
+    assert not (tmp_path / "part").exists()
+
+
+def test_extension_keeps_the_tokenizer_an_output_names(tmp_path, monkeypatch):
+    # IC-D428: a split could replace the tokenizer after it was loaded.
+    module = load_script("extend_corpus", monkeypatch)
+    measured, larger = extension_inputs(tmp_path)
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.write_bytes(b"tokenizer")
+    with pytest.raises(ValueError, match="same file"):
+        run_extension(module, monkeypatch, measured, larger, tokenizer, tmp_path / "b", tokenizer=tokenizer)
+    assert tokenizer.read_bytes() == b"tokenizer" and not (tmp_path / "b").exists()
+    # Two separate parts still publish, each with its own record.
+    run_extension(module, monkeypatch, measured, larger, tmp_path / "a", tmp_path / "b", tokenizer=tokenizer)
+    assert [json.loads((tmp_path / name).read_text(encoding="utf-8"))["id"] for name in ("a", "b")] == ["new", "last"]
+
+
+def test_a_file_set_refuses_one_destination_under_two_spellings(tmp_path):
+    from tools.file_set import FileSet
+
+    (tmp_path / "sub").mkdir()
+    with FileSet() as files:
+        files.stage(tmp_path / "part")
+        with pytest.raises(ValueError, match="staged twice"):
+            files.stage(tmp_path / "sub" / ".." / "part")
+    assert [p.name for p in tmp_path.iterdir()] == ["sub"]
+
+
+def test_the_corpus_tools_encode_with_an_older_tokenizers(tmp_path, monkeypatch):
+    module = load_script("extend_corpus", monkeypatch, older_tokenizers=True)
+    measured, larger = extension_inputs(tmp_path)
+    run_extension(module, monkeypatch, measured, larger, tmp_path / "a", tmp_path / "b")
+    assert [json.loads((tmp_path / name).read_text(encoding="utf-8"))["id"] for name in ("a", "b")] == ["new", "last"]
+
+
+def test_the_corpus_tools_encode_with_the_installed_tokenizers(tmp_path, monkeypatch):
+    # IC-D437: the real package (1.x), which the stand-in above had not followed.
+    pytest.importorskip("tokenizers", minversion="1.0")
+    tokenizer = tmp_path / "tokenizer.json"
+    added = {"id": 3, "content": "<s>", "special": True, "single_word": False, "lstrip": False, "rstrip": False,
+             "normalized": False}
+    tokenizer.write_text(json.dumps({
+        "version": "1.0", "truncation": None, "padding": None, "added_tokens": [added], "normalizer": None,
+        "pre_tokenizer": {"type": "Whitespace"}, "post_processor": None, "decoder": None,
+        "model": {"type": "WordLevel", "vocab": {"[UNK]": 0, "hello": 1, "world": 2}, "unk_token": "[UNK]"}}),
+        encoding="utf-8")
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "MANIFEST.json").write_text("{}", encoding="utf-8")
+    prepare = load_script("prepare_corpus", monkeypatch, real_tokenizers=True)
+    records = [conversation("a", reply="hello world"), conversation("b", reply="world world world")]
+    argv = make_corpus_inputs(monkeypatch, prepare, raw, records)
+    argv[argv.index("--tokenizer") + 1] = str(tokenizer)
+    monkeypatch.setattr(sys, "argv", argv)
+    prepare.main()
+    out = raw / "out"
+    manifest = json.loads((out / "corpus.manifest.json").read_text(encoding="utf-8"))
+    counts = np.fromfile(out / "groundtruth.counts.i64", dtype="<i8")
+    assert manifest["vocab"] == 4 and len(counts) == 4  # the added token included
+    assert sum(manifest["assistant_tokens"].values()) == 5
+
+    extend = load_script("extend_corpus", monkeypatch, real_tokenizers=True)
+    measured, larger = extension_inputs(tmp_path)
+    run_extension(extend, monkeypatch, measured, larger, tmp_path / "a", tmp_path / "b", tokenizer=tokenizer)
+    # "answer" is one unknown word: one assistant token a conversation, so --first-tokens 6 takes both into part a.
+    assert len((tmp_path / "a").read_text(encoding="utf-8").splitlines()) == 2

@@ -1,5 +1,9 @@
 #include "output_paths.h"
 
+#include "artifact/peft_lora.h"
+#include "artifact/reader.h"
+#include "models/qwen3_5/load/loop_files.h"
+
 #include <algorithm>
 #include <cwctype>
 #include <fstream>
@@ -32,6 +36,35 @@ std::vector<NamedPath> export_files(const std::optional<std::filesystem::path>& 
     };
     add("--save-top-tokens", save_top_tokens);
     add("--save-tokens", save_tokens);
+    return files;
+}
+
+std::vector<NamedPath> load_inputs(const std::filesystem::path& model, const std::filesystem::path& lora,
+                                   const std::filesystem::path& loop_adapter) {
+    std::vector<NamedPath> files;
+    if (!model.empty()) {
+        std::filesystem::path sidecar = model;
+        sidecar += ".ngram";
+        files.push_back({"the artifact's n-gram sidecar", sidecar});
+        try {
+            const artifact::Reader reader(model);
+            for (std::size_t file = 1; file < reader.directory().files.size(); ++file) {
+                files.push_back({"a continuation file of the artifact", reader.file_path(file)});
+            }
+        } catch (const std::exception&) {} // an artifact that cannot be read is refused by the load
+    }
+    if (!lora.empty()) {
+        const artifact::PeftLoraFiles adapter = artifact::peft_lora_files(lora);
+        files.push_back({"--lora's weights", adapter.weights});
+        files.push_back({"--lora's configuration", adapter.config});
+    }
+    if (!loop_adapter.empty()) {
+        try {
+            const models::qwen3_5::LoopAdapterFiles adapter = models::qwen3_5::loop_adapter_files(loop_adapter);
+            files.push_back({"--loop-adapter's weights", adapter.weights});
+            files.push_back({"--loop-adapter's configuration", adapter.config});
+        } catch (const std::exception&) {} // refused by the load
+    }
     return files;
 }
 
@@ -129,6 +162,11 @@ ReferenceFiles open_reference_files(const std::optional<std::filesystem::path>& 
     }
     if (save) { files.save.emplace(*save, header); }
     return files;
+}
+
+void ReferenceFiles::finish() {
+    if (compare) { compare->finish(); }
+    if (save) { save->finish(); }
 }
 
 } // namespace infernix::perplexity

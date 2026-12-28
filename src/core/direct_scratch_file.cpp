@@ -259,8 +259,10 @@ struct DirectScratchFile::Impl {
             // Unlinked at once: the space returns when the descriptor closes, whatever ends the process.
             (void)::unlink(file_path.c_str());
         }
-        const int reserved = ::posix_fallocate(fd, 0, static_cast<off_t>(file_bytes));
-        if (reserved != 0 && reserved != EOPNOTSUPP && reserved != EINVAL) {
+        // Not posix_fallocate: where the file system cannot reserve, glibc's writes a byte into every block itself.
+        int reserved = 0;
+        do { reserved = ::fallocate(fd, 0, 0, static_cast<off_t>(file_bytes)) == 0 ? 0 : errno; } while (reserved == EINTR);
+        if (reserved != 0 && reserved != EOPNOTSUPP && reserved != EINVAL && reserved != ENOSYS) {
             const int error = reserved;
             close_file();
             throw_errno(error, "DirectScratchFile: reserving " + std::to_string(file_bytes) + " bytes for " +

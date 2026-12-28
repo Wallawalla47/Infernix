@@ -382,9 +382,10 @@ void Supervisor::attach(const AttachSpec& spec) {
     notify();
 }
 
-bool Supervisor::wait_ready(std::chrono::steady_clock::time_point deadline) {
+bool Supervisor::wait_ready(AwakeClock::time_point deadline) {
     std::unique_lock lock(mutex_);
-    cv_.wait_until(lock, deadline, [this] { return state_.state != InstanceState::Starting || shutting_down_; });
+    const auto over = [this] { return state_.state != InstanceState::Starting || shutting_down_; };
+    while (AwakeClock::now() < deadline && !cv_.wait_for(lock, std::chrono::milliseconds(500), over)) {}
     return state_.state == InstanceState::Ready && !shutting_down_;
 }
 
@@ -462,7 +463,7 @@ void Supervisor::stop(std::chrono::seconds timeout) {
                       "infernix-serve did not stop within " + std::to_string(timeout.count()) + " s; ending it");
             force();
             child_->kill();
-            child_->wait_for(std::chrono::seconds(10));
+            if (!child_->wait_for(std::chrono::seconds(10))) { say_it_does_not_end(instance); }
         }
     }
     cv_.notify_all(); // an attached server's monitor waits on it between polls
@@ -941,7 +942,7 @@ void Supervisor::monitor(std::uint32_t instance, const std::filesystem::path& lo
                 notify();
                 if (!child_->request_stop() || !child_->wait_for(kWatchdogStop)) {
                     child_->kill();
-                    child_->wait_for(std::chrono::seconds(10));
+                    if (!child_->wait_for(std::chrono::seconds(10))) { say_it_does_not_end(instance); }
                 }
                 continue;
             }
@@ -959,6 +960,14 @@ void Supervisor::monitor(std::uint32_t instance, const std::filesystem::path& lo
             child_->wait_for(std::chrono::milliseconds(200));
         }
     }
+}
+
+void Supervisor::say_it_does_not_end(std::uint32_t instance) {
+    const std::string notice = "infernix-serve (process " + std::to_string(child_->pid()) + ") was told to end and is still there, as when the "
+                               "graphics driver hangs: the launcher waits for it and loads no other model meanwhile; if it stays, restart "
+                               "the computer";
+    logs_.add(instance, "error", "launcher", notice);
+    if (callbacks_.notice) { callbacks_.notice(notice); }
 }
 
 void Supervisor::observe(const LogRecord& record) {

@@ -386,6 +386,40 @@ int test_continuation_recency() {
     return failures;
 }
 
+// IC-D421: a client's count goes to count_prompt_tokens, which holds the PC awake; the server's own probes at startup
+// go to probe_prompt_tokens, which does not.
+class CountingBackend final : public test::LoopbackBackend {
+public:
+    CountingBackend() : test::LoopbackBackend(kModel) {}
+    int count_prompt_tokens(const GenerationRequest&, std::function<bool()>) const override {
+        ++client_counts;
+        return 8;
+    }
+    int probe_prompt_tokens(const GenerationRequest&) const override {
+        ++probes;
+        return 8;
+    }
+    GenerationOutcome run(PreparedRequest&, const StreamSink*, std::function<bool()>) override {
+        throw std::logic_error("a token count generated");
+    }
+    mutable std::atomic<int> client_counts{0}, probes{0};
+};
+
+int test_count_entries() {
+    CountingBackend backend;
+    const test::LoopbackServer server(backend, kTimeout);
+    int failures = check(backend.probes > 0 && backend.client_counts == 0, "the startup probes counted as client requests");
+    const Json messages = Json::array({Json{{"role", "user"}, {"content", "hi"}}});
+    const httplib::Result anthropic =
+        server.post("/v1/messages/count_tokens", Json{{"model", kModel}, {"messages", messages}});
+    const httplib::Result responses =
+        server.post("/v1/responses/input_tokens", Json{{"model", kModel}, {"input", "hi"}});
+    failures += check(anthropic && anthropic->status == 200 && responses && responses->status == 200 &&
+                          backend.client_counts == 2,
+                      "a client's token count did not take the client entry");
+    return failures;
+}
+
 int free_loopback_port() {
     httplib::Server probe;
     const int port = probe.bind_to_any_port("127.0.0.1");
@@ -423,6 +457,7 @@ int main() try {
     server.stop();
     listener.join();
     failures += test_continuation_recency();
+    failures += test_count_entries();
     if (failures == 0) { std::cout << "http stream refusal tests passed\n"; }
     return failures == 0 ? 0 : 1;
 } catch (const std::exception& error) {

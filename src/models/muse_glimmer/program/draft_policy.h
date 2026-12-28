@@ -80,7 +80,6 @@ struct DraftHistory {
     // What the target drew at the nodes of `path`: the child it took, if any, of each verified node's.
     // `verified`: the first nodes of the tree, those the call had; `drawn[n]`: the target's token after path node n.
     void learn(const DraftTree& tree, std::uint32_t verified, std::span<const std::uint8_t> path, std::span<const TokenId> drawn) noexcept {
-        std::array<bool, DraftTree::kCopies> first{}; // a copy of the root that a better one already spoke against
         for (std::uint32_t n = 1; n < verified; ++n) {
             const auto& node = tree.node(n);
             if (node.depth > path.size() || path[node.depth - 1U] != node.parent) { continue; }
@@ -88,18 +87,11 @@ struct DraftHistory {
             if (node.law > 0) { laws.observe(node.law, taken); }
             if (node.copy == DraftTree::kNoCopy) { continue; }
             // The first copy to go on from its parent has its match's rate; one that goes on differently counts where that was wrong.
-            bool later = false, before = false;
-            for (std::uint32_t m = 1; m < n; ++m) {
-                const auto& other = tree.node(m);
-                if (other.parent == node.parent && other.depth == node.depth && other.copy < node.copy) {
-                    later  = true;
-                    before = before || other.token == drawn[node.depth - 1U];
-                }
-            }
-            if (!later) {
+            const std::optional<bool> before = tree.better_copy(n, drawn[node.depth - 1U]);
+            if (!before) {
                 double& rate = copies[tree.copies()[node.copy].bucket];
                 rate += kCopyWeight * ((taken ? 1.0 : 0.0) - rate);
-            } else if (!before) {
+            } else if (!*before) {
                 second += kCopyWeight * ((taken ? 1.0 : 0.0) - second);
             }
         }

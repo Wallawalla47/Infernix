@@ -26,6 +26,9 @@ build, and compares it with them. Only for --route lossless, whose bits no build
 --reproducible. The file names what they were made from (the requests' digest, the arguments, the artifact's parts by size):
 against another set it is refused, not compared. An artifact or route it does not hold is a failure to run.
 
+Before anything starts, a run whose request log, server output, expert-state copy or --record file is a file the check
+reads (or another of these) is refused; an earlier run's own logs are replaced.
+
 Requests file: a JSON list of {"label": str, "body": {...}}, each body an OpenAI Chat Completions request (give
 sampled requests a "seed"); "stream" is forced off and "model" set to the server's own id (GET /v1/models). Exit
 status: 0 when every digest matches, 1 on a difference (in any run), else 2 on a failure to run.
@@ -56,6 +59,7 @@ from typing import Sequence
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))  # the repository root (a -I run adds no script directory)
 from tools.artifact.reader import Artifact  # noqa: E402
+from tools.file_set import refuse_collisions  # noqa: E402
 
 
 def read_requests(path: Path) -> list[dict]:
@@ -320,6 +324,34 @@ def run_process(tag: str, args: argparse.Namespace, out: Path, model: str, route
     return log
 
 
+def run_directory(args: argparse.Namespace, models: list[dict], routes: Sequence[str], label: str, route: str) -> Path:
+    """One run alone writes into --out; several each into <out>/<label>/<route>."""
+    return Path(args.out) if len(models) * len(routes) == 1 else Path(args.out, label or "model", route)
+
+
+def check_destinations(args: argparse.Namespace, models: list[dict], routes: Sequence[str]) -> None:
+    """Refuses, before any process starts, a file some run would remove or write (its request log, server output and
+    expert-state copy, and --record) that is a file the check reads, or another such file."""
+    outputs: list[tuple[str, Path]] = [("--record", args.record)] if args.record else []
+    for entry in models:
+        for route in routes:
+            out = run_directory(args, models, routes, entry["label"], route)
+            for tag in ("a",) if args.record or args.against else ("a", "b"):
+                outputs.append((f"process {tag}'s request log", out / f"{tag}.jsonl"))
+                outputs.append((f"process {tag}'s server output", out / f"{tag}.serve.log"))
+                if args.expert_state and not (tag == "b" and args.b_cold):
+                    outputs.append((f"process {tag}'s expert state", out / f"{tag}.expert-state"))
+    named = [("--serve", args.serve), ("--b-serve", args.b_serve), ("--requests", args.requests),
+             ("--b-warmup", args.b_warmup), ("--against", args.against), ("--expert-state", args.expert_state),
+             ("--models", args.models), *[("the artifact", entry["model"]) for entry in models]]
+    # A further argument that names an existing file (a drafter, an n-gram volume) is one the server reads.
+    for token in [*args.a, *args.b, *(token for entry in models for token in entry.get("args", []))]:
+        value = token.split("=", 1)[1] if token.startswith("--") and "=" in token else token
+        if not value.startswith("--") and Path(value).is_file():
+            named.append(("the argument", value))
+    refuse_collisions(outputs, [(role, Path(path)) for role, path in named if path])
+
+
 def baseline_key(entry: dict, route: str, extra: Sequence[str]) -> dict:
     """What a saved run's digests depend on besides the requests and the build. Paths are left out: an artifact may move."""
     with Artifact(entry["model"]) as artifact:
@@ -388,17 +420,17 @@ def main() -> int:
         baseline = read_baseline(args.against, sent) if args.against else {}
         if args.record and args.record.exists():
             raise ValueError(f"{args.record}: exists already (a baseline is not written over)")
+        routes = ("reproducible", "lossless") if args.route == "both" else (args.route,)
+        check_destinations(args, models, routes)
     except (OSError, ValueError) as error:
         print(f"reproducible_digest: {error}", file=sys.stderr)
         return 2
-    routes = ("reproducible", "lossless") if args.route == "both" else (args.route,)
     differed, failed = [], []
     recorded: dict[str, dict] = {}
     for entry in models:
         for route in routes:
             title = " ".join(part for part in (entry["label"], route) if part)
-            # One run alone writes into --out; several each into <out>/<label>/<route>.
-            out = Path(args.out) if len(models) * len(routes) == 1 else Path(args.out, entry["label"] or "model", route)
+            out = run_directory(args, models, routes, entry["label"], route)
             both = entry.get("args", [])
             try:
                 out.mkdir(parents=True, exist_ok=True)
@@ -462,8 +494,14 @@ def main() -> int:
         print(f"saved {args.record}")
     runs = len(models) * len(routes)
     if runs > 1:
-        print(f"{runs - len(differed) - len(failed)} of {runs} runs the same; different: {', '.join(differed) or '-'}; "
-              f"failed: {', '.join(failed) or '-'}")
+        # A run that differed and failed a condition, or failed two, is one run.
+        failed_runs = list(dict.fromkeys(failed))
+        good = runs - len({*differed, *failed_runs})
+        if args.record:  # a recording compares nothing
+            print(f"{good} of {runs} runs gave their digests; failed: {', '.join(failed_runs) or '-'}")
+        else:
+            print(f"{good} of {runs} runs the same; different: {', '.join(differed) or '-'}; "
+                  f"failed: {', '.join(failed_runs) or '-'}")
     return 1 if differed else 2 if failed else 0
 
 

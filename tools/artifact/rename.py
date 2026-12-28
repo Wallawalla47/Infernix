@@ -107,9 +107,12 @@ def _renamed_report_text(entry: Path, moves: dict[Path, Path], artifact_id: str)
     Only the fields that name the moved output set change, and only where the whole value is one of
     the old files: `output`, and each `files` item (a path string or an object's `path`). A value names an
     old file by its bare name or by a path to it, relative or absolute whatever the spelling of the
-    invocation; it keeps its own form. Provenance and every other field are copied as they are, so a
-    source or companion whose name merely contains an old file name is left alone. A report that does not
-    parse or lacks that shape refuses the rename before anything moves."""
+    invocation; it keeps its own form. A relative path may start from any folder (the conversion's working
+    directory, which the report does not record): it is one of the old files when the report, which records
+    this artifact's id, lists the whole set (`moves`, the entry first) in order, and else the rename is
+    refused. An absolute path to another folder names another copy and stays. Provenance and every other
+    field are copied as they are, so a source or companion whose name merely contains an old file name is
+    left alone. A report that does not parse or lacks that shape refuses the rename before anything moves."""
     bare = {old.name: new.name for old, new in moves.items()}
     identity = {os.path.normcase(os.path.abspath(old)): new.name for old, new in moves.items()}
     report = entry.with_name(entry.name + REPORT_SUFFIX)
@@ -129,15 +132,28 @@ def _renamed_report_text(entry: Path, moves: dict[Path, Path], artifact_id: str)
             + f", not this artifact's {artifact_id}"
         )
 
+    def last_name(item: str) -> str:
+        return item.replace("\\", "/").rsplit("/", 1)[-1]  # either system may have written the report
+
     def moved(item: str) -> str:
         if item in bare:
             return bare[item]
-        base = os.path.basename(item)
+        base = last_name(item)
         try:
             new_name = identity.get(os.path.normcase(os.path.abspath(item))) if base else None
         except ValueError:
             new_name = None
-        return item[: len(item) - len(base)] + new_name if new_name is not None else item
+        if new_name is None:
+            if base not in bare or os.path.isabs(item):
+                return item
+            if not whole_set:
+                raise ArtifactError(
+                    f"{report}: cannot tell whether {item!r} is one of the files being renamed, because the report "
+                    "does not list the whole set; nothing was renamed. Move the report away, rename, then correct "
+                    "its paths and name it after the new entry"
+                )
+            new_name = bare[base]
+        return item[: len(item) - len(base)] + new_name
 
     files = value.get("files", [])
     if "output" in value and not isinstance(value["output"], str):
@@ -146,6 +162,8 @@ def _renamed_report_text(entry: Path, moves: dict[Path, Path], artifact_id: str)
         isinstance(item, str) or (isinstance(item, dict) and isinstance(item.get("path"), str)) for item in files
     ):
         raise ArtifactError(f"{report}: the report's files are not a list of path strings or objects with a path")
+    listed = [last_name(item["path"] if isinstance(item, dict) else item) for item in files]
+    whole_set = not listed or listed == list(bare)
     if "output" in value:
         value["output"] = moved(value["output"])
     for index, item in enumerate(files):
@@ -230,7 +248,13 @@ def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
     names.update({old.name: new.name for old, new in renames})
     with Artifact(entry) as current:
         entry_id = current.artifact_id.hex()
-    report_text, report_note = _renamed_report_text(entry, {entry: new_entry, **dict(renames)}, entry_id)
+        parts = [entry.parent / file.path for file in current.directory.files[1:]]
+    moves = {entry: new_entry, **{part: part for part in parts}, **dict(renames)}  # the whole set, the entry first
+    report_text, report_note = _renamed_report_text(entry, moves, entry_id)
+    # Listed by name before anything moves: a glob would read brackets in the entry's name as a pattern, and would
+    # list the new files where the new name begins with the old one.
+    prefix = os.path.normcase(entry.name + ".")
+    sidecars = [path for path in entry.parent.iterdir() if os.path.normcase(path.name).startswith(prefix)]
     old_report = entry.with_name(entry.name + REPORT_SUFFIX)
     new_report = new_entry.with_name(new_entry.name + REPORT_SUFFIX)
     staged = None
@@ -306,9 +330,8 @@ def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
         if staged is not None:
             staged.unlink(missing_ok=True)
     report = new_report if staged is not None else None
-    others = sorted(
-        str(path) for path in entry.parent.glob(entry.name + ".*") if path.is_file()
-    )
+    # The old names are gone by now; a file of the set that kept its name is not left behind.
+    others = sorted(str(path) for path in sidecars if path.is_file() and path not in moves.values())
     return {
         "entry": str(new_entry),
         "artifact_id": artifact_id,

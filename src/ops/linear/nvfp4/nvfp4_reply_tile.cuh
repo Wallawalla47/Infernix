@@ -175,9 +175,12 @@ struct Nvfp4TileRing {
         }
     }
     // The first warp, before a stage of chunk c: until every slice's chunks to c are written. One round trip looks at the next 32 (10 of each of three slices).
+    // After some 2^22 of them (seconds) it goes on without: the driver can lose the launch that writes the chunks when the memory is
+    // short, which the host's next wait reports (core/device.h), and nobody reads this tile's result then.
     __device__ __forceinline__ void await(int c) {
         if (!kAwaits || c < known) { return; }
         constexpr int kEach = 32 / S::kInner;
+        int looks           = 1 << 22;
         do {
             const int s = at.lane / kEach, look = known + at.lane % kEach;
             const unsigned there = __ballot_sync(0xffffffffU, s >= S::kInner || look >= at.chunks || nvfp4_tile_acquire(p.ready + (at.slice - at.inner + s) * at.chunks + look) != 0U);
@@ -188,7 +191,8 @@ struct Nvfp4TileRing {
                 if (missing != 0U) { ahead = min(ahead, __ffs(static_cast<int>(missing)) - 1); }
             }
             known += ahead;
-        } while (c >= known);
+        } while (c >= known && --looks != 0);
+        if (looks == 0) { known = at.chunks; }
         __syncwarp();
         if (at.lane == 0) { asm volatile("fence.proxy.async;" ::: "memory"); } // the blocks that said so wrote the chunks through the generic proxy
     }

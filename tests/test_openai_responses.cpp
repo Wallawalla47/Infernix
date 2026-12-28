@@ -1801,6 +1801,7 @@ int test_response_object() {
         make_openai_response_object("resp_test", 123, request, runtime, sample_outcome());
     const Json& response = built.body;
     int failures         = 0;
+    failures += check(response.at("temperature") == 0.6 && response.at("top_p") == 0.95, "the sampling settings come back as they were sent");
     const Json summary =
         Json::array({Json{{"type", "summary_text"}, {"text", kReasoningSummaryPlaceholder}}});
     failures += check(response.at("object") == "response" && response.at("status") == "completed" &&
@@ -2637,8 +2638,28 @@ int test_response_store_capacity_preflight() {
     failures += check(api_error([&] { check_openai_response_capacity(small, ordinary, {}); }).status == 0,
                       "an ordinary request was refused");
     const ApiError overflow = api_error([&] { small.put(record(ordinary, large)); });
-    failures += check(overflow.status == 500 && overflow.code == "response_store_capacity_exceeded",
-                      "an overflow only the output causes did not fail at commit");
+    failures += check(overflow.status == 500 && overflow.code == "response_store_capacity_exceeded" && overflow.never_retry,
+                      "an overflow only the output causes did not fail at commit, or asks the SDK to generate it again");
+    return failures;
+}
+
+// A call without parameters may come back with empty arguments, as on Chat; the cache key's limit counts characters.
+int test_empty_arguments_and_key_characters() {
+    int failures = 0;
+    const auto request = [](const std::string& arguments, const std::string& key) {
+        return Json{{"model", "m"},
+                    {"prompt_cache_key", key},
+                    {"input", Json::array({Json{{"type", "function_call"}, {"call_id", "c1"}, {"name", "now"}, {"arguments", arguments}},
+                                           Json{{"type", "function_call_output"}, {"call_id", "c1"}, {"output", "noon"}}})}};
+    };
+    std::string umlauts;
+    for (int i = 0; i < 64; ++i) { umlauts += "\xC3\xBC"; }
+    failures += check(api_error([&] { (void)parse_openai_responses_create_request(request("", umlauts), limits()); }).status == 0,
+                      "empty arguments of a returned call, or 64 characters of 128 bytes, are refused");
+    failures += check(api_error([&] { (void)parse_openai_responses_create_request(request("{}", umlauts + "x"), limits()); }).status == 400,
+                      "a cache key of 65 characters is accepted");
+    failures += check(api_error([&] { (void)parse_openai_responses_create_request(request("[]", "k"), limits()); }).status == 400,
+                      "arguments that are no object are accepted");
     return failures;
 }
 
@@ -3064,6 +3085,7 @@ int main() try {
     failures += test_explicit_rejections();
     failures += test_input_file_documents();
     failures += test_response_store_capacity_preflight();
+    failures += test_empty_arguments_and_key_characters();
     failures += test_result_identity_across_requests();
     failures += test_deferred_tools_and_hosted_search();
     failures += test_cancelled_stream_after_hosted_search_call();

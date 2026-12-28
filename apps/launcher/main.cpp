@@ -53,8 +53,8 @@ void set_launcher(Launcher* launcher) {
 void stop_launcher() {
     std::lock_guard lock(launcher_mutex());
     if (g_launcher == nullptr) { return; }
-    std::printf("\nstopping: the loaded model is stopped in order (it saves its caches)...\n");
-    std::fflush(stdout);
+    // Through the console's own thread: a console that takes no output (text selected in it) does not hold up the stop.
+    g_launcher->print_console("stopping: the loaded model is stopped in order (it saves its caches)...");
     g_launcher->stop();
 }
 

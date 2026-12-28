@@ -349,7 +349,8 @@ void Launcher::register_config_routes(const std::string& api) {
         for (const ScannedModel& other : scan.models) {
             for (const std::string& other_id : config_ids(other)) {
                 if (other_id == id || !iequals(effective_alias(other_id, other, scan), alias)) { continue; }
-                stored.alias = alias + "-" + id.substr(id.find('@') + 1, 4);
+                stored.alias         = alias + "-" + id.substr(id.find('@') + 1, 4);
+                stored.alias_settled = true;
                 store_.put_model_config(id, stored);
                 return;
             }
@@ -374,21 +375,29 @@ void Launcher::register_config_routes(const std::string& api) {
                         const ScannedModel& m    = *ref.model;
                         const bool named         = is_named_config(ref.id);
                         StoredModelConfig stored = store_.model_config(ref.id).value_or(StoredModelConfig{});
+                        const std::optional<std::string> settled = stored.alias_settled ? stored.alias : std::nullopt;
                         if (patch.contains("name") && named) {
                             const std::string name = trim(json_or<std::string>(patch, "name", ""));
                             if (name.empty()) { throw std::invalid_argument("a configuration needs a name"); }
+                            if (settled && name != stored.name) {
+                                stored.alias.reset();
+                                stored.alias_settled = false;
+                            }
                             stored.name = name;
                         }
                         if (patch.contains("alias")) {
                             const std::string alias     = trim(json_or<std::string>(patch, "alias", ""));
                             const std::string def_alias = config_default_alias(ref.id, m, scan);
-                            if (alias.empty() || alias == def_alias) {
+                            if (settled && alias == *settled) {
+                                // As the launcher gave it: the page sends it back with every change.
+                            } else if (alias.empty() || alias == def_alias) {
                                 // Back to the derived id: another configuration may have taken it meanwhile.
                                 if (stored.alias) { check_alias(def_alias, ref.id, scan); }
                                 stored.alias.reset();
                             } else {
                                 check_alias(alias, ref.id, scan);
-                                stored.alias = alias;
+                                stored.alias         = alias;
+                                stored.alias_settled = false;
                             }
                         }
                         if (patch.contains("listed")) { stored.listed = json_or<bool>(patch, "listed", true); }
@@ -509,6 +518,7 @@ void Launcher::register_config_routes(const std::string& api) {
                              // A named configuration keeps its name and model id, with the defaults.
                              reset.name  = stored ? stored->name : std::nullopt;
                              reset.alias = stored ? stored->alias : std::nullopt;
+                             reset.alias_settled = stored && stored->alias_settled;
                              reset.args  = model_default_args(*ref.model, scan);
                          }
                          store_.put_model_config(ref.id, reset);

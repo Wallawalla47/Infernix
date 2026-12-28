@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <chrono>
 #include <iostream>
@@ -374,6 +375,31 @@ int main() {
         failures += check(Json::parse(render_metrics_json(always))["engine"]["ablation"] == "always" &&
                               Json::parse(render_metrics_json(gated))["engine"]["ablation"] == "dynamic",
                           "engine.ablation: the sidecar on every request, or on those its gate cuts");
+    }
+    failures += check(root["engine"]["serving"].is_null(), "engine.serving: null when not supplied");
+    {
+        // What infernix-eval keeps predictions by: a changed ceiling is another server, a changed port is not.
+        ServeOptions options;
+        options.max_thinking_budget = 512;
+        const auto settings         = [](const ServeOptions& o, std::string adapter = {}) {
+            return serving_settings_json(o, std::array<ServingFile, 1>{{{"lora", std::move(adapter)}}});
+        };
+        const std::string first     = settings(options);
+        ServeOptions moved          = options;
+        moved.port                  = options.port + 1;
+        ServeOptions raised         = options;
+        raised.max_thinking_budget  = 2048;
+        failures += check(settings(moved) == first && settings(raised) != first &&
+                              settings(options, "a.safetensors;size=1;mtime=2") != settings(options, "a.safetensors;size=1;mtime=3"),
+                          "serving settings: the ceiling and a replaced adapter tell servers apart, the port does not");
+        MetricsJsonSnapshot served = snapshot;
+        served.serving             = first;
+        const Json serving         = Json::parse(render_metrics_json(served))["engine"]["serving"];
+        failures += check(serving["version"] == 1 && serving["max_thinking_budget"] == 512 &&
+                              serving["enable_thinking"].is_null() && serving["sampling"]["seed"].is_null() &&
+                              serving["files"]["lora"].is_null() &&
+                              serving["reasoning_loop"] == "off" && !serving.contains("port"),
+                          "engine.serving: versioned, unset options null");
     }
     failures += check(root["live"]["state"] == "generating", "live.state");
     failures += check(root["live"]["tok_s"].is_null(), "unmeasured rate is null");

@@ -102,7 +102,8 @@ private:
 
 // A reference window's stored target log-probabilities against the tokens they were scored for (`targets`, one per
 // position): a target in the row's top tokens must have that entry's log-probability, and one outside them cannot be
-// more probable than the row's last top token (candidates DR-485). Throws std::runtime_error naming the position.
+// more probable than the row's last top token (candidates DR-485), nor bring the listed probabilities and its own
+// above 1 (by more than kTopMassOvershoot). Throws std::runtime_error naming the position.
 void check_reference_targets(const ReferenceWindow& window, std::span<const TokenId> targets, std::uint32_t top_k,
                              const std::filesystem::path& path);
 

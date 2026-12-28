@@ -341,39 +341,6 @@ unsigned value_type(std::string_view text) {
     return ParameterTypes::kNumber;
 }
 
-// Whether a JSON number token (CallJson-accepted, no surrounding space) is a mathematical integer, read from its
-// decimals (RX-52: 1.5, 1e-1 and 0.01 are not; 42, 1.0, 10e-1 and 1e400 are): its significand's digits times
-// 10^(exponent - fraction digits) is an integer exactly when the significand is zero or its trailing zeros cover the
-// fraction digits the exponent leaves. The exponent saturates past the token's length (never an overflow).
-bool integral_number(std::string_view token) {
-    std::size_t at = token.starts_with('-') ? 1 : 0;
-    std::string digits; // the significand's digits, integer part then fraction
-    std::int64_t fraction = 0;
-    while (at < token.size() && std::isdigit(static_cast<unsigned char>(token[at]))) { digits.push_back(token[at++]); }
-    if (at < token.size() && token[at] == '.') {
-        ++at;
-        while (at < token.size() && std::isdigit(static_cast<unsigned char>(token[at]))) {
-            digits.push_back(token[at++]);
-            ++fraction;
-        }
-    }
-    std::int64_t exponent = 0;
-    if (at < token.size() && (token[at] == 'e' || token[at] == 'E')) {
-        ++at;
-        const bool negative = at < token.size() && token[at] == '-';
-        if (at < token.size() && (token[at] == '+' || token[at] == '-')) { ++at; }
-        const auto bound = static_cast<std::int64_t>(token.size()) + 1;
-        while (at < token.size() && std::isdigit(static_cast<unsigned char>(token[at]))) {
-            exponent = std::min(exponent * 10 + (token[at++] - '0'), bound);
-        }
-        if (negative) { exponent = -exponent; }
-    }
-    const std::size_t nonzero = digits.find_last_not_of('0');
-    if (nonzero == std::string::npos) { return true; } // zero
-    const auto trailing = static_cast<std::int64_t>(digits.size() - 1 - nonzero);
-    return fraction - exponent <= trailing;
-}
-
 // A notation call's arguments as JSON text: a value marked string="true" is its text; one marked string="false" is
 // the JSON it holds (its text when it holds none); otherwise the value is the JSON it holds when that is a type its
 // property declares (tool_parameter_types.h; any type when it declares none, a string never: a string value is its text)

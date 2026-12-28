@@ -1089,7 +1089,7 @@ Each exchange has the same structure:
   writes `agent_error`, skips the computation (outputs are undefined), and the engine worker turns
   that round into an Engine-wide failure ([engine architecture §7.4](engine-architecture.md)). Host
   agents have a 2 s watchdog on `round_done` progress. Exception (n-gram S2, §12.3): the gate
-  before `ple_embed` (`upload_pinned_when`) waits up to 500 ms on Windows or 120 s elsewhere,
+  before `ple_embed` (`upload_pinned_when`) waits up to 500 ms on Windows and WSL2 or 120 s elsewhere,
   then reports through the device error word and skips its copy (a trap until 2026-10-31).
 
 ### 8.3 Per-layer kernel sequence and time budget
@@ -2246,11 +2246,11 @@ and a trap names no site (#48's `cudaErrorIllegalInstruction`). The GGUF token e
 (`kErrorTokenId`, zeros for that column) and the CPU expert wait without a heartbeat (2 s, then
 `kErrorHostSilent`) changed the same way; no device trap remains.
 
-**Windows row waits (2026-12-24, #125).** `kRowGateTimeoutNs` gives the GPU 500 ms from the start
+**Windows row waits (2026-12-24, #125; WSL2 since 2026-12-27).** `row_gate_timeout_ns` gives the GPU 500 ms from the start
 of polling at PLE, leaving headroom under WDDM's default two-second timeout. This applies to both
-direct BF16 and encoded rows in gated prefill, plain decode and verification. Other platforms keep
-120 s. The separate commit gate has no disk read and keeps its own bound. A slow host read can now
-cost the requests in the round on Windows. The GPU records the recoverable fault and drains while
+direct BF16 and encoded rows in gated prefill, plain decode and verification. Under WSL2 the Windows
+host's scheduler owns the card, so the same bound holds there. A Linux of its own keeps 120 s. The separate commit gate has no disk read and keeps its own bound. A slow host read can now
+cost the requests in the round there. The GPU records the recoverable fault and drains while
 the host finishes the read. This neither cancels I/O nor guarantees that WDDM can preempt the graph.
 The reset in #125 followed a stall of unknown origin. The Windows `expert_fault` Engine test delays
 one plain decode publication by 900 ms and checks the timeout, prefix eviction and next cold result.
@@ -14345,7 +14345,7 @@ When the implementation lands:
 | Prefix cache: drafter state wrong after a resume; copy-engine FIFO (restores ahead of inputs: H2D FIFO measured, §19.2; bulk D2H ahead of per-round readbacks: unverified, prefix M0) | Lower acceptance, invisible at C = 1 greedy; stalled rounds | Bitwise drafter oracle D1, `mtp_cells`, counters; restores after the call's inputs; M0 decides `download_pinned` (§19.3.1) |
 | Vision: M-RoPE plumbing in every attention call, invisible below 2,051 tokens; lending across three streams; new BF16 routes also change Qwen3.5 and Quasar vision | Silent output change; corrupt frames; slower images | Bitwise text logits against HEAD, index-key taps, a mandatory > 2K case; load serial, lease waits, C = 2 stress; routes measured first, Qwen3.5 requalified (§19.3.2) |
 | Q8: T > 8 costs rest on one measured MMA point; K1b's redundant partial reads; Phase 1b moves tg512 baselines | Smaller gains | M1 sweep with per-shape thresholds; last-arriver fallback; identical-id workloads (§19.3.3) |
-| N-gram gate under WDDM | A TDR resets the display and other sessions | Limit the GPU wait to 500 ms on Windows and fail the round through the error word (§12.3) |
+| N-gram gate under WDDM | A TDR resets the display and other sessions | Limit the GPU wait to 500 ms on Windows and WSL2 and fail the round through the error word (§12.3) |
 | Gains near noise (n-gram) and a ±30 % C > 1 model (verification ~20 % optimistic) | Inconclusive steps | Measure-first gates (S0; S3 at ≥ 0.15 ms; concurrency S2 table); ABBA; S6 + S7 only if they beat the gate everywhere |
 | Tracks edit the same code | Conflicts, silent regressions | §19.3.0's rules and merge order: `ProgramImpl` declared in `program_impl.h` first (`54deaa2bc`); concurrency owns `cpu_plan`, `cpu_wait` and `stage_kernel` (S3-S5 before Q8 Phase 2 and prefix P7; one `cpu_wait` grid for copying and L2 warming); Q8 Phase 0 before S6, whose −1 skip covers the small dispatch and `moe_combine`; n-gram S1 owns `read_rows` (vision V6 adds no copy); vision's io-placement assertion and the text bit-identity gate after every merge; the prefix tier reserves Vision's pageable media budget (vision rev 2 pins only the tower) |
 | Concurrency S7: greedy output at C > 1 differs from C = 1 at near-ties once B·W > 8 | Concurrency-dependent output | Asked at the decision point after S5 (+20-30 % at C = 2, model); otherwise the gate stays (§19.3.5) |

@@ -13,7 +13,6 @@ namespace infernix {
 // Physical Host memory the OS can hand out now without paging: free plus reclaimable file cache
 // (Windows ullAvailPhys, Linux MemAvailable). Callers that lock large Host blocks check it first,
 // since pinned pages cannot be paged out and an oversized lock pushes other processes to swap.
-[[nodiscard]] std::uint64_t available_host_memory_bytes();
 
 // Copies `bytes` from `source` to `destination` with streaming (non-temporal) stores where the CPU has them (x86-64,
 // both pointers 16-byte aligned and `bytes` a multiple of 16; memcpy otherwise), visible to other threads on return.
@@ -24,7 +23,7 @@ void copy_streaming(void* destination, const void* source, std::size_t bytes) no
 // One reading of the Host memory a startup ledger plans against.
 struct HostMemorySnapshot {
     std::uint64_t total_physical = 0;
-    // As available_host_memory_bytes, lowered on Linux to what the process's cgroup still allows.
+    // Free now (Windows ullAvailPhys, Linux MemAvailable, lowered to what the process's cgroup still allows).
     std::uint64_t available_physical = 0;
     // Memory the OS can still commit (Windows ullAvailPageFile: the commit limit less what is
     // committed; Linux: MemAvailable plus free swap, as Linux commits lazily).
@@ -53,6 +52,9 @@ struct HostMemorySnapshot {
 [[nodiscard]] bool host_is_wsl() noexcept;
 // The test of host_is_wsl on a kernel release string (/proc/sys/kernel/osrelease).
 [[nodiscard]] bool kernel_release_is_wsl(std::string_view release) noexcept;
+// Whether Windows' WDDM schedules this process's GPU work, and resets the card when some of it does not yield within two
+// seconds (its default): on Windows, and under WSL2, where the card is the Windows host's.
+[[nodiscard]] bool gpu_under_wddm() noexcept;
 
 // Keeps at least `bytes` of this process resident (Windows: a hard minimum working set), so a small
 // RAM reserve trims other programs before Infernix's own pageable memory. Empty on success and where

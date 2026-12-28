@@ -38,6 +38,8 @@ struct ApiError {
     std::optional<ContextLengthDetails> context_length;
     // A queue-pressure answer's Retry-After (seconds; 0 sends none): the server's admission window.
     std::uint32_t retry_after_seconds = 0;
+    // The same request would end the same way after the same work: x-should-retry: false, which the SDKs follow for a 500.
+    bool never_retry = false;
 };
 
 // The 500 for an exception a request's handling did not expect, with its message. `type` is the protocol's name for
@@ -153,6 +155,9 @@ struct ContentPart {
     bool derived = false;
     // An image or video whose bytes resolve_documents already read and charged to that budget.
     bool charged = false;
+    // A note that stands for a tool result's image or video (omit_tool_result_media): the tool-loop guard, which does not
+    // compare media, must not take two such notes for the same result (IC-D412).
+    bool omitted_media = false;
     // The longest side, in pixels, the image is scaled to before the Vision frontend; 0 = the model's
     // native geometry. OpenAI's detail 'low' sets kLowDetailLongSide (image_detail_long_side).
     std::uint32_t image_max_long_side = 0;

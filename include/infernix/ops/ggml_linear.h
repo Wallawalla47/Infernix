@@ -36,7 +36,7 @@ enum class GgmlLayout : std::uint8_t { Rows, Tiles16 };
  */
 struct GgmlSegment {
     QType format              = QType::GGML_Q6_K;
-    const std::uint8_t* data  = nullptr; // device-visible
+    const std::uint8_t* data  = nullptr; // device-visible, to the next multiple of four bytes behind its last row (read as words)
     std::int32_t rows         = 0;
     std::int32_t out_offset   = 0;
     std::int32_t output       = 0;

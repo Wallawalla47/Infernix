@@ -62,7 +62,8 @@ struct TargetAttentionCall {
     bool whole                   = false; // no row's segments across CTAs: no scratch
     bool aligned                 = false; // every lane's first position is a multiple of four: no row starts within a block
     // Another codec than Bf16: history_k and history_v are a head's codes [2, slots] (kv_row_bytes), these its side records [2, slots].
-    // No trial rows.
+    // No trial rows. The records of a whole 64-key unit are read at once, those of positions behind the last row too (and not used):
+    // `slots` is a multiple of 64.
     ops::inkling2::KvCodec codec    = ops::inkling2::KvCodec::Bf16;
     const std::uint16_t* history_ks = nullptr;
     const std::uint16_t* history_vs = nullptr;

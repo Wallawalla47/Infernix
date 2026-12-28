@@ -46,7 +46,7 @@ and the chunk size only picks the scatter. So:
 | `infernix-certify` | references, noise twins, teacher-forced prefill and decode arms, and reference-conformance captures. A position's top-1 agrees in every arm when the evaluated top token is the reference's or the reference's ties it at the top (exact ties, common with `--logits-dtype bf16`, are matches; since 2026-11-26 the prefill arm, which had compared ids, counts them as the decode arm does) |
 | `tools/quality/iqs.py`, `certify.py`, `iqs_e2e.py`, `shadow/` | decisions over stored runs, the certification run, its end-to-end checks and its reference conformance |
 | `infernix-certify reference --format llama-kld`, `prefill`/`decode --llama-base`, `llama-compare`, `llama-rows` | the exact reference as llama.cpp's `_logits_` base file, which `llama-perplexity --kl-divergence` scores llama.cpp against, and arms scored against it with llama.cpp's definitions and summary (`apps/certify/llama_kld.h`): Infernix on the prompt path (each chunk in one pass) and the decode path (the first half prefilled, the rest forced through decode steps in one request), another engine's logits rows |
-| `tools/quality/llama_kld.py` | those arms' published statistics (perplexity, mean KLD, KLD 99.9 %, top-1 agreement) with chunk-bootstrap intervals, paired differences, and llama-perplexity's printout read line by line |
+| `tools/quality/llama_kld.py` | those arms' published statistics (perplexity, mean KLD, KLD 99.9 %, top-1 agreement) with chunk-bootstrap intervals, paired differences (mean KLD and KLD 99.9 % only between arms of one KL definition, full or observed tokens plus one bucket), and llama-perplexity's printout read line by line (an inf or nan is never the same) |
 | `tools/quality/engine_compare.py` | one weight set's comparison as an ordered, resumable run: the reference, noise twins, Infernix with fast paths off, its defaults, each fast path alone, other engines; and its report |
 
 A reference's parts must describe one reference: each records its identity (the artifact's files, the entry and every
@@ -56,7 +56,8 @@ are refused. Parts written before 2026-12-14 record no identity and are checked 
 artifact's file name among them (`verify` says the provenance is incomplete; a noisy one needs its `--noise-units`
 and `--noise-scale` named). `verify` refuses a window outside the corpus set and a run that compares
 none. A reference row whose log-probabilities exceed 0, or whose top probabilities sum above 1, by more than FP32
-rounding (10^-3) is refused, as is such a pair in a divergence. The llama.cpp arms refuse a row holding NaN or +inf (a
+rounding (10^-3) is refused, as is such a pair in a divergence, and so is a row whose unlisted target's probability
+brings the sum above that. The llama.cpp arms refuse a row holding NaN or +inf (a
 finite logit `--round-logits bf16` carried past BF16's largest) and one whose logits share an offset so large that
 llama.cpp's FP32 arithmetic loses its normalization (more than 10^-3 nats, possible only where the largest logit is
 32,768 or more in magnitude), naming the row.

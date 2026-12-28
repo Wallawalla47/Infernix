@@ -43,34 +43,99 @@ std::filesystem::path home_dir() {
     return std::filesystem::current_path();
 }
 
+struct MemoryFile {
+    Json value       = Json::object();
+    bool found       = false; // `value` is from the file or its backup
+    bool unreadable  = false; // the one that counts could not be read: `value` may be older than it
+    bool damaged     = false; // the file was no JSON object and is now beside it
+    bool backup_used = false;
+};
+
 // The memory file, or (when it is missing or not valid JSON) the previous one each save keeps beside it
-// (write_file_atomic's backup), or defaults.
-Json read_json(const std::filesystem::path& path) {
-    if (const std::optional<std::string> text = read_file(path)) {
+// (write_file_atomic's backup), or defaults. A file that cannot be read is neither: the backup then only stands in.
+MemoryFile read_memory(const std::filesystem::path& path, const std::chrono::milliseconds patience) {
+    MemoryFile out;
+    // False when the text is no JSON object.
+    const auto take = [&out](const std::string& text) {
         Json value;
         try {
-            value = Json::parse(*text);
-        } catch (const Json::exception&) { value = Json(); }
-        if (value.is_object()) { return value; }
-        // Not valid JSON, or valid JSON of another shape: unreadable. Keep the file for the user, and take the
-        // backup, as for a corrupt file.
-        std::error_code ignored;
+            value = Json::parse(text);
+        } catch (const Json::exception&) { return false; }
+        if (!value.is_object()) { return false; }
+        out.value = std::move(value);
+        out.found = true;
+        return true;
+    };
+    const FileRead file = read_file_state(path, patience);
+    if (file.state == FileState::Read) {
+        if (take(file.text)) { return out; }
+        // Not valid JSON, or valid JSON of another shape. Keep the file for the user, and take the backup.
+        std::error_code failed;
         std::filesystem::path aside = path;
         aside += ".unreadable";
-        std::filesystem::rename(path, aside, ignored);
-        std::fprintf(stderr, "launcher: %s was not a JSON object; moved aside\n", path_utf8(path).c_str());
+        std::filesystem::rename(path, aside, failed);
+        out.unreadable = static_cast<bool>(failed); // not kept yet, so not written over
+        out.damaged    = !failed;
     }
+    out.unreadable                     = out.unreadable || file.state == FileState::Unreadable;
     const std::filesystem::path backup = backup_path(path);
-    if (const std::optional<std::string> text = read_file(backup)) {
-        try {
-            Json value = Json::parse(*text);
-            if (value.is_object()) {
-                std::fprintf(stderr, "launcher: %s used\n", path_utf8(backup).c_str());
-                return value;
+    const FileRead previous            = read_file_state(backup, patience);
+    if (previous.state == FileState::Read && take(previous.text)) { out.backup_used = true; }
+    out.unreadable = out.unreadable || previous.state == FileState::Unreadable;
+    return out;
+}
+
+// A list whose entries are told apart by their "id": the API keys and the download jobs.
+bool records(const Json& list) {
+    return list.is_array() && std::all_of(list.begin(), list.end(), [](const Json& entry) {
+        return entry.is_object() && entry.contains("id") && entry["id"].is_string();
+    });
+}
+
+// `disk` with what changed from `base` to `mine`: objects member by member, lists of records record by record,
+// anything else whole.
+Json with_edits(Json disk, const Json& base, const Json& mine) {
+    if (mine == base) { return disk; }
+    if (disk.is_object() && base.is_object() && mine.is_object()) {
+        for (const auto& [name, value] : base.items()) {
+            if (!mine.contains(name)) { disk.erase(name); }
+        }
+        for (const auto& [name, value] : mine.items()) {
+            const bool was = base.contains(name);
+            if (was && base[name] == value) { continue; }
+            if (!disk.contains(name)) {
+                disk[name] = value;
+                continue;
             }
-        } catch (const Json::exception&) {}
+            // Not there at the start but on disk (a start without a backup): only what it holds is a change.
+            const Json before = was ? base[name]
+                                : value.is_object() ? Json::object()
+                                : value.is_array() ? Json::array()
+                                                   : Json();
+            disk[name] = with_edits(disk[name], before, value);
+        }
+        return disk;
     }
-    return Json::object();
+    if (!records(disk) || !records(base) || !records(mine)) { return mine; }
+    const auto find = [](const Json& list, const Json& id) {
+        return std::find_if(list.begin(), list.end(), [&](const Json& entry) { return entry["id"] == id; });
+    };
+    Json out = Json::array();
+    for (const Json& entry : disk) { // removed since the start: gone from the disk's list too
+        if (find(base, entry["id"]) == base.end() || find(mine, entry["id"]) != mine.end()) { out.push_back(entry); }
+    }
+    for (const Json& entry : mine) {
+        const auto was = find(base, entry["id"]);
+        if (was != base.end() && *was == entry) { continue; }
+        const auto here =
+            std::find_if(out.begin(), out.end(), [&](const Json& other) { return other["id"] == entry["id"]; });
+        if (here == out.end()) {
+            out.push_back(entry);
+        } else {
+            *here = with_edits(*here, was == base.end() ? Json::object() : *was, entry);
+        }
+    }
+    return out;
 }
 
 int clamp_int(const Json& value, int low, int high, int fallback) {
@@ -314,7 +379,70 @@ std::filesystem::path Store::memory_file() const { return data_dir_ / kMemoryFil
 
 void Store::load() {
     std::unique_lock lock(mutex_);
-    const Json memory   = read_json(memory_file());
+    const MemoryFile memory = read_memory(memory_file(), kFilePatience);
+    if (memory.damaged) {
+        std::fprintf(stderr, "launcher: %s was not a JSON object; moved aside\n", path_utf8(memory_file()).c_str());
+    }
+    if (memory.backup_used) {
+        std::fprintf(stderr, "launcher: %s used\n", path_utf8(backup_path(memory_file())).c_str());
+    }
+    apply_locked(memory.value);
+    if (memory.unreadable) {
+        held_      = true;
+        held_base_ = state_locked();
+        // Said once; the launcher's event log takes it (take_save_failure).
+        save_failure_ = "cannot read " + path_utf8(memory_file()) +
+                        " (another program holds it, or it may not be read): "
+                        "it is left as it is, and changes made meanwhile are written once it can be read";
+        return;
+    }
+    // First run: write the file so the user can find and back it up.
+    if (!std::filesystem::exists(memory_file())) { save(lock); }
+}
+
+bool Store::take_up_locked() {
+    if (!held_) { return true; }
+    const MemoryFile memory = read_memory(memory_file(), {});
+    if (memory.unreadable) { return false; }
+    const Json mine = state_locked();
+    // Nothing on disk any more: what is in memory is all there is.
+    Json merged = memory.found ? with_edits(memory.value, held_base_, mine) : mine;
+    // The end of the last key closes remote management (remove_api_key), also one removed while the others were unknown.
+    const auto keys = [](const Json& state) {
+        const Json settings = state.value("settings", Json::object());
+        return settings.is_object() ? settings.value("api_keys", Json::array()).size() : 0;
+    };
+    if (memory.found && keys(memory.value) != 0 && keys(merged) == 0) { merged["settings"]["allow_remote_admin"] = false; }
+    apply_locked(merged);
+    held_      = false;
+    held_base_ = Json();
+    taken_up_  = true;
+    return true;
+}
+
+bool Store::keys_unknown() const {
+    std::lock_guard lock(mutex_);
+    return held_ && settings_.api_keys.empty();
+}
+
+bool Store::take_up() {
+    std::unique_lock lock(mutex_);
+    if (held_ && std::chrono::steady_clock::now() >= next_read_) {
+        next_read_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        if (take_up_locked()) {
+            save(lock);
+            lock.lock();
+        }
+    }
+    return std::exchange(taken_up_, false);
+}
+
+void Store::apply_locked(const Json& memory) {
+    settings_ = Settings{};
+    models_.clear();
+    last_model_.reset();
+    artifacts_.clear();
+    former_.clear();
     const Json settings = memory.value("settings", Json::object());
     apply_settings(settings_, settings);
     if (settings.is_object()) { settings_.api_keys = read_api_keys(settings); }
@@ -325,7 +453,8 @@ void Store::load() {
             StoredModelConfig config;
             if (value.contains("name") && value["name"].is_string()) { config.name = value["name"].get<std::string>(); }
             if (value.contains("alias") && value["alias"].is_string()) {
-                config.alias = value["alias"].get<std::string>();
+                config.alias         = value["alias"].get<std::string>();
+                config.alias_settled = value.contains("alias_settled") && value["alias_settled"] == true;
             }
             config.listed = json_or<bool>(value, "listed", true);
             if (value.contains("args") && value["args"].is_array()) {
@@ -369,8 +498,6 @@ void Store::load() {
     }
     downloads_ = memory.value("downloads", Json::array());
     if (!downloads_.is_array()) { downloads_ = Json::array(); }
-    // First run: write the file so the user can find and back it up.
-    if (!std::filesystem::exists(memory_file())) { save(lock); }
 }
 
 Settings Store::settings() const {
@@ -481,7 +608,19 @@ std::vector<Store::ArtifactMove> Store::follow_artifacts(const std::vector<Artif
         });
         if (now != scanned.end()) { moved.push_back({old_key, now->key, named.contains(old_key)}); }
     }
-    for (const auto& [old_key, new_key, settings] : moved) {
+    // Two configured models where one now is: merging their settings would drop one of each pair that collides, so
+    // neither moves and each keeps its own. Said once a run; with one of the files gone, the other's settings move.
+    std::map<std::string, int> claims;
+    for (const ArtifactMove& move : moved) {
+        if (move.settings) { ++claims[move.to]; }
+    }
+    std::vector<ArtifactMove> ambiguous;
+    std::erase_if(moved, [&](const ArtifactMove& move) {
+        if (!move.settings || claims.at(move.to) < 2) { return false; }
+        if (ambiguous_.insert(move.from).second) { ambiguous.push_back({move.from, move.to, false, true}); }
+        return true;
+    });
+    for (const auto& [old_key, new_key, settings, unused] : moved) {
         for (auto& [former, current] : former_) {
             if (current == old_key) { current = new_key; }
         }
@@ -499,11 +638,13 @@ std::vector<Store::ArtifactMove> Store::follow_artifacts(const std::vector<Artif
         named.erase(old_key);
         named.insert(new_key);
     }
-    // Where everything found is, and where what the settings name was last.
-    std::map<std::string, std::pair<std::string, std::string>> artifacts;
-    for (const std::string& key : named) {
-        if (const auto was = artifacts_.find(key); was != artifacts_.end()) { artifacts.insert(*was); }
-    }
+    // Where everything found is, and where what is gone was last: a drive not there yet, or a file between its removal
+    // and its replacement, is followed when it is back, also by a chat that nothing else names. What another model has
+    // taken the place of is forgotten, unless the settings name it.
+    std::set<std::string> taken;
+    for (const ArtifactSeen& model : scanned) { taken.insert(model.paths.begin(), model.paths.end()); }
+    std::map<std::string, std::pair<std::string, std::string>> artifacts = artifacts_;
+    std::erase_if(artifacts, [&](const auto& entry) { return !named.contains(entry.first) && taken.contains(entry.second.first); });
     for (const ArtifactSeen& model : scanned) {
         if (!model.paths.empty()) { artifacts.insert_or_assign(model.key, std::pair(model.paths.front(), model.family)); }
     }
@@ -513,6 +654,7 @@ std::vector<Store::ArtifactMove> Store::follow_artifacts(const std::vector<Artif
         artifacts_ = std::move(artifacts);
         save(lock);
     }
+    moved.insert(moved.end(), ambiguous.begin(), ambiguous.end());
     return moved;
 }
 
@@ -540,11 +682,15 @@ bool Store::forget_model(const std::string& artifact_key) {
     std::unique_lock lock(mutex_);
     const auto names = [&](const std::optional<std::string>& id) { return id && artifact_key_of(*id) == artifact_key; };
     const bool is_default = names(settings_.default_model), is_last = names(last_model_);
-    if (!is_default && !is_last) { return false; }
     if (is_default) { settings_.default_model.reset(); }
     if (is_last) { last_model_.reset(); }
-    save(lock);
-    return true;
+    // Deleted, not merely away: a later model at its path is not its update. A route's target keeps its place, by which
+    // the router knows it was deleted and skips it.
+    const bool routed = std::any_of(settings_.model_routes.begin(), settings_.model_routes.end(),
+                                    [&](const ModelRoute& route) { return names(route.target); });
+    const bool dropped = !routed && artifacts_.erase(artifact_key) != 0;
+    if (is_default || is_last || dropped) { save(lock); }
+    return is_default || is_last;
 }
 
 bool Store::add_api_key(const ApiKey& key) {
@@ -649,12 +795,13 @@ void Store::set_downloads(const Json& jobs) {
     save(lock);
 }
 
-void Store::save(std::unique_lock<std::mutex>& lock) const {
+Json Store::state_locked() const {
     Json models = Json::object();
     for (const auto& [key, config] : models_) {
         Json value = {{"listed", config.listed}};
         if (config.name) { value["name"] = *config.name; }
         if (config.alias) { value["alias"] = *config.alias; }
+        if (config.alias && config.alias_settled) { value["alias_settled"] = true; }
         if (config.args) { value["args"] = *config.args; }
         if (!config.env.empty()) {
             Json env = Json::array();
@@ -667,13 +814,21 @@ void Store::save(std::unique_lock<std::mutex>& lock) const {
     }
     Json artifacts = Json::object();
     for (const auto& [key, seen] : artifacts_) { artifacts[key] = {{"path", seen.first}, {"family", seen.second}}; }
-    const Json memory = {{"schema", kSchema},
-                         {"settings", settings_file_json(settings_)},
-                         {"models", models},
-                         {"artifacts", artifacts},
-                         {"former_ids", former_},
-                         {"last_model", last_model_ ? Json(*last_model_) : Json(nullptr)},
-                         {"downloads", downloads_}};
+    return {{"schema", kSchema},
+            {"settings", settings_file_json(settings_)},
+            {"models", models},
+            {"artifacts", artifacts},
+            {"former_ids", former_},
+            {"last_model", last_model_ ? Json(*last_model_) : Json(nullptr)},
+            {"downloads", downloads_}};
+}
+
+void Store::save(std::unique_lock<std::mutex>& lock) {
+    if (!take_up_locked()) { // held: the change stays in memory until the file can be read
+        lock.unlock();
+        return;
+    }
+    const Json memory = state_locked();
     // The change stays in memory when it cannot be saved (and is saved again by the next change); the launcher's
     // event log reports the failure (take_save_failure).
     // Nothing is printed here: a console with selected text holds the write until a click, and every request waits for

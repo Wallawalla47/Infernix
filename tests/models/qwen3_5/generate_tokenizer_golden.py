@@ -50,6 +50,8 @@ def main() -> int:
         (target / name).write_bytes(payload)
 
     tokenizer = Tokenizer.from_str(resources["tokenizer.json"].decode("utf-8"))
+    if hasattr(tokenizer, "compile"):  # tokenizers 1.x: only the compiled form encodes
+        tokenizer = tokenizer.compile()
     cases = []
     for text in corpus(QWEN_EXTRA):
         cases.append({"text": text, "ids": tokenizer.encode(text, add_special_tokens=False).ids})

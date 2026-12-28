@@ -537,6 +537,7 @@ std::optional<GenerationRequest> omit_tool_result_media(const GenerationRequest&
             part.text = std::string(kind == ContentKind::Image ? kToolImageOmittedNote : kToolVideoOmittedNote);
             part.type_raw = "text";
             part.source   = {};
+            part.omitted_media = true;
         }
     }
     return out;

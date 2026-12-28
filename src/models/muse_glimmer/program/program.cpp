@@ -123,6 +123,10 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     if (spec.gated) {
         plan.cut_lanes = layout.add_tensor(DType::U8, {static_cast<int>(spec.lanes)}, 256, "Muse cut lanes");
     }
+    if (spec.score_rows != 0) {
+        plan.score_columns = layout.add(static_cast<std::size_t>(spec.chunk) * kTargetHiddenSize * 2, 256, "Muse scored columns");
+        plan.score_words   = layout.add(static_cast<std::size_t>(spec.chunk) * kScoreWords * 4, 256, "Muse scored values");
+    }
     plan.bytes = layout.finish(256);
     return plan;
 }

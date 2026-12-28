@@ -653,6 +653,12 @@ std::string text_delta_event(int index, const std::string& text) {
 
 std::vector<std::string> AnthropicMessagesStream::content_delta(const std::string& text) {
     if (!started_ || finished_) { throw std::logic_error("invalid Anthropic text delta state"); }
+    // A round gives its text before its calls' steps, and a later call that turns out to be text (Muse, when its two names
+    // differ) can come in the round in which the call before it ends: the text waits until that call's block has closed.
+    if (!calls_.empty() && !calls_.back().complete && !calls_.back().closed) {
+        held_ += text;
+        return {};
+    }
     std::vector<std::string> events = close_thinking();
     content_ += text;
     if (!citations_) {
@@ -726,7 +732,11 @@ std::vector<std::string> AnthropicMessagesStream::close_generation(const Generat
     const std::string reasoning_suffix = outcome.reasoning.substr(reasoning_.size());
     if (!reasoning_suffix.empty()) { append(events, reasoning_delta(reasoning_suffix)); }
     const std::string content_suffix = outcome.text.substr(content_.size());
-    if (!content_suffix.empty()) { append(events, content_delta(content_suffix)); }
+    held_.clear(); // it is in the suffix
+    if (!content_suffix.empty()) {
+        append(events, close_call()); // one that the turn's end cut
+        append(events, content_delta(content_suffix));
+    }
     append(events, flush_citations());
     append(events, close_thinking());
     append(events, close_text());
@@ -768,11 +778,16 @@ std::vector<std::string> AnthropicMessagesStream::tool_call_delta(const infernix
                                                    {"partial_json", delta.arguments}}}}));
     }
     if (delta.complete) {
+        append(events, close_call());
         call.complete = true;
-        events.push_back(event("content_block_stop",
-                               Json{{"type", "content_block_stop"}, {"index", call.index}}));
+        if (!held_.empty()) { append(events, content_delta(std::exchange(held_, {}))); }
     }
     return events;
+}
+
+std::vector<std::string> AnthropicMessagesStream::close_call() {
+    if (calls_.empty() || std::exchange(calls_.back().closed, true)) { return {}; }
+    return {event("content_block_stop", Json{{"type", "content_block_stop"}, {"index", calls_.back().index}})};
 }
 
 std::vector<ToolCall> AnthropicMessagesStream::identify_calls(const GenerationOutcome& outcome) const {
@@ -798,10 +813,7 @@ std::vector<std::string> AnthropicMessagesStream::call_blocks(const AnthropicRes
                       calls_[position].call.arguments_json == call.arguments_json;
         }
         if (!matches) { throw std::logic_error("streamed Anthropic tool calls do not match terminal output"); }
-        if (!calls_.back().complete) {
-            events.push_back(event("content_block_stop",
-                                   Json{{"type", "content_block_stop"}, {"index", calls_.back().index}}));
-        }
+        append(events, close_call());
     }
     // Free tool output's calls arrive whole.
     for (std::size_t position = calls_.empty() ? 0 : segment.calls.size(); position < segment.calls.size();

@@ -9,10 +9,10 @@ import { envNamesCaseless, envRowProblem, idleMinutes, rebaseDraft, sameEnv } fr
 import { FAMILY_ORDER, formatSeconds } from "@/lib/format";
 import { routeOfHref } from "@/lib/leave-guard";
 import { adapterFolderName, fitOnPc, hasDrafterFor, hasNgramVolumeFor, inLibrary, preselectsDrafter } from "@/lib/library";
-import { cleanPath, parseRepo, pathCrumbs } from "@/lib/utils";
+import { cleanPath, copyText, parseRepo, pathCrumbs, radioStep } from "@/lib/utils";
 import { controlFor, FORM_SECTIONS } from "@/pages/configure/options";
 
-export function run(): string[] {
+export async function run(): Promise<string[]> {
   const failures: string[] = [];
   const check = (ok: boolean, what: string) => {
     if (!ok) failures.push(what);
@@ -237,6 +237,60 @@ export function run(): string[] {
     check(inLibrary(official, holding({ key: official.artifact_id, name: "qwen3_8_27b", file_name: "qwen3_8_27b_nvfp4.ninfer" })), "an installed copy is recognised by its artifact id");
     check(!inLibrary(official, holding({ key: "0".repeat(32), name: "qwen3_8_27b", file_name: "qwen3_8_27b_nvfp4.ninfer" })), "...and another artifact is not");
     check(inLibrary(official, holding({ key: "0".repeat(32), name: "x", file_name: "Qwen3.8-27B-nvfp4-NInfer.ninfer" })), "a version with an id of its own is recognised by its name");
+  }
+
+  // The arrow keys walk a radio group and wrap around; other keys are left to the page.
+  check(radioStep("ArrowDown", 2, 3) === 0 && radioStep("ArrowUp", 0, 3) === 2 && radioStep("ArrowRight", 0, 3) === 1, "the arrows move the choice and wrap");
+  check(radioStep("Home", 2, 3) === 0 && radioStep("End", 0, 3) === 2 && radioStep("Tab", 0, 3) === null, "Home, End, and no other key");
+
+  // Without the clipboard API (http on a LAN address) the text is copied from a field inside the open dialog: a dialog takes
+  // the focus back from anything outside it, and the copy with it.
+  {
+    const before = { document: globalThis.document, navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"), window: globalThis.window, element: globalThis.HTMLElement };
+    class Element {
+      children: Element[] = [];
+      style = {};
+      value = "";
+      constructor(readonly role: string, readonly parent: Element | null = null) {}
+      setAttribute() {}
+      appendChild(child: Element) {
+        this.children.push(child);
+      }
+      removeChild(child: Element) {
+        this.children = this.children.filter((other) => other !== child);
+      }
+      select() {
+        page.selected = this;
+      }
+      focus() {
+        page.activeElement = this;
+      }
+      closest(): Element | null {
+        return ["dialog", "alertdialog", "menu"].includes(this.role) ? this : (this.parent?.closest() ?? null);
+      }
+    }
+    const body = new Element("body");
+    const dialog = new Element("dialog", body);
+    const button = new Element("button", dialog);
+    const page = {
+      body,
+      activeElement: button,
+      selected: null as Element | null,
+      copied: "",
+      createElement: () => new Element("textarea"),
+      execCommand() {
+        const inside = dialog.children.includes(this.selected as Element); // what a focus trap lets keep its selection
+        this.copied = inside ? (this.selected as Element).value : "";
+        return inside;
+      },
+    };
+    Object.assign(globalThis, { document: page, window: { isSecureContext: false }, HTMLElement: Element });
+    Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
+    const ok = await copyText("sk-new-key");
+    check(ok && page.copied === "sk-new-key", "a text is copied from inside an open dialog");
+    check(page.activeElement === button && dialog.children.length === 0 && body.children.length === 0, "...and leaves the focus and the page as they were");
+    Object.assign(globalThis, { document: before.document, window: before.window, HTMLElement: before.element });
+    if (before.navigator) Object.defineProperty(globalThis, "navigator", before.navigator);
   }
 
   // RX-913: after a save, a field not touched since it was sent takes the saved copy (another tab's change to it

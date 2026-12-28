@@ -4,6 +4,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shutil
 import threading
 import time
@@ -70,6 +71,17 @@ _BFCL_AGGREGATES = {
     "overall",
 }
 
+# Options that must be real Booleans: the string "false" is truthy and would turn them on.
+_BOOLEAN_ARGS = (
+    "allow_network_downloads",
+    "collect_perf",
+    "debug",
+    "ignore_errors",
+    "is_fc_model",
+    "shuffle",
+    "underscore_to_dot",
+)
+
 _EVALSCOPE_VERSION = "1.10.0"
 _IFBENCH_METRICS = {
     "prompt_level_strict",
@@ -109,6 +121,87 @@ def _subset_list(job: JobConfig) -> list[str] | None:
     return nested.get("subset_list") if isinstance(nested, dict) else None
 
 
+# The predictions' record of who made them, the copy of the confirmed rows that an attempt continues from, and the
+# directories EvalScope resumes from.
+_STAMP = "predictions-model.json"
+_CHECKED = "resume-checked"
+_CACHE_DIRS = ("predictions", "reviews")
+
+
+def _read_stamp(path: Path) -> tuple[str | None, bool]:
+    """(identity, confirmed). A missing or damaged stamp, or one from before confirmation was recorded, is not
+    confirmed."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        return record.get("identity"), record.get("checked") is True
+    except (OSError, ValueError, AttributeError):
+        return None, False
+
+
+def _write_stamp(path: Path, identity: str | None, confirmed: bool) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps({"identity": identity, "checked": confirmed}) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def _set_aside(job_dir: Path, suffix: str) -> None:
+    """Keep the cached rows beside the job, under a number of their own: a second time does not delete what the
+    first one set aside."""
+    base, number = suffix, 1
+    while any((job_dir / f"{name}{suffix}").exists() for name in _CACHE_DIRS):
+        number += 1
+        suffix = f"{base}-{number}"
+    for dirname in _CACHE_DIRS:
+        path = job_dir / dirname
+        if path.exists():
+            path.rename(job_dir / f"{dirname}{suffix}")
+
+
+def _save_checked(job_dir: Path, identity: str | None) -> None:
+    """Copy the confirmed rows aside before an attempt appends to them; complete or not there at all."""
+    checked = job_dir / _CHECKED
+    building = job_dir / f"{_CHECKED}.tmp"
+    for path in (checked, building):
+        if path.exists():
+            shutil.rmtree(path)
+    building.mkdir()
+    for dirname in _CACHE_DIRS:
+        if (job_dir / dirname).exists():
+            shutil.copytree(job_dir / dirname, building / dirname)
+    _write_stamp(building / _STAMP, identity, True)
+    building.rename(checked)
+
+
+def _needle_grid(job: JobConfig) -> tuple[int, int]:
+    """How many context lengths and needle depths a needle_haystack job plans."""
+    params = job.backend_args.get("dataset_args", {}).get("extra_params", {})
+    return (
+        int(params.get("context_lengths_num_intervals", 10)),
+        int(params.get("document_depth_percent_intervals", 10)),
+    )
+
+
+def _planned_of(count: int, limit: int | float | None) -> int:
+    """The samples of a subset of `count` that a job with this limit runs, once each."""
+    if isinstance(limit, int):
+        return min(count, limit)
+    if isinstance(limit, float):
+        return max(1, int(count * limit))
+    return count
+
+
+_NEEDLE_CELL = re.compile(r"context\D*?(\d+).*?depth\D*?(\d+(?:\.\d+)?)", re.IGNORECASE)
+
+
+def _jsonl_lines(path: Path) -> list[str]:
+    """The file's physical lines. str.splitlines() would also cut a record at a U+2028, U+2029 or U+0085
+    inside one of its strings."""
+    lines = path.read_text(encoding="utf-8").split("\n")
+    if lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
 class EvalScopeBackend:
     name = "evalscope"
     _serpapi_lock = threading.Lock()
@@ -145,6 +238,14 @@ class EvalScopeBackend:
             raise ConfigError(
                 f"EvalScope job {job.id} has unknown backend_args: {', '.join(unknown)}"
             )
+        for key in _BOOLEAN_ARGS:
+            if key not in job.backend_args:
+                continue
+            value = job.backend_args[key]
+            if not isinstance(value, bool) and not (key == "shuffle" and value is None):
+                raise ConfigError(
+                    f"EvalScope job {job.id} backend_args.{key} must be true or false, got {value!r}"
+                )
         subsets = _subset_list(job)
         if subsets is not None and (
             not isinstance(subsets, list)
@@ -201,10 +302,8 @@ class EvalScopeBackend:
         del target
         counts = _DATASET_COUNTS.get(job.dataset)
         if job.dataset == "needle_haystack":
-            params = job.backend_args.get("dataset_args", {}).get("extra_params", {})
-            per_subset = int(params.get("context_lengths_num_intervals", 10)) * int(
-                params.get("document_depth_percent_intervals", 10)
-            )
+            lengths, depths = _needle_grid(job)
+            per_subset = lengths * depths
             counts = {subset: per_subset for subset in ("english", "chinese")}
         subsets = tuple(_subset_list(job) or (counts.keys() if counts else ()))
         total = None
@@ -214,11 +313,7 @@ class EvalScopeBackend:
                 count = counts.get(subset)
                 if count is None:
                     continue
-                if isinstance(job.limit, int):
-                    count = min(count, job.limit)
-                elif isinstance(job.limit, float):
-                    count = max(1, int(count * job.limit))
-                total += count * job.repeats
+                total += _planned_of(count, job.limit) * job.repeats
         requirements = [f"evalscope=={_EVALSCOPE_VERSION}"]
         warnings: list[str] = []
         if job.dataset == "bfcl_v4":
@@ -250,9 +345,10 @@ class EvalScopeBackend:
         server, another KV format and another conversion of the same model all share, so
         the constant ``engine`` object of its ``/metrics?format=json`` is part of the
         identity: the executable, the artifact file, the KV format, the drafter, the
-        route and the adapters. A server that reports nothing beyond the alias, an
-        Infernix server that does not report its build (an older one, or one reached
-        through the launcher), or one that cannot be reached gives None: its provenance
+        route, the adapters and, under ``serving``, the defaults and ceilings that
+        change a reply. A server that reports nothing beyond the alias, an Infernix
+        server that does not report its build or those settings (an older one, or one
+        reached through the launcher), or one that cannot be reached gives None: its provenance
         is then unverified, never assumed.
         """
         del job
@@ -269,7 +365,12 @@ class EvalScopeBackend:
                     # beside the API root, not below it
                     metrics = self._get_json(f"{base_url.removesuffix('/v1')}/metrics?format=json", target.api_key)
                     engine = (metrics or {}).get("engine")
-                    if not isinstance(engine, dict) or not engine.get("build") or not engine.get("artifact"):
+                    if (
+                        not isinstance(engine, dict)
+                        or not engine.get("build")
+                        or not engine.get("artifact")
+                        or not isinstance(engine.get("serving"), dict)
+                    ):
                         return None
                     facts = {"model": facts, "engine": engine}
                 return json.dumps(facts, sort_keys=True, ensure_ascii=False)
@@ -293,16 +394,27 @@ class EvalScopeBackend:
         from evalscope import TaskConfig, run_task
 
         earlier_predictions = context.resume and (context.job_dir / "predictions").exists()
-        use_cache = self._prepare_attempt(context)
+        use_cache, unconfirmed = self._prepare_attempt(context)
+        warning = None
         if earlier_predictions and not use_cache:
+            warning = (
+                "the earlier predictions are not known to come from the server that answers now (its build, "
+                "artifact, KV format or options differ, it does not report them, or the attempt that made them "
+                "never passed the closing identity check): the job starts again and they are kept beside it as "
+                + ("predictions-unverified*" if unconfirmed else "predictions-other-model*")
+            )
+        elif unconfirmed:
+            warning = (
+                "the last attempt never passed the closing identity check: the job continues from the checked "
+                "predictions before it, and that attempt's files are kept beside it as predictions-unverified*"
+            )
+        if warning:
             events.emit(
                 RunEvent(
                     kind="retry",
                     run_id=context.run_id,
                     job_id=context.job.id,
-                    message="the earlier predictions are not known to come from the server that answers now (its "
-                    "build, artifact, KV format or options differ, or it does not report them): the job starts "
-                    "again and they are kept beside it as predictions-other-model*",
+                    message=warning,
                     level="warning",
                 )
             )
@@ -390,13 +502,15 @@ class EvalScopeBackend:
         )
 
     @staticmethod
-    def _prepare_attempt(context: RunContext) -> bool:
-        """Make this attempt's files its own and say whether it may continue from cached predictions.
+    def _prepare_attempt(context: RunContext) -> tuple[bool, bool]:
+        """Make this attempt's files its own; say whether it may continue from cached predictions, and whether
+        an unconfirmed attempt's files were set aside.
 
         Reports an earlier attempt left are moved aside, so a report found afterwards is this attempt's whatever
-        the file system's clock resolution. Cached predictions are continued only when they were made by the
-        same live model identity: an unknown or different one starts the job again (the earlier predictions are
-        kept beside, not deleted), and the identity is recorded for the next resume.
+        the file system's clock resolution. Cached predictions are continued only when the same live model
+        identity made them and the closing check confirmed it (confirm_resume_cache). The confirmed rows are
+        copied before the attempt adds to them, so an unconfirmed attempt does not cost the checked work before
+        it. Anything else is kept beside the job, not deleted, and the job starts again.
         """
         job_dir = context.job_dir
         reports = job_dir / "reports"
@@ -405,33 +519,40 @@ class EvalScopeBackend:
             if previous.exists():
                 shutil.rmtree(previous)
             reports.rename(previous)
-        stamp = job_dir / "predictions-model.json"
+        stamp = job_dir / _STAMP
+        checked = job_dir / _CHECKED
         cache = False
-        if context.resume and (job_dir / "predictions").exists():
-            recorded = None
-            try:
-                recorded = json.loads(stamp.read_text(encoding="utf-8")).get("identity")
-            except (OSError, ValueError, AttributeError):
-                pass
-            cache = recorded is not None and recorded == context.identity
-            if not cache:
-                # Under a number of their own: a second rebuild does not delete what the first one set aside.
-                suffix, number = "-other-model", 1
-                while any((job_dir / f"{name}{suffix}").exists() for name in ("predictions", "reviews")):
-                    number += 1
-                    suffix = f"-other-model-{number}"
-                for dirname in ("predictions", "reviews"):
-                    path = job_dir / dirname
-                    if path.exists():
-                        path.rename(job_dir / f"{dirname}{suffix}")
-        stamp.write_text(json.dumps({"identity": context.identity}) + "\n", encoding="utf-8")
-        return cache
+        unconfirmed = False
+        if context.resume and ((job_dir / "predictions").exists() or checked.exists()):
+            identity = context.identity
+            recorded, confirmed = _read_stamp(stamp)
+            if identity is not None and confirmed and recorded == identity:
+                cache = (job_dir / "predictions").exists()
+            elif identity is not None and _read_stamp(checked / _STAMP) == (identity, True):
+                unconfirmed = True
+                _set_aside(job_dir, "-unverified")
+                for dirname in _CACHE_DIRS:
+                    if (checked / dirname).exists():
+                        (checked / dirname).rename(job_dir / dirname)
+                cache = (job_dir / "predictions").exists()
+            else:
+                unconfirmed = identity is not None and recorded == identity
+                _set_aside(job_dir, "-unverified" if unconfirmed else "-other-model")
+        if cache:
+            _save_checked(job_dir, context.identity)
+        _write_stamp(stamp, context.identity, False)
+        return cache, unconfirmed
+
+    def confirm_resume_cache(self, context: RunContext) -> None:
+        """The closing identity check passed: what this attempt cached may be continued from."""
+        if context.identity is None:
+            return
+        _write_stamp(context.job_dir / _STAMP, context.identity, True)
+        shutil.rmtree(context.job_dir / _CHECKED, ignore_errors=True)
 
     def discard_resume_cache(self, context: RunContext) -> None:
         """Mark the cached predictions as made by no verifiable model: the next resume sets them aside."""
-        (context.job_dir / "predictions-model.json").write_text(
-            json.dumps({"identity": None}) + "\n", encoding="utf-8"
-        )
+        _write_stamp(context.job_dir / _STAMP, None, False)
 
     def _task_dict(self, context: RunContext, use_cache: bool = False) -> dict[str, Any]:
         assert context.target is not None
@@ -563,6 +684,9 @@ class EvalScopeBackend:
         if context.job.dataset == "needle_haystack":
             score, num, needle_metrics = self._needle_haystack_metrics(report)
             metrics.update(needle_metrics)
+            gap = self._needle_grid_gap(context.job, report)
+            if gap:
+                problems.append(f"needle grid incomplete: {gap}")
         elif context.job.dataset == "bfcl_v4":
             metrics.update(self._bfcl_metrics(report))
             full_subsets = set(
@@ -578,7 +702,8 @@ class EvalScopeBackend:
                 raise RuntimeError(
                     "full BFCL-v4 run did not produce the official OVERALL score"
                 )
-            if is_formal_full and gap is None and not failed:
+            # any problem with the report's evidence (a failed request, a bad count) withholds the official score
+            if is_formal_full and gap is None and not problems:
                 score = metrics["overall"]
                 primary = "overall"
             else:
@@ -665,34 +790,82 @@ class EvalScopeBackend:
 
     @staticmethod
     def _bfcl_coverage_gap(report: dict[str, Any], num: int) -> str | None:
-        """Describe missing BFCL-v4 rows, or None when every subset is fully scored.
+        """Describe missing or contradictory BFCL-v4 counts, or None when every subset is fully scored.
 
         The per-subset entries of the report are authoritative; a report that carries
         none is judged by its total sample count.
         """
         expected = _DATASET_COUNTS["bfcl_v4"]
+        total = sum(expected.values())
         seen: dict[str, int] = {}
-        # Each metric entry is a view of the same samples: the first view that lists BFCL's subsets is the
-        # authority, and adding the views together would count one sample several times.
+        # Each metric entry is a view of the same samples, so views are compared, never added together.
         for metric in report.get("metrics", []):
-            view: dict[str, int] = {}
+            listed: set[str] = set()
             for category in metric.get("categories", []):
                 for subset in category.get("subsets", []):
                     name = str(subset.get("name", "")).lower()
-                    if name in expected:
-                        view[name] = view.get(name, 0) + (_whole_count(subset.get("num")) or 0)
-            if view:
-                seen = view
-                break
+                    if name not in expected:
+                        continue
+                    count = _whole_count(subset.get("num"))
+                    if count is None:
+                        return f"{name} has the sample count {subset.get('num')!r}"
+                    # a second entry is a repeated total or another part of the subset: the report does not say
+                    if name in listed:
+                        return f"{name} is listed twice"
+                    listed.add(name)
+                    if seen.setdefault(name, count) != count:
+                        return f"{name} is counted as both {seen[name]} and {count}"
         if seen:
-            short = [
+            wrong = [
                 f"{name} {seen.get(name, 0)}/{count}"
                 for name, count in expected.items()
-                if seen.get(name, 0) < count
+                if seen.get(name, 0) != count
             ]
-            return ", ".join(short) or None
-        total = sum(expected.values())
+            if wrong:
+                return ", ".join(wrong)
         return None if num >= total else f"{num} of {total} rows scored"
+
+    @staticmethod
+    def _needle_grid_gap(job: JobConfig, report: dict[str, Any]) -> str | None:
+        """Describe duplicate or missing cells of the planned (context length, depth, language) grid, or None.
+
+        Each metric is one length and depth, named for them; a name that carries no coordinates stands for
+        itself, so the cells are still counted.
+        """
+        lengths, depths = _needle_grid(job)
+        subsets = [name.lower() for name in _subset_list(job) or ("english", "chinese")]
+        cells: dict[str, set[Any]] = {name: set() for name in subsets}
+        seen_lengths: set[int] = set()
+        seen_depths: set[float] = set()
+        for metric in report.get("metrics", []):
+            name = str(metric.get("name", ""))
+            match = _NEEDLE_CELL.search(name)
+            cell: Any = name
+            if match:
+                cell = (int(match[1]), float(match[2]))
+            listed = [
+                str(subset.get("name", "")).lower()
+                for category in metric.get("categories", [])
+                for subset in category.get("subsets", [])
+                if (_whole_count(subset.get("num")) or 0) > 0 and _finite(subset.get("score"))
+            ]
+            for subset in listed:
+                if subset not in cells:
+                    return f"a cell for the unplanned subset {subset!r}"
+                if cell in cells[subset]:
+                    return f"{subset} reports {name!r} twice"
+                cells[subset].add(cell)
+                if match:
+                    seen_lengths.add(cell[0])
+                    seen_depths.add(cell[1])
+        if len(seen_lengths) > lengths or len(seen_depths) > depths:
+            return (
+                f"{len(seen_lengths)} context lengths and {len(seen_depths)} depths where "
+                f"{lengths} and {depths} were planned"
+            )
+        planned = _planned_of(lengths * depths, job.limit)
+        short = [f"{name} {len(found)}/{planned} cells" for name, found in cells.items() if len(found) < planned]
+        return ", ".join(short) or None
 
     @staticmethod
     def _named_metrics(
@@ -761,9 +934,7 @@ class EvalScopeBackend:
         failures: list[dict[str, Any]] = []
         for path in sorted((job_dir / "predictions").glob("**/*.jsonl")):
             where = {"file": path.relative_to(job_dir).as_posix()}
-            for number, line in enumerate(
-                path.read_text(encoding="utf-8").splitlines(), start=1
-            ):
+            for number, line in enumerate(_jsonl_lines(path), start=1):
                 if not line.strip():
                     continue
                 verdict = EvalScopeBackend._classify_prediction(line)
@@ -913,7 +1084,7 @@ class EvalScopeBackend:
                 continue
             for path in root.rglob("*.jsonl"):
                 kept: list[str] = []
-                for line in path.read_text(encoding="utf-8").splitlines():
+                for line in _jsonl_lines(path):
                     if dirname == "predictions":
                         # the classifier that counted the failures: an unreadable record is kept too
                         if line.strip() and EvalScopeBackend._classify_prediction(line) != "ok":

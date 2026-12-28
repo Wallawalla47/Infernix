@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <iterator>
+#include <utility>
 #include <ctime>
 
 namespace infernix::launcher {
@@ -15,8 +16,8 @@ std::string upper(std::string text) {
     return text;
 }
 
-// FILE -> FILE.1 -> ... -> FILE.keep; the oldest is deleted. False, with nothing moved, when FILE
-// cannot be moved (a program holding it open without sharing delete, a tail tool say).
+// FILE -> FILE.1 -> ... -> FILE.keep; the oldest is deleted once the others have moved. False, with every segment
+// kept, when one cannot be moved (a program holding it open without sharing delete, a tail tool say).
 bool rotate(const std::filesystem::path& path, int keep) {
     std::error_code code;
     const auto numbered = [&](int index) {
@@ -26,21 +27,40 @@ bool rotate(const std::filesystem::path& path, int keep) {
     };
     std::filesystem::path moving = path;
     moving += ".rotating";
-    // Shifts the older segments up and publishes `staged` as FILE.1. False, with `staged` still in place, when a
-    // step fails (a segment held open without sharing delete): a segment already shifted only leaves a gap.
+    // Publishes `staged` as FILE.1. Only the segments below the first free number move up, into it; with all in use
+    // the oldest goes to FILE.keep+1 and is deleted only when the rest is in place. A step that fails is undone, so a
+    // chain that cannot move stays as it was; one an interruption left has a free number, which the next try fills.
     const auto publish = [&](const std::filesystem::path& staged) {
         std::error_code failure;
-        if (std::filesystem::exists(numbered(keep), failure)) {
-            std::filesystem::remove(numbered(keep), failure);
+        int gap = 1;
+        while (gap <= keep + 1 && std::filesystem::exists(numbered(gap), failure)) { ++gap; }
+        if (failure) { return false; }
+        if (gap > keep + 1) { // left by an interruption just before the oldest was deleted
+            std::filesystem::remove(numbered(keep + 1), failure);
             if (failure) { return false; }
+            gap = keep + 1;
         }
-        for (int index = keep - 1; index >= 1; --index) {
-            if (!std::filesystem::exists(numbered(index), failure)) { continue; }
+        // The segments from `lowest` up to the free number had moved one up.
+        const auto undo = [&](int lowest) {
+            std::error_code ignored;
+            for (int index = lowest; index < gap; ++index) {
+                std::filesystem::rename(numbered(index + 1), numbered(index), ignored);
+            }
+        };
+        for (int index = gap - 1; index >= 1; --index) {
             std::filesystem::rename(numbered(index), numbered(index + 1), failure);
-            if (failure) { return false; }
+            if (failure) {
+                undo(index + 1);
+                return false;
+            }
         }
         std::filesystem::rename(staged, numbered(1), failure);
-        return !failure;
+        if (failure) {
+            undo(1);
+            return false;
+        }
+        if (gap == keep + 1) { std::filesystem::remove(numbered(keep + 1), failure); } // if not now, at the next one
+        return true;
     };
     // A staged file left by an interrupted rotation is history too: it goes into the chain before this one, never
     // replaced by it.
@@ -54,6 +74,17 @@ bool rotate(const std::filesystem::path& path, int keep) {
         return false;
     }
     return true;
+}
+
+// The oldest of the queued lines beyond the bounds go.
+void keep_newest(std::vector<std::string>& lines, const std::size_t max_lines, const std::size_t max_bytes) {
+    std::size_t bytes = 0;
+    std::size_t first = lines.size();
+    while (first > 0 && lines.size() - first < max_lines && bytes + lines[first - 1].size() <= max_bytes) {
+        --first;
+        bytes += lines[first].size();
+    }
+    lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(first));
 }
 
 } // namespace
@@ -102,22 +133,68 @@ EventLog::EventLog(std::filesystem::path dir) {
     set_dir(dir, ignored);
 }
 
-EventLog::~EventLog() { write_files(); }
+EventLog::~EventLog() {
+    std::lock_guard files(file_mutex_);
+    set_listener(nullptr); // what it tells may be gone by now
+    // The last try does not wait out a retry delay.
+    events_.failed = requests_.failed = false;
+    for (Backlog& old : backlogs_) { old.events.failed = old.requests.failed = false; }
+    write_pending_locked();
+    if (backlogs_.empty()) { return; }
+    for (const Backlog& old : backlogs_) {
+        add("warn", "launcher", std::to_string(old.event_lines.size() + old.request_lines.size()) +
+                                    " log lines for " + path_utf8(old.dir) + " could not be written there and are dropped");
+    }
+    write_pending_locked();
+}
 
 bool EventLog::set_dir(const std::filesystem::path& dir, std::string& error) {
-    std::lock_guard files(file_mutex_);
-    write_pending_locked(); // the lines logged so far go where they were logged
-    for (File* file : {&events_, &requests_}) {
-        if (file->stream.is_open()) { file->stream.close(); }
-        file->bytes     = 0;
-        file->rotate_at = 0;
-        file->failed    = false;
-    }
-    file_dir_ = dir;
+    std::string dropped;
+    bool opened = false;
     {
-        std::lock_guard lock(mutex_);
-        dir_ = dir;
+        std::lock_guard files(file_mutex_);
+        write_backlogs_locked();
+        std::vector<std::string> events;
+        std::vector<std::string> requests;
+        {
+            std::lock_guard lock(mutex_); // one hold: every record is for one folder, the old or the new
+            events.swap(pending_events_);
+            requests.swap(pending_requests_);
+            dir_ = dir;
+        }
+        // The lines logged so far go where they were logged.
+        write_lines(events_, file_dir_ / kEventsFile, kEventsLimit, events);
+        write_lines(requests_, file_dir_ / kRequestsFile, kRequestsLimit, requests);
+        const bool moved = dir != file_dir_;
+        if (moved && (!events.empty() || !requests.empty())) {
+            backlogs_.push_back(
+                Backlog{file_dir_, std::move(events_), std::move(requests_), std::move(events), std::move(requests)});
+            if (backlogs_.size() > kBacklogs) {
+                const Backlog& oldest = backlogs_.front();
+                dropped = std::to_string(oldest.event_lines.size() + oldest.request_lines.size()) + " log lines for " +
+                          path_utf8(oldest.dir) + " could not be written there and are dropped";
+                backlogs_.pop_front();
+            }
+        } else if (!moved) {
+            requeue_locked(events, requests);
+        }
+        events_   = File{};
+        requests_ = File{};
+        // Back in a folder that has lines waiting: they go ahead of the new ones.
+        const auto waiting =
+            std::find_if(backlogs_.begin(), backlogs_.end(), [&](const Backlog& old) { return old.dir == dir; });
+        if (waiting != backlogs_.end()) {
+            requeue_locked(waiting->event_lines, waiting->request_lines);
+            backlogs_.erase(waiting);
+        }
+        file_dir_ = dir;
+        opened    = open_locked(error);
     }
+    if (!dropped.empty()) { add("warn", "launcher", std::move(dropped)); }
+    return opened;
+}
+
+bool EventLog::open_locked(std::string& error) {
     std::error_code code;
     std::filesystem::create_directories(file_dir_, code);
     if (code || !std::filesystem::is_directory(file_dir_, code)) {
@@ -142,6 +219,7 @@ void EventLog::write_files() {
 }
 
 void EventLog::write_pending_locked() {
+    write_backlogs_locked();
     std::vector<std::string> events;
     std::vector<std::string> requests;
     {
@@ -149,42 +227,38 @@ void EventLog::write_pending_locked() {
         events.swap(pending_events_);
         requests.swap(pending_requests_);
     }
-    // A line the file could not take at all (the folder gone, a full disk, the retry delay) is kept, in order, for
-    // the next pass; a line whose write began and failed may be partly in the file, so it is not repeated.
-    const auto write_all = [&](File& file, const char* name, const std::uint64_t limit,
-                               std::vector<std::string>& lines, std::vector<std::string>& pending,
-                               const std::size_t keep_lines, const std::size_t keep_bytes) {
-        std::size_t index = 0;
-        for (; index < lines.size(); ++index) {
-            if (write_locked(file, file_dir_ / name, limit, lines[index]) == Write::NotWritten) { break; }
-        }
-        if (index == lines.size()) { return; }
-        // Unwritten lines, bounded: the newest are kept.
-        std::vector<std::string> kept(std::make_move_iterator(lines.begin() + static_cast<std::ptrdiff_t>(index)),
-                                      std::make_move_iterator(lines.end()));
-        std::size_t bytes = 0;
-        std::size_t first = kept.size();
-        while (first > 0 && kept.size() - first < keep_lines && bytes + kept[first - 1].size() <= keep_bytes) {
-            --first;
-            bytes += kept[first].size();
-        }
-        kept.erase(kept.begin(), kept.begin() + static_cast<std::ptrdiff_t>(first));
-        std::lock_guard lock(mutex_);
-        pending.insert(pending.begin(), std::make_move_iterator(kept.begin()), std::make_move_iterator(kept.end()));
-        // Lines added meanwhile may have pushed the queue past its bound: the oldest go first.
-        std::size_t total = 0;
-        std::size_t drop  = 0;
-        for (std::size_t i = pending.size(); i > 0; --i) {
-            total += pending[i - 1].size();
-            if (pending.size() - i + 1 > keep_lines || total > keep_bytes) {
-                drop = i;
-                break;
-            }
-        }
-        pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(drop));
-    };
-    write_all(events_, kEventsFile, kEventsLimit, events, pending_events_, 20000, 16u << 20);
-    write_all(requests_, kRequestsFile, kRequestsLimit, requests, pending_requests_, 1000, 64u << 20);
+    write_lines(events_, file_dir_ / kEventsFile, kEventsLimit, events);
+    write_lines(requests_, file_dir_ / kRequestsFile, kRequestsLimit, requests);
+    if (!events.empty() || !requests.empty()) { requeue_locked(events, requests); }
+}
+
+void EventLog::write_backlogs_locked() {
+    for (auto old = backlogs_.begin(); old != backlogs_.end();) {
+        write_lines(old->events, old->dir / kEventsFile, kEventsLimit, old->event_lines);
+        write_lines(old->requests, old->dir / kRequestsFile, kRequestsLimit, old->request_lines);
+        old = old->event_lines.empty() && old->request_lines.empty() ? backlogs_.erase(old) : std::next(old);
+    }
+}
+
+// A line the file could not take at all (the folder gone, a full disk, the retry delay) stays, in order, for the next
+// pass; a line whose write began and failed may be partly in the file, so it is not repeated.
+void EventLog::write_lines(File& file, const std::filesystem::path& path, const std::uint64_t limit,
+                           std::vector<std::string>& lines) {
+    std::size_t index = 0;
+    for (; index < lines.size(); ++index) {
+        if (write_locked(file, path, limit, lines[index]) == Write::NotWritten) { break; }
+    }
+    lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(index));
+}
+
+void EventLog::requeue_locked(std::vector<std::string>& events, std::vector<std::string>& requests) {
+    std::lock_guard lock(mutex_);
+    pending_events_.insert(pending_events_.begin(), std::make_move_iterator(events.begin()),
+                           std::make_move_iterator(events.end()));
+    pending_requests_.insert(pending_requests_.begin(), std::make_move_iterator(requests.begin()),
+                             std::make_move_iterator(requests.end()));
+    keep_newest(pending_events_, 20000, 16u << 20);
+    keep_newest(pending_requests_, 1000, 64u << 20);
 }
 
 std::filesystem::path EventLog::dir() const {

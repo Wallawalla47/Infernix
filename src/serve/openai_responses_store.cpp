@@ -94,7 +94,8 @@ std::size_t checked_add(std::size_t left, std::size_t right, const char* label) 
     error.status  = 500;
     error.type    = "server_error";
     error.code    = "response_store_capacity_exceeded";
-    error.message = "response exceeds the configured local response store capacity";
+    error.message = "response exceeds the configured local response store capacity (--response-store-max-mib)";
+    error.never_retry = true;
     throw ApiException(std::move(error));
 }
 

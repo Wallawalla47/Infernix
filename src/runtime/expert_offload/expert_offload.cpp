@@ -651,7 +651,8 @@ void ExpertOffload::measure_cpu_rate_settled() {
                                 std::to_string(placement_.workers) + "|cpus";
     for (const auto cpu : placement_.cpus) { reference_key += " " + std::to_string(cpu); }
     reference_key += "|narrow " + std::to_string(static_cast<int>(options_.narrow_a16)) + "|stride " +
-                     std::to_string(setup_.banks.front()->planes.record_stride) + (tier_ ? "|tier" : "|banks");
+                     std::to_string(setup_.banks.front()->planes.record_stride) + (tier_ ? "|tier" : "|banks") +
+                     "|kernels=" + std::to_string(kCpuKernels);
     std::optional<CpuRateReference> reference;
     if (!reference_path.empty()) { reference = load_cpu_rate_reference(reference_path, reference_key); }
     // Readings that overlapped another Engine of this process are this session's, not a quiet reference (RX-1292).

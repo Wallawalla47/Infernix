@@ -18,12 +18,15 @@ of ``hybrid_layer_pattern`` and its own inverse of every name.
   of each matrix's own values (so a swapped or misplaced expert fails); A16-only Uses, and its Use on the trunk's
   head. A scaled projection's values are its BF16 words: its ``qscale_weight`` is the step MXFP8 would quantize
   them with (2^ceil(log2(amax/448)) of each block's words), which the drafting forms do not use. The report gives
-  the largest error per format.
+  the largest error per format. Non-finite words fail; an all-zero matrix must decode to zeros; one decoded within
+  2^-25 of every value (half the smallest FP16 scale) passes without a relative error, and is counted as
+  ``near_dead``.
 - The Pixtral tower (``vision``): every tensor bit for bit, the patch convolution as its [hidden, 3 x 14 x 14]
   matrix, and a config carrying ``params.json``'s ``vision_encoder``.
 
-Every checkpoint tensor must be consumed, except those of components the artifact does not hold, which the report
-lists.
+The Uses are exactly the (parameter, input) pairs of the checkpoint's geometry and the components the artifact holds,
+each with an activation policy. Every checkpoint tensor must be consumed, except those of components the artifact does
+not hold, which the report lists. ``--report`` may not name a file that is read.
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ from tools.artifact.codecs.nvfp4 import decode_nvfp4_words
 from tools.artifact.codecs.row_split import dequantize_row_split, split_row_planes
 from tools.artifact.layouts import mxfp4_expert_geometry, row_split_geometry
 from tools.artifact.reader import Artifact
+from tools.flash_next.outputs import check_report_path, write_report
 
 _DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "U8": torch.uint8}
 _FORMAT = {"BF16": "bf16", "F32": "fp32"}
@@ -112,6 +116,26 @@ _VISION_LAYER = {"attention_norm": "attention_norm.weight", "attention/query": "
                  "ffn/gate": "feed_forward.w1.weight", "ffn/up": "feed_forward.w3.weight",
                  "ffn/down": "feed_forward.w2.weight"}
 _MTP_PROJECTIONS, _MTP_EXPERTS = "q8_g32_fp16", "q2_g64_fp16"
+# The input each projection reads, as the engine's binder asks for it (src/models/mistral5/load): the parameter and
+# the input below the prefix of its block, layer or drafter. This verifier's own table, not the converter's.
+_GDP_INPUTS = {"gdp/query": "mixer_input", "gdp/key": "mixer_input", "gdp/value": "mixer_input",
+               "gdp/gate": "mixer_input", "gdp/decay": "mixer_input", "gdp/beta": "mixer_input",
+               "gdp/output": "gdp/gated"}
+_MQA_INPUTS = {"attention/query": "mixer_input", "attention/key": "mixer_input", "attention/value": "mixer_input",
+               "attention/output": "attention/attended",
+               "attention/indexer/query": "attention/indexer/query_input",
+               "attention/indexer/key": "mixer_input", "attention/indexer/weights": "mixer_input"}
+_DENSE_INPUTS = {"ffn/up": "ffn_input", "ffn/down": "ffn/activated"}
+_MOE_INPUTS = {"moe/router": "moe/input", "moe/latent_down": "moe/input", "moe/latent_up": "moe/combined",
+               "moe/shared/up": "ffn_input", "moe/shared/down": "moe/shared/activated"}
+_VISION_LAYER_INPUTS = {"attention/query": "attention_input", "attention/key": "attention_input",
+                        "attention/value": "attention_input", "attention/output": "attended",
+                        "ffn/gate": "ffn_input", "ffn/up": "ffn_input", "ffn/down": "activated"}
+_VISION_INPUTS = {"vision/patch_embedding": "vision/patches", "vision/merger/projection": "vision/merged",
+                  "vision/adapter/in": "vision/merger_output", "vision/adapter/out": "vision/adapter/activated"}
+# Half the smallest FP16 scale (2^-24), which a group too small for its own scale takes: codes round to nearest, so
+# such a group decodes within this of every value.
+_RESCUE_ERROR = 2.0 ** -25
 
 
 class _Checkpoint:
@@ -263,7 +287,6 @@ def _declared_forms(directory) -> dict[str, str]:
     if set(forms) != set(_DRAFT_FORMS) or any(forms[part] not in _DRAFT_FORMS[part] for part in _DRAFT_FORMS):
         raise AssertionError(f"the artifact records MTP forms {forms}; a drafter's are one of {_DRAFT_FORMS}")
     return forms
-_NEAR_DEAD = 2.0 ** -40  # RMS below which a matrix's error is not judged (its groups take the 2^-24 rescue scale)
 
 
 class _Payloads:
@@ -334,12 +357,22 @@ def _verify_drafting_form(artifact: Artifact, name: str, binding: dict, ck: _Che
     decoded = torch.cat([payloads.rows(name, part, shape[1]) for part in binding.get("parts", [binding])])
     if list(decoded.shape) != list(shape):
         raise AssertionError(f"{name}: its parts hold {list(decoded.shape)}, the matrix is {shape}")
-    scale = float(values.square().mean().sqrt())
-    if scale < _NEAR_DEAD:
+    # FP64: the squares of large FP32 values overflow FP32. A NaN passes every "greater than" and drops out of a max.
+    values, decoded = values.to(torch.float64), decoded.to(torch.float64)
+    if not bool(torch.isfinite(values).all()):
+        raise AssertionError(f"{name}: {source} holds non-finite values")
+    if not bool(torch.isfinite(decoded).all()):
+        raise AssertionError(f"{name}: its decoded values are not finite")
+    difference = decoded - values
+    if not bool(values.any()):
+        if bool(decoded.any()):
+            raise AssertionError(f"{name}: decoded values differ from {source}, which is all zero")
+        errors["near_dead"] = errors.get("near_dead", 0) + 1
+    elif expected != "bf16" and float(difference.abs().max()) <= _RESCUE_ERROR:
         errors["near_dead"] = errors.get("near_dead", 0) + 1
     else:
-        error = float((decoded - values).square().mean().sqrt()) / scale
-        if error > _DRAFT_ERROR[expected]:
+        error = float(difference.square().mean().sqrt()) / float(values.square().mean().sqrt())
+        if not error <= _DRAFT_ERROR[expected]:
             raise AssertionError(f"{name}: decoded values differ from {source} by {error:.3f} (bound "
                                  f"{_DRAFT_ERROR[expected]})")
         errors[expected] = max(errors.get(expected, 0.0), round(error, 4))
@@ -419,8 +452,8 @@ def _verify_heads(artifact: Artifact, ck: _Checkpoint, params: dict, tekken: dic
         for first in range(0, vocab, 1024):
             n = min(1024, vocab - first)
             planes = split_row_planes(raw, g, first, n)
-            got = dequantize_row_split(planes, fmt, (n, k), dtype=torch.float32)
-            want = head[first:first + n].float()
+            got = dequantize_row_split(planes, fmt, (n, k), dtype=torch.float32).double()
+            want = head[first:first + n].double()
             error = torch.linalg.vector_norm(got - want, dim=1)
             norm = torch.linalg.vector_norm(want, dim=1)
             if not torch.isfinite(error).all() or (error > _DRAFT_ERROR[fmt] * norm).any():
@@ -440,12 +473,58 @@ def _verify_heads(artifact: Artifact, ck: _Checkpoint, params: dict, tekken: dic
     return result
 
 
+def _expected_uses(directory, params: dict, layers) -> set[tuple[str, str]]:
+    """Every (parameter, input) pair of the checkpoint's geometry and the components the artifact holds."""
+    pattern = params["hybrid_layer_pattern"]
+    mtp = "mtp" in directory.components
+    expected = {("text/output_head", "text/final_hidden")}
+
+    def add(prefix: str, table: dict[str, str]) -> None:
+        expected.update((prefix + name, prefix + source) for name, source in table.items())
+
+    for index, (mixer, _, kind) in enumerate(layers):
+        prefix = f"text/blocks/{index}/"
+        add(prefix, _GDP_INPUTS if pattern[mixer] == "M" else _MQA_INPUTS)
+        if kind == "dense":
+            add(prefix, _DENSE_INPUTS)
+        elif kind == "moe":
+            add(prefix, _MOE_INPUTS)
+            expected.add((prefix + "moe/experts", prefix + "moe/latent_input"))
+    if mtp:
+        expected.add(("text/output_head", "mtp/final_hidden"))  # the drafter's logits come from the trunk's head
+        expected.add(("mtp/stem", "mtp/stem_input"))
+        add("mtp/", _MQA_INPUTS)
+        add("mtp/", _MOE_INPUTS)
+        if _declared_forms(directory)["experts"] == "mxfp4_e2m1_g32_e8m0":
+            expected.add(("mtp/moe/experts", "mtp/moe/latent_input"))
+        else:
+            for e in range(params["moe"]["num_experts"]):
+                expected.add((f"mtp/moe/experts/{e}/up", "mtp/moe/latent_input"))
+                expected.add((f"mtp/moe/experts/{e}/down", f"mtp/moe/experts/{e}/activated"))
+    if "proposal" in directory.components["text"]:
+        expected.add(("proposal/head", "mtp/final_hidden"))
+    if "vision" in directory.components:
+        expected.update(_VISION_INPUTS.items())
+        for layer in range(params["vision_encoder"]["num_hidden_layers"]):
+            add(f"vision/layers/{layer}/", _VISION_LAYER_INPUTS)
+    return expected
+
+
+def _check_use_pairs(directory, params: dict, layers) -> None:
+    expected = _expected_uses(directory, params, layers)
+    actual = {(use["parameter"], use["input"]) for use in directory.uses}
+    missing, unexpected = sorted(expected - actual), sorted(actual - expected)
+    if missing or unexpected:
+        raise AssertionError(f"the Uses differ from the model's inputs: missing {missing[:4]} ({len(missing)}), "
+                             f"unexpected {unexpected[:4]} ({len(unexpected)})")
+
+
 def _verify_uses(artifact: Artifact, ck: _Checkpoint, layers) -> dict:
     counts = {"mxfp8_stored": 0, "q8_canonical": 0, "as_stored": 0, "mtp_a16": 0}
     for use in artifact.directory.uses:
         name = use["parameter"]
         if name.startswith("mtp/") or name == "proposal/head":  # drafter uses 16-bit activations
-            if use.get("activation_policy", "A16Only") != "A16Only" or "load_forms" in use or "auxiliaries" in use:
+            if use.get("activation_policy") != "A16Only" or "load_forms" in use or "auxiliaries" in use:
                 raise AssertionError(f"{name}: an MTP Use is A16Only with no load form")
             counts["mtp_a16"] += 1
             continue
@@ -455,6 +534,8 @@ def _verify_uses(artifact: Artifact, ck: _Checkpoint, layers) -> dict:
             if use["activation_policy"] == "AllowA4":
                 counts["mx4_permitted"] = counts.get("mx4_permitted", 0) + 1
             continue
+        if use.get("activation_policy") is None:  # the engine refuses a Use without one
+            raise AssertionError(f"{name}@{use['input']}: missing activation policy")
         source = _source(name, layers)
         scale = source.removesuffix(".weight") + ".qscale_weight"
         forms = use.get("load_forms")
@@ -485,7 +566,7 @@ def verify(model: Path, artifact_path: Path) -> dict:
     params = json.loads((model / "params.json").read_text(encoding="utf-8"))
     layers = _layers(params["hybrid_layer_pattern"])
     counts = {"direct": 0, "mxfp4_banks": 0}
-    draft_errors: dict = {}  # the largest relative error per drafting format, and near-dead matrices not judged
+    draft_errors: dict = {}  # the largest relative error per drafting format, and the near-dead matrices
     with Artifact(artifact_path) as artifact:
         payloads = _Payloads(artifact)
         counts["artifact_id"] = artifact.artifact_id.hex()
@@ -504,10 +585,7 @@ def verify(model: Path, artifact_path: Path) -> dict:
                 raise AssertionError("MTP bank and declared expert form disagree")
             if directory.components["mtp"]["config"].get("architectures") != ["MistralLarge5MTP"]:
                 raise AssertionError("the mtp config does not name MistralLarge5MTP")
-            # The drafter's logits come from the trunk's head: it needs its own Use there.
-            if not any(u["parameter"] == "text/output_head" and u["input"] == "mtp/final_hidden"
-                       for u in directory.uses):
-                raise AssertionError("the MTP has no Use on text/output_head")
+        _check_use_pairs(directory, params, layers)
         if "vision" in directory.components and directory.components["vision"]["config"] != {
                 "model_type": "pixtral", "vision_encoder": params["vision_encoder"]}:
             raise AssertionError("the vision config is not pixtral with params.json's vision_encoder")
@@ -578,10 +656,11 @@ def main(argv=None) -> None:
     parser.add_argument("--artifact", type=Path, required=True)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
+    check_report_path(args.report, [args.model, args.artifact])  # before any work
     result = verify(args.model, args.artifact)
     print(json.dumps(result, indent=1))
     if args.report:
-        args.report.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
+        write_report(args.report, json.dumps(result, indent=1) + "\n")  # staged replacement
 
 
 if __name__ == "__main__":

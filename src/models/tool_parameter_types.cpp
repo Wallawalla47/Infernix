@@ -6,6 +6,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -43,7 +45,7 @@ unsigned named(const Json& type) {
 }
 
 ParameterTypes of_value(const Json& value) {
-    if (value.is_string()) { return {ParameterTypes::kString, true, std::vector<std::string>{value.get<std::string>()}}; }
+    if (value.is_string()) { return {ParameterTypes::kString, true, {value.get<std::string>()}, {}}; }
     if (value.is_null()) { return {ParameterTypes::kNull, true}; }
     if (value.is_boolean()) { return {ParameterTypes::kBoolean, true}; }
     if (value.is_number()) { return {ParameterTypes::kNumber | ParameterTypes::kInteger, true}; }
@@ -72,9 +74,9 @@ ParameterTypes admitted(const Json& schema, const Json& document, std::vector<co
         if (bound == schema.end() || !bound->is_number() || *bound < 0) { return std::nullopt; }
         return static_cast<std::size_t>(std::min(bound->get<double>(), 1e15));
     };
-    out.shortest  = std::max(out.shortest, length("minLength").value_or(0));
-    out.longest   = std::min(out.longest, length("maxLength").value_or(ParameterTypes::kAnyLength));
-    out.patterned = out.patterned || schema.contains("pattern");
+    ParameterTypes strings; // any type: these rules are for strings alone
+    strings.lengths.assign(1, StringLengths{length("minLength").value_or(0), length("maxLength").value_or(StringLengths::kAny), schema.contains("pattern")});
+    out.narrow(strings);
     if (const auto value = schema.find("const"); value != schema.end()) { out.narrow(of_value(*value)); }
     if (const auto values = schema.find("enum"); values != schema.end() && values->is_array()) {
         ParameterTypes members{0U, true};
@@ -148,40 +150,102 @@ std::optional<Parameters> declared(const Json& schema, const Json& document, std
     return out;
 }
 
+// The same lengths in ranges with a gap between any two: those a pattern limits apart, and only where the others do not hold them.
+std::vector<StringLengths> united(std::vector<StringLengths> ranges) {
+    std::ranges::sort(ranges, {}, [](const StringLengths& range) { return std::pair(range.patterned, range.shortest); });
+    std::vector<StringLengths> out;
+    for (const StringLengths& range : ranges) {
+        const auto holds = [&](const StringLengths& other) {
+            return !other.patterned && other.shortest <= range.shortest && other.longest >= range.longest;
+        };
+        if (range.patterned && std::ranges::any_of(out, holds)) { continue; }
+        if (!out.empty() && out.back().patterned == range.patterned &&
+            (out.back().longest == StringLengths::kAny || range.shortest <= out.back().longest + 1)) {
+            out.back().longest = std::max(out.back().longest, range.longest);
+        } else {
+            out.push_back(range);
+        }
+    }
+    return out;
+}
+
 } // namespace
+
+ParameterTypes::Admits ParameterTypes::admits_string(std::string_view text) const {
+    if (std::ranges::find(listed, text) != listed.end()) { return Admits::Yes; }
+    const auto length = static_cast<std::size_t>(std::ranges::count_if(text, [](char c) { return (c & 0xC0) != 0x80; }));
+    Admits out        = Admits::No;
+    for (const StringLengths& range : lengths) {
+        if (length < range.shortest || length > range.longest) { continue; }
+        if (!range.patterned) { return Admits::Yes; }
+        out = Admits::Perhaps;
+    }
+    return out;
+}
 
 void ParameterTypes::narrow(const ParameterTypes& other) {
     bits &= other.bits;
-    known     = known || other.known;
-    shortest  = std::max(shortest, other.shortest);
-    longest   = std::min(longest, other.longest);
-    patterned = patterned || other.patterned;
-    if (!listed) {
-        listed = other.listed;
-    } else if (other.listed) {
-        std::erase_if(*listed, [&](const std::string& text) { return std::ranges::find(*other.listed, text) == other.listed->end(); });
+    known = known || other.known;
+    std::vector<std::string> both;
+    for (const std::string& text : listed) {
+        if (other.admits_string(text) != Admits::No) { both.push_back(text); }
     }
+    for (const std::string& text : other.listed) {
+        if (admits_string(text) != Admits::No && std::ranges::find(both, text) == both.end()) { both.push_back(text); }
+    }
+    std::vector<StringLengths> shared;
+    for (const StringLengths& a : lengths) {
+        for (const StringLengths& b : other.lengths) {
+            const StringLengths range{std::max(a.shortest, b.shortest), std::min(a.longest, b.longest), a.patterned || b.patterned};
+            if (range.shortest <= range.longest) { shared.push_back(range); }
+        }
+    }
+    listed  = std::move(both);
+    lengths = united(std::move(shared));
 }
 
 void ParameterTypes::widen(const ParameterTypes& other) {
     if ((bits & kString) == 0) {
-        listed    = other.listed;
-        shortest  = other.shortest;
-        longest   = other.longest;
-        patterned = other.patterned;
+        listed  = other.listed;
+        lengths = other.lengths;
     } else if ((other.bits & kString) != 0) {
-        const bool any = (!listed && !limited()) || (!other.listed && !other.limited());
-        if (listed && other.listed) {
-            listed->insert(listed->end(), other.listed->begin(), other.listed->end());
-        } else {
-            patterned = !any && (patterned || other.patterned || listed || other.listed);
-            shortest  = any ? 0 : std::min(shortest, other.shortest);
-            longest   = any ? kAnyLength : std::max(longest, other.longest);
-            listed.reset();
-        }
+        listed.insert(listed.end(), other.listed.begin(), other.listed.end());
+        lengths.insert(lengths.end(), other.lengths.begin(), other.lengths.end());
+        lengths = united(std::move(lengths));
     }
     bits |= other.bits;
     known = known && other.known;
+}
+
+// The significand's digits times 10^(exponent - fraction digits) is an integer exactly when the significand is zero or its trailing zeros
+// cover the fraction digits that the exponent leaves (RX-52).
+bool integral_number(std::string_view token) {
+    std::size_t at = token.starts_with('-') ? 1 : 0;
+    std::string digits; // the significand's digits, integer part then fraction
+    std::int64_t fraction = 0;
+    while (at < token.size() && std::isdigit(static_cast<unsigned char>(token[at]))) { digits.push_back(token[at++]); }
+    if (at < token.size() && token[at] == '.') {
+        ++at;
+        while (at < token.size() && std::isdigit(static_cast<unsigned char>(token[at]))) {
+            digits.push_back(token[at++]);
+            ++fraction;
+        }
+    }
+    std::int64_t exponent = 0;
+    if (at < token.size() && (token[at] == 'e' || token[at] == 'E')) {
+        ++at;
+        const bool negative = at < token.size() && token[at] == '-';
+        if (at < token.size() && (token[at] == '+' || token[at] == '-')) { ++at; }
+        const auto bound = static_cast<std::int64_t>(token.size()) + 1; // past the token's length it decides alone: no overflow
+        while (at < token.size() && std::isdigit(static_cast<unsigned char>(token[at]))) {
+            exponent = std::min(exponent * 10 + (token[at++] - '0'), bound);
+        }
+        if (negative) { exponent = -exponent; }
+    }
+    const std::size_t nonzero = digits.find_last_not_of('0');
+    if (nonzero == std::string::npos) { return true; } // zero
+    const auto trailing = static_cast<std::int64_t>(digits.size() - 1 - nonzero);
+    return fraction - exponent <= trailing;
 }
 
 ToolParameterTypes::ToolParameterTypes(std::string_view schema) {

@@ -111,6 +111,20 @@ def main() -> int:
     whole = ("_ZN8infernix3ops47_GLOBAL__N__36334fb8_14_qsa_prepare_cu_eb9e1a4a18qsa_prepare_kernelILi2EEEvNS1_"
              "11PrepareArgsE")
     assert tool.stable_name(whole) == prepare, tool.stable_name(whole)
+    # IC-D450: two sections of one image that share a key. Each counter keeps its largest value, whichever section
+    # comes first: a store beside an EXIT, and the loads in one section with the stores in the other.
+    exit_only = instruction(0x000000000000794D)
+    store, load = instruction(0x0000080401007387), instruction(0x00000C0001037983)
+    with tempfile.TemporaryDirectory() as scratch:
+        image = Path(scratch, "d.cubin")
+        cases = ((store, exit_only, {"stl": 1, "ldl": 0}), (load + load, store, {"stl": 1, "ldl": 2}))
+        for one, two, expected in cases:
+            for functions in ({first: one, later: two}, {later: two, first: one}):
+                for extended in (False, True):
+                    image.write_bytes(cubin(functions, extended=extended))
+                    assert tool.cubin_accesses(image) == {prepare: expected}, tool.cubin_accesses(image)
+        image.write_bytes(cubin({"k_a": store, "k_b": load}, extended=False))
+        assert tool.cubin_accesses(image) == {"k_a": {"stl": 1, "ldl": 0}, "k_b": {"stl": 0, "ldl": 1}}
     nested = "_ZN8infernix3ops6detail16kernelILi2044_GLOBAL__N__2cce7e46_6_abc_cu_05678a3e_239882EEEvv"
     assert tool.stable_name(nested) == "_ZN8infernix3ops6detail16kernelILi20_GLOBAL__N__abc_cu2EEEvv", \
         tool.stable_name(nested)

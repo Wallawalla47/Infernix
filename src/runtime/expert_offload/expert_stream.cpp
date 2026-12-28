@@ -351,7 +351,9 @@ void ExpertStream::request_reads(std::uint32_t layer) {
         std::int32_t s = ssd_.read(layer, ssd_planned_[layer][i].first);
         // Slots come back as earlier layers' copies land (a layer's share always fits once they have).
         while (s < 0) {
-            if (!release_landed(true)) { throw std::runtime_error("expert stream: no stream slot comes free"); }
+            if (!release_landed(true)) {
+                throw runtime::RecoverableExecutionError("expert stream: no slot came free for layer " + std::to_string(layer) + "'s records");
+            }
             s = ssd_.read(layer, ssd_planned_[layer][i].first);
         }
         ssd_slots_[layer][i] = s;

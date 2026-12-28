@@ -71,6 +71,20 @@ def main() -> int:
     recoded = same.replace("0x000fd00000000f00", "0x000fd00000000f01")
     code, text = run(same, recoded)
     assert code == 1 and "2 changed" in text and "same disassembly, different encoding" in text, (code, text)
+    # IC-D451: an instruction without exactly its two words proves nothing about its machine code, even when both
+    # listings lack the same one. The first word is on the instruction's line, the second on the line below it.
+    first_word, exit_ = "   /* 0x00000a0000017a02 */", listing(k_a=["EXIT"])
+    for bad, found in ((exit_.replace(first_word, ""), "1 of 2"), (exit_.replace(RAW, ""), "1 of 2"),
+                       (exit_.replace(first_word, "").replace(RAW, ""), "0 of 2"), (exit_ + RAW, "3 of 2")):
+        code, text = run(bad, bad)
+        assert code != 0 and f"k_a (sm_120) at 0000: {found}" in text, (code, text)
+        assert "BEFORE" in text and "kernels identical" not in text, (code, text)
+        code, text = run(exit_, bad)
+        assert code != 0 and "AFTER" in text, (code, text)
+    orphan = HEADER.format(name="k_a") + RAW + exit_[len(HEADER.format(name="k_a")):]
+    code, text = run(orphan, orphan)
+    assert code != 0 and "follow no instruction" in text, (code, text)
+    assert run(exit_, exit_)[0] == 0
     print("sass_identity: ok")
     return 0
 

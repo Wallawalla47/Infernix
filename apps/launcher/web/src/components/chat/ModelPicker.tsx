@@ -10,10 +10,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Hint } from "@/components/ui/tooltip";
-import type { InstanceInfo, InstanceState } from "@/lib/api-types";
-import { pinnedConfig } from "@/lib/chat";
+import { chatModelStatus } from "@/lib/chat";
 import { useLive } from "@/lib/events";
-import { STATE_LABELS } from "@/lib/format";
 import { useLibrary } from "@/lib/hooks";
 import { findConfig, presentConfigId } from "@/lib/library";
 
@@ -52,38 +50,11 @@ export function ModelPicker({ value: chosen, onChange }: { value: string | null;
   );
 }
 
-function stateOf(configId: string | null, instance: InstanceInfo | null): { state: InstanceState; label: string; hint: string } {
-  const loaded = instance && instance.state !== "idle" ? instance : null;
-  if (configId !== null && loaded && loaded.model_key !== configId && pinnedConfig(configId, instance) !== configId) {
-    return {
-      state: loaded.state,
-      label: `Pinned: ${loaded.alias ?? "the loaded model"} answers`,
-      hint: "Every request goes to the loaded model while it is pinned (Settings, Model routing), this chat's too",
-    };
-  }
-  if (configId === null) {
-    if (!loaded) {
-      return { state: "idle", label: "Nothing loaded", hint: "The launcher loads its default model with the first message, if one is set" };
-    }
-    return {
-      state: loaded.state,
-      label: STATE_LABELS[loaded.state],
-      hint: `${loaded.alias ?? "The model"}: ${loaded.phase || STATE_LABELS[loaded.state]}`,
-    };
-  }
-  if (loaded && loaded.model_key === configId) {
-    return { state: loaded.state, label: STATE_LABELS[loaded.state], hint: loaded.phase || "Loaded" };
-  }
-  if (instance?.pending_model === configId) {
-    return { state: "starting", label: "Switching", hint: "Loads once the current model's requests finish" };
-  }
-  return { state: "idle", label: "Not loaded", hint: "The launcher loads it with the first message (the reply waits for the load)" };
-}
-
 /** Whether the chat's model is loaded (ready or loading), from the launcher's instance. */
 export function ModelStatus({ configId }: { configId: string | null }) {
+  const { data: library } = useLibrary();
   const instance = useLive((live) => live.instance);
-  const { state, label, hint } = stateOf(configId, instance);
+  const { state, label, hint } = chatModelStatus(library, configId, instance);
   return (
     <Hint label={hint}>
       <span className="inline-flex min-w-0 cursor-default items-center gap-1.5 text-xs text-muted-foreground">

@@ -1,6 +1,7 @@
 #include "models/qwen4/execution/forward.h"
 
 #include "core/gpu_steps.h"
+#include "core/host_memory.h"
 #include "core/kv_window_rows.h"
 #include "core/layout.h"
 #include "infernix/ops/causal_conv1d_silu.h"
@@ -52,6 +53,12 @@
 #include <utility>
 
 namespace infernix::models::qwen4::execution {
+
+std::uint64_t row_gate_timeout_ns() noexcept {
+    static const std::uint64_t limit = gpu_under_wddm() ? 500ULL * 1000 * 1000 : kPinnedGateTimeoutNs;
+    return limit;
+}
+
 namespace {
 
 std::int32_t dim(std::uint64_t v) { return static_cast<std::int32_t>(v); }
@@ -2093,7 +2100,7 @@ Tensor Forward::ple_embedding_impl(A& a, const PleParameters& p, const ForwardBa
                 flush_eager(device_); // the layers before ple.layer run during the host's read (WDDM batches launches)
                 const DeviceFault fault{.word = experts_.error, .value = config_.ple.layer << 16U | kErrorRowGateTimeout};
                 upload_pinned_when(batch->ngram_rows.data, gate->pinned_rows, batch->ngram_rows.bytes(), gate->ready,
-                                   gate->expected, gate->wait_stats, gate->wait_row, fault, device_.stream, kRowGateTimeoutNs);
+                                   gate->expected, gate->wait_stats, gate->wait_row, fault, device_.stream, row_gate_timeout_ns());
             }
             return Tensor(batch->ngram_rows.data, DType::BF16, {dim(config_.ple.embed_dim), T});
         } else {
@@ -2114,7 +2121,7 @@ Tensor Forward::ple_embedding_impl(A& a, const PleParameters& p, const ForwardBa
             flush_eager(device_);
             const DeviceFault fault{.word = experts_.error, .value = config_.ple.layer << 16U | kErrorRowGateTimeout};
             upload_pinned_when(b.ngram_rows.data, gate->pinned_rows, b.ngram_rows.bytes(), gate->ready, gate->expected,
-                               gate->wait_stats, gate->wait_row, fault, s, kRowGateTimeoutNs);
+                               gate->wait_stats, gate->wait_row, fault, s, row_gate_timeout_ns());
         }
         const NgramRowFormat format = b.ngram_format.value_or(config_.ple.table.format);
         if (format == NgramRowFormat::Iq4Nl) {

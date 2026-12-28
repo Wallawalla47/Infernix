@@ -117,6 +117,12 @@ public:
         return !stopping_;
     }
 
+    // A failed score that could not be recovered from, not an orderly stop nor a call that failed alone.
+    [[nodiscard]] bool has_failed() const {
+        std::lock_guard lock(queue_mutex_);
+        return failed_;
+    }
+
     void reset_memory_peaks() noexcept {
         try {
             std::scoped_lock lock(execution_mutex_);

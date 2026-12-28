@@ -58,6 +58,9 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
     for (ScriptCommand& command : parse_launch_script(text, script_shell(text, file_name), takes,
                                                       path_utf8(serve_executable().filename()), inherited, file_name.empty())) {
         std::vector<std::string> warnings;
+        // NInfer's and earlier releases' bare --tolerant-tool-calls meant on: completed first, or the flag after
+        // it would be taken for its value below.
+        complete_former_switches(command.args, takes);
         split_equals_forms(command.args, takes);
         const std::optional<std::string> alias = flag_value(command.args, "--model-id");
         std::vector<std::string> removed = strip_managed_flags(command.args, takes);
@@ -67,7 +70,6 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
             remove_flag(command.args, "--prefix-cache-file", takes);
             removed.emplace_back("--prefix-cache-file");
         }
-        complete_former_switches(command.args); // NInfer's and earlier releases' bare --tolerant-tool-calls meant on
         for (std::string& note : removed_flag_notes(std::move(removed), "dropped")) { warnings.push_back(std::move(note)); }
         if (!command.dropped.empty()) {
             warnings.push_back("the script's own arguments are not known here, so dropped: " + joined(command.dropped));

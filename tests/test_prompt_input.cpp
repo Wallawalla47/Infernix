@@ -165,6 +165,10 @@ int main() {
     check(rejects(input_file, R"([{"role":"user","content":"go"},{"role":"assistant","content":null,"tool_calls":[)" +
                                   call("A") + "," + call("A") + "]}," + result("A", "x") + "]"),
           "two calls sharing an id were accepted");
+    // IC-D424: an empty first id does not let the second call's result pass alone.
+    check(rejects(input_file, R"([{"role":"user","content":"go"},{"role":"assistant","content":null,"tool_calls":[)" +
+                                  call("") + "," + call("B") + "]}," + result("B", "y") + "]"),
+          "a second call's result alone was accepted beside an empty first id");
 
     // DR-982, DR-880 and DR-767: a scheme is case-insensitive, a file URI is parsed, and a UTF-8 path is a native path.
     check(accepts(input_file, user_part(R"({"type":"image","image":"DATA:image/png;BASE64,AAAA"})"), true)

@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.file_set import FileSet  # noqa: E402
+from tools.file_set import FileSet, refuse_collisions  # noqa: E402
 
 
 def main() -> None:
@@ -33,12 +33,11 @@ def main() -> None:
     args = parser.parse_args()
 
     # No output may be an input or the other output (opening an output for writing would empty it).
-    paths = {"--measured": args.measured, "--larger": args.larger, "--out-a": args.out_a, "--out-b": args.out_b}
-    for i, (first_name, first) in enumerate(paths.items()):
-        for second_name, second in list(paths.items())[i + 1 :]:
-            if first.exists() and second.exists() and first.samefile(second) or first.absolute() == second.absolute():
-                raise ValueError(f"{first_name} and {second_name} are the same file ({first})")
+    refuse_collisions([("--out-a", args.out_a), ("--out-b", args.out_b)],
+                      [("--measured", args.measured), ("--larger", args.larger), ("--tokenizer", args.tokenizer)])
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
+    if hasattr(tokenizer, "compile"):  # tokenizers 1.x: only the compiled form encodes
+        tokenizer = tokenizer.compile()
     with open(args.measured, encoding="utf-8") as measured:
         seen = {json.loads(line)["id"] for line in measured}
     tokens = {"a": 0, "b": 0}

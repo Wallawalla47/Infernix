@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from fractions import Fraction
 import struct
 
 import pytest
@@ -152,6 +153,68 @@ def test_zero_groups_and_signs(quantize):
     assert words.codes[1].tolist() == [0] * 16
     first = words.codes[0, 8:].tolist()
     assert all(byte == 0x7F for byte in first)  # -6 (0xF) in the low nibble, +6 (0x7) high
+
+
+def _assert_first_least_error(words, values: torch.Tensor, divisor: float, groups) -> None:
+    """The scale words and codes of `groups` ((row, group) pairs) against an exact oracle: the first positive scale of
+    the least squared error, each code the nearest with ties to even. |w| * divisor and code * scale are exact in
+    binary64, and so is their difference; the squares are summed as rationals."""
+    for row, group in groups:
+        weights = values[row, 16 * group : 16 * group + 16].tolist()
+        scaled = [abs(w) * divisor for w in weights]
+        best = None
+        for word in range(1, 127):
+            scale = decode_e4m3fn_word(word)
+            codes = [min(range(8), key=lambda c: (abs(MAGNITUDES[c] * scale - v), c % 2)) for v in scaled]
+            error = sum(Fraction(MAGNITUDES[c] * scale - v) ** 2 for c, v in zip(codes, scaled))
+            if best is None or error < best[0]:
+                best = (error, word, codes)
+        _, word, codes = best
+        assert int(words.scales[row, group]) == word, (row, group)
+        stored = [(int(words.codes[row, 8 * group + i // 2]) >> (4 * (i % 2))) & 0xF for i in range(16)]
+        assert stored == [c | (8 if w < 0 and c else 0) for c, w in zip(codes, weights)], (row, group)
+
+
+# Words 116, 121 and 124 tie exactly in the first case; 119 is the only least-error word of the second, by 2.7e-7 of the
+# error, which an FP32 sweep misordered.
+@pytest.mark.parametrize(("a", "largest", "word"), [(0.86328125, 1.25, 116), (0.107421875, 1.375, 119)])
+def test_mse_takes_the_first_least_error_word_of_a_near_tie(a, largest, word):
+    values = torch.zeros(128, 64, dtype=torch.bfloat16)
+    values[0, :8] = a
+    values[0, 8:16] = 0.75
+    values[0, 16] = largest
+    divisor = weight_divisor(largest, MSE_DIVISOR_TARGET)
+    words = quantize_nvfp4_mse(values, divisor)
+    assert int(words.scales[0, 0]) == word
+    _assert_first_least_error(words, values.float(), divisor, [(0, 0), (0, 1)])
+
+
+# 2^127 is BF16's last binade, where the unit the errors were compared in overflowed; 255 * 2^120 is its largest value.
+@pytest.mark.parametrize("value", [2.0**127, -(2.0**127), 255 * 2.0**120, 2.0**126, -1.0])
+def test_mse_holds_in_the_last_binade(value):
+    values = torch.zeros(128, 64, dtype=torch.bfloat16)
+    values[0, :16] = value
+    divisor = weight_divisor(abs(value), MSE_DIVISOR_TARGET)
+    words = quantize_nvfp4_mse(values, divisor)
+    assert int(words.scales[0, 0]) == 126
+    if abs(value) != 255 * 2.0**120:  # a power of two is held exactly
+        assert torch.equal(_decode(words, (128, 64)), values.double())
+    _assert_first_least_error(words, values.float(), divisor, [(0, 0)])
+    assert int(words.scales[0, 1]) == 0  # an all-zero group stores the zero scale
+
+
+@pytest.mark.parametrize("amax", [1.25, 1.375, 3.0])
+def test_mse_codes_beside_midpoints_match_the_exact_oracle(amax):
+    # Values rounded to FP32 from scale midpoints, beside them but rarely on them, with anchors at the largest code.
+    divisor = weight_divisor(amax, MSE_DIVISOR_TARGET)
+    groups = []
+    for word in (0x49, 0x5B, 0x6A):
+        scale = decode_e4m3fn_word(word)
+        midpoints = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0]
+        groups.append([6.0 * scale / divisor] * 9 + [(-1) ** i * m * scale / divisor for i, m in enumerate(midpoints)])
+    values = torch.tensor([sum(groups, [])], dtype=torch.float32)
+    words = quantize_nvfp4_mse(values, divisor)
+    _assert_first_least_error(words, values, divisor, [(0, g) for g in range(len(groups))])
 
 
 @pytest.mark.parametrize("shift", [70, -80])

@@ -340,7 +340,7 @@ def main() -> int:
     args = parse_args()
     # The request and the response carry any language: UTF-8 whatever the locale of a redirected stdout is.
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8", errors=sys.stdout.errors)  # the encoding alone would reset the other
     inputs: list[Path] = [args.messages]
     try:
         messages, tools = load_cli_messages(args.messages)

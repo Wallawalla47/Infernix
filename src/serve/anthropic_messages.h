@@ -228,7 +228,10 @@ private:
         ToolCall call;
         int index     = 0;
         bool complete = false;
+        bool closed   = false; // its block has stopped
     };
+    // Stops the last call's block, if it is open.
+    std::vector<std::string> close_call();
 
     AnthropicResponseIdentity identity_;
     std::vector<AnthropicToolSearch> searches_;
@@ -237,6 +240,7 @@ private:
     std::string reasoning_;      // the generation's reasoning so far, every thinking block's
     std::string thinking_block_; // the open (or last) thinking block's text: its signature's
     std::string content_; // the generated text as the Engine gave it (cite tags included)
+    std::string held_;    // text that waits for the open call's block to close; not in content_ yet
     std::vector<StreamedCall> calls_; // the current generation's streamed calls
     int input_tokens_   = 0;
     bool hide_thinking_ = false;

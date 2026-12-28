@@ -1,5 +1,6 @@
 #include "launcher/usage.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <stdexcept>
@@ -63,7 +64,13 @@ std::string add_days(const std::string& day, const int days) {
     return out;
 }
 
-UsageBook::UsageBook(std::filesystem::path dir) : file_(std::move(dir) / kFile) { load(); }
+UsageBook::UsageBook(std::filesystem::path dir) : file_(std::move(dir) / kFile) {
+    if (!load_locked(kFilePatience)) { // said once; the launcher's event log takes it (take_save_failure)
+        save_failure_ = "cannot read " + path_utf8(file_) +
+                        " (another program holds it, or it may not be read): it is "
+                        "left as it is, and what is used meanwhile is added to it once it can be read";
+    }
+}
 
 UsageBook::~UsageBook() { flush(); }
 
@@ -81,20 +88,26 @@ std::uint64_t counter_or(const Json& row, const char* key, std::uint64_t fallbac
 
 } // namespace
 
-void UsageBook::load() {
-    const std::optional<std::string> text = read_file(file_);
-    if (!text) { return; }
+bool UsageBook::load_locked(const std::chrono::milliseconds patience) {
+    last_read_          = std::chrono::steady_clock::now();
+    const FileRead file = read_file_state(file_, patience);
+    if (file.state == FileState::Unreadable) { return false; }
+    if (file.state == FileState::Missing) { return loaded_ = true; }
     Json data;
     try {
-        data = Json::parse(*text);
+        data = Json::parse(file.text);
     } catch (const Json::exception&) { data = Json(); }
     if (!data.is_object() || !data.contains("rows") || !data["rows"].is_array()) {
         // Unreadable or wrong-shaped: start empty, and keep the file for inspection (the next save replaces it).
-        std::error_code ignored;
-        std::filesystem::rename(file_, file_.string() + ".invalid", ignored);
-        std::fprintf(stderr, "launcher: %s is not a usage ledger; moved aside\n", file_.string().c_str());
-        return;
+        std::filesystem::path aside = file_;
+        aside += ".invalid";
+        std::error_code failed;
+        std::filesystem::rename(file_, aside, failed);
+        if (failed) { return false; } // not kept yet, so not written over
+        std::fprintf(stderr, "launcher: %s is not a usage ledger; moved aside\n", path_utf8(file_).c_str());
+        return loaded_ = true;
     }
+    std::map<Key, Totals> stored;
     for (const Json& row : data["rows"]) {
         if (!row.is_object()) { continue; }
         Totals totals;
@@ -112,9 +125,25 @@ void UsageBook::load() {
             totals.output_tokens > totals.requests ? totals.output_tokens - totals.requests : 0);
         totals.prefill_s      = json_or<double>(row, "prefill_s", 0.0);
         totals.decode_s       = json_or<double>(row, "decode_s", 0.0);
-        rows_[{json_or<std::string>(row, "day", ""), json_or<std::string>(row, "config_id", ""),
-               json_or<std::string>(row, "client", "")}] = totals;
+        stored[{json_or<std::string>(row, "day", ""), json_or<std::string>(row, "config_id", ""),
+                json_or<std::string>(row, "client", "")}] = totals;
     }
+    // What was gathered while the file could not be read, once.
+    for (const auto& [key, gathered] : rows_) {
+        Totals& totals = stored[key];
+        totals.model   = gathered.model;
+        totals.requests += gathered.requests;
+        totals.failed += gathered.failed;
+        totals.prompt_tokens += gathered.prompt_tokens;
+        totals.cached_tokens += gathered.cached_tokens;
+        totals.prefill_tokens += gathered.prefill_tokens;
+        totals.output_tokens += gathered.output_tokens;
+        totals.decode_tokens += gathered.decode_tokens;
+        totals.prefill_s += gathered.prefill_s;
+        totals.decode_s += gathered.decode_s;
+    }
+    rows_ = std::move(stored);
+    return loaded_ = true;
 }
 
 void UsageBook::add(const UsageSample& sample) {
@@ -159,11 +188,17 @@ Json UsageBook::rows(const std::string& from, const std::string& to) const {
 
 void UsageBook::flush() {
     std::lock_guard lock(mutex_);
-    if (dirty_) { save_locked(); }
+    if (!dirty_) { return; }
+    if (!loaded_) { (void)load_locked(kFilePatience); }
+    save_locked();
 }
 
 void UsageBook::flush_if_due(const std::int64_t interval_ms) {
     std::lock_guard lock(mutex_);
+    if (!loaded_) { // tried again each second, so that the history shows soon after the file is free
+        const std::chrono::milliseconds wait(std::min<std::int64_t>(interval_ms, 1000));
+        if (std::chrono::steady_clock::now() - last_read_ < wait || !load_locked({})) { return; }
+    }
     if (dirty_ && due_locked(interval_ms)) { save_locked(); }
 }
 
@@ -174,6 +209,7 @@ bool UsageBook::due_locked(const std::int64_t interval_ms) const {
 
 void UsageBook::save_locked() {
     last_save_ = std::chrono::steady_clock::now();
+    if (!loaded_ && !load_locked({})) { return; } // stays dirty
     Json rows = Json::array();
     for (const auto& [key, totals] : rows_) {
         const auto& [day, config_id, client] = key;

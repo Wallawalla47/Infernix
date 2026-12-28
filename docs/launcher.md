@@ -61,8 +61,8 @@ launcher is portable and its settings travel with its folder:
 | In `infernix-launcher.json` | |
 |---|---|
 | `settings` | launcher settings, model folders, model routes, API keys (their SHA-256, never the keys) and the Hugging Face token |
-| `models` | each configuration's model id, listing, launch parameters, environment and idle unload, keyed by the artifact's id (so moving or renaming the files keeps them; when an update or a new conversion gives the model at a path a new id, they move to it, with the default and last model and the routes; a named configuration is `<artifact id>@<8 hex>`) |
-| `artifacts` | where each model was last found, and its family: how a new id is told |
+| `models` | each configuration's model id, listing, launch parameters, environment and idle unload, keyed by the artifact's id (so moving or renaming the files keeps them; when an update or a new conversion gives the model at a path a new id, they move to it, with the default and last model and the routes; where two configured models would move to one new id, neither does and the event log says so, until one of the two files is removed; a named configuration is `<artifact id>@<8 hex>`) |
+| `artifacts` | where each model was last found, and its family: how a new id is told, also after scans that did not find the model; forgotten when its files are deleted through the launcher or another model takes their place |
 | `last_model` | the last configuration loaded |
 | `downloads` | download jobs, resumed after a restart, with the revision and file hashes they fetched |
 
@@ -72,6 +72,15 @@ images), `launcher-prefix-cache/`, each model's saved prefix cache when **Keep e
 cache** is on (several GB per model; deleting a configuration or a model in the launcher deletes its file), and the
 scratch folders `plans/` and `updates/`. A saved prefix cache holds the text of past prompts and replies, of every client
 and API key, and deleting a chat does not remove it: delete the file, with its model unloaded, to discard it.
+
+A file of these that another program holds for a moment (a backup or a virus scanner) is waited for
+briefly. One that still cannot be read is never written over, and the event log says so: the launcher starts
+with the settings file's previous version (`infernix-launcher.json.bak`, else the defaults), writes the settings
+and the usage totals again once it can read the file, and adds the changes and requests of the time in
+between. A chat that cannot be read reports an error until it can; a download whose progress record cannot be
+read fails and can be resumed. While the settings cannot be read and the stand-in has no API key, the models answer
+this computer only (`503` to others). What a start reads from the stand-in only, the listen address and port, applies
+until the next start.
 
 The settings belong to that copy of the launcher, wherever it is started from: unzipping a new
 release into another folder starts afresh, so copy `infernix-launcher.json` across (or start the new
@@ -479,6 +488,9 @@ NVFP4 artifacts an expert offload option (`--expert-ram-mib N`, `--expert-csf`, 
 `--expert-tail-skip N`) keeps the routed experts offloaded, which share the VRAM with the KV cache, and the server
 refuses auto there: the launcher leaves `--max-context auto` out of such a launch (the server's default context,
 8,192 tokens, applies) and the preview says so, so give **Context length** a number.
+The launcher takes a Qwen4-35B-A3B artifact's experts to stay in VRAM when the artifact's size and 1 GiB fit
+the card; on a borderline card the server's plan decides, and starts with them offloaded, at a context of its
+own in place of auto, where they do not fit.
 
 A model whose native context is already the most `infernix-serve` serves (1,048,576 tokens: Qwen4-35B-A3B) has no
 **YaRN factor** field, and a saved `--rope-yarn-factor` is left out of its launches. Qwen4-35B-A3B's artifacts bundle
@@ -898,12 +910,15 @@ response (a stream's events as they were sent) to `infernix-launcher-requests.js
 object per request, each body cut at 16 MiB. It holds prompts and answers in full and grows quickly.
 
 Both files rotate by size (16 MiB and 100 MiB) into `FILE.1` .. `FILE.5`; a file another program holds
-open (a tail tool) keeps growing until a later rotation can move it. The server's own console,
+open (a tail tool) keeps growing until a later rotation can move it, and the older segments stay as they
+are meanwhile. The server's own console,
 one file per load, is kept in `serve-logs/` in the same folder (the newest 20 generated logs; other files
 there are left alone). Moving the log folder applies at once to later records of the two launcher logs,
 and to the server's console file from the next load (the running server keeps its file); a folder
 that cannot be written leaves the records in memory and says so, and writing resumes by itself once it
-can be written.
+can be written. Records logged for a folder before the logs moved on are written there, not to the new
+one; what still cannot be written when the launcher stops (or once four more such folders wait) is dropped
+and the current log says how many lines.
 
 ## Settings
 

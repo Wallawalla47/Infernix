@@ -164,11 +164,13 @@ int transfer_progress(void* user, curl_off_t, curl_off_t, curl_off_t, curl_off_t
     return transfer->interrupt->load() || transfer->abort->load() ? 1 : 0;
 }
 
-Json read_meta(const std::filesystem::path& path) {
-    const std::optional<std::string> text = read_file(path);
-    if (!text) { return Json::object(); }
+// A partial download's chunk record: an empty object when there is none, nullopt when it cannot be read now.
+std::optional<Json> read_meta(const std::filesystem::path& path) {
+    const FileRead file = read_file_state(path, kFilePatience);
+    if (file.state == FileState::Unreadable) { return std::nullopt; }
+    if (file.state == FileState::Missing) { return Json::object(); }
     try {
-        Json meta = Json::parse(*text);
+        Json meta = Json::parse(file.text);
         return meta.is_object() ? meta : Json::object(); // an array or a number is no record
     } catch (const Json::exception&) { return Json::object(); }
 }
@@ -184,6 +186,8 @@ PartPaths part_paths(const std::filesystem::path& final_path) {
     out.meta += ".json";
     return out;
 }
+// Where an update parks the installed file it replaces, until all of them are replaced.
+std::filesystem::path backup_of(std::filesystem::path final_path) { return final_path += ".infernix-old"; }
 // Removes a file's partial download and its chunk record (a cancelled job's, or one whose checksum failed).
 void remove_partial(const std::filesystem::path& final_path) {
     const PartPaths paths = part_paths(final_path);
@@ -199,16 +203,24 @@ struct ResumeState {
     bool resumable = false;
     std::vector<char> done;
     std::uint64_t bytes = 0; // the finished chunks' bytes
+    bool unreadable = false; // a partial file whose record cannot be read: its chunks are not known, nor lost
 };
 ResumeState resume_state(const PartPaths& paths, std::uint64_t size, const std::string& revision) {
     ResumeState state;
     const std::uint64_t chunks = size == 0 ? 0 : (size + kChunkBytes - 1) / kChunkBytes;
     state.done.assign(chunks, 0);
     std::error_code error;
-    const Json meta = read_meta(paths.meta);
-    state.resumable = std::filesystem::is_regular_file(paths.part, error) &&
-                      std::filesystem::file_size(paths.part, error) == size && !error &&
-                      json_or<std::uint64_t>(meta, "size", 0) == size &&
+    if (!std::filesystem::is_regular_file(paths.part, error) ||
+        std::filesystem::file_size(paths.part, error) != size || error) {
+        return state;
+    }
+    const std::optional<Json> record = read_meta(paths.meta);
+    if (!record) {
+        state.unreadable = true;
+        return state;
+    }
+    const Json& meta = *record;
+    state.resumable = json_or<std::uint64_t>(meta, "size", 0) == size &&
                       json_or<std::uint64_t>(meta, "chunk", 0) == kChunkBytes &&
                       json_or<std::string>(meta, "revision", "") == revision && meta.contains("done") &&
                       meta["done"].is_array();
@@ -309,6 +321,16 @@ void Downloads::shutdown() {
     if (reporter_.joinable()) { reporter_.join(); }
     std::lock_guard lock(mutex_);
     save_locked();
+}
+
+void Downloads::restore() {
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_) { return; }
+        load();
+    }
+    cv_.notify_all();
+    notify();
 }
 
 void Downloads::notify() {
@@ -770,6 +792,7 @@ void Downloads::run_job(DownloadJob& job) {
     for (const auto& file_ptr : job.files) {
         DownloadFile& file = *file_ptr;
         bool resumed_staged = false;
+        bool installed_before = false; // an update that stopped in its commit had put this file in its place already
         bool finished_before = false; // done or skipped in an earlier run of this job, and still there
         {
             std::lock_guard lock(mutex_); // resume() rewrites a paused or failed file's state
@@ -790,11 +813,20 @@ void Downloads::run_job(DownloadJob& job) {
                 // Staged by an earlier run of this update (it was paused or failed, or the launcher restarted): kept
                 // while its downloaded file is there at the size it was staged at. The file sat on disk while the job
                 // was stopped, so it is checked again below like a file just downloaded before it can be installed.
-                const std::filesystem::path staged = part_paths(job.target_dir / utf8_path(file.path)).part;
-                std::error_code staged_error;
-                if (std::filesystem::is_regular_file(staged, staged_error) &&
-                    std::filesystem::file_size(staged, staged_error) == file.bytes && !staged_error) {
+                const std::filesystem::path place  = job.target_dir / utf8_path(file.path);
+                const std::filesystem::path staged = part_paths(place).part;
+                const auto whole = [&](const std::filesystem::path& at) {
+                    std::error_code staged_error;
+                    return std::filesystem::is_regular_file(at, staged_error) && std::filesystem::file_size(at, staged_error) == file.bytes &&
+                           !staged_error;
+                };
+                std::error_code backup_error;
+                if (whole(staged)) {
                     resumed_staged = true;
+                } else if (job.replace && std::filesystem::exists(backup_of(place), backup_error) && whole(place)) {
+                    // The backup beside it is the original: fetched again, its commit would take that for a stale one.
+                    resumed_staged   = true;
+                    installed_before = true;
                 } else {
                     file.state = "queued";
                     file.done  = 0;
@@ -890,8 +922,8 @@ void Downloads::run_job(DownloadJob& job) {
             fail(&file, file.error.value_or("download failed"));
             return;
         }
-        const PartPaths partial     = part_paths(final_path);
-        const std::filesystem::path& part = partial.part;
+        const PartPaths partial           = part_paths(final_path);
+        const std::filesystem::path& part = installed_before ? final_path : partial.part;
         if (verifies(file)) {
             const Check check = check_digest(file, part);
             if (check == Check::Interrupted) {
@@ -912,6 +944,9 @@ void Downloads::run_job(DownloadJob& job) {
                 return;
             }
             if (check == Check::Mismatch) {
+                // An installed one is moved out of the way of its backup, the original, which the commit then puts back first.
+                std::error_code removed;
+                if (installed_before) { std::filesystem::remove(final_path, removed); }
                 remove_partial(final_path);
                 file.done = 0;
                 fail(&file, "checksum mismatch: the file was deleted; resume to download it again");
@@ -1016,8 +1051,7 @@ std::string Downloads::commit_staged(DownloadJob& job) {
             step.file       = file.get();
             step.final_path = job.target_dir / utf8_path(file->path);
             step.part       = part_paths(step.final_path).part;
-            step.backup     = step.final_path;
-            step.backup += ".infernix-old";
+            step.backup     = backup_of(step.final_path);
             steps.push_back(std::move(step));
         }
     }
@@ -1099,6 +1133,11 @@ bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::f
 
     // Resume from the recorded chunks when the partial file belongs to the same revision.
     ResumeState resume = resume_state(partial, size, job.revision);
+    if (resume.unreadable) { // fetched anew, the chunks on the disk would be thrown away
+        std::lock_guard lock(mutex_);
+        file.error = "cannot read " + path_utf8(meta_path) + ": resume the download to try again";
+        return false;
+    }
     std::vector<char>& done = resume.done;
     std::error_code error;
     const bool resumable = resume.resumable;
@@ -1318,6 +1357,10 @@ void Downloads::load() {
         if (!value.is_object()) { continue; }
         auto job        = std::make_unique<DownloadJob>();
         job->id         = json_or<std::string>(value, "id", new_id());
+        const auto same = [&job](const std::unique_ptr<DownloadJob>& other) { return other->id == job->id; };
+        if (std::any_of(jobs_.begin(), jobs_.end(), same) || std::any_of(retired_.begin(), retired_.end(), same)) {
+            continue; // listed already (restore)
+        }
         job->repo       = json_or<std::string>(value, "repo", "");
         job->revision   = json_or<std::string>(value, "revision", "main");
         job->dest_dir   = utf8_path(json_or<std::string>(value, "dest_dir", ""));

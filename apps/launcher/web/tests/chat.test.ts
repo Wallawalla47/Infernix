@@ -10,6 +10,7 @@ import {
   answeringConfig,
   chatBytes,
   chatEntry,
+  chatModelStatus,
   createDraft,
   deleteMessage,
   editAndResend,
@@ -573,6 +574,45 @@ export async function run(): Promise<string[]> {
     check(pinnedConfig("other", { ...pinned, pinned: false }) === "other" && pinnedConfig("other", { ...pinned, state: "idle" }) === "other" && pinnedConfig("other", null) === "other",
       "...only while it is pinned and loaded");
     check(imageSupport(library, "gone", pinned, null).allowed === true, "...and its --vision decides about images");
+  }
+
+  // IC-D411: a chat of an updated model's former id gets the answering model's thinking options and status.
+  {
+    const config = { id: "now@a", key: "now", alias: "Nano", args: ["--preserve-thinking"] };
+    const library = {
+      models: [{ key: "now", model_type: "mistral_large5", configs: [config] }],
+      former_ids: { old: "now" },
+    } as unknown as Library;
+    qc.setQueryData(["library"], library);
+    const thought = `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "let me think" } }] })}\n\n`;
+    for (const chosen of ["old@a", "now@a"]) {
+      const id = createDraft({ model: chosen, options: { temperature: null, max_tokens: null, thinking: "off" } });
+      script = () => sse([thought, delta("Hello"), finish, done]);
+      await converse(id, "hi");
+      await converse(id, "again");
+      const request = (completions.at(-1) ?? {}) as {
+        model?: string;
+        reasoning_effort?: string;
+        chat_template_kwargs?: unknown;
+        messages?: { role: string; reasoning_content?: string }[];
+      };
+      check(
+        request.model === "Nano" &&
+          request.reasoning_effort === "low" &&
+          request.chat_template_kwargs === undefined &&
+          request.messages?.find((message) => message.role === "assistant")?.reasoning_content === "let me think",
+        `the request of a chat of ${chosen} (${JSON.stringify(request)})`,
+      );
+    }
+    qc.removeQueries({ queryKey: ["library"] });
+
+    const ready = { state: "ready", pinned: false, model_key: "now@a", alias: "Nano", phase: "" } as unknown as InstanceInfo;
+    check(
+      chatModelStatus(library, "old@a", ready).state === "ready" && chatModelStatus(library, "now@a", ready).state === "ready",
+      "the status of a chat of a former id",
+    );
+    const other = { ...ready, pinned: true, model_key: "other", alias: "Other" };
+    check(chatModelStatus(library, "old@a", other).label === "Pinned: Other answers", "a pinned model answers a former id's chat too");
   }
 
   return failures;

@@ -58,8 +58,10 @@ struct GuardedRequest {
     GenerationRequest request;
     ToolLoop loop;
 };
-// `server_presence_penalty` is the server's own preset, which a request without one inherits and the guard only raises.
+// `server_presence_penalty` is the server's own preset, which a request without one inherits, and `artifact` the model's, which
+// holds where the server has none: the guard only raises them.
 [[nodiscard]] std::optional<GuardedRequest> apply_tool_loop_guard(const GenerationRequest& request,
-                                                                  std::optional<float> server_presence_penalty = std::nullopt);
+                                                                  std::optional<float> server_presence_penalty = std::nullopt,
+                                                                  const infernix::ModelSamplingDefaults& artifact = {});
 
 } // namespace infernix::serve

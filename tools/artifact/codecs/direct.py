@@ -10,7 +10,7 @@ import torch
 
 from ..formats import DirectFormat
 from ..layouts import _format, _shape
-from ._tensor_bytes import Payload, _payload_length, _payload_tensor
+from ._tensor_bytes import Payload, _flat_words, _payload_length, _payload_tensor
 
 _DIRECT_DTYPES = {
     "bf16": torch.bfloat16,
@@ -34,7 +34,7 @@ def encode_direct(tensor: torch.Tensor, format: str | DirectFormat) -> bytes:
         raise ValueError(
             "contiguous_le_v1 requires rank 0..16 with positive dimensions"
         )
-    host = tensor.detach().contiguous().cpu().reshape(-1)
+    host = _flat_words(tensor).cpu()
     raw = host.view(torch.uint8).reshape(host.numel(), spec.word_bytes)
     if sys.byteorder != "little":
         raw = raw.flip(1)

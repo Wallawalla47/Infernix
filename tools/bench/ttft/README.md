@@ -14,13 +14,19 @@ HTTP/1.1 connection:
 t0 = immediately before writing the request
 tb = request body write completed
 ta = first protocol acceptance metadata
-t1 = first nonempty text, reasoning or tool-argument delta
+t1 = first nonempty output: text, reasoning, tool arguments, or a tool name (below)
 TTFT = t1 - t0
 ```
 
 TTFT includes body upload, input preparation, queuing, prefill and first output. HTTP headers,
 assistant-role chunks, usage and empty deltas do not count as output. A failure before `t1` has no
 TTFT; a later failure retains the TTFT already measured.
+
+A tool name is output where the protocol streams it with the call: in a Chat tool delta and in an
+Anthropic `tool_use` block header, so either starts TTFT before any argument arrives. Responses
+names the call in `response.output_item.added`, which does not count: its first tool output is the
+first argument delta, so compare tool-call TTFT within one protocol. Call ids, indices, types and
+empty argument deltas are never output. Output bytes are those of the text, names and arguments.
 
 The trace retains timestamps and sizes for every nonempty output event, without duplicating its
 text. It reports output-event gaps, terminal latency, the tail after the last output, and transport

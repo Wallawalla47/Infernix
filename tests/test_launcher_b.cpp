@@ -164,6 +164,14 @@ void test_script_environment() {
     check(cmd.size() == 1 && !env_value(cmd[0], "INSIDE").has_value() && env_value(cmd[0], "OUTSIDE") == "2",
           "DR-879: a variable set inside setlocal is gone after endlocal");
 
+#ifdef _WIN32 // whose paths begin with a drive
+    // ...and so is a folder changed to inside it.
+    cmd = cmd_commands("cd /d C:\\outer\r\nsetlocal\r\ncd /d C:\\inner\r\nendlocal\r\ninfernix-serve.exe m.ninfer\r\n");
+    const auto stayed = cmd_commands("cd /d C:\\outer\r\ninfernix-serve.exe m.ninfer\r\n");
+    check(cmd.size() == 1 && stayed.size() == 1 && cmd[0].artifact == stayed[0].artifact && cmd[0].folder == stayed[0].folder && cmd[0].folder.ends_with("outer"),
+          "a folder changed to inside setlocal holds after endlocal");
+#endif
+
     // DR-878: the script's own folder is not the launcher's data folder.
     cmd = cmd_commands("\"%~dp0infernix-serve.exe\" \"%~dp0models\\m.ninfer\" --threads 4\r\n");
     check(cmd.size() == 1 && cmd[0].script_relative, "DR-878: a command that names %~dp0 is marked script-relative");
@@ -186,6 +194,9 @@ void test_script_environment() {
     const auto round = cmd_commands(written);
     check(round.size() == 1 && round[0].artifact == "D:\\models\\project 50% done.gguf" && env_value(round[0], "V") == "50%",
           "RX-493: a percent sign survives an exported batch file");
+    check(write_launch_script(ScriptShell::Cmd, "C:\\i\\infernix-serve.exe", "D:\\m.ninfer", {}, {}, "a%PATH%b").find("rem a%%PATH%%b:") !=
+              std::string::npos,
+          "a percent sign in the model id is not doubled in a batch export's remark");
     // DR-247: an export starts in the folder the launcher starts the server in.
     const std::string with_cwd = write_launch_script(ScriptShell::Cmd, "C:\\i\\infernix-serve.exe", "D:\\m.ninfer",
                                                      {"--chat-template", "t.jinja"}, {}, "m", "C:\\Data Dir");
@@ -524,6 +535,32 @@ void test_download_resume_and_commit() {
         downloads.shutdown();
     }
 
+    // An update that stopped behind its last move, before it dropped the originals: the files in place are the new ones. Nothing is
+    // fetched again, and when the rest cannot be installed the originals come back.
+    for (const bool blocked : {false, true}) {
+        const fs::path target = dir / (blocked ? "installed-then-blocked" : "installed");
+        write_text(target / "a.bin", "NEW-A");
+        write_text(target / "a.bin.infernix-old", "ORIGINAL-A");
+        write_text(target / "b.bin", "ORIGINAL-B");
+        write_text(target / "b.bin.part", "NEW-B");
+        if (blocked) { write_text(target / "b.bin.infernix-old" / "block", "a folder where the backup would go: the move fails"); }
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            return Json::array({job_json("job", target,
+                                         Json::array({Json{{"path", "a.bin"}, {"bytes", 5}, {"done", 5}, {"state", "staged"}},
+                                                      Json{{"path", "b.bin"}, {"bytes", 5}, {"done", 5}, {"state", "staged"}}}),
+                                         true)});
+        };
+        Downloads downloads(hooks);
+        downloads.resume("job");
+        check(wait_state(downloads, "job", blocked ? "failed" : "done"), "an update that stopped after installing a file ends");
+        check(slurp(target / "a.bin") == (blocked ? "ORIGINAL-A" : "NEW-A") && slurp(target / "b.bin") == (blocked ? "ORIGINAL-B" : "NEW-B"),
+              (std::string(blocked ? "...with the originals, since its second file cannot be replaced" : "...with the new files") + ": " +
+                  slurp(target / "a.bin") + ", " + slurp(target / "b.bin")).c_str());
+        check(!fs::exists(target / "a.bin.infernix-old"), "...and without a backup left");
+        downloads.shutdown();
+    }
+
     // DR-343: a file done earlier and deleted since is fetched again when the job resumes.
     {
         const fs::path target = dir / "deleted-shard";
@@ -666,6 +703,33 @@ void test_download_resume_and_commit() {
                   (std::string("IC-D203: the resumed job does not finish: ") + one.name).c_str());
             downloads.shutdown();
         }
+    }
+    // IC-D465: a partial file whose record cannot be read is not fetched anew: its chunks stay.
+    {
+        const fs::path target = dir / "unreadable-record";
+        write_text(target / "a.bin.part", "12345678");
+        write_text(target / "a.bin.part.json",
+                   Json{{"size", 8}, {"chunk", 64ull << 20}, {"revision", "main"}, {"done", Json::array({0})}}.dump());
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            return Json::array({job_json("job", target,
+                                         Json::array({Json{{"path", "a.bin"}, {"bytes", 8}, {"done", 8}, {"state", "queued"},
+                                                           {"sha256", sha256_hex("12345678")}}}),
+                                         false)});
+        };
+        Downloads downloads(hooks);
+        const HANDLE held = CreateFileW((target / "a.bin.part.json").wstring().c_str(), GENERIC_READ, FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "IC-D465: the test could not hold a file");
+        downloads.resume("job");
+        const bool failed = wait_state(downloads, "job", "failed");
+        CloseHandle(held);
+        check(failed && slurp(target / "a.bin.part") == "12345678",
+              "IC-D465: a partial file with a held record is thrown away");
+        downloads.resume("job");
+        check(wait_state(downloads, "job", "done") && slurp(target / "a.bin") == "12345678",
+              "IC-D465: the resumed job does not go on from the record");
+        downloads.shutdown();
     }
 #endif
 
@@ -1283,6 +1347,27 @@ void write_sidecar(const fs::path& path, const Json& config, std::uint64_t gate_
     write_text(path, bytes);
 }
 
+// A drive that drops out while its model runs: the model stays in the library, as nothing else of that folder does.
+void test_running_model_outlives_its_folder() {
+    LibraryScan before, scan;
+    for (const char* key : {"running", "other"}) {
+        ScannedModel model;
+        model.key  = key;
+        model.path = utf8_path("X:/models") / "sub" / (std::string(key) + ".infernix");
+        before.models.push_back(model);
+    }
+    scan.dirs = {ScannedDir{.path = utf8_path("X:/models"), .exists = false}, ScannedDir{.path = utf8_path("Y:/models"), .exists = true}};
+    keep_running_model(scan, before, "running");
+    check(scan.models.size() == 1 && scan.model("running") != nullptr, "the running model left the library with its drive");
+    keep_running_model(scan, before, "running");
+    check(scan.models.size() == 1, "it is there twice");
+    LibraryScan present;
+    present.dirs = {ScannedDir{.path = utf8_path("X:/models"), .exists = true}};
+    keep_running_model(present, before, "running");
+    keep_running_model(present, before, "");
+    check(present.models.empty(), "a model that was deleted from its folder stays in the library");
+}
+
 void test_scan_sidecars() {
     const fs::path dir = fresh_dir("infernix-launcher-b-sidecars");
     // DR-904: a gate the engine would refuse is not advertised as one.
@@ -1506,6 +1591,7 @@ void test_update_rollback() {
               !fs::exists(dir / "backup" / "chats"),
           "DR-002: only the files the release replaces are backed up");
 #ifdef _WIN32
+    bool old_robocopy = false; // one that does not know /IM, as an older Windows 10's
     const auto run = [&](const std::vector<std::string>& files_added, std::uint32_t wait_pid = 4294967293u /* none */) {
         UpdateHandOver hand_over;
         hand_over.wait_pid     = wait_pid;
@@ -1522,7 +1608,9 @@ void test_update_rollback() {
         put(dir / "unpacked 100%" / "a.txt", "x");
         put(dir / "release.zip", "x");
         const fs::path script  = dir / "apply-update.bat";
-        std::ofstream(script, std::ios::binary) << update_hand_over_script(hand_over);
+        std::string text = update_hand_over_script(hand_over);
+        for (std::size_t at = 0; old_robocopy && (at = text.find(" /IM ", at)) != std::string::npos;) { text.replace(at, 5, " /NOSUCHOPTION "); }
+        std::ofstream(script, std::ios::binary) << text;
         return std::system(("cmd /d /c \"\"" + path_utf8(script) + "\"\"").c_str());
     };
     const fs::path note = dir / "100% not installed.txt";
@@ -1554,6 +1642,13 @@ void test_update_rollback() {
               !fs::exists(dir / "backup"),
           "DR-002: a successful update did not install the release and drop the backup");
     check(!fs::exists(note), "an update that was installed leaves a note that it was not");
+    reset();
+    (void)prepare_update_rollback(release, install, dir / "backup");
+    old_robocopy = true;
+    check(run(added) == 0 && text(install / "a.txt") == "new a" && text(install / "z.txt") == "new z",
+          "a robocopy that does not know /IM installs no update");
+    old_robocopy = false;
+    (void)fs::remove(note);
     check(!fs::exists(dir / "release.zip") && !fs::exists(dir / "unpacked 100%"),
           "IC-D246: an installed update leaves its zip and its unpacked copy behind");
 
@@ -1625,6 +1720,7 @@ int main() {
     test_restart_arguments();
     test_scan_caches();
     test_scan_sidecars();
+    test_running_model_outlives_its_folder();
     test_old_sidecars_b();
     test_aliases_and_advice();
     test_help_cache_identity();

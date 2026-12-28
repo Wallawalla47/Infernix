@@ -221,7 +221,8 @@ public:
     [[nodiscard]] VisionImageBudget vision_image_budget() const;
     [[nodiscard]] bool is_available() const;
     // True once an execution failure has ended every request: the Engine refuses new work until
-    // the process starts a new one. An orderly stop() is not a failure.
+    // the process starts a new one. An orderly stop() is not a failure, and neither is a score that
+    // failed alone and was recovered from.
     [[nodiscard]] bool has_failed() const;
 
     void reset_memory_peaks() noexcept;

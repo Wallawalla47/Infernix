@@ -34,14 +34,14 @@ ApiError anthropic_internal_error(const std::exception& exception) {
 // until the model answers, calls a client tool, or a limit ends the response.
 struct AnthropicResponseState {
     explicit AnthropicResponseState(AnthropicMessagesRequest parsed)
-        : request(std::move(parsed)), executor(request), continuation(request.generation) {
+        : request(std::move(parsed)), executor(request), continuation(request.tool_searches.empty() ? GenerationRequest{} : request.generation) {
         rounds.reserve(kMaximumServerToolRounds);
         round_results.reserve(kMaximumServerToolRounds);
     }
 
     AnthropicMessagesRequest request;
     AnthropicToolSearchExecutor executor;
-    GenerationRequest continuation; // the request plus every completed round
+    GenerationRequest continuation; // the request plus every completed round; empty without search tools, which alone lead to one
     std::vector<ServerToolRound> rounds;
     std::vector<std::vector<std::optional<RequestJson>>> round_results;
 

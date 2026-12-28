@@ -13,6 +13,7 @@
 #include <spdlog/logger.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +29,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace infernix::serve {
 namespace {
@@ -45,6 +47,21 @@ std::string file_identity(const std::string& file) {
     if (!error) { out += ";size=" + std::to_string(size); }
     const auto time = std::filesystem::last_write_time(path, error);
     if (!error) { out += ";mtime=" + std::to_string(time.time_since_epoch().count()); }
+    return out;
+}
+
+// The same of a file, or of every file in an adapter's folder, by name. Empty for no path.
+std::string files_identity(const std::filesystem::path& path) {
+    std::error_code error;
+    if (path.empty() || !std::filesystem::is_directory(path, error)) { return path.empty() ? std::string() : file_identity(path.string()); }
+    std::vector<std::string> files;
+    for (std::filesystem::directory_iterator at(path, error), end; !error && at != end; at.increment(error)) {
+        std::error_code unread;
+        if (at->is_regular_file(unread)) { files.push_back(file_identity(at->path().string())); }
+    }
+    std::ranges::sort(files);
+    std::string out;
+    for (const std::string& file : files) { out += (out.empty() ? "" : "|") + file; }
     return out;
 }
 
@@ -169,6 +186,7 @@ std::string response_request_id(const httplib::Response& response) {
 
 void write_openai_error(httplib::Response& response, const ApiError& error) {
     response.status = error.status;
+    if (error.never_retry) { response.set_header("x-should-retry", "false"); }
     if (error.retry_after_seconds > 0) {
         response.set_header("Retry-After", std::to_string(error.retry_after_seconds));
     }
@@ -488,6 +506,7 @@ std::string HttpServer::metrics_json_body() const {
     snapshot.dynamic_lora_adapter = load.dynamic_lora_adapter;
     snapshot.loop_adapter        = load.loop_adapter;
     snapshot.ablate_sidecar      = load.ablate_sidecar;
+    snapshot.serving             = serving_settings_;
     snapshot.stats               = service_->runtime_stats();
     snapshot.device_memory       = service_->device_memory();
     snapshot.host_memory         = host_memory_snapshot();
@@ -916,8 +935,15 @@ void HttpServer::attach(GenerationBackend& service) {
     public_model_id_                    = resolve_public_model_id(options_, load.model_name);
     model_metadata_                     = service.model_metadata();
     artifact_identity_                  = file_identity(options_.artifact_path);
+    serving_settings_                   = serving_settings_json(options_, std::array<ServingFile, 6>{{
+        {"chat_template", files_identity(options_.chat_template_path)},
+        {"ngram_volume", files_identity(options_.ngram_volume_path)},
+        {"lora", files_identity(options_.lora_path)},
+        {"dynamic_lora", files_identity(options_.dynamic_lora_path)},
+        {"loop_adapter", files_identity(options_.loop_adapter_path)},
+        {"ablate", files_identity(options_.ablate_sidecar_path)}}}); // --ablate, or --ablation-gate
     chat_template_caps_ = probe_chat_template_caps([&service](const GenerationRequest& request) {
-        return service.count_prompt_tokens(request);
+        return service.probe_prompt_tokens(request);
     });
     decide_labels_                      = build_decide_alphabet(
         [&service](std::string_view text) { return service.tokenize_text(text); });

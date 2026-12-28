@@ -226,7 +226,8 @@ void check_rows(const ReferenceWindow& window, std::uint32_t top_k, const std::f
             refuse("the top tokens' probabilities sum to " + std::to_string(mass) + ", above 1");
         }
         // The target is one token, so it cannot be more probable than the recorded winner (candidates RX-413). The
-        // target's id is not stored, so this is the whole check; the allowance is the log-probability one
+        // target's id is not stored, so this is all a row alone shows (check_reference_targets checks the rest, given
+        // the id); the allowance is the log-probability one
         // (kLogProbabilityOvershoot): both scores are FP32 roundings of a logit minus a log-sum-exp, and a tied
         // winner may differ in the last places.
         if (static_cast<double>(window.target_logprobs[row]) > static_cast<double>(scores[0]) + kLogProbabilityOvershoot) {
@@ -271,6 +272,14 @@ void check_reference_targets(const ReferenceWindow& window, std::span<const Toke
             refuse("target token " + std::to_string(targets[row]) + " is outside the top tokens, yet its stored "
                    "log-probability " + std::to_string(stored) + " is above the last listed " +
                    std::to_string(scores[top_k - 1]));
+        } else {
+            // Another token than the listed ones, so its probability comes on top of theirs.
+            double mass = std::exp(stored);
+            for (std::uint32_t i = 0; i < top_k; ++i) { mass += std::exp(static_cast<double>(scores[i])); }
+            if (mass > 1.0 + kTopMassOvershoot) {
+                refuse("target token " + std::to_string(targets[row]) + " and the top tokens' probabilities sum to " +
+                       std::to_string(mass) + ", above 1");
+            }
         }
     }
 }

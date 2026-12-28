@@ -560,7 +560,7 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const RequestBasePlan&
             prefix_->counters().prefetched_blocks += started;
         }
     } catch (...) {
-        prefix_->abort_restore();
+        prefix_->fail_restore(); // some of its copies may be under way
         throw;
     }
     return started;
@@ -1428,7 +1428,10 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
         // A tap or boundary taken just before the release (a cancel, a failure, a pause) may still be
         // copying the lane's partial page, and release() returns the lane's pages to the pool next.
         prefix_->order_page_reuse(lane.pages);
-    } catch (...) {}
+    } catch (...) {
+        // A wait that could not be enqueued (no memory for it): the copies end before the pages go back.
+        (void)cudaDeviceSynchronize();
+    }
     // Whether or not those waits could be enqueued (a failed device): the path's pins are the lane's, and the
     // path is cleared below, so a skipped release would leave its nodes unevictable until clear(). A restore
     // still landing holds pins of its own.

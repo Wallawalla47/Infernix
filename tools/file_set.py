@@ -16,6 +16,25 @@ from __future__ import annotations
 import os
 import tempfile
 from pathlib import Path
+from typing import Sequence
+
+
+def same_file(a: Path, b: Path) -> bool:
+    """Whether two paths name one file: by identity when both exist (a link or a hard link counts), else by the parent
+    each resolves to and its name, so two spellings of a file not yet written are one (case ignored where the file
+    system ignores it)."""
+    a, b = Path(a), Path(b)
+    if a.exists() and b.exists() and a.samefile(b):
+        return True
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def refuse_collisions(outputs: Sequence[tuple[str, Path]], inputs: Sequence[tuple[str, Path]]) -> None:
+    """Refuses, naming both, an output that is an input or another output. Each entry is (what names it, path)."""
+    for i, (role, path) in enumerate(outputs):
+        for other_role, other in [*inputs, *outputs[i + 1 :]]:
+            if same_file(path, other):
+                raise ValueError(f"{role} ({path}) and {other_role} ({other}) are the same file")
 
 
 def exclusive_sibling(path: Path, suffix: str = ".tmp") -> Path:
@@ -35,7 +54,7 @@ class FileSet:
         """The file to write `destination`'s new content into."""
         destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if any(Path(d).absolute() == destination.absolute() for _, d in self._staged):
+        if any(same_file(d, destination) for _, d in self._staged):
             raise ValueError(f"{destination} is staged twice")
         stage = exclusive_sibling(destination)
         self._staged.append((stage, destination))

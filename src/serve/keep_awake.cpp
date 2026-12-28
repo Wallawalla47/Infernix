@@ -1,5 +1,6 @@
 #include "serve/keep_awake.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <utility>
 
@@ -45,17 +46,26 @@ KeepAwake::~KeepAwake() {
 void KeepAwake::run() {
     State& s = *state_;
     std::unique_lock lock(s.mutex);
+    // A request whose withdrawal the system refused still stands, so it stays `awake` (a new one on top of it would
+    // need two withdrawals) and is tried again, ever later.
+    constexpr std::chrono::milliseconds kFirstRetry{10}, kLastRetry{60'000};
+    std::chrono::milliseconds retry{0};
+    std::chrono::steady_clock::time_point retry_at{};
     while (!s.stopping) {
         if (!s.awake || s.holds != 0) {
             s.changed.wait(lock);
-        } else if (const auto until = s.released + s.linger; std::chrono::steady_clock::now() < until) {
+        } else if (const auto until = std::max(s.released + s.linger, retry_at); std::chrono::steady_clock::now() < until) {
             s.changed.wait_until(lock, until);
+        } else if (s.request(false)) {
+            s.awake  = false;
+            retry    = std::chrono::milliseconds{0};
+            retry_at = {};
         } else {
-            (void)s.request(false);
-            s.awake = false;
+            retry    = std::clamp(2 * retry, kFirstRetry, kLastRetry);
+            retry_at = std::chrono::steady_clock::now() + retry;
         }
     }
-    if (s.awake) { (void)s.request(false); }
+    if (s.awake) { (void)s.request(false); } // refused: closing the request (below) ends it
     s.awake   = false;
     s.request = nullptr; // a later hold makes none
 }

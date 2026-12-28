@@ -1343,6 +1343,12 @@ void test_ram_monitor() {
     require(kernel_release_is_wsl("5.15.167.4-microsoft-standard-WSL2") && kernel_release_is_wsl("4.4.0-19041-Microsoft") &&
                 !kernel_release_is_wsl("6.8.0-45-generic") && !kernel_release_is_wsl(""),
             "the WSL kernel release test");
+    // Its card is the Windows host's, whose scheduler resets it after two seconds as on Windows.
+#ifdef _WIN32
+    require(gpu_under_wddm(), "the card is WDDM's on Windows");
+#else
+    require(gpu_under_wddm() == host_is_wsl(), "the card is WDDM's under WSL2 and nowhere else on Linux");
+#endif
 
     // RX-498: a finite limit on a nested cgroup holds under an unlimited root; the tightest level wins.
     {

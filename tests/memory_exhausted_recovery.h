@@ -131,11 +131,19 @@ struct Fault {
     [[nodiscard]] static Fault memory() { return {}; }
     [[nodiscard]] static Fault before() { return {.kind = infernix::testing::MemoryFault::Before}; }
     [[nodiscard]] static Fault at_wait() { return {.kind = infernix::testing::MemoryFault::AtWait}; }
+    [[nodiscard]] static Fault fill_at_wait() { return {.kind = infernix::testing::MemoryFault::FillAtWait}; }
+    // The three that strike as a real shortage does.
+    [[nodiscard]] static std::array<Fault, 3> early() { return {before(), at_wait(), fill_at_wait()}; }
+    // Lost work, which a later wait reports.
+    [[nodiscard]] bool lost() const {
+        return kind == infernix::testing::MemoryFault::AtWait || kind == infernix::testing::MemoryFault::FillAtWait;
+    }
     [[nodiscard]] static Fault from_argument(std::string_view argument) { return {.workspace = argument == "workspace"}; }
     [[nodiscard]] const char* name() const {
         return workspace                                              ? "workspace overflow"
                : kind == infernix::testing::MemoryFault::Before ? "out-of-memory (in a call's place)"
                : kind == infernix::testing::MemoryFault::AtWait ? "out-of-memory (at the wait behind lost work)"
+               : kind == infernix::testing::MemoryFault::FillAtWait ? "out-of-memory (at the wait behind a lost fill)"
                                                                  : "out-of-memory";
     }
     void request(std::uint64_t n) const {
@@ -196,6 +204,10 @@ struct Coverage {
     std::uint32_t swept_failures  = 6; // swept requests that fail with the fault
     std::uint32_t decode_failures = 3; // short-prompt requests that fail with it (0: its decode rounds have none)
 };
+// What a sweep of Fault::early() must reach: a program may have few fills, or none.
+inline Coverage early_coverage(const Fault& fault) {
+    return fault.kind == infernix::testing::MemoryFault::FillAtWait ? Coverage{.swept_failures = 0, .decode_failures = 0} : Coverage{.swept_failures = 3};
+}
 inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t outputs, bool cancel_aborts,
                    bool finish_device_work = true, Fault fault = Fault::memory(), Coverage coverage = {}) {
     namespace testing = runtime::testing;
@@ -276,7 +288,7 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
         const std::uint64_t reported = fault.injections();
         Outcome after = run(engine, fresh, outputs, false);
         // Work lost at the swept request's end (its snapshot's copy) may be reported to the next request alone.
-        if (fault.kind == infernix::testing::MemoryFault::AtWait && fault.injections() > reported && fault.failed_with(after)) {
+        if (fault.lost() && fault.injections() > reported && fault.failed_with(after)) {
             std::printf("   %s: reported to the next request\n", label.c_str());
             after = run(engine, fresh, outputs, false);
         }
@@ -302,7 +314,7 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
     const std::uint64_t recoveries = fault.recoveries(engine) - recoveries_before;
     std::printf("   %u of %zu swept requests failed; %llu %s recoveries\n", failed, sweep.size(),
                 static_cast<unsigned long long>(recoveries), fault.name());
-    failures += check(failed >= coverage.swept_failures && failing_count != 0,
+    failures += check(failed >= coverage.swept_failures && (failing_count != 0 || coverage.swept_failures == 0),
                       "at least " + std::to_string(coverage.swept_failures) +
                           " swept request(s) failed with the injected fault");
     failures += check(recoveries >= failed, "RuntimeStats counted a recovery for every failed request");

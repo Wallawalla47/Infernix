@@ -250,6 +250,47 @@ void learning() {
     require(lane.copies[bucket] < 0.05, "a rejected copy keeps its rate");
 }
 
+// Which copy is the better one is the order of the lane's copies, whatever order the drafter's law ranks their tokens in.
+void copy_roles() {
+    auto tree = std::make_unique<DraftTree>();
+    const std::array<TokenId, 2> better{10, 20}, worse{11, 20};
+    const std::array<TokenId, 2> shared_better{5, 10}, shared_worse{5, 11};
+    for (const bool shared : {false, true}) {       // the copies part at the root, or after a token both have
+        for (const bool reversed : {false, true}) { // the worse copy's node ranks first
+            Laws laws(shared ? 2 : 1);
+            const std::uint32_t step = shared ? 1 : 0;
+            if (shared) { laws.ids[0] = 5, laws.at(0, 0, 0) = 0.9F; }
+            laws.ids[step * kC] = 10, laws.ids[step * kC + 1] = 11;
+            laws.at(step, 0, 0) = reversed ? 0.1F : 0.6F;
+            laws.at(step, 0, 1) = reversed ? 0.9F : 0.4F;
+            for (const TokenId target : {TokenId{10}, TokenId{11}}) {
+                for (const bool cut : {false, true}) { // only the first of the two is verified
+                    DraftHistory lane;
+                    const std::array<TreeCopy, 2> copies{
+                        TreeCopy{.tokens = shared ? std::span(shared_better) : std::span(better), .rate = lane.copies[1], .bucket = 1},
+                        TreeCopy{.tokens = shared ? std::span(shared_worse) : std::span(worse), .rate = lane.copies[0], .bucket = 0}};
+                    tree->build({.anchor = 1, .lattice = laws.view(), .copies = copies, .second = lane.second}, lane.laws);
+                    const std::uint32_t first = shared ? 2 : 1; // the first of the two nodes where the copies differ
+                    require(tree->node(first).token == (reversed ? 11 : 10), "the case's order");
+                    std::vector<std::uint8_t> path{0};
+                    std::vector<TokenId> drawn;
+                    if (shared) { path.push_back(1), drawn.push_back(5); }
+                    drawn.push_back(target);
+                    lane.learn(*tree, cut ? first + 1 : tree->size(), path, drawn);
+                    const bool saw_better = !cut || !reversed, saw_worse = !cut || reversed;
+                    double rate = 0.88;
+                    if (shared) { rate += (1 - rate) / 16; } // the token both have is the better copy's
+                    if (saw_better) { rate += ((target == 10 ? 1 : 0) - rate) / 16; }
+                    const double second = saw_worse && target == 11 ? 0.5 + 0.5 / 16 : 0.5;
+                    require(near(lane.copies[1], rate) && lane.copies[0] == 0.75 && near(lane.second, second),
+                            std::string("a copy's role follows its rank: shared ") + std::to_string(shared) + " reversed " +
+                                std::to_string(reversed) + " target " + std::to_string(target) + " cut " + std::to_string(cut));
+                }
+            }
+        }
+    }
+}
+
 // ---- the round
 
 DraftPolicy policy(double proposal, double column, std::uint32_t lanes = 8, double deeper = 0) {
@@ -443,6 +484,7 @@ int main() {
         best_trees();
         copied_trees();
         learning();
+        copy_roles();
         calls();
         proposals();
         times();

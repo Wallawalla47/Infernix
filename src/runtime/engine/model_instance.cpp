@@ -1369,7 +1369,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         } else {
             plan_ram_totals(*planned, placement.pinned_capacity_bytes + tail_mirror + host_tier);
         }
-        pinned_refusal = artifact::pinned_shortfall(placement, available_host_memory_bytes());
+        pinned_refusal = artifact::pinned_shortfall(placement, host_memory_snapshot().available_physical);
         if (plan.offloaded_experts() && !(expert_ram && expert_ram->tier)) {
             auto streamed           = models::load_options(options, models::Architecture::Qwen3_5);
             streamed.stream_experts = true;

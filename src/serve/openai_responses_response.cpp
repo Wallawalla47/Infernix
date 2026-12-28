@@ -5,6 +5,8 @@
 #include "serve/openai_common.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstdint>
 #include <exception>
 #include <iterator>
@@ -18,6 +20,15 @@
 
 namespace infernix::serve {
 namespace {
+
+// A setting that is kept in FP32, as the client wrote it: 0.7, not 0.699999988079071.
+double as_sent(float value) {
+    std::array<char, 32> text{};
+    const auto end = std::to_chars(text.data(), text.data() + text.size(), value).ptr;
+    double out     = value;
+    (void)std::from_chars(text.data(), end, out);
+    return out;
+}
 
 using Json = nlohmann::json;
 
@@ -296,12 +307,12 @@ Json response_common(const std::string& id, std::int64_t created_at,
         {"reasoning", reasoning},
         {"service_tier", "default"},
         {"store", request.store},
-        {"temperature", runtime.temperature},
+        {"temperature", as_sent(runtime.temperature)},
         {"text", Json{{"format", request.text_format}}},
         {"tool_choice", request.tool_choice},
         {"tools", request.tools},
         {"top_logprobs", 0},
-        {"top_p", runtime.top_p},
+        {"top_p", as_sent(runtime.top_p)},
         {"truncation", "disabled"}};
 }
 

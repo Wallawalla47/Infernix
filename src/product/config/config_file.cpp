@@ -99,6 +99,13 @@ private:
         return std::nullopt;
     }
 
+    // The text would end there for whoever takes it as an argument or a path: another value than the file says.
+    void refuse_nul(const Setting& setting, std::string_view text) const {
+        if (text.find('\0') != std::string_view::npos) {
+            fail(setting.at, "'" + setting.key + "' contains a NUL character, which an argument cannot carry");
+        }
+    }
+
     void apply(const Setting& setting, ConfigFile& file) const {
         const std::string& key  = setting.key;
         const toml::node& value = *setting.value;
@@ -106,6 +113,7 @@ private:
         if (key == "model") {
             const auto* path = value.as_string();
             if (path == nullptr) { fail(setting.at, "'model' takes the artifact path as a string"); }
+            refuse_nul(setting, path->get());
             file.model = path->get();
             return;
         }
@@ -128,7 +136,7 @@ private:
             for (const toml::node& item : *values) {
                 std::optional<std::string> text = scalar_text(item);
                 if (!text) { fail(setting.at, "'" + key + "' takes strings or numbers"); }
-                if (text->find('\0') != std::string::npos) { fail(setting.at, "'" + key + "' contains a NUL character, which an argument cannot carry"); }
+                refuse_nul(setting, *text);
                 file.arguments.push_back(name);
                 file.arguments.push_back(std::move(*text));
             }
@@ -136,7 +144,7 @@ private:
         }
         std::optional<std::string> text = scalar_text(value);
         if (!text) { fail(setting.at, "'" + key + "' takes a string or a number"); }
-        if (text->find('\0') != std::string::npos) { fail(setting.at, "'" + key + "' contains a NUL character, which an argument cannot carry"); }
+        refuse_nul(setting, *text);
         file.arguments.push_back(name);
         file.arguments.push_back(std::move(*text));
     }

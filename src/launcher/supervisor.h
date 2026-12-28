@@ -13,6 +13,7 @@
 // reported once and left running (after the computer sleeps, say); a request that then waits on it
 // ends it at once. Restarting is the owner's decision.
 
+#include "serve/awake_clock.h"
 #include "launcher/log_buffer.h"
 #include "launcher/process.h"
 #include "launcher/util.h"
@@ -142,7 +143,7 @@ public:
     // "detached"). stop() detaches without signalling it.
     void attach(const AttachSpec& spec);
     // Waits until the instance is ready (true), or failed, stopped or past `deadline` (false).
-    bool wait_ready(std::chrono::steady_clock::time_point deadline);
+    bool wait_ready(AwakeClock::time_point deadline);
     // Orderly stop, killed after `timeout`; returns once the process has ended. No-op when idle.
     // start/stop are called from one thread at a time (the router's, then the launcher's at exit).
     void stop(std::chrono::seconds timeout);
@@ -163,6 +164,8 @@ public:
 private:
     void monitor(std::uint32_t instance, const std::filesystem::path& log_file);
     void attach_monitor(std::uint32_t instance, int port, std::filesystem::path log_file, bool alias_read);
+    // Says that the process outlived its kill (the caller goes on waiting for it).
+    void say_it_does_not_end(std::uint32_t instance);
     void notify();
 
     LogBuffer& logs_;

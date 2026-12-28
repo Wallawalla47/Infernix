@@ -1485,13 +1485,11 @@ void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
     const auto* rows     = static_cast<const std::int32_t*>(batch.table_rows.data);
     const auto* pos      = static_cast<const std::int32_t*>(batch.positions.data);
     if (geometry.ratio != 1) {
-        selected = ws.selected;
-        counts   = ws.counts;
-        if (batch.context_bound > 0 && batch.context_bound / geometry.ratio <= top_blocks) {
-            // The eager bound proves every column dense (RX-188). A reusable graph
-            // cannot assume its initial positions and runs selection instead.
-            CUDA_CHECK(cudaMemsetAsync(ws.counts, 0xFF, sizeof(std::int32_t) * static_cast<std::size_t>(columns), stream));
-        } else {
+        // Where the eager bound proves every column dense (RX-188) there is nothing to select, and the prompt kernels take no
+        // counts. A reusable graph cannot assume its initial positions and runs selection instead.
+        if (batch.context_bound == 0 || batch.context_bound / geometry.ratio > top_blocks) {
+            selected = ws.selected;
+            counts   = ws.counts;
             detail::qsa_select(index_q, layer.pooled_pages, batch, geometry, max_context, ws.select, ws.select_bytes,
                                {ws.selected, ws.counts}, stream, layer.spaces);
         }
@@ -1528,6 +1526,11 @@ void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
                                      vq_args);
         commit();
         return;
+    }
+    if (geometry.ratio != 1 && counts == nullptr) { // every column dense, said in an array: a null check costs this kernel spills
+        selected = ws.selected;
+        counts   = ws.counts;
+        CUDA_CHECK(cudaMemsetAsync(ws.counts, 0xFF, sizeof(std::int32_t) * static_cast<std::size_t>(columns), stream));
     }
     // gridDim.z holds 65,535 blocks: a wider call takes the prompt route (every shipped geometry has it).
     require(columns <= kMaxGridRows, "a call of more than 65,535 columns needs the prompt route");

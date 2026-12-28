@@ -149,6 +149,8 @@ def main() -> None:
     sources_manifest = json.loads((args.raw / "MANIFEST.json").read_text(encoding="utf-8"))
     args.out.mkdir(parents=True, exist_ok=True)
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
+    if hasattr(tokenizer, "compile"):  # tokenizers 1.x: only the compiled form encodes
+        tokenizer = tokenizer.compile()
     vocab = tokenizer.get_vocab_size(with_added_tokens=True)
 
     by_stratum: dict[str, list] = defaultdict(list)

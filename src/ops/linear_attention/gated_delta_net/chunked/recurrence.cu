@@ -37,21 +37,20 @@ __device__ __forceinline__ void store_release(int* p, int v) {
     asm volatile("st.release.gpu.global.b32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
 }
 
-// Waits for a chunk's flag; false after two seconds. The flags and the work counter are cleared by a call of their own right before the
+// Waits for a chunk's flag; false after two seconds of its own running time (a gap between two looks at the clock counts for a
+// millisecond at most: a grid can lose the GPU to another program). The flags and the work counter are cleared by a call of their own right before the
 // kernel, and the driver can lose that call without a word when the memory is short, which only a later wait reports (core/device.h). The
 // kernel must then still end, and touch nothing but its own arrays (IC-D384).
 __device__ __forceinline__ bool wait_ready(const int* flag) {
-    std::uint64_t until = 0;
+    std::uint64_t last = 0, waited = 0;
     for (unsigned polls = 1; load_acquire(flag) == 0; ++polls) {
         __nanosleep(32);
         if (polls % 4096 != 0) { continue; }
         std::uint64_t now;
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
-        if (until == 0) {
-            until = now + 2'000'000'000ULL;
-        } else if (now >= until) {
-            return false;
-        }
+        if (last != 0) { waited += min(now - last, std::uint64_t{1'000'000}); }
+        last = now;
+        if (waited > 2'000'000'000ULL) { return false; }
     }
     return true;
 }

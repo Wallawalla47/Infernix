@@ -419,14 +419,23 @@ json read_json(const std::filesystem::path& path) {
 }
 
 // The files a command writes from --out, by suffix ("" is --out itself), checked against every input and against each
-// other before the command creates any (RX-72: reference --out naming a --reference part truncated it on opening).
+// other before the command creates any (RX-72: reference --out naming a --reference part truncated it on opening),
+// each with the staging file it may be written through, which is truncated on opening too (IC-D427).
 void refuse_output_collisions(const Options& options, std::initializer_list<const char*> suffixes,
                               const certify::Corpus* corpus = nullptr) {
     std::vector<perplexity::NamedPath> outputs;
     for (const char* suffix : suffixes) {
-        outputs.push_back({std::string("--out") + (*suffix != '\0' ? std::string(" (") + suffix + ")" : std::string()),
-                           options.out.empty() ? std::filesystem::path{}
-                                               : std::filesystem::path(options.out.string() + suffix)});
+        const std::string role =
+            std::string("--out") + (*suffix != '\0' ? std::string(" (") + suffix + ")" : std::string());
+        const std::filesystem::path path =
+            options.out.empty() ? std::filesystem::path{} : std::filesystem::path(options.out.string() + suffix);
+        outputs.push_back({role, path});
+        if (path.empty()) { continue; }
+        // `.partial`: the llama.cpp arms' rows and summary; `.tmp`: a JSON file (write_json) or a reference.
+        const std::string_view extension(suffix);
+        const bool partial = extension.ends_with(".csv") || extension.ends_with(".txt");
+        outputs.push_back({"the staging file of " + role,
+                           std::filesystem::path(path.string() + (partial ? ".partial" : ".tmp"))});
     }
     std::vector<perplexity::NamedPath> inputs{{"the artifact", std::filesystem::path(options.artifact)},
                                               {"--corpus", options.corpus},
@@ -440,6 +449,10 @@ void refuse_output_collisions(const Options& options, std::initializer_list<cons
     for (const std::filesystem::path& part : options.references) {
         inputs.push_back({"--reference", part});
         inputs.push_back({"--reference's metadata", std::filesystem::path(part.string() + ".json")});
+    }
+    // What the load reads without naming it: the artifact's other parts and its n-gram sidecar.
+    for (perplexity::NamedPath& file : perplexity::load_inputs(std::filesystem::path(options.artifact))) {
+        inputs.push_back(std::move(file));
     }
     // The set's documents, which the manifest names: an output over one would destroy corpus text after it was read.
     if (corpus != nullptr) {

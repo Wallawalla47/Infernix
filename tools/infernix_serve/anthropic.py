@@ -49,11 +49,13 @@ def anthropic_request(
 
 class AnthropicStreamAdapter:
     """Classifies a Messages stream and enforces its lifecycle: message_start, then content blocks
-    (start, deltas, stop), then message_delta with a stop reason, then message_stop."""
+    (start, deltas, stop), then message_delta with a stop reason, then message_stop. An index names one block,
+    and after the stop reason no block starts and none adds output."""
 
     def __init__(self) -> None:
         self._started = False
         self._open_blocks: set[int] = set()
+        self._closed_blocks: set[int] = set()
         self._stop_reason = False
 
     def consume(self, event: SseEvent) -> list[ProtocolEvent]:
@@ -69,16 +71,21 @@ class AnthropicStreamAdapter:
                       "message_stop"} and not self._started:
             raise ServeProtocolError(f"Anthropic {kind} before message_start")
         elif kind == "content_block_start":
-            if not isinstance(index, int) or index in self._open_blocks:
+            if self._stop_reason:
+                raise ServeProtocolError("Anthropic content_block_start after the stop reason")
+            if not isinstance(index, int) or index in self._open_blocks or index in self._closed_blocks:
                 raise ServeProtocolError("Anthropic content_block_start has no fresh index")
             self._open_blocks.add(index)
         elif kind == "content_block_delta":
             if index not in self._open_blocks:
                 raise ServeProtocolError("Anthropic content_block_delta outside an open content block")
+            if self._stop_reason and events[0].kind == "model_output":
+                raise ServeProtocolError("Anthropic output after the stop reason")
         elif kind == "content_block_stop":
             if index not in self._open_blocks:
                 raise ServeProtocolError("Anthropic content_block_stop for a block that is not open")
             self._open_blocks.discard(index)
+            self._closed_blocks.add(index)
         elif kind == "message_delta":
             delta = payload.get("delta")
             if isinstance(delta, dict) and delta.get("stop_reason") is not None:

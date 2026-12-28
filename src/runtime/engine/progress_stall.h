@@ -5,6 +5,8 @@
 // deadline, so the stall's duration (the /metrics gauge, the request monitor, the "made progress again"
 // message) keeps counting across them.
 
+#include "core/awake_clock.h"
+
 #include <chrono>
 #include <optional>
 
@@ -12,7 +14,8 @@ namespace infernix::runtime {
 
 class ProgressStall {
 public:
-    using Clock = std::chrono::steady_clock;
+    // Not steady_clock: a computer that slept while a request waited would count the night as the stall.
+    using Clock = AwakeClock;
 
     struct Verdict {
         bool warn    = false;     // the warning is due (once per stall)

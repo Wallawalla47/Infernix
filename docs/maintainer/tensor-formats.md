@@ -125,6 +125,11 @@ largest group at the largest E4M3FN scale. `nvfp4_mse` gives each group the E4M3
 scale), with a divisor that puts the parent's largest magnitude at 4 on the largest scale so its
 largest group may still take a larger one. Codes round to nearest with ties to even.
 
+Both methods decide codes from `|w| * d_w` in binary64, which is exact, and `nvfp4_mse` decides
+scales that are close in FP32 the same way. Artifacts converted before 2026-12-27 may differ in such
+groups: a scale word or a code beside a midpoint, a tie that did not keep the smaller scale, and
+`nvfp4_mse` groups of a matrix whose largest magnitude is 2^127 or more, whose scales were wrong.
+
 A recipe can supply a Python callable as its method. Different methods can produce different
 valid codes and scales for the same format; they share the format's decoding contract. Method
 identity and numerical parameters belong to conversion provenance.

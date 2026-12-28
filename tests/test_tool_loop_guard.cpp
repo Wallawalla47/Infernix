@@ -4,6 +4,7 @@
 #include "serve/request_json.h"
 #include "serve/serve_options.h"
 #include "serve/tool_loop_guard.h"
+#include "serve/translate.h"
 
 #include <cstdint>
 #include <iostream>
@@ -121,6 +122,14 @@ int test_not_loops() {
     ends_user.messages.push_back(text_turn(ChatRole::User, "Why?"));
     failures += check(!trailing_tool_loop(ends_user) && !apply_tool_loop_guard(ends_user),
                       "a conversation ending in a user turn fired the guard");
+    // It raises the penalty the request would run with, the artifact's own included, and never lowers it.
+    GenerationRequest stuck = conversation();
+    for (int i = 0; i < 3; ++i) { add_step(stuck, {kBuild}); }
+    infernix::ModelSamplingDefaults artifact;
+    artifact.thinking.presence_penalty = 1.75F;
+    const auto kept = apply_tool_loop_guard(stuck, std::nullopt, artifact), raised = apply_tool_loop_guard(stuck);
+    failures += check(kept && kept->request.sampling.presence_penalty == 1.75F && raised && raised->request.sampling.presence_penalty == 1.5F,
+                      "the guard lowered the artifact's presence penalty, or did not raise none");
     // A result with an image is not compared (screenshots), and ends the count there.
     GenerationRequest screenshot = conversation();
     for (int i = 0; i < 3; ++i) {
@@ -131,6 +140,19 @@ int test_not_loops() {
         screenshot.messages.back().content.push_back(std::move(image));
     }
     failures += check(!trailing_tool_loop(screenshot), "results with images were compared");
+    // IC-D412: nor once a server without vision has put the same note where each image was.
+    for (const ContentKind kind : {ContentKind::Image, ContentKind::Video}) {
+        for (ChatTurn& turn : screenshot.messages) {
+            if (turn.role == ChatRole::Tool) { turn.content.back().kind = kind; }
+        }
+        const auto noted = omit_tool_result_media(screenshot);
+        failures += check(noted && !apply_tool_loop_guard(*noted), "results whose media was omitted were compared");
+    }
+    // A client's own text of the same words is compared as any text, and so is a fresh run after media.
+    GenerationRequest literal = *omit_tool_result_media(screenshot);
+    for (int i = 0; i < 3; ++i) { add_step(literal, {Call{"screenshot", "{}", std::string(kToolImageOmittedNote)}}); }
+    const auto fresh = trailing_tool_loop(literal);
+    failures += check(fresh && fresh->repeats == 3, "a text result was not compared after results with media");
     return failures;
 }
 

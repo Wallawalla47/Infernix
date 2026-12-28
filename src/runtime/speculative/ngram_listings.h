@@ -10,10 +10,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -93,14 +96,15 @@ inline std::vector<std::string> ngram_numbered_sources(std::string_view text, st
 enum class ListingText : std::uint8_t { Raw, JsonString };
 
 // The copy sources of a conversation's tool messages: the numbered listings and, for JsonString, the rest of each result
-// where its spelling differs. Tokenized by `encode(text, most)` (at most `most` tokens), at most `most` tokens in all.
+// where its spelling differs. Tokenized by `encode(text, most)` (at most `most` tokens), at most `most` tokens in all: where that
+// is too few for every result, the oldest are left out. In the conversation's order.
 template <class Encode>
 [[nodiscard]] std::vector<std::vector<TokenId>> tool_listings(std::span<const ChatMessage> messages, std::size_t most,
                                                               ListingText spelling, Encode&& encode) {
-    std::vector<std::vector<TokenId>> out;
-    for (const ChatMessage& message : messages) {
+    std::vector<std::vector<std::vector<TokenId>>> results; // the newest first
+    for (const ChatMessage& message : std::views::reverse(messages)) {
         if (message.role != ChatRole::Tool) { continue; }
-        for (const MessagePart& part : message.parts) {
+        for (const MessagePart& part : std::views::reverse(message.parts)) {
             if (part.kind != MessagePartKind::Text) { continue; }
             std::string plain;
             std::vector<std::string> sources = ngram_numbered_sources(part.text, spelling == ListingText::JsonString ? &plain : nullptr);
@@ -109,8 +113,9 @@ template <class Encode>
             if (plain.size() >= kPlainSource && plain.find_first_of("\n\"\\\t") != std::string::npos) {
                 sources.insert(sources.begin(), std::move(plain));
             }
+            auto& result = results.emplace_back();
             for (std::string& text : sources) {
-                if (most == 0) { return out; }
+                if (most == 0) { break; }
                 if (spelling == ListingText::JsonString) {
                     // The string's inside; bytes that are not UTF-8 have no JSON spelling to copy.
                     text = nlohmann::json(std::move(text)).dump(-1, ' ', false, nlohmann::json::error_handler_t::ignore);
@@ -119,10 +124,12 @@ template <class Encode>
                 std::vector<TokenId> tokens = encode(std::string_view(text), most);
                 if (tokens.empty()) { continue; }
                 most -= tokens.size();
-                out.push_back(std::move(tokens));
+                result.push_back(std::move(tokens));
             }
         }
     }
+    std::vector<std::vector<TokenId>> out;
+    for (auto& result : std::views::reverse(results)) { std::ranges::move(result, std::back_inserter(out)); }
     return out;
 }
 

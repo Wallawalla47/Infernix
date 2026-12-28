@@ -150,6 +150,10 @@ private:
     void run();
     void check_now();
     void download_now();
+#ifdef _WIN32
+    // Checks and unpacks `zip`, copies the installed files aside and starts the script that installs the release. Throws.
+    void hand_over_to_script(const std::filesystem::path& zip, const std::string& version, const Json& asset);
+#endif
     [[nodiscard]] Json state_locked(bool install_dir_writable) const;
     void publish();
 

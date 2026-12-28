@@ -87,11 +87,27 @@ constexpr std::size_t kMaxRequestBytes = 512ull << 20;
 
 // cpp-httplib refuses a body before its route runs, with an empty 413: one over kMaxRequestBytes, and one sent as a web form
 // (what `curl -d` sends unless the command names a type) over 8 KiB, since it parses a form into parameters. A JSON body
-// meets the second as a conversation grows, so that answer names the content type to send, as infernix-serve's does.
+// meets the second as a conversation grows, so that answer names the content type to send, as infernix-serve's does. So with
+// an empty 415: a compressed body.
 httplib::Server::HandlerResponse explain_refused_body(const Request& request, Response& response) {
     // An answer relayed from infernix-serve has its body in a content provider.
-    if (response.status != 413 || !response.body.empty() || response.content_provider_) {
+    if ((response.status != 413 && response.status != 415) || !response.body.empty() || response.content_provider_) {
         return httplib::Server::HandlerResponse::Unhandled;
+    }
+    const auto refuse = [&](int status, const std::string& code, const std::string& message) {
+        if (request.path.starts_with("/launcher/")) {
+            send_error(response, status, code, message);
+        } else if (request.path.find("/messages") != std::string::npos) {
+            anthropic_error(response, status, status == 415 ? "invalid_request_error" : code, message);
+        } else {
+            openai_error(response, status, "invalid_request_error", code, message);
+        }
+        return httplib::Server::HandlerResponse::Handled;
+    };
+    if (response.status == 415) {
+        return refuse(415, "unsupported_content_encoding", "the request body is compressed (Content-Encoding: " +
+                                                               request.get_header_value("Content-Encoding") +
+                                                               "); the launcher reads uncompressed bodies only");
     }
     const std::string sent = request.get_header_value("Content-Type");
     const bool form        = lower(trim(sent.substr(0, sent.find(';')))) == "application/x-www-form-urlencoded" &&
@@ -103,14 +119,7 @@ httplib::Server::HandlerResponse explain_refused_body(const Request& request, Re
                                            std::to_string(CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH) +
                                            " bytes only; send the JSON body with the header Content-Type: application/json"
                                      : "the request body exceeds the launcher's limit of " + std::to_string(kMaxRequestBytes >> 20) + " MiB";
-    if (request.path.starts_with("/launcher/")) {
-        send_error(response, status, code, message);
-    } else if (request.path.find("/messages") != std::string::npos) {
-        anthropic_error(response, status, form ? "invalid_request_error" : code, message);
-    } else {
-        openai_error(response, status, "invalid_request_error", code, message);
-    }
-    return httplib::Server::HandlerResponse::Handled;
+    return refuse(status, code, message);
 }
 
 // Settings::log_dir, else the launcher's data folder.
@@ -382,6 +391,7 @@ bool Launcher::bind(std::string& error) {
         return false;
     }
     address_missing_ = missing;
+    bound_           = true;
     return true;
 }
 
@@ -392,6 +402,10 @@ void Launcher::watch_address() {
         const bool here = options_.address_available ? options_.address_available(bound_host_)
                                                      : address_of_this_computer(bound_host_);
         if (!here) { continue; }
+        server_.added_failing = [this] {
+            event("error", "launcher", "nothing can connect to " + bound_host_ + ":" + std::to_string(bound_port_) +
+                                           " any more: restart the launcher; 127.0.0.1 still answers");
+        };
         if (server_.add_address(bound_host_, bound_port_, serve::configure_http_server_socket)) {
             address_missing_ = false;
             event("info", "launcher", "listening on " + bound_host_ + ":" + std::to_string(bound_port_) + " as well now");
@@ -546,12 +560,24 @@ void Launcher::flush_logs_loop() {
     for (;;) {
         const bool last = stop_flushing_;
         if (!last) { std::this_thread::sleep_for(std::chrono::milliseconds(150)); }
+        // The start could not read the settings file. With it read now, what was set up from the stand-in follows.
+        if (bound_ && !stopping_ && store_.take_up()) {
+            const Settings settings = store_.settings();
+            if (!settings.allow_remote_admin) { applied_remote_admin_ = false; }
+            restart_required_ = restart_needed(settings);
+            router_->clear_holds();
+            downloads_->restore();
+            apply_log_dir();
+            request_scan();
+            event("info", "settings", "the settings file could be read now: its settings are in use again");
+            publish("settings", settings_to_json(settings));
+        }
         // A failed save of the memory file (a full disk, a read-only folder, an antivirus lock): the change is
         // in memory only, so the user is told rather than finding it gone at the next start.
         if (const std::optional<std::string> failure = store_.take_save_failure()) {
-            event("error", "settings", "the settings file could not be saved; the change is lost at the next start "
+            event("error", "settings", "the settings file could not be read or written; a change is lost at the next start "
                                         "unless a later save succeeds: " + *failure);
-            toast("error", "Settings could not be saved: " + *failure);
+            toast("error", "Settings file: " + *failure);
         }
         if (const std::optional<std::string> failure = usage_.take_save_failure()) {
             event("warn", "settings", "the usage totals could not be saved; they are kept and saved again later: " + *failure);
@@ -717,7 +743,16 @@ void Launcher::follow_new_artifact_ids(const LibraryScan& scan) {
         seen.push_back(std::move(one));
     }
     // The configurations as they were: their prefix caches are of weights that are gone.
-    for (const auto& [old_key, new_key, settings_moved] : store_.follow_artifacts(seen)) {
+    for (const auto& [old_key, new_key, settings_moved, ambiguous] : store_.follow_artifacts(seen)) {
+        if (ambiguous) {
+            const auto model = std::find_if(scan.models.begin(), scan.models.end(),
+                                            [&](const ScannedModel& one) { return one.key == new_key; });
+            const std::optional<std::string> was = store_.artifact_path(old_key);
+            event("warn", "settings", model->name + " is now also at " + was.value_or("another path") +
+                                          ", where another configured model was: neither's settings moved. Remove one of the two "
+                                          "files to move the other's settings to it");
+            continue;
+        }
         (void)remove_prefix_cache(old_key);
         if (!settings_moved) { continue; }
         for (const auto& [id, config] : store_.named_configs(new_key)) {
@@ -778,7 +813,9 @@ void Launcher::scan_loop() {
             }
             place_expert_banks(model, vram_total);
         }
+        const std::string running = supervisor_ ? artifact_key_of(supervisor_->snapshot().model_key) : std::string();
         lock.lock();
+        keep_running_model(scan, library_, running);
         // A scan of folders the settings no longer name (edited while it ran) is dropped: it publishes nothing and
         // wakes no autoload; the next one, already requested, replaces it.
         if (const Settings now = store_.settings(); now.model_dirs != settings.model_dirs || now.scan_depth != settings.scan_depth) {
@@ -816,13 +853,14 @@ Args Launcher::effective_args(const std::string& config_id, const ScannedModel& 
         // A saved value for an option this model no longer takes never reaches the command line, and a switch saved
         // bare, or a `--flag=value` saved as one, by an earlier launcher gets the form infernix-serve reads.
         Args args = *stored->args;
-        complete_former_switches(args);
         {
             std::lock_guard lock(option_table_mutex_);
-            split_equals_forms(args, [this](std::string_view flag) -> std::optional<bool> {
+            const TakesValue takes = [this](std::string_view flag) -> std::optional<bool> {
                 const auto option = option_takes_value_.find(flag);
                 return option == option_takes_value_.end() ? std::nullopt : std::optional<bool>(option->second);
-            });
+            };
+            complete_former_switches(args, takes);
+            split_equals_forms(args, takes);
         }
         strip_unsupported_options(option_table(), args, model);
         return args;
@@ -1271,6 +1309,7 @@ Router::Loaded Launcher::attach_model(const std::string& key, std::shared_ptr<Ch
     };
     if (router_ && router_->load_cancelled()) { return cancelled(); }
     const auto started = std::chrono::steady_clock::now();
+    const auto awake   = AwakeClock::now(); // the limit's clock: a computer that sleeps meanwhile fails no load
     try {
         if (spec.restart) {
             // The first admission uses the pinned process. Only restarts spawn a child.
@@ -1284,7 +1323,7 @@ Router::Loaded Launcher::attach_model(const std::string& key, std::shared_ptr<Ch
         return result;
     }
     const auto timeout = std::chrono::seconds(spec.restart ? settings.load_timeout_s : 35);
-    const bool ready                = supervisor_->wait_ready(started + timeout);
+    const bool ready                = supervisor_->wait_ready(awake + timeout);
     const InstanceSnapshot snapshot = supervisor_->snapshot();
     if (!ready) {
         if (snapshot.state == InstanceState::Starting) { supervisor_->stop(std::chrono::seconds(settings.stop_timeout_s)); }
@@ -1399,6 +1438,7 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     // before the server binds it: that start is tried again on another port, unreported.
     constexpr int kPortAttempts = 3;
     const auto started          = std::chrono::steady_clock::now();
+    const auto awake            = AwakeClock::now(); // the limit's clock: a computer that sleeps meanwhile fails no load
     int port                    = 0;
     bool ready                  = false;
     InstanceSnapshot snapshot;
@@ -1429,7 +1469,7 @@ Router::Loaded Launcher::load_model(const std::string& key) {
             result.cancelled = true;
             return result;
         }
-        ready    = supervisor_->wait_ready(started + std::chrono::seconds(settings.load_timeout_s));
+        ready    = supervisor_->wait_ready(awake + std::chrono::seconds(settings.load_timeout_s));
         snapshot = supervisor_->snapshot();
         if (ready || snapshot.state != InstanceState::Failed || !port_retry_due(snapshot)) { break; }
         event("info", "model",
@@ -2150,7 +2190,9 @@ httplib::Server::HandlerResponse Launcher::check_before_body(const Request& requ
             call.bytes_in = request.get_header_value_u64("Content-Length");
             if (!client_authorized(request, response, request.path.find("/messages") != std::string::npos, call)) {
                 // No route runs, so its line in the event log is written here (IC-D373).
-                call.error = response.status == 401 ? "invalid API key" : "another web page's request";
+                call.error = response.status == 401   ? "invalid API key"
+                             : response.status == 503 ? "the API keys are not known yet"
+                                                      : "another web page's request";
                 log_api_request(call, response.status, std::nullopt, response.body.size());
                 return Result::Handled;
             }
@@ -2181,6 +2223,15 @@ bool Launcher::client_authorized(const Request& request, Response& response, boo
     if (const std::optional<ApiKey> key = store_.use_api_key(secret)) {
         call.key_name = key->name;
         return true;
+    }
+    if (store_.keys_unknown() && !local_request(request)) {
+        const std::string wait = "the launcher cannot read its settings file, which may hold API keys: until it can, it answers its own computer only";
+        if (anthropic) {
+            anthropic_error(response, 503, "api_error", wait);
+        } else {
+            openai_error(response, 503, "server_error", "settings_unreadable", wait);
+        }
+        return false;
     }
     if (store_.settings().api_keys.empty()) {
         // With CORS off, another page cannot read an answer, but its request would still run a model, or switch the

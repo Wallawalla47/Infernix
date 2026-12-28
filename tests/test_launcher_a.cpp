@@ -1161,6 +1161,303 @@ void test_stream_ends_decide_the_exchange() {
     }
 }
 
+// IC-D470, IC-D471
+void test_chat_revisions_and_copies() {
+    const fs::path dir = fresh_dir("infernix-launcher-a-chat-revisions");
+    ChatStore store(dir);
+    const auto chat = [](const Json& revision) {
+        return Json{{"title", "t"}, {"messages", Json::array()}, {"revision", revision}};
+    };
+    store.put("c", Json{{"title", "t"}, {"messages", Json::array()}});
+    const std::string before = read_file(dir / "c.json").value_or("");
+    for (const Json& bad : {Json(1.9), Json(1.0), Json(-1), Json(true), Json("1"), Json(18446744073709551615ULL),
+                            Json(9223372036854775807LL)}) {
+        for (const char* id : {"c", "new"}) {
+            bool refused = false;
+            try {
+                (void)store.put(id, chat(bad));
+            } catch (const std::invalid_argument&) { refused = true; }
+            check(refused, "IC-D470: a revision that is no whole number from 0 is refused");
+        }
+    }
+    check(read_file(dir / "c.json").value_or("") == before && store.list().size() == 1 &&
+              store.list()[0]["revision"] == 1,
+          "IC-D470: a refused save leaves the chat and the list as they were, and creates none");
+    bool stale = false;
+    try {
+        (void)store.put("c", chat(0));
+    } catch (const ChatConflict&) { stale = true; }
+    check(stale, "a save from an older copy is refused");
+    check(store.put("c", chat(1))["revision"] == 2, "a save from the stored revision is taken");
+
+    write_text(dir / "hand.json", R"({"messages":[],"revision":1.5})");
+    const std::optional<Json> hand = store.get("hand");
+    check(hand && (*hand)["revision"] == 0 && store.put("hand", *hand)["revision"] == 1,
+          "IC-D470: a stored counter that is none reads as 0, so the chat can still be saved");
+
+    std::error_code ignored;
+    fs::copy_file(dir / "c.json", dir / "copy.json", ignored);
+    const std::string original = read_file(dir / "c.json").value_or("");
+    std::optional<Json> copy   = store.get("copy");
+    check(copy && (*copy)["id"] == "copy", "IC-D471: a copied chat has its file's name as its id");
+    if (copy) {
+        check(store.rename("copy", "other")["id"] == "copy", "IC-D471: ...through a rename");
+        copy = store.get("copy");
+        check(copy && store.put("copy", *copy)["revision"] == 4, "IC-D471: ...and a save, with a revision of its own");
+    }
+    check(read_file(dir / "c.json").value_or("") == original, "IC-D471: the original is unchanged");
+    fs::remove_all(dir, ignored);
+}
+
+// IC-D467
+void test_event_log_folder_change() {
+    const fs::path dir = fresh_dir("infernix-launcher-a-event-folders");
+    std::error_code ignored;
+    const auto text = [](const fs::path& folder, const char* name) { return read_file(folder / name).value_or(""); };
+    const auto once = [](const std::string& in, const char* what) {
+        const std::size_t at = in.find(what);
+        return at != std::string::npos && in.find(what, at + 1) == std::string::npos;
+    };
+    {
+        const fs::path first = dir / "first", second = dir / "second";
+        write_text(first, "in the way");
+        {
+            EventLog log(first);
+            log.add("info", "launcher", "logged for the first");
+            log.add_request_body(Json{{"body", "first request"}});
+            log.write_files();
+            std::string error;
+            check(log.set_dir(second, error), "the folder can change");
+            log.add("info", "launcher", "logged for the second");
+            log.add_request_body(Json{{"body", "second request"}});
+            log.write_files();
+            fs::remove(first, ignored);
+        } // the last try
+        check(once(text(second, EventLog::kEventsFile), "logged for the second") &&
+                  text(second, EventLog::kEventsFile).find("logged for the first") == std::string::npos &&
+                  text(second, EventLog::kRequestsFile).find("first request") == std::string::npos,
+              "IC-D467: what was logged for one folder does not go to the next");
+        check(once(text(first, EventLog::kEventsFile), "logged for the first") &&
+                  once(text(first, EventLog::kRequestsFile), "first request"),
+              "IC-D467: it is written where it was logged once that folder is there");
+    }
+    {
+        const fs::path back = dir / "back", away = dir / "away";
+        write_text(back, "in the way");
+        {
+            EventLog log(back);
+            log.add("info", "launcher", "number one");
+            log.write_files();
+            std::string error;
+            check(log.set_dir(away, error), "the folder can change");
+            log.add("info", "launcher", "number two");
+            fs::remove(back, ignored);
+            check(log.set_dir(back, error), "and change back");
+            log.add("info", "launcher", "number three");
+        }
+        const std::string lines = text(back, EventLog::kEventsFile);
+        check(once(lines, "number one") && once(lines, "number three") &&
+                  lines.find("number one") < lines.find("number three") &&
+                  lines.find("number two") == std::string::npos,
+              "IC-D467: back in a folder, what waited for it goes first, once");
+        check(once(text(away, EventLog::kEventsFile), "number two"), "IC-D467: a line queued at a switch stays with its folder");
+    }
+    {
+        const fs::path never = dir / "never", kept = dir / "kept";
+        write_text(never, "in the way");
+        {
+            EventLog log(never);
+            log.add("info", "launcher", "never written");
+            std::string error;
+            check(log.set_dir(kept, error), "the folder can change");
+        }
+        check(text(kept, EventLog::kEventsFile).find("are dropped") != std::string::npos &&
+                  text(kept, EventLog::kEventsFile).find("never written") == std::string::npos,
+              "IC-D467: what can no longer be written is reported as dropped");
+    }
+    fs::remove_all(dir, ignored);
+}
+
+#ifdef _WIN32
+// Another program's hold on a file, as long as the object lives or until release().
+struct Held {
+    HANDLE handle;
+    Held(const fs::path& path, DWORD share)
+        : handle(CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {
+        check(handle != INVALID_HANDLE_VALUE, "the test could not hold a file");
+    }
+    Held(const Held&)            = delete;
+    Held& operator=(const Held&) = delete;
+    void release() {
+        if (handle != INVALID_HANDLE_VALUE) { CloseHandle(handle); }
+        handle = INVALID_HANDLE_VALUE;
+    }
+    ~Held() { release(); }
+};
+
+// IC-D465, IC-D466: a file held without sharing reading, so that it can be replaced but not read.
+void test_files_held_at_a_start() {
+    const fs::path dir = fresh_dir("infernix-launcher-a-held");
+    std::error_code ignored;
+    const std::string today = local_day(now_ms());
+    {
+        const fs::path usage = dir / "usage";
+        fs::create_directories(usage, ignored);
+        {
+            UsageBook book(usage);
+            book.add(sample_now());
+        }
+        const std::string before = read_file(usage / UsageBook::kFile).value_or("");
+        {
+            Held held(usage / UsageBook::kFile, FILE_SHARE_DELETE);
+            UsageBook book(usage);
+            check(book.take_save_failure().has_value(), "IC-D465: a ledger that cannot be read is reported");
+            book.add(sample_now());
+            book.flush_if_due(0);
+            book.flush_if_due(0);
+            check(!book.take_save_failure().has_value(), "IC-D465: ...once");
+            held.release();
+            check(read_file(usage / UsageBook::kFile).value_or("") == before, "IC-D465: nothing is written over it");
+            book.flush();
+        }
+        const Json rows = UsageBook(usage).rows(today, today);
+        check(rows.size() == 1 && rows[0]["requests"] == 2 && rows[0]["output_tokens"] == 10,
+              "IC-D465: the ledger and what was gathered meanwhile are added, once");
+    }
+    {
+        const fs::path settings = dir / "settings";
+        const fs::path file     = settings / Store::kMemoryFile;
+        {
+            Store store(settings);
+            store.update_settings([](Settings& s) { s.port = 38111; });
+            store.update_settings([](Settings& s) { s.port = 38222; });
+        }
+        {
+            Held held(file, FILE_SHARE_DELETE);
+            Store store(settings);
+            check(store.settings().port == 38111, "the backup stands in");
+            check(store.take_save_failure().has_value(), "IC-D466: a settings file that cannot be read is reported");
+            store.update_settings([](Settings& s) { s.scan_depth = 3; });
+            held.release();
+            store.update_settings([](Settings& s) { s.idle_unload_min = 7; });
+            const Settings now = store.settings();
+            check(now.port == 38222 && now.scan_depth == 3 && now.idle_unload_min == 7,
+                  "IC-D466: the file is taken up, with both changes made meanwhile");
+            check(store.take_up() && !store.take_up(), "IC-D466: said once");
+        }
+        const Settings again = Store(settings).settings();
+        check(again.port == 38222 && again.scan_depth == 3 && again.idle_unload_min == 7, "IC-D466: and kept");
+    }
+    {
+        const fs::path alone = dir / "no-backup";
+        fs::create_directories(alone, ignored);
+        write_text(alone / Store::kMemoryFile,
+                   R"({"schema":1,"settings":{"port":38333},"models":{"abc":{"listed":false,"alias":"keep"}}})");
+        {
+            Held held(alone / Store::kMemoryFile, FILE_SHARE_DELETE);
+            Store store(alone);
+            StoredModelConfig config;
+            config.listed = false;
+            store.put_model_config("def", config);
+            check(!store.take_up(), "IC-D466: a held file is not taken up");
+            check(store.keys_unknown(), "IC-D466: ...nor are its keys known");
+            held.release();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100)); // tried once a second
+            check(store.take_up(), "IC-D466: a free one is");
+            check(!store.keys_unknown(), "IC-D466: ...and that it has no key is known");
+        }
+        const Store again(alone);
+        const std::optional<StoredModelConfig> abc = again.model_config("abc");
+        check(again.settings().port == 38333 && abc && abc->alias == "keep" && again.model_config("def").has_value(),
+              "IC-D466: without a backup the defaults are not written over the file");
+    }
+    {
+        const fs::path chats = dir / "chats";
+        ChatStore(chats).put("c", Json{{"title", "t"}, {"messages", Json::array()}});
+        const std::string before = read_file(chats / "c.json").value_or("");
+        {
+            Held held(chats / "c.json", FILE_SHARE_DELETE);
+            ChatStore store(chats);
+            int refused = 0;
+            try {
+                (void)store.put("c", Json{{"messages", Json::array()}, {"revision", 1}});
+            } catch (const ChatConflict&) {
+            } catch (const std::runtime_error&) { ++refused; }
+            try {
+                (void)store.get("c");
+            } catch (const std::runtime_error&) { ++refused; }
+            try {
+                (void)store.rename("c", "x");
+            } catch (const ChatMissing&) {
+            } catch (const std::runtime_error&) { ++refused; }
+            check(refused == 3, "a chat that cannot be read is neither missing nor damaged");
+        }
+        check(read_file(chats / "c.json").value_or("") == before && !fs::exists(chats / "c.json.damaged"),
+              "...and stays as it was");
+    }
+    fs::remove_all(dir, ignored);
+}
+
+// IC-D468
+void test_event_log_held_segments() {
+    const fs::path dir = fresh_dir("infernix-launcher-a-held-segments");
+    std::error_code ignored;
+    const std::string block(64 << 10, 'y');
+    const auto fill = [](const fs::path& active) {
+        std::ofstream out(active, std::ios::binary);
+        out << "previous active\n" << std::string(EventLog::kEventsLimit - 20, 'x') << '\n';
+    };
+    for (const int held_index : {1, 3}) {
+        const fs::path folder = dir / ("held" + std::to_string(held_index));
+        fs::create_directories(folder, ignored);
+        const fs::path active = folder / EventLog::kEventsFile;
+        const auto segment    = [&](int index) {
+            return folder / (std::string(EventLog::kEventsFile) + "." + std::to_string(index));
+        };
+        const auto older      = [](int index) { return "segment " + std::to_string(index) + "\n"; };
+        fill(active);
+        for (int i = 1; i <= EventLog::kKeep; ++i) { write_text(segment(i), older(i)); }
+        EventLog log(folder);
+        Held tail(segment(held_index), FILE_SHARE_READ | FILE_SHARE_WRITE);
+        const auto more = [&] { // past the size of the next try
+            for (int i = 0; i < 20; ++i) { log.add("info", "launcher", block); }
+            log.write_files();
+        };
+        for (int attempt = 0; attempt < 3; ++attempt) { more(); }
+        for (int i = 1; i <= EventLog::kKeep; ++i) {
+            check(read_file(segment(i)).value_or("") == older(i),
+                  "IC-D468: a rotation that cannot complete keeps every segment");
+        }
+        tail.release();
+        more();
+        check(read_file(segment(1)).value_or("").starts_with("previous active\n"),
+              "IC-D468: it completes once the segment is free");
+        for (int i = 2; i <= EventLog::kKeep; ++i) {
+            check(read_file(segment(i)).value_or("") == older(i - 1), "IC-D468: and drops only the oldest");
+        }
+        check(!fs::exists(segment(EventLog::kKeep + 1), ignored), "IC-D468: no segment beyond those kept");
+    }
+    {
+        // The launcher ended in the middle of a rotation: the next one goes on from the free number.
+        const fs::path folder = dir / "ended";
+        fs::create_directories(folder, ignored);
+        const auto named = [&](const std::string& suffix) { return folder / (std::string(EventLog::kEventsFile) + suffix); };
+        fill(named(""));
+        write_text(named(".rotating"), "staged\n");
+        for (const int i : {1, 2, 3, 5, 6}) { write_text(named("." + std::to_string(i)), "segment " + std::to_string(i) + "\n"); }
+        EventLog log(folder);
+        log.add("info", "launcher", "past the limit");
+        log.write_files();
+        check(read_file(named(".1")).value_or("").starts_with("previous active\n") &&
+                  read_file(named(".2")).value_or("") == "staged\n" && read_file(named(".3")).value_or("") == "segment 1\n" &&
+                  read_file(named(".4")).value_or("") == "segment 2\n" && read_file(named(".5")).value_or("") == "segment 3\n" &&
+                  !fs::exists(named(".6"), ignored) && !fs::exists(named(".rotating"), ignored),
+              "IC-D468: an interrupted rotation loses no segment that is kept");
+    }
+    fs::remove_all(dir, ignored);
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1205,6 +1502,12 @@ int main(int argc, char** argv) {
     test_managed_flags_after_flag_shaped_values();
     test_proc_stat_arithmetic();
     test_telemetry_server_baseline();
+    test_chat_revisions_and_copies();
+    test_event_log_folder_change();
+#ifdef _WIN32
+    test_files_held_at_a_start();
+    test_event_log_held_segments();
+#endif
     if (failures != 0) {
         std::cerr << failures << " launcher-a checks failed\n";
         return 1;

@@ -496,7 +496,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     if (plan.pinned_capacity_bytes || plan.later_pinned_bytes) {
         // Checked against memory available now, not the caller's earlier snapshot, so other
         // programs' growth since then is seen.
-        if (std::string shortfall = pinned_shortfall(plan, available_host_memory_bytes()); !shortfall.empty()) {
+        if (std::string shortfall = pinned_shortfall(plan, host_memory_snapshot().available_physical); !shortfall.empty()) {
             throw ArtifactError(shortfall);
         }
     }

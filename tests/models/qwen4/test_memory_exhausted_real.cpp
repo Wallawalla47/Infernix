@@ -90,8 +90,8 @@ INFERNIX_REAL_TEST(memory_exhausted) {
         // fired), and a volume-read one only rounds whose rows its row cache misses.
         infernix::Engine engine(options, infernix::test::engine_host());
         if (!fault.workspace) { // first: the steps below end with a stopped Engine
-            for (const auto& early : {infernix::test::memory_exhausted::Fault::before(), infernix::test::memory_exhausted::Fault::at_wait()}) {
-                failures += infernix::test::memory_exhausted::run_all(engine, 700, 24, false, false, early, {.swept_failures = 3});
+            for (const auto& early : infernix::test::memory_exhausted::Fault::early()) {
+                failures += infernix::test::memory_exhausted::run_all(engine, 700, 24, false, false, early, infernix::test::memory_exhausted::early_coverage(early));
             }
         }
         failures += infernix::test::memory_exhausted::run_all(engine, 700, 24, false, false, fault);

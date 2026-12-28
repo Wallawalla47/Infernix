@@ -56,6 +56,34 @@ with tempfile.TemporaryDirectory() as name:
     check("the corpus document" not in result.stderr, "an output beside the documents was refused")
     check((directory / "doc0.txt").read_bytes() == before, "a document changed")
 
+    # IC-D427: a staging file is truncated on opening like the output itself. A document named as the reference's
+    # (OUT.tmp), the rows of llama-rows named as its positions' (OUT.positions.csv.partial), and the artifact's n-gram
+    # sidecar, which no argument names.
+    staged = directory / "staged.json"
+    (directory / "run.tmp").write_text("a document", encoding="utf-8")
+    staged.write_text(json.dumps({"corpus_id": "tiny", "sets": {"main": {
+        "window_tokens": 64, "decode_tokens": 8, "decode_starts": [8],
+        "documents": [{"id": "doc0", "domain": "prose", "path": "run.tmp"}]}}}), encoding="utf-8")
+    for command in ("reference", "mask"):
+        result = run(directory, command, staged, "--out", str(directory / "run"))
+        check(result.returncode == 2 and "the staging file of --out" in result.stderr,
+              f"{command} staging over a document was not refused ({result.returncode}: {result.stderr.strip()})")
+    check((directory / "run.tmp").read_text(encoding="utf-8") == "a document", "the staged document changed")
+    rows = directory / "x.positions.csv.partial"
+    rows.write_bytes(b"rows")
+    result = subprocess.run([certify, "llama-rows", "--llama-base", str(directory / "base"), "--rows", str(rows),
+                             "--out", str(directory / "x")], capture_output=True, text=True, timeout=60)
+    check(result.returncode == 2 and "is the same file as --rows" in result.stderr,
+          f"llama-rows staging over its rows was not refused ({result.returncode}: {result.stderr.strip()})")
+    check(rows.read_bytes() == b"rows", "the rows changed")
+    sidecar = directory / "missing.infernix.ngram"
+    sidecar.write_bytes(b"volume")
+    result = run(directory, "mask", corpus, "--out", str(sidecar))
+    check(result.returncode == 2 and "the artifact's n-gram sidecar" in result.stderr,
+          f"an output over the n-gram sidecar was not refused ({result.returncode}: {result.stderr.strip()})")
+    check(sidecar.read_bytes() == b"volume", "the sidecar changed")
+    sidecar.unlink()
+
     # DR-158: a selection past the set, in every command that takes one.
     for command, extra in (("reference", ["--out", str(directory / "r")]),
                            ("prefill", ["--reference", str(directory / "ref"), "--out", str(directory / "p")]),

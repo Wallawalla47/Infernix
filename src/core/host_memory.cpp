@@ -151,20 +151,6 @@ std::optional<std::uint64_t> cgroup_memory_headroom(const std::string& mount, st
     return headroom;
 }
 
-std::uint64_t available_host_memory_bytes() {
-#ifdef _WIN32
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
-    if (!::GlobalMemoryStatusEx(&status)) {
-        throw std::runtime_error("GlobalMemoryStatusEx failed");
-    }
-    return status.ullAvailPhys;
-#else
-    if (const auto available = proc_kib_field("/proc/meminfo", "MemAvailable:")) { return *available; }
-    throw std::runtime_error("/proc/meminfo has no MemAvailable");
-#endif
-}
-
 HostMemorySnapshot host_memory_snapshot() {
     HostMemorySnapshot out;
 #ifdef _WIN32
@@ -183,7 +169,9 @@ HostMemorySnapshot host_memory_snapshot() {
     }
 #else
     out.total_physical     = proc_kib_field("/proc/meminfo", "MemTotal:").value_or(0);
-    out.available_physical = available_host_memory_bytes();
+    const auto available   = proc_kib_field("/proc/meminfo", "MemAvailable:");
+    if (!available) { throw std::runtime_error("/proc/meminfo has no MemAvailable"); }
+    out.available_physical = *available;
     // The process's own cgroup and its ancestors (RX-498): the root's limit alone missed a nested service's.
     if (const auto headroom = cgroup_memory_headroom("/sys/fs/cgroup", process_cgroup_v2_path())) {
         out.available_physical = std::min(out.available_physical, *headroom);
@@ -203,6 +191,14 @@ bool kernel_release_is_wsl(std::string_view release) noexcept {
                }) != release.end();
     };
     return contains("microsoft") || contains("wsl");
+}
+
+bool gpu_under_wddm() noexcept {
+#ifdef _WIN32
+    return true;
+#else
+    return host_is_wsl();
+#endif
 }
 
 bool host_is_wsl() noexcept {

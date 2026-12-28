@@ -112,6 +112,13 @@ NOT_EXERCISED = {
     "gumbel-sampling": "acts on sampled requests; the measurement decodes greedily",
 }
 MINUTES = {"reference": 120, "twin": 120, "P": 45, "D": 240, "E": 180}
+# The roles that have a table row. The checks (invariance, graphs) run on the first chunks and only feed "Checks".
+ROW_ROLES = ("twin", "reproducible", "default", "engine")
+# The engine kinds whose rows infernix-certify writes, at a prefix beside the step's own: its metadata (row count,
+# reference, precision, KL definition) is not the wrapper's to replace.
+SCORER_SUFFIX = {"infernix": ".arm", "rows-command": ".rows"}
+# The table and the noise floor hold full KLs; the observed form (one bucket for all unseen tokens) is always lower.
+OBSERVED = "a KL over the observed tokens (--observed-only) cannot stand beside full ones: measure it without"
 
 
 @dataclass
@@ -302,13 +309,22 @@ def _payload(config: dict, step: Step) -> bool:
     meta = _read(config, step.id)
     if meta is None:
         return False
-    if step.role == "engine":
-        # what the engine's kind publishes: its printout, or the rows the report loads
-        if "positions" in meta:
-            return Path(str(meta["positions"]) + ".positions.csv").exists()
+    if step.role != "engine":
+        return _whole_rows(_work(config) / step.id, meta)
+    # what the engine's kind publishes: its printout, or the rows the report loads
+    if "positions" not in meta:
         return "printout" in meta and Path(meta["printout"]).exists()
-    # An arm's rows, all that its metadata declares (RX-131: a CSV cut short beside success metadata is measured again).
-    path = Path(str(_work(config) / step.id) + ".positions.csv")
+    sidecar = Path(str(meta["positions"]) + ".json")
+    if step.engine["kind"] in SCORER_SUFFIX and not sidecar.exists():
+        return False  # the scorer's record, which the report loads
+    return _whole_rows(meta["positions"],
+                       json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else {})
+
+
+def _whole_rows(prefix: str | Path, meta: dict) -> bool:
+    """Whether PREFIX's rows exist, all that its metadata declares (RX-131: a CSV cut short beside success metadata is
+    measured again)."""
+    path = Path(str(prefix) + ".positions.csv")
     if not path.exists():
         return False
     declared = meta.get("rows")
@@ -316,6 +332,14 @@ def _payload(config: dict, step: Step) -> bool:
         return True
     with path.open(encoding="utf-8") as f:
         return sum(1 for line in f if line.strip()) - 1 == int(declared)
+
+
+def _output_names(step: Step) -> list[str]:
+    """The files a step writes in WORK beside its log and identity."""
+    prefixes = [step.id]
+    if step.engine is not None and step.engine["kind"] in SCORER_SUFFIX:
+        prefixes.append(step.id + SCORER_SUFFIX[step.engine["kind"]])
+    return [prefix + suffix for prefix in prefixes for suffix in (".json", ".positions.csv", ".summary.txt")]
 
 
 def _done(config: dict, step: Step) -> bool:
@@ -483,15 +507,17 @@ def plan(config: dict) -> tuple[list[Step], list[str]]:
 
 
 def _require_distinct_ids(steps: list[Step]) -> None:
-    """Two engines whose names differ only in punctuation ("Engine A", "Engine/A") resolve to one step id, and so to
-    one log, row file and identity record: refuse before any step runs."""
+    """Two engines whose names differ only in punctuation ("Engine A", "Engine/A"), in case (one file on Windows;
+    refused everywhere) or by another's scorer suffix ("a", "a.rows") would write one file: refuse before any step
+    runs."""
     seen: dict[str, Step] = {}
     for step in steps:
-        if step.id in seen:
-            names = [s.engine["name"] for s in (seen[step.id], step) if s.engine is not None]
-            raise ValueError(f"two steps resolve to the id {step.id}" + (f" (engines {', '.join(names)})" if names else "")
-                             + ": rename one")
-        seen[step.id] = step
+        for name in (step.id, *_output_names(step)):
+            other = seen.setdefault(name.casefold(), step)
+            if other is not step:
+                engines = [s.engine["name"] for s in (other, step) if s.engine is not None]
+                raise ValueError(f"steps {other.id} and {step.id} would write the same files"
+                                 + (f" (engines {', '.join(engines)})" if engines else "") + ": rename one")
 
 
 def _default_plan(config: dict, steps: list[Step]) -> list[Step]:
@@ -531,8 +557,11 @@ def _engine_step(config: dict, engine: dict) -> Step:
         # Infernix on another artifact of the model (Qwen4-35B-A3B's Dense8 beside the bit-exact artifact that writes
         # the reference and the twin): its prompt (P) or decode (D) arm, the engine's "args" its route, scored against
         # this configuration's reference as an Infernix arm is.
+        if "--observed-only" in engine.get("args", []):
+            raise ValueError(f"engine {engine['name']}: {OBSERVED}")
         verb = "prefill" if protocol == "P" else "decode"
-        argv = [config["certify"], verb, engine["artifact"], "--llama-base", str(_base(config)), "--out", str(prefix),
+        argv = [config["certify"], verb, engine["artifact"], "--llama-base", str(_base(config)),
+                "--out", str(prefix) + SCORER_SUFFIX[kind],
                 *(["--threads", str(config["threads"])] if "threads" in config else []), *engine.get("args", []),
                 *(["--logits-dtype", "bf16"] if config["logits"] == "bf16" else [])]
     elif kind == "rows-command":
@@ -571,9 +600,8 @@ def _run_engine(config: dict, step: Step, log) -> int:
     env = dict(os.environ, **{key: str(value) for key, value in engine.get("env", {}).items()})
     if engine["kind"] != "positions":
         # the step runs because it is not done: whatever its outputs hold is an earlier attempt's, not this one's
-        for suffix in (".json", ".summary.txt", ".positions.csv", ".rows.json", ".rows.positions.csv",
-                       ".rows.summary.txt"):
-            Path(str(prefix) + suffix).unlink(missing_ok=True)
+        for name in _output_names(step):
+            (prefix.parent / name).unlink(missing_ok=True)
     started = time.monotonic()
     if engine["kind"] == "llama-perplexity":
         if "base_chunks" in engine:
@@ -601,17 +629,25 @@ def _run_engine(config: dict, step: Step, log) -> int:
                 return 3
             meta["positions"] = str(prefix)
     elif engine["kind"] == "infernix":
-        # infernix-certify writes PREFIX.positions.csv and PREFIX.summary.txt, as every Infernix arm does.
+        # infernix-certify writes its rows and their record, as for every Infernix arm.
         result = subprocess.run(step.argv, stdout=log, stderr=subprocess.STDOUT, timeout=step.minutes * 60, env=env)
         if result.returncode != 0:
             return result.returncode
-        meta["positions"] = str(prefix)
+        meta["positions"] = str(prefix) + SCORER_SUFFIX["infernix"]
         meta["artifact"] = engine["artifact"]
+        record = Path(meta["positions"] + ".json")
+        if not record.exists():
+            log.write(b"infernix-certify left no metadata beside its rows\n")
+            return 3
+        # The precision it scored: its own options decide (the engine's "args" among them), not the config.
+        scored = json.loads(record.read_text(encoding="utf-8"))
+        bf16 = scored.get("logits_dtype") == "bf16" or scored.get("round_logits", "none") != "none"
+        meta["logits"] = "bf16" if bf16 else "fp32"
     elif engine["kind"] == "rows-command":
         # scorer_args: llama-rows options the engine's rows need (--softcap C: a softcapped model's rounding point;
         # --stride S: an adapter that gives every S-th position).
         scorer = [config["certify"], "llama-rows", "--llama-base", str(_base(config)), "--rows", "-",
-                  "--out", str(prefix) + ".rows", "--label", engine["name"], "--chunks", str(config["chunks"]),
+                  "--out", str(prefix) + SCORER_SUFFIX["rows-command"], "--label", engine["name"], "--chunks", str(config["chunks"]),
                   "--round-logits", "bf16" if config["logits"] == "bf16" else "none", *engine.get("scorer_args", [])]
         meta["scorer_args"] = engine.get("scorer_args", [])
         # Its own process group (POSIX): the adapter starts its own engine, which a kill of the adapter alone would
@@ -638,7 +674,7 @@ def _run_engine(config: dict, step: Step, log) -> int:
                     if child.poll() is None:
                         _kill_tree(child)
                     child.wait()
-        meta["positions"] = str(prefix) + ".rows"
+        meta["positions"] = str(prefix) + SCORER_SUFFIX["rows-command"]
     else:  # positions an engine's own tool wrote (an adapter's conversion)
         meta["positions"] = engine["prefix"]
         if not Path(engine["prefix"] + ".positions.csv").exists():
@@ -729,6 +765,8 @@ def _arm_stats(config: dict, arm_id: str, resamples: int) -> tuple[llama_kld.Arm
         if "printout" in meta and "positions" not in meta:
             return None, llama_kld.printout_point(Path(meta["printout"]).read_text(encoding="utf-8"))
         arm = llama_kld.load(Path(meta["positions"]))
+        if llama_kld.observed_kl(arm):
+            raise ValueError(f"{arm_id}: {OBSERVED}")
         return arm, llama_kld.table(arm, resamples)
     if not Path(str(_work(config) / arm_id) + ".positions.csv").exists():
         return None, None  # an unfinished step (its rows missing): run measures it again
@@ -802,6 +840,8 @@ def _cell(metric: str, row: dict | None) -> str:
     if row is None or metric not in row:
         return "-"
     r = row[metric]
+    if "invalid" in r:  # a printout's inf or nan (llama_kld.printout_point)
+        return f"invalid ({r['invalid']})"
     if metric == "ln_ppl_ratio":  # the perplexity ratio as a percentage change: 100 (exp(ln ratio) - 1)
         change = {k: 100.0 * float(np.expm1(r[k])) for k in ("value", "low", "high")}
         value = f"{change['value']:+.2f} %"
@@ -858,7 +898,13 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
             stats[step.id] = table
         if arm is not None:
             arms[step.id] = arm
-    twins = [stats[s.id] for s in steps if s.role == "twin" and s.id in stats]
+    # A scorer's record names the reference file it read: a row of another one is no row of this comparison.
+    twin = next((arms[s.id] for s in steps if s.role == "twin" and s.id in arms), None)
+    for step in steps:
+        if step.role == "engine" and step.id in arms and twin is not None:
+            if llama_kld.same_reference(arms[step.id], twin) is False:
+                raise ValueError(f"{step.id} was scored against another reference file than the noise twin")
+    twins =[stats[s.id] for s in steps if s.role == "twin" and s.id in stats]
     floor = _floor(twins) if twins else None
     out = {"name": config["name"], "artifact": config["artifact"], "context": config["context"],
            "reference": ref, "floor": floor, "budget": config["budget"], "arms": {}, "paths": [], "checks": [], "notes": notes}
@@ -876,8 +922,7 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
     for protocol, title in (("P", "Prompt path (llama-perplexity -b n_ctx)"),
                             ("D", "Decode path (the first half prefilled, the rest decoded with each engine's drafting, "
                                   "the text's tokens forced)")):
-        rows = [s for s in steps if s.protocol == protocol and s.role in ("twin", "reproducible", "default", "engine")
-                and s.id in stats]
+        rows = [s for s in steps if s.protocol == protocol and s.role in ROW_ROLES and s.id in stats]
         if not rows:
             continue
         lines += [f"## {title}", "", "| Engine / route | " + " | ".join(LABELS[m] for m in COLUMNS) + " |",
@@ -955,13 +1000,15 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
         if widest is None or llama_kld.same_positions(sub, widest):
             continue
         sub_step = next(s for s in steps if s.id == sub_id)
+        if sub_step.role not in ROW_ROLES:
+            continue
         lines += [f"## On the positions of {_describe(sub_step, config)}", "",
                   f"{sub.kld.size} of the {full} positions; every arm restricted to them (each row's own path).", "",
                   "| Engine / route | Path | " + " | ".join(LABELS[m] for m in COLUMNS) + " | Mean KLD / floor |",
                   "|---|---|" + "---|" * (len(COLUMNS) + 1)]
         restricted = {}
         for step in steps:
-            if step.id not in arms or step.role not in ("twin", "reproducible", "default", "engine"):
+            if step.id not in arms or step.role not in ROW_ROLES:
                 continue
             try:
                 restricted[step.id] = llama_kld.table(llama_kld.restrict(arms[step.id], sub), resamples)

@@ -112,6 +112,20 @@ void test_args() {
     complete_former_switches(valued);
     check((valued == Args{"--tolerant-tool-calls", "off", "--tolerant-tool-calls=on"}),
           "a former switch given a value keeps it");
+    // IC-D469: an option's value that reads like a former switch stays a value.
+    const TakesValue arity = [](std::string_view flag) -> std::optional<bool> { return flag != "--vision"; };
+    Args owned = {"--thinking-budget-message", "--tolerant-tool-calls", "--max-context", "8192",
+                  "--thinking-budget-message=--tolerant-tool-calls"};
+    const Args as_saved = owned;
+    complete_former_switches(owned, arity);
+    check(owned == as_saved, "IC-D469: a value that looks like a former switch gets no value of its own");
+    Args mixed = {"--vision", "--tolerant-tool-calls", "--tolerant-tool-calls", "off"};
+    complete_former_switches(mixed, arity);
+    const Args completed = mixed;
+    complete_former_switches(mixed, arity);
+    check((completed == Args{"--vision", "--tolerant-tool-calls", "on", "--tolerant-tool-calls", "off"}) &&
+              mixed == completed,
+          "IC-D469: a former switch is completed once");
     // infernix-serve takes no `--flag=value`: it is split, except where it is a value itself or the flag takes none.
     const auto takes = [](std::string_view flag) -> std::optional<bool> {
         if (flag == "--vision") { return false; }
@@ -1067,8 +1081,23 @@ void test_library() {
             check(contains(q35_args, {"--max-context", "auto"}) && supports_context_auto(q35_model),
                   "the 35B's context is the server's to size");
             check(contains(q35_args, {"--spec", "auto"}), "the 35B drafts with what it bundles");
-            // DR-935: the NVFP4 artifact (24.19 GiB) stays resident on a 32 GB card, but not on a 24 GB one, where the
-            // Engine refuses --max-context auto: the defaults take the offloaded family's finite context there.
+            // IC-D414: a 20.3 GiB NVFP4 artifact fits a 24 GB card with the Engine's margin, so the server's plan decides
+            // there; a 16 GB card cannot hold its experts.
+            {
+                ScannedModel placed = q35_model;
+                placed.bytes        = 21'800'000'000ULL;
+                place_expert_banks(placed, 25'757'000'000ULL);
+                LibraryScan placed_scan;
+                placed_scan.models.push_back(placed);
+                Args placed_args = default_args(serve_table(), placed_scan, placed);
+                check(!placed.offloaded_experts && contains(placed_args, {"--max-context", "auto"}) &&
+                          strip_unsupported_options(serve_table(), placed_args, placed).empty(),
+                      "IC-D414: a 24 GB card was ruled out for resident experts before planning");
+                place_expert_banks(placed, 17'171'000'000ULL);
+                check(placed.offloaded_experts, "IC-D414: a 16 GB card takes the 20.3 GiB artifact as resident");
+            }
+            // DR-935: a 24.19 GiB artifact stays resident on a 32 GB card, but not on a 24 GB one, where the Engine
+            // refuses --max-context auto: the defaults take the offloaded family's finite context there.
             {
                 ScannedModel placed = q35_model;
                 placed.bytes        = 25'973'000'000ULL;
@@ -3683,6 +3712,94 @@ void test_store_follows_artifacts() {
     std::filesystem::remove_all(dir, ignored);
 }
 
+// IC-D410: two configured models replaced by one file in both places keep their settings, whichever key sorts first,
+// also across a restart; with one of the files gone, the other's settings move.
+void test_store_ambiguous_follow() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix-launcher-test-follow-two";
+    std::error_code ignored;
+    const std::string a(32, 'a'), b(32, 'b'), to(32, 'c'), family = "qwen3.8-27b";
+    const ArtifactSeen both{to, {"m/p.infernix", "m/q.infernix"}, family};
+    for (const bool swapped : {false, true}) {
+        std::filesystem::remove_all(dir, ignored);
+        const std::string at_p = swapped ? b : a, at_q = swapped ? a : b;
+        {
+            Store store(dir);
+            StoredModelConfig red, blue;
+            red.alias  = "red";
+            blue.alias = "blue";
+            store.put_model_config(at_p, red);
+            store.put_model_config(at_q, blue);
+            (void)store.follow_artifacts({{at_p, {"m/p.infernix"}, family}, {at_q, {"m/q.infernix"}, family}});
+        }
+        const auto kept = [&](const Store& store) {
+            const auto red = store.model_config(at_p), blue = store.model_config(at_q);
+            return red && red->alias == "red" && blue && blue->alias == "blue" && !store.model_config(to) && store.former_ids().empty();
+        };
+        {
+            Store store(dir);
+            const auto found = store.follow_artifacts({both});
+            check(found.size() == 2 && found[0].ambiguous && found[1].ambiguous && kept(store),
+                  "IC-D410: two configured models were merged into one");
+            check(store.follow_artifacts({both}).empty() && kept(store), "IC-D410: the conflict is returned at every scan");
+        }
+        Store store(dir);
+        check(store.follow_artifacts({both}).size() == 2 && kept(store), "IC-D410: a restart moved the settings");
+        const auto moved = store.follow_artifacts({{to, {"m/p.infernix"}, family}});
+        check(moved == std::vector<Store::ArtifactMove>{{at_p, to, true}} && store.model_config(to) &&
+                  store.model_config(to)->alias == "red" && store.model_config(at_q)->alias == "blue",
+              "IC-D410: with one file left, its settings did not move");
+    }
+    // The default and a route that name different originals stay apart too.
+    std::filesystem::remove_all(dir, ignored);
+    Store store(dir);
+    store.update_settings([&](Settings& settings) {
+        settings.default_model = a;
+        settings.model_routes  = {ModelRoute{"x*", b}};
+    });
+    (void)store.follow_artifacts({{a, {"m/p.infernix"}, family}, {b, {"m/q.infernix"}, family}});
+    (void)store.follow_artifacts({both});
+    check(store.settings().default_model == a && store.settings().model_routes.at(0).target == b,
+          "IC-D410: the default and a route were pointed at one model");
+    std::filesystem::remove_all(dir, ignored);
+}
+
+// IC-D415: a model that only a saved chat names is still followed after scans that did not find it; not one that was
+// deleted, nor one whose place another family's model has taken.
+void test_store_follows_after_absence() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix-launcher-test-follow-absent";
+    std::error_code ignored;
+    const std::string old_key(32, 'a'), new_key(32, 'b'), other(32, 'c'), family = "qwen3.8-27b";
+    const ArtifactSeen before{old_key, {"m/a.infernix"}, family}, after{new_key, {"m/a.infernix"}, family};
+    std::filesystem::remove_all(dir, ignored);
+    {
+        Store store(dir);
+        (void)store.follow_artifacts({before});
+        (void)store.follow_artifacts({});
+    }
+    {
+        Store store(dir);
+        (void)store.follow_artifacts({});
+        (void)store.follow_artifacts({after});
+        check(store.current_id(old_key) == new_key, "IC-D415: an empty scan broke the link to the updated model");
+    }
+    std::filesystem::remove_all(dir, ignored);
+    {
+        Store store(dir);
+        (void)store.follow_artifacts({before});
+        (void)store.follow_artifacts({{other, {"m/a.infernix"}, "muse-glimmer"}});
+        (void)store.follow_artifacts({after});
+        check(!store.current_id(old_key), "IC-D415: a model followed past another family's model at its path");
+    }
+    std::filesystem::remove_all(dir, ignored);
+    Store store(dir);
+    (void)store.follow_artifacts({before});
+    (void)store.forget_model(old_key);
+    (void)store.follow_artifacts({});
+    (void)store.follow_artifacts({after});
+    check(!store.current_id(old_key), "IC-D415: a deleted model was followed");
+    std::filesystem::remove_all(dir, ignored);
+}
+
 void test_store_durability() {
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix-launcher-test-store";
     std::error_code ignored;
@@ -3985,7 +4102,7 @@ void test_controlled_restart_reads_the_card() {
     spec.port        = port;
     spec.controlled  = true;
     supervisor.start(spec);
-    check(supervisor.wait_ready(std::chrono::steady_clock::now() + 30s), "IC-D208: the stand-in server became ready");
+    check(supervisor.wait_ready(infernix::AwakeClock::now() + 30s), "IC-D208: the stand-in server became ready");
     {
         std::lock_guard lock(mutex);
         check(seen.is_object() && seen.value("n_ctx", 0) == 4096, "IC-D208: a restarted controlled server's card is not read");
@@ -4028,6 +4145,8 @@ int main(int argc, char** argv) {
     test_chats();
     test_store_durability();
     test_store_follows_artifacts();
+    test_store_ambiguous_follow();
+    test_store_follows_after_absence();
     test_failed_saves_hold_no_lock();
     test_store_invalid_utf8();
     test_download_cancel_race();

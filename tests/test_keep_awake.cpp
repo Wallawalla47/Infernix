@@ -91,6 +91,37 @@ int main() {
         const KeepAwake::Hold a = refused.hold(), b = none.hold();
         check(!refused.awake() && !none.awake(), "a refused request counts as made");
     }
+    {
+        // A withdrawal the system refuses is tried again, and until one is granted no second request is made.
+        std::atomic<int> made{0}, standing{0}, attempts{0}, refusals{2};
+        const auto flaky = [&](bool on) {
+            if (on) {
+                ++made;
+                ++standing;
+                return true;
+            }
+            ++attempts;
+            if (refusals.load() > 0) {
+                --refusals;
+                return false;
+            }
+            --standing;
+            return true;
+        };
+        {
+            KeepAwake keep(1ms, flaky);
+            { const KeepAwake::Hold work = keep.hold(); }
+            check(until([&] { return standing == 0; }) && until([&] { return !keep.awake(); }) && made == 1,
+                  "a refused withdrawal was taken as made");
+            refusals = 1'000'000; // the system never grants one
+            { const KeepAwake::Hold work = keep.hold(); }
+            check(until([&] { return attempts >= 5; }) && keep.awake(), "a refused withdrawal was not tried again");
+            const int tried = attempts;
+            { const KeepAwake::Hold work = keep.hold(); }
+            std::this_thread::sleep_for(100ms);
+            check(made == 2 && attempts - tried < 8, "a standing request was made again, or retried without a pause");
+        } // and the owner ends without waiting for a grant
+    }
 #ifdef _WIN32
     {
         constexpr int kSystemExecutionState = 16;

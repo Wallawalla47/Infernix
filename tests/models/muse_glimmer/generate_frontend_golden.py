@@ -109,6 +109,8 @@ def generate(path: Path) -> bytes:
     template.filters["tojson"] = lambda x, **kw: json.dumps(x, ensure_ascii=False, **kw)
     renderer = template.from_string((path / "chat_template.jinja").read_text(encoding="utf-8"))
     tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
+    if hasattr(tokenizer, "compile"):  # tokenizers 1.x: only the compiled form encodes
+        tokenizer = tokenizer.compile()
     cases = get_cases()
     media = {
         "name": "typed image and video with literal delimiters",

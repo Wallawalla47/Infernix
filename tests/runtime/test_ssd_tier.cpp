@@ -14,6 +14,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1306,6 +1312,18 @@ void test_file_round_trip(const std::filesystem::path& directory) {
         require(head % 4096 == 0 && std::filesystem::file_size(file) == head + 13 * kSlabBytes && saved.bytes == head + 13 * kSlabBytes,
                 "the file is its padded tables and its 13 slabs");
         require(infernix::test::temporary_siblings(file).empty(), "the temporary file was renamed");
+#ifdef _WIN32
+        // A backup program holds the old file for a moment, without letting it be replaced.
+        const HANDLE held = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(held != INVALID_HANDLE_VALUE, "the test could not hold the file");
+        std::thread release([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(700));
+            CloseHandle(held);
+        });
+        const PersistResult waited = save_prefix_cache(index, host_binding(slab, 4), file, fingerprint, {});
+        release.join();
+        require(waited.ok && infernix::test::temporary_siblings(file).empty(), "a save beside a program that holds the old file is lost (" + waited.message + ")");
+#endif
     }
     {
         Backend backend;
