@@ -502,7 +502,7 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
         const std::uint64_t ns          = elapsed_ns(start);
         if (!round_captured_) {
             ++cost.draft_samples;
-            rate(cost.draft_wall, static_cast<double>(ns) * 1e-6, cost.draft_samples);
+            rate_ms(cost.draft_wall, static_cast<double>(ns) * 1e-6, cost.draft_samples, cost.plain_wall);
             rate(cost.draft_tokens, static_cast<double>(committed), cost.draft_samples);
         }
         for (std::size_t r = 0; r < n; ++r) {

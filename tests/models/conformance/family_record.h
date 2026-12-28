@@ -56,7 +56,6 @@ struct FamilyRecord {
     std::span<const Absence> absent            = {};
     std::span<const Absence> absent_offloaded  = {}; // on an artifact whose routed experts are offloaded, as well
     const char* vision_variable = nullptr; // names an artifact with the vision component; nullptr: the family takes no images
-    bool penalties_plain = false; // a request with a presence or frequency penalty decodes without drafts
     // The drafter of the scenarios that draft. With draft_tokens_auto the count is the calibrated one, at most draft_tokens
     // where that is not 0.
     SpeculativeBackend drafter = SpeculativeBackend::None;
@@ -108,7 +107,6 @@ inline constexpr FamilyRecord kFamilies[] = {
      .cancel_aborts     = true,
      .absent            = kInklingAbsent,
      .vision_variable   = "INFERNIX_INKLING2_VISION_ARTIFACT",
-     .penalties_plain   = true,
      .drafter           = SpeculativeBackend::DSpark,
      .draft_tokens      = 7,
      .draft_tokens_auto = true},

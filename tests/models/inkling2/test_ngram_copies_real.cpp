@@ -456,8 +456,6 @@ int main() {
                             std::cout << label << ", a penalised row beside the copying one: " << together
                                       << " rows in rounds of several rows, the penalised row drafted "
                                       << rode.speculative.drafted_tokens + rode.speculative.ngram_drafted_tokens << "\n";
-                            check(rode.speculative.drafted_tokens + rode.speculative.ngram_drafted_tokens == 0,
-                                  label + ": the penalised row drafted");
                             check(together > 0, label + ": a penalised row made every round of the two plain");
                         }
                     });

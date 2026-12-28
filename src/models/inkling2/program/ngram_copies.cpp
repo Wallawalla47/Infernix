@@ -100,10 +100,10 @@ void ProgramImpl::observe_drafter_round(Lane& lane, std::int32_t columns, std::i
         if (copy_available_) { ewma(lane.copyable_tokens, t, lane.copyable_rounds++); }
         if (round_captured_) { return; } // a capture's time is no round's
         OneRowCost& cost = one_row_cost(lane.processed);
-        rate(cost.drafter_mean_ms, static_cast<double>(ns) * 1e-6, ++cost.drafter_mean_n);
-        rate(cost.draft_ms, static_cast<double>(draft_ns) * 1e-6, ++cost.draft_n);
+        rate_ms(cost.drafter_mean_ms, static_cast<double>(ns) * 1e-6, ++cost.drafter_mean_n, cost.plain_ms);
+        rate_ms(cost.draft_ms, static_cast<double>(draft_ns) * 1e-6, ++cost.draft_n);
         const auto w = static_cast<std::size_t>(columns);
-        rate(cost.drafter_ms[w], static_cast<double>(ns) * 1e-6, ++cost.drafter_n[w]);
+        rate_ms(cost.drafter_ms[w], static_cast<double>(ns) * 1e-6, ++cost.drafter_n[w], cost.drafter_mean_ms);
     }
 
 PendingBatch ProgramImpl::decode_copy(SequenceHandle sequence, runtime::TokenMaskProvider* masks, Clock::time_point start) {
@@ -142,12 +142,17 @@ PendingBatch ProgramImpl::decode_copy(SequenceHandle sequence, runtime::TokenMas
         }
         fill_masks(*masks, 0, 0, std::span<const TokenId>(copy_drafts_.data(), static_cast<std::size_t>(k)));
         dead = mask_dead_[0];
+        penalize_columns(index, call.tokens);
         launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
     } else if (o_.use_cuda_graph) {
         verify_graph(index, columns, draws_in_graph()).launch(device_.stream);
-        if (!draws_in_graph()) { launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode); }
+        if (!draws_in_graph()) {
+            penalize_columns(index, call.tokens);
+            launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
+        }
     } else {
         run_decode_call(columns, DraftContext::Commit);
+        penalize_columns(index, call.tokens);
         launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
     }
     CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream));
@@ -228,6 +233,7 @@ PendingBatch ProgramImpl::decode_copy(SequenceHandle sequence, runtime::TokenMas
     for (std::int32_t i = 0; i < a; ++i) { ++lane.accepted_at[static_cast<std::size_t>(i)]; }
     row_counts_[0] = a + 1;
     std::copy_n(sampled_tokens_.begin(), a + 1, round_tokens_.begin());
+    count_kept(index, a + 1);
     pending_draft_      = {.active = true, .copy = true, .stride = kCopyStride};
     pending_firsts_[0]  = static_cast<std::uint32_t>(F);
     pending_columns_[0] = 0;
@@ -235,7 +241,8 @@ PendingBatch ProgramImpl::decode_copy(SequenceHandle sequence, runtime::TokenMas
     const std::uint64_t ns          = elapsed_ns(start);
     if (!round_captured_) {
         OneRowCost& cost = one_row_cost(lane.processed);
-        rate(cost.copy_ms[n], static_cast<double>(ns) * 1e-6, ++cost.copy_n[n]);
+        const double expected = copy_estimate(cost, lane.processed, n); // measured, or from the widths beside it
+        rate_ms(cost.copy_ms[n], static_cast<double>(ns) * 1e-6, ++cost.copy_n[n], expected);
     }
     lane.decode_ns += ns;
     lane.decode_share_ns += ns;

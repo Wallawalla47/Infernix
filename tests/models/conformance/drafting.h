@@ -51,8 +51,9 @@ inline int drafting(const FamilyRecord& family, const char* artifact) {
         cases.push_back({"an ordinary request", ids, greedy(64, false), true});
         cases.push_back({"no top-k", ids, greedy(64, false), true});
         cases.back().options.execution.sampling.top_k = 0;
-        cases.push_back({"a presence penalty", ids, greedy(64, false), !family.penalties_plain});
-        cases.back().options.execution.sampling.presence_penalty = 0.5F;
+        cases.push_back({"presence and frequency penalties", ids, greedy(64, false), true});
+        cases.back().options.execution.sampling.presence_penalty  = 0.5F;
+        cases.back().options.execution.sampling.frequency_penalty = 0.3F;
         cases.push_back({"one token left at every step", ids, greedy(static_cast<std::uint32_t>(forced.size()), false)});
         for (const TokenId token : forced) { cases.back().options.execution.constraint.steps.push_back({token}); }
         cases.push_back({"a grammar of one literal", {}, greedy(96, false)});
@@ -81,7 +82,6 @@ inline int drafting(const FamilyRecord& family, const char* artifact) {
                               "greedy equals plain decoding (" + std::to_string(result.generated_token_ids.size()) + " tokens, " +
                                   std::to_string(rounds) + " drafted rounds)");
             if (c.must_draft) { failures += check(rounds != 0, "the drafter ran"); }
-            if (family.penalties_plain && c.options.execution.sampling.presence_penalty.value_or(0.0F) != 0.0F) { failures += check(rounds == 0, "a penalty decodes plainly"); }
             if (!c.options.execution.constraint.empty()) { failures += check(result.generated_token_ids == forced, "the forced tokens"); }
             if (c.options.constraint) {
                 failures += check(result.content == literal && plain_content[i] == literal, "the literal (" + result.content + ")");

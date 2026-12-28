@@ -583,7 +583,9 @@ so a rejected draft never overwrites a position a later query needs and rollback
 A window ring is whole pages, so a 64-key unit of attention is one contiguous page (position p in page (p / 64) mod 17,
 at row p mod 64); 1088 = 1024 + 64 lets a call append up to 65 positions a lane before a write reaches a key the call's
 first query reads. A conv ring of 32 slots (p at slot p mod 32) holds 3 taps of history plus the call's columns, up to
-29 a lane. Each lane's image is contiguous (the kernels take a lane stride), so a snapshot is one copy. The window
+29 a lane. Each lane's image is contiguous (the kernels take a lane stride), so a snapshot is one copy; where the text is so
+short that at least 16 MiB of the window rings (and a drafter's) are still unwritten, it copies each head's rows up to the
+frontier instead. The window
 rings take the window codec ([§7.6](#76-kv-profiles)), `--kv-window-dtype`'s or by default the KV profile's: BF16 K and
 FP16 V under `bf16`, the packed form under `bf16p`, INT8-G64 under every other profile (the column above); a quantized ring's codes and side records sit
 beside the image in their own per-lane planes, copied with it. The BF16 size is close to the 27B's StateImage
@@ -1727,11 +1729,15 @@ Built 2026-11-25 (the owner's request after the dashboard showed no drafts at th
   four requests saw, 52-146 (mean 107) → 14-91 (mean 56); 491.3 → 501.4 tok/s (+2.1 %, the ranges overlapping, so
   not established). A fixed `--draft-tokens N` verifies N of
   each row every round.
-- **Eligibility.** Every row as a one-row round requires (its one pending input, F ≥ 1, no penalties, no token
-  constraint), with a whole block of context left; a grammar row's columns sample under its own masks and a reasoning
+- **Eligibility.** Every row as a one-row round requires (its one pending input, F ≥ 1, no token
+  constraint) and without penalties, with a whole block of context left; a grammar row's columns sample under its own masks and a reasoning
   ban ends its row at the first close it draws. Otherwise, and without CUDA graphs, the round decodes plainly.
-- **Riders** (2026-12-14, candidates PF-06 / CR-C15). A penalised row (its counts take every draw, so it verifies
-  only its pending input) no longer makes the round plain where the drafts are dealt (`--draft-tokens auto`, or copies
+- **Penalties in a one-row round** (2026-12-28, IC-23). The verify call's logits take each column's penalties before the draw, over
+  the row's counts and the drafts before the column (`ops::apply_token_penalties`, `penalize_columns`), the sampler gets none, and the
+  kept draws are counted behind it (`count_kept`). The draw leaves the captured graph for it. Such a row verifies chains and copies,
+  no trees.
+- **Riders** (2026-12-14, candidates PF-06 / CR-C15). In a round of several rows a penalised row (its counts take every draw, so it
+  verifies only its pending input) no longer makes the round plain where the drafts are dealt (`--draft-tokens auto`, or copies
   alone): it rides with no drafts and no copies, one column, never padded, beside at least one row that drafts; its
   token samples as a plain round's does. The deal's probe compares the drafting rows' share at K + 1 when K is under
   the top, and a rider round takes no skewed deal; the rate tables count a rider's one column as one token. Measured

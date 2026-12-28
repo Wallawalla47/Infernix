@@ -84,13 +84,21 @@ bool ProgramImpl::prefill_joins(std::span<const SequenceHandle> units, SequenceH
     if (joining == nullptr) { return false; }
     const std::uint32_t unit = prefill_unit(*joining);
     if (joining->processed + unit != joining->prompt_tokens) { return false; }
+    // The call waits for the tower's steps of all its prompts: one whose picture is still to be encoded does not join prompts that are
+    // ready.
+    const auto encodes = [&](const Lane& lane, std::uint32_t count) {
+        return lane.images && !encoded_images_.has(lane.images, image_slices(*lane.images, lane.processed, count));
+    };
+    bool ready            = true;
     std::uint64_t columns = unit;
     for (const SequenceHandle& s : units) {
         const Lane* lane = prefilling(s);
         if (lane == nullptr || lane == joining) { return false; }
-        columns += prefill_unit(*lane);
+        const std::uint32_t own = prefill_unit(*lane);
+        columns += own;
+        ready = ready && !encodes(*lane, own);
     }
-    return columns <= static_cast<std::uint64_t>(forward_.capacity());
+    return columns <= static_cast<std::uint64_t>(forward_.capacity()) && !(ready && encodes(*joining, unit));
 }
 
 PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const SequenceHandle> sequences, runtime::TokenMaskProvider* masks) {
@@ -385,8 +393,8 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
             // N-gram copies: the round verifies a copy instead when the policy takes one (propose_copy).
             if (copy_window() != 0 && propose_copy(lane_of(sequences[0]), remaining) > 0) {
                 // --ngram-tree-nodes: a tree of the copy and the history's other sources where the policy takes one
-                // (a grammar's row verifies chains).
-                if (ngram_trees() && !(masks != nullptr && masks->constrained(0))) {
+                // (a grammar's row, or a penalised one, verifies chains).
+                if (ngram_trees() && !lanes_[lane_of(sequences[0])].penalties && !(masks != nullptr && masks->constrained(0))) {
                     if (const runtime::speculative::NgramTree tree = ngram_tree_for(lane_of(sequences[0]), remaining); tree.tree()) {
 return decode_tree(sequences[0], tree.row, tree.drafts,
                    {.neural = false, .chain = copy_count_, .remaining = remaining}, masks, start);
@@ -469,19 +477,19 @@ return decode_tree(sequences[0], tree.row, tree.drafts,
         // N-gram copies without a drafter weigh a copy against a plain one-row round (copy_choice).
         if (copy_window() != 0 && !drafting() && rows.size() == 1 && !round_captured_) {
             OneRowCost& cost = one_row_cost(lanes_[rows[0]].processed);
-            rate(cost.plain_ms, static_cast<double>(ns) * 1e-6, ++cost.plain_n);
+            rate_ms(cost.plain_ms, static_cast<double>(ns) * 1e-6, ++cost.plain_n);
         }
         if (timed && !round_captured_) {
             RowsCost& cost = rows_cost(sequences);
             if (drafted) {
                 // A drafted round whose width verified nothing: its drafts were spent for the rows' plain tokens.
                 ++cost.draft_samples;
-                rate(cost.draft_wall, static_cast<double>(ns) * 1e-6, cost.draft_samples);
+                rate_ms(cost.draft_wall, static_cast<double>(ns) * 1e-6, cost.draft_samples, cost.plain_wall);
                 rate(cost.draft_tokens, static_cast<double>(rows.size()), cost.draft_samples);
             } else if (device_ms > 0.0F) {
                 ++cost.plain_samples;
-                rate(cost.plain_ms, device_ms, cost.plain_samples);
-                rate(cost.plain_wall, static_cast<double>(ns) * 1e-6, cost.plain_samples);
+                rate_ms(cost.plain_ms, device_ms, cost.plain_samples);
+                rate_ms(cost.plain_wall, static_cast<double>(ns) * 1e-6, cost.plain_samples, cost.draft_wall);
             }
         }
         for (const std::uint32_t index : rows) {

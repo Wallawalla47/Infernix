@@ -25,6 +25,7 @@
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_tree.h"
 #include "infernix/ops/readout_logits.h"
+#include "infernix/ops/token_penalties.h"
 #include "infernix/ops/token_constraint.h"
 #include "models/inkling2/execution/dflash2.h"
 #include "models/inkling2/execution/draft_buckets.h"
@@ -1385,8 +1386,8 @@ private:
     }
 
     // A round drafts when one row decodes with its one pending input, the drafter has its context (F >= 1), the
-    // position after the anchor fits the context, and no penalty counts the draws: verification samples each column as
-    // plain decoding would. A reasoning ban is fine (every column samples under it, and the round ends at the first close
+    // position after the anchor fits the context: verification samples each column as plain decoding would, a penalised row's
+    // columns under the counts of the drafts before them (penalize_columns). A reasoning ban is fine (every column samples under it, and the round ends at the first close
     // it draws), and so is a grammar (each column samples under the mask of its position after the drafts before it,
     // constrained-decoding.md §8.1).
     // N-gram copies take the same rounds (with or without a drafter).
@@ -1394,7 +1395,7 @@ private:
         if ((!drafting() && copy_window() == 0) || sequences.size() != 1) { return false; }
         const Lane& lane = lanes_[lane_of(sequences[0])];
         // A token-constrained row decodes plainly: its steps' records come from its one column a round.
-        return !lane.penalties && !lane.constraint && lane.processed != 0 && lane.tokens.size() == lane.processed + 1U &&
+        return !lane.constraint && lane.processed != 0 && lane.tokens.size() == lane.processed + 1U &&
                lane.processed + 1U < o_.max_context;
     }
 
@@ -1863,6 +1864,8 @@ private:
         if (!within_plan(lanes.size() <= static_cast<std::size_t>(kMaxSampleRows))) { throw PlanExceeded("Inkling 2: too many sample rows"); }
         const bool verify = mask_row_zero || !providers.empty();
         staged_masks_     = 0;
+        // A verify call of one penalised row: its columns' logits take the penalties before the draw (penalize_columns).
+        staged_penalties_ = mask_row_zero && lanes_[lanes[0]].penalties;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             if (!verify) { mask_dead_[row] = 0; }
             const Lane& lane                       = lanes_[lanes[row]];
@@ -1880,6 +1883,10 @@ private:
             config.gumbel_max        = draws_by_noise(s);
             config.full_vocabulary   = samples_full_vocabulary(s);
             config.token_counts      = lane.penalties ? lane_counts(lanes[row]) : nullptr;
+            if (staged_penalties_) {
+                config.presence_penalty = config.frequency_penalty = 0.0F;
+                config.token_counts                                = nullptr;
+            }
             nonfinite_[row]          = 0;
             config.nonfinite         = &nonfinite_[row];
             sample_lanes_[row]       = lanes[row];
@@ -1918,7 +1925,14 @@ private:
     }
 
     // Whether the staged rows' draw is in the round's own graph.
-    [[nodiscard]] bool draws_in_graph() const noexcept { return staged_masks_ == 0 && !staged_constraint_; }
+    [[nodiscard]] bool draws_in_graph() const noexcept { return staged_masks_ == 0 && !staged_constraint_ && !staged_penalties_; }
+
+    // The staged verify call's columns under its row's penalties: `inputs` are the row's last token and its drafts, one a column, and a
+    // column counts the row's committed tokens and the drafts before it, as plain decoding would there. Between the forward and
+    // the sample; does nothing for a row without penalties.
+    void penalize_columns(std::uint32_t index, std::span<const TokenId> inputs);
+    // The tokens a verify call's row keeps, its first `kept` draws, into its counts (sample() counts a plain round's itself).
+    void count_kept(std::uint32_t index, std::int32_t kept);
 
     // The last call's logits rows: the Forward's, or LosslessForward's on the lossless route.
     [[nodiscard]] const float* call_logits() const noexcept {
@@ -2054,6 +2068,8 @@ private:
     std::int32_t vocab_ = 0;
     std::vector<Lane> lanes_;
     DeviceBuffer images_, counts_, configs_, positions_, sampled_, gathered_;
+    DeviceBuffer column_penalties_; // penalize_columns: ops::TokenPenalty and I32 inputs a verify column
+    bool staged_penalties_ = false;
     DeviceBuffer capture_stage_; // ProgramDevicePlan::capture_stage
     DeviceBuffer score_hidden_; // ScoreOptions::prompt_hidden_states: BF16 [layers][H]
     // --dynamic-ablation: the sidecar's gate, the lanes' cut bytes, the probe's pinned rows ([lanes][H] BF16), whether

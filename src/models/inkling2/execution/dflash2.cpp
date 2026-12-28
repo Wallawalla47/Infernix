@@ -318,8 +318,8 @@ std::vector<DSparkStatePart> DFlash2Drafter::snapshot_parts() const {
     std::vector<DSparkStatePart> out;
     for (const CyclicKVCacheLayerView& layer : layers_) {
         const std::int64_t words = static_cast<std::int64_t>(layer.head_dim) * layer.padded_capacity * layer.num_kv_heads;
-        out.push_back({static_cast<std::uint16_t*>(layer.k.data), words});
-        out.push_back({static_cast<std::uint16_t*>(layer.v.data), words});
+        out.push_back({static_cast<std::uint16_t*>(layer.k.data), words, layer.num_kv_heads, layer.head_dim});
+        out.push_back({static_cast<std::uint16_t*>(layer.v.data), words, layer.num_kv_heads, layer.head_dim});
     }
     return out;
 }

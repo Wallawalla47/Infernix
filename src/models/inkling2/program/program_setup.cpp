@@ -32,7 +32,10 @@ throw std::logic_error("Inkling 2: the gate's rows");
             forward_.set_gate_mask(static_cast<const std::uint8_t*>(gate_mask_.p));
         }
         // The state of every physical lane: the logical lanes', then tree verification's shadow lanes'.
+        // Zeroed: attention multiplies a masked key's V by zero, and a snapshot of a short text or a shadow lane's copy leaves the window
+        // rows behind its frontier as they are, which must be numbers.
         images_ = DeviceBuffer(static_cast<std::size_t>(layout.lane_words) * 2 * physical_lanes_);
+        images_.fill(0);
         if (o_.window_codec != ops::inkling2::KvCodec::Bf16) {
             if (o_.lossless) { throw std::invalid_argument("Inkling 2: the lossless route keeps BF16 windows"); }
             // The quantized windows' codes and side records, zeroed (zero scales decode zero codes to zero).
@@ -159,13 +162,13 @@ throw std::invalid_argument("Inkling 2: n-gram copies draft 1-15 tokens with a m
                             "off the lossless route");
             }
             // A proposer a lane, its ring holding a whole context up to the Qwen request index's 2^20 tokens (36 MiB with
-            // its buckets; each request's history indexed into it: index_copies), allocated once: a binding empties its
+            // its buckets, of which it takes what its histories reach; each request's history indexed into it: index_copies), allocated once: a binding empties its
             // lane's (in O(1)) at the lane's first indexing.
             const std::size_t tokens =
 std::min<std::size_t>(std::size_t{1} << 20U,
                       std::bit_ceil(std::max<std::size_t>(64, std::size_t{o_.max_context} + 64)));
             for (std::size_t i = 0; i < lanes_.size(); ++i) {
-proposers_.push_back(std::make_unique<runtime::speculative::NgramProposer>(tokens, tokens / 2));
+proposers_.push_back(std::make_unique<runtime::speculative::NgramProposer>(tokens, tokens / 2, /*lazy_storage=*/true));
             }
         }
         if (shadows_ != 0) { build_tree_rings(); }
@@ -199,24 +202,37 @@ throw std::invalid_argument("Inkling 2: --vision needs the tower's parameters");
             config.host_ceiling_bytes                = o_.prefix_host_ceiling_bytes;
             runtime::paged_prefix::LaneImages images;
             const std::size_t lane_bytes = static_cast<std::size_t>(forward_.layout().lane_words) * 2;
-            images.parts.push_back({static_cast<std::byte*>(images_.p), lane_bytes, lane_bytes});
+            auto* const lane_images      = static_cast<std::byte*>(images_.p);
+            // Rings of a row a position, one a head: a part each, of which a snapshot of a shorter text moves the rows it has.
+            const auto add_rings = [&](std::byte* base, std::size_t stride, std::size_t bytes, std::size_t heads, std::size_t position) {
+                for (std::size_t h = 0; h < heads; ++h) { images.parts.push_back({base + h * (bytes / heads), stride, bytes / heads, position}); }
+            };
+            constexpr std::size_t kWindowPositions = std::size_t{ops::inkling2::kWindowRingPages} * ops::inkling2::kKeyUnit;
+            std::size_t at = 0; // of the lane's image: the conv rings whole, a BF16 window by its heads
+            for (const VisitState& v : forward_.layout().visits) {
+                if (v.window_k < 0) { continue; }
+                const std::size_t first = static_cast<std::size_t>(v.window_k) * 2;
+                const std::size_t bytes = 2 * (static_cast<std::size_t>(v.window_v) * 2 - first); // V follows K (build_tree_rings)
+                images.parts.push_back({lane_images + at, lane_bytes, first - at});
+                add_rings(lane_images + first, lane_bytes, bytes, 2 * ops::inkling2::kKvHeads, ops::inkling2::kHeadDim * 2);
+                at = first + bytes;
+            }
+            if (at < lane_bytes) { images.parts.push_back({lane_images + at, lane_bytes, lane_bytes - at}); }
             for (const DeviceBuffer* window : {&window_codes_, &window_side_}) { // quantized windows (design §7.6)
-if (window->bytes == 0) { continue; }
-const std::size_t bytes = window->bytes / physical_lanes_;
-images.parts.push_back({static_cast<std::byte*>(window->p), bytes, bytes});
+                if (window->bytes == 0) { continue; }
+                const std::size_t bytes = window->bytes / physical_lanes_;
+                const std::size_t heads = std::size_t{2} * forward_.layout().sliding_visits * ops::inkling2::kKvHeads;
+                add_rings(static_cast<std::byte*>(window->p), bytes, bytes, heads, bytes / heads / kWindowPositions);
             }
-            if (drafter_) {
-for (const DSparkStatePart& part : drafter_->snapshot_parts()) {
-    const std::size_t bytes = static_cast<std::size_t>(part.lane_words) * 2;
-    images.parts.push_back({reinterpret_cast<std::byte*>(part.base), bytes, bytes});
-}
-            }
-            if (dflash2_) { // its rings: every layer's K and V of the lane's last window
-for (const DSparkStatePart& part : dflash2_->snapshot_parts()) {
-    const std::size_t bytes = static_cast<std::size_t>(part.lane_words) * 2;
-    images.parts.push_back({reinterpret_cast<std::byte*>(part.base), bytes, bytes});
-}
-            }
+            const auto add_drafter = [&](const auto& parts) { // the rings of its lane's last window
+                for (const DSparkStatePart& part : parts) {
+                    const std::size_t bytes = static_cast<std::size_t>(part.lane_words) * 2;
+                    add_rings(reinterpret_cast<std::byte*>(part.base), bytes, bytes, static_cast<std::size_t>(part.heads),
+                              static_cast<std::size_t>(part.row_words) * 2);
+                }
+            };
+            if (drafter_) { add_drafter(drafter_->snapshot_parts()); }
+            if (dflash2_) { add_drafter(dflash2_->snapshot_parts()); }
             tool_holds_.enable(o_.tool_call_holds);
             if (plan_.capture_stage != 0) {
                 if (images.image_bytes() != plan_.capture_stage) { throw std::logic_error("Inkling 2: a snapshot's size and its plan disagree"); }

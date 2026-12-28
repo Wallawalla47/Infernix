@@ -919,6 +919,11 @@ int check_engine(const std::filesystem::path& artifact, const std::filesystem::p
                 infernix::Engine engine = infernix::test::start_engine(options);
                 const std::string label = std::string("dflash2 (") + (shortlist ? "--lm-head-draft, " : "") + "C = " +
                                           std::to_string(concurrency) + (graphs ? ", graphs" : ", eager") + ")";
+                if (concurrency == 1) { // by itself a penalised reply drafts (IC-23)
+                    const infernix::GenerationResult drafted = engine.generate(engine.prepare(chat(texts()[2])), penalised);
+                    require_same(label + ", a penalised reply by itself", penalised_alone, drafted.generated_token_ids);
+                    require(drafted.speculative.accepted_tokens > 0, label + ": a penalised reply by itself kept no draft");
+                }
                 for (const Sampling s : {kGreedy, kTop20, kWhole}) {
                     std::vector<infernix::GenerationHandle> handles;
                     const std::size_t n = std::min<std::size_t>(texts().size(), std::max<std::uint32_t>(concurrency, 2));
@@ -939,7 +944,8 @@ int check_engine(const std::filesystem::path& artifact, const std::filesystem::p
                     report(label + names[s] + "(every request)", total);
                 }
                 if (concurrency == 2 && graphs && !shortlist) {
-                    // A penalised row rides (CR-C15): its tokens alone and no drafts, while the rounds of two draft.
+                    // A penalised row rides (CR-C15): its tokens alone and no drafts, while the rounds of two draft. Once the other reply
+                    // has ended it runs alone, and drafts there (IC-23).
                     const std::uint64_t before = m::testing::rows_drafted_together();
                     auto rider = engine.submit(engine.prepare(chat(texts()[2])), penalised);
                     auto other = engine.submit(engine.prepare(chat(texts()[0])), greedy(160));
@@ -954,8 +960,17 @@ int check_engine(const std::filesystem::path& artifact, const std::filesystem::p
                                 "the penalised row drafted %llu\n",
                                 label.c_str(), static_cast<unsigned long long>(together),
                                 static_cast<unsigned long long>(rider_result.speculative.drafted_tokens));
-                    require(rider_result.speculative.drafted_tokens == 0, label + ": the penalised row drafted");
                     require(together > 0, label + ": a penalised row made every round of the two plain");
+                    // One that ends before the reply beside it is never alone.
+                    auto brief = penalised;
+                    brief.execution.requested_output_tokens = 32;
+                    auto longer = engine.submit(engine.prepare(chat(texts()[0])), greedy(160));
+                    auto shorter = engine.submit(engine.prepare(chat(texts()[2])), brief);
+                    const auto brief_result = shorter.wait();
+                    require_same(label + ", the reply beside a brief penalised one", plain[kGreedy][0], longer.wait().generated_token_ids);
+                    require_same(label + ", a brief penalised reply", std::vector<infernix::TokenId>(penalised_alone.begin(), penalised_alone.begin() + 32),
+                                 brief_result.generated_token_ids);
+                    require(brief_result.speculative.drafted_tokens == 0, label + ": the penalised row drafted in a round of several rows");
                 }
                 if (concurrency == 1 && graphs) {
                     // The same prompt again: resumed from the prefix cache (the drafter's rings restored with the state).

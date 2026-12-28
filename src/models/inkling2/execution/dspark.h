@@ -55,6 +55,8 @@ struct DSparkPagedContext {
 struct DSparkStatePart {
     std::uint16_t* base      = nullptr;
     std::int64_t lane_words  = 0;
+    std::int32_t heads       = 1; // each a ring of rows, position p in row p until it wraps
+    std::int32_t row_words   = 0; // a position's words of one head
 };
 
 class Drafter {
@@ -74,8 +76,10 @@ public:
     // The lane state a prefix-cache snapshot copies with the target's image: the sliding layers' K and V rings (the
     // Markov ring needs none: a resumed request prefills at least one column, whose row the first draft reads).
     [[nodiscard]] std::array<DSparkStatePart, 4> snapshot_parts() const noexcept {
-        return {DSparkStatePart{cache_k_[0], lane_words_[0]}, DSparkStatePart{cache_v_[0], lane_words_[0]},
-                DSparkStatePart{cache_k_[2], lane_words_[2]}, DSparkStatePart{cache_v_[2], lane_words_[2]}};
+        const auto ring = [&](std::uint16_t* cache, int layer) {
+            return DSparkStatePart{cache, lane_words_[layer], ops::inkling2::kDSparkKvHeads, ops::inkling2::kDSparkHeadDim};
+        };
+        return {ring(cache_k_[0], 0), ring(cache_v_[0], 0), ring(cache_k_[2], 2), ring(cache_v_[2], 2)};
     }
     // Those parts' bytes of one lane.
     static constexpr std::size_t kSnapshotBytes = std::size_t{4} * 2 * ops::inkling2::kDSparkKvHeads * ops::inkling2::kDSparkRing *

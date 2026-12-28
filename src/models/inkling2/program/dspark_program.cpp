@@ -71,7 +71,7 @@ PendingBatch ProgramImpl::decode_dspark(SequenceHandle sequence, std::uint32_t r
         // --draft-tree-nodes: a tree over the k drafts where the policy takes one (a grammar's row verifies its chain).
         // Its main chain is the draft's k drafts (build_tree's coupled draws under the row's staged draw), checked: a
         // tree that does not hold them verifies the chain instead.
-        if (neural_trees() && !(masks != nullptr && masks->constrained(0))) {
+        if (neural_trees() && !lane.penalties && !(masks != nullptr && masks->constrained(0))) {
             if (const NeuralTreeShape shape = neural_tree_choice(lane, k); shape.paths != 0) {
                 dflash2_->build_tree(k, shape.nodes, shape.paths, device_.stream);
                 {
@@ -131,12 +131,17 @@ PendingBatch ProgramImpl::decode_dspark(SequenceHandle sequence, std::uint32_t r
             }
             fill_masks(*masks, 0, 0, std::span<const TokenId>(drafts.data(), static_cast<std::size_t>(k)));
             dead = mask_dead_[0];
+            penalize_columns(index, call.tokens);
             launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
         } else if (o_.use_cuda_graph) {
             verify_graph(index, columns, draws_in_graph()).launch(device_.stream);
-            if (!draws_in_graph()) { launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode); }
+            if (!draws_in_graph()) {
+                penalize_columns(index, call.tokens);
+                launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
+            }
         } else {
             run_decode_call(columns, DraftContext::Commit);
+            penalize_columns(index, call.tokens);
             launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
         }
         CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream));
@@ -216,6 +221,7 @@ PendingBatch ProgramImpl::decode_dspark(SequenceHandle sequence, std::uint32_t r
         for (std::int32_t i = 0; i < a; ++i) { ++lane.accepted_at[static_cast<std::size_t>(i)]; }
         row_counts_[0] = a + 1;
         std::copy_n(sampled_tokens_.begin(), a + 1, round_tokens_.begin());
+        count_kept(index, a + 1);
         pending_draft_      = {true};
         pending_firsts_[0]  = static_cast<std::uint32_t>(F);
         pending_columns_[0] = 0;

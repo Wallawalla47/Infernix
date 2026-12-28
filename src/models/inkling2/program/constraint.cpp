@@ -1,3 +1,4 @@
+#include "infernix/ops/token_penalties.h"
 #include "models/inkling2/program/program_impl.h"
 #include "models/score_logits.h"
 
@@ -190,6 +191,31 @@ void ProgramImpl::launch_sample(std::size_t rows, std::span<const std::int32_t> 
         const PinnedResult result{host_sampled_, sampled_.p, 4 * rows};
         store_pinned_group({&result, 1}, device_.stream);
     }
+
+void ProgramImpl::penalize_columns(std::uint32_t index, std::span<const TokenId> inputs) {
+    if (!staged_penalties_) { return; }
+    const ResolvedSamplingParameters& s = lanes_[index].options.sampling;
+    std::array<ops::TokenPenalty, kMaxSampleRows> columns{};
+    const std::size_t n = inputs.size();
+    if (n > columns.size()) { throw std::logic_error("Inkling 2: a penalised verify call of too many columns"); }
+    for (std::size_t c = 0; c < n; ++c) {
+        columns[c] = {.token_counts = lane_counts(index), .presence = s.presence_penalty, .frequency = s.frequency_penalty, .drafts = static_cast<std::int32_t>(c)};
+    }
+    if (column_penalties_.bytes == 0) { column_penalties_ = DeviceBuffer((sizeof(ops::TokenPenalty) + sizeof(TokenId)) * kMaxSampleRows); }
+    auto* const ids = static_cast<std::byte*>(column_penalties_.p) + sizeof(ops::TokenPenalty) * kMaxSampleRows;
+    const PinnedUpload uploads[] = {{column_penalties_.p, columns.data(), sizeof(ops::TokenPenalty) * n}, {ids, inputs.data(), sizeof(TokenId) * n}};
+    upload_pinned_group(uploads, device_.stream);
+    Tensor logits(const_cast<float*>(call_logits()), DType::FP32, {vocab_, static_cast<std::int32_t>(n)});
+    ops::apply_token_penalties(logits, vocab_, static_cast<const ops::TokenPenalty*>(column_penalties_.p), reinterpret_cast<const std::int32_t*>(ids),
+                               device_.stream);
+}
+
+void ProgramImpl::count_kept(std::uint32_t index, std::int32_t kept) {
+    if (!staged_penalties_) { return; }
+    const Tensor ids(sampled_.p, DType::I32, {kept});
+    Tensor counts(lane_counts(index), DType::I32, {vocab_});
+    ops::increment_token_counts(ids, counts, device_.stream);
+}
 
 void ProgramImpl::check_moe_error() {
     if (inkling2::testing::take_forced_stall()) {
