@@ -65,7 +65,7 @@ public:
     void clear() {
         floor_         = end_;
         segment_start_ = end_;
-        cursor_        = 0;
+        forget_place();
         indexed_       = 0;
         pieces_.clear();
         sources_.clear();
@@ -97,7 +97,7 @@ public:
         while (pieces_.back().from >= kept) { pieces_.pop_back(); }
         pieces_.back().count = kept - pieces_.back().from;
         indexed_             = kept;
-        cursor_              = 0;
+        forget_place();
         boundary(); // what follows here did not follow the last history's text
         return kept;
     }
@@ -281,11 +281,21 @@ public:
                 found.push_back({std::move(draft), matched});
             }
         }
+        if (Match carried = carry(history, longest, maximum); !carried.tokens.empty()) {
+            // The other sources stay beside it, but for the one it reads itself.
+            std::erase_if(found, [&](const Match& match) { return match.tokens == carried.tokens; });
+            std::stable_sort(found.begin(), found.end(), [](const Match& a, const Match& b) {
+                return a.matched != b.matched ? a.matched > b.matched : a.tokens.size() > b.tokens.size();
+            });
+            found.insert(found.begin(), std::move(carried));
+            if (found.size() > limit) { found.resize(limit); }
+            return found;
+        }
         if (found.empty()) {
             if (Match again = resume(history, maximum); !again.tokens.empty()) { found.push_back(std::move(again)); }
             return found;
         }
-        cursor_ = source;
+        settle(source, longest);
         // propose() keeps the first of equals unless a later one is strictly better: a stable sort
         // by (matched, then draft length) descending puts its choice first.
         std::stable_sort(found.begin(), found.end(), [](const Match& a, const Match& b) {
@@ -343,14 +353,18 @@ public:
                 }
             }
         }
+        if (Match carried = carry(history, best.matched, maximum); !carried.tokens.empty()) { return carried; }
         if (best.tokens.empty()) { return resume(history, maximum); }
-        cursor_ = source;
+        settle(source, best.matched);
         return best;
     }
 
     // A resumed copy's match (counted up to kResumeCounted) and how far from the last source's place it is looked for, ahead and back.
     static constexpr std::uint32_t kResumeMatch = 4, kResumeCounted = 64;
     static constexpr std::uint64_t kResumeAhead = 64, kResumeBack = 32;
+    // A change is carried once it was seen so often, up to so many tokens on either side, and so many are remembered.
+    static constexpr std::uint32_t kChangeSeen = 2;
+    static constexpr std::size_t kChangeTokens = 12, kChanges = 16;
 
 private:
     // `gen` (the entry's former padding) is the generation of the proposer that wrote it: see the constructor.
@@ -490,6 +504,26 @@ private:
     // Where the last proposed source goes on: the token behind the last one the history took from it (0: none). A lookup sets it,
     // store() moves it.
     mutable std::uint64_t cursor_ = 0;
+    // What a copy does to its source, learnt where the history left the source and came back to it: `from` became `to` (empty: it was
+    // left out). Once seen kChangeSeen times it is written into the drafts at the next places too, until the history has kept the
+    // source's own words as often as not.
+    struct Change {
+        std::vector<Token> from, to;
+        std::uint32_t seen = 0, refused = 0;
+        [[nodiscard]] bool carried() const noexcept { return seen >= kChangeSeen && refused < seen; }
+    };
+    mutable std::vector<Change> changes_; // the latest last
+    // The history follows the source at cursor_, its last `followed_` tokens (changes included); 0: it has left it. Inside a carried
+    // change it stands behind token `inside_` of that change's `to`.
+    mutable std::uint64_t followed_ = 0;
+    mutable std::size_t inside_     = 0; // 0: not inside one
+    mutable std::size_t change_     = 0; // which, while inside_ is not 0
+    // Where the history last left its source: the source's token it did not take, and its own instead of it.
+    struct Left {
+        std::uint64_t source = 0, own = 0;
+    };
+    mutable Left left_;
+    mutable std::uint32_t taken_ = 0; // the tokens the history took from the source at cursor_ since a lookup set it
     // The history's tokens (append()) as they lie in the ring: `count` from token `from` on at `at`. Sources lie between them.
     struct Piece {
         std::size_t from = 0;
@@ -549,17 +583,171 @@ private:
             if (!ahead && step - kResumeAhead >= from) { break; }
             const std::uint64_t end = ahead ? from + step : from - (step - kResumeAhead);
             if (Match match = continued(end); !match.tokens.empty()) {
-                cursor_ = end;
+                settle(end, match.matched);
                 return match;
             }
         }
         return {};
     }
 
+    void forget_place() {
+        cursor_ = followed_ = 0;
+        inside_ = 0;
+        left_   = {};
+        taken_  = 0;
+        changes_.clear();
+    }
+
+    // The history goes on at `source` in the ring, whose last `matched` tokens it shares. Coming back a little behind where it left the
+    // same source shows what it changed there.
+    void settle(std::uint64_t source, std::uint32_t matched) const {
+        if (left_.source != 0 && source >= left_.source && source - left_.source <= kResumeAhead && end_ > left_.own &&
+            left_.source >= live_begin()) {
+            const std::uint64_t run = std::min<std::uint64_t>({matched, source - left_.source, end_ - left_.own});
+            learn(left_.source, source - run, left_.own, end_ - run);
+            left_ = {};
+        } else if (end_ - left_.own > kResumeAhead) {
+            left_ = {};
+        } // else kept (follow)
+        taken_    = 0;
+        cursor_   = source;
+        followed_ = matched;
+        inside_   = 0;
+    }
+
+    void learn(std::uint64_t from, std::uint64_t from_end, std::uint64_t to, std::uint64_t to_end) const {
+        // An insertion has no word of the source to know its next place by.
+        if (from == from_end || from_end - from > kChangeTokens || to_end - to > kChangeTokens) { return; }
+        Change change;
+        for (; from < from_end; ++from) { change.from.push_back(at(from)); }
+        for (; to < to_end; ++to) { change.to.push_back(at(to)); }
+        const auto boundary = [](Token t) { return t < 0; };
+        if (std::ranges::any_of(change.from, boundary) || std::ranges::any_of(change.to, boundary)) { return; }
+        const auto known = std::ranges::find_if(changes_, [&](const Change& c) { return c.from == change.from && c.to == change.to; });
+        if (known != changes_.end()) {
+            change.seen    = known->seen;
+            change.refused = known->refused;
+            changes_.erase(known);
+        } else if (changes_.size() == kChanges) {
+            changes_.erase(changes_.begin());
+        }
+        ++change.seen;
+        changes_.push_back(std::move(change));
+    }
+
+    // The latest carried change whose words stand at `p`; changes_.size(): none.
+    [[nodiscard]] std::size_t change_at(std::uint64_t p) const {
+        for (std::size_t i = changes_.size(); i-- > 0;) {
+            const Change& change = changes_[i];
+            if (!change.carried() || p + change.from.size() >= end_) { continue; }
+            std::size_t n = 0;
+            while (n < change.from.size() && at(p + n) == change.from[n]) { ++n; }
+            if (n == change.from.size()) { return i; }
+        }
+        return changes_.size();
+    }
+
+    // Whether `history` ends where the ring does: the source it follows is known for that place only.
+    [[nodiscard]] bool at_end(std::span<const Token> history) const {
+        const std::uint64_t known = std::min<std::uint64_t>({kChangeTokens, history.size(), end_ - live_begin()});
+        for (std::uint64_t j = 1; j <= known; ++j) {
+            const Token own = history[history.size() - j], held = at(end_ - j);
+            if (held < 0 ? own >= 0 && !std::binary_search(boundaries_.begin(), boundaries_.end(), own) : own != held) { return false; }
+        }
+        return known != 0;
+    }
+
+    // The draft of a history that still follows its source, with the carried changes written in. Empty without any, and where another
+    // source shares more tokens (`matched`): nothing differs from the plain lookup then.
+    [[nodiscard]] Match carry(std::span<const Token> history, std::uint32_t matched, std::uint32_t maximum) const {
+        if (changes_.empty() || cursor_ == 0 || cursor_ < live_begin() || followed_ < kResumeMatch || followed_ < matched ||
+            std::ranges::none_of(changes_, [](const Change& c) { return c.carried(); }) || !at_end(history)) {
+            return {};
+        }
+        Match out;
+        std::uint64_t p = cursor_;
+        const auto write = [&](const Change& change, std::size_t from) {
+            for (std::size_t i = from; i < change.to.size() && out.tokens.size() < maximum; ++i) { out.tokens.push_back(change.to[i]); }
+            p += change.from.size();
+        };
+        if (inside_ != 0) { write(changes_[change_], inside_); }
+        while (p < end_ && out.tokens.size() < maximum) {
+            if (const std::size_t i = change_at(p); i != changes_.size()) {
+                write(changes_[i], 0);
+                continue;
+            }
+            const Token token = at(p++);
+            if (token < 0) { break; }
+            out.tokens.push_back(token);
+        }
+        out.matched = static_cast<std::uint32_t>(std::min<std::uint64_t>(followed_, kResumeCounted));
+        return out;
+    }
+
+    // The history's next token against the source it follows.
+    void follow(Token token) {
+        if (cursor_ == 0 || token < 0 || cursor_ >= end_ || cursor_ < live_begin()) {
+            followed_ = 0;
+            inside_   = 0;
+            return;
+        }
+        if (inside_ != 0) {
+            const Change& change = changes_[change_];
+            if (change.to[inside_] == token) {
+                ++taken_;
+                ++followed_;
+                if (++inside_ == change.to.size()) {
+                    cursor_ += change.from.size();
+                    inside_ = 0;
+                    ++changes_[change_].seen;
+                }
+                return;
+            }
+            // It began like the change and is another: the history left its source where the change began.
+            left_ = {cursor_, end_ - inside_};
+            ++changes_[change_].refused;
+            inside_ = 0;
+            followed_ = 0;
+            return;
+        }
+        const bool own = at(cursor_) == token;
+        if (followed_ != 0 && !changes_.empty()) {
+            if (const std::size_t i = change_at(cursor_); i != changes_.size()) {
+                Change& change            = changes_[i];
+                const std::uint64_t after = cursor_ + change.from.size();
+                if (own) {
+                    ++change.refused;
+                } else if (change.to.empty() ? at(after) == token : change.to.front() == token) {
+                    ++taken_;
+                    ++followed_;
+                    if (change.to.size() > 1) {
+                        change_ = i, inside_ = 1;
+                    } else {
+                        cursor_ = after + (change.to.empty() ? 1U : 0U);
+                        ++change.seen;
+                    }
+                    return;
+                } else {
+                    ++change.refused;
+                }
+            }
+        }
+        if (own) {
+            ++taken_;
+            ++cursor_;
+            if (followed_ != 0) { ++followed_; }
+            return;
+        }
+        // The changed words lead a lookup to the last place that has them, often in this history itself: a detour of a few tokens, not the
+        // place the copy left. Only a source it followed for longer than a change takes that one's place.
+        if (followed_ != 0 && (taken_ > kChangeTokens || left_.source == 0 || end_ - left_.own > kResumeAhead)) { left_ = {cursor_, end_}; }
+        followed_ = 0;
+    }
+
     // Writes the next ring token; false when it is a boundary, which starts a new segment.
     bool store(Token token) {
         if (std::binary_search(boundaries_.begin(), boundaries_.end(), token)) { token = -1; }
-        if (cursor_ != 0 && token >= 0 && cursor_ < end_ && cursor_ >= live_begin() && at(cursor_) == token) { ++cursor_; }
+        follow(token);
         tokens_[end_ & token_mask_] = token;
         ++end_;
         if (token < 0) {

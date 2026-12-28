@@ -595,6 +595,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         auto& l = lane(rows[0]);
         const auto ms = batch.timing_.elapsed_ns() * 1e-6;
         const int tokens = batch.licensed_[0];
+        if (!batch.copied_) { copy_policy_.observe_offer(l.copies, copy.matched, copy.tokens, std::span(batch.tokens_).first(static_cast<std::size_t>(tokens))); }
         if (batch.paths_) {
             using Tree = runtime::speculative::CopyPolicy::Tree;
             copy_policy_.observe_tree(l.copies, tree.neural ? Tree::Drafter : Tree::Copy, copy.matched,

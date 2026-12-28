@@ -403,8 +403,10 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
         ngram_bucket_[b] = -1;
         const bool rested = lane.copy_cooldown.begin_round();
         if (speculate && limit > 0 && lane.proposer && rested) {
+            lane.copy_offer.settle(lane.history, lane.ngram_accept, kAcceptanceWeight);
             auto match = lane.proposer->propose(lane.history, limit, options_.ngram_min_match);
             const int bucket   = ngram_bucket(match.matched);
+            if (bucket >= 0) { lane.copy_offer.put(lane.history.size(), static_cast<std::size_t>(bucket), match.tokens); }
             copy_available_[b] = !match.tokens.empty();
             // A longer copy proposal replaces a pair round's drafts. A one-row round takes the copy's first
             // drafts that maximize its expected tokens per measured round time (its bucket's learned

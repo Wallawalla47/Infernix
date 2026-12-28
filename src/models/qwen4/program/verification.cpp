@@ -336,6 +336,7 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
             stats.ngram_drafted_tokens += n;
             stats.ngram_accepted_tokens += static_cast<std::uint64_t>(A);
             lane.copy_cooldown.observe(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(A));
+            lane.copy_offer.drop();
             // The bucket's acceptance per position.
             if (ngram_bucket_[b] >= 0) {
                 double& a = lane.ngram_accept[static_cast<std::size_t>(ngram_bucket_[b])];

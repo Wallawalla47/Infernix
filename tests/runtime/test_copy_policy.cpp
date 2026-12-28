@@ -15,6 +15,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using infernix::runtime::speculative::CopyPolicy;
 
@@ -184,6 +185,64 @@ void test_rejected() {
     require(copies > 0 && copies < 20, "rejected copies: " + std::to_string(copies));
 }
 
+// A request whose first copies all failed copies again once the ordinary rounds write what the copies offered (an edit that repeats a
+// change on every line, once the change is known); offers that stay wrong bring none back.
+void test_offers() {
+    for (const bool right : {true, false}) {
+        CopyPolicy policy;
+        CopyPolicy::Request request;
+        policy.observe_ordinary(request, true, 1, 2, 100, 20.0);
+        const std::vector<std::int32_t> offered{1, 2, 3, 4, 5, 6, 7}, gave = right ? std::vector<std::int32_t>{1, 2} : std::vector<std::int32_t>{1, 9};
+        for (int i = 0; i < 60; ++i) {
+            if (const int k = policy.choose(request, 20, 7, 100); k != 0) { policy.observe_copy(request, 20, k, 0, 100, 30.0); }
+            else { policy.observe_ordinary(request, true, 1, 2, 100, 20.0); }
+        }
+        require(policy.choose(request, 20, 7, 100) == 0 && policy.choose(request, 20, 7, 100) == 0, "failed copies go on");
+        int copies = 0;
+        for (int i = 0; i < 200; ++i) {
+            copies += policy.choose(request, 20, 7, 100) != 0;
+            policy.observe_ordinary(request, true, 1, 2, 100, 20.0);
+            policy.observe_offer(request, 20, offered, gave);
+        }
+        require(right ? copies > 100 : copies == 0, "offers that were " + std::string(right ? "right" : "wrong") + ": " + std::to_string(copies) + " copies");
+    }
+}
+
+// The same kept with the request until its next search (Inkling 2, Qwen4), against the tokens it has committed by then.
+void test_offer_kept() {
+    using infernix::runtime::speculative::CopyOffer;
+    const std::array<double, 4> prior{0.75, 0.88, 0.93, 0.96};
+    constexpr double kWeight = 0.1 * infernix::runtime::speculative::kOfferShare; // an offer's, where a verified copy's is 0.1
+    const std::vector<std::int32_t> history{5, 6, 7, 1, 2, 3, 9}, copy{1, 2, 3, 4};
+    const auto after = [&](std::size_t at, std::size_t bucket, std::size_t length, bool verified) {
+        CopyOffer offer;
+        std::array<double, 4> accept = prior;
+        offer.put(at, bucket, copy);
+        if (verified) { offer.drop(); }
+        offer.settle(std::span(history).first(length), accept, 0.1);
+        const std::array<double, 4> once = accept;
+        offer.settle(history, accept, 0.1); // settled: it counts once
+        require(accept == once, "an offer counted twice");
+        return accept;
+    };
+    double three = prior[1];
+    for (int j = 0; j < 3; ++j) { three += kWeight * (1.0 - three); }
+    require(after(3, 1, 6, false)[1] == three, "three kept drafts");
+    require(after(3, 1, 7, false)[1] == three + kWeight * (0.0 - three), "three kept drafts and a wrong one");
+    require(after(0, 1, 7, false)[1] == prior[1] + kWeight * (0.0 - prior[1]), "a copy wrong from its first draft counts that draft alone");
+    for (const std::size_t at : {std::size_t{7}, std::size_t{40}}) { require(after(at, 1, 7, false) == prior, "nothing written since"); }
+    require(after(3, 1, 7, true) == prior, "a verified copy counted again");
+    require(after(3, 4, 7, false) == prior, "no such bucket");
+    CopyOffer offer;
+    std::array<double, 4> accept = prior;
+    const std::vector<std::int32_t> wide(CopyOffer::kMost + 9, 3);
+    offer.put(0, 0, wide);
+    offer.settle(wide, accept, 0.1);
+    double most = prior[0];
+    for (std::size_t j = 0; j < CopyOffer::kMost; ++j) { most += kWeight * (1.0 - most); }
+    require(accept[0] == most, "a copy longer than what is remembered");
+}
+
 // Copies always accepted at 1 ms a draft over a 20 ms round: long copies, with both kinds of probe.
 void test_accepted() {
     CopyPolicy policy;
@@ -257,6 +316,8 @@ int main() {
         test_batch_gate();
         test_first_round();
         test_rejected();
+        test_offers();
+        test_offer_kept();
         test_accepted();
         test_expensive();
         test_trees();

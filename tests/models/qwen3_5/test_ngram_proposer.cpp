@@ -139,6 +139,70 @@ int main() {
         }
 
         {
+            // A copy that changes the same words on every line (a renamed key): seen twice, the change is part of the next drafts
+            // (candidates IC-259). Lines of twelve words, two of them the same in every line.
+            constexpr int kLines = 30;
+            const auto line = [](int i, const std::vector<int>& name) {
+                std::vector<int> out;
+                for (int k = 0; k < 6; ++k) { out.push_back(5000 + i * 20 + k); }
+                out.insert(out.end(), name.begin(), name.end());
+                for (int k = 6; k < 10; ++k) { out.push_back(5000 + i * 20 + k); }
+                return out;
+            };
+            const std::vector<int> old_name{41, 42};
+            std::vector<int> source;
+            for (int i = 0; i < kLines; ++i) {
+                const auto next = line(i, old_name);
+                source.insert(source.end(), next.begin(), next.end());
+            }
+            // The rounds a copy of the first `renamed` lines with another name, and the others as they are, takes with 15 drafts a round.
+            const auto rounds = [&](const std::vector<int>& name, int renamed, bool tree) {
+                std::vector<int> target;
+                for (int i = 0; i < kLines; ++i) {
+                    const auto next = line(i, i < renamed ? name : old_name);
+                    target.insert(target.end(), next.begin(), next.end());
+                }
+                NgramProposer index(4096, 4096);
+                index.ingest(source);
+                std::vector<int> history(target.begin(), target.begin() + 5);
+                index.append(std::span<const int>(history));
+                int count = 0;
+                while (history.size() < target.size()) {
+                    std::vector<int> drafts;
+                    if (tree) {
+                        const auto found = index.propose_candidates(history, 15, 4, 4);
+                        if (!found.empty()) { drafts = found.front().tokens; }
+                    } else {
+                        drafts = index.propose(history, 15, 4).tokens;
+                    }
+                    require(drafts.size() <= 15, "a carried change makes a draft longer than asked");
+                    std::size_t taken = 0;
+                    while (taken < drafts.size() && history.size() < target.size() && drafts[taken] == target[history.size()]) {
+                        history.push_back(drafts[taken]);
+                        index.append(drafts[taken++]);
+                    }
+                    if (history.size() < target.size()) { // the target's own token
+                        const int own = target[history.size()];
+                        history.push_back(own);
+                        index.append(own);
+                    }
+                    ++count;
+                }
+                return count;
+            };
+            for (const bool tree : {false, true}) {
+                for (const std::vector<int>& name : {std::vector<int>{51, 52}, std::vector<int>{51}, std::vector<int>{51, 52, 53, 54}, std::vector<int>{}}) {
+                    // The fewest rounds that write the text (sixteen tokens each), and what two changes cost to learn: their own tokens and
+                    // the few behind them that say where the copy goes on.
+                    const int unchanged = kLines * 10, two = static_cast<int>(old_name.size()), changed = static_cast<int>(name.size()), learnt = 2 * (changed + 6);
+                    const auto fewest = [](int tokens) { return (tokens + 15) / 16; };
+                    require(rounds(name, kLines, tree) <= fewest(unchanged + kLines * changed) + learnt, "a change seen twice is not carried to the next lines");
+                    require(rounds(name, 6, tree) <= fewest(unchanged + 6 * changed + (kLines - 6) * two) + learnt, "a change that ended is still written into the drafts");
+                }
+            }
+        }
+
+        {
             // A conversation's next turn over the last one's index: only what is new is written, and every copy the whole history's
             // own index finds is found. Turn 2 is turn 1's prompt, a part of its answer, and new text that repeats some of all.
             std::mt19937 random(77);

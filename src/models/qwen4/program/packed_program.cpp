@@ -115,9 +115,13 @@ std::optional<PendingBatch> ProgramImpl::packed_round(std::span<const SequenceHa
         if (!speculate || limit < 1) { continue; }
         if (drafter_live(lane)) { drafts[b] = std::min(limit, proposal_drafts(rows)); }
         if (lane.proposer && rested) {
+            lane.copy_offer.settle(lane.history, lane.ngram_accept, kAcceptanceWeight);
             auto match         = lane.proposer->propose(lane.history, static_cast<std::uint32_t>(limit), options_.ngram_min_match);
             copy_available_[b] = !match.tokens.empty();
             matched[b]         = match.matched;
+            if (const int bucket = ngram_bucket(match.matched); bucket >= 0) {
+                lane.copy_offer.put(lane.history.size(), static_cast<std::size_t>(bucket), match.tokens);
+            }
             copies[b]          = std::move(match.tokens);
         }
         neural = neural || drafts[b] > 0;

@@ -27,9 +27,10 @@ bool ProgramImpl::propose_row_copies(std::span<const SequenceHandle> sequences, 
         RowCopy& copy             = row_copies_[r];
         copy                      = {};
         const std::uint32_t index = lane_of(sequences[r]);
-        const Lane& lane          = lanes_[index];
+        Lane& lane                = lanes_[index];
         if (lane.penalties) { continue; } // a rider (rows_eligible)
         index_copies(index, lane.tokens.size());
+        lane.copy_offer.settle(lane.tokens, lane.ngram_accept, kAcceptanceWeight);
         const std::uint32_t limit =
             std::min({copy_window(), static_cast<std::uint32_t>(ops::inkling2::kMarkovSteps),
                       budgets[r].generated_tokens_remaining - 1U, o_.max_context - 1U - lane.processed});
@@ -40,6 +41,7 @@ bool ProgramImpl::propose_row_copies(std::span<const SequenceHandle> sequences, 
         copy.count  = static_cast<std::int32_t>(match.tokens.size());
         copy.bucket = ngram_bucket(match.matched);
         std::copy(match.tokens.begin(), match.tokens.end(), copy.tokens.begin());
+        lane.copy_offer.put(lane.tokens.size(), static_cast<std::size_t>(copy.bucket), match.tokens);
         any = true;
     }
     return any;
@@ -437,6 +439,7 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
                     accept = (1.0 - kAcceptanceWeight) * accept + kAcceptanceWeight * (j < a ? 1.0 : 0.0);
                 }
                 if (own[b] != 0) {
+                    lane.copy_offer.drop();
                     ++lane.ngram_rounds;
                     lane.ngram_drafted += static_cast<std::uint64_t>(own[b]);
                     lane.ngram_accepted += static_cast<std::uint64_t>(a);

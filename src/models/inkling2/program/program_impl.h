@@ -33,6 +33,7 @@
 #include "runtime/prefix_cache/lane_cache.h"
 #include "runtime/prefix_cache/paged_cache.h"
 #include "models/inkling2/program/test_taps.h"
+#include "runtime/speculative/copy_offer.h"
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/ngram_tree.h"
 #include "runtime/expert_offload/prefix_pressure.h"
@@ -487,6 +488,7 @@ struct Lane {
     // available, and in all its rounds) as the copy policy weighs them, and the request's copy rounds and drafts.
     std::uint32_t ngram_indexed        = 0;
     std::array<double, 4> ngram_accept = kNgramAcceptancePriors;
+    runtime::speculative::CopyOffer copy_offer; // the last round's copy, unless it was verified
     double drafter_tokens = 0, copyable_tokens = 0;
     std::uint64_t drafter_rounds = 0, copyable_rounds = 0;
     std::uint64_t ngram_rounds = 0, ngram_drafted = 0, ngram_accepted = 0;
@@ -1395,7 +1397,7 @@ private:
     // columns, at the commit).
     //
     // The choice weighs expected tokens per round time, as Qwen3.8-Flash-Next's copy_choice: a copy's first e drafts at
-    // its match bucket's acceptance per position (each lane's, learned from its copies), against the drafter's measured
+    // its match bucket's acceptance per position (each lane's, learned from its copies and the offers not taken), against the drafter's measured
     // tokens a round (where a copy was available, else in all its rounds) or a plain round's one token. Round times are
     // the rounds' own host times (decode's start to its return), per context bucket as the rows' cost line (they move
     // with the context): copy rounds by verify width, drafter rounds overall and by width with their draft part, plain

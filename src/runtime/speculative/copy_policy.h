@@ -10,6 +10,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <span>
+
+#include "runtime/speculative/copy_offer.h"
 
 namespace infernix::runtime::speculative {
 
@@ -76,6 +79,12 @@ public:
         for (int j = 0; j < drafts && j <= accepted; ++j) { p += kWeight * ((j < accepted ? 1.0 : 0.0) - p); }
         Costs& cost = costs_[context_bucket(context)];
         average(cost.copy_ms[static_cast<std::size_t>(drafts)], ms, ++cost.copy_n[static_cast<std::size_t>(drafts)]);
+    }
+
+    // A copy of `offered` behind a match of `matched` tokens that a round did not run: the tokens it `gave` instead show what the copy
+    // would have kept. Without it a request whose first copies failed never copied again.
+    void observe_offer(Request& request, std::uint32_t matched, std::span<const std::int32_t> offered, std::span<const std::int32_t> gave) noexcept {
+        observe_offered(request.accept[match_bucket(matched)], kWeight, offered, gave);
     }
 
     // An ordinary round of `drafts` drafts that gave `tokens` tokens; `copyable`: the history held a copy too.

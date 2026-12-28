@@ -70,6 +70,7 @@ std::int32_t ProgramImpl::propose_copy(std::uint32_t index, std::uint32_t remain
     copy_available_ = false;
     copy_count_     = 0;
     index_copies(index, lane.tokens.size());
+    lane.copy_offer.settle(lane.tokens, lane.ngram_accept, kAcceptanceWeight);
     const std::uint32_t limit = std::min({copy_window(), remaining - 1U, o_.max_context - 1U - lane.processed});
     if (limit == 0) { return 0; }
     runtime::speculative::NgramProposer::Match match =
@@ -77,6 +78,7 @@ std::int32_t ProgramImpl::propose_copy(std::uint32_t index, std::uint32_t remain
     if (match.tokens.empty()) { return 0; }
     copy_available_      = true;
     const int bucket     = ngram_bucket(match.matched);
+    lane.copy_offer.put(lane.tokens.size(), static_cast<std::size_t>(bucket), match.tokens);
     const std::int32_t e = copy_choice(lane, bucket, match.tokens.size());
     if (e == 0) { return 0; }
     copy_bucket_ = bucket;
@@ -162,6 +164,7 @@ PendingBatch ProgramImpl::decode_copy(SequenceHandle sequence, runtime::TokenMas
         ++a;
     }
     // The bucket's acceptance per position (the copy's own, before a reasoning close cuts the round).
+    lane.copy_offer.drop();
     double& accept = lane.ngram_accept[static_cast<std::size_t>(copy_bucket_)];
     for (std::int32_t j = 0; j < k && j <= a; ++j) {
         accept = (1.0 - kAcceptanceWeight) * accept + kAcceptanceWeight * (j < a ? 1.0 : 0.0);

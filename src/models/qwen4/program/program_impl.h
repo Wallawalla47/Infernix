@@ -25,6 +25,7 @@
 #include "models/ablate/request_gate.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "runtime/speculative/copy_cooldown.h"
+#include "runtime/speculative/copy_offer.h"
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/ngram_tree.h"
 #include "models/qwen4/execution/dflash2.h"
@@ -708,6 +709,7 @@ public:
         // position by the proposal's match length (kNgramBuckets).
         std::array<double, kNgramBuckets> ngram_accept{};
         runtime::speculative::CopyCooldown copy_cooldown; // rests the copies after consecutive misses (RX-1465)
+        runtime::speculative::CopyOffer copy_offer; // the last round's copy, unless it was verified
         // The drafter's one-row rounds (copy_choice): EWMAs of their tokens and verified columns, over
         // `drafter_rounds` rounds, and over the `copyable_rounds` of them in which a copy was available (text a
         // copy covers is text the drafter predicts better than its average); and an n-gram tree round's tokens

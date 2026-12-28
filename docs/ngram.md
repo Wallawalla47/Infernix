@@ -51,6 +51,10 @@ decoding's token for token ([N-gram copies](inkling2-mini.md#n-gram-copies)). In
 archive and no `auto` window; its n-gram trees verify each path on a lane of its own
 ([Inkling 2 trees](maintainer/tree-verification.md#inkling-2-trees)).
 
+The Qwen4 family (Qwen3.8-Flash-Next and Qwen4-35B-A3B), Inkling 2 and Mistral 5 Nano learn a copy's acceptance from the copies
+they verify and also from those they do not take, at a fifth of the weight: the tokens written instead show what the copy would have kept. A request whose
+first copies failed therefore copies again some rounds after the text has begun to follow its source.
+
 Muse Glimmer 1.5 also takes a copy where it expects more tokens a second than from the drafter, and the output is plain decoding's
 token for token. It has the [archive](#retain-sources-through-compaction) and n-gram trees.
 
@@ -254,6 +258,9 @@ license target output. Short or absent matches fall back to the selected neural 
 A text copied with changes (an edit's new lines, a renamed call) leaves its source for a few tokens and goes on close to where
 it left. There, within 64 tokens ahead of that place and 32 behind it, four equal tokens resume the copy; anywhere else the
 minimum match stands, because short matches everywhere cost ordinary code 3.6 % through wrong copies.
+
+A change that the reply has made twice in the text it copies, such as a renamed function, is written into the copy at the next
+places too: at most 12 tokens replaced by at most 12, the latest 16 changes. It stops when the reply has kept the original as often.
 
 Source endings can need different surrounding text, such as tool-call framing.
 Admission looks ahead by two extra CPU tokens, leaving the last source token beyond

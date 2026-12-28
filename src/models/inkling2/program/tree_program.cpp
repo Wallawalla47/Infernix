@@ -380,6 +380,7 @@ PendingBatch ProgramImpl::decode_tree(SequenceHandle sequence, const ops::Specul
                 lane.ngram_tree_side_accepted += static_cast<std::uint64_t>(side_tokens);
             }
             // The copy's bucket learns its main chain's acceptance (the drafts path 0 held before it was rejected).
+            lane.copy_offer.drop();
             double& accept = lane.ngram_accept[static_cast<std::size_t>(copy_bucket_)];
             for (std::int32_t j = 0; j < row.main_depth && j <= accepted[0]; ++j) {
                 accept = (1.0 - kAcceptanceWeight) * accept + kAcceptanceWeight * (j < accepted[0] ? 1.0 : 0.0);

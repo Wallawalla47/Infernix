@@ -853,6 +853,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         stats.ngram_tree_side_accepted_tokens += static_cast<std::uint64_t>(A - branch_at + 1);
     }
     lane.copy_cooldown.observe(static_cast<std::uint32_t>(N - 1), static_cast<std::uint32_t>(A));
+    lane.copy_offer.drop();
     // The copy's bucket learns its main chain's acceptance (the drafts it held before the path left it).
     double accept                 = 0.0;
     if (ngram_bucket_[0] >= 0) {
