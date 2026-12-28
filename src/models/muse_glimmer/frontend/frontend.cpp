@@ -659,8 +659,11 @@ struct Frontend::Impl {
         std::vector<MediaTraits::Key> keys;
         std::vector<std::size_t> first; // the first item that is the same: itself, unless it comes again
         std::uint64_t taken = 0; // by the images, then by the videos built so far, a repeated one once
+        std::vector<std::span<const std::uint8_t>> sources;
+        for (const OwnedMedia* item : media) { sources.emplace_back(item->bytes); }
+        const std::vector<Sha256Digest> digests = sha256_each(sources, check);
         for (const OwnedMedia* item : media) {
-            MediaTraits::Key key{.digest = sha256(item->bytes, check), .kind = item->kind};
+            MediaTraits::Key key{.digest = digests[keys.size()], .kind = item->kind};
             std::uint64_t bytes = 0;
             if (item->kind == MediaKind::Image) {
                 const auto [layout, shrunk] = image_geometry(*item, check);

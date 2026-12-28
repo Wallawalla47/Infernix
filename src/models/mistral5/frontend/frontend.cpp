@@ -248,13 +248,12 @@ struct Frontend::Impl {
         std::vector<std::size_t> first; // the first image that is the same: itself, unless it comes again
         first.reserve(spans.size());
         std::uint64_t needed = 0;
+        std::vector<std::span<const std::uint8_t>> sources;
+        for (const ImageSpan& span : spans) { sources.emplace_back(media.media[span.source]->bytes); }
+        const std::vector<Sha256Digest> digests = sha256_each(sources, [&] { check_control(&control, "image preparation"); });
         for (const ImageSpan& span : spans) {
-            check_control(&control, "image preparation");
             const ImageGrid& grid = media.grids[span.source];
-            ImageCacheTraits::Key key{.digest = sha256(media.media[span.source]->bytes,
-                                                       [&] { check_control(&control, "image preparation"); }),
-                                      .rows   = grid.rows,
-                                      .cols   = grid.cols};
+            ImageCacheTraits::Key key{.digest = digests[keys.size()], .rows = grid.rows, .cols = grid.cols};
             // A repeated image is held once, whether the cache keeps it or not: the request never waits for bytes it holds itself.
             first.push_back(static_cast<std::size_t>(std::find(keys.begin(), keys.end(), key) - keys.begin()));
             if (first.back() == keys.size()) { needed += ProcessedImage::pixel_bytes(grid); }

@@ -52,7 +52,7 @@ function(infernix_runtime_dll_list out_var)
   if(WIN32 AND DEFINED FFMPEG_VCPKG_TREE)
     foreach(_infernix_dll_glob
       "avutil-*.dll" "avcodec-*.dll" "avformat-*.dll" "swscale-*.dll"
-      "swresample-*.dll" "libcurl*.dll" "z.dll" "libz.dll" "jpeg62.dll")
+      "swresample-*.dll" "dav1d*.dll" "libcurl*.dll" "z.dll" "libz.dll" "jpeg62.dll")
       # CONFIGURE_DEPENDS: a library replaced by a different file name (a new FFmpeg major, a curl version in the
       # name) re-runs CMake on the next build instead of leaving the staging bound to the old name.
       file(GLOB _infernix_dlls CONFIGURE_DEPENDS "${FFMPEG_VCPKG_TREE}/bin/${_infernix_dll_glob}")

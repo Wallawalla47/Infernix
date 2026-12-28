@@ -107,14 +107,45 @@ std::vector<std::uint8_t> decode_base64(std::string_view text, const Policy& pol
         return out;
     }();
 
-    std::vector<std::uint8_t> out;
-    out.reserve(text.size() * 3 / 4);
+    // Four characters at a time, as an agent sends megabytes of pictures again on every turn: each place's table holds the
+    // character's six bits where they belong in the three bytes, and a bit above them for a character that is none.
+    static constexpr std::uint32_t kNone = 1U << 24U;
+    static constexpr auto places         = [] {
+        std::array<std::array<std::uint32_t, 256>, 4> out{};
+        for (std::size_t place = 0; place < 4; ++place) {
+            for (std::size_t c = 0; c < 256; ++c) {
+                out[place][c] = table[c] < 0 ? kNone : static_cast<std::uint32_t>(table[c]) << (18U - 6U * place);
+            }
+        }
+        return out;
+    }();
+
+    std::vector<std::uint8_t> out(text.size() / 4 * 3 + 3);
+    std::uint8_t* to   = out.data();
     std::uint32_t bits = 0;
     int count          = 0;
     bool padded        = false;
-    std::size_t visited = 0;
-    for (const unsigned char c : text) {
-        if ((++visited & kInlinePollMask) == 0) { check_control(policy); }
+    const auto* at     = reinterpret_cast<const unsigned char*>(text.data());
+    const auto* end    = at + text.size();
+    const auto* poll   = at;
+    while (at != end) {
+        if (at >= poll) {
+            check_control(policy);
+            poll = at + std::min<std::size_t>(static_cast<std::size_t>(end - at), kInlinePollMask + 1);
+        }
+        if (count == 0 && !padded) { // whole quads, up to the next character that is not one of the 64
+            const unsigned char* const pause = at + std::min<std::size_t>(static_cast<std::size_t>(end - at), kInlinePollMask + 1) / 4 * 4;
+            for (; at != pause; at += 4, to += 3) {
+                const std::uint32_t three = places[0][at[0]] | places[1][at[1]] | places[2][at[2]] | places[3][at[3]];
+                if (three >= kNone) { break; }
+                to[0] = static_cast<std::uint8_t>(three >> 16U);
+                to[1] = static_cast<std::uint8_t>(three >> 8U);
+                to[2] = static_cast<std::uint8_t>(three);
+            }
+            if (at == end) { break; }
+            if (at >= poll) { continue; }
+        }
+        const unsigned char c = *at++; // a line break, the padding, or a quad that one of them splits
         if (c == '=') {
             padded = true;
             continue;
@@ -125,10 +156,11 @@ std::vector<std::uint8_t> decode_base64(std::string_view text, const Policy& pol
         count += 6;
         if (count >= 8) {
             count -= 8;
-            out.push_back(static_cast<std::uint8_t>((bits >> count) & 0xffU));
+            *to++ = static_cast<std::uint8_t>((bits >> count) & 0xffU);
         }
     }
     if (count >= 6) { throw std::invalid_argument("malformed base64 media padding"); }
+    out.resize(static_cast<std::size_t>(to - out.data()));
     return out;
 }
 

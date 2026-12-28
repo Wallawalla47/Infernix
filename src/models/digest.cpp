@@ -1,17 +1,35 @@
 #include "models/digest.h"
 
+#include "core/scoped_threads.h"
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
+
+#if defined(_M_X64) || defined(__x86_64__)
+#    define INFERNIX_SHA_INSTRUCTIONS 1
+#    include <immintrin.h>
+#    ifdef _MSC_VER
+#        include <intrin.h>
+#        define INFERNIX_SHA_TARGET
+#    else
+#        include <cpuid.h>
+#        define INFERNIX_SHA_TARGET __attribute__((target("sha,sse4.1,ssse3")))
+#    endif
+#endif
 
 namespace infernix::models {
 namespace {
 
-constexpr std::array<std::uint32_t, 64> kRound{
+alignas(16) constexpr std::array<std::uint32_t, 64> kRound{
     0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U,
     0xab1c5ed5U, 0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU,
     0x9bdc06a7U, 0xc19bf174U, 0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU,
@@ -82,7 +100,77 @@ void process_block(std::array<std::uint32_t, 8>& state, const std::uint8_t* bloc
     state[7] += h;
 }
 
+#ifdef INFERNIX_SHA_INSTRUCTIONS
+bool has_sha_instructions() noexcept {
+#    ifdef _MSC_VER
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) { return false; }
+    __cpuid(r, 1);
+    const bool sse = (r[2] & (1 << 9)) != 0 && (r[2] & (1 << 19)) != 0; // SSSE3, SSE4.1
+    __cpuidex(r, 7, 0);
+    return sse && (r[1] & (1 << 29)) != 0;
+#    else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (__get_cpuid_max(0, nullptr) < 7) { return false; }
+    __cpuid(1, a, b, c, d);
+    const bool sse = (c & (1U << 9)) != 0 && (c & (1U << 19)) != 0;
+    __cpuid_count(7, 0, a, b, c, d);
+    return sse && (b & (1U << 29)) != 0;
+#    endif
+}
+
+// The same rounds, four at a time: about 2 GB/s on a core where the plain ones do some 0.3.
+INFERNIX_SHA_TARGET void process_blocks_sha(std::array<std::uint32_t, 8>& state, const std::uint8_t* block, std::size_t blocks) {
+    const __m128i big_endian = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    // The instructions take the state as ABEF and CDGH.
+    __m128i cdab = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state.data())), 0xB1);
+    __m128i efgh = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state.data() + 4)), 0x1B);
+    __m128i abef = _mm_alignr_epi8(cdab, efgh, 8);
+    __m128i cdgh = _mm_blend_epi16(efgh, cdab, 0xF0);
+    for (; blocks != 0; --blocks, block += 64) {
+        const __m128i before_abef = abef, before_cdgh = cdgh;
+        __m128i w[4];
+        for (int i = 0; i < 4; ++i) {
+            w[i] = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 16 * i)), big_endian);
+        }
+        for (int r = 0; r < 16; ++r) {
+            __m128i& next = w[r & 3]; // the words of four groups ago, and from r = 4 on their successors
+            if (r >= 4) {
+                const __m128i sum = _mm_add_epi32(_mm_sha256msg1_epu32(next, w[(r + 1) & 3]), _mm_alignr_epi8(w[(r + 3) & 3], w[(r + 2) & 3], 4));
+                next              = _mm_sha256msg2_epu32(sum, w[(r + 3) & 3]);
+            }
+            const __m128i words = _mm_add_epi32(next, _mm_load_si128(reinterpret_cast<const __m128i*>(kRound.data() + 4 * r)));
+            cdgh                = _mm_sha256rnds2_epu32(cdgh, abef, words);
+            abef                = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(words, 0x0E));
+        }
+        abef = _mm_add_epi32(abef, before_abef);
+        cdgh = _mm_add_epi32(cdgh, before_cdgh);
+    }
+    const __m128i feba = _mm_shuffle_epi32(abef, 0x1B), dchg = _mm_shuffle_epi32(cdgh, 0xB1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data()), _mm_blend_epi16(feba, dchg, 0xF0));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data() + 4), _mm_alignr_epi8(dchg, feba, 8));
+}
+#endif
+
+std::atomic<bool> g_plain{false}; // testing::sha256_plain_rounds
+
+void process_blocks(std::array<std::uint32_t, 8>& state, const std::uint8_t* block, std::size_t blocks) {
+#ifdef INFERNIX_SHA_INSTRUCTIONS
+    static const bool instructions = has_sha_instructions();
+    if (instructions && !g_plain.load(std::memory_order_relaxed)) {
+        process_blocks_sha(state, block, blocks);
+        return;
+    }
+#endif
+    for (; blocks != 0; --blocks, block += 64) { process_block(state, block); }
+}
+
 } // namespace
+
+namespace testing {
+void sha256_plain_rounds(bool plain) noexcept { g_plain.store(plain, std::memory_order_relaxed); }
+} // namespace testing
 
 Sha256Digest sha256(std::span<const std::uint8_t> input) { return sha256(input, {}); }
 
@@ -94,9 +182,10 @@ Sha256Digest sha256(std::span<const std::uint8_t> input, const std::function<voi
                                        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
     std::size_t offset = 0;
     while (input.size() - offset >= 64) {
-        if (checkpoint && offset % (1ULL << 20) == 0) { checkpoint(); }
-        process_block(state, input.data() + offset);
-        offset += 64;
+        if (checkpoint) { checkpoint(); } // every MiB
+        const std::size_t blocks = std::min<std::size_t>((input.size() - offset) / 64, (1ULL << 20) / 64);
+        process_blocks(state, input.data() + offset, blocks);
+        offset += blocks * 64;
     }
 
     std::array<std::uint8_t, 128> tail{};
@@ -108,8 +197,7 @@ Sha256Digest sha256(std::span<const std::uint8_t> input, const std::function<voi
     for (std::size_t i = 0; i < 8; ++i) {
         tail[tail_size - 1 - i] = static_cast<std::uint8_t>(bits >> (8U * i));
     }
-    process_block(state, tail.data());
-    if (tail_size == 128) { process_block(state, tail.data() + 64); }
+    process_blocks(state, tail.data(), tail_size / 64);
 
     Sha256Digest digest{};
     for (std::size_t i = 0; i < state.size(); ++i) { store_be32(state[i], digest.data() + 4 * i); }
@@ -119,6 +207,36 @@ Sha256Digest sha256(std::span<const std::uint8_t> input, const std::function<voi
 Sha256Digest sha256(std::string_view input) {
     return sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(input.data()),
                                                 input.size()));
+}
+
+std::vector<Sha256Digest> sha256_each(std::span<const std::span<const std::uint8_t>> inputs, const std::function<void()>& checkpoint) {
+    std::vector<Sha256Digest> out(inputs.size());
+    std::size_t bytes = 0;
+    for (const auto& input : inputs) { bytes += input.size(); }
+    // A thread takes about 0.1 ms to start and hashes some 200 KB in that time.
+    constexpr std::size_t kSharedBytes = 4ULL << 20;
+    const std::size_t workers = bytes < kSharedBytes ? 1 : std::min<std::size_t>({inputs.size(), 4, std::max(1U, std::thread::hardware_concurrency() / 4U)});
+    std::atomic<std::size_t> next{0};
+    std::mutex mutex;
+    std::exception_ptr failure;
+    const auto work = [&] {
+        try {
+            for (std::size_t i = next.fetch_add(1); i < inputs.size(); i = next.fetch_add(1)) { out[i] = sha256(inputs[i], checkpoint); }
+        } catch (...) {
+            next.store(inputs.size()); // the others end after the one they are at
+            const std::lock_guard lock(mutex);
+            if (!failure) { failure = std::current_exception(); }
+        }
+    };
+    {
+        ScopedThreads others;
+        try {
+            for (std::size_t i = 1; i < workers; ++i) { others.start(work); }
+        } catch (const std::system_error&) {} // no thread to be had: this one does it all
+        work();
+    }
+    if (failure) { std::rethrow_exception(failure); }
+    return out;
 }
 
 std::string sha256_hex(const Sha256Digest& digest) {

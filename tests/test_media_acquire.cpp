@@ -85,6 +85,37 @@ void test_data_uris() {
     policy.max_bytes = 3;
     check(acquired(data("data:image/png;base64,QU\r\n  \r\nJD\r\n\r\n\r\n\r\n"), policy) == "ABC",
           "a wrapped data URI whose decoded bytes fit the limit was refused");
+    {
+        // Every length, whole and broken into lines, against a plain encoder; a wrong character at any place is refused.
+        std::string bytes, line_ends[] = {"", "\r\n", "\n"};
+        for (int i = 0; i < 200; ++i) { bytes.push_back(static_cast<char>(i * 37 + i / 7)); }
+        const char* const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        bool all = true, refused = true;
+        for (std::size_t length = 0; length <= bytes.size(); ++length) {
+            std::string coded;
+            for (std::size_t i = 0; i < length; i += 3) {
+                const auto byte = [&](std::size_t k) { return k < length ? static_cast<unsigned>(static_cast<unsigned char>(bytes[k])) : 0U; };
+                const unsigned three = byte(i) << 16U | byte(i + 1) << 8U | byte(i + 2);
+                for (unsigned k = 0; k < 4; ++k) { coded += i + k > length ? '=' : letters[three >> (18U - 6U * k) & 63U]; }
+            }
+            for (const std::string& end : line_ends) {
+                std::string text;
+                for (std::size_t i = 0; i < coded.size(); i += 13) { text += coded.substr(i, 13) + end; } // lines that split quads
+                media::Policy wide = policy;
+                wide.max_bytes = 1024;
+                all            = all && (length == 0 || acquired(data("data:image/png;base64," + text), wide) == bytes.substr(0, length));
+            }
+            if (length > 3 && length % 9 == 0) {
+                std::string wrong = coded;
+                wrong[length % coded.size()] = '*';
+                media::Policy wide = policy;
+                wide.max_bytes = 1024;
+                refused        = refused && acquired(data("data:image/png;base64," + wrong), wide).starts_with("<error");
+            }
+        }
+        check(all, "a base64 text of some length or with line ends was read wrongly");
+        check(refused, "a character that is not base64 was accepted");
+    }
     check(acquired(data("data:image/png;base64,QUJDREVG"), policy).starts_with("<error"),
           "a data URI past the decoded byte limit was accepted");
 }

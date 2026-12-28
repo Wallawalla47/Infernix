@@ -154,8 +154,7 @@ Size image_canvas(int height, int width, const ProcessorOptions& options, std::u
 
 // The media and prefix caches know an item by its digest: a capped image is another canvas, so the cap
 // is part of its identity.
-Sha256Digest media_digest(const ChatPart& part, const PreparationControl& control) {
-    Sha256Digest digest = sha256(part.media.bytes, [&control] { check_preparation_control(control); });
+Sha256Digest media_digest(const ChatPart& part, Sha256Digest digest) {
     if (part.kind == ChatPartKind::Image && part.media.image_max_long_side != 0) {
         std::string keyed(reinterpret_cast<const char*>(digest.data()), digest.size());
         keyed += "|image_max_long_side=" + std::to_string(part.media.image_max_long_side);
@@ -1143,10 +1142,20 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     // Per item: its geometry is in request_budget (a hit's at once, a build's by its builder, any other once it lands).
     std::vector<bool> claimed;
     claimed.reserve(parts.size()); // never fails beside pending_items' push
-    for (ChatPart* part : parts) {
+    std::vector<Sha256Digest> digests; // of the parts' bytes
+    try {
+        std::vector<std::span<const std::uint8_t>> bytes;
+        for (const ChatPart* part : parts) { bytes.emplace_back(part->media.bytes); }
+        digests = sha256_each(bytes, [&control] { check_preparation_control(control); });
+    } catch (...) {
+        preparation_error = std::current_exception();
+        stop_preparation.store(true, std::memory_order_relaxed);
+    }
+    for (std::size_t at = 0; at < parts.size() && !preparation_error; ++at) {
+        ChatPart* const part = parts[at];
         try {
             check_preparation_control(control);
-            const auto digest       = media_digest(*part, control);
+            const auto digest       = media_digest(*part, digests[at]);
             const ChatPartKind kind = part->kind;
             const MediaSource source{
                 .part = part,
