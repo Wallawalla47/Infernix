@@ -42,7 +42,7 @@ struct Program {
         return recovers;
     }
 
-    void expect_score(const Window& window, const Window* next, std::uint32_t next_first, const infernix::ScoreOptions* options) {
+    void expect_score(const Window& window, std::uint32_t, const infernix::ScoreOptions&, const Window* next, std::uint32_t next_first, const infernix::ScoreOptions* options) {
         if (announced && *announced != window.id) {
             error = "window " + std::to_string(window.id) + " ran where " + std::to_string(*announced) + " was announced";
         }

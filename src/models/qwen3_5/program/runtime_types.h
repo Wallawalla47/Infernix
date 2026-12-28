@@ -10,7 +10,7 @@ struct RuntimeTypes {
         .held_finish          = runtime::absent("a context transaction ends at its first poll"),
         .binding_cancellation = runtime::kBuilt,
         .ablation_rebind      = runtime::kBuilt,
-        .score_lookahead      = runtime::absent("not built"),
+        .score_lookahead      = runtime::kBuilt,
         .tap_retries          = runtime::kBuilt,
         .device_snapshots     = runtime::kBuilt,
         .queue_prefetch       = runtime::kBuilt,

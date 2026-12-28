@@ -422,6 +422,10 @@ public:
                                                const runtime::ResolvedExecutionOptions& options);
     [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target,
                                            const ScoreOptions& options);
+    // The window that causal_score takes next and the one waiting behind it (nullptr: none), whose shared beginning is kept
+    // (with experts in VRAM).
+    void expect_score(const PreparedPrompt& window, std::uint32_t first_target, const ScoreOptions& options,
+                      const PreparedPrompt* next, std::uint32_t next_first, const ScoreOptions* next_options);
     // The chat template's message tokens (<|im_start|>, the user role, <|im_end|>, <tool_response> or -1), which
     // --dynamic-ablation's gate reads its user turns by and causal scoring finds the last user message's end by
     // (ScoreOptions::hidden_states_at_last_user_end). Set once, before the first request.

@@ -383,7 +383,8 @@ PositionDivergence position_divergence(std::span<const float> reference_logprobs
     return {.kl                 = kl,
             .reference_top_mass = std::min(reference_mass, 1.0),
             .top1_match         = top1_match,
-            .delta_nll = static_cast<double>(reference_target) - static_cast<double>(evaluated_target)};
+            .delta_nll = static_cast<double>(reference_target) - static_cast<double>(evaluated_target),
+            .excess    = std::max({reference_mass - 1.0, evaluated_mass - 1.0, 0.0})};
 }
 
 void DivergenceAggregate::Sums::add(const PositionDivergence& value) {
@@ -393,6 +394,8 @@ void DivergenceAggregate::Sums::add(const PositionDivergence& value) {
     kl_squares += value.kl * value.kl;
     delta_nll += value.delta_nll;
     reference_top_mass += value.reference_top_mass;
+    rounded += value.excess > 0.0 ? 1U : 0U;
+    largest_excess = std::max(largest_excess, value.excess);
 }
 
 void DivergenceAggregate::Sums::add(const Sums& other) {
@@ -402,12 +405,16 @@ void DivergenceAggregate::Sums::add(const Sums& other) {
     kl_squares += other.kl_squares;
     delta_nll += other.delta_nll;
     reference_top_mass += other.reference_top_mass;
+    rounded += other.rounded;
+    largest_excess = std::max(largest_excess, other.largest_excess);
 }
 
 nlohmann::json DivergenceAggregate::Sums::to_json() const {
     const double n = static_cast<double>(count);
     return nlohmann::json{
         {"positions", count},
+        {"positions_above_one", rounded}, // whose top probabilities sum to more than 1 by rounding, and the most of it
+        {"largest_excess", largest_excess},
         {"mean_kl", count ? kl / n : 0.0},
         {"kl_standard_deviation",
          count ? std::sqrt(std::max(kl_squares / n - (kl / n) * (kl / n), 0.0)) : 0.0},

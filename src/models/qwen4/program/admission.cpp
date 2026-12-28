@@ -215,8 +215,11 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             });
         }
     } else {
-        if (pool_->available_pages() < q.pages) { (void)grow_kv(q.pages); }
-        auto reservation = pool_->reserve(q.pages);
+        // A scored window that goes on from the last one brings the pages of its beginning (causal_score).
+        std::vector<DeviceKVPageLease> kept = std::exchange(score_pages_, {});
+        const auto fresh = q.pages - static_cast<std::uint32_t>(kept.size());
+        if (pool_->available_pages() < fresh) { (void)grow_kv(fresh); }
+        auto reservation = pool_->reserve(fresh);
         if (!reservation) {
             const auto out = shortage_of(q.pages);
             lane.row = KVExecutionRowLease{};
@@ -230,7 +233,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
                 return std::move(*refused);
             }
         }
-        lane.pages.clear();
+        lane.pages = std::move(kept);
         lane.pages.reserve(q.pages);
         pool_->materialize(*reservation, q.pages, lane.pages);
         lane.reservation = std::move(*reservation);

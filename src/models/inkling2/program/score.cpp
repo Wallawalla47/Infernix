@@ -1,10 +1,49 @@
+#include "core/scoped_threads.h"
 #include "models/inkling2/program/program_impl.h"
 #include "models/score_logits.h"
 #include "infernix/ops/logits_validity.h"
 
 namespace infernix::models::inkling2::detail {
 
+std::optional<ScoreWindow> ProgramImpl::score_window(const PreparedPromptData& prompt, std::uint32_t first_target,
+                                                     const ScoreOptions& options) const {
+    const std::size_t n = prompt.token_ids.size();
+    if (n < 2 || n > o_.max_context || first_target == 0 || first_target >= n || options.hidden_states_at_last_user_end) { return std::nullopt; }
+    // An image's rows are not in its tokens, and the gate probes every user message of a templated prompt.
+    if (!prompt.images.empty() || (gate_ != nullptr && options.prompt_templated)) { return std::nullopt; }
+    return ScoreWindow{.tokens = std::span<const TokenId>(prompt.token_ids), .first_target = first_target, .read_at = first_target - 1U,
+                       .prompt_end = score_prompt_end(first_target, options.shared_prompt)};
+}
+
+void ProgramImpl::expect_score(const PreparedPrompt& window, std::uint32_t first_target, const ScoreOptions& options,
+                               const PreparedPrompt* next, std::uint32_t next_first, const ScoreOptions* next_options) {
+    score_plan_.reset();
+    if (!score_beginning_ || !window) { return; }
+    const auto here = score_window(window.data(), first_target, options);
+    if (!here) { return; }
+    std::optional<ScoreWindow> after;
+    if (next != nullptr && *next && next_options != nullptr) { after = score_window(next->data(), next_first, *next_options); }
+    score_plan_ = score_beginning_->begin(*here, after ? &*after : nullptr);
+}
+
+void ProgramImpl::copy_score_state(bool save) {
+    const std::array<std::pair<const DeviceBuffer*, std::size_t>, 3> parts{
+        {{&images_, static_cast<std::size_t>(forward_.layout().lane_words) * 2},
+         {&window_codes_, window_codes_.bytes / physical_lanes_},
+         {&window_side_, window_side_.bytes / physical_lanes_}}};
+    if (!score_state_) { score_state_.emplace(parts[0].second + parts[1].second + parts[2].second); }
+    auto* host = static_cast<std::byte*>(score_state_->data());
+    for (const auto& [part, bytes] : parts) { // lane 0's are the first
+        if (bytes != 0) {
+            CUDA_CHECK(cudaMemcpyAsync(save ? static_cast<void*>(host) : part->p, save ? part->p : static_cast<void*>(host), bytes,
+                                       save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, device_.stream));
+        }
+        host += bytes;
+    }
+}
+
 ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t first_target, const ScoreOptions& options) {
+    const auto expected = std::exchange(score_plan_, std::nullopt);
     if (!o_.causal_scoring) { throw std::logic_error("Inkling 2: causal scoring needs a scoring Program"); }
     if (binding_ || pending_ || std::any_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return l.bound; })) {
         throw std::logic_error("Inkling 2: causal scoring needs an idle Program");
@@ -38,45 +77,27 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         }
     };
     size_logits();
-    std::vector<float> row(static_cast<std::size_t>(vocab_));
-    std::size_t next_logits = 0;
-    // Position `position`'s logits (a device row of vocab_ FP32), predicting token position + 1.
-    const auto consume = [&](std::uint32_t position, const float* device_row) {
-        const std::uint32_t scored = position + 1 - first_target;
-        CUDA_CHECK(cudaMemcpy(row.data(), device_row, row.size() * 4, cudaMemcpyDeviceToHost));
-        bool any_finite = false;
-        for (const float v : row) {
-            // A NaN or +infinity logit is a failed forward: the row would poison the normalizer and the ordering below
-            // (a masked -infinity is fine, DR-572).
-            if (std::isnan(v) || v == std::numeric_limits<float>::infinity()) {
-                throw std::runtime_error("Inkling 2 scoring: the model produced a non-finite logit");
-            }
-            any_finite = any_finite || std::isfinite(v);
+    if (score_rows_ == nullptr && !options.argmax_only) {
+        score_tiles_ = std::make_unique<PinnedHostBuffer>(2 * ScoreRows::kTileRows * static_cast<std::size_t>(vocab_) * sizeof(float));
+        score_rows_  = std::make_unique<ScoreRows>("Inkling 2 scoring", static_cast<float*>(score_tiles_->data()),
+                                                   static_cast<std::size_t>(vocab_), cpu_share(1, 1, 24));
+    }
+    // A window that ends early leaves no tile behind for the next one.
+    struct Drop {
+        ScoreRows* rows;
+        ~Drop() {
+            if (rows != nullptr) { rows->drop(); }
         }
-        // Every entry masked: there is no distribution to normalize (its maximum, -infinity, minus itself is NaN), and
-        // the row is refused as the device scoring route refuses it (RX-955).
-        if (!any_finite) { throw std::runtime_error("Inkling 2 scoring: the model produced a row with no finite logit"); }
-        // log1p of the sum beside the maximum: a near-certain token keeps its tiny log-probability (DR-613).
-        const LogNormalizer norm = log_normalizer(row);
-        out.logprobs.push_back(static_cast<float>(norm.logprob(row[static_cast<std::size_t>(tokens[position + 1])])));
-        if (options.top_k != 0) {
-            std::vector<std::int32_t> ids(row.size());
-            for (std::size_t i = 0; i < ids.size(); ++i) { ids[i] = static_cast<std::int32_t>(i); }
-            std::partial_sort(ids.begin(), ids.begin() + options.top_k, ids.end(), [&](std::int32_t a, std::int32_t b) {
-                return row[a] > row[b] || (row[a] == row[b] && a < b);
-            });
-            for (std::uint32_t k = 0; k < options.top_k; ++k) {
-                out.top_ids.push_back(ids[k]);
-                out.top_logprobs.push_back(static_cast<float>(norm.logprob(row[ids[k]])));
-            }
-        }
-        for (std::uint32_t k = 0; k < options.candidates_per_position; ++k) {
-            const TokenId id = options.candidates[static_cast<std::size_t>(scored) * options.candidates_per_position + k];
-            out.candidate_logprobs.push_back(static_cast<float>(norm.logprob(row[id]))); // ids checked above
-        }
-        if (next_logits < options.logits_positions.size() && options.logits_positions[next_logits] == scored) {
-            out.logits.insert(out.logits.end(), row.begin(), row.end());
-            ++next_logits;
+    } drop{score_rows_.get()};
+    // `count` positions' logits from `position` on (device rows of vocab_ FP32), each predicting the token after it.
+    const auto consume = [&](std::uint32_t position, const float* device_rows, std::uint32_t count) {
+        for (std::uint32_t done = 0; done < count;) {
+            const auto rows = std::min<std::uint32_t>(ScoreRows::kTileRows, count - done);
+            CUDA_CHECK(cudaMemcpyAsync(score_rows_->next(), device_rows + static_cast<std::size_t>(done) * vocab_,
+                                       static_cast<std::size_t>(rows) * vocab_ * sizeof(float), cudaMemcpyDeviceToHost, device_.stream));
+            CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+            score_rows_->start(position + done + 1 - first_target, std::span(tokens).subspan(position + done + 1, rows), options, out);
+            done += rows;
         }
     };
     if (lossless_) {
@@ -87,11 +108,9 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         for (std::uint32_t c = first_target - 1; c < n - 1; c += LosslessForward::kHeadRows) {
             const auto count = static_cast<std::int32_t>(std::min<std::uint32_t>(LosslessForward::kHeadRows, n - 1 - c));
             lossless_->head(static_cast<std::int32_t>(c), count, device_.stream);
-            CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-            for (std::int32_t i = 0; i < count; ++i) {
-                consume(c + static_cast<std::uint32_t>(i), lossless_->logits() + static_cast<std::size_t>(i) * vocab_);
-            }
+            consume(c, lossless_->logits(), static_cast<std::uint32_t>(count));
         }
+        score_rows_->take(out);
         return out;
     }
     // ScoreOptions::prompt_hidden_states: the call holding the last prompt position captures its column.
@@ -121,21 +140,37 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         }
     } disarm{forward_, score_cut_};
     score_cut_ = false;
+    std::optional<ScoreWindow> window;
+    ScoreBeginning::Plan beginning;
+    if (score_beginning_ && !images) { window = score_window(*data, first_target, options); } // the images have left `data`
+    if (window) {
+        beginning = expected ? *expected : score_beginning_->begin(*window, nullptr);
+    } else if (score_beginning_) {
+        score_beginning_->drop();
+    }
     for (bool window_done = false; !window_done;) {
     window_done     = true;
     out             = ScoreResult{};
     size_logits();
-    next_logits     = 0;
+    if (!options.argmax_only) { score_rows_->drop(); }
     hidden_captured = false;
     argmax_flag_zeroed = false; // a cut window rescores: its discarded stock pass flags nothing
-    CUDA_CHECK(cudaMemsetAsync(images_.p, 0, static_cast<std::size_t>(forward_.layout().lane_words) * 2, device_.stream));
-    clear_windows(0);
     clear_unpackable(0);
-    release_pages(0); // a failed window's pages, or the stock pass of a window the gate cut
-    reserve_pages(0, lane_pages()); // lane 0 maps its pages as the window's calls reach them
+    if (beginning.resumed != 0) {
+        copy_score_state(false); // over the last window's rows, whose pages it keeps
+    } else {
+        CUDA_CHECK(cudaMemsetAsync(images_.p, 0, static_cast<std::size_t>(forward_.layout().lane_words) * 2, device_.stream));
+        clear_windows(0);
+        release_pages(0); // the last window's pages, a failed one's, or the stock pass of a window the gate cut
+        reserve_pages(0, lane_pages()); // lane 0 maps its pages as the window's calls reach them
+    }
     set_gate_byte(0, score_cut_);
-    for (std::uint32_t at = 0; at < n - 1;) {
-        std::uint32_t chunk = std::min<std::uint32_t>(o_.prefill_chunk, n - 1 - at);
+    for (std::uint32_t at = beginning.resumed; at < n - 1;) {
+        if (beginning.save != 0 && at == beginning.save) {
+            copy_score_state(true);
+            score_beginning_->saved(at);
+        }
+        std::uint32_t chunk = window ? score_beginning_->call(*window, at) : std::min<std::uint32_t>(o_.prefill_chunk, n - 1 - at);
         // A call holds at most one pending user turn's end (gate_turns_at), so it ends at the first it would pass.
         const bool turn_pending = !score_cut_ && gate_next < gate_turns_at.size();
         if (turn_pending) {
@@ -225,18 +260,15 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             at += chunk;
             continue;
         }
-        for (std::int32_t c = from; c < static_cast<std::int32_t>(chunk); ++c) {
-            const std::int32_t slice = (c - from) % kMaxForwardColumns;
-            if (slice == 0) {
-                forward_.head(c, std::min<std::int32_t>(kMaxForwardColumns, static_cast<std::int32_t>(chunk) - c),
-                              device_.stream);
-                CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-            }
-            consume(at + static_cast<std::uint32_t>(c), forward_.buffers().logits + static_cast<std::size_t>(slice) * vocab_);
+        for (std::int32_t c = from; c < static_cast<std::int32_t>(chunk); c += kMaxForwardColumns) {
+            const std::int32_t count = std::min<std::int32_t>(kMaxForwardColumns, static_cast<std::int32_t>(chunk) - c);
+            forward_.head(c, count, device_.stream);
+            consume(at + static_cast<std::uint32_t>(c), forward_.buffers().logits, static_cast<std::uint32_t>(count));
         }
         at += chunk;
     }
     }
+    if (!options.argmax_only) { score_rows_->take(out); }
     if (gate_ != nullptr && options.prompt_templated && gate_next > 0) { // at least one turn was probed
         out.ablation_gate = AblationGateDecision{
             .score = std::isfinite(gate_max) ? gate_max : std::numeric_limits<double>::quiet_NaN(),
@@ -257,7 +289,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
                                      "finite logit");
         }
     }
-    release_pages(0);
+    if (!window) { release_pages(0); }
     // A stalled MoE call (under --a16-activations the prompt route runs the waiting kernels) left wrong expert
     // output in the window: the scores fail, as a sampled call does (finish_sample).
     check_moe_error();
@@ -282,6 +314,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
                                      "(more than 14 exponents outside its window), so its scores would not be bf16's");
         }
     }
+    if (window) { score_beginning_->finish(*window); }
     return out;
 }
 

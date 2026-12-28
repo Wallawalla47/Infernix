@@ -11,6 +11,7 @@ ProgramImpl::ProgramImpl(const Parameters& parameters, DeviceContext& device, Pr
                                           o_.bf16_logits);
         } else if (o_.causal_scoring) { // ScoreOptions::prompt_hidden_states: BF16 [layers][H]
             score_hidden_ = DeviceBuffer(static_cast<std::size_t>(c_.num_hidden_layers) * c_.hidden_size * 2);
+            score_beginning_.emplace(o_.prefill_chunk);
         }
         if (o_.dynamic_ablation) {
             // The gate's one byte a lane (ResidualCut::lane_on), every lane stock until a probe cuts it, and the probe's

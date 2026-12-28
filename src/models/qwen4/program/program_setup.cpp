@@ -768,6 +768,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         allocate(score_io_, plan_.score_io, allocated);
         allocate(score_hidden_, plan_.score_hidden, allocated);
         score_host_ = PinnedHostBuffer(plan_.score_io);
+        if (options_.resident_experts && !c_.lossless) { score_beginning_.emplace(static_cast<std::uint32_t>(chunk_)); }
     }
     init_ablation(allocated);
     constraint_host_.assign(static_cast<std::size_t>(lanes * max_width_), -1);

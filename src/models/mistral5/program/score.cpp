@@ -490,8 +490,8 @@ void Program::reset_memory_peaks() noexcept {
     expert_.reset_peak();
 }
 
-void Program::expect_score(const PreparedPrompt& window, const PreparedPrompt* next, std::uint32_t next_first,
-                           const ScoreOptions* next_options) {
+void Program::expect_score(const PreparedPrompt& window, std::uint32_t, const ScoreOptions&, const PreparedPrompt* next,
+                           std::uint32_t next_first, const ScoreOptions* next_options) {
     next_shares_.reset();
     if (!plan_.kept_state.bytes || !next || !next_options || !next_first) { return; }
     try {

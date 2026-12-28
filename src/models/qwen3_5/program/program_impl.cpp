@@ -141,6 +141,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
          workspace_plan.vision->general_capacity_bytes != workspace_plan.general_capacity)) {
         throw std::invalid_argument("Qwen3.5 workspace plan does not match startup features");
     }
+    if (keeps_score_beginning(plan)) { score_beginning.emplace(prefill_chunk); }
     if (execution_schedule.mtp_draft_confidence && parameters.model.offloaded_experts()) {
         // A verified draft column's prior cost against a round without drafts: with experts held
         // outside device memory its misses, Qwen3.5-122B design §0: ~10 ms a column against 13.8 ms
@@ -519,8 +520,40 @@ ProgramImpl::~ProgramImpl() noexcept {
     if (device.stream != nullptr) { (void)cudaStreamSynchronize(device.stream); }
 }
 
+std::optional<ScoreWindow> ProgramImpl::score_window(const PreparedPromptData& prompt, std::uint32_t first_target,
+                                                     const ScoreOptions& options) const {
+    const std::size_t tokens = prompt.token_ids.size();
+    if (tokens < 2 || tokens > capacity || first_target == 0 || first_target >= tokens || prompt.has_media()) { return std::nullopt; }
+    ScoreWindow window{.tokens = std::span<const TokenId>(prompt.token_ids), .first_target = first_target, .read_at = first_target - 1U,
+                       .prompt_end = score_prompt_end(first_target, options.shared_prompt)};
+    if (options.hidden_states_at_last_user_end) {
+        if (!options.prompt_templated || gate_tokens_.open < 0) { return std::nullopt; }
+        const auto end = ablate::last_user_end_in_prompt(window.tokens, first_target, gate_tokens_, {},
+                                                         [](std::uint64_t cumulative, std::uint64_t) { return cumulative; });
+        if (!end) { return std::nullopt; }
+        window.read_at = *end;
+    }
+    // A loop's passes, and whether its contrast applies (loop_lane_omega).
+    if (parameters.model.config().text.loop) {
+        window.kind = 2ULL * prompt.loop_passes + (options.prompt_templated && !options.prompt_thinking ? 1U : 0U);
+    }
+    return window;
+}
+
+void ProgramImpl::expect_score(const PreparedPromptData& window, std::uint32_t first_target, const ScoreOptions& options,
+                               const PreparedPromptData* next, std::uint32_t next_first, const ScoreOptions* next_options) {
+    score_plan.reset();
+    if (!score_beginning) { return; }
+    const auto here = score_window(window, first_target, options);
+    if (!here) { return; } // causal_score refuses it
+    std::optional<ScoreWindow> after;
+    if (next != nullptr && next_options != nullptr) { after = score_window(*next, next_first, *next_options); }
+    score_plan = score_beginning->begin(*here, after ? &*after : nullptr);
+}
+
 ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t first_target,
                                       const ScoreOptions& options) {
+    const auto expected = std::exchange(score_plan, std::nullopt);
     if (!causal_scoring || !score_hidden || !score_layer_hidden || !score_logprobs_host ||
         workspace_plan.causal_score == 0) {
         throw std::logic_error("Program was not constructed for causal scoring");
@@ -636,10 +669,27 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
     }
 
     try {
-        state = state_store->reserve_reset(device.stream);
-        if (!state) { throw std::bad_alloc(); }
-        address = text_kv_addresses->create_active(required_pages, 0, device.stream);
-        if (!address) { throw std::bad_alloc(); }
+        address = std::exchange(score_address, std::nullopt); // the last window's
+        std::optional<ScoreWindow> window;
+        ScoreBeginning::Plan beginning;
+        if (score_beginning) {
+            window    = score_window(prompt, first_target, options);
+            beginning = expected ? *expected : score_beginning->begin(window.value(), nullptr);
+        }
+        if (beginning.resumed != 0) {
+            state = state_store->reserve_destination();
+            if (!state) { throw std::bad_alloc(); }
+            state_images->copy_slot(state_store->physical_slot(score_image.value()), state_store->physical_slot(*state), device.stream);
+            state_store->activate_copied(*state);
+            text_kv_addresses->destructive_truncate(address.value(), beginning.resumed);
+        } else {
+            cleanup();
+            state = state_store->reserve_reset(device.stream);
+            if (!state) { throw std::bad_alloc(); }
+            // Room for any window that goes on from this one.
+            address = text_kv_addresses->create_active(score_beginning ? kv_pages_for_frontier(capacity) : required_pages, 0, device.stream);
+            if (!address) { throw std::bad_alloc(); }
+        }
         if (text_kv_addresses->bound_row(*address) != 0) {
             throw std::logic_error("causal score did not bind the unique Main KV row");
         }
@@ -765,9 +815,15 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
             work.reset();
         };
 
-        std::uint32_t cursor = 0;
+        std::uint32_t cursor = beginning.resumed;
         while (cursor < predictor_count) {
-            const std::uint32_t nominal = std::min(prefill_chunk, predictor_count - cursor);
+            if (beginning.save != 0 && cursor == beginning.save) {
+                if (!score_image) { score_image = state_store->reserve_destination(); }
+                state_images->copy_slot(state_slot, state_store->physical_slot(score_image.value()), device.stream);
+                score_beginning->saved(cursor);
+            }
+            const std::uint32_t nominal =
+                window ? score_beginning->call(*window, cursor) : std::min(prefill_chunk, predictor_count - cursor);
             execution::PrefillContext schedule_state{
                 {device, parameters, work, *state_images, nullptr, io, prefill_hidden,
                  prefill_chunk, proposal_head, execution_schedule},
@@ -863,6 +919,10 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
         if (unpackable != nullptr && std::exchange(*unpackable, 0) != 0) {
             throw std::runtime_error("a K or V row of the scored text has more values outside its exponent window "
                                      "than --kv-dtype bf16p can store exactly (--kv-dtype bf16 stores every row)");
+        }
+        if (window) {
+            score_beginning->finish(*window);
+            score_address = std::exchange(address, std::nullopt);
         }
         cleanup();
         return output;

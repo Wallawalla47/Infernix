@@ -163,7 +163,7 @@ private:
                     if constexpr (ModelContract::kFeatures.score_lookahead.built) {
                         std::lock_guard waiting(queue_mutex_);
                         const Job* next = waiting_.empty() ? nullptr : waiting_.front();
-                        instance_.program->expect_score(job->prompt, next ? &next->prompt : nullptr,
+                        instance_.program->expect_score(job->prompt, job->first_target, job->options, next ? &next->prompt : nullptr,
                                                         next ? next->first_target : 0, next ? &next->options : nullptr);
                     }
                     result = instance_.program->causal_score(std::move(job->prompt),

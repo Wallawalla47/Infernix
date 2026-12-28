@@ -47,6 +47,11 @@ struct ScoreOptions {
     // `prompt_thinking`: the rendering's thinking switch (the gate's threshold for that form).
     bool prompt_templated = false;
     bool prompt_thinking  = false;
+    // Other windows may have the same prompt part (/v1/score sets it): on the Qwen models and Inkling 2 a prompt of 1,024
+    // tokens or more then ends a prefill call of its own at its last multiple of 128 tokens, and the next window with
+    // that prompt goes on from there. The scores depend on this window alone, whether another one came before it or not.
+    // Mistral 5 Nano and Muse Glimmer reuse a shared beginning without it.
+    bool shared_prompt = false;
 };
 
 inline constexpr std::uint32_t kMaximumScoreLogitPositions = 256;

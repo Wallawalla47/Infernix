@@ -301,6 +301,11 @@ std::optional<runtime::prefix_cache::PersistResult> Program::prefix_shutdown_sav
     return impl_->prefix_shutdown_save();
 }
 
+void Program::expect_score(const PreparedPrompt& window, std::uint32_t first_target, const ScoreOptions& options,
+                           const PreparedPrompt* next, std::uint32_t next_first, const ScoreOptions* next_options) {
+    impl_->expect_score(window, first_target, options, next, next_first, next_options);
+}
+
 ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_target, const ScoreOptions& options) {
     return impl_->causal_score(std::move(prompt), first_target, options);
 }

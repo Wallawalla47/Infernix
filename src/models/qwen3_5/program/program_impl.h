@@ -21,6 +21,7 @@
 #include "models/qwen3_5/program/storage/draft_context.h"
 #include "models/qwen3_5/program/storage/kv_address_space.h"
 #include "models/qwen3_5/program/storage/state_store.h"
+#include "models/score_beginning.h"
 #include "models/qwen3_5/program/ledger_splits.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/vision.h"
@@ -467,6 +468,11 @@ public:
                                                const runtime::ResolvedExecutionOptions&);
     [[nodiscard]] ScoreResult causal_score(PreparedPromptData&&, std::uint32_t first_target,
                                            const ScoreOptions& options);
+    void expect_score(const PreparedPromptData& window, std::uint32_t first_target, const ScoreOptions& options,
+                      const PreparedPromptData* next, std::uint32_t next_first, const ScoreOptions* next_options);
+    // How a window's beginning compares with another's; without a value where causal_score refuses it.
+    [[nodiscard]] std::optional<ScoreWindow> score_window(const PreparedPromptData& prompt, std::uint32_t first_target,
+                                                          const ScoreOptions& options) const;
     [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit>);
     void release_units(std::span<const SequenceHandle>) noexcept;
     [[nodiscard]] BindingReservation start_binding(const RequestBasePlan&, runtime::LaneId,
@@ -687,6 +693,12 @@ public:
     std::unique_ptr<WeightsAhead> weights_ahead; // RoundState::weights_ahead
     qwen3_5::RoundState io;
     Tensor prefill_hidden;
+    // What a scoring window leaves for the next one: its keys and values in place, and a copy of its state image in a slot of
+    // its own (persistent_layout). `score_plan` is expect_score's answer for the next causal_score.
+    std::optional<ScoreBeginning> score_beginning;
+    std::optional<ScoreBeginning::Plan> score_plan;
+    std::optional<StateImageHandle> score_image;
+    std::optional<KVAddressSpaceHandle> score_address;
     std::optional<Tensor> score_hidden;
     std::optional<Tensor> score_layer_hidden; // causal scoring: ScoreOptions::prompt_hidden_states
     Tensor sampling_config;

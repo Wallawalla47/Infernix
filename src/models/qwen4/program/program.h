@@ -884,6 +884,10 @@ public:
     // top_k distribution and the candidates' log-probabilities (ScoreOptions).
     [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target,
                                            const ScoreOptions& options);
+    // The window that causal_score takes next and the one waiting behind it (nullptr: none), whose shared beginning is
+    // kept. With offloaded experts nothing is: the call end that it needs streams every expert once more.
+    void expect_score(const PreparedPrompt& window, std::uint32_t first_target, const ScoreOptions& options,
+                      const PreparedPrompt* next, std::uint32_t next_first, const ScoreOptions* next_options);
 
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
@@ -900,7 +904,7 @@ struct RuntimeTypes {
         .held_finish          = runtime::kBuilt,
         .binding_cancellation = runtime::absent("a media binding encodes over several polls, which see the cancellation"),
         .ablation_rebind      = runtime::absent("a cut rewinds the prompt in place"),
-        .score_lookahead      = runtime::absent("not built"),
+        .score_lookahead      = runtime::kBuilt,
         .tap_retries          = runtime::kBuilt,
         .device_snapshots     = runtime::absent("its prefix cache has no Device snapshot slots"),
         .queue_prefetch       = runtime::kBuilt,

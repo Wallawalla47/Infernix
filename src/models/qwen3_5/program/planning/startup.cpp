@@ -374,13 +374,13 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     const auto& parameters = *plan.parameters;
     const auto& config     = parameters.model.config().text;
 
-    // One StateImage per lane, plus the prefix cache's Device snapshot slots.
+    // One StateImage per lane, plus the prefix cache's Device snapshot slots, or the beginning that scoring windows share.
     if (!plan.context_cache.hybrid.device_snapshot_slots) {
         throw std::logic_error("Qwen3.5 context cache options are not normalized");
     }
     const std::int32_t state_image_slots = checked_i32(
         static_cast<std::uint64_t>(plan.max_concurrency) +
-            *plan.context_cache.hybrid.device_snapshot_slots,
+            *plan.context_cache.hybrid.device_snapshot_slots + (keeps_score_beginning(plan) ? 1U : 0U),
         "Qwen3.5 StateImage slot count exceeds int32");
     // Prefill buffers hold the widest step: the idle-wide-prefill width, else the chunk.
     const auto effective_prefill_chunk =

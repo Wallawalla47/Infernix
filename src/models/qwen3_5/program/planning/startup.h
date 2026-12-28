@@ -361,6 +361,13 @@ struct SequencePlanImpl {
     std::size_t device_reservation_bytes = 0;
 };
 
+// Whether a scoring window leaves its state for the next one (models/score_beginning.h), in a state image of its own. Not on the
+// lossless route, which scores a window in one call, nor with offloaded experts: the call end that it needs streams every expert
+// once more.
+[[nodiscard]] inline bool keeps_score_beginning(const SequencePlanImpl& plan) {
+    return plan.causal_scoring && !plan.execution_schedule.lossless && !plan.parameters->model.offloaded_experts();
+}
+
 struct SequencePlannerImpl {
     SequencePlanningInputs inputs;
     runtime::SequenceCapacityCurve curve;

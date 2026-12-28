@@ -227,7 +227,7 @@ public:
     [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first, const ScoreOptions& options);
     // Before causal_score(window): the window that waits behind it, or null. Its shared beginning is then kept while
     // `window` is computed. causal_score compares the token ids again before it reuses anything.
-    void expect_score(const PreparedPrompt& window, const PreparedPrompt* next, std::uint32_t next_first,
+    void expect_score(const PreparedPrompt& window, std::uint32_t, const ScoreOptions&, const PreparedPrompt* next, std::uint32_t next_first,
                       const ScoreOptions* next_options);
 
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&&, const runtime::ResolvedExecutionOptions&);

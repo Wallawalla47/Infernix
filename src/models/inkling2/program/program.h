@@ -507,6 +507,9 @@ public:
 
     // Teacher-forced scoring (ProgramOptions::causal_scoring; an idle Program).
     [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target, const ScoreOptions& options);
+    // The window that causal_score takes next and the one waiting behind it (nullptr: none), whose shared beginning is kept.
+    void expect_score(const PreparedPrompt& window, std::uint32_t first_target, const ScoreOptions& options,
+                      const PreparedPrompt* next, std::uint32_t next_first, const ScoreOptions* next_options);
 
     [[nodiscard]] MemoryUsage memory_usage() const noexcept;
     // What the start planned for the Program and the Program did not allocate (MemoryUsage::Device::reserved).
@@ -581,7 +584,7 @@ struct RuntimeTypes {
         .held_finish          = runtime::absent("a context transaction ends at its first poll"),
         .binding_cancellation = runtime::absent("not built: a cancelled request is released at the binding's poll"),
         .ablation_rebind      = runtime::absent("a cut rewinds the prompt in place"),
-        .score_lookahead      = runtime::absent("not built"),
+        .score_lookahead      = runtime::kBuilt,
         .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
         .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
         .queue_prefetch       = runtime::absent("not built: a binding restores what only the Host holds"),

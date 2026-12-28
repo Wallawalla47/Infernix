@@ -8,7 +8,7 @@
 //
 // Everything runs on the reproducible route, where a request's tokens depend on nothing but the request; `reply`, `next_turn`,
 // `tool_hold`, `waiting`, `turn_start`, `turn_start_pass`, `turn_start_paused`, `hold_end`, `side_by_side`, `free_lane` and
-// `slow_grammar` run on the default one, where every family keeps replies.
+// `slow_grammar` run on the default one, where every family keeps replies. `scoring` runs on both.
 //
 // In every scenario a Program foresees each prefill unit that completes a prompt (Program::prefill_may_complete).
 
@@ -21,6 +21,7 @@
 #include "models/conformance/plan.h"
 #include "models/conformance/reply.h"
 #include "models/conformance/requests.h"
+#include "models/conformance/scoring.h"
 #include "models/conformance/side_by_side.h"
 #include "models/conformance/slow_grammar.h"
 #include "models/conformance/ssd.h"

@@ -245,6 +245,11 @@ std::optional<runtime::prefix_cache::PersistResult> Program::save_prefix_cache_n
     return impl_->save_prefix_cache_now(abandoned);
 }
 
+void Program::expect_score(const PreparedPrompt& window, std::uint32_t first_target, const ScoreOptions& options,
+                           const PreparedPrompt* next, std::uint32_t next_first, const ScoreOptions* next_options) {
+    impl_->expect_score(window, first_target, options, next, next_first, next_options);
+}
+
 ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_target, const ScoreOptions& options) {
     impl_->interrupt_round();
     impl_->settle_deferred();

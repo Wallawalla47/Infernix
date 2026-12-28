@@ -12,6 +12,7 @@
 
 #include "models/qwen4/program/prefix/test_taps.h"
 #include "models/score_logits.h"
+#include "core/copy_batch.h"
 
 #include <algorithm>
 #include <atomic>
@@ -43,7 +44,59 @@ bool take_score_reserve_fault() noexcept {
 
 namespace infernix::models::qwen4::detail {
 
+std::optional<ScoreWindow> ProgramImpl::score_window(const PreparedPrompt& prompt, std::uint32_t first_target,
+                                                     const ScoreOptions& options) const {
+    const auto& data = qwen3_5::PreparedPromptAccess::view(prompt);
+    const std::size_t n = data.token_ids.size();
+    if (data.has_media() || n < 2 || n > options_.max_context || first_target == 0 || first_target >= n) { return std::nullopt; }
+    ScoreWindow window{.tokens = std::span<const TokenId>(data.token_ids), .first_target = first_target, .read_at = first_target - 1U,
+                       .prompt_end = score_prompt_end(first_target, options.shared_prompt)};
+    if (options.hidden_states_at_last_user_end) {
+        if (options_.gate_open_token < 0) { return std::nullopt; }
+        const auto end = ablate::last_user_end_in_prompt(window.tokens, first_target,
+                                                         {.open = options_.gate_open_token, .user = options_.gate_user_token,
+                                                          .end = options_.gate_end_token, .tool = options_.gate_tool_token},
+                                                         {}, [](std::uint64_t cumulative, std::uint64_t) { return cumulative; });
+        if (!end) { return std::nullopt; }
+        window.read_at = *end;
+    }
+    return window;
+}
+
+void ProgramImpl::expect_score(const PreparedPrompt& window, std::uint32_t first_target, const ScoreOptions& options,
+                               const PreparedPrompt* next, std::uint32_t next_first, const ScoreOptions* next_options) {
+    score_plan_.reset();
+    if (!score_beginning_) { return; }
+    const auto here = score_window(window, first_target, options);
+    if (!here) { return; } // causal_score refuses it
+    std::optional<ScoreWindow> after;
+    if (next != nullptr && next_options != nullptr) { after = score_window(*next, next_first, *next_options); }
+    score_plan_ = score_beginning_->begin(*here, after ? &*after : nullptr);
+}
+
+void ProgramImpl::copy_score_state(bool save) {
+    const std::vector<DeviceRange> ranges = state_ranges(0, true);
+    const auto padded = [](std::size_t bytes) { return (bytes + 255U) / 256U * 256U; };
+    if (!score_state_) {
+        std::size_t bytes = 0;
+        for (const DeviceRange& range : ranges) { bytes += padded(range.bytes); }
+        score_state_.emplace(bytes);
+    }
+    auto* host = static_cast<std::byte*>(score_state_->data());
+    CopyBatch copies(device_.stream, CopyBatch::Destinations::Distinct);
+    for (const DeviceRange& range : ranges) {
+        if (save) {
+            copies.add(host, range.data, range.bytes);
+        } else {
+            copies.add(range.data, host, range.bytes);
+        }
+        host += padded(range.bytes);
+    }
+    copies.flush();
+}
+
 ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t first_target, const ScoreOptions& options) {
+    const auto expected = std::exchange(score_plan_, std::nullopt);
     if (!options_.causal_scoring) { throw std::logic_error("Qwen4: the Program was not built for causal scoring"); }
     if (in_transaction() || pending_transaction_ != 0 || walk_.active ||
         std::any_of(lanes_.begin(), lanes_.end(), [](const Lane& lane) { return lane.phase != Phase::Free; })) {
@@ -120,6 +173,15 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
     // The prompt binds and prefills with no generated token (candidates RX-304): a scored prompt's calls project no head
     // and its final call samples nothing; the lossless route keeps the sampled one-token prefill, whose token is
     // discarded.
+    std::optional<ScoreWindow> window;
+    ScoreBeginning::Plan beginning;
+    if (score_beginning_) {
+        window        = score_window(prompt, first_target, options).value();
+        window->tokens = tokens; // the prompt moves on
+        beginning     = expected ? *expected : score_beginning_->begin(*window, nullptr);
+        // The pages of the beginning stay; without one the last window's go.
+        score_pages_.resize(std::min(score_pages_.size(), static_cast<std::size_t>(beginning.resumed) / kPagedKVPageSize));
+    }
     runtime::ResolvedExecutionOptions execution;
     execution.requested_output_tokens = 1;
     execution.allow_prefix_reuse      = false;
@@ -158,6 +220,16 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         return {};
     };
     try {
+        if (window) {
+            // The calls that this window has alone, from the kept state on.
+            Lane& lane = lanes_[0];
+            if (beginning.resumed != 0) { copy_score_state(false); }
+            lane.state_tokens = lane.counted_tokens = beginning.resumed;
+            const bool cut    = window->prompt_end > beginning.resumed;
+            lane.calls        = prefix::segment_ends(beginning.resumed, static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(chunk_),
+                                                     std::span<const std::uint32_t>(&window->prompt_end, cut ? 1U : 0U));
+            lane.next_call    = 0;
+        }
         scoring_ = true;
         // ScoreOptions::prompt_hidden_states: the call holding the last prompt position captures it (set_hidden_capture).
         if (options.prompt_hidden_states) {
@@ -166,6 +238,10 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             score_hidden_rows_.assign(c_.stored_layers(), 0);
         }
         for (;;) {
+            if (beginning.save != 0 && lanes_[0].state_tokens == beginning.save) {
+                copy_score_state(true);
+                score_beginning_->saved(beginning.save);
+            }
             PrefillProgress progress = advance_prefill(sequence, nullptr);
             if (progress.complete) {
                 if (progress.pending) { pending.emplace(std::move(*progress.pending)); }
@@ -278,8 +354,11 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             throw std::runtime_error("a K or V row of the scored text has more values outside its exponent window than "
                                      "--kv-dtype bf16p can store exactly (--kv-dtype bf16 stores every row)");
         }
+        if (window) { score_pages_ = std::exchange(lanes_[0].pages, {}); }
         if (const std::exception_ptr failure = release_sequence()) { std::rethrow_exception(failure); }
+        if (window) { score_beginning_->finish(*window); }
     } catch (...) {
+        score_pages_.clear();
         scoring_               = false;
         score_hidden_position_ = -1;
         // A tile's logits copies may still be in flight into the result and the staging above, which outlive this

@@ -2,6 +2,7 @@
 // shape. No Engine: the scores themselves come from Engine::score_tokens (perplexity's path).
 #include "infernix/types/score.h"
 #include "models/score_logits.h"
+#include "models/score_rows.h"
 #include "serve/score.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -633,6 +635,88 @@ void test_logits_cursor() {
 // DR-613: the host normalizer against an FP64 oracle that keeps the tail in the log domain. A token ahead of the rest
 // by 50 nats: the others hold 999 e^-50 ~ 1.9e-19 of the mass, below FP64's half ulp of 1, so log(1 + rest) gave 0
 // for it; its log-probability is -1.9e-19, a normal FP32 value.
+// The rows' numbers are those of one thread working through them in order, whatever the threads and the tiles: ties, masked entries,
+// near-certain tokens, candidates and captured rows. A failed row is reported by the first of them, and nothing of it is left for the
+// next window.
+void test_score_rows() {
+    using infernix::models::ScoreRows;
+    constexpr std::size_t kVocabulary = 5003, kRows = 3 * ScoreRows::kTileRows + 7;
+    std::mt19937 random(321);
+    std::normal_distribution<float> normal(0.0F, 4.0F);
+    std::vector<float> logits(kRows * kVocabulary);
+    std::vector<infernix::TokenId> targets(kRows);
+    infernix::ScoreOptions options;
+    options.top_k                   = 9;
+    options.candidates_per_position = 3;
+    options.logits_positions        = {0, 31, 32, static_cast<std::uint32_t>(kRows - 1)};
+    for (std::size_t r = 0; r < kRows; ++r) {
+        float* const row = logits.data() + r * kVocabulary;
+        for (std::size_t i = 0; i < kVocabulary; ++i) { row[i] = r % 5 == 1 ? std::round(normal(random)) : normal(random); }
+        if (r % 7 == 2) { row[r] = 90.0F; }
+        if (r % 3 == 0) { std::fill(row + 100, row + 4000, -std::numeric_limits<float>::infinity()); }
+        targets[r] = static_cast<infernix::TokenId>(r % 7 == 2 ? r : 4000 + r);
+        for (int c = 0; c < 3; ++c) { options.candidates.push_back(static_cast<infernix::TokenId>(random() % kVocabulary)); }
+    }
+    infernix::ScoreResult want;
+    for (std::size_t r = 0; r < kRows; ++r) {
+        const std::span<const float> row(logits.data() + r * kVocabulary, kVocabulary);
+        const auto norm = infernix::models::log_normalizer(row);
+        want.logprobs.push_back(static_cast<float>(norm.logprob(row[static_cast<std::size_t>(targets[r])])));
+        std::vector<infernix::TokenId> ids(kVocabulary);
+        for (std::size_t i = 0; i < kVocabulary; ++i) { ids[i] = static_cast<infernix::TokenId>(i); }
+        std::stable_sort(ids.begin(), ids.end(), [&](auto a, auto b) { return row[static_cast<std::size_t>(a)] > row[static_cast<std::size_t>(b)]; });
+        for (std::uint32_t k = 0; k < options.top_k; ++k) {
+            want.top_ids.push_back(ids[k]);
+            want.top_logprobs.push_back(static_cast<float>(norm.logprob(row[static_cast<std::size_t>(ids[k])])));
+        }
+        for (std::uint32_t c = 0; c < 3; ++c) {
+            want.candidate_logprobs.push_back(static_cast<float>(norm.logprob(row[static_cast<std::size_t>(options.candidates[3 * r + c])])));
+        }
+        if (std::find(options.logits_positions.begin(), options.logits_positions.end(), r) != options.logits_positions.end()) {
+            want.logits.insert(want.logits.end(), row.begin(), row.end());
+        }
+    }
+    const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    const auto run = [&](ScoreRows& rows, infernix::ScoreResult& out) {
+        for (std::size_t at = 0; at < kRows;) { // the head's slices end anywhere
+            const std::size_t count = std::min<std::size_t>({ScoreRows::kTileRows, kRows - at, at == 0 ? 5 : ScoreRows::kTileRows});
+            std::copy_n(logits.data() + at * kVocabulary, count * kVocabulary, rows.next());
+            rows.start(static_cast<std::uint32_t>(at), std::span(targets).subspan(at, count), options, out);
+            at += count;
+        }
+        rows.take(out);
+    };
+    for (const unsigned threads : {1U, 2U, 7U}) {
+        std::vector<float> memory(2 * ScoreRows::kTileRows * kVocabulary);
+        ScoreRows rows("scoring", memory.data(), kVocabulary, threads);
+        for (int window = 0; window < 2; ++window) {
+            infernix::ScoreResult got;
+            run(rows, got);
+            check(same(got.logprobs, want.logprobs) && got.top_ids == want.top_ids && same(got.top_logprobs, want.top_logprobs) &&
+                      same(got.candidate_logprobs, want.candidate_logprobs) && same(got.logits, want.logits),
+                  "score rows: " + std::to_string(threads) + " threads, window " + std::to_string(window));
+            rows.drop();
+        }
+        // A row that no window may score, then a whole window on the same threads.
+        const std::size_t bad = (40 + threads) * kVocabulary;
+        const float kept      = logits[bad];
+        logits[bad]           = std::numeric_limits<float>::quiet_NaN();
+        std::string error;
+        infernix::ScoreResult half;
+        try {
+            run(rows, half);
+        } catch (const std::runtime_error& failed) { error = failed.what(); }
+        logits[bad] = kept;
+        check(error == "scoring: the model produced a non-finite logit", "score rows: a NaN gave \"" + error + "\"");
+        rows.drop();
+        infernix::ScoreResult again;
+        run(rows, again);
+        check(same(again.logprobs, want.logprobs) && same(again.logits, want.logits), "score rows: the window after a failed one");
+    }
+}
+
 void test_log_normalizer() {
     using infernix::models::log_normalizer;
     std::vector<float> row(1000, 0.0F);
@@ -656,6 +740,7 @@ void test_log_normalizer() {
 
 int main() {
     test_log_normalizer();
+    test_score_rows();
     test_parse();
     test_refusals();
     test_response();

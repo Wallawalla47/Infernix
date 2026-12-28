@@ -23,6 +23,7 @@
 #include "core/plan_exceeded.h"
 #include "models/ablate/gate.h"
 #include "models/ablate/request_gate.h"
+#include "models/score_beginning.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "runtime/speculative/copy_cooldown.h"
 #include "runtime/speculative/copy_offer.h"
@@ -1809,6 +1810,8 @@ private:
     // Zeroes a slot's recurrent state, PLE convolution history, QSA tails (and exact-window tags) and
     // penalty counts.
     void reset_slot(std::uint32_t slot);
+    // What a lane's state consists of beside its KV pages: of the KV windows the tags alone, or every plane.
+    [[nodiscard]] std::vector<DeviceRange> state_ranges(std::uint32_t slot, bool whole_windows) const;
 
     std::byte* host_io() const { return static_cast<std::byte*>(io_host_.data()); }
 
@@ -3434,6 +3437,11 @@ private:
     // first position (score_column_: forward_call's; a layer walk's chunks carry their own).
     DeviceBuffer score_residuals_, score_logits_, score_logits16_, score_io_, score_hidden_;
     PinnedHostBuffer score_host_{1};
+    // What a scoring window leaves for the next one: the pages of its keys and values, and a copy of its state on the host.
+    // `score_plan_` is expect_score's answer for the next causal_score.
+    std::optional<ScoreBeginning> score_beginning_;
+    std::optional<ScoreBeginning::Plan> score_plan_;
+    std::optional<PinnedHostBuffer> score_state_;
     bool scoring_                = false;
     std::int32_t score_column_   = 0;
     // ScoreOptions::prompt_hidden_states: the scored prompt's last position (-1: none) and how often each layer's row
@@ -3555,6 +3563,13 @@ private:
 
 public:
     ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target, const ScoreOptions& options);
+    void expect_score(const PreparedPrompt& window, std::uint32_t first_target, const ScoreOptions& options,
+                      const PreparedPrompt* next, std::uint32_t next_first, const ScoreOptions* next_options);
+    // How a window's beginning compares with another's; without a value where causal_score refuses it.
+    [[nodiscard]] std::optional<ScoreWindow> score_window(const PreparedPrompt& prompt, std::uint32_t first_target,
+                                                          const ScoreOptions& options) const;
+    // Lane 0's recurrent state, convolution tails and KV windows to the kept copy, or back.
+    void copy_score_state(bool save);
 
 private:
     // ---- /v1/decide (constraint.cpp) ----
@@ -3677,6 +3692,7 @@ private:
     std::unique_ptr<LinearAttentionStatePool> gdn_;
     prefix::KvPageGeometry kv_geometry_;
     std::unique_ptr<DeviceKVPagePool> pool_;
+    std::vector<DeviceKVPageLease> score_pages_; // of the last scoring window (causal_score): they go back before their pool
     std::unique_ptr<KVExecutionTablePool> tables_;
     // N-gram trees (verify_paths): the side rows' table rows, their copy-on-write pages (two a side row, in row
     // order) and the reservation they came from, and a tree's acceptance io.

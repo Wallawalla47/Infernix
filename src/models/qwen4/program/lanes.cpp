@@ -345,8 +345,12 @@ std::uint32_t ProgramImpl::kv_grow_pages() const noexcept {
 
 void ProgramImpl::reset_slot(std::uint32_t slot) {
     // One launch: a driver call a range held a cold prompt's binding for about 80 of them (Qwen4-35B-A3B).
+    zero_device_ranges(state_ranges(slot, false), device_.stream);
+}
+
+std::vector<DeviceRange> ProgramImpl::state_ranges(std::uint32_t slot, bool whole_windows) const {
     std::vector<DeviceRange> cleared;
-    cleared.reserve(2ULL * c_.gdn_layers + 2ULL * c_.attention_layers + 3U);
+    cleared.reserve(2ULL * c_.gdn_layers + (whole_windows ? 6ULL : 2ULL) * c_.attention_layers + 7U);
     for (std::uint32_t l = 0; l < c_.gdn_layers; ++l) {
         for (const Tensor& state : {gdn_->conv_slot(l, static_cast<std::int32_t>(slot)),
                                     gdn_->recurrent_slot(l, static_cast<std::int32_t>(slot))}) {
@@ -359,13 +363,14 @@ void ProgramImpl::reset_slot(std::uint32_t slot) {
     const std::size_t tail_bytes = static_cast<std::size_t>(di_) * (r_ - 1) * 2;
     for (std::uint32_t l = 0; l < c_.attention_layers + (mtp_ ? 1U : 0U); ++l) {
         cleared.push_back({static_cast<std::byte*>(tails_backing_.p) + (l * lanes + slot) * tail_bytes, tail_bytes});
-        if (window_geometry_.present()) { // the window's tags: no earlier history's row is read
-            const std::size_t tags = window_geometry_.lane_bytes(4);
-            cleared.push_back({static_cast<std::byte*>(window_backing_.p) + window_geometry_.plane_offset(l, 4) + slot * tags,
-                               tags});
+        // The window's tags: without them no earlier history's row is read.
+        for (int plane = whole_windows ? 0 : 4; window_geometry_.present() && plane < 5; ++plane) {
+            const std::size_t bytes = window_geometry_.lane_bytes(plane);
+            cleared.push_back({static_cast<std::byte*>(window_backing_.p) + window_geometry_.plane_offset(l, plane) + slot * bytes,
+                               bytes});
         }
     }
-    zero_device_ranges(cleared, device_.stream);
+    return cleared;
 }
 
 void ProgramImpl::bind_token_counts(Lane& lane, std::uint32_t index) {

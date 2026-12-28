@@ -133,6 +133,10 @@ set_property(TEST infernix_regex_choice_oracle_test APPEND PROPERTY LABELS cpu)
 infernix_add_test(infernix_digest_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/test_digest.cpp"
   LIBRARIES infernix_model_runtime)
+# The beginning that scoring windows share (models/score_beginning.h).
+infernix_add_test(infernix_score_beginning_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/test_score_beginning.cpp"
+  LIBRARIES infernix_model_runtime)
 # The guard on a tool call that never ends (models/call_loop.h).
 infernix_add_test(infernix_call_loop_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/test_call_loop.cpp"

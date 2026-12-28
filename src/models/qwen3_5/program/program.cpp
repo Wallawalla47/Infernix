@@ -128,6 +128,12 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
                                options);
 }
 
+void Program::expect_score(const PreparedPrompt& window, std::uint32_t first_target, const ScoreOptions& options,
+                           const PreparedPrompt* next, std::uint32_t next_first, const ScoreOptions* next_options) {
+    impl_->expect_score(PreparedPromptAccess::view(window), first_target, options,
+                        next != nullptr ? &PreparedPromptAccess::view(*next) : nullptr, next_first, next_options);
+}
+
 void Program::set_turn_tokens(TokenId open, TokenId user, TokenId end, TokenId tool) {
     impl_->gate_tokens_ = {.open = open, .user = user, .end = end, .tool = tool};
 }

@@ -10,6 +10,8 @@
 #include "core/content_hash.h"
 #include "models/ablate/gate.h"
 #include "models/encoded_runs.h"
+#include "models/score_beginning.h"
+#include "models/score_rows.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/layout.h"
@@ -906,6 +908,13 @@ public:
 
     // ---------------------------------------------------------------- scoring
     ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target, const ScoreOptions& options);
+    void expect_score(const PreparedPrompt& window, std::uint32_t first_target, const ScoreOptions& options,
+                      const PreparedPrompt* next, std::uint32_t next_first, const ScoreOptions* next_options);
+    // How a window's beginning compares with another's; without a value where it takes none.
+    [[nodiscard]] std::optional<ScoreWindow> score_window(const PreparedPromptData& prompt, std::uint32_t first_target,
+                                                          const ScoreOptions& options) const;
+    // Lane 0's convolution rings and windows to the kept copy, or back.
+    void copy_score_state(bool save);
 
     // ---------------------------------------------------------------- diagnostics
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept {
@@ -2103,6 +2112,14 @@ private:
     DeviceBuffer unpackable_;
     DeviceBuffer window_codes_, window_side_; // quantized windows: [lanes][planes][kWindowRows][bytes] (StateView)
     DeviceBuffer score_ids_; // ScoreOptions::argmax_only: a head slice's top token ids
+    // Scoring's two tiles of logits rows in pinned memory (51 MB) and the threads that work on them, from the first scored window on.
+    std::unique_ptr<PinnedHostBuffer> score_tiles_;
+    std::unique_ptr<ScoreRows> score_rows_;
+    // What a scoring window leaves for the next one: lane 0's KV pages, and a copy of its state on the host. `score_plan_` is
+    // expect_score's answer for the next causal_score.
+    std::optional<ScoreBeginning> score_beginning_;
+    std::optional<ScoreBeginning::Plan> score_plan_;
+    std::optional<PinnedHostBuffer> score_state_;
     std::uint32_t* host_unpackable_ = nullptr; // unpackable_ on its way to unpackable_seen_ (synchronize_seen)
     std::array<std::uint32_t, kMaximumConcurrency> unpackable_seen_ = [] {
         std::array<std::uint32_t, kMaximumConcurrency> a{};

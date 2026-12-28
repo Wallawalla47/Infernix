@@ -144,6 +144,9 @@ struct PositionDivergence {
     bool top1_match           = false;
     // Evaluated minus reference negative log-likelihood of the target token.
     double delta_nll = 0.0;
+    // By how much the larger of the two top masses passes 1, as rounding lets it (at most kTopMassOvershoot): such a row's bound can lie
+    // that much below the true divergence, below 0 even.
+    double excess = 0.0;
 };
 
 // reference_logprobs and evaluated_logprobs hold the reference's top tokens' log-probabilities
@@ -177,6 +180,8 @@ private:
         double kl_squares          = 0.0;
         double delta_nll           = 0.0;
         double reference_top_mass  = 0.0;
+        std::uint64_t rounded      = 0; // positions with an excess
+        double largest_excess      = 0.0;
         void add(const PositionDivergence& value);
         void add(const Sums& other);
         [[nodiscard]] nlohmann::json to_json() const;

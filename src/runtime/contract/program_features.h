@@ -88,7 +88,7 @@ struct ProgramFeatureCheck {
                       { progress.ablation_restart } -> std::convertible_to<bool>;
                   }), "kFeatures.ablation_rebind and PrefillProgress::ablation_restart disagree");
     static_assert(detail::agrees(kDeclared.score_lookahead, requires(Program& p, const Prompt& prompt, const ScoreOptions& options) {
-                      p.expect_score(prompt, &prompt, std::uint32_t{1}, &options);
+                      p.expect_score(prompt, std::uint32_t{1}, options, &prompt, std::uint32_t{1}, &options);
                   }), "kFeatures.score_lookahead and Program::expect_score disagree");
     static_assert(detail::agrees(kDeclared.tap_retries, requires(Stats& stats) { stats.taps_retried; }),
                   "kFeatures.tap_retries and the prefix cache's taps_retried disagree");

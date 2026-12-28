@@ -313,6 +313,11 @@ void reference_rows() {
         }
         require(position_divergence(top, top, true, 1.0e-7F, -1.0F).delta_nll > 0.0,
                 "a target FP32 rounding puts just above 0 is used as it is");
+        // IC-285: a row whose mass passes 1 by rounding says by how much; a proper one says nothing.
+        const std::array<float, 1> whole{0.0F}, above{5.0e-5F};
+        const auto rounded = position_divergence(whole, above, true, -1.0F, -1.0F);
+        require(rounded.kl < 0.0 && rounded.excess > 4.9e-5 && rounded.excess < 5.1e-5, "the excess of a rounded row");
+        require(position_divergence(top, top, true, -1.0F, -1.0F).excess == 0.0, "a proper row has no excess");
     }
     // RX-362: bytes after the end marker are refused by finish() and by the try_next iteration (certify's reader),
     // told apart from a missing marker; a clean file and an early stop still read.

@@ -41,7 +41,9 @@ is at least that long and the workspace fits; where it does not fit,
 2,048, 1,024 or 512 is taken, and otherwise (also with `fp8-blocked`,
 `--lossless` or a context below 4,096) 128 or a shorter context. A window
 whose first 1,024 tokens or more repeat the previous window's keeps their
-state from the second such window on, with the same scores. It uses the full
+state from the second such window on, with the same scores (on the Qwen
+models with experts in VRAM and on Inkling 2 the state at a call's end, so
+the repeated tokens have to fill a prefill chunk; not with `--lossless`). It uses the full
 vocabulary and does not need a proposal head. Outside lossless mode, with `prompt_hidden_states`
 the C++ scoring API returns each block's next normalized mixer input,
 using the normalized readout for the last block.
