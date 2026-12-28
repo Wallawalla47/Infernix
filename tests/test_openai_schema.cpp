@@ -1106,6 +1106,30 @@ int test_reasoning_and_extensions() {
     body["reasoning_effort"] = "xhigh";
     failures += check(parse(body).generation.reasoning_effort == RequestedReasoningEffort::XHigh,
                       "explicit reasoning_effort still reaches the Engine");
+    // IC-116: a number is the template's own scale (Inkling 2's), top level or among the template's parameters; 0 is `none`.
+    for (const bool nested : {false, true}) {
+        body = base_request();
+        (nested ? body["chat_template_kwargs"]["reasoning_effort"] : body["reasoning_effort"]) = 0.35;
+        const infernix::PromptInput scaled = prompt(parse(body).generation);
+        failures += check(!scaled.options.reasoning_effort && scaled.options.enable_thinking == true &&
+                              Json::parse(scaled.options.chat_template_kwargs_json).value("reasoning_effort", 0.0) == 0.35,
+                          "a numeric reasoning_effort reaches the template as it is");
+        (nested ? body["chat_template_kwargs"]["reasoning_effort"] : body["reasoning_effort"]) = 0;
+        failures += check(prompt(parse(body).generation).options.reasoning_effort == infernix::ReasoningEffort::None, "an effort of 0 is none");
+        (nested ? body["chat_template_kwargs"]["reasoning_effort"] : body["reasoning_effort"]) = 1.5;
+        failures += check(api_error([&] { (void)prompt(parse(body).generation); }).code == "invalid_template_option", "an effort above 1 is refused");
+    }
+    body                                             = base_request();
+    body["reasoning_effort"]                         = 0.35;
+    body["chat_template_kwargs"]["reasoning_effort"] = 0.5;
+    failures += check(api_error([&] { (void)parse(body); }).code == "conflicting_template_option", "two different numeric efforts conflict");
+    body                    = base_request();
+    body["reasoning_effort"] = 0.35;
+    body["enable_thinking"]  = false;
+    failures += check(api_error([&] { (void)prompt(parse(body).generation); }).code == "conflicting_template_option", "a numeric effort with thinking off conflicts");
+    body                    = base_request();
+    body["reasoning_effort"] = Json::array();
+    failures += check(api_error([&] { (void)parse(body); }).param == "reasoning_effort", "an effort is a string or a number");
     body = base_request();
     body["messages"].push_back(Json{{"role", "assistant"},
                                     {"content", "answer"},

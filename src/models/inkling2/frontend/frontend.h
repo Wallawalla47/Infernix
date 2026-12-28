@@ -73,8 +73,11 @@ struct PreparedPromptData {
     std::vector<runtime::prefix_cache::TapHint> tap_hints;
     // False: the prompt neither reuses nor publishes cached state (Engine::prepare_tokens without a prefix identity).
     bool reusable = true;
-    // The prompt ends with the answer's opener (PromptOptions::open_answer): the reply starts inside its answer.
+    // The prompt ends inside an answer: behind its opener (PromptOptions::open_answer), or behind the text of a final assistant message
+    // that the reply continues. The reply starts inside its answer.
     bool answer_opened = false;
+    // The first token of that continued message (0: none): what a grammar reads of the turn before the reply.
+    std::uint32_t continued_from = 0;
     // --dynamic-ablation: a chat prompt the template rendered for a reply, whose gate reads its user messages; false for
     // raw tokens and the Engine's next-turn history pass (they run stock). `gate_thinking`: its form for the gate's
     // thresholds (false: the template's lowest effort, "none"; true: every other effort).

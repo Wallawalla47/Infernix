@@ -949,8 +949,9 @@ TemplateOptions parse_template_options(const Json& body) {
 
 void parse_reasoning_effort(const Json& body, GenerationRequest& output) {
     if (!body.contains("reasoning_effort") || body.at("reasoning_effort").is_null()) { return; }
+    if (body.at("reasoning_effort").is_number()) { return; } // a template's parameter (merge_numeric_effort)
     if (!body.at("reasoning_effort").is_string()) {
-        bad_request("reasoning_effort must be a string or null", "reasoning_effort");
+        bad_request("reasoning_effort must be a string, a number or null", "reasoning_effort");
     }
     const std::string value = body.at("reasoning_effort").get<std::string>();
     // Client aliases for "use the server-configured level" are accepted as an omitted request.
@@ -962,6 +963,17 @@ void parse_reasoning_effort(const Json& body, GenerationRequest& output) {
                     "reasoning_effort");
     }
     output.reasoning_effort = *parsed;
+}
+
+// A numeric effort is the chat template's own parameter: it goes where chat_template_kwargs would have put it.
+void merge_numeric_effort(const Json& body, GenerationRequest& output) {
+    if (!body.contains("reasoning_effort") || !body.at("reasoning_effort").is_number()) { return; }
+    Json kwargs = output.chat_template_kwargs_json.empty() ? Json::object() : Json::parse(output.chat_template_kwargs_json);
+    if (kwargs.contains("reasoning_effort") && !kwargs.at("reasoning_effort").is_null() && kwargs.at("reasoning_effort") != body.at("reasoning_effort")) {
+        bad_request("conflicting reasoning_effort values", "reasoning_effort", "conflicting_template_option");
+    }
+    kwargs["reasoning_effort"]       = body.at("reasoning_effort");
+    output.chat_template_kwargs_json = kwargs.dump();
 }
 
 void parse_stream_options(const Json& body, OpenAIChatRequest& output) {
@@ -1038,6 +1050,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     output.generation.enable_thinking           = template_options.enable_thinking;
     output.generation.preserve_thinking         = template_options.preserve_thinking;
     output.generation.chat_template_kwargs_json = template_options.kwargs_json;
+    merge_numeric_effort(body, output.generation);
     parse_openai_thinking_budget(body, output.generation);
     if (body.contains("response_format") && !body["response_format"].is_null())
         parse_json_output_format(body["response_format"], output.generation, "response_format",

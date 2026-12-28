@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace infernix::models::inkling2 {
@@ -252,6 +253,20 @@ struct Frontend::Impl {
         return out;
     }
 
+    // The first token of the model's message that ends `ids`: behind the end of a turn, or the first of its blocks in a row.
+    [[nodiscard]] std::uint32_t last_reply(std::span<const TokenId> ids) const {
+        std::size_t begin = ids.size();
+        for (std::size_t i = ids.size(); i-- > 0 && ids[i] != markers.end_of_turn;) {
+            if (ids[i] == markers.message_model) {
+                begin = i;
+            } else if (std::find(message_starts.begin(), message_starts.end(), ids[i]) != message_starts.end()) {
+                break;
+            }
+        }
+        if (begin == ids.size()) { throw std::invalid_argument("chat template does not show the continued message"); }
+        return static_cast<std::uint32_t>(begin);
+    }
+
     Impl(const FrontendResources& resources, const FrontendOptions& options)
         : tokenizer(resources.tokenizer),
           tmpl(std::string(resources.chat_template_jinja), "chat_template.jinja"),
@@ -453,9 +468,6 @@ struct Frontend::Impl {
     [[nodiscard]] Json context(const PromptInput& input, std::vector<const OwnedMedia*>& media) const {
         const PromptOptions& options = input.options;
         const bool history_only      = options.continuation == PromptContinuationMode::NextTurnHistory;
-        if (options.continuation != PromptContinuationMode::NewAssistantTurn && !history_only) {
-            throw std::invalid_argument("Inkling 2 renders a new assistant turn or a next turn's history only");
-        }
         const auto has_media = [](const ChatMessage& message) {
             return std::any_of(message.parts.begin(), message.parts.end(),
                                [](const MessagePart& part) { return part.kind == MessagePartKind::Media; });
@@ -464,6 +476,14 @@ struct Frontend::Impl {
                              std::any_of(input.messages.begin(), input.messages.end(), has_media))) {
             throw std::invalid_argument("next-turn history requires text messages ending with an assistant reply");
         }
+        if (options.continuation == PromptContinuationMode::ContinueFinalAssistant) {
+            const ChatMessage* last = input.messages.empty() ? nullptr : &input.messages.back();
+            if (options.open_answer) { throw std::invalid_argument("an open answer needs a new assistant turn"); }
+            if (last == nullptr || last->role != ChatRole::Assistant || !last->tool_calls.empty() || has_media(*last) ||
+                std::all_of(last->parts.begin(), last->parts.end(), [](const MessagePart& part) { return part_text(part).empty(); })) {
+                throw std::invalid_argument("a continued assistant message must be the last one and hold answer text alone");
+            }
+        }
         Json out = parse_object(options.chat_template_kwargs_json, "chat_template_kwargs");
         if (options.reasoning_effort) {
             out["reasoning_effort"] = reasoning_effort_name(*options.reasoning_effort);
@@ -471,13 +491,28 @@ struct Frontend::Impl {
             out["reasoning_effort"] = "none"; // the template's lowest effort (it does not turn thinking off)
         }
         Json messages = Json::array();
+        // The template looks for each result's function through the whole conversation, unless the result names it. The names as it would
+        // write them: of every call with the result's id, one behind the other.
+        std::unordered_map<std::string_view, std::string> called;
+        for (const ChatMessage& message : input.messages) {
+            for (const ToolCall& call : message.tool_calls) {
+                if (!call.id.empty()) { called[call.id] += call.name; }
+            }
+        }
+        const auto name_result = [&](Json& message, std::string_view id) {
+            if (const auto found = called.find(id); found != called.end() && !found->second.empty()) { message["name"] = found->second; }
+        };
         for (const ChatMessage& message : input.messages) {
             messages.push_back(message_json(message, vision ? &media : nullptr));
+            if (message.role == ChatRole::Tool) { name_result(messages.back(), message.tool_call_id); }
         }
         if (history_only) {
             const ChatMessage& reply = input.messages.back();
             Json probe{{"role", reply.tool_calls.empty() ? "user" : "tool"}, {"content", ""}};
-            if (!reply.tool_calls.empty()) { probe["tool_call_id"] = reply.tool_calls.front().id; }
+            if (!reply.tool_calls.empty()) {
+                probe["tool_call_id"] = reply.tool_calls.front().id;
+                name_result(probe, reply.tool_calls.front().id);
+            }
             messages.push_back(std::move(probe));
         }
         out["messages"] = std::move(messages);
@@ -555,15 +590,32 @@ struct Frontend::Impl {
         if (by_position) { check_media_order(ctx, rendered, image_items, control); }
         check_control(control, "tokenization");
         Rendered out;
-        // The answer's opener's two tokens follow the rendered text: its encoding takes the rest of `max_tokens`.
+        // The answer's opener's two tokens follow the rendered text: its encoding takes the rest of `max_tokens`. The two that end a
+        // continued message are taken off again.
         const std::size_t opener = input.options.open_answer ? 2U : 0U;
+        const bool continued     = input.options.continuation == PromptContinuationMode::ContinueFinalAssistant;
+        const std::size_t most   = !continued ? (max_tokens > opener ? max_tokens - opener : 0U)
+                                              : max_tokens + std::min<std::size_t>(2U, std::numeric_limits<std::size_t>::max() - max_tokens);
         out.ids = tokenizer
-                      ->encode_with_boundaries(rendered.text, {},
-                                               {.parse_added_tokens = true,
-                                                .max_tokens         = max_tokens > opener ? max_tokens - opener : 0U},
+                      ->encode_with_boundaries(rendered.text, {}, {.parse_added_tokens = true, .max_tokens = most},
                                                rendered.literal_spans)
                       .input_ids;
         out.text = std::move(rendered.text);
+        if (continued) {
+            // The model goes on behind the message's text: its last block and its turn stay open.
+            constexpr std::string_view end = "<|end_message|><|content_model_end_sampling|>";
+            const std::size_t n            = out.ids.size();
+            if (n >= most) { // cut: longer than the caller takes
+                out.ids.resize(std::min(n, max_tokens));
+                return out;
+            }
+            if (n < 2 || out.ids[n - 2] != markers.end_message || out.ids[n - 1] != markers.end_of_turn || !out.text.ends_with(end)) {
+                throw std::invalid_argument("chat template does not end the continued message");
+            }
+            out.ids.resize(n - 2);
+            out.text.resize(out.text.size() - end.size());
+            return out;
+        }
         if (input.options.continuation == PromptContinuationMode::NextTurnHistory) {
             // The reply's block ends its turn (<|content_model_end_sampling|>) and the probe's opener follows it: the
             // prompt keeps that opener, a control token whatever the next request opens with, so the pass's last state
@@ -728,7 +780,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     }
     data->token_ids     = std::move(rendered.ids);
     data->tools         = impl_->tool_names(input.options);
-    data->answer_opened = input.options.open_answer;
+    const bool continued = input.options.continuation == PromptContinuationMode::ContinueFinalAssistant;
+    data->answer_opened  = input.options.open_answer || continued;
+    if (continued) { data->continued_from = impl_->last_reply(data->token_ids); }
     data->gateable      = input.options.continuation != PromptContinuationMode::NextTurnHistory;
     // The rendered effort (context()): "none" for an explicit none, or thinking turned off without an effort.
     data->gate_thinking = input.options.reasoning_effort ? *input.options.reasoning_effort != ReasoningEffort::None
@@ -878,7 +932,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     if (!prompt) { throw std::invalid_argument("output session needs a prepared prompt"); }
     // The constrained route (constraints.h): a content constraint, a tool policy, or both.
     const std::optional<ToolPolicy> tools = select_tool_policy(prompt.data().tools.get(), tool_choice, constraint.has_value());
-    if (prompt.data().answer_opened && (constraint || tools)) {
+    const std::uint32_t continued = prompt.data().continued_from;
+    if (prompt.data().answer_opened && continued == 0 && (constraint || tools)) {
         // The grammars frame a whole turn; a prompt that opened the answer (/v1/decide) takes token constraints only.
         throw std::invalid_argument("a prompt that opens the answer takes no output constraint or tool policy");
     }
@@ -894,9 +949,18 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
                                {}, source);
         }
         try {
-            // A new grammar's token-mask compile runs beside the prefill (GrammarCompiler::Compile::Deferred).
+            // A new grammar's token-mask compile runs beside the prefill (GrammarCompiler::Compile::Deferred). Before a continued
+            // message it is made now: the message is the turn's beginning, which the grammar reads and may refuse.
             matcher = compile_turn_grammar(impl_->grammars(), impl_->markers, constraint, tools ? &*tools : nullptr,
-                                           text::GrammarCompiler::Compile::Deferred);
+                                           continued == 0 ? text::GrammarCompiler::Compile::Deferred : text::GrammarCompiler::Compile::Now);
+            if (continued != 0) {
+                try {
+                    matcher->accept(std::span<const TokenId>(prompt.data().token_ids).subspan(continued));
+                } catch (const std::logic_error&) {
+                    throw RequestError(kind, "the continued assistant message is not a beginning of an answer under this output constraint", {}, source);
+                }
+                matcher->confirm();
+            }
         } catch (const RequestError&) {
             throw;
         } catch (const std::invalid_argument& error) {

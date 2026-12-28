@@ -368,9 +368,82 @@ int main() {
         PromptInput image = question;
         image.messages.back().parts.push_back({.kind = infernix::MessagePartKind::Media});
         check(throws([&] { (void)frontend.prepare(image); }), "an image is refused");
+        // A final assistant message is continued (PF-07): the prompt is the history's without the two tokens that end the message, and the
+        // reply starts inside its answer. A message without answer text, with calls or that is not the last one is refused.
+        const auto continued = [&](ChatMessage last) {
+            PromptInput input = question;
+            input.messages.push_back(std::move(last));
+            input.options.continuation = infernix::PromptContinuationMode::ContinueFinalAssistant;
+            return input;
+        };
+        for (const bool thought : {false, true}) {
+            ChatMessage begun{.role = ChatRole::Assistant, .parts = {{.text = "It will rain in"}}};
+            if (thought) { begun.reasoning_content = "The forecast says rain."; }
+            PromptInput history = question;
+            history.messages.push_back(begun);
+            history.messages.push_back({.role = ChatRole::User, .parts = {{.text = "And then?"}}});
+            const auto whole                  = frontend.render(history, 1U << 20).ids;
+            const ink::PreparedPrompt prepared = frontend.prepare(continued(begun));
+            const auto ids                    = prepared.token_ids();
+            check(ids.size() + 2 < whole.size() && std::equal(ids.begin(), ids.end(), whole.begin()) &&
+                      whole[ids.size()] == tokenizer->find_added_token("<|end_message|>")->id &&
+                      whole[ids.size() + 1] == tokenizer->find_added_token("<|content_model_end_sampling|>")->id,
+                  "a continued message is the history's, left open");
+            check(prepared.data().answer_opened && !prepared.summary().opens_reasoning &&
+                      ids[prepared.data().continued_from] == tokenizer->find_added_token("<|message_model|>")->id &&
+                      std::count(ids.begin() + prepared.data().continued_from, ids.end(), tokenizer->find_added_token("<|message_model|>")->id) == (thought ? 2 : 1),
+                  "the reply starts inside its answer, and the message is known from its first block on");
+            ink::OutputSession session = frontend.make_output_session(prepared, {});
+            const auto rest            = tokenizer->encode(" Oslo.", {.parse_added_tokens = false});
+            (void)session.preview_model(std::vector<TokenId>(rest.begin(), rest.end()), 100, infernix::FinishReason::OutputLimit);
+            std::string content;
+            for (const auto& piece : session.commit_preview()) { content += piece.text; }
+            check(content == " Oslo.", "its first tokens are the answer's: " + content);
+        }
+        {
+            const infernix::OutputConstraint object = infernix::OutputConstraint::json_object();
+            const ink::PreparedPrompt json  = frontend.prepare(continued({.role = ChatRole::Assistant, .parts = {{.text = R"({"city": "Os)"}}}));
+            const ink::PreparedPrompt prose = frontend.prepare(continued({.role = ChatRole::Assistant, .parts = {{.text = "It will"}}}));
+            check(frontend.make_output_session(json, {}, {}, {}, object).constrained(), "a grammar goes on behind the beginning of an object");
+            check(throws([&] { (void)frontend.make_output_session(prose, {}, {}, {}, object); }), "a message that begins no object is refused under one");
+            check(!throws([&] { (void)frontend.make_output_session(json, {}, {}, {}, object); }), "and leaves the grammar as it was");
+        }
         PromptInput continuation = question;
         continuation.options.continuation = infernix::PromptContinuationMode::ContinueFinalAssistant;
-        check(throws([&] { (void)frontend.prepare(continuation); }), "a continuation mode is refused");
+        check(throws([&] { (void)frontend.prepare(continuation); }), "a user's message is not continued");
+        check(throws([&] { (void)frontend.prepare(continued({.role = ChatRole::Assistant, .parts = {{.text = ""}}, .reasoning_content = "Hm."})); }),
+              "nor a message without answer text");
+        ChatMessage calling{.role = ChatRole::Assistant, .parts = {{.text = "Checking."}}};
+        calling.tool_calls.push_back({.id = "call_0", .name = "get_forecast", .arguments_json = "{}"});
+        check(throws([&] { (void)frontend.prepare(continued(calling)); }), "nor one with calls");
+        {
+            // At the context's limit: a prompt that fits is not refused for the two tokens it does not keep.
+            const auto fits = frontend.prepare(continued({.role = ChatRole::Assistant, .parts = {{.text = "It will rain in"}}})).token_ids().size();
+            for (const std::size_t limit : {fits, fits - 1}) {
+                const ink::Frontend tight(resources, {.max_context = static_cast<std::uint32_t>(limit)});
+                check(throws([&] { (void)tight.prepare(continued({.role = ChatRole::Assistant, .parts = {{.text = "It will rain in"}}})); }) == (limit < fits),
+                      "a continued prompt of " + std::to_string(fits) + " tokens in a context of " + std::to_string(limit));
+            }
+        }
+        {
+            // A result's function by its id, also where two calls share one: the template writes both names.
+            PromptInput rounds = question;
+            for (int i = 0; i < 3; ++i) {
+                ChatMessage call{.role = ChatRole::Assistant};
+                call.tool_calls.push_back({.id = i == 2 ? "call_0" : "call_" + std::to_string(i), .name = "tool_" + std::to_string(i), .arguments_json = "{}"});
+                ChatMessage result{.role = ChatRole::Tool, .parts = {{.text = "done"}}};
+                result.tool_call_id = call.tool_calls.front().id;
+                rounds.messages.push_back(std::move(call));
+                rounds.messages.push_back(std::move(result));
+            }
+            const std::string text = frontend.render(rounds, 1U << 20).text;
+            const auto count       = [&](std::string_view part) {
+                std::size_t n = 0;
+                for (std::size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) { ++n; }
+                return n;
+            };
+            check(count("<|message_tool|>tool_0tool_2<|content_text|>") == 2 && count("<|message_tool|>tool_1<|content_text|>") == 1, "each result names its function");
+        }
         const ink::PreparedPrompt plain = frontend.prepare(question);
         check(frontend.make_output_session(plain, {}, {}, {}, infernix::OutputConstraint::json_object()).constrained(),
               "constrained output is accepted (test_constraints_real.cpp walks it)");

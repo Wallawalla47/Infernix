@@ -279,6 +279,7 @@ Document context(const PromptInput& input, bool add_generation, std::vector<cons
     }
     if (variables.contains("reasoning_effort")) {
         auto& effort = variables["reasoning_effort"];
+        if (effort.is_number()) { throw std::invalid_argument("this model takes a reasoning_effort by name, not as a number"); }
         effort       = template_effort(effort.is_string() ? effort.get<std::string>() : std::string());
     }
     variables["bos_token"] = "<|begin_of_text|>";

@@ -206,7 +206,22 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     auto thinking = merge_boolean("enable_thinking", request.enable_thinking);
     auto preserve = merge_boolean("preserve_thinking", request.preserve_thinking);
     auto effort   = request.reasoning_effort;
-    if (kwargs.contains("reasoning_effort") && !kwargs["reasoning_effort"].is_null()) {
+    // A number is a template's own scale (Inkling 2's): it goes to the frontend as it is, 0 as `none`; the others refuse it there.
+    std::optional<Json> scaled;
+    if (kwargs.contains("reasoning_effort") && kwargs["reasoning_effort"].is_number()) {
+        const double value = kwargs["reasoning_effort"].get<double>();
+        if (!(value >= 0.0 && value <= 1.0))
+            invalid_prompt_option("a numeric reasoning_effort must be between 0 and 1", "reasoning_effort",
+                                  "invalid_template_option");
+        if (effort)
+            invalid_prompt_option("conflicting reasoning_effort values", "reasoning_effort",
+                                  "conflicting_template_option");
+        if (value == 0.0) {
+            effort = RequestedReasoningEffort::None;
+        } else {
+            scaled = kwargs["reasoning_effort"];
+        }
+    } else if (kwargs.contains("reasoning_effort") && !kwargs["reasoning_effort"].is_null()) {
         if (!kwargs["reasoning_effort"].is_string())
             invalid_prompt_option("reasoning_effort must be a string", "reasoning_effort",
                                   "invalid_template_option");
@@ -221,6 +236,13 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         effort = nested;
     }
     kwargs.erase("reasoning_effort");
+    if (scaled) {
+        if (thinking == false)
+            invalid_prompt_option("reasoning effort conflicts with enable_thinking", "reasoning_effort",
+                                  "conflicting_template_option");
+        kwargs["reasoning_effort"] = *scaled;
+        thinking                   = true;
+    }
     // Thinking resolves to enabled when neither the request nor the server says otherwise:
     // to_request_options already budgets thinking for any value that is not explicitly false,
     // and the family's chat template treats an absent enable_thinking as enabled. Keeping the
@@ -241,7 +263,7 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         // A request effort overrides the server's thinking default.
         result.enable_thinking  = enables;
         result.reasoning_effort = engine_reasoning_effort(*effort);
-    } else if (server.reasoning_effort && result.enable_thinking != false) {
+    } else if (server.reasoning_effort && result.enable_thinking != false && !scaled) {
         result.reasoning_effort = server.reasoning_effort; // --reasoning-effort, for a request that thinks and names none
         result.server_effort    = true;
     }
