@@ -467,11 +467,18 @@ public:
             }
             for (DurationCounter& counter : e.decode_by_batch) { counter.max_ns = 0; }
         };
+        const auto restart_long = [](RuntimeHostWorkStats& h) {
+            for (DurationCounter* counter : {&h.long_boundary, &h.long_program, &h.long_commit_output, &h.long_maintenance}) {
+                counter->max_ns = 0;
+            }
+        };
         try {
             std::scoped_lock lock(execution_mutex_);
             restart(cumulative_stats_.execution);
+            restart_long(cumulative_stats_.host_work);
             std::lock_guard stats_lock(stats_mutex_);
             restart(published_stats_.execution);
+            restart_long(published_stats_.host_work);
         } catch (...) {}
     }
 
@@ -521,6 +528,21 @@ private:
 
     void finish_engine_phase(const HostPhaseMeasurement& measurement,
                              EngineHostPhase phase) noexcept;
+
+    // A boundary's steps, so that a long one can say which of them took the time.
+    struct BoundaryStep {
+        const char* name = "start";
+        Clock::time_point since{};
+        const char* longest      = nullptr; // of the steps behind this one, in this measurement
+        std::uint64_t longest_ns = 0;
+    };
+
+    // `name` (a literal) begins here, and the step before it ends.
+    void next_step(const HostPhaseMeasurement& measurement, const char* name) noexcept;
+
+    // One stretch of a phase that reached RuntimeHostWorkStats::kLongPhaseNs beside at least one request with a lane.
+    void record_long_phase(DurationCounter& counter, const char* phase, const char* step, std::uint64_t step_ns,
+                           std::uint64_t own, const ActiveExposureSet& exposed, bool report) noexcept;
 
     void record_program_timing(runtime::ExecutionTiming timing,
                                const ActiveExposureSet& exposed) noexcept;
@@ -3676,10 +3698,15 @@ private:
                 // Before the queue is read: a real request makes the idle-time pass yield (§7.9).
                 yield_next_turn();
                 (void)expire_pending_requests();
+                next_step(boundary, "context transaction");
                 executed = progress_context_transaction(boundary);
+                next_step(boundary, "prefix cache copies");
                 poll_storage();
+                next_step(boundary, "finished replies");
                 (void)settle_terminal_requests(boundary);
+                next_step(boundary, "cancellations");
                 cancel_active_requests(snapshot_cancellations(), boundary);
+                next_step(boundary, "pauses and recovery");
                 raise_device_error_after_release();
                 if (start_ablation_pauses()) { executed |= progress_context_transaction(boundary); }
                 for (auto it = paused_.begin();
@@ -3714,8 +3741,10 @@ private:
                     (void)try_admit_one(true);
                     executed |= progress_context_transaction(boundary);
                 }
+                next_step(boundary, "units of the resident requests");
                 scheduler_.offer_units();
                 reserve_resident_units();
+                next_step(boundary, "admission");
                 bool admitted = false;
                 // Fresh requests wait while admitted ones contend (they keep their queue deadline);
                 // they enter once no turn is held, nothing is paused and no recovery is pending.
@@ -3740,10 +3769,12 @@ private:
                 }
                 // The queued requests' Host-only paths go on being copied while they wait (§6.6), each cycle
                 // while the last pass left more to copy.
+                next_step(boundary, "queued requests' prefixes");
                 if (resources_.prefetch_continues() && !instance_.program->has_context_transaction()) {
                     prefetch_waiting();
                 }
                 hold_queued_sources();
+                next_step(boundary, "units of the admitted requests");
                 if (instance_.program->has_context_transaction()) {
                     executed |= progress_context_transaction(boundary);
                     if (!instance_.program->has_context_transaction()) { reserve_resident_units(); }
@@ -4026,6 +4057,7 @@ private:
     // The requests prefetch_waiting copies for: the FIFO head and the request behind it.
     static constexpr std::size_t kPrefetchTargets = 2;
     std::uint64_t worker_accounted_elapsed_ns_ = 0;
+    BoundaryStep step_; // the worker's
     HostWorkClass current_host_work_class_     = HostWorkClass::Control;
     std::array<std::uint32_t, kMaximumConcurrency> current_decode_lanes_{};
     std::size_t current_decode_lane_count_ = 0;

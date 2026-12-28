@@ -1164,7 +1164,11 @@ int main() {
                                .control_units                 = 1,
                                .stats_publication_ns          = 250000,
                                .stats_publication_invocations = 5,
+                               .long_boundary = {.count = 3, .total_ns = 400'000'000, .max_ns = 250'000'000},
+                               .long_program  = {.count = 1, .total_ns = 30'000'000, .max_ns = 30'000'000},
     };
+    throughput.previous.host_work.long_boundary = {.count = 1, .total_ns = 150'000'000, .max_ns = 150'000'000};
+    throughput.previous.host_work.long_program  = {.count = 1, .total_ns = 30'000'000, .max_ns = 30'000'000};
     const std::string pretty_throughput = render_throughput(throughput).message;
     failures +=
         check(pretty_throughput ==
@@ -1253,6 +1257,11 @@ int main() {
                          .get<double>() -
                      50.0) < 1.0e-12,
         "throughput Host work deltas or normalization are incorrect");
+    const Json& long_phases = throughput_json.at("host_work").at("long_phases");
+    failures += check(long_phases.at("from_seconds") == 0.02 &&
+                          long_phases.at("engine_boundary") == Json{{"count", 2}, {"seconds", 0.25}, {"longest_seconds", 0.25}} &&
+                          long_phases.at("program") == Json{{"count", 0}, {"seconds", 0.0}, {"longest_seconds", nullptr}},
+                      "an interval reports its own long Host phases, and no longest without one");
 
     // The device's NVML readings: end-of-interval readings, the interval's energy and limited time,
     // joules per decode token only for a pure decode interval; null without NVML.

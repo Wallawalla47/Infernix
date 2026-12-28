@@ -3,6 +3,8 @@
 #include "core/device.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -100,7 +102,9 @@ bool ElasticKv::grow_to(DeviceKVPagePool& pool, std::uint32_t need, std::uint32_
     for (std::size_t c = 0; c < wanted.size(); ++c) { added += wanted[c] != 0 && !range_.mapped(c) ? kKvChunkBytes : 0; }
     const std::uint32_t before        = frames.frames();
     const std::uint64_t mapped_before = mapped_bytes();
+    const auto began = std::chrono::steady_clock::now();
     synchronize(); // the frames given up may hold experts an in-flight call reads
+    const auto idle = std::chrono::steady_clock::now();
     // Chunks a growth mapped and did not use, however it ended: the next shrink unmaps them.
     struct Stray {
         ElasticKv& owner;
@@ -123,8 +127,13 @@ bool ElasticKv::grow_to(DeviceKVPagePool& pool, std::uint32_t need, std::uint32_
     pool.set_backed_pages(target);
     grown_.store(true);
     busy();
+    // Hundreds of driver calls: a request waits for them before its prompt begins (candidates IC-252).
+    const auto ms = [](std::chrono::steady_clock::duration time) { return std::chrono::duration<double, std::milli>(time).count(); };
+    char took[96];
+    std::snprintf(took, sizeof(took), "%.1f ms for %u MiB, behind %.1f ms for the device", ms(std::chrono::steady_clock::now() - idle),
+                  static_cast<unsigned>(added >> 20), ms(idle - began));
     report_("KV pool grew to " + std::to_string(target) + " pages (" + std::to_string(mapped_bytes() >> 20) +
-                " MiB); expert cache " + std::to_string(before) + " -> " + std::to_string(frames.frames()) + " frames",
+                " MiB); expert cache " + std::to_string(before) + " -> " + std::to_string(frames.frames()) + " frames; " + took,
             DiagnosticLevel::Debug);
     return true;
 }

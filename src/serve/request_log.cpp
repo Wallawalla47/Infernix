@@ -488,6 +488,15 @@ Json first_output_timing_json(const infernix::GenerationFirstOutputTiming& timin
                 {"computed_prefill_tokens", timing.computed_prefill_tokens}};
 }
 
+// The interval's long stretches of one phase (RuntimeHostWorkStats::kLongPhaseNs). Their longest is that since the warm-up, so it
+// belongs to this interval only when the interval had one.
+Json long_phase_json(const infernix::DurationCounter& previous, const infernix::DurationCounter& current) {
+    const std::uint64_t count = monotonic_delta(previous.count, current.count);
+    return Json{{"count", count},
+                {"seconds", nanoseconds_to_seconds(monotonic_delta(previous.total_ns, current.total_ns))},
+                {"longest_seconds", count ? Json(nanoseconds_to_seconds(current.max_ns)) : Json(nullptr)}};
+}
+
 infernix::RuntimeHostWorkStats host_work_delta(const infernix::RuntimeHostWorkStats& previous,
                                              const infernix::RuntimeHostWorkStats& current) {
     return infernix::RuntimeHostWorkStats{
@@ -904,6 +913,14 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
             Json{{"stats_publication", nanoseconds_to_seconds(host.stats_publication_ns)}}},
            {"detail_invocations", Json{{"stats_publication", host.stats_publication_invocations}}},
            {"units", Json{{"prefill", host.prefill_units}, {"control", host.control_units}}},
+           {"long_phases",
+            Json{{"from_seconds", nanoseconds_to_seconds(infernix::RuntimeHostWorkStats::kLongPhaseNs)},
+                 {"engine_boundary", long_phase_json(previous.host_work.long_boundary, current.host_work.long_boundary)},
+                 {"program", long_phase_json(previous.host_work.long_program, current.host_work.long_program)},
+                 {"engine_commit_output",
+                  long_phase_json(previous.host_work.long_commit_output, current.host_work.long_commit_output)},
+                 {"engine_maintenance",
+                  long_phase_json(previous.host_work.long_maintenance, current.host_work.long_maintenance)}}},
            {"decode_host_microseconds_per_round",
             microseconds_per(host.decode_host_ns, report.decode_rounds)},
            {"decode_host_microseconds_per_row_round",

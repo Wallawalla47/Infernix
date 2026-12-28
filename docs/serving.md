@@ -3078,6 +3078,7 @@ curl http://127.0.0.1:8080/metrics
 | `infernix_host_context_{used,capacity}_bytes` | Host context-cache occupancy in occupied slabs and its capacity (`--host-context-mib`); size the tier from these |
 | `infernix_prefix_cache_{snapshot_hits,evicted_blocks}_total`, `infernix_host_context_{snapshot_evictions,write_bytes,restore_bytes}_total` | Snapshot hits, tree-block evictions, Host-tier snapshot evictions and Host-tier copy volume |
 | `infernix_host_work_seconds_total{phase}`, `infernix_device_wait_seconds_total` | Instrumented worker wall time; device wait is not CUDA kernel time |
+| `infernix_host_long_phases_total{phase}`, `infernix_host_long_phase_max_seconds{phase}` | Stretches of 20 ms or more that the worker spent on the CPU in one phase (`engine_boundary`, `program`, `engine_commit_output`, `engine_maintenance`) while a request held a lane, and the longest since the warm-up: pauses a client sees and the totals hide. `program` counts model calls whose CPU part took that long, which prompt calls of a model with offloaded experts do by design |
 | `infernix_executions_total{kind}`, `infernix_execution_seconds_total{kind}`, `infernix_execution_max_seconds{kind}` | The Engine worker's execution units (`prefill` steps, `replay` steps, `control` batches, `decode` rounds), each from its call to its return: counts and wall time since startup, and the longest since the warm-up, which shows a stall the totals hide |
 | `infernix_decode_batch_rounds_total{batch}`, `infernix_decode_batch_seconds_total{batch}`, `infernix_decode_batch_max_seconds{batch}` | Decode rounds by batch size (1 to `--max-concurrency`): the cost of a batch size, and its longest round since the warm-up |
 | `infernix_constraint_requests_total{outcome}`, `infernix_constraint_cache_total{result}` | Settled constrained requests by completion state and compilation-cache access |
@@ -3640,6 +3641,9 @@ mutually exclusive Host phases and their `total`; `device_wait_seconds` is separ
 `work_class_seconds` splits Host and Device-wait time into decode, prefill, and control classes.
 `detail_subset_seconds` and `detail_invocations` expose stats-publication work; these detail values
 are already contained in a top-level Host phase and must not be added to `total`.
+`long_phases` counts the interval's stretches of 20 ms (`from_seconds`) or more by phase, with their sum and the
+longest since the warm-up (`null` when the interval had none); the Engine also reports each as a Debug line, "host pause",
+that names the step which took most of it and the lanes that waited.
 Per-round, per-row-round, and per-invocation normalized values are
 `null` when their denominator is zero. Pretty throughput contains nonzero token rates and counts,
 the current running/prefill/decode-ready composition, nonzero waiting/materialization/terminal

@@ -330,6 +330,21 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready) const {
     HOST(engine_commit_output);
     HOST(engine_maintenance);
 #undef HOST
+    const std::array long_phases{
+        std::tuple{"engine_boundary", &stats.host_work.long_boundary, &baseline_.host_work.long_boundary},
+        std::tuple{"program", &stats.host_work.long_program, &baseline_.host_work.long_program},
+        std::tuple{"engine_commit_output", &stats.host_work.long_commit_output, &baseline_.host_work.long_commit_output},
+        std::tuple{"engine_maintenance", &stats.host_work.long_maintenance, &baseline_.host_work.long_maintenance}};
+    header("host_long_phases_total", "counter",
+           "Stretches of 20 ms or more of one Engine Host phase while a request held a lane.");
+    for (const auto& [phase, now, then] : long_phases) {
+        out << "infernix_host_long_phases_total{phase=\"" << phase << "\"} " << now->count - then->count << '\n';
+    }
+    header("host_long_phase_max_seconds", "gauge", "The longest such stretch since the warm-up; 0 when there was none.");
+    for (const auto& [phase, now, then] : long_phases) {
+        out << "infernix_host_long_phase_max_seconds{phase=\"" << phase << "\"} " << static_cast<double>(now->max_ns) / 1e9
+            << '\n';
+    }
     counter("device_wait_seconds_total", stats.host_work.device_wait_ns * 1e-9,
             baseline_.host_work.device_wait_ns * 1e-9,
             "Engine wall time waiting for device work, not kernel time.");

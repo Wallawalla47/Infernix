@@ -95,6 +95,21 @@ int main() {
               "execution units by kind and decode rounds by batch size, the warm-up excluded");
     }
     {
+        // Pauses of the Host over 20 ms, by phase; the warm-up's do not count.
+        RuntimeStats warm = baseline;
+        warm.host_work.long_boundary = {.count = 2, .total_ns = 90'000'000, .max_ns = 0};
+        Metrics paused;
+        paused.configure("m", options, memory, warm);
+        RuntimeStats now = warm;
+        now.host_work.long_boundary.add(250'000'000);
+        const auto text = paused.render(now, true);
+        check(text.find("infernix_host_long_phases_total{phase=\"engine_boundary\"} 1\n") != std::string::npos &&
+                  text.find("infernix_host_long_phase_max_seconds{phase=\"engine_boundary\"} 0.25\n") != std::string::npos &&
+                  text.find("infernix_host_long_phases_total{phase=\"program\"} 0\n") != std::string::npos &&
+                  text.find("infernix_host_long_phase_max_seconds{phase=\"program\"} 0\n") != std::string::npos,
+              "long Host phases are counted since the warm-up, with their longest");
+    }
+    {
         // Chat Completions assistant messages without reasoning (--restore-reasoning) accumulate across
         // requests by kind: tool-call messages and answers.
         Metrics chat;

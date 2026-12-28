@@ -97,12 +97,70 @@ void EngineCore<Instance>::expose_engine_phase(const ActiveExposureSet& exposed,
 }
 
 template <class Instance>
+void EngineCore<Instance>::next_step(const HostPhaseMeasurement& measurement, const char* name) noexcept {
+    const auto now = Clock::now();
+    // A boundary that ran a Program call began anew after it: only its own part of the step counts.
+    const std::uint64_t taken = elapsed_ns(std::max(step_.since, measurement.started), now);
+    if (taken > step_.longest_ns) {
+        step_.longest    = step_.name;
+        step_.longest_ns = taken;
+    }
+    step_.name  = name;
+    step_.since = now;
+}
+
+template <class Instance>
+void EngineCore<Instance>::record_long_phase(DurationCounter& counter, const char* phase, const char* step,
+                                             std::uint64_t step_ns, std::uint64_t own, const ActiveExposureSet& exposed,
+                                             bool report) noexcept {
+    counter.add(own);
+    if (!report) { return; }
+    std::array<char, 4 * kMaximumConcurrency + 1> lanes{};
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < exposed.size; ++i) {
+        const int wrote = std::snprintf(lanes.data() + at, lanes.size() - at, i ? ",%u" : "%u", exposed.entries[i].lane);
+        if (wrote > 0) { at = std::min(at + static_cast<std::size_t>(wrote), lanes.size() - 1); }
+    }
+    if (step != nullptr) {
+        publish_diagnostic(diagnostics_, DiagnosticLevel::Debug,
+                           "host pause: %.1f ms of %s, most of it %s (%.1f ms); lane%s %s waited", own * 1e-6, phase, step,
+                           step_ns * 1e-6, exposed.size == 1 ? "" : "s", lanes.data());
+    } else {
+        publish_diagnostic(diagnostics_, DiagnosticLevel::Debug, "host pause: %.1f ms of %s; lane%s %s waited", own * 1e-6,
+                           phase, exposed.size == 1 ? "" : "s", lanes.data());
+    }
+}
+
+template <class Instance>
 void EngineCore<Instance>::finish_engine_phase(const HostPhaseMeasurement& measurement,
                                                         EngineHostPhase phase) noexcept {
-    const std::uint64_t wall    = elapsed_ns(measurement.started, Clock::now());
+    const auto now              = Clock::now();
+    const std::uint64_t wall    = elapsed_ns(measurement.started, now);
     const std::uint64_t nested  = worker_accounted_elapsed_ns_ - measurement.accounted_before;
     const std::uint64_t own     = wall > nested ? wall - nested : 0;
     RuntimeHostWorkStats& stats = cumulative_stats_.host_work;
+    if (own >= RuntimeHostWorkStats::kLongPhaseNs && measurement.exposed.size != 0) [[unlikely]] {
+        switch (phase) {
+        case EngineHostPhase::Boundary: {
+            const std::uint64_t last = elapsed_ns(std::max(step_.since, measurement.started), now);
+            const bool behind        = step_.longest != nullptr && step_.longest_ns > last;
+            record_long_phase(stats.long_boundary, "the boundary between units", behind ? step_.longest : step_.name,
+                              behind ? step_.longest_ns : last, own, measurement.exposed, true);
+            break;
+        }
+        case EngineHostPhase::CommitOutput:
+            record_long_phase(stats.long_commit_output, "handing out a unit's tokens", nullptr, 0, own, measurement.exposed,
+                              true);
+            break;
+        case EngineHostPhase::Maintenance:
+            record_long_phase(stats.long_maintenance, "publishing the statistics", nullptr, 0, own, measurement.exposed, true);
+            break;
+        }
+    }
+    if (phase == EngineHostPhase::Boundary) { // the steps behind belong to the stretch that ends here
+        step_.longest    = nullptr;
+        step_.longest_ns = 0;
+    }
     switch (phase) {
     case EngineHostPhase::Boundary:
         stats.engine_boundary_ns += own;
@@ -127,6 +185,11 @@ void EngineCore<Instance>::record_program_timing(
     stats.program_post_ns += timing.post_host_ns;
     stats.device_wait_ns += timing.device_wait_ns;
     stats.constraint_draft_wait_ns += timing.constraint_draft_wait_ns;
+    if (timing.host_ns() >= RuntimeHostWorkStats::kLongPhaseNs && exposed.size != 0) [[unlikely]] {
+        // A prompt call that stages experts takes this long by design: it is counted, and only the others are reported.
+        record_long_phase(stats.long_program, "a model call's work on the CPU", nullptr, 0, timing.host_ns(), exposed,
+                          current_host_work_class_ != HostWorkClass::Prefill);
+    }
     add_class_host_time(timing.host_ns(), timing.device_wait_ns);
     for (std::size_t i = 0; i < exposed.size; ++i) {
         const ActiveExposure& exposure = exposed.entries[i];

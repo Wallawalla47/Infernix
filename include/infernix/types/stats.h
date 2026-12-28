@@ -44,6 +44,9 @@ struct RuntimeExecutionLatency {
 // device_wait_ns is blocked wall time and is intentionally excluded from their sum. Detail values
 // are subsets of a top-level phase and must not be added to Host-active time again.
 struct RuntimeHostWorkStats {
+    // A stretch of one phase this long, while a request holds a lane, is a pause its client sees. The totals below hide it.
+    static constexpr std::uint64_t kLongPhaseNs = 20'000'000;
+
     std::uint64_t engine_boundary_ns       = 0;
     std::uint64_t program_submit_ns        = 0;
     std::uint64_t program_post_ns          = 0;
@@ -66,6 +69,12 @@ struct RuntimeHostWorkStats {
     // Prefill units (of prefill_units) that ran in another lane's prompt call: a prefill group's companions
     // (engine-architecture "Prefill order"; Inkling 2).
     std::uint64_t prefill_shared_units = 0;
+    // The stretches of kLongPhaseNs or more by phase; `long_program` is the Host time of one Program call (its launches and
+    // what follows the device's work), not the device's.
+    DurationCounter long_boundary;
+    DurationCounter long_program;
+    DurationCounter long_commit_output;
+    DurationCounter long_maintenance;
 };
 
 // Monotonic execution counters, boundary-consistent current gauges, and explicitly named last
