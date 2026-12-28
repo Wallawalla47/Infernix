@@ -502,7 +502,7 @@ struct Frontend::Impl {
                 if (!vision) { throw RequestError(RequestErrorKind::InvalidMedia, "Mistral 5 takes images with --vision"); }
                 check_control(control, "image geometry");
                 const MediaGeometry size =
-                    image_geometry(part.media, [control] { check_control(control, "image geometry"); });
+                    image_geometry(part.media, [control] { check_control(control, "image geometry"); }, images != nullptr);
                 found.grids.push_back(request_grid(part.media, size, *vision, max_cells));
                 found.media.push_back(&part.media);
             }

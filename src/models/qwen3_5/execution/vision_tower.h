@@ -49,12 +49,24 @@ struct VisionMergerBuffers {
     DeviceSpan first_scratch, second_scratch;
 };
 
-// Uploads the item's (pageable) patches and control arrays on `stream`, then x = patch projection
-// + bias + bilinear position embedding. x: BF16 [H, P]. A still's samples are uploaded into x's storage and
+// What the tower computes of an item: all its segments, or of a video whose pairs of frames repeat (VisionPatchData::equal_groups) each
+// distinct one. A segment is a pair of frames; attention stays inside it and its positions start again, so equal pairs have equal rows.
+struct EncodedSegments {
+    EncodedSegments(const VisionItemControl& control, const VisionPatchData& patches);
+
+    std::int32_t patches = 0, tokens = 0; // computed
+    std::vector<std::int32_t> order;      // the computed segments of the item, ascending; empty: every one
+    std::vector<std::int32_t> row;        // by segment of the item: which computed one has its rows
+};
+// `output`'s first encoded.tokens rows, the computed segments', to the rows of every segment (BF16 [out, the item's merged tokens]).
+void expand_segments(cudaStream_t stream, const EncodedSegments& encoded, Tensor& output);
+
+// Uploads the encoded segments' (pageable) patches and control arrays on `stream`, then x = patch projection
+// + bias + bilinear position embedding. P: encoded.patches. x: BF16 [H, P]. A still's samples are uploaded into x's storage and
 // expanded into `patches` there (the projection then overwrites x). With a weight stream, the projection waits
 // for the streamed prelude weights (the uploads overlap it).
 void vision_embed(cudaStream_t stream, const VisionConfig& config, const VisionParameters& parameters,
-                  const VisionItemControl& control, const VisionPatchData& patches,
+                  const VisionItemControl& control, const VisionPatchData& patches, const EncodedSegments& encoded,
                   const VisionEmbedBuffers& buffers, Tensor& x, VisionWeightStream* weight_stream = nullptr);
 
 // One encoder layer in place on x: LN, fused QKV + bias, 2-D RoPE, non-causal attention per
@@ -137,6 +149,7 @@ private:
     const VisionConfig& config_;
     const VisionParameters& parameters_;
     std::vector<VisionTowerItem> items_;
+    std::vector<EncodedSegments> encoded_; // of each item
     DeviceSpan arena_;
     const VisionPassLayout& layout_;
     VisionWeightStream* stream_;

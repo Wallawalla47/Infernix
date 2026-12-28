@@ -666,7 +666,7 @@ struct Frontend::Impl {
             MediaTraits::Key key{.digest = digests[keys.size()], .kind = item->kind};
             std::uint64_t bytes = 0;
             if (item->kind == MediaKind::Image) {
-                const auto [layout, shrunk] = image_geometry(*item, check);
+                const auto [layout, shrunk] = image_geometry(*item, check, true);
                 key.long_side               = shrunk ? item->image_max_long_side : 0;
                 bytes                       = layout.packed_bytes();
             }
@@ -762,7 +762,7 @@ struct Frontend::Impl {
         // The images' sizes first: an overlong prompt fails before any pixel is resized.
         std::uint64_t length = data.token_ids.size();
         for (const OwnedMedia* item : media) {
-            if (item->kind == MediaKind::Image) { length += 1 + image_geometry(*item, check).layout.projected_tokens(); }
+            if (item->kind == MediaKind::Image) { length += 1 + image_geometry(*item, check, true).layout.projected_tokens(); }
         }
         if (length > max_context) {
             throw RequestError(ContextLengthDetails{.prompt_tokens = length, .max_context = max_context, .exact = false});
@@ -809,14 +809,16 @@ struct Frontend::Impl {
         data.stats.media_preprocess_seconds = std::chrono::duration<double>(Clock::now() - started).count();
     }
 
-    // From its header alone. `shrunk`: by the request's long side, before the processor's own resize.
+    // `shrunk`: by the request's long side, before the processor's own resize. `decoded`: the picture is decoded next or was before, so its
+    // header is enough.
     struct ImageGeometry {
         vision::Layout layout;
         bool shrunk = false;
     };
-    ImageGeometry image_geometry(const OwnedMedia& item, const std::function<void()>& check) const {
+    ImageGeometry image_geometry(const OwnedMedia& item, const std::function<void()>& check, bool decoded = false) const {
         return media_step([&]() -> ImageGeometry {
-            const auto info = media::decode::inspect_image(item.bytes, {.checkpoint = check});
+            const media::decode::Policy policy{.checkpoint = check};
+            const auto info = decoded ? media::decode::size_before_decode(item.bytes, policy) : media::decode::inspect_image(item.bytes, policy);
             const MediaGeometry source{info.width, info.height}, size = capped(source, item.image_max_long_side);
             return {image_layout(item, size), size != source};
         });

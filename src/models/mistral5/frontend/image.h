@@ -112,7 +112,8 @@ struct ProcessedImage {
 
 // The size of an image without decoding its pixels (the decoder's own probe, as decode reports it); `checkpoint` (it may
 // throw) runs through the probe.
-[[nodiscard]] MediaGeometry image_geometry(const OwnedMedia& media, const std::function<void()>& checkpoint = {});
+// `decoded`: its pixels are read next or were before, so its headers are enough here.
+[[nodiscard]] MediaGeometry image_geometry(const OwnedMedia& media, const std::function<void()>& checkpoint = {}, bool decoded = false);
 
 // Decodes and processes one image at fit_image's grid under its request's cap and `max_cells` (RequestError
 // InvalidMedia or MediaBudgetExceeded on a refused one, as an over-budget image whose request refuses downsizing);

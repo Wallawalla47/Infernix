@@ -6,6 +6,7 @@
 #include "fixtures/media/video_extra.h"
 #include "fixtures/media/video_fix.h"
 #include "fixtures/media/video_png.h"
+#include "fixtures/media/video_sparse.h"
 #include "fixtures/media/webp_gif.h"
 
 #include "fixtures/media/png_exif.h"
@@ -17,9 +18,12 @@
 #include <random>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cfenv>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
 #include <cstdint>
@@ -28,10 +32,13 @@
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <mutex>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -622,6 +629,46 @@ void test_trimmed_frame_count() {
     }
 }
 
+// Frames far apart are decoded without what lies between them, and are the frames of a whole decode: closed and open groups of pictures,
+// MP4 and Matroska, H.264 and HEVC.
+void test_sparse_video() {
+    namespace md = infernix::media::decode;
+    const std::vector<std::vector<int>> picks{{0, 100, 200}, {39, 40, 41, 159, 239}, {118}, {36, 78, 122, 200, 201, 202, 238}, {0, 239}};
+    struct Clip {
+        const char* name;
+        std::string_view data;
+        bool closed; // decoding can begin at each of its key frames
+    };
+    for (const Clip& c : {Clip{"H.264 with closed groups", video_sparse_fixtures::h264_closed_mp4, true}, Clip{"H.264 with open groups", video_sparse_fixtures::h264_open_mkv, false},
+                          Clip{"HEVC with open groups", video_sparse_fixtures::hevc_open_mp4, true}}) {
+        const auto clip = decode_base64(c.data);
+        const auto pick = [&](const std::vector<int>& wanted) {
+            return md::decode_selected_video(clip, {}, [&](int total, double) {
+                if (total != 240) { throw std::runtime_error(std::string(c.name) + ": " + std::to_string(total) + " frames"); }
+                return wanted;
+            }, 240);
+        };
+        std::vector<int> every(240);
+        std::iota(every.begin(), every.end(), 0);
+        const std::uint64_t before = md::testing::video_packets_decoded();
+        const md::Video whole      = pick(every);
+        if (md::testing::video_packets_decoded() - before != 240) { throw std::runtime_error(std::string(c.name) + ": every frame is decoded once"); }
+        for (const std::vector<int>& wanted : picks) {
+            const std::uint64_t start = md::testing::video_packets_decoded();
+            const md::Video some      = pick(wanted);
+            const std::uint64_t used  = md::testing::video_packets_decoded() - start;
+            if (some.indices != wanted || some.frames.size() != wanted.size() || some.width != whole.width) { throw std::runtime_error(std::string(c.name) + ": other frames"); }
+            for (std::size_t i = 0; i < wanted.size(); ++i) {
+                const auto at = static_cast<std::size_t>(wanted[i]);
+                if (some.frames[i].rgb != whole.frames[at].rgb || some.timestamps[i] != whole.timestamps[at]) {
+                    throw std::runtime_error(std::string(c.name) + ": frame " + std::to_string(at) + " is not the whole decode's");
+                }
+            }
+            if (c.closed && used > 160) { throw std::runtime_error(std::string(c.name) + ": " + std::to_string(used) + " of 240 packets decoded for " + std::to_string(wanted.size()) + " frames"); }
+        }
+    }
+}
+
 // DR-473: five seconds of audio beside one second of video do not exceed a two-second video limit.
 void test_audio_does_not_extend_video_duration() {
     namespace md = infernix::media::decode;
@@ -652,6 +699,53 @@ void test_changing_resolution_budget() {
     } catch (const md::Error& error) {
         if (error.kind() != md::ErrorKind::BudgetExceeded) { throw; }
     }
+}
+
+// A video's kept frames are resized beside each other and beside the decoder: one of them can wait for another. They come in the clip's
+// order all the same, the size rule never runs while one is resized, and what a resize throws reaches the caller.
+void test_frames_on_several_threads() {
+    namespace md = infernix::media::decode;
+    const auto fail = [](const std::string& what) { throw std::runtime_error("frames on several threads: " + what); };
+    const auto clip = decode_base64(video_extra_fixtures::eight_frame_mkv);
+    const md::Video plain = md::decode_video(clip, {}, 100.0, 8, 768);
+    std::mutex mutex;
+    std::condition_variable changed;
+    int inside = 0, most = 0, calls = 0;
+    bool size_beside = false;
+    md::VideoFit fit{.size =
+                         [&](int, const md::ImageInfo& first) {
+                             const std::lock_guard lock(mutex);
+                             size_beside = size_beside || inside != 0;
+                             return first;
+                         },
+                     .resize = [&](md::Image& frame, const md::ImageInfo&) {
+                         std::unique_lock lock(mutex);
+                         most = std::max(most, ++inside);
+                         changed.notify_all();
+                         if (++calls == 1 && std::thread::hardware_concurrency() >= 8) {
+                             changed.wait_for(lock, std::chrono::seconds(5), [&] { return most > 1; });
+                         }
+                         --inside;
+                         frame.rgb[0] ^= 0xFF;
+                     }};
+    const md::Video resized = md::decode_video(clip, {}, 100.0, 8, 768, &fit);
+    if (resized.frames.size() != plain.frames.size() || plain.frames.size() != 8U || calls != 8) { fail("frames were lost"); }
+    for (std::size_t i = 0; i < plain.frames.size(); ++i) {
+        std::vector<std::uint8_t> want = plain.frames[i].rgb;
+        want[0] ^= 0xFF;
+        if (resized.frames[i].rgb != want) { fail("frame " + std::to_string(i) + " is another one"); }
+    }
+    if (std::thread::hardware_concurrency() >= 8 && most < 2) { fail("the frames were resized one after another"); }
+    if (size_beside) { fail("the size rule ran beside a resize"); }
+
+    std::atomic<int> seen{0};
+    fit.resize = [&](md::Image&, const md::ImageInfo&) {
+        if (seen.fetch_add(1) >= 2) { throw std::out_of_range("the third resize"); }
+    };
+    try {
+        (void)md::decode_video(clip, {}, 100.0, 8, 768, &fit);
+        fail("a resize's error was lost");
+    } catch (const std::out_of_range&) {}
 }
 
 // A processor's size for the frames (VideoFit): they come resized, as resizing them afterwards gives them, and the pixel limit
@@ -2000,6 +2094,7 @@ int main() {
         test_jpeg_references();
         test_webp_gif_references();
         test_jpeg_orientation();
+        test_sparse_video();
         test_ffmpeg_odd_width();
         test_jpeg_errors();
         test_library_log_routing();
@@ -2046,6 +2141,7 @@ int main() {
         attempt("audio_does_not_extend_video_duration", test_audio_does_not_extend_video_duration);
         attempt("changing_resolution_budget", test_changing_resolution_budget);
         attempt("video_fit", test_video_fit);
+        attempt("frames_on_several_threads", test_frames_on_several_threads);
         attempt("unrepresentable_media_and_frame_orientation", test_unrepresentable_media_and_frame_orientation);
         for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{{"rx827", test_media_rx827}, {"rx882", test_media_rx882}, {"rx883", test_media_rx883}, {"rx1371", test_media_rx1371}, {"rx1426", test_media_rx1426}, {"rx1416", test_media_rx1416}, {"rx1414", test_media_rx1414}, {"rx921", test_media_rx921}, {"rx1171", test_media_rx1171}, {"rx1410", test_media_rx1410}}) { attempt(name, test); }
         if (failures != 0) { return 1; }

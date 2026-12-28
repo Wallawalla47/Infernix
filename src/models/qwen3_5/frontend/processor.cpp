@@ -1,5 +1,7 @@
 #include "models/qwen3_5/frontend/processor.h"
 
+#include "core/content_hash.h"
+#include "core/scoped_threads.h"
 #include "media/decode/decode.h"
 #include "media/decode/resize.h"
 #include "models/digest.h"
@@ -13,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <locale>
 #include <iterator>
@@ -22,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -398,12 +402,13 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
     }
     if (pad_temporal) { video.frames.push_back(video.frames.back()); }
     out.item.timestamps = video_timestamps(video.timestamps, gt);
-    std::size_t cursor  = 0;
-    for (int t = 0; t < gt; ++t) {
+    // Each pair of frames writes its own part of the payload.
+    const std::size_t group = elements / static_cast<std::size_t>(gt);
+    std::vector<std::uint64_t> keys(static_cast<std::size_t>(gt));
+    for_each_index(static_cast<std::size_t>(gt), cpu_share(4, 1, 8), [&](std::size_t t) {
         check_preparation_control(control);
-        const std::vector<const media::decode::Image*> frames{
-            &video.frames[static_cast<std::size_t>(2 * t)],
-            &video.frames[static_cast<std::size_t>(2 * t + 1)]};
+        const std::vector<const media::decode::Image*> frames{&video.frames[2 * t], &video.frames[2 * t + 1]};
+        std::size_t cursor = t * group;
         for (int block_y = 0; block_y < gh / kMerge; ++block_y) {
             for (int block_x = 0; block_x < gw / kMerge; ++block_x) {
                 for (int merge_y = 0; merge_y < kMerge; ++merge_y) {
@@ -414,8 +419,10 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
                 }
             }
         }
-    }
-    if (cursor != elements) { throw std::logic_error("Vision patch writer left a short payload"); }
+        if (cursor != (t + 1) * group) { throw std::logic_error("Vision patch writer left a short payload"); }
+        keys[t] = content_hash(std::as_bytes(out.payload->span().subspan(t * group, group)).data(), group * sizeof(std::uint16_t));
+    });
+    out.payload->equal_groups = equal_groups(out.payload->span(), keys);
     return out;
 }
 
@@ -476,7 +483,8 @@ void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& o
         part.media.image_resize_policy != ImageResizePolicy::RejectOversized) {
         return;
     }
-    const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
+    // From the headers: the picture is decoded, inspected whole or taken from the cache behind this.
+    const media::decode::ImageInfo image = media::decode::size_before_decode(part.media.bytes, policy);
     // The requested low-detail cap is applied first, as the canvas is (DR-283): an image the cap shrinks is judged at
     // its capped size, not its source's.
     int height = image.height;
@@ -808,6 +816,23 @@ int media_token_id(const text::Tokenizer& tokenizer, std::string_view text) {
 
 } // namespace
 
+std::vector<std::int32_t> equal_groups(std::span<const std::uint16_t> words, std::span<const std::uint64_t> keys) {
+    std::vector<std::int32_t> first(keys.size());
+    if (keys.empty() || words.size() % keys.size() != 0) { throw std::invalid_argument("video groups of different sizes"); }
+    const std::size_t group = words.size() / keys.size();
+    std::unordered_multimap<std::uint64_t, std::int32_t> distinct;
+    for (std::size_t g = 0; g < keys.size(); ++g) {
+        const auto [begin, end] = distinct.equal_range(keys[g]);
+        const auto same = std::find_if(begin, end, [&](const auto& other) {
+            return std::memcmp(words.data() + static_cast<std::size_t>(other.second) * group, words.data() + g * group, group * sizeof(std::uint16_t)) == 0;
+        });
+        first[g] = same != end ? same->second : static_cast<std::int32_t>(g);
+        if (same == end) { distinct.emplace(keys[g], first[g]); }
+    }
+    if (distinct.size() == keys.size()) { first.clear(); }
+    return first;
+}
+
 std::pair<int, int> video_resize_target(int frames, int height, int width, std::uint64_t min_pixels,
                                         std::uint64_t max_pixels, std::uint64_t max_tokens) {
     const Size size = smart_resize_video(frames, height, width, min_pixels, max_pixels, max_tokens);
@@ -843,6 +868,12 @@ std::span<const std::int32_t> ProcessedInput::position_axis(int axis) const {
     }
     return std::span<const std::int32_t>(positions).subspan(
         static_cast<std::size_t>(axis) * input_ids.size(), input_ids.size());
+}
+
+std::size_t count_rendered_chat(const text::Tokenizer& tokenizer, const RenderedChat& rendered, std::size_t maximum_tokens) {
+    if (!rendered.media_placeholders.empty()) { throw std::logic_error("rendered chat contains unexpanded media placeholders"); }
+    return tokenizer.encode_with_boundaries(rendered.text, {}, text::EncodeOptions{.max_tokens = maximum_tokens}, rendered.literal_spans)
+        .input_ids.size();
 }
 
 EncodedChat encode_rendered_chat(const text::Tokenizer& tokenizer, const RenderedChat& rendered,
@@ -1028,7 +1059,7 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
         }
     } catch (const media::decode::Error& error) { throw_decode_error(error); }
     rendered                = expand_placeholders(std::move(rendered), items, options_.video_keeps_wrapper);
-    const std::size_t count = encode_rendered_chat(tokenizer_, rendered).input_ids.size();
+    const std::size_t count = count_rendered_chat(tokenizer_, rendered);
     check_preparation_control(control, "tokenization");
     return count;
 }

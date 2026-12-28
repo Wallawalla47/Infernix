@@ -39,6 +39,7 @@ struct PreparedMediaPayload {
     std::size_t patch_elements = 0;
     std::unique_ptr<std::uint8_t[]> samples;
     std::size_t sample_bytes = 0;
+    std::vector<std::int32_t> equal_groups; // VisionPatchData::equal_groups
 
     [[nodiscard]] std::span<std::uint16_t> mutable_span() noexcept {
         return {patches.get(), patch_elements};
@@ -50,7 +51,7 @@ struct PreparedMediaPayload {
 
     [[nodiscard]] std::span<std::uint8_t> mutable_samples() noexcept { return {samples.get(), sample_bytes}; }
 
-    [[nodiscard]] VisionPatchData data() const noexcept { return {span(), {samples.get(), sample_bytes}}; }
+    [[nodiscard]] VisionPatchData data() const noexcept { return {span(), {samples.get(), sample_bytes}, equal_groups}; }
     [[nodiscard]] std::size_t patch_count() const noexcept { return data().patch_count(); }
 };
 

@@ -1,6 +1,8 @@
 #include "models/inkling2/frontend/frontend.h"
 
+#include "models/digest.h"
 #include "models/inkling2/frontend/constraints.h"
+#include "models/media_cache.h"
 #include "models/output_text.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/speculative/ngram_listings.h"
@@ -15,7 +17,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -153,27 +157,41 @@ DeclaredTool declared_tool(const Json& tool, std::size_t index) {
     return out;
 }
 
-constexpr std::uint64_t mix64(std::uint64_t state, std::uint64_t value) noexcept {
-    state ^= value + 0x9e3779b97f4a7c15ULL + (state << 6U) + (state >> 2U);
-    state *= 0xbf58476d1ce4e5b9ULL;
-    return state ^ (state >> 31U);
-}
-
 // The prefix key `cumulative` extended by an image (the blocks from its first token's on carry it): its placement,
-// its cells and every word of its processed patches, which are all the model reads of it.
+// its cells and the key of its processed patches' words, which are all the model reads of it.
 std::uint64_t image_prefix_key(std::uint64_t cumulative, const PromptImage& image) {
     std::uint64_t key = mix64(cumulative == 0 ? 0x696e6b6c696e6732ULL : cumulative, image.first_token);
     key               = mix64(key, static_cast<std::uint32_t>(image.image.rows));
     key               = mix64(key, static_cast<std::uint32_t>(image.image.cols));
-    const std::vector<std::uint16_t>& words = *image.image.patches;
-    std::size_t i                           = 0;
-    for (; i + 4 <= words.size(); i += 4) {
-        key = mix64(key, std::uint64_t{words[i]} | std::uint64_t{words[i + 1]} << 16U |
-                             std::uint64_t{words[i + 2]} << 32U | std::uint64_t{words[i + 3]} << 48U);
-    }
-    for (; i < words.size(); ++i) { key = mix64(key, words[i]); }
-    return mix64(key, words.size());
+    return mix64(key, image.image.patch_key);
 }
+
+// The media cache's images (models/media_cache.h): an image's encoded bytes and the cells it takes decide its patches, whatever cap or
+// budget chose those cells.
+struct ImageCacheTraits {
+    struct Key {
+        Sha256Digest digest{};
+        std::int32_t rows = 0, cols = 0;
+        bool resized = false;
+        [[nodiscard]] bool operator==(const Key&) const noexcept = default;
+    };
+    struct KeyHash {
+        [[nodiscard]] std::size_t operator()(const Key& key) const noexcept {
+            std::uint64_t head = 0;
+            std::memcpy(&head, key.digest.data(), sizeof(head));
+            return static_cast<std::size_t>(
+                mix64(head, std::uint64_t{static_cast<std::uint32_t>(key.rows)} << 32U | static_cast<std::uint32_t>(key.cols)));
+        }
+    };
+    using Media = ProcessedImage; // its patches are shared
+    [[nodiscard]] static std::size_t bytes(const Media& image) {
+        if (image.patches == nullptr) { throw std::logic_error("a prepared image has no patches"); }
+        return image.patches->size() * sizeof(std::uint16_t);
+    }
+    // An image's errors are its own: each request's size limits are judged on the geometry, before any build.
+    [[nodiscard]] static bool producer_error(const std::exception_ptr&) noexcept { return false; }
+};
+using ImageCache = MediaCache<ImageCacheTraits>;
 
 // A cancelled or expired request stops at the next stage boundary: on entry, after the template is rendered, after
 // tokenization, between images and an image's cell rows, and before the prefix keys (candidates EA-15). Null: none.
@@ -241,6 +259,13 @@ struct Frontend::Impl {
           grammar_cache_bytes(options.grammar_cache_bytes), listings(options.listings) {
         if (tokenizer == nullptr) { throw std::invalid_argument("inkling2 frontend: no tokenizer"); }
         if (max_context == 0) { throw std::invalid_argument("frontend max_context must be nonzero"); }
+        if (vision) {
+            // The most one request's images take: a context full of cells. Requests prepare together only while their images fit
+            // the live bytes side by side, so none waits for bytes another preparing one holds.
+            image_cache = std::make_shared<ImageCache>(
+                options.media_cache_bytes, options.media_live_bytes, options.media_preprocess_threads,
+                static_cast<std::size_t>(std::min<std::uint64_t>(ProcessedImage::patch_bytes(max_context, *vision), options.media_live_bytes)));
+        }
         const auto id = [&](const char* spelling) {
             const auto* token = tokenizer->find_added_token(spelling);
             if (token == nullptr) { throw std::invalid_argument(std::string("inkling2 tokenizer lacks ") + spelling); }
@@ -314,13 +339,15 @@ struct Frontend::Impl {
 
     // The tokens a render takes once its images are expanded (the context check), from the images' geometry.
     [[nodiscard]] std::vector<std::int32_t> geometry_cells(std::span<const OwnedMedia* const> media,
-                                                           const PreparationControl* control = nullptr) const {
+                                                           const PreparationControl* control = nullptr,
+                                                           std::vector<ImageCells>* sizes    = nullptr) const {
         std::vector<std::int32_t> out;
         for (const OwnedMedia* item : media) {
             check_control(control, "image geometry");
             const MediaGeometry g = image_geometry(
                 *item, control == nullptr ? std::function<void()>{}
-                                          : std::function<void()>([control] { check_control(control, "image geometry"); }));
+                                          : std::function<void()>([control] { check_control(control, "image geometry"); }),
+                sizes != nullptr); // prepare_images follows
             const ImageCells c    = image_cells(g.width, g.height, *vision, max_cells, item->image_max_long_side);
             if (c.over_budget && item->image_resize_policy == ImageResizePolicy::RejectOversized) {
                 throw RequestError(RequestErrorKind::MediaBudgetExceeded,
@@ -329,7 +356,93 @@ struct Frontend::Impl {
                                        " image tokens --vision-max-merged allows, and the request refuses downsizing");
             }
             out.push_back(c.rows * c.cols);
+            if (sizes != nullptr) { sizes->push_back(c); }
         }
+        return out;
+    }
+
+    // The prompt's images in prompt order (first_token unset), prepared in parallel or taken from the cache.
+    [[nodiscard]] std::vector<PromptImage> prepare_images(std::span<const OwnedMedia* const> media, std::span<const ImageCells> sizes,
+                                                          const PreparationControl& control, PromptPreparationStats& stats) const {
+        const auto start = Clock::now();
+        std::vector<std::span<const std::uint8_t>> sources;
+        for (const OwnedMedia* item : media) { sources.emplace_back(item->bytes); }
+        const std::vector<Sha256Digest> digests = sha256_each(sources, [&] { check_control(&control, "image preparation"); });
+        std::vector<ImageCacheTraits::Key> keys;
+        std::vector<std::size_t> first; // the first image that is the same: itself, unless it comes again
+        std::uint64_t needed = 0;
+        for (std::size_t i = 0; i < media.size(); ++i) {
+            const ImageCells& c = sizes[i];
+            const ImageCacheTraits::Key key{.digest = digests[i], .rows = c.rows, .cols = c.cols, .resized = c.resized};
+            // A repeated image is held once, whether the cache keeps it or not: the request never waits for bytes it holds itself.
+            first.push_back(static_cast<std::size_t>(std::find(keys.begin(), keys.end(), key) - keys.begin()));
+            if (first.back() == keys.size()) { needed += ProcessedImage::patch_bytes(static_cast<std::uint64_t>(c.rows) * c.cols, *vision); }
+            keys.push_back(key);
+        }
+        if (needed > image_cache->live_capacity_bytes()) {
+            throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                               "the request's images take " + std::to_string(needed >> 20U) +
+                                   " MiB once processed, more than the server's limit of " +
+                                   std::to_string(image_cache->live_capacity_bytes() >> 20U) + " MiB (--media-live-mib)");
+        }
+        const MediaPreparationPermit permit = image_cache->acquire_request(control);
+        // The builds read this frame and the request's media: on every exit the ones this request started are stopped and waited
+        // for. Another request's are left alone.
+        std::atomic<bool> stop{false};
+        PreparationControl worker = control;
+        worker.cancellation = CancellationView([&] { return stop.load(std::memory_order_relaxed) || control.cancellation.requested(); });
+        std::vector<ImageCache::Pending> pending(media.size());
+        struct Owned {
+            const ImageCache& cache;
+            std::atomic<bool>& stop;
+            const std::vector<ImageCache::Pending>& pending;
+            ~Owned() {
+                stop.store(true, std::memory_order_relaxed);
+                for (const auto& item : pending) { cache.settle(item); }
+            }
+        } const owned{*image_cache, stop, pending};
+        const auto begin = [&](std::size_t i) {
+            pending[i] = image_cache->begin_prepare(keys[i], worker, [this, &worker, &item = *media[i], &key = keys[i]] {
+                auto patches = image_cache->allocate<std::vector<std::uint16_t>>(
+                    static_cast<std::size_t>(ProcessedImage::patch_bytes(static_cast<std::uint64_t>(key.rows) * key.cols, *vision)), worker,
+                    [] { return std::make_unique<std::vector<std::uint16_t>>(); });
+                ProcessedImage image = process_image(item, *vision, max_cells, [&] { check_control(&worker, "image preparation"); }, std::move(patches));
+                if (image.rows != key.rows || image.cols != key.cols) {
+                    throw std::logic_error("inkling2 frontend: an image's decoded size differs from its probe's");
+                }
+                return image;
+            });
+        };
+        for (std::size_t i = 0; i < media.size(); ++i) {
+            if (first[i] == i) { begin(i); }
+        }
+        MediaCacheRequestStats cached;
+        std::vector<PromptImage> out(media.size());
+        for (std::size_t i = 0; i < media.size(); ++i) {
+            ProcessedImage& image = out[i].image;
+            if (first[i] != i) {
+                image = out[first[i]].image;
+                ++cached.hits;
+                cached.reused_patch_bytes += ImageCacheTraits::bytes(image);
+            }
+            while (image.patches == nullptr) {
+                try {
+                    image = image_cache->await(pending[i], control, cached);
+                } catch (const MediaFlightAbandoned&) { begin(i); } // the request it waited on gave up: built here
+            }
+            stats.media_bytes += media[i]->bytes.size();
+            stats.raw_patches += static_cast<std::uint64_t>(image.cells()) * vision->merge * vision->merge;
+            stats.vision_tokens += static_cast<std::uint64_t>(image.cells());
+            stats.patch_bytes += ImageCacheTraits::bytes(image);
+        }
+        stats.media_items                   = media.size();
+        stats.media_cache_hits              = cached.hits;
+        stats.media_cache_misses            = cached.misses;
+        stats.media_singleflight_waits      = cached.singleflight_waits;
+        stats.built_patch_bytes             = cached.built_patch_bytes;
+        stats.reused_patch_bytes            = cached.reused_patch_bytes;
+        stats.media_preprocess_work_seconds = cached.build_seconds;
+        stats.media_preprocess_seconds      = std::chrono::duration<double>(Clock::now() - start).count();
         return out;
     }
 
@@ -512,6 +625,7 @@ struct Frontend::Impl {
     }
     std::size_t grammar_cache_bytes = 0;
     bool listings                   = false; // FrontendOptions::listings
+    std::shared_ptr<ImageCache> image_cache; // with `vision`
     mutable std::once_flag grammar_once;
     mutable std::unique_ptr<text::GrammarCompiler> grammar_compiler;
 
@@ -565,6 +679,10 @@ std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
 Frontend::Frontend(const FrontendResources& resources, FrontendOptions options)
     : impl_(std::make_shared<const Impl>(resources, options)) {}
 
+MediaCacheSummary Frontend::media_cache_summary() const {
+    return impl_->image_cache ? models::media_cache_summary(impl_->image_cache->stats()) : MediaCacheSummary{};
+}
+
 Frontend::Rendered Frontend::render(const PromptInput& input, std::size_t max_tokens) const {
     std::vector<const OwnedMedia*> media;
     Rendered rendered = impl_->render(input, max_tokens, media);
@@ -598,31 +716,15 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     if (!media.empty()) {
         impl_->check_placeholders(rendered.ids, media.size()); // exact here: the context check above passed
         // The expanded length from the images' geometry first (an overlong prompt fails before any pixel decode).
-        const std::vector<std::int32_t> cells = impl_->geometry_cells(media, &control);
+        std::vector<ImageCells> sizes;
+        const std::vector<std::int32_t> cells = impl_->geometry_cells(media, &control, &sizes);
         std::size_t total                      = rendered.ids.size() - media.size();
         for (const std::int32_t c : cells) { total += static_cast<std::size_t>(c); }
         if (total > impl_->max_context) { context_exceeded(total, impl_->max_context, exact); }
-        const auto media_start = Clock::now();
-        std::vector<std::int32_t> processed_cells;
-        for (const OwnedMedia* item : media) {
-            check_control(&control, "image preparation");
-            PromptImage image;
-            image.image = process_image(*item, *impl_->vision, impl_->max_cells,
-                                        [&] { check_control(&control, "image preparation"); });
-            processed_cells.push_back(image.image.cells());
-            data->stats.media_bytes += item->bytes.size();
-            data->stats.raw_patches += static_cast<std::uint64_t>(image.image.cells()) * impl_->vision->merge *
-                                       impl_->vision->merge;
-            data->stats.vision_tokens += static_cast<std::uint64_t>(image.image.cells());
-            data->stats.patch_bytes += image.image.patches->size() * 2;
-            data->images.push_back(std::move(image));
-        }
-        Impl::Expanded expanded = impl_->expand(rendered.ids, processed_cells);
+        data->images            = impl_->prepare_images(media, sizes, control, data->stats);
+        Impl::Expanded expanded = impl_->expand(rendered.ids, cells);
         for (std::size_t i = 0; i < data->images.size(); ++i) { data->images[i].first_token = expanded.first[i]; }
-        rendered.ids                       = std::move(expanded.ids);
-        data->stats.media_items            = media.size();
-        data->stats.media_preprocess_seconds = std::chrono::duration<double>(Clock::now() - media_start).count();
-        data->stats.media_preprocess_work_seconds = data->stats.media_preprocess_seconds;
+        rendered.ids = std::move(expanded.ids);
     }
     data->token_ids     = std::move(rendered.ids);
     data->tools         = impl_->tool_names(input.options);

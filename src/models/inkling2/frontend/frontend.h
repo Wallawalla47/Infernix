@@ -41,6 +41,11 @@ struct FrontendOptions {
     // --vision: the tower's config (image input accepted) and the image-token budget of an image (--vision-max-merged).
     std::optional<VisionConfig> vision;
     std::uint32_t vision_max_cells = 32768;
+    // The processed images kept for later requests, the bytes all requests and the cache may hold, and the threads that prepare
+    // them, 0 for the host's share (--media-cache-mib, --media-live-mib, --media-preprocess-threads).
+    std::size_t media_cache_bytes          = kDefaultMediaCacheBytes;
+    std::size_t media_live_bytes           = kDefaultMediaLiveBytes;
+    std::uint32_t media_preprocess_threads = 0;
     // The constraint compiler's cache of compiled grammars (EngineOptions::grammar_cache_bytes).
     std::size_t grammar_cache_bytes = 0;
     bool listings = false; // prompts carry their numbered tool listings for copy drafting
@@ -127,7 +132,7 @@ public:
     // The template renders a system turn at any position (developer turns render as system turns).
     [[nodiscard]] ChatTemplateRoleSupport chat_template_role_support() const noexcept { return {}; }
     [[nodiscard]] VisionImageBudget vision_image_budget() const noexcept;
-    [[nodiscard]] MediaCacheSummary media_cache_summary() const noexcept { return {}; }
+    [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     // Builds the constraint compiler's vocabulary index (the Engine runs it beside startup).
     void warm_constraints() const;
 

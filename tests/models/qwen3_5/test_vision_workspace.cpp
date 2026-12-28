@@ -10,6 +10,7 @@
 #include "models/host_rows.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -156,6 +157,82 @@ void test_handoff_lifetime(infernix::DeviceContext& device,
     }
 }
 
+// A video of six pairs of frames of which two are distinct, encoded with and without its equal pairs named: the rows of the pairs that
+// are computed are those of a video of these alone, each repeated pair has its first one's, and nothing past the video's rows is written.
+void test_equal_groups(infernix::DeviceContext& device, const qwen::execution::Parameters& parameters) {
+    const auto& config            = parameters.model.config().vision.value();
+    constexpr std::int32_t kSide  = 16;
+    const std::size_t segment     = std::size_t{kSide} * kSide;
+    const std::uint32_t per       = static_cast<std::uint32_t>(segment / (config.spatial_merge_size * config.spatial_merge_size));
+    const auto encode = [&](const std::vector<int>& pictures, std::vector<std::int32_t> equal) {
+        const auto groups          = static_cast<std::uint32_t>(pictures.size());
+        const std::uint32_t tokens = groups * (per + 1) + 1;
+        qwen::PreparedPromptData prompt;
+        prompt.token_ids.resize(tokens);
+        prompt.token_types.assign(tokens, static_cast<std::uint8_t>(qwen::PromptModality::Video));
+        prompt.prepare.media_items   = 1;
+        prompt.prepare.raw_patches   = groups * segment;
+        prompt.prepare.vision_tokens = groups * per;
+        qwen::VisionItem item{.modality = qwen::PromptModality::Video, .grid = {.temporal = static_cast<std::int32_t>(groups), .height = kSide, .width = kSide},
+                              .patch_begin = 0, .patch_count = groups * segment, .token_spans = {}};
+        for (std::uint32_t g = 0; g < groups; ++g) {
+            prompt.token_types[g * (per + 1)] = 0;
+            item.token_spans.push_back({.begin = g * (per + 1) + 1, .count = per});
+        }
+        prompt.token_types.back() = 0;
+        prompt.vision_items.push_back(std::move(item));
+        auto payload            = std::make_shared<qwen::PreparedMediaPayload>();
+        payload->patch_elements = groups * segment * config.patch_width();
+        payload->patches        = std::make_unique<std::uint16_t[]>(payload->patch_elements);
+        payload->equal_groups   = std::move(equal);
+        for (std::uint32_t g = 0; g < groups; ++g) {
+            std::uint32_t seed = 11U + static_cast<std::uint32_t>(pictures[g]);
+            for (auto& value : payload->mutable_span().subspan(g * segment * config.patch_width(), segment * config.patch_width())) {
+                seed  = seed * 1664525U + 1013904223U;
+                value = static_cast<std::uint16_t>(0x3f00U | ((seed >> 24) & 0x7fU) | ((seed >> 16) & 0x8000U));
+            }
+        }
+        prompt.media_payloads.push_back(std::move(payload));
+        qwen::detail::VisionPrefillPlan plan;
+        plan.control_plan     = std::make_shared<qwen::VisionControlPlan>(qwen::plan_vision_control(prompt, config));
+        plan.control          = std::make_shared<qwen::VisionControl>(qwen::build_vision_control(prompt, *plan.control_plan, 0));
+        plan.uses             = {{.begin = 0, .end = tokens - 1, .prepared_item_index = 0, .control_index = 0}};
+        plan.max_merged_count = groups * per;
+        const auto room       = qwen::execution::VisionContext::plan_workspace(config, *parameters.vision, groups * per, 256);
+        infernix::DeviceBuffer workspace(room.capacity_bytes + 4096);
+        CUDA_CHECK(cudaMemsetAsync(workspace.p, 0x5a, workspace.bytes, device.stream));
+        qwen::detail::VisionHandoffState handoff;
+        std::size_t peak = 0;
+        qwen::execution::VisionPrefillSession session(device, parameters, infernix::DeviceSpan{workspace.p, room.capacity_bytes}, room, prompt, plan,
+                                                      handoff, peak);
+        const auto chunk = session.prepare_chunk(0, tokens - 1);
+        std::vector<std::uint16_t> rows(chunk.embeddings.bytes() / sizeof(std::uint16_t));
+        std::vector<std::uint8_t> behind(4096);
+        CUDA_CHECK(cudaMemcpyAsync(rows.data(), chunk.embeddings.data, chunk.embeddings.bytes(), cudaMemcpyDeviceToHost, device.stream));
+        CUDA_CHECK(cudaMemcpyAsync(behind.data(), static_cast<std::byte*>(workspace.p) + room.capacity_bytes, behind.size(), cudaMemcpyDeviceToHost, device.stream));
+        device.synchronize();
+        require(std::all_of(behind.begin(), behind.end(), [](std::uint8_t b) { return b == 0x5a; }), "a video's encode wrote past its workspace");
+        std::vector<std::vector<std::uint16_t>> out;
+        for (std::uint32_t g = 0; g < groups; ++g) {
+            const auto begin = rows.begin() + static_cast<std::ptrdiff_t>(rows.size() / groups * g);
+            out.emplace_back(begin, begin + static_cast<std::ptrdiff_t>(rows.size() / groups));
+        }
+        return out;
+    };
+    const auto pair  = encode({1, 2}, {});
+    const auto video = encode({1, 1, 2, 1, 2, 2}, {0, 0, 2, 0, 2, 2});
+    require(pair[0] != pair[1], "the video fixture needs distinct pictures");
+    require(video.size() == 6 && video[0] == pair[0] && video[2] == pair[1], "a video's distinct pairs of frames have other rows than alone");
+    require(video[1] == video[0] && video[3] == video[0] && video[4] == video[2] && video[5] == video[2], "a repeated pair of frames has other rows");
+    const auto still = encode({2, 2, 2}, {0, 0, 0});
+    require(still[0] == still[1] && still[1] == still[2], "a still video's rows");
+    bool refused = false;
+    try {
+        (void)encode({1, 1}, {1, 1});
+    } catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "a pair of frames that names a later one was taken");
+}
+
 // Steps of an encode (VisionPrefillSession::encode_ahead): the item's rows are those of an encode in one go, with the whole
 // workspace overwritten between two steps and another request's item part way at the same time. Where that one holds the
 // handoff, prepare_chunk encodes what is left, and neither request keeps the other from its rows.
@@ -296,6 +373,7 @@ int main() {
                                          " above=" + std::to_string(above_item_limit));
             }
             test_handoff_lifetime(device, parameters);
+            test_equal_groups(device, parameters);
             test_steps(device, parameters);
             // The rows wait in ordinary memory where nothing more may be page-locked (IC-D342).
             infernix::testing::set_page_lock_view([] { return std::pair<std::uint64_t, std::uint64_t>{12ULL << 30, 11ULL << 30}; });

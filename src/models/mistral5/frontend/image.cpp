@@ -302,12 +302,13 @@ ImageGrid request_grid(const OwnedMedia& media, MediaGeometry size, const Vision
     return fit.grid;
 }
 
-MediaGeometry image_geometry(const OwnedMedia& media, const std::function<void()>& checkpoint) {
+MediaGeometry image_geometry(const OwnedMedia& media, const std::function<void()>& checkpoint, bool decoded) {
     if (media.kind != MediaKind::Image) {
         throw RequestError(RequestErrorKind::InvalidMedia, "Mistral 5 takes images, not video");
     }
     try {
-        const media::decode::ImageInfo info = media::decode::inspect_image(media.bytes, decode_policy(checkpoint));
+        const media::decode::ImageInfo info = decoded ? media::decode::size_before_decode(media.bytes, decode_policy(checkpoint))
+                                                      : media::decode::inspect_image(media.bytes, decode_policy(checkpoint));
         return {.width = info.width, .height = info.height};
     } catch (const media::decode::Error& error) {
         refuse(error);

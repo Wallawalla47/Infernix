@@ -323,19 +323,19 @@ bool VisionContext::run(const VisionItemView& item, Tensor& output, DeviceSpan b
                         VisionWeightStream* weight_stream, VisionProgress& progress, std::size_t layers) const {
     if (item.control == nullptr) { throw std::invalid_argument("Vision item control is null"); }
     const qwen3_5::VisionItemControl& control = *item.control;
-    const auto patches64                      = control.patch_count;
-    const auto tokens64                       = control.merged_count;
+    const EncodedSegments encoded(control, item.patches);
+    const auto patches64 = static_cast<std::size_t>(encoded.patches), tokens64 = static_cast<std::size_t>(encoded.tokens);
     nvtx::ScopedRange encode_range(nvtx::Name::VisionEncode, nvtx::Category::Vision,
                                    static_cast<std::uint64_t>(patches64));
-    if (item.patches.patch_count() != patches64) {
+    if (item.patches.patch_count() != control.patch_count) {
         throw std::invalid_argument("Vision processor patch buffer has invalid shape");
     }
     if (output.dtype != DType::BF16 || output.ne[0] != parameters_.merger_fc2.weight.n ||
-        output.ne[1] != static_cast<std::int32_t>(tokens64) || output.ne[2] != 1 ||
+        output.ne[1] != static_cast<std::int32_t>(control.merged_count) || output.ne[2] != 1 ||
         output.ne[3] != 1 || !output.is_contiguous() || output.data == nullptr) {
         throw std::invalid_argument("Vision output must be contiguous BF16 [H,V]");
     }
-    const Tensor planned_output = bind_output(backing, plan, tokens64);
+    const Tensor planned_output = bind_output(backing, plan, control.merged_count);
     if (output.data != planned_output.data || output.bytes() != planned_output.bytes()) {
         throw std::invalid_argument("Vision output does not name the planned handoff region");
     }
@@ -354,7 +354,7 @@ bool VisionContext::run(const VisionItemView& item, Tensor& output, DeviceSpan b
                                    .patch_scratch = layout.patch_scratch.bind(backing)};
     const std::size_t begin = progress.layers, end = std::min(parameters_.layers.size(), begin + layers);
     if (begin == 0) {
-        vision_embed(stream, config_, parameters_, control, item.patches, embed, x, weight_stream);
+        vision_embed(stream, config_, parameters_, control, item.patches, encoded, embed, x, weight_stream);
     } else {
         const auto* saved = static_cast<const std::byte*>(progress.rows.value().data());
         CUDA_CHECK(cudaMemcpyAsync(x.data, saved, x.bytes(), cudaMemcpyHostToDevice, stream));
@@ -391,7 +391,9 @@ bool VisionContext::run(const VisionItemView& item, Tensor& output, DeviceSpan b
                                      .hidden         = layout.merger_hidden.bind(backing),
                                      .first_scratch  = layout.merger_first_scratch.bind(backing),
                                      .second_scratch = layout.merger_second_scratch.bind(backing)};
-    vision_merge(stream, config_, parameters_, x, merger, output);
+    Tensor rows(output.data, output.dtype, {output.ne[0], encoded.tokens});
+    vision_merge(stream, config_, parameters_, x, merger, rows);
+    expand_segments(stream, encoded, output);
     return true;
 }
 

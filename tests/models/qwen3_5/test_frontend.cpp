@@ -2674,6 +2674,17 @@ int test_item_vision_limit() {
     return failures;
 }
 
+// A video's equal pairs of frames, by their words: a shared key alone makes none equal, and a video without any names none.
+int test_equal_video_groups() {
+    int failures       = 0;
+    const auto groups  = [](std::vector<std::uint16_t> words, std::vector<std::uint64_t> keys) { return fi::equal_groups(words, keys); };
+    const auto pattern = std::vector<std::int32_t>{0, 1, 0, 3, 1};
+    failures += check(groups({1, 2, 3, 4, 1, 2, 3, 5, 3, 4}, {7, 8, 7, 8, 8}) == pattern, "equal pairs of frames");
+    failures += check(groups({1, 2, 3, 4, 5, 6}, {7, 7, 7}).empty(), "pairs with one key and other words");
+    failures += check(groups({1, 2}, {7}).empty(), "a video of one pair");
+    return failures;
+}
+
 // Qwen4's processor (Qwen4VLProcessor, processing_qwen4.py) splices a video's frame groups in place of the template's
 // <|video_pad|> alone, so the template's own <|vision_start|> ... <|vision_end|> stays around them: a one-frame video
 // holds two pairs, the outer start right before its timestamp.
@@ -6230,6 +6241,7 @@ int main() try {
     failures += test_attention_pairs_are_diagnostic(frontend);
     failures += test_video_prepare(frontend);
     failures += test_video_variable_frame_rate_timestamps(frontend);
+    failures += test_equal_video_groups();
     failures += test_video_keeps_wrapper_for_qwen4_processor();
     failures += test_resource_range_checks();
     failures += test_recount_honours_cancellation();

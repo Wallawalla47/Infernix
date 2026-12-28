@@ -21,6 +21,9 @@ inline constexpr std::size_t kPreparedStillPatchSamples = 3ULL * 16ULL * 16ULL;
 struct VisionPatchData {
     std::span<const std::uint16_t> bf16;
     std::span<const std::uint8_t> still;
+    // Of a video whose pairs of frames repeat (a still screen): for each pair the first with the same words, itself where there is
+    // none. Empty when every pair is another. The tower encodes each distinct pair once.
+    std::span<const std::int32_t> equal_groups;
 
     // The patches of the one form present; 0 when both or neither are, or when its size is not whole patches.
     [[nodiscard]] std::size_t patch_count() const noexcept {

@@ -7,24 +7,29 @@
 // 2. Classes that start their workers through it, with the seam refusing a later worker: HostWorkerPool's constructor
 //    throws std::system_error and a pool built afterwards runs work; DirectScratchFile's throws and leaves no scratch
 //    file behind.
-// 3. cpu_share: its bounds.
+// 3. for_each_index: every index once whatever the threads, also when they cannot start; an error ends the rest and is thrown.
+// 4. cpu_share: its bounds.
 
 #include "core/direct_scratch_file.h"
 #include "core/host_worker_pool.h"
 #include "core/scoped_threads.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -116,6 +121,32 @@ void host_worker_pool() {
     require(pool.submit([] { return 41 + 1; }).get() == 42, "a pool built afterwards runs work");
 }
 
+// One worker, busy, and forty tasks of one thread waiting: another thread's one runs next but one, not last.
+void turns_by_thread() {
+    infernix::HostWorkerPool pool(1, 64);
+    std::promise<void> go;
+    std::atomic<int> done{0};
+    std::promise<void> begun;
+    auto busy = pool.submit([&, wait = go.get_future().share()] {
+        begun.set_value();
+        wait.wait();
+    });
+    begun.get_future().wait();
+    std::vector<std::future<int>> many;
+    for (int i = 0; i < 40; ++i) { many.push_back(pool.submit([&] { return ++done; })); }
+    std::future<int> one;
+    std::thread([&] { one = pool.submit([&] { return ++done; }); }).join();
+    require(pool.snapshot().queued == 41, "the tasks of both threads wait");
+    go.set_value();
+    busy.get();
+    require(one.get() <= 2, "a thread's one task waited for another's forty");
+    for (int i = 0, before = 0; i < 40; ++i) {
+        const int at = many[static_cast<std::size_t>(i)].get();
+        require(at > before, "a thread's own tasks ran out of order");
+        before = at;
+    }
+}
+
 void direct_scratch_file() {
     const std::filesystem::path dir =
         std::filesystem::temp_directory_path() / ("infernix_scoped_threads_" + std::to_string(std::random_device{}()));
@@ -136,6 +167,31 @@ void direct_scratch_file() {
     require(left == 0, "the refused scratch file is removed (" + std::to_string(left) + " files left)");
 }
 
+void each_index() {
+    for (const unsigned threads : {0U, 1U, 5U, 64U}) {
+        for (const std::size_t count : {std::size_t{0}, std::size_t{1}, std::size_t{37}}) {
+            std::array<std::atomic<int>, 37> done{};
+            infernix::for_each_index(count, threads, [&](std::size_t i) { ++done[i]; });
+            for (std::size_t i = 0; i < done.size(); ++i) {
+                require(done[i] == (i < count ? 1 : 0), "index " + std::to_string(i) + " of " + std::to_string(count) + " ran " +
+                                                            std::to_string(done[i]) + " times on " + std::to_string(threads) + " threads");
+            }
+        }
+    }
+    seam::fail_start_after(1);
+    std::atomic<int> ran{0};
+    infernix::for_each_index(20, 8, [&](std::size_t) { ++ran; });
+    seam::disarm();
+    require(ran == 20, "a refused thread left indices behind");
+    bool thrown = false;
+    try {
+        infernix::for_each_index(1000, 4, [&](std::size_t i) {
+            if (i == 3) { throw std::out_of_range("the third"); }
+        });
+    } catch (const std::out_of_range&) { thrown = true; }
+    require(thrown, "an index's error was lost");
+}
+
 void cpu_share() {
     const unsigned hardware = std::thread::hardware_concurrency();
     const unsigned share    = infernix::cpu_share(4, 1, 8);
@@ -150,7 +206,9 @@ int main() {
     try {
         scoped_threads();
         host_worker_pool();
+        turns_by_thread();
         direct_scratch_file();
+        each_index();
         cpu_share();
     } catch (const std::exception& error) {
         seam::disarm();

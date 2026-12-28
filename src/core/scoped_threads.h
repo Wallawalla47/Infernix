@@ -97,6 +97,28 @@ private:
     bool stopped_ = false;
 };
 
+// Runs body(0) to body(count - 1), each once, on up to `threads` threads, of which the caller's is one. What a body throws ends the
+// others at their next index and is thrown here. A thread that cannot start leaves its share to the rest.
+template <class Body>
+void for_each_index(std::size_t count, unsigned threads, const Body& body) {
+    std::atomic<std::size_t> next{0};
+    std::atomic<bool> failed{false};
+    std::exception_ptr error;
+    const auto work = [&] {
+        try {
+            for (std::size_t i = next.fetch_add(1); i < count && !failed.load(std::memory_order_relaxed); i = next.fetch_add(1)) { body(i); }
+        } catch (...) {
+            if (!failed.exchange(true)) { error = std::current_exception(); }
+        }
+    };
+    {
+        ScopedThreads others;
+        while (others.size() + 1 < std::min<std::size_t>(threads, count) && others.try_start(work) == nullptr) {}
+        work();
+    }
+    if (error != nullptr) { std::rethrow_exception(error); }
+}
+
 // A share of the logical CPUs for one kind of host work: hardware_concurrency() / divisor, clamped to [least, most]
 // (hardware_concurrency() may report 0, which gives `least`). Each caller names its share and bounds by its work's
 // measured behaviour.

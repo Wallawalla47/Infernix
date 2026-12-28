@@ -83,20 +83,32 @@ ImageCells image_cells(std::int32_t width, std::int32_t height, const VisionConf
     return out;
 }
 
-MediaGeometry image_geometry(const OwnedMedia& media, const std::function<void()>& checkpoint) {
+MediaGeometry image_geometry(const OwnedMedia& media, const std::function<void()>& checkpoint, bool decoded) {
     if (media.kind != MediaKind::Image) {
         throw RequestError(RequestErrorKind::InvalidMedia, "Inkling 2 takes images, not video");
     }
     try {
-        const media::decode::ImageInfo info = media::decode::inspect_image(media.bytes, decode_policy(checkpoint));
+        const media::decode::ImageInfo info = decoded ? media::decode::size_before_decode(media.bytes, decode_policy(checkpoint))
+                                                      : media::decode::inspect_image(media.bytes, decode_policy(checkpoint));
         return {info.width, info.height};
     } catch (const media::decode::Error& error) {
         refuse(error);
     }
 }
 
+std::uint64_t patch_words_key(const std::vector<std::uint16_t>& words) noexcept {
+    std::uint64_t key = 0x70617463686b6579ULL;
+    std::size_t i     = 0;
+    for (; i + 4 <= words.size(); i += 4) {
+        key = mix64(key, std::uint64_t{words[i]} | std::uint64_t{words[i + 1]} << 16U | std::uint64_t{words[i + 2]} << 32U |
+                             std::uint64_t{words[i + 3]} << 48U);
+    }
+    for (; i < words.size(); ++i) { key = mix64(key, words[i]); }
+    return mix64(key, words.size());
+}
+
 ProcessedImage process_image(const OwnedMedia& media, const VisionConfig& config, std::uint32_t max_cells,
-                             const std::function<void()>& checkpoint) {
+                             const std::function<void()>& checkpoint, std::shared_ptr<std::vector<std::uint16_t>> into) {
     if (media.kind != MediaKind::Image) {
         throw RequestError(RequestErrorKind::InvalidMedia, "Inkling 2 takes images, not video");
     }
@@ -143,7 +155,8 @@ ProcessedImage process_image(const OwnedMedia& media, const VisionConfig& config
     // Patches: cell (r, c) row-major, then (dy, dx); each patch's values (ky, kx, channel), -1 past the picture.
     const int p = static_cast<int>(config.patch_size), m = static_cast<int>(config.merge);
     const std::size_t width = static_cast<std::size_t>(3) * p * p;
-    auto patches = std::make_shared<std::vector<std::uint16_t>>(static_cast<std::size_t>(out.cells()) * m * m * width);
+    auto patches = into != nullptr ? std::move(into) : std::make_shared<std::vector<std::uint16_t>>();
+    patches->resize(static_cast<std::size_t>(out.cells()) * m * m * width);
     const auto& lut = normalized();
     std::uint16_t* dst = patches->data();
     for (int r = 0; r < out.rows; ++r) {
@@ -170,7 +183,8 @@ ProcessedImage process_image(const OwnedMedia& media, const VisionConfig& config
             }
         }
     }
-    out.patches = std::move(patches);
+    out.patch_key = patch_words_key(*patches);
+    out.patches   = std::move(patches);
     return out;
 }
 

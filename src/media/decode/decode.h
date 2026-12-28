@@ -126,6 +126,9 @@ struct TileGrid {
 // The displayed size of a PNG or JPEG from its headers alone, nothing decoded or validated: inspect_image's for every
 // image that one accepts. nullopt for another format or a header that gives no size.
 [[nodiscard]] std::optional<ImageInfo> read_image_size(std::span<const std::uint8_t> bytes);
+// The displayed size of a picture that is decoded next, or was before: from the headers where they give it, else as inspect_image
+// finds it, which reads the whole picture. Damage behind the headers is the decoder's to refuse.
+[[nodiscard]] ImageInfo size_before_decode(std::span<const std::uint8_t> bytes, const Policy& policy);
 
 // Uncompressed RGB in Infernix's own container, for an image a caller renders itself (a PDF page): the 8 bytes
 // "IFXRGB24", the width and the height (32-bit little-endian), then width * height * 3 bytes, row-major.
@@ -135,7 +138,13 @@ inline constexpr std::size_t kRawRgbHeaderBytes = 16;
 // Whether this build's FFmpeg decodes animated WebP (FFmpeg 8: libavcodec 62+). Without it inspect_image and
 // decode_image refuse an animated WebP as InvalidInput with a message naming the version it needs.
 [[nodiscard]] bool animated_webp_supported() noexcept;
-// With a fit the frames have its size; width and height stay the first frame's own.
+namespace testing {
+// The video packets given to a decoder since the program began.
+[[nodiscard]] std::uint64_t video_packets_decoded() noexcept;
+} // namespace testing
+
+// With a fit the frames have its size; width and height stay the first frame's own. Of a video whose sampled frames lie far apart only
+// what they need is decoded.
 Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
                    int min_frames, int max_frames, const VideoFit* fit = nullptr);
 

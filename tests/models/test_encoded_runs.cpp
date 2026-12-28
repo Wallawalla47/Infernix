@@ -89,6 +89,7 @@ public:
 
     explicit Bench(cudaStream_t stream) : stream_(stream) {}
 
+    [[nodiscard]] bool has(const Request& r) const { return runs.has(r.images, r.slices(r.at, r.call)); }
     [[nodiscard]] bool prepare(const Request& r) {
         return runs.prepare(Encoder{tower, *r.images}, r.images, r.slices(r.at, r.call), stream_);
     }
@@ -165,7 +166,11 @@ void run() {
         bench.read(a, 0, 10);
         bench.read(request({{3, 0, 8}}, 8, 8), 0, 8);
         int units = 0;
-        while (!bench.prepare(a)) { check(++units < 100, "a prompt computed again never has all of its images"); }
+        while (!bench.prepare(a)) {
+            check(!bench.has(a), "a picture still being encoded counts as encoded");
+            check(++units < 100, "a prompt computed again never has all of its images");
+        }
+        check(bench.has(a), "an encoded picture does not count as encoded");
         bench.read(a, 0, 48);
         check(bench.tower.begun == 4, "a prompt computed again encoded an image twice");
     }

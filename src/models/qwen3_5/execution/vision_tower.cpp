@@ -55,18 +55,63 @@ Tensor columns_of(const Tensor& storage, std::int32_t columns) {
     return Tensor(storage.data, storage.dtype, {storage.ne[0], columns});
 }
 
+// The position ids of `patches` patches, [patches, 2], in storage for as many or more.
+Tensor positions_of(const Tensor& storage, std::int32_t patches) {
+    return Tensor(storage.data, storage.dtype, {patches, 2});
+}
+
 } // namespace
 
+EncodedSegments::EncodedSegments(const VisionItemControl& control, const VisionPatchData& data)
+    : patches(dim(control.patch_count)), tokens(dim(control.merged_count)) {
+    if (data.equal_groups.empty()) { return; }
+    const auto segments = static_cast<std::size_t>(control.segment_count);
+    if (data.equal_groups.size() != segments || control.merged_count % segments != 0 || data.bf16.empty()) {
+        throw std::invalid_argument("Vision: a video's equal pairs of frames do not cover it");
+    }
+    row.resize(segments);
+    for (std::size_t s = 0; s < segments; ++s) {
+        const auto first = static_cast<std::size_t>(data.equal_groups[s]);
+        if (first > s || static_cast<std::size_t>(data.equal_groups[first]) != first) {
+            throw std::invalid_argument("Vision: a pair of frames equals a later one");
+        }
+        if (first == s) {
+            row[s] = static_cast<std::int32_t>(order.size());
+            order.push_back(static_cast<std::int32_t>(s));
+        } else {
+            row[s] = row[first];
+        }
+    }
+    patches = dim(order.size() * static_cast<std::size_t>(control.segment_length));
+    tokens  = dim(order.size() * (control.merged_count / segments));
+}
+
+void expand_segments(cudaStream_t stream, const EncodedSegments& encoded, Tensor& output) {
+    if (encoded.order.empty()) { return; }
+    const std::size_t bytes = output.bytes() / encoded.row.size();
+    auto* const rows        = static_cast<std::byte*>(output.data);
+    // From the last segment on: its place is never one that an earlier segment still reads.
+    for (std::size_t s = encoded.row.size(); s-- > 0;) {
+        const auto from = static_cast<std::size_t>(encoded.row[s]);
+        if (from != s) { CUDA_CHECK(cudaMemcpyAsync(rows + s * bytes, rows + from * bytes, bytes, cudaMemcpyDeviceToDevice, stream)); }
+    }
+}
+
 void vision_embed(cudaStream_t stream, const VisionConfig& config, const VisionParameters& parameters,
-                  const VisionItemControl& control, const VisionPatchData& patches,
+                  const VisionItemControl& control, const VisionPatchData& patches, const EncodedSegments& encoded,
                   const VisionEmbedBuffers& buffers, Tensor& x, VisionWeightStream* weight_stream) {
     nvtx::ScopedRange patch_range(nvtx::Name::VisionPatchEmbedding, nvtx::Category::Vision,
-                                  static_cast<std::uint64_t>(control.patch_count));
+                                  static_cast<std::uint64_t>(encoded.patches));
     Tensor position_ids = buffers.position_ids;
     Tensor patch_bf16   = buffers.patches;
     Tensor pos_indices  = buffers.pos_indices;
     Tensor pos_weights  = buffers.pos_weights;
-    copy_host(control.position_ids.data(), position_ids, stream);
+    // The rows, then the columns, of the computed patches. Every segment has the same ones, and the same table entries below.
+    const std::size_t plane = static_cast<std::size_t>(encoded.patches) * sizeof(std::int32_t);
+    for (std::size_t axis = 0; axis < 2; ++axis) {
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(position_ids.data) + axis * plane, control.position_ids.data() + axis * control.patch_count,
+                                   plane, cudaMemcpyHostToDevice, stream));
+    }
     if (!patches.still.empty()) {
         // A still's samples (a quarter of the words) cross the link once, into x: the projection writes x only after
         // the expansion has read them (candidates RX-87).
@@ -75,8 +120,18 @@ void vision_embed(cudaStream_t stream, const VisionConfig& config, const VisionP
         }
         CUDA_CHECK(cudaMemcpyAsync(x.data, patches.still.data(), patches.still.size(), cudaMemcpyHostToDevice, stream));
         ops::vision_expand_still_patches(static_cast<const std::uint8_t*>(x.data), patch_bf16, stream);
-    } else {
+    } else if (encoded.order.empty()) {
         copy_host(patches.bf16.data(), patch_bf16, stream);
+    } else {
+        const std::size_t segment = patches.bf16.size() / encoded.row.size();
+        auto* to                  = static_cast<std::uint16_t*>(patch_bf16.data);
+        for (std::size_t at = 0; at < encoded.order.size();) { // segments that follow each other in one copy
+            std::size_t end = at + 1;
+            while (end < encoded.order.size() && encoded.order[end] == encoded.order[end - 1] + 1) { ++end; }
+            CUDA_CHECK(cudaMemcpyAsync(to + at * segment, patches.bf16.data() + static_cast<std::size_t>(encoded.order[at]) * segment,
+                                       (end - at) * segment * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream));
+            at = end;
+        }
     }
     if (weight_stream != nullptr) { weight_stream->prelude_ready(stream); }
     project(patch_bf16, parameters.patch_embedding, x, buffers.patch_scratch, stream);
@@ -259,6 +314,7 @@ VisionTowerPass::VisionTowerPass(DeviceContext& device, const VisionConfig& conf
             static_cast<std::size_t>(item.output.ne[1]) != item.control->merged_count || !item.output.is_contiguous()) {
             throw std::invalid_argument("Vision pass item does not match its layout or output");
         }
+        encoded_.emplace_back(*item.control, item.patches);
     }
 }
 
@@ -270,14 +326,14 @@ void VisionTowerPass::advance(std::uint32_t end_stage) {
         if (next_ == 0) {
             for (std::size_t i = 0; i < items_.size(); ++i) {
                 const VisionTowerItem& item = items_[i];
-                const auto P                = static_cast<std::int32_t>(item.control->patch_count);
-                Tensor x                    = layout_.items[i].x.bind(arena_);
-                const VisionEmbedBuffers buffers{.position_ids  = layout_.items[i].position_ids.bind(arena_),
+                const auto P                = encoded_[i].patches;
+                Tensor x                    = columns_of(layout_.items[i].x.bind(arena_), P);
+                const VisionEmbedBuffers buffers{.position_ids  = positions_of(layout_.items[i].position_ids.bind(arena_), P),
                                                  .patches       = columns_of(layout_.patches.bind(arena_), P),
                                                  .pos_indices   = columns_of(layout_.pos_indices.bind(arena_), P),
                                                  .pos_weights   = columns_of(layout_.pos_weights.bind(arena_), P),
                                                  .patch_scratch = layout_.patch_scratch.bind(arena_)};
-                vision_embed(s, config_, parameters_, *item.control, item.patches, buffers, x, stream_);
+                vision_embed(s, config_, parameters_, *item.control, item.patches, encoded_[i], buffers, x, stream_);
             }
         } else if (next_ <= depth) {
             const std::uint32_t layer = next_ - 1;
@@ -285,8 +341,8 @@ void VisionTowerPass::advance(std::uint32_t end_stage) {
             if (stream_ != nullptr) { stream_->arrive(layer, s); }
             for (std::size_t i = 0; i < items_.size(); ++i) {
                 const VisionTowerItem& item = items_[i];
-                const auto P                = static_cast<std::int32_t>(item.control->patch_count);
-                Tensor x                    = layout_.items[i].x.bind(arena_);
+                const auto P                = encoded_[i].patches;
+                Tensor x                    = columns_of(layout_.items[i].x.bind(arena_), P);
                 const VisionLayerBuffers buffers{.qkv                = columns_of(layout_.qkv.bind(arena_), P),
                                                  .attention_norm     = columns_of(layout_.attention_norm.bind(arena_), P),
                                                  .mlp_up             = columns_of(layout_.mlp_up.bind(arena_), P),
@@ -296,22 +352,24 @@ void VisionTowerPass::advance(std::uint32_t end_stage) {
                                                  .up_scratch         = layout_.up_scratch.bind(arena_),
                                                  .down_scratch       = layout_.down_scratch.bind(arena_)};
                 vision_layer(device_.execution_view().on_stream(s), config_, parameters_.layers[layer],
-                             layout_.items[i].position_ids.bind(arena_),
+                             positions_of(layout_.items[i].position_ids.bind(arena_), P),
                              item.control->segment_length, buffers, x);
             }
         } else {
             if (stream_ != nullptr) { stream_->merger_ready(s); }
             for (std::size_t i = 0; i < items_.size(); ++i) {
                 VisionTowerItem& item = items_[i];
-                const auto P          = static_cast<std::int32_t>(item.control->patch_count);
-                const auto V          = static_cast<std::int32_t>(item.control->merged_count);
-                const Tensor x        = layout_.items[i].x.bind(arena_);
+                const auto P          = encoded_[i].patches;
+                const auto V          = encoded_[i].tokens;
+                const Tensor x        = columns_of(layout_.items[i].x.bind(arena_), P);
+                Tensor rows           = columns_of(item.output, V);
                 const VisionMergerBuffers buffers{
                     .normalized     = columns_of(layout_.normalized.bind(arena_), P),
                     .hidden         = Tensor(x.data, DType::BF16, {dim(config_.merger_width()), V}),
                     .first_scratch  = layout_.merger_first_scratch.bind(arena_),
                     .second_scratch = layout_.merger_second_scratch.bind(arena_)};
-                vision_merge(s, config_, parameters_, x, buffers, item.output);
+                vision_merge(s, config_, parameters_, x, buffers, rows);
+                expand_segments(s, encoded_[i], item.output);
             }
         }
     }

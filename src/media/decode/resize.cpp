@@ -7,9 +7,17 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define INFERNIX_RESIZE_SSE2 1
+#else
+#define INFERNIX_RESIZE_SSE2 0
+#endif
 
 namespace infernix::media::decode {
 namespace {
@@ -69,6 +77,18 @@ struct NearestRoundingScope {
     NearestRoundingScope& operator=(const NearestRoundingScope&) = delete;
 };
 
+// Every sum as a byte: to the nearest integer, ties to even (round_even), then to 0..255.
+void store_bytes(const float* sums, std::size_t count, std::uint8_t* out) {
+    std::size_t x = 0;
+#if INFERNIX_RESIZE_SSE2
+    for (; x + 16 <= count; x += 16) {
+        const auto four = [&](std::size_t at) { return _mm_cvtps_epi32(_mm_loadu_ps(sums + x + at)); }; // the thread rounds to nearest here
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + x), _mm_packus_epi16(_mm_packs_epi32(four(0), four(4)), _mm_packs_epi32(four(8), four(12))));
+    }
+#endif
+    for (; x < count; ++x) { out[x] = static_cast<std::uint8_t>(std::clamp(round_even(sums[x]), 0, 255)); }
+}
+
 } // namespace
 
 Image resize_bicubic(const Image& input, int width, int height, const std::function<void()>& checkpoint) {
@@ -83,8 +103,22 @@ Image resize_bicubic(const Image& input, int width, int height, const std::funct
     const auto check = [&] {
         if (checkpoint) { checkpoint(); }
     };
-    const Coefficients horizontal = coefficients(input.width, width);
-    const Coefficients vertical   = coefficients(input.height, height);
+    // A video's frames have one size: each thread keeps the last weights of each direction.
+    struct Kept {
+        int from = 0, to = 0;
+        Coefficients weights;
+        const Coefficients& of(int input, int output) {
+            if (from != input || to != output) {
+                from    = 0; // should this throw
+                weights = coefficients(input, output);
+                from = input, to = output;
+            }
+            return weights;
+        }
+    };
+    static thread_local Kept across_kept, down_kept;
+    const Coefficients& horizontal = across_kept.of(input.width, width);
+    const Coefficients& vertical   = down_kept.of(input.height, height);
     // The rows an output row reads, resized across, in a ring: input height x output width x 3 bytes, all of them at once, were 8 GB
     // for a picture of one column (IC-D276).
     const std::size_t row = static_cast<std::size_t>(width) * 3;
@@ -93,9 +127,31 @@ Image resize_bicubic(const Image& input, int width, int height, const std::funct
         live = std::max(live, vertical.offsets[static_cast<std::size_t>(y + 1)] - vertical.offsets[static_cast<std::size_t>(y)]);
     }
     std::vector<std::uint8_t> ring(static_cast<std::size_t>(live) * row);
+    std::vector<float> across(row);
     const auto resize_across = [&](int y) {
         std::uint8_t* destination = ring.data() + static_cast<std::size_t>(y % live) * row;
         const std::uint8_t* line  = input.rgb.data() + static_cast<std::size_t>(y) * input.width * 3;
+#if INFERNIX_RESIZE_SSE2
+        // A pixel's three channels in one register, multiplied and added one tap after another as below. Four bytes are read: not
+        // for the line's last pixel.
+        const std::uint8_t* const last_pixel = line + (static_cast<std::size_t>(input.width) - 1) * 3;
+        const __m128i zero                   = _mm_setzero_si128();
+        for (int x = 0; x < width; ++x) {
+            const int first = horizontal.offsets[static_cast<std::size_t>(x)], last = horizontal.offsets[static_cast<std::size_t>(x + 1)];
+            __m128 value               = _mm_setzero_ps();
+            const std::uint8_t* source = line + static_cast<std::size_t>(horizontal.starts[static_cast<std::size_t>(x)]) * 3;
+            for (int i = first; i < last; ++i, source += 3) {
+                std::uint32_t pixel = 0;
+                std::memcpy(&pixel, source, source == last_pixel ? 3 : 4);
+                const __m128i wide = _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(pixel)), zero), zero);
+                value = _mm_add_ps(value, _mm_mul_ps(_mm_set1_ps(horizontal.weights[static_cast<std::size_t>(i)]), _mm_cvtepi32_ps(wide)));
+            }
+            alignas(16) std::array<float, 4> channels;
+            _mm_store_ps(channels.data(), value);
+            std::copy_n(channels.begin(), 3, across.begin() + static_cast<std::ptrdiff_t>(x) * 3);
+        }
+        store_bytes(across.data(), row, destination);
+#else
         for (int x = 0; x < width; ++x, destination += 3) {
             const int first = horizontal.offsets[static_cast<std::size_t>(x)];
             const int last  = horizontal.offsets[static_cast<std::size_t>(x + 1)];
@@ -109,6 +165,7 @@ Image resize_bicubic(const Image& input, int width, int height, const std::funct
             }
             for (int c = 0; c < 3; ++c) { destination[c] = static_cast<std::uint8_t>(std::clamp(round_even(value[c]), 0, 255)); }
         }
+#endif
     };
 
     Image out;
@@ -132,8 +189,7 @@ Image resize_bicubic(const Image& input, int width, int height, const std::funct
             const std::uint8_t* source = ring.data() + static_cast<std::size_t>((begin + i) % live) * row;
             for (std::size_t x = 0; x < row; ++x) { sums[x] += weight * source[x]; }
         }
-        std::uint8_t* destination = out.rgb.data() + static_cast<std::size_t>(y) * row;
-        for (std::size_t x = 0; x < row; ++x) { destination[x] = static_cast<std::uint8_t>(std::clamp(round_even(sums[x]), 0, 255)); }
+        store_bytes(sums.data(), row, out.rgb.data() + static_cast<std::size_t>(y) * row);
     }
     return out;
 }

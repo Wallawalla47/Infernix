@@ -84,6 +84,14 @@ public:
         }
     }
 
+    // Whether every slice is encoded, held or parked: read() would run nothing of the tower.
+    [[nodiscard]] bool has(const Prompt& prompt, std::span<const Slice> slices) const noexcept {
+        return std::ranges::all_of(slices, [&](const Slice& slice) {
+            const auto ready = [&](const ParkedRun& p) { return p.run.is(prompt, slice) && slice.row >= p.run.next; };
+            return holds(prompt, slice) || std::ranges::any_of(parked_, ready);
+        });
+    }
+
     // The held run's rows, unless its prompt has read all of them.
     [[nodiscard]] std::size_t held_rows() const noexcept {
         return held_.prompt.expired() || held_.next >= held_.rows ? 0 : held_.rows;

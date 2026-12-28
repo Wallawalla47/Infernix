@@ -2,8 +2,10 @@
 
 #include "core/scoped_threads.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -32,13 +34,17 @@ struct HostWorkerPool::Impl {
             std::function<void()> task;
             {
                 std::unique_lock lock(mutex);
-                work_available.wait(lock, [this] { return stopping || !queue.empty(); });
-                if (stopping && queue.empty()) { return; }
-                task = std::move(queue.front());
-                queue.pop_front();
+                work_available.wait(lock, [this] { return stopping || !sources.empty(); });
+                if (sources.empty()) { return; } // stopping
+                // The next thread's turn; behind the others if it has more.
+                sources.splice(sources.end(), sources, sources.begin());
+                Source& source = sources.back();
+                task           = std::move(source.tasks.front());
+                source.tasks.pop_front();
+                if (source.tasks.empty()) { sources.pop_back(); }
                 ++active;
             }
-            queue_space.notify_one();
+            queue_space.notify_all(); // each waits for room in its own queue
             try {
                 task();
             } catch (...) {
@@ -59,7 +65,12 @@ struct HostWorkerPool::Impl {
     mutable std::mutex mutex;
     std::condition_variable work_available;
     std::condition_variable queue_space;
-    std::deque<std::function<void()>> queue;
+    // The submitting threads that have tasks waiting, the next to be served first.
+    struct Source {
+        std::thread::id thread;
+        std::deque<std::function<void()>> tasks;
+    };
+    std::list<Source> sources;
     std::size_t active = 0;
     bool stopping      = false;
     // Last: destroyed first, after it has stopped and joined them.
@@ -84,8 +95,17 @@ void HostWorkerPool::enqueue(std::function<void()> task, Checkpoint checkpoint) 
         if (checkpoint) { checkpoint(); }
         std::unique_lock lock(impl_->mutex);
         if (impl_->stopping) { throw std::runtime_error("host worker pool is stopping"); }
-        if (impl_->queue.size() < impl_->queue_capacity) {
-            impl_->queue.push_back(std::move(task));
+        const std::thread::id self = std::this_thread::get_id();
+        auto source                = std::ranges::find(impl_->sources, self, &Impl::Source::thread);
+        if (source == impl_->sources.end() || source->tasks.size() < impl_->queue_capacity) {
+            if (source == impl_->sources.end()) { // linked with its task: a source has one always
+                std::list<Impl::Source> added;
+                added.emplace_back().thread = self;
+                added.back().tasks.push_back(std::move(task));
+                impl_->sources.splice(impl_->sources.end(), added);
+            } else {
+                source->tasks.push_back(std::move(task));
+            }
             lock.unlock();
             impl_->work_available.notify_one();
             return;
@@ -96,8 +116,9 @@ void HostWorkerPool::enqueue(std::function<void()> task, Checkpoint checkpoint) 
 
 HostWorkerPool::Snapshot HostWorkerPool::snapshot() const {
     std::lock_guard lock(impl_->mutex);
-    return Snapshot{
-        .threads = impl_->threads_count, .queued = impl_->queue.size(), .active = impl_->active};
+    std::size_t queued = 0;
+    for (const Impl::Source& source : impl_->sources) { queued += source.tasks.size(); }
+    return Snapshot{.threads = impl_->threads_count, .queued = queued, .active = impl_->active};
 }
 
 } // namespace infernix

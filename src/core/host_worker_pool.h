@@ -11,8 +11,9 @@
 
 namespace infernix {
 
-// Process-local bounded FIFO for ordinary host work. Callers own task semantics, cancellation,
-// and result lifetime; this primitive owns only threads and queue backpressure.
+// Process-local queue for ordinary host work, in order of submission for each thread that submits; the threads take turns, so one
+// that has queued forty images does not hold up another's one. Each thread's queue is bounded. Callers own task semantics,
+// cancellation, and result lifetime; this primitive owns only threads and queue backpressure.
 class HostWorkerPool {
 public:
     using Checkpoint = std::function<void()>;

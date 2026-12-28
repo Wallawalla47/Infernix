@@ -561,6 +561,44 @@ int main() {
                 check(seeing.prepare(question).data().image_prefix_keys.empty(), "a text prompt has no image keys");
             }
             const infernix::PromptSummary summary = prepared.summary();
+            // A chat sends its images again on every turn: the next prompt takes them prepared, with the same patches and keys. One
+            // that comes twice in a prompt is prepared once, another size of it anew, and a frontend that keeps none gives the same.
+            {
+                const auto same = [](const ink::PreparedPrompt& a, const ink::PreparedPrompt& b) {
+                    const auto &x = a.data().images, &y = b.data().images;
+                    bool equal = x.size() == y.size() && std::ranges::equal(a.token_ids(), b.token_ids()) &&
+                                 a.data().image_prefix_keys == b.data().image_prefix_keys && a.data().block_hashes == b.data().block_hashes;
+                    for (std::size_t i = 0; equal && i < x.size(); ++i) { equal = *x[i].image.patches == *y[i].image.patches; }
+                    return equal;
+                };
+                const ink::Frontend keeping(resources, {.max_context = 4096, .vision = vision, .vision_max_cells = 32768});
+                const ink::PreparedPrompt cold = keeping.prepare(pictures), warm = keeping.prepare(pictures);
+                const auto first = cold.preparation_stats(), again = warm.preparation_stats();
+                check(first.media_cache_hits == 0 && first.media_cache_misses == 2 && again.media_cache_hits == 2 && again.media_cache_misses == 0,
+                      "a second turn's images come from the cache: " + std::to_string(again.media_cache_hits) + " hits");
+                check(same(cold, prepared) && same(warm, prepared) &&
+                          warm.data().images[0].image.patches == cold.data().images[0].image.patches,
+                      "images from the cache are the ones prepared");
+                check(again.media_items == 2 && again.vision_tokens == 16 && again.patch_bytes == first.patch_bytes && again.built_patch_bytes == 0,
+                      "the counts of a turn with images from the cache");
+                PromptInput twice = question;
+                for (int i = 0; i < 2; ++i) { twice.messages.back().parts.push_back({.kind = infernix::MessagePartKind::Media, .media = media_of(1)}); }
+                const ink::Frontend none(resources, {.max_context = 4096, .vision = vision, .vision_max_cells = 32768, .media_cache_bytes = 0});
+                const ink::PreparedPrompt pair = none.prepare(twice);
+                check(pair.preparation_stats().media_cache_misses == 1 && pair.preparation_stats().media_cache_hits == 1 &&
+                          pair.data().images[0].image.patches == pair.data().images[1].image.patches,
+                      "an image that comes twice in a prompt is prepared once");
+                check(same(none.prepare(pictures), prepared) && none.prepare(pictures).preparation_stats().media_cache_hits == 0,
+                      "a frontend that keeps no images prepares the same");
+                PromptInput capped                                          = pictures;
+                capped.messages.back().parts.back().media.image_max_long_side = 80;
+                const ink::PreparedPrompt small                             = keeping.prepare(capped);
+                check(small.preparation_stats().media_cache_misses == 1 && small.data().images[1].image.cells() < 10 &&
+                          small.data().image_prefix_keys[1] != prepared.data().image_prefix_keys[1],
+                      "another size of a kept image is prepared anew");
+                const ink::Frontend tight(resources, {.max_context = 4096, .vision = vision, .vision_max_cells = 32768, .media_live_bytes = 1000});
+                check(throws([&] { (void)tight.prepare(pictures); }), "images past the live bytes are refused");
+            }
             check(summary.has_media && summary.media.size() == 2 && summary.media[0].width == 83 &&
                       summary.media[0].height == 57,
                   "the summary names the images' sizes");

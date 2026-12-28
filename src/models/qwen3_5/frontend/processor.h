@@ -127,6 +127,10 @@ struct PreprocessStats {
 // Qwen3VLVideoProcessor smart_resize at the vision factor (32) between the volume budgets min_pixels and max_pixels,
 // its merged tokens then bounded by max_tokens (ProcessorOptions::max_item_tokens); a video whose temporal groups
 // alone exceed max_tokens throws ProcessorError (BudgetExceeded) naming the tokens it needs.
+// VisionPatchData::equal_groups of a video's `words`, `keys.size()` groups of one size; keys: each group's content_hash. Groups are equal
+// where their words are, whatever their keys.
+[[nodiscard]] std::vector<std::int32_t> equal_groups(std::span<const std::uint16_t> words, std::span<const std::uint64_t> keys);
+
 [[nodiscard]] std::pair<int, int> video_resize_target(int frames, int height, int width, std::uint64_t min_pixels,
                                                       std::uint64_t max_pixels, std::uint64_t max_tokens);
 
@@ -208,6 +212,10 @@ struct EncodedChat {
 EncodedChat
 encode_rendered_chat(const text::Tokenizer& tokenizer, const RenderedChat& rendered,
                      std::size_t maximum_tokens = std::numeric_limits<std::size_t>::max());
+
+// Its number of tokens alone, without the boundaries.
+[[nodiscard]] std::size_t count_rendered_chat(const text::Tokenizer& tokenizer, const RenderedChat& rendered,
+                                              std::size_t maximum_tokens = std::numeric_limits<std::size_t>::max());
 
 class Processor {
 public:

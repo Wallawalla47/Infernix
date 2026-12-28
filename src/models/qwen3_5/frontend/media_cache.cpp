@@ -38,7 +38,7 @@ MediaPreprocessCache::allocate_payload(std::size_t elements, const PreparationCo
     }
     return allocate<qwen3_5::PreparedMediaPayload>(elements * sizeof(std::uint16_t), control, [&] {
         auto payload            = std::make_unique<qwen3_5::PreparedMediaPayload>();
-        payload->patches        = std::make_unique<std::uint16_t[]>(elements);
+        payload->patches        = std::make_unique_for_overwrite<std::uint16_t[]>(elements); // the preparation writes all of it
         payload->patch_elements = elements;
         return payload;
     });
@@ -49,7 +49,7 @@ MediaPreprocessCache::allocate_still_payload(std::size_t samples, const Preparat
     if (samples == 0) { throw std::invalid_argument("prepared media patch allocation must be nonzero"); }
     return allocate<qwen3_5::PreparedMediaPayload>(samples, control, [&] {
         auto payload          = std::make_unique<qwen3_5::PreparedMediaPayload>();
-        payload->samples      = std::make_unique<std::uint8_t[]>(samples);
+        payload->samples      = std::make_unique_for_overwrite<std::uint8_t[]>(samples);
         payload->sample_bytes = samples;
         return payload;
     });

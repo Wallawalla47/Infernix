@@ -96,7 +96,7 @@ void ProgramImpl::sync_shadows(std::uint32_t index, std::int32_t count, std::int
                                     .source       = static_cast<std::int32_t>(index),
                                     .target       = static_cast<std::int32_t>(N + shadow),
                                     .first        = full ? 0 : static_cast<std::int32_t>(state.synced),
-                                    .end          = full ? std::max(F, tree_largest_ring_) : F};
+                                    .end          = full ? std::max(F, ik::kRingPositions) : F}; // a short text fills part of its windows
         ik::copy_lane_positions(args, s);
         inkling2::testing::count_shadow_sync(full);
         state = {.owner = static_cast<std::int32_t>(index), .epoch = lane.epoch, .synced = static_cast<std::uint32_t>(F)};

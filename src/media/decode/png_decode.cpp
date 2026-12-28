@@ -359,6 +359,23 @@ Image decode_png(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_
             stream.read(filtered.data(), static_cast<std::size_t>(pass_row_bytes) + 1);
             unfilter_row(filtered[0], filtered.data() + 1, previous.data(), current.data(), pass_row_bytes, bpp);
             const std::uint8_t* row = current.data();
+            // Eight bits a sample, every pixel of the row: as screenshots are.
+            if (bit_depth == 8 && !parse.header.interlaced && (color_type == 6 || (color_type == 2 && !alpha))) {
+                std::uint8_t* px = out.rgb.data() + static_cast<std::size_t>(y) * width * 3;
+                if (color_type == 2) {
+                    std::copy_n(row, static_cast<std::size_t>(width) * 3, px);
+                } else {
+                    for (int x = 0; x < width; ++x) {
+                        for (int c = 0; c < 3; ++c) { px[3 * static_cast<std::ptrdiff_t>(x) + c] = row[4 * static_cast<std::ptrdiff_t>(x) + c]; }
+                    }
+                    if (alpha) {
+                        std::uint8_t* ap = out.alpha.data() + static_cast<std::size_t>(y) * width;
+                        for (int x = 0; x < width; ++x) { ap[x] = row[4 * static_cast<std::ptrdiff_t>(x) + 3]; }
+                    }
+                }
+                previous.swap(current);
+                continue;
+            }
             for (int pass_x = 0; pass_x < pass_width; ++pass_x) {
                 const int x = pass_x;
                 const std::size_t pixel = static_cast<std::size_t>(y) * width + static_cast<std::size_t>(pass.x0 + pass_x * pass.dx);
