@@ -352,11 +352,30 @@ def check_destinations(args: argparse.Namespace, models: list[dict], routes: Seq
     refuse_collisions(outputs, [(role, Path(path)) for role, path in named if path])
 
 
+def file_identity(path: Path) -> list:
+    """A file by its name and content: an artifact's own id, else its size and a digest of its first and last 16 MiB."""
+    try:
+        with Artifact(path) as artifact:
+            return [path.name, artifact.artifact_id.hex()]
+    except Exception:  # another kind of file
+        pass
+    size, part, sha = path.stat().st_size, 16 << 20, hashlib.sha256()
+    with path.open("rb") as stream:
+        sha.update(stream.read(part))
+        if size > part:
+            stream.seek(max(part, size - part))
+            sha.update(stream.read(part))
+    return [path.name, size, sha.hexdigest()]
+
+
 def baseline_key(entry: dict, route: str, extra: Sequence[str]) -> dict:
-    """What a saved run's digests depend on besides the requests and the build. Paths are left out: an artifact may move."""
+    """What a saved run's digests depend on besides the requests and the build. Paths are left out: an artifact may move. Its id tells
+    it from another of the same sizes."""
     with Artifact(entry["model"]) as artifact:
-        content = [[file.payload_bytes for file in artifact.directory.files], len(artifact.directory.objects)]
-    return {"route": route, "artifact": content, "args": [Path(token).name if Path(token).exists() else token for token in extra]}
+        content = [artifact.artifact_id.hex(), [file.payload_bytes for file in artifact.directory.files], len(artifact.directory.objects)]
+    return {"route": route, "artifact": content,
+            "args": [file_identity(Path(token)) if Path(token).is_file() else Path(token).name if Path(token).exists() else token
+                     for token in extra]}
 
 
 def read_baseline(path: Path, requests: str) -> dict:

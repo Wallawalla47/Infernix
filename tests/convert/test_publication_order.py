@@ -36,6 +36,29 @@ def test_the_volume_hook_runs_before_the_model_is_published(tmp_path):
     assert out.is_file() and (tmp_path / "model.infernix.conversion.json").is_file()
 
 
+def test_a_conversion_that_cannot_fit_is_refused_before_any_work(tmp_path, monkeypatch):
+    from collections import namedtuple
+
+    import pytest
+
+    from tools.convert import pipeline
+
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(pipeline.shutil, "disk_usage", lambda _: usage(10 << 30, 0, 1 << 30))
+    called = []
+    model, recipe = _model()
+    volume = tmp_path / "model.infernix.ngram"
+    with pytest.raises(OSError, match="still writes"):
+        convert(model, recipe, tmp_path / "model.infernix", device="cpu", before_publish=lambda: called.append(1),
+                also_writes={volume: 900 << 20})
+    assert not called and list(tmp_path.iterdir()) == []
+    # With the room, or on a share that reports no size, it runs.
+    for number, room in enumerate((usage(10 << 30, 0, 2 << 30), usage(0, 0, 0))):
+        monkeypatch.setattr(pipeline.shutil, "disk_usage", lambda _, room=room: room)
+        model, recipe = _model()
+        convert(model, recipe, tmp_path / f"fits{number}.infernix", device="cpu", also_writes={volume: 900 << 20})
+
+
 def test_the_report_times_the_volume_too(tmp_path):
     # RX-1326: the volume is written inside the conversion; its time is reported apart and counted in the whole.
     import json
@@ -176,7 +199,7 @@ def _run_qwen4_cli(tmp_path, monkeypatch):
 
     def build_model(base, **kwargs):
         model, _ = _model()
-        model.components["text"]["config"]["ngram_table"] = {"blocks": 1}
+        model.components["text"]["config"]["ngram_table"] = {"blocks": 1, "file_bytes": 6}
         return model
 
     def write_volume(table, path, volume_id, progress=None):

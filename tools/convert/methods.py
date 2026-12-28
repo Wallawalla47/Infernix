@@ -507,10 +507,12 @@ def ggml_tiles16_blocks(codes: torch.Tensor, block_bytes: int) -> torch.Tensor:
     tile padded with zero blocks. Exact: a permutation of whole blocks."""
     rows, row_bytes = codes.shape
     tiles = (rows + 15) // 16
-    padded = torch.zeros((tiles * 16, row_bytes), dtype=torch.uint8)
-    padded[:rows] = codes
+    padded = codes
+    if rows % 16:
+        padded = torch.zeros((tiles * 16, row_bytes), dtype=torch.uint8)
+        padded[:rows] = codes
     blocks = row_bytes // block_bytes
-    return padded.view(tiles, 16, blocks, block_bytes).permute(0, 2, 1, 3).contiguous().view(-1)
+    return padded.reshape(tiles, 16, blocks, block_bytes).permute(0, 2, 1, 3).contiguous().view(-1)
 
 
 def ggml_tiles16_rows(payload: torch.Tensor, rows: int, row_bytes: int, block_bytes: int) -> torch.Tensor:

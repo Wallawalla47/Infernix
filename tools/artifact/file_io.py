@@ -55,6 +55,27 @@ def _install_pread_pwrite() -> None:
 _install_pread_pwrite()
 
 
+def reserve(fd: int, size: int) -> None:
+    """Give a new file its size. Its bytes read as zeros until they are written."""
+    if os.name != "nt":
+        os.ftruncate(fd, size)
+        return
+    # Python's ftruncate writes the zeros there, all of them: minutes for a large artifact. Windows itself only sets the
+    # end, and fills what a write leaves out before it.
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
+    end = ctypes.c_longlong(size)
+    file_end_of_file_info = 6
+    handle = msvcrt.get_osfhandle(fd)
+    if not kernel32.SetFileInformationByHandle(handle, file_end_of_file_info, ctypes.byref(end), ctypes.sizeof(end)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def discard_cached_pages(fd: int, offset: int = 0, count: int | None = None) -> None:
     """Advisory: a file system that does not support the hint (EOPNOTSUPP, EINVAL) just keeps its pages."""
     if not hasattr(os, "posix_fadvise"):

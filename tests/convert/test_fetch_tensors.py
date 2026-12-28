@@ -83,6 +83,7 @@ class Hub:
 def small_limits(monkeypatch):
     monkeypatch.setattr(fetch_tensors, "REQUEST_BYTES", 64, raising=False)
     monkeypatch.setattr(fetch_tensors, "BLOCK_BYTES", 16, raising=False)
+    monkeypatch.setattr(fetch_tensors, "RETRY_SECONDS", 0.0, raising=False)
 
 
 def _hub(monkeypatch, frontend=None, fault=None) -> Hub:
@@ -137,6 +138,29 @@ def test_a_response_for_another_range_is_refused_and_nothing_is_left(tmp_path, m
         fetch_tensors.fetch(REPO, REVISION, out, ["mtp.*"], files=("config.json",))
 
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_dropped_connection_goes_on_where_it_ended(tmp_path, monkeypatch, small_limits):
+    calls = []
+
+    def drops(first, last, data, answer):
+        calls.append(first)
+        if len(calls) % 3 == 0:
+            raise ConnectionResetError("dropped")
+        if len(calls) % 3 == 1 and last - first >= 20:
+            return Response(206, answer.headers, data[first : first + 20])  # 20 bytes, then nothing
+        return answer
+
+    whole, dropped = tmp_path / "whole", tmp_path / "dropped"
+    _hub(monkeypatch)
+    fetch_tensors.fetch(REPO, REVISION, whole, ["mtp.*"], files=("config.json",))
+    _hub(monkeypatch, fault=drops)
+    fetch_tensors.fetch(REPO, REVISION, dropped, ["mtp.*"], files=("config.json",))
+    names = sorted(path.name for path in whole.iterdir())
+    assert names == sorted(path.name for path in dropped.iterdir()) and len(calls) > 3
+    for name in names:
+        if name.endswith(".safetensors"):
+            assert (dropped / name).read_bytes() == (whole / name).read_bytes()
 
 
 def test_a_body_of_the_wrong_length_is_refused(tmp_path, monkeypatch, small_limits):

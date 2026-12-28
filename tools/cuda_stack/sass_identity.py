@@ -120,8 +120,9 @@ def main() -> int:
         raise SystemExit(f"no kernels found in {', '.join(empty)}: nothing to compare")
     removed = sorted(set(before) - set(after))
     added = sorted(set(after) - set(before))
-    changed = sorted(k for k in set(before) & set(after) if digest(before[k]) != digest(after[k]))
-    unchanged = sorted(k for k in set(before) & set(after) if k not in set(changed))
+    common = set(before) & set(after)
+    changed = sorted(k for k in common if digest(before[k]) != digest(after[k]))
+    unchanged = sorted(common.difference(changed))
     instructions = sum(len(lines) for k in unchanged for lines in after[k])
     print(f"{len(unchanged)} kernels identical ({instructions} instructions compared), {len(changed)} changed, "
           f"{len(added)} added, {len(removed)} removed")

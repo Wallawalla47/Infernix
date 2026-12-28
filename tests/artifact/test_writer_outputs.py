@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import struct
+import time
 from pathlib import Path
 
 import pytest
@@ -47,6 +49,25 @@ def test_a_valid_zero_fill_still_completes_the_object(tmp_path):
         writer.write_zeros("data", 0, 3 << 20)
     with Artifact(path) as artifact:
         assert artifact.read_object("data") == bytes(3 << 20)
+
+
+def test_a_file_is_reserved_without_writing_it(tmp_path):
+    size = 40 << 30  # far more than could be written in the time; a sparse file on Linux, its end alone on Windows
+    path = tmp_path / "reserved"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | file_io.O_BINARY)
+    try:
+        started = time.perf_counter()
+        file_io.reserve(fd, 1 << 20)
+        assert os.fstat(fd).st_size == 1 << 20
+        os.pwrite(fd, b"end", (1 << 20) - 3)
+        assert os.pread(fd, 1 << 20, 0) == bytes((1 << 20) - 3) + b"end"
+        if shutil.disk_usage(tmp_path).free > 2 * size:
+            file_io.reserve(fd, size)
+            assert os.fstat(fd).st_size == size
+        assert time.perf_counter() - started < 5
+    finally:
+        file_io.reserve(fd, 0)  # pytest keeps the directory
+        os.close(fd)
 
 
 def _dense(path: Path, rows: int = 16, k: int = 32) -> tuple[ArtifactWriter, TensorOutput]:

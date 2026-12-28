@@ -240,9 +240,10 @@ def nvfp4_packed_matrix_words(store: SafetensorsSource, leaf: str, shape: tuple[
 
 
 def fp8_block_matrix_words(
-    store: SafetensorsSource, leaf: str, shape: tuple[int, int], block: int = 128
+    store: SafetensorsSource, leaf: str, shape: tuple[int, int], block: int = 128, first: int = 0, last: int | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Read one block-FP8 matrix: E4M3FN codes ``[N, K]`` and FP32 tile multipliers.
+    """Read one block-FP8 matrix: E4M3FN codes ``[N, K]`` and FP32 tile multipliers; of its rows ``first``..``last``
+    alone where they are given (``first`` at a tile's start).
 
     Qwen/Qwen3.8-Flash-Next-FP8 and NVIDIA's MTP experts store the multipliers in BF16 (other
     checkpoints may use FP32); a BF16 multiplier widens to FP32 exactly.
@@ -255,8 +256,12 @@ def fp8_block_matrix_words(
     info = store.describe(scale)
     if tuple(info.shape) != (rows, cols) or info.dtype not in ("F32", "BF16"):
         raise ValueError(f"{scale}: expected F32 or BF16{(rows, cols)}, got {info.dtype}{tuple(info.shape)}")
-    codes = store.read_flat(leaf + ".weight").view(torch.uint8).reshape(n, k).clone()
-    scales = store.read_flat(scale).reshape(rows, cols).to(torch.float32).clone()
+    last = n if last is None else last
+    if first % block or not 0 <= first <= last <= n:
+        raise ValueError(f"{leaf}: rows {first}..{last} do not begin at a tile")
+    tiles = (first // block, -(-last // block))
+    codes = store.read_flat(leaf + ".weight", first * k, last * k).view(torch.uint8).reshape(last - first, k).clone()
+    scales = store.read_flat(scale, tiles[0] * cols, tiles[1] * cols).reshape(tiles[1] - tiles[0], cols).to(torch.float32).clone()
     return codes, scales
 
 
@@ -357,10 +362,8 @@ def fp8_block_values(store: SafetensorsSource, leaf: str, shape: tuple[int, int]
         if begin == end:
             return torch.empty(0, dtype=torch.float64)
         first, last = begin // k, -(-end // k)
-        codes, scales = fp8_block_matrix_words(store, leaf, shape)
-        lo, hi = first // 128 * 128, -(-last // 128) * 128
-        rows = dequantize_fp8_block128(codes[lo:min(hi, n)], scales[lo // 128 : -(-min(hi, n) // 128)])
-        flat = rows.reshape(-1)
+        lo, hi = first // 128 * 128, min(-(-last // 128) * 128, n)
+        flat = dequantize_fp8_block128(*fp8_block_matrix_words(store, leaf, shape, first=lo, last=hi)).reshape(-1)
         start = begin - lo * k
         return flat[start : start + end - begin]
 

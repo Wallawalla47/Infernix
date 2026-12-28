@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from .framing import HEADER, MAGIC, PART_MAGIC, PAYLOAD_ALIGNMENT
 from .layouts import align_up
-from .file_io import IO_CHUNK_BYTES, Writeback
+from .file_io import IO_CHUNK_BYTES, Writeback, reserve
 from .schema import (
     ArtifactError,
     ArtifactObject,
@@ -201,7 +201,7 @@ class ArtifactWriter:
                 self._fds.append(fd)
                 self._temporary.append(Path(temporary))
                 start = self.payload_offset if index == 0 else PAYLOAD_ALIGNMENT
-                os.ftruncate(fd, integer(start + file.payload_bytes, "file bytes"))
+                reserve(fd, integer(start + file.payload_bytes, "file bytes"))
                 header = HEADER.pack(
                     MAGIC if index == 0 else PART_MAGIC,
                     len(encoded) if index == 0 else index,
@@ -290,6 +290,22 @@ class ArtifactWriter:
             view = memoryview(chunk).cast("B")  # a typed buffer advances by its bytes, not its elements
             self.write_region(object_id, offset, view)
             offset += view.nbytes
+
+    def iter_object(self, object_id: str, chunk_bytes: int = IO_CHUNK_BYTES) -> Iterable[bytes]:
+        """An object's bytes as they stand in the staging files: what finish() will publish."""
+        if not self._fds or self._finished or self._failed:
+            raise ArtifactError("writer is closed or has failed")
+        obj = self.by_id[object_id]
+        offset, end = obj.offset, obj.offset + obj.bytes
+        while offset < end:
+            index = bisect_right(self._prefixes, offset) - 1
+            start = self.payload_offset if index == 0 else PAYLOAD_ALIGNMENT
+            count = min(end, self._prefixes[index + 1], offset + chunk_bytes) - offset
+            data = os.pread(self._fds[index], count, start + offset - self._prefixes[index])
+            if not data:
+                raise ArtifactError(f"{object_id}: its staged bytes end early")
+            yield data
+            offset += len(data)
 
     def finish(self) -> Directory:
         if self._finished:

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import time
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 
 import torch
 
@@ -152,6 +154,25 @@ def _produce_buffered(job, obj):
     return sink.finish()
 
 
+SPARE_BYTES = 256 << 20  # left free beside a conversion's files
+
+
+def _check_space(path: Path, payload_bytes: int, also_writes: Mapping[Path, int]) -> None:
+    """Refuses a conversion whose files cannot fit, before hours of work: the last one written would take the others with it."""
+    needs = dict(also_writes)
+    if os.name != "nt":  # Windows has given the artifact's files their room already (file_io.reserve)
+        needs[path] = payload_bytes
+    drives: dict[int, tuple[Path, int]] = {}
+    for target, size in needs.items():
+        device = os.stat(target.parent).st_dev
+        drives[device] = (target.parent, drives.get(device, (target.parent, 0))[1] + size)
+    for folder, size in drives.values():
+        usage = shutil.disk_usage(folder)
+        if usage.total and usage.free < size + SPARE_BYTES:  # a share may report no size
+            raise OSError(errno.ENOSPC, f"the conversion still writes {size / 2**30:.1f} GiB to {folder}, "
+                                        f"which has {usage.free / 2**30:.1f} GiB free")
+
+
 def convert(
     model: Model,
     recipe: Recipe,
@@ -168,13 +189,15 @@ def convert(
     grafts: Sequence[Graft] = (),
     before_publish: Callable[[], None] | None = None,
     rollback_publish: Callable[[], None] | None = None,
+    also_writes: Mapping[Path, int] | None = None,
 ) -> dict:
     """``grafts``: components copied byte for byte from other artifacts (tools/convert/graft.py), after
     the prepared objects. ``before_publish``: called once every object is written and the report is staged, just
     before the artifact's files are published; if it raises, nothing is published (a Qwen4 artifact's n-gram
     volume, which the artifact names by id, is written there). ``rollback_publish`` undoes ``before_publish``'s
     output when the artifact was then not published (it is not called once the artifact is committed, nor when
-    ``before_publish`` itself fails: it cleans up after itself)."""
+    ``before_publish`` itself fails: it cleans up after itself). ``also_writes``: the sizes of the files that hook writes, whose
+    room is checked with the artifact's before any work."""
     path = Path(output)
     report_path = Path(str(path) + ".conversion.json")
     if path.exists() or report_path.exists():
@@ -262,6 +285,7 @@ def convert(
         provenance=provenance,
         max_file_bytes=max_file_bytes,
     ) as writer:
+        _check_space(path, writer.directory.payload_bytes, also_writes or {})
         for object_id, data in model.resources.items():
             writer.write_object(object_id, data)
         if workers == 1:

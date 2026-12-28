@@ -28,7 +28,9 @@ import re
 import shutil
 import struct
 import tempfile
+import time
 from typing import Iterator
+import http.client
 import urllib.error
 import urllib.request
 
@@ -42,6 +44,23 @@ REQUIRED_FILES = ("config.json",)  # the others are optional: a checkpoint may l
 REQUEST_BYTES = 256 << 20  # the most one ranged request asks for
 BLOCK_BYTES = 1 << 20  # the most one read of a response body takes
 GAP_BYTES = 1 << 20  # tensors closer than this share a request
+RETRIES = 8  # tries in a row that bring nothing before a range fails: a dropped connection loses no hours of a fetch
+RETRY_SECONDS = 2.0  # before the first of them; each waits twice as long, a minute at most
+PASSING = {408, 425, 429, 500, 502, 503, 504}  # answers of a server that may do better later
+
+
+class Refused(IOError):
+    """An answer that another try would not change."""
+
+
+def _passes(error: BaseException) -> bool:
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in PASSING
+    return isinstance(error, (OSError, http.client.HTTPException)) and not isinstance(error, Refused)
+
+
+def _pause(failures: int) -> None:
+    time.sleep(min(60.0, RETRY_SECONDS * 2 ** (failures - 1)))
 
 
 def _url(repo: str, revision: str, name: str) -> str:
@@ -49,18 +68,36 @@ def _url(repo: str, revision: str, name: str) -> str:
 
 
 def _ranged(url: str, first: int, last: int) -> Iterator[bytes]:
-    """The bytes ``first``..``last`` (inclusive) of ``url`` in blocks of at most BLOCK_BYTES.
+    """The bytes ``first``..``last`` (inclusive) of ``url`` in blocks of at most BLOCK_BYTES. A connection that drops goes on from the last
+    byte received: the revision is a full commit, so the bytes are the same."""
+    failures = 0
+    while first <= last:
+        try:
+            for block in _request(url, first, last):
+                first += len(block)
+                failures = 0
+                yield block
+            return
+        except Exception as error:
+            failures += 1
+            if failures > RETRIES or not _passes(error):
+                raise
+        _pause(failures)
+
+
+def _request(url: str, first: int, last: int) -> Iterator[bytes]:
+    """One request for the bytes ``first``..``last``.
 
     Refuses a response that is not the 206 for exactly this range, or whose body is shorter or longer."""
     request = urllib.request.Request(url, headers={"User-Agent": "infernix-fetch", "Range": f"bytes={first}-{last}"})
     with urllib.request.urlopen(request, timeout=120) as response:
         status = getattr(response, "status", None)
         if status != 206:
-            raise IOError(f"{url}: range {first}-{last} was answered with status {status}, not 206")
+            raise Refused(f"{url}: range {first}-{last} was answered with status {status}, not 206")
         header = (response.headers.get("Content-Range") or "").strip()
         match = re.fullmatch(r"bytes (\d+)-(\d+)/(?:\d+|\*)", header)
         if match is None or (int(match.group(1)), int(match.group(2))) != (first, last):
-            raise IOError(f"{url}: range {first}-{last} was answered with Content-Range {header!r}")
+            raise Refused(f"{url}: range {first}-{last} was answered with Content-Range {header!r}")
         remaining = last - first + 1
         while remaining:
             block = response.read(min(BLOCK_BYTES, remaining))
@@ -69,7 +106,7 @@ def _ranged(url: str, first: int, last: int) -> Iterator[bytes]:
             remaining -= len(block)
             yield block
         if response.read(1):
-            raise IOError(f"{url}: range {first}-{last} returned more bytes than requested")
+            raise Refused(f"{url}: range {first}-{last} returned more bytes than requested")
 
 
 def _get(url: str, first: int | None = None, last: int | None = None) -> bytes:
@@ -77,8 +114,14 @@ def _get(url: str, first: int | None = None, last: int | None = None) -> bytes:
     if first is not None:
         return b"".join(_ranged(url, first, last))
     request = urllib.request.Request(url, headers={"User-Agent": "infernix-fetch"})
-    with urllib.request.urlopen(request, timeout=120) as response:
-        return response.read()
+    for failures in range(1, RETRIES + 2):
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                return response.read()
+        except Exception as error:
+            if failures > RETRIES or not _passes(error):
+                raise
+        _pause(failures)
 
 
 def fetch(repo: str, revision: str, out: Path, patterns: list[str], files: tuple[str, ...] = FRONTEND_FILES) -> dict:

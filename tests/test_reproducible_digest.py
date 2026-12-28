@@ -186,6 +186,19 @@ def test_several_artifacts_and_routes_report_each_run(tmp_path, monkeypatch, cap
     assert rd.main() == 2
 
 
+def test_a_baseline_names_its_files_by_content(tmp_path):
+    first = tiny_artifact(tmp_path / "a.infernix", "Inkling2LoopForCausalLM")
+    again = tiny_artifact(tmp_path / "b.infernix", "Inkling2LoopForCausalLM")  # the same content converted again
+    (tmp_path / "one").mkdir(), (tmp_path / "two").mkdir()
+    adapters = [tmp_path / "one" / "adapter.bin", tmp_path / "two" / "adapter.bin"]
+    for index, adapter in enumerate(adapters):
+        adapter.write_bytes(bytes([index]) * 100)
+    key = lambda model, *extra: rd.baseline_key({"model": model}, "lossless", [str(token) for token in extra])
+    assert key(first, "--lora", adapters[0]) == key(first, "--lora", adapters[0])
+    assert key(first) != key(again)
+    assert key(first, "--lora", adapters[0]) != key(first, "--lora", adapters[1])
+
+
 def test_a_saved_baseline_is_compared_only_with_the_same_run(tmp_path, monkeypatch, capsys):
     model = tiny_artifact(tmp_path / "m.infernix", "Inkling2LoopForCausalLM")
     volume = tmp_path / "v.ngram"

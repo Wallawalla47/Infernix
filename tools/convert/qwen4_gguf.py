@@ -155,7 +155,7 @@ def import_ggml_expert_bank(request: PrepareRequest) -> PreparedMethod:
                                            (bank.down.name, down, hidden, inter)):
                     raw = store.raw(name, e * rows, (e + 1) * rows)
                     require_finite_scales(fmt, raw, rows, k, f"{name} expert {e}")
-                    part += raw.tobytes()
+                    part += memoryview(np.ascontiguousarray(raw)).cast("B")
                 part += pad
             output.write_bytes(first * g.record_stride, part)
 

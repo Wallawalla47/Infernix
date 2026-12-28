@@ -71,7 +71,7 @@ def _renamed(use: dict, ids: dict[str, str]) -> dict:
     return out
 
 
-def _digest(artifact: Artifact, object_id: str) -> bytes:
+def _digest(artifact: Artifact | ArtifactWriter, object_id: str) -> bytes:
     sha = hashlib.sha256()
     for chunk in artifact.iter_object(object_id):
         sha.update(chunk)
@@ -268,6 +268,11 @@ def rebuild_component(
                       rebuild={**record, "device": str(device), "torch_version": torch.__version__,
                                "preparation_seconds": preparation_seconds,
                                "seconds": time.perf_counter() - start})
+        # Every kept object, read back from the staging files, is the artifact's: before the result has a name.
+        changed = [new_id for new_id, old_id in ids.items() if _digest(writer, new_id) != _digest(existing, old_id)]
+        if changed:
+            raise ValueError(f"the rebuilt artifact's kept objects differ from the artifact's ({', '.join(changed[:4])}); "
+                             f"{path} was not published")
         staged = stage_report(report_path, report, _json_default)
         try:
             writer.finish()
@@ -275,10 +280,4 @@ def rebuild_component(
             discard_staged(staged, f"{path} was not published")
             raise
     publish_report(staged, report_path, path)
-    # Every kept object, read back from what was published, is the artifact's.
-    with Artifact(path) as written:
-        changed = [new_id for new_id, old_id in ids.items() if _digest(written, new_id) != _digest(existing, old_id)]
-    if changed:
-        raise ValueError(f"the rebuilt artifact's kept objects differ from the artifact's ({', '.join(changed[:4])}); "
-                         f"{path} is not a valid rebuild")
     return report

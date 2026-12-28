@@ -412,6 +412,23 @@ def test_nonfinite_json_constants_and_repeated_sampling_members_are_refused(tmp_
         load_resources(tmp_path, vocab_size=2, overrides={"sampling.json": sampling})
 
 
+def test_vision_settings_come_from_a_processor_config_that_stands_alone(tmp_path):
+    import json
+
+    import pytest
+
+    from tools.convert.resources import _from_processor_config
+
+    path = tmp_path / "processor_config.json"
+    path.write_text(json.dumps({"processor_class": "Qwen3VLProcessor", "image_processor": {"patch_size": 16},
+                                "video_processor": {"patch_size": 16, "processor_class": "own"}}))
+    assert json.loads(_from_processor_config(path, "preprocessor_config.json")) == {"processor_class": "Qwen3VLProcessor", "patch_size": 16}
+    assert json.loads(_from_processor_config(path, "video_preprocessor_config.json"))["processor_class"] == "own"
+    path.write_text(json.dumps({"image_processor": {}}))
+    with pytest.raises(ValueError, match="video_processor"):
+        _from_processor_config(path, "video_preprocessor_config.json")
+
+
 def test_vision_resources_must_match_the_compiled_preprocessing(tmp_path):
     """RX-836."""
     from tools.convert.resources import validate_vision_resource

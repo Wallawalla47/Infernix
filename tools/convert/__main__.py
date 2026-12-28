@@ -689,6 +689,7 @@ def main(argv=None):
             grafts=grafts,
             before_publish=before_publish,
             rollback_publish=rollback_publish,
+            also_writes={ngram_out: model.config["ngram_table"]["file_bytes"]} if before_publish is not None else None,
         )
         volume = (f" (n-gram volume {report['before_publish_seconds']:.1f}s)"
                   if "before_publish_seconds" in report else "")

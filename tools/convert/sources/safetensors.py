@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import io
 import json
 from math import prod
 import os
@@ -229,17 +230,24 @@ class SafetensorsSource:
             # until pread() and cache-discard complete so another worker cannot
             # invalidate this descriptor underneath us.
             fd = self._file(info.file)
-            raw = os.pread(fd, count, offset)
+            # Straight into the tensor's own memory, in as many reads as the system makes of it.
+            values = torch.empty(end - begin, dtype=dtype)
+            target = memoryview(values.view(torch.uint8).numpy())
+            read = 0
+            with io.FileIO(fd, "r", closefd=False) as stream:
+                stream.seek(offset)
+                while read < count and (got := stream.readinto(target[read:])):
+                    read += got
             # The identity is checked when a descriptor is opened, but a cached descriptor stays valid for
             # a shard edited in place. One fstat after every read (a metadata call, no I/O) refuses a shard
             # that changed since its header was read, whether between reads or during this one.
             if _identity(os.fstat(fd)) != self._identities[info.file]:
                 raise ValueError(f"{info.file}: shard changed after its header was read")
-            if len(raw) != count:
+            if read != count:
                 raise ValueError(f"{name}: short source read")
             self.bytes_read += count
             discard_cached_pages(fd, offset, count)
-        return torch.frombuffer(bytearray(raw), dtype=dtype)
+        return values
 
     def close(self) -> None:
         with self._read_lock:

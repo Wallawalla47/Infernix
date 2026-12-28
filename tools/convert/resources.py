@@ -15,6 +15,20 @@ TEXT_RESOURCES = (
     "generation_config.json",
 )
 VISION_RESOURCES = ("preprocessor_config.json", "video_preprocessor_config.json")
+# transformers 5 writes a processor's settings into this file alone, each part under its own key.
+PROCESSOR_FILE = "processor_config.json"
+_PROCESSOR_PARTS = {"preprocessor_config.json": "image_processor", "video_preprocessor_config.json": "video_processor"}
+
+
+def _from_processor_config(path: Path, role: str) -> bytes:
+    """The resource ``role`` as ``path`` holds it, in the form of the file it stands for."""
+    whole = strict_json(path.read_text(encoding="utf-8"), path, unique=False)
+    part = whole.get(_PROCESSOR_PARTS[role]) if isinstance(whole, dict) else None
+    if not isinstance(part, dict):
+        raise ValueError(f"{path}: no {_PROCESSOR_PARTS[role]!r} settings, and {path.parent / role} does not exist")
+    if "processor_class" in whole:
+        part = {"processor_class": whole["processor_class"], **part}
+    return json.dumps(part, indent=2).encode("utf-8")
 # Optional text resources, packed only when given (--resource ROLE=PATH): sampling.json holds a
 # checkpoint's recommended sampling presets (its model card's), which the runtime frontend uses in
 # place of the architecture's defaults.
@@ -347,7 +361,11 @@ def load_resources(
         references[component] = {}
         for role in names:
             path = Path(overrides[role]) if role in overrides else model_dir / role
-            data = path.read_bytes()
+            if role not in overrides and component == "vision" and not path.is_file() and (model_dir / PROCESSOR_FILE).is_file():
+                path = model_dir / PROCESSOR_FILE
+                data = _from_processor_config(path, role)
+            else:
+                data = path.read_bytes()
             if not data:
                 raise ValueError(f"{path}: resource is empty")
             text = data.decode("utf-8")
