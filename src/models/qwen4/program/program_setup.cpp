@@ -247,6 +247,17 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
         d.score_io        = align(4ULL * kScoreIoWords);
         d.score_hidden    = align(2ULL * c.hidden_size * c.stored_layers()); // a loop's: a row a stored layer
     }
+    if (o.resident_experts && !o.causal_scoring && !c.lossless && !c.loops() && lanes > 1 &&
+        d.chunk >= static_cast<std::int32_t>(kResidentWalkColumns)) {
+        const auto columns = static_cast<std::size_t>(d.chunk);
+        d.resident_walk    = align(2ULL * width * columns) + align(d.io.bytes) + align(2ULL * c.hidden_size * columns) + align(4ULL * c.hc.streams * columns);
+    }
+    if (o.block_copies) {
+        // The image of a lane without a drafter's rings, and the KV windows whole (state_ranges), of which an image packs the rows in use.
+        d.block_state     = prefix::plan_state_image(prefix::state_image_spec(c, false, o.kv_cache, {}, o.fp16_gdn_state ? DType::FP16 : DType::FP32)).image_bytes +
+                        (d.window != 0 ? d.window / static_cast<std::size_t>(lanes) + 5ULL * 256U * c.attention_layers : 0U);
+        d.block_residuals = align(2ULL * width * (runtime::speculative::BlockCopies::kLongest + 1));
+    }
     if (o.ablation_gate != nullptr) {
         d.gate_probe = o.causal_scoring ? 0 : align(2ULL * c.hidden_size * c.stored_layers() * kGateProbeColumns); // a row a stored layer
         d.gate_lanes = align(static_cast<std::size_t>(lanes));
@@ -503,7 +514,8 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
            part(o.ngram_table && o.ngram_table->nvfp4_scale ? sizeof(std::uint32_t) : 0) +
            part(constraint_bytes(lanes, W)) + part(grammar_mask_bytes(d.token_domain, lanes, W)) +
            part(d.score_residuals) + part(d.score_logits) + part(d.score_logits16) + part(d.score_io) +
-           part(d.score_hidden) + part(d.gate_probe) + part(d.gate_lanes);
+           part(d.score_hidden) + part(d.gate_probe) + part(d.gate_lanes) + part(d.block_state) + part(d.block_residuals) +
+           part(d.resident_walk);
     // A resident residency holds only its tables (no route log or landing frames); they are its own allocations.
     b.residency            = o.resident_experts ? 4ULL * c.stored_layers() * c.moe.experts
                                                 : ExpertResidency::table_bytes(expert_layout(c), d.route_columns);
@@ -761,6 +773,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     allocate(grammar_masks_, grammar_mask_bytes(token_domain_, lanes, max_width_), allocated);
     grammar_host_ = PinnedHostBuffer(grammar_mask_bytes(token_domain_, lanes, max_width_));
     grammar_held_.assign(static_cast<std::size_t>(lanes) * static_cast<std::size_t>(max_width_), nullptr);
+    if (plan_.resident_walk != 0) { allocate(walk_buffer_, plan_.resident_walk, allocated); }
     if (options_.block_copies) {
         allocate(block_state_, plan_.block_state, allocated);
         allocate(block_residuals_, plan_.block_residuals, allocated);

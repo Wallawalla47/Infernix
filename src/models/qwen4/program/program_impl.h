@@ -491,6 +491,10 @@ struct DeviceLayout {
     ProgramDevicePlan bytes;
 };
 
+// The narrowest prompt call that is divided by layers beside replies (ProgramImpl::walks_resident), and about one unit's work in columns
+// over all layers.
+inline constexpr std::uint32_t kResidentWalkColumns = 1024;
+
 // Causal scoring's logits tile: 64 columns of FP32 logits (64 MB at 248,320 rows).
 inline constexpr std::int32_t kScoreTileColumns = 64;
 // --dynamic-ablation: the user messages' ends one prompt call probes at most (a call holding more reads the first
@@ -2098,7 +2102,18 @@ private:
 
     // The ring (the stream lease) and the walk's area (its own lease).
     DeviceSpan ring_span() const noexcept { return DeviceSpan{stream_lease_.memory.data, stream_ring_bytes_}; }
-    std::byte* walk_area() const noexcept { return static_cast<std::byte*>(stream_walk_lease_.memory.data); }
+    std::byte* walk_area() const noexcept {
+        return static_cast<std::byte*>(walks_resident() ? walk_buffer_.p : stream_walk_lease_.memory.data);
+    }
+    // Resident experts: a wide prompt call beside a decoding lane runs its layers over several units, its residuals here.
+    DeviceBuffer walk_buffer_;
+    [[nodiscard]] bool walks_resident() const noexcept { return walk_buffer_.p != nullptr; }
+    [[nodiscard]] bool decoding_besides(std::uint32_t index) const noexcept {
+        for (std::uint32_t i = 0; i < options_.max_concurrency; ++i) {
+            if (i != index && lanes_[i].phase == Phase::Decode) { return true; }
+        }
+        return false;
+    }
 
     // ---- the wide workspace (design §19.3.7, VRAM item 1) ----
     // A call wider than the static arena's columns runs in the wide arena: the stream lease's part
@@ -3848,6 +3863,7 @@ private:
     // (infernix_offloaded_moe_ggml_test --bench; IQ3_S prefill +1.4 % at 32K tokens and +2.5 % at
     // 64K end to end, design §19.3.29).
     static constexpr std::int32_t kWalkMoeColumns = 32768;
+    [[nodiscard]] std::int32_t walk_moe_columns() const noexcept { return walks_resident() ? plan_.chunk : kWalkMoeColumns; }
 
     [[nodiscard]] std::size_t walk_bytes(std::uint32_t tokens, std::size_t chunks) const noexcept;
     std::size_t walk_span_end(const Lane& lane, std::uint32_t index);

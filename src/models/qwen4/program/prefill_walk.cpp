@@ -26,6 +26,11 @@
 // there instead would stream every non-resident expert once more per tap (a cold 128K prompt's taps
 // took ~2.4 s, 14 %, that way).
 
+// With resident experts (Qwen4-35B-A3B) nothing streams, and a prompt runs call by call. A call of kResidentWalkColumns or more beside a
+// lane that decodes still walks, as a span of that one call: its layers are divided over several units, between which the Engine runs decode
+// rounds. A 4,096-token call held them up for 122 ms, a narrower one costs the prompt more time (two of 2,048: 134 ms; RTX 5090). The area
+// is a buffer of its own then.
+
 #include "models/qwen4/program/program_impl.h"
 
 #include <algorithm>
@@ -56,7 +61,7 @@ std::size_t walk_align(std::size_t bytes) { return (bytes + kWalkAlign - 1) / kW
 std::size_t ProgramImpl::walk_bytes(std::uint32_t tokens, std::size_t chunks) const noexcept {
     // The residual stream, every chunk's io image, and an MoE group's input (xm BF16 [H, columns],
     // inject FP32 [S, columns]).
-    const std::size_t moe = static_cast<std::size_t>(kWalkMoeColumns) * (2ULL * c_.hidden_size + 4ULL * c_.hc.streams);
+    const std::size_t moe = static_cast<std::size_t>(walk_moe_columns()) * (2ULL * c_.hidden_size + 4ULL * c_.hc.streams);
     return walk_align(2ULL * static_cast<std::size_t>(width_) * tokens) + chunks * walk_align(io_layout_.bytes) +
            walk_align(moe);
 }
@@ -68,6 +73,10 @@ std::size_t ProgramImpl::walk_bytes(std::uint32_t tokens, std::size_t chunks) co
 // walk span by span instead of both re-streaming every expert per call.
 std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
     const std::size_t first = lane.next_call;
+    if (walks_resident() && !walk_.active && lane.calls[first] - lane.state_tokens >= kResidentWalkColumns && decoding_besides(index) &&
+        !pair_ready(lane) && ablation_pending_count(lane, lane.state_tokens, lane.calls[first]) <= static_cast<std::size_t>(kGateProbeColumns)) {
+        return first + 1;
+    }
     if (!expert_stream_ || residency_->frames() == 0 || walk_.active || c_.loops()) { return first; }
     std::size_t end     = first;
     std::uint32_t from  = lane.state_tokens;
@@ -232,9 +241,13 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
     };
     if (cpu_service_) { cpu_service_->wake(); }
     settle_round(); // a deferred update precedes the next forward
-    residency_->before_round(s, /*landing=*/false, /*walking=*/false, kStreamReadSlots);
-    expert_stream_->begin(ring_span(), residency_->host_table(), s, /*gated=*/false, /*ssd=*/true);
-    tier_losses_at_span_ = tier_losses();
+    if (walks_resident()) {
+        residency_->before_round(s, /*landing=*/false, /*walking=*/false);
+    } else {
+        residency_->before_round(s, /*landing=*/false, /*walking=*/false, kStreamReadSlots);
+        expert_stream_->begin(ring_span(), residency_->host_table(), s, /*gated=*/false, /*ssd=*/true);
+        tier_losses_at_span_ = tier_losses();
+    }
     // The first span's later chunks read their n-gram rows here, chunk by chunk: a worker reading them
     // while chunk 0 ran (candidates §8.3 GX-08) measured flat (prefill is compute-bound; removed 2026-10-28).
     for (std::size_t c = 0; c < n; ++c) {
@@ -408,9 +421,9 @@ execution::ForwardBatch ProgramImpl::walk_batch(std::size_t c) {
     } else if (walk_.taps[c - 1].staged != 0) {
         fb.layer_waits[1] = prefix_->staged_events(walk_.taps[c - 1].staged);
     }
-    fb.stream         = true;
-    fb.release_stream = c + 1 == walk_.widths.size();
-    fb.stream_whole   = tier_losses() == tier_losses_at_span_;
+    fb.stream         = !walks_resident();
+    fb.release_stream = fb.stream && c + 1 == walk_.widths.size();
+    fb.stream_whole   = fb.stream && tier_losses() == tier_losses_at_span_;
     if (scoring_) { // a scored prompt's (causal_score)
         fb.residual_out = score_residuals(walk_.begins[c], w);
         set_hidden_capture(fb, walk_.begins[c], w);
@@ -442,7 +455,7 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
     const std::int32_t w    = walk_.widths[c];
     const std::int32_t H    = static_cast<std::int32_t>(c_.hidden_size), S = static_cast<std::int32_t>(c_.hc.streams);
     std::byte* moe          = walk_area() + walk_.moe_offset;
-    std::byte* inject_base  = moe + walk_align(static_cast<std::size_t>(kWalkMoeColumns) * 2ULL * H);
+    std::byte* inject_base  = moe + walk_align(static_cast<std::size_t>(walk_moe_columns()) * 2ULL * H);
     Tensor xm(moe + first * 2ULL * H, DType::BF16, {H, w});
     Tensor inject(inject_base + first * 4ULL * S, DType::FP32, {S, w});
     execution::ForwardBatch fb = walk_batch(c);
@@ -541,7 +554,7 @@ void ProgramImpl::walk_moe(std::size_t g, std::uint32_t l) {
     const std::int32_t columns = residual.ne[1];
     std::byte* moe             = walk_area() + walk_.moe_offset;
     Tensor xm(moe, DType::BF16, {H, columns});
-    Tensor inject(moe + walk_align(static_cast<std::size_t>(kWalkMoeColumns) * 2ULL * H), DType::FP32, {S, columns});
+    Tensor inject(moe + walk_align(static_cast<std::size_t>(walk_moe_columns()) * 2ULL * H), DType::FP32, {S, columns});
     // The group's last chunk's call opens it (its release_stream ends the span's last layer copies);
     // the route log keeps that chunk's columns, the span's last as walk_step downloads them.
     const execution::ForwardBatch fb = walk_batch(end - 1);
@@ -561,7 +574,7 @@ void ProgramImpl::walk_moe(std::size_t g, std::uint32_t l) {
             const std::int32_t chunk = walk_.offsets[end - 1] - walk_.offsets[first];
             const std::int32_t at    = chunk + last_width - kept;
             Tensor xm_kept(moe + static_cast<std::size_t>(at) * 2ULL * H, DType::BF16, {H, kept});
-            Tensor inject_kept(moe + walk_align(static_cast<std::size_t>(kWalkMoeColumns) * 2ULL * H) +
+            Tensor inject_kept(moe + walk_align(static_cast<std::size_t>(walk_moe_columns()) * 2ULL * H) +
                                    static_cast<std::size_t>(at) * 4ULL * S,
                                DType::FP32, {S, kept});
             Tensor residual_kept = walk_residual(end - 1, end).slice(1, last_width - kept, kept);
@@ -687,15 +700,12 @@ void ProgramImpl::walk_enqueue(std::uint32_t to_layer) {
 // The layers one walk step enqueues: about one call's work (walk_begin), or while another lane decodes,
 // about kWalkStepTokensBesideDecode tokens' (at least one layer).
 std::uint32_t ProgramImpl::walk_step_layers(std::uint32_t index) const noexcept {
-    bool decoding = false;
-    for (std::uint32_t i = 0; i < options_.max_concurrency; ++i) {
-        if (i != index && lanes_[i].phase == Phase::Decode) { decoding = true; }
-    }
-    if (!decoding) { return walk_.layers_per_step; }
+    if (!decoding_besides(index)) { return walk_.layers_per_step; }
     std::uint64_t tokens = 0;
     for (const auto w : walk_.widths) { tokens += static_cast<std::uint64_t>(w); }
     const std::uint64_t layers =
-        tokens == 0 ? 1 : static_cast<std::uint64_t>(c_.num_hidden_layers) * kWalkStepTokensBesideDecode / tokens;
+        tokens == 0 ? 1
+                    : static_cast<std::uint64_t>(c_.num_hidden_layers) * (walks_resident() ? kResidentWalkColumns : kWalkStepTokensBesideDecode) / tokens;
     return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(layers, 1, walk_.layers_per_step));
 }
 
@@ -710,8 +720,10 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
         // A step boundary, before the step's calls: a decode or verification round of another lane
         // since the last step closed the tier's round when it settled, and the tier answers fetch
         // requests only while one is open (walk_begin's before_round opened the first step's).
-        wait_device(); // the boundary needs an idle device: that round's commit may still run
-        residency_->tier_step(device_.stream);
+        if (!walks_resident()) {
+            wait_device(); // the boundary needs an idle device: that round's commit may still run
+            residency_->tier_step(device_.stream);
+        }
         if (cpu_service_) { cpu_service_->wake(); }
     }
     {
@@ -752,7 +764,7 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
     lane.state_tokens = lane.calls[walk_.end_call - 1];
     lane.next_call    = walk_.end_call;
     residency_->enqueue_route_download(device_.stream, width);
-    expert_stream_->end(device_.stream);
+    if (!walks_resident()) { expert_stream_->end(device_.stream); }
     if (dflash2_) { dflash2_walk_context(lane, index); }
     walk_.active   = false;
     host_lanes_[0] = static_cast<std::int32_t>(index);
@@ -936,9 +948,8 @@ PrefillProgress ProgramImpl::pair_step(Lane& lane, std::uint32_t index, Clock::t
         }
         walk_capture(walk_, 0, L);
         if (dflash2_) {
-            // The tail's positions: the ring's update stages its positions in one pinned image, so the head's
-            // has run first; the tap's copy of the ring lands before these columns overwrite its oldest.
-            wait_device();
+            // The tail's positions, taken from the pinned image as they are enqueued (upload_pinned); the tap's copy of the ring
+            // lands before these columns overwrite its oldest.
             if (walk_.taps[0].staged != 0) {
                 if (const auto events = prefix_->staged_events(walk_.taps[0].staged); !events.empty()) {
                     CUDA_CHECK(cudaStreamWaitEvent(s, events.back(), 0));
@@ -987,7 +998,7 @@ void ProgramImpl::walk_abandon() noexcept {
         wait_device();
     } catch (...) {}
     // The walk's copies of layers it never reached are still landing in the ring: the ring goes back after them.
-    expert_stream_->end(device_.stream);
+    if (!walks_resident()) { expert_stream_->end(device_.stream); }
     residency_->abandon_round();
     walk_abandon_taps(walk_);
     walk_          = LayerWalk{};

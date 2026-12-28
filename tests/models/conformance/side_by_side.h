@@ -58,6 +58,33 @@ inline int side_by_side(const FamilyRecord& family, const char* artifact) {
     return check(false, "the second request computed the common beginning beside the first");
 }
 
+// A long prompt beside another request's reply (`beside_replies`): the reply goes on between the prompt's units, on a family that divides
+// its wide calls by layers in the middle of one, and both have the tokens that they have alone. The reply ends at the prompt's start, in
+// its middle or after it.
+inline int beside_replies(const FamilyRecord& family, const char* artifact) {
+    EngineOptions options       = start_options(family, artifact, 2);
+    options.max_context         = 8192;
+    options.kv_capacity         = KvCapacityPolicy::explicit_capacity(2 * options.max_context);
+    options.prefill_chunk       = 2048;
+    options.context_cache       = {};
+    options.context_cache.enabled = false;
+    options.fast_path_candidates.clear(); // Qwen4's FreeCacheResume needs the cache
+    Engine engine = start_engine(std::move(options));
+    const auto start = [&](const Tokens& ids, std::uint32_t outputs) { return engine.submit(engine.prepare_tokens(ids), greedy(outputs, false)); };
+    const Tokens talk = prompt(engine, 300, 61000), text = prompt(engine, 6500, 62000);
+    const Tokens said = start(talk, 400).wait().generated_token_ids, alone = start(text, 24).wait().generated_token_ids;
+    int failures = 0;
+    for (const std::uint32_t outputs : {8U, 40U, 400U}) {
+        GenerationHandle beside = start(talk, outputs);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40)); // its first tokens
+        const Tokens read  = start(text, 24).wait().generated_token_ids;
+        const Tokens reply = beside.wait().generated_token_ids;
+        failures += check(read == alone && reply == Tokens(said.begin(), said.begin() + outputs),
+                          "a long prompt beside a reply of " + std::to_string(outputs) + " tokens: both as alone");
+    }
+    return failures;
+}
+
 inline int free_lane(const FamilyRecord& family, const char* artifact) {
     EngineOptions options                                = default_options(family, artifact);
     options.context_cache.hybrid.next_turn_prefill_quiet = std::chrono::milliseconds{0};

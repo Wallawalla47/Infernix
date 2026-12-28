@@ -53,7 +53,8 @@ constexpr Scenario kScenarios[] = {{"withdrawal", withdrawal}, {"requests", requ
                                    {"turn_start", turn_start}, {"turn_start_pass", turn_start_pass}, {"turn_start_paused", turn_start_paused},
                                    {"hold_end", hold_end},     {"packed_rows", packed_rows},
                                    {"side_by_side", side_by_side}, {"free_lane", free_lane}, {"slow_grammar", slow_grammar},
-                                   {"images", images},         {"ssd", ssd},           {"drafting", drafting}};
+                                   {"images", images},         {"ssd", ssd},           {"drafting", drafting},   {"scoring", scoring},
+                                   {"beside_replies", beside_replies}};
 
 } // namespace
 

@@ -317,13 +317,9 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
         });
         round_logits(N, s);
         // Each lane's positions into its DFlash2 ring (its own call's context call), and each pair call's tap of the
-        // drafter group, as pair_step orders them: the head's positions, the tap's copy, then the tail's. Each context
-        // stages its positions in one pinned image, so the one before it has run first.
-        bool context_staged = false;
+        // drafter group, as pair_step orders them: the head's positions, the tap's copy, then the tail's.
         const auto context = [&](const Member& m, std::int32_t offset, std::int32_t n) {
-            if (context_staged) { wait_device(); }
             dflash2_context(feature_column + m.column + offset, n, m.begin + offset, static_cast<std::int32_t>(m.index));
-            context_staged = true;
         };
         for (const Member& m : group) {
             const Lane& lane = lanes_[m.index];
@@ -334,7 +330,6 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             if (m.unit.tail == 0) { continue; }
             walk_capture(m.walk, 0, L);
             if (dflash2_) {
-                wait_device();
                 if (m.walk.taps[0].staged != 0) {
                     if (const auto events = prefix_->staged_events(m.walk.taps[0].staged); !events.empty()) {
                         CUDA_CHECK(cudaStreamWaitEvent(s, events.back(), 0));

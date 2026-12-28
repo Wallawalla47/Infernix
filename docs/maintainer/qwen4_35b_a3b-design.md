@@ -1468,6 +1468,10 @@ and battery.
     and `free-cache-resume` are registered for the 35B's Dense8 and bit-exact configurations on every KV format, ahead
     of a gate, as for Flash-Next; one quality run with them all on follows (model-quality 6.7), against SGLang on the
     same checkpoint (§14.5; postponed by the owner, 2026-12-04). Two-row rounds now draft.
+  - **Wide prompt calls beside replies (2026-12-28).** A prompt call of 1,024 columns or more is divided by layers while another
+    request replies: the layer walk of the offloaded experts (`prefill_walk.cpp`) as a span of one call, a decode round after about a
+    quarter of a 4,096-token call. Its bits are the whole call's. The residuals wait in a buffer of about 85 MiB, which a server with
+    several lanes keeps. A prompt alone, and the last call of a prompt that ends at the generation opener, run undivided.
   - **Batched drafting (`dflash2-rows`, 2026-12-04).** Measured first with temporary switches (rounds of up to C rows
     at a fixed K drafts a row; `infernix_decode_quality_gen`, Dense8, INT8 KV, sampled at temperature 1, 16 segments
     of 512 + 256 tokens, wall seconds for the 4,096 tokens, two runs each within 0.3 %):
