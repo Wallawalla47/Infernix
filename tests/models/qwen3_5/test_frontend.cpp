@@ -1370,6 +1370,22 @@ int test_assistant_continuation() {
                   std::none_of(encoded.input_ids.begin(), encoded.input_ids.end(),
                                [](int id) { return id == 248068 || id == 248056; }),
               "assistant continuation reinterpreted literal controls");
+    // A template from before continue_final_message trims every message: the end of a continued one is kept all the same, and the text tokenizes in one piece.
+    std::string source = thinking_toggle_template_source();
+    const std::string_view known = "continue_final_message|default(false)";
+    const std::size_t at = source.find(known);
+    if (at == std::string::npos) { throw std::runtime_error("the maintained template no longer asks for continue_final_message"); }
+    source.replace(at, known.size(), "false");
+    const fi::CompiledChatTemplate trims = fi::CompiledChatTemplate::resolve(source);
+    for (const char* text : {"def f(value):\n    offset = 20\n   ", "A sentence. ", "two lines\n\n", "nothing to keep"}) {
+        const std::vector<fi::ChatMessage> history{chat_message(infernix::ChatRole::User, "question"), chat_message(infernix::ChatRole::Assistant, text)};
+        const fi::RenderedChat old = trims.render(history, options), current = render_chat(history, options);
+        failures += check(old.text.ends_with(text) && current.text.ends_with(text) && old.continuation_content == text && current.continuation_content == text,
+                          "a continued assistant message lost the white space at its end");
+        const auto a = fi::encode_rendered_chat(fixture_tokenizer(), old).input_ids, b = fi::encode_rendered_chat(fixture_tokenizer(), current).input_ids;
+        failures += check(a.size() > 3 && b.size() > 3 && std::equal(a.end() - 3, a.end(), b.end() - 3),
+                          "a continued assistant message tokenizes in pieces under a template that trims it");
+    }
     return failures;
 }
 

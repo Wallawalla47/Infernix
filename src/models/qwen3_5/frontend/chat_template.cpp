@@ -767,6 +767,22 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         }
         continuation_content = output.text.substr(content->begin, content->end - content->begin);
         truncate(content->end);
+        // A template that does not know continue_final_message trims the message (those of the first Qwen3.8-27B files, and Qwen's own). The white space it took
+        // off the end is text to go on from too: without it the model writes a line's indentation once more.
+        std::string given;
+        for (const auto& part : messages.back().parts) { given += part.text; }
+        const std::size_t kept = given.find_last_not_of(" \t\n\r\f\v") + 1;
+        if (kept < given.size() && std::string_view(given).substr(0, kept).ends_with(continuation_content)) {
+            const std::string_view tail = std::string_view(given).substr(kept);
+            const std::size_t end       = output.text.size();
+            output.text += tail;
+            for (auto& region : output.regions) {
+                if (region.tag == sources.back().tag && region.end == end) { region.end = output.text.size(); }
+            }
+            if (!output.literal_spans.empty() && output.literal_spans.back().end == end) { output.literal_spans.back().end = output.text.size(); }
+            continuation_content += tail;
+            layout = inspect_prompt_layout(output, media, reasoning_format_);
+        }
     }
     // Next-turn history: the reply's block must end exactly where the next turn's begins. The prompt
     // keeps that block's <|im_start|>, a control token whatever role the next request opens with, so
