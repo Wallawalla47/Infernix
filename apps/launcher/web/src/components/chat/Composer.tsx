@@ -1,41 +1,48 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
-import { ArrowUp, ImagePlus, Square, X } from "lucide-react";
+import { ArrowUp, Paperclip, Square, X } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Hint } from "@/components/ui/tooltip";
-import { IMAGE_ACCEPT, readImages, type ImageSupport } from "@/lib/chat";
-import { composerDrafts, imageReads } from "@/lib/composer-drafts";
+import type { ChatFile } from "@/lib/api-types";
+import { IMAGE_TYPES, readAttachments, type Attachments } from "@/lib/attachments";
+import type { ImageSupport } from "@/lib/chat";
+import { attachmentReads, composerDrafts } from "@/lib/composer-drafts";
 import { cn } from "@/lib/utils";
+import { FileChip } from "./FileChip";
 
 export interface ComposerHandle {
-  /** Attaches dropped files (images only; refused when the model takes none). */
+  /** Attaches dropped files: PDFs and text files, and images when the model takes them. */
   addFiles: (files: File[]) => void;
 }
 
 /** The composer showing a chat (while mounted). */
 interface Showing {
-  add: (images: string[]) => void;
+  add: (read: Attachments) => void;
   reading: (count: number) => void;
 }
 const showing = new Map<string, Showing>();
 
 function changeReads(chatId: string, delta: number): void {
-  const count = Math.max(0, (imageReads.get(chatId) ?? 0) + delta);
-  if (count === 0) imageReads.delete(chatId);
-  else imageReads.set(chatId, count);
+  const count = Math.max(0, (attachmentReads.get(chatId) ?? 0) + delta);
+  if (count === 0) attachmentReads.delete(chatId);
+  else attachmentReads.set(chatId, count);
   showing.get(chatId)?.reading(count);
 }
 
-/** Adds read images to a chat's draft: to the composer when it shows the chat, else to the stored draft. */
-function attach(chatId: string, images: string[]): void {
+/** Adds read files to a chat's draft: to the composer when it shows the chat, else to the stored draft. */
+function attach(chatId: string, read: Attachments): void {
   const open = showing.get(chatId);
   if (open) {
-    open.add(images);
+    open.add(read);
     return;
   }
   const draft = composerDrafts.get(chatId);
-  composerDrafts.set(chatId, { text: draft?.text ?? "", images: [...(draft?.images ?? []), ...images] });
+  composerDrafts.set(chatId, {
+    text: draft?.text ?? "",
+    images: [...(draft?.images ?? []), ...read.images],
+    files: [...(draft?.files ?? []), ...read.files],
+  });
 }
 
 /** The highest the prompt box grows before it scrolls. */
@@ -56,29 +63,36 @@ export function Composer({
   images: ImageSupport;
   autoFocus: boolean;
   /** Returns false when the turn was not sent: the draft stays. */
-  onSend: (text: string, images: string[]) => boolean;
+  onSend: (text: string, images: string[], files: ChatFile[]) => boolean;
   onStop: () => void;
   ref?: Ref<ComposerHandle>;
 }) {
   const [text, setText] = useState(() => composerDrafts.get(chatId)?.text ?? "");
   const [images, setImages] = useState<string[]>(() => composerDrafts.get(chatId)?.images ?? []);
-  // Images of this chat still being read: a turn is sent after them, not before (they would join the next one).
-  const [reading, setReading] = useState(() => imageReads.get(chatId) ?? 0);
+  const [files, setFiles] = useState<ChatFile[]>(() => composerDrafts.get(chatId)?.files ?? []);
+  // Files of this chat still being read: a turn is sent after them, not before (they would join the next one).
+  const [reading, setReading] = useState(() => attachmentReads.get(chatId) ?? 0);
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   useLayoutEffect(() => {
-    showing.set(chatId, { add: (read) => setImages((current) => [...current, ...read]), reading: setReading });
-    // Images that arrived while another chat was shown are in the stored draft, which the state started from.
+    showing.set(chatId, {
+      add: (read) => {
+        setImages((current) => [...current, ...read.images]);
+        setFiles((current) => [...current, ...read.files]);
+      },
+      reading: setReading,
+    });
+    // Files that arrived while another chat was shown are in the stored draft, which the state started from.
     return () => {
       showing.delete(chatId);
     };
   }, [chatId]);
 
   useEffect(() => {
-    if (text.length > 0 || images.length > 0) composerDrafts.set(chatId, { text, images });
+    if (text.length > 0 || images.length > 0 || files.length > 0) composerDrafts.set(chatId, { text, images, files });
     else composerDrafts.delete(chatId);
-  }, [chatId, text, images]);
+  }, [chatId, text, images, files]);
 
   useLayoutEffect(() => {
     const area = areaRef.current;
@@ -89,17 +103,16 @@ export function Composer({
   }, [text]);
 
   const addFiles = useCallback(
-    (files: File[]) => {
-      if (files.length === 0) return;
-      if (!support.allowed) {
-        toast.warning(support.note ?? "This model takes no images");
-        return;
-      }
+    (added: File[]) => {
+      // Only images need the model's vision: the server reads a PDF's text without it.
+      const taken = support.allowed ? added : added.filter((file) => !IMAGE_TYPES.has(file.type));
+      if (taken.length < added.length) toast.warning(support.note ?? "This model takes no images");
+      if (taken.length === 0) return;
       changeReads(chatId, 1);
-      void readImages(files)
-        .then(({ images: read, rejected }) => {
+      void readAttachments(taken)
+        .then(({ rejected, ...read }) => {
           for (const reason of rejected) toast.error(reason);
-          if (read.length > 0) attach(chatId, read);
+          if (read.images.length > 0 || read.files.length > 0) attach(chatId, read);
         })
         .finally(() => changeReads(chatId, -1));
     },
@@ -108,7 +121,7 @@ export function Composer({
 
   useImperativeHandle(ref, () => ({ addFiles }), [addFiles]);
 
-  const canSend = !busy && reading === 0 && (text.trim().length > 0 || images.length > 0);
+  const canSend = !busy && reading === 0 && (text.trim().length > 0 || images.length > 0 || files.length > 0);
   const send = () => {
     if (!canSend) return;
     // The model chosen since the images were attached may take none: the draft stays for the user to change.
@@ -116,9 +129,10 @@ export function Composer({
       toast.warning(`${support.note ?? "This model takes no images"}. Remove the attached images or choose another model.`);
       return;
     }
-    if (!onSend(text.trim(), images)) return;
+    if (!onSend(text.trim(), images, files)) return;
     setText("");
     setImages([]);
+    setFiles([]);
     areaRef.current?.focus();
   };
 
@@ -141,6 +155,13 @@ export function Composer({
           ))}
         </div>
       ) : null}
+      {files.length > 0 ? (
+        <ul aria-label="Attached files" className="flex flex-wrap gap-2 px-3 pt-3">
+          {files.map((file, index) => (
+            <FileChip key={index} file={file} onRemove={() => setFiles((current) => current.filter((_, at) => at !== index))} />
+          ))}
+        </ul>
+      ) : null}
       <textarea
         ref={areaRef}
         rows={1}
@@ -157,26 +178,18 @@ export function Composer({
           }
         }}
         onPaste={(event) => {
-          const files = Array.from(event.clipboardData.files).filter((file) => file.type.startsWith("image/"));
-          if (files.length === 0) return;
-          // An image copied alone pastes as the image; with text beside it, the text pastes too.
+          const pasted = Array.from(event.clipboardData.files);
+          if (pasted.length === 0) return;
+          // A file copied alone pastes as the file; with text beside it, the text pastes too.
           if (!event.clipboardData.types.includes("text/plain")) event.preventDefault();
-          addFiles(files);
+          addFiles(pasted);
         }}
       />
       <div className="flex items-center gap-2 px-2 pb-2">
-        <Hint label={support.allowed ? "Attach images (or paste or drop them)" : (support.note ?? "Images are not available")}>
-          <span>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label="Attach images"
-              disabled={!support.allowed}
-              onClick={() => fileRef.current?.click()}
-            >
-              <ImagePlus />
-            </Button>
-          </span>
+        <Hint label={`Attach ${support.allowed ? "images, PDFs" : "PDFs (their text only)"} or text files (or paste or drop them)`}>
+          <Button variant="ghost" size="icon-sm" aria-label="Attach files" onClick={() => fileRef.current?.click()}>
+            <Paperclip />
+          </Button>
         </Hint>
         {!support.allowed && support.note ? (
           <span className="min-w-0 text-[11px] text-muted-foreground sm:truncate">{support.note}</span>
@@ -201,7 +214,6 @@ export function Composer({
       <input
         ref={fileRef}
         type="file"
-        accept={IMAGE_ACCEPT}
         multiple
         hidden
         onChange={(event) => {

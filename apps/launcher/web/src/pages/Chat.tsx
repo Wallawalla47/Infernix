@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { useSearchParams } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { ImagePlus, LoaderCircle, MessageSquarePlus, MessagesSquare, PanelLeft, RefreshCw } from "lucide-react";
+import { LoaderCircle, MessageSquarePlus, MessagesSquare, PanelLeft, Paperclip, RefreshCw } from "lucide-react";
 
 import { ChatList } from "@/components/chat/ChatList";
 import { ChatOptionsButton } from "@/components/chat/ChatOptions";
@@ -171,7 +171,7 @@ export function ChatPage() {
               busy={reply !== null}
               images={support}
               autoFocus={wide}
-              onSend={(text, images) => sendMessage(qc, chat.id, text, images)}
+              onSend={(text, images, files) => sendMessage(qc, chat.id, text, images, files)}
               onStop={() => stopReply(chat.id)}
             />
             <div className="mt-2 px-1">
@@ -235,8 +235,8 @@ export function ChatPage() {
         {body}
         {dragging && entry !== null ? (
           <div className="pointer-events-none absolute inset-2 z-10 flex items-center justify-center gap-2 rounded-lg border-2 border-dashed border-primary/60 bg-background/85 px-6 text-center text-sm font-medium">
-            <ImagePlus className="size-4 shrink-0 text-primary" />
-            {support.allowed ? "Drop images to attach them" : (support.note ?? "This model takes no images")}
+            <Paperclip className="size-4 shrink-0 text-primary" />
+            {`Drop ${support.allowed ? "images, " : ""}PDFs or text files to attach them`}
           </div>
         ) : null}
       </section>

@@ -68,7 +68,7 @@ launcher is portable and its settings travel with its folder:
 
 Beside it are the logs ([Event log](#event-log); **Settings → Logging** can move them to another
 folder), `infernix-launcher-usage.json` ([Usage](#usage)), `chats/` (one file per chat, with its
-images), `launcher-prefix-cache/`, each model's saved prefix cache when **Keep each model's prefix
+attachments), `launcher-prefix-cache/`, each model's saved prefix cache when **Keep each model's prefix
 cache** is on (several GB per model; deleting a configuration or a model in the launcher deletes its file), and the
 scratch folders `plans/` and `updates/`. A saved prefix cache holds the text of past prompts and replies, of every client
 and API key, and deleting a chat does not remove it: delete the file, with its model unloaded, to discard it.
@@ -668,7 +668,7 @@ of every page, copies either base URL.
 - A request body is sent with `Content-Type: application/json`. One sent as a web form (what `curl -d` sends without that
   header) is read up to 8 KiB; a longer one is answered `415 unsupported_content_type`, as by `infernix-serve`. The
   launcher takes bodies of up to 512 MiB (`413 request_too_large` beyond). The management API takes 1 MiB
-  (chats, with their images, 512 MiB) and needs a `Content-Length` (`411 length_required`). From another computer
+  (chats, with their attachments, 512 MiB) and needs a `Content-Length` (`411 length_required`). From another computer
   a request without the key it needs is refused before its body is read.
 - Stored Responses (`previous_response_id`, `GET /v1/responses/{id}`) live in the running server and
   end with it: after a switch, earlier response ids are unknown.
@@ -782,10 +782,15 @@ stored chat as it was.
 - Images (PNG, JPEG, WebP, GIF, up to 20 MB each) are attached, pasted or dropped onto the chat and
   sent as `image_url` parts. A configuration takes images only when its parameters include
   `--vision` (and the artifact has a vision tower); otherwise the chat says so before sending.
+- PDFs (up to 32 MB each) and text files (UTF-8 without NUL bytes, up to 4 MB each: notes, data, logs, source code)
+  are attached the same way, with or without vision. A PDF goes as a `file` part, which the server
+  [reads](serving.md#documents-pdfs-and-citations) (without vision, its text only, so a scanned one is refused); a text
+  file goes as text under its name, in a fenced block. A message keeps its attachments when it is edited or its reply
+  regenerated, and they are stored with the chat, which holds at most 256 MB.
 - **Options**: system prompt, temperature, maximum tokens and **Thinking**: **Default** (the start) sends nothing, so the
   configuration's setting decides; **On** and **Off** send `chat_template_kwargs.enable_thinking`. Mistral 5 Nano cannot
   turn reasoning off, so **Off** sends it `reasoning_effort` `low` instead.
-- A new chat that holds typed text, attached images or a changed setting stays when another chat is opened, at the top
+- A new chat that holds typed text, attachments or a changed setting stays when another chat is opened, at the top
   of the list, and **New chat** returns to it.
 - A reply is signed with the model id of the configuration that answered; where none has it (an attached server, a
   configuration deleted since), with the model id the server answered as.

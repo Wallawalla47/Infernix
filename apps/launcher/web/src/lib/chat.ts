@@ -9,8 +9,9 @@ import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
 import { ApiFailure, api, errorMessage } from "./api";
-import type { Chat, ChatMessage, ChatOptions, ChatStats, ChatSummary, InstanceInfo, InstanceState, Library, Settings } from "./api-types";
-import { composerDrafts, imageReads } from "./composer-drafts";
+import type { Chat, ChatFile, ChatMessage, ChatOptions, ChatStats, ChatSummary, InstanceInfo, InstanceState, Library, Settings } from "./api-types";
+import { storedFiles, userContent, type RequestPart } from "./attachments";
+import { attachmentReads, composerDrafts } from "./composer-drafts";
 import { getLive } from "./events";
 import { STATE_LABELS } from "./format";
 import { allConfigs, findConfig, presentConfigId } from "./library";
@@ -19,10 +20,6 @@ import { readStorage, writeStorage } from "./utils";
 export const CHATS_KEY = ["chats"] as const;
 /** Chat ids the launcher stores. */
 export const CHAT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
-
-export const IMAGE_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-export const IMAGE_ACCEPT = "image/png,image/jpeg,image/webp,image/gif";
-export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
 const TITLE_CHARS = 60;
 /** Streamed text reaches the page at most this often (each update re-renders the reply). */
@@ -462,8 +459,9 @@ export function chatTitle(chat: { title: string }): string {
 }
 
 /** A chat's title from its first message: the first ~60 characters, cut at a word. */
-export function autoTitle(text: string, images: number): string {
-  const flat = text.replace(/\s+/g, " ").trim();
+export function autoTitle(text: string, images: number, files: readonly ChatFile[] = []): string {
+  // A turn without text is named by its first file.
+  const flat = (text.trim().length > 0 ? text : (files[0]?.name ?? "")).replace(/\s+/g, " ").trim();
   if (flat.length === 0) return images > 0 ? "Image" : "New chat";
   if (flat.length <= TITLE_CHARS) return flat;
   const cut = flat.slice(0, TITLE_CHARS);
@@ -592,11 +590,13 @@ function normalizeMessage(raw: unknown): ChatMessage | null {
   const value = raw as Partial<Record<keyof ChatMessage, unknown>>;
   const role = value.role === "user" ? "user" : value.role === "assistant" ? "assistant" : null;
   if (role === null) return null;
+  const files = storedFiles(value.files);
   return {
     id: typeof value.id === "string" && value.id.length > 0 ? value.id : newId(),
     role,
     content: typeof value.content === "string" ? value.content : "",
     images: Array.isArray(value.images) ? value.images.filter((image): image is string => typeof image === "string") : [],
+    ...(files.length > 0 ? { files } : {}),
     reasoning: typeof value.reasoning === "string" && value.reasoning.length > 0 ? value.reasoning : null,
     stats: typeof value.stats === "object" && value.stats !== null ? (value.stats as ChatStats) : null,
     model: typeof value.model === "string" && value.model.length > 0 ? value.model : null,
@@ -694,7 +694,7 @@ const unsent = (entry: ChatEntry): boolean => !entry.saved && entry.chat.message
 
 /** Whether a new chat holds something of the user's: typed or attached and not sent, or a setting they changed. */
 function holdsInput(id: string): boolean {
-  return composerDrafts.has(id) || imageReads.has(id) || editGeneration.has(id);
+  return composerDrafts.has(id) || attachmentReads.has(id) || editGeneration.has(id);
 }
 
 /** Drops a new chat nothing was sent in or typed into (the page moved to another). */
@@ -1112,21 +1112,24 @@ export function jsonTextBytes(text: string): number {
   return bytes;
 }
 
-/** The size the launcher's chat store counts for a chat (its JSON; the data: URLs of the images dominate it). */
+/** The size the launcher's chat store counts for a chat (its JSON; the attached images and files dominate it). */
 export function chatBytes(messages: readonly ChatMessage[]): number {
   let total = 0;
   for (const message of messages) {
     total += 1024 + jsonTextBytes(message.content) + (message.reasoning === null ? 0 : jsonTextBytes(message.reasoning));
     for (const image of message.images) total += image.length;
+    for (const file of message.files ?? []) {
+      total += jsonTextBytes(file.name) + (file.kind === "pdf" ? file.data.length : jsonTextBytes(file.text));
+    }
   }
   return total;
 }
 
-/** The launcher refuses to store a chat larger than this (256 MB, images included). */
+/** The launcher refuses to store a chat larger than this (256 MB, attachments included). */
 export const MAX_CHAT_BYTES = 256 * 1024 * 1024;
 
 /** Sends the user's turn; false when it was not sent (the caller keeps the draft). */
-export function sendMessage(qc: QueryClient, id: string, text: string, images: string[]): boolean {
+export function sendMessage(qc: QueryClient, id: string, text: string, images: string[], files: ChatFile[] = []): boolean {
   const entry = store.entries[id];
   if (!entry || entry.reply) return false;
   const user: ChatMessage = {
@@ -1134,6 +1137,7 @@ export function sendMessage(qc: QueryClient, id: string, text: string, images: s
     role: "user",
     content: text,
     images,
+    ...(files.length > 0 ? { files } : {}),
     reasoning: null,
     stats: null,
     model: null,
@@ -1142,10 +1146,10 @@ export function sendMessage(qc: QueryClient, id: string, text: string, images: s
   };
   // A chat the launcher would always refuse to store is not grown past its limit (the reply would be lost with it).
   if (chatBytes([...entry.chat.messages, user]) > MAX_CHAT_BYTES) {
-    toast.error("This chat would be larger than the launcher stores (256 MB, images included). Remove images or start a new chat.");
+    toast.error("This chat would be larger than the launcher stores (256 MB, attachments included). Remove attachments or start a new chat.");
     return false;
   }
-  const title = entry.chat.title.length > 0 ? entry.chat.title : autoTitle(text, images.length);
+  const title = entry.chat.title.length > 0 ? entry.chat.title : autoTitle(text, images.length, files);
   startReply(qc, { ...entry.chat, title, messages: [...entry.chat.messages, user] });
   return true;
 }
@@ -1172,8 +1176,8 @@ export function editAndResend(qc: QueryClient, id: string, messageId: string, te
   const old = chat.messages[index];
   const firstUser = chat.messages.find((message) => message.role === "user");
   const title =
-    firstUser?.id === messageId && chat.title === autoTitle(old.content, old.images.length)
-      ? autoTitle(text, old.images.length)
+    firstUser?.id === messageId && chat.title === autoTitle(old.content, old.images.length, old.files)
+      ? autoTitle(text, old.images.length, old.files)
       : chat.title;
   // The turns after it stay stored (and come back) until the edited turn has a reply: a refusal or an empty answer
   // must not cost the conversation that followed.
@@ -1186,11 +1190,9 @@ export function editAndResend(qc: QueryClient, id: string, messageId: string, te
   return true;
 }
 
-type RequestContent = string | ({ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } })[];
-
 interface RequestMessage {
   role: string;
-  content: RequestContent;
+  content: string | RequestPart[];
   reasoning_content?: string;
 }
 
@@ -1201,14 +1203,7 @@ function requestMessages(systemPrompt: string, history: readonly ChatMessage[], 
   if (systemPrompt.trim().length > 0) messages.push({ role: "system", content: systemPrompt });
   for (const message of history) {
     if (message.role === "user") {
-      if (message.images.length === 0) {
-        messages.push({ role: "user", content: message.content });
-      } else {
-        const parts: Exclude<RequestContent, string> = [];
-        if (message.content.length > 0) parts.push({ type: "text", text: message.content });
-        for (const url of message.images) parts.push({ type: "image_url", image_url: { url } });
-        messages.push({ role: "user", content: parts });
-      }
+      messages.push({ role: "user", content: userContent(message.content, message.images, message.files ?? []) });
     } else if (message.content.length > 0 && message.error === null) {
       // Failed (an error, or a stream that ended early) and empty replies are left out. A reply the user stopped has no
       // error: what arrived is a reply like any other.
@@ -1406,37 +1401,4 @@ async function streamReply(
     };
   });
   await persist(qc, chatId);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Images
-
-function readDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(reader.error ?? new Error("The file could not be read"));
-    reader.readAsDataURL(file);
-  });
-}
-
-/** Reads image files as data: URLs; PNG, JPEG, WebP and GIF up to 20 MB each. */
-export async function readImages(files: readonly File[]): Promise<{ images: string[]; rejected: string[] }> {
-  const images: string[] = [];
-  const rejected: string[] = [];
-  for (const file of files) {
-    const name = file.name || "The image";
-    if (!IMAGE_TYPES.has(file.type)) {
-      rejected.push(`${name} is not a PNG, JPEG, WebP or GIF image`);
-    } else if (file.size > MAX_IMAGE_BYTES) {
-      rejected.push(`${name} is larger than 20 MB`);
-    } else {
-      try {
-        images.push(await readDataUrl(file));
-      } catch (error) {
-        rejected.push(`${name}: ${errorMessage(error)}`);
-      }
-    }
-  }
-  return { images, rejected };
 }

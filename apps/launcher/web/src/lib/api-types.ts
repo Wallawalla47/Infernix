@@ -1267,12 +1267,20 @@ export interface ChatOptions {
   thinking: "on" | "off" | null;
 }
 
+/** An attached file: a PDF as a data: URL (at most 32 MB), or the text of a UTF-8 text file (at most 4 MB). `size` is
+ * the file's in bytes. */
+export type ChatFile =
+  | { kind: "pdf"; name: string; size: number; data: string }
+  | { kind: "text"; name: string; size: number; text: string };
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
   /** Images sent with a user message, as data: URLs (PNG/JPEG/WebP/GIF, at most 20 MB each). */
   images: string[];
+  /** PDFs and text files sent with a user message (absent: none). */
+  files?: ChatFile[];
   /** The assistant's thinking (reasoning_content). */
   reasoning: string | null;
   stats: ChatStats | null;

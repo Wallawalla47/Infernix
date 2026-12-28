@@ -156,7 +156,7 @@ export async function run(): Promise<string[]> {
     discardDraft(empty);
     check(chatEntry(empty) === null && keptDraft() === null, "an untouched new chat is dropped");
     const typed = createDraft();
-    composerDrafts.set(typed, { text: "a long prompt", images: [] });
+    composerDrafts.set(typed, { text: "a long prompt", images: [], files: [] });
     discardDraft(typed);
     check(chatEntry(typed) !== null && keptDraft() === typed, "one with typed text stays and New chat can return to it");
     composerDrafts.delete(typed);

@@ -12,6 +12,7 @@ import { deleteMessage, editAndResend, regenerate, type LiveStats } from "@/lib/
 import { useLive } from "@/lib/events";
 import { formatInt, formatPercent } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { FileChip } from "./FileChip";
 import { Markdown } from "./Markdown";
 import { MessageStats } from "./ReplyStats";
 
@@ -41,7 +42,7 @@ function EditBox({
   onSend,
 }: {
   initial: string;
-  /** The message has images, so it may go without text. */
+  /** The message has attachments, so it may go without text. */
   allowEmpty: boolean;
   /** A reply is streaming: the edit waits, and the box stays. */
   busy: boolean;
@@ -108,6 +109,7 @@ function deleteWithUndo(qc: QueryClient, chatId: string, messageId: string, said
 function UserMessage({ chatId, message, busy, last, onOpenImage }: MessageViewProps) {
   const qc = useQueryClient();
   const [editing, setEditing] = useState(false);
+  const files = message.files ?? [];
   return (
     <div className="group flex flex-col items-end gap-1.5">
       {message.images.length > 0 ? (
@@ -125,10 +127,17 @@ function UserMessage({ chatId, message, busy, last, onOpenImage }: MessageViewPr
           ))}
         </div>
       ) : null}
+      {files.length > 0 ? (
+        <ul aria-label="Attached files" className="flex max-w-[85%] flex-wrap justify-end gap-2">
+          {files.map((file, index) => (
+            <FileChip key={index} file={file} />
+          ))}
+        </ul>
+      ) : null}
       {editing ? (
         <EditBox
           initial={message.content}
-          allowEmpty={message.images.length > 0}
+          allowEmpty={message.images.length > 0 || files.length > 0}
           busy={busy}
           onCancel={() => setEditing(false)}
           onSend={(text) => {
