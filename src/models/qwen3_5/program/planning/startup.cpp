@@ -1887,6 +1887,7 @@ ExecutionSchedule execution_schedule(const execution::Parameters& parameters,
                     (options.kv_cache == KvCacheStorage::Nvfp4Group16 &&
                      !options.original_nvfp4_prefill_kernel),
             .pv8                     = fast_paths.selected(FastPath::PromptPv8),
+            .query16                 = options.kv_cache == KvCacheStorage::Int8Group64 && !fast_paths.selected(FastPath::PromptInt8Scores),
             .bf16_prompt_split       = fast_paths.selected(FastPath::Bf16PromptSplit),
             .split_workspace_bytes   = std::size_t{options.prefill_split_workspace_mib} << 20,
             .decode_split64          = fast_paths.selected(FastPath::DecodeSplit64),

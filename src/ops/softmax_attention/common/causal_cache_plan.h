@@ -27,8 +27,8 @@ struct CausalCachePlanTraits {
     // those of at most two 16-row MMA tiles (NVFP4, whose tile is query_tile x group rows).
     enum class Narrow : unsigned char { SingleColumn, TwoRowTiles } narrow;
     // Which calls budget two CTAs per SM besides those whose query tiles would underfill the SMs: the narrow ones, or
-    // (INT8) every 24-head call and every call of at most four columns.
-    enum class TwoCtaBudget : unsigned char { Narrow, Heads24OrFourColumns } two_cta_budget;
+    // (INT8) those whose query tile has at most 48 rows, of which two fit (grouped_pipelined.cuh).
+    enum class TwoCtaBudget : unsigned char { Narrow, Rows48 } two_cta_budget;
     // The 24/4 geometry's multi-column rows balance to the fewest splits keeping the most tiles of 2^balance_shift keys.
     int balance_shift_24;
     // decode-split64: 24-head single-column rows split from 64 keys (INT8).

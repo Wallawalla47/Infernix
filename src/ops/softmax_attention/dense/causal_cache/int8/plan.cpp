@@ -13,7 +13,7 @@ constexpr CausalCachePlanTraits kInt8Traits{
     .tiled_mxfp8_partition     = false,
     .halved_query_tile         = false,
     .narrow                    = CausalCachePlanTraits::Narrow::SingleColumn,
-    .two_cta_budget            = CausalCachePlanTraits::TwoCtaBudget::Heads24OrFourColumns,
+    .two_cta_budget            = CausalCachePlanTraits::TwoCtaBudget::Rows48,
     .balance_shift_24          = 5,
     .decode_split64            = true,
 };

@@ -66,6 +66,32 @@ int main() {
     }
     infernix::EngineOptions original = options;
     original.original_int8_prefill_kernel = true;
+    // prompt-int8-scores: every INT8 KV configuration's default; without it, by name, by --reproducible or by --a16-activations, the query has 16 bits and
+    // prompt-pv8, whose kernel has INT8 scores, does not run either.
+    for (const FastPathConfiguration& each : {int8_24, FastPathConfiguration{16, ActivationClass::A16, KvCacheStorage::Int8Group64}, FastPathConfiguration{24, ActivationClass::A16, KvCacheStorage::Int8Group64, GateUpFormat::GroupwiseQ4},
+                                              FastPathConfiguration{32, ActivationClass::A8, KvCacheStorage::Int8Group64, GateUpFormat::NoDenseMlp, true}}) {
+        infernix::EngineOptions usual, without, exact, sixteen, alone;
+        without.fast_path_exclusions   = {FastPath::PromptInt8Scores};
+        exact.fast_paths               = false;
+        sixteen.expert_a16_activations = true;
+        alone.fast_paths               = false;
+        alone.fast_path_candidates     = {FastPath::PromptPv8};
+        const auto runs                = [&](const infernix::EngineOptions& o, FastPath path) { return q::select_fast_paths(each, o).selected(path); };
+        failures += check(runs(usual, FastPath::PromptInt8Scores) && runs(usual, FastPath::PromptPv8), "prompts over INT8 KV run in 8 bits by default");
+        for (const infernix::EngineOptions* o : {&without, &exact, &sixteen}) {
+            failures += check(!runs(*o, FastPath::PromptInt8Scores) && !runs(*o, FastPath::PromptPv8), "a 16-bit query leaves prompt-pv8 out");
+        }
+        failures += check(q::prompt_attention_signature(q::select_fast_paths(each, usual)) == ";int8_attention=q8p8" &&
+                              q::prompt_attention_signature(q::select_fast_paths(each, exact)) == ";int8_attention=q16p16" &&
+                              q::prompt_dense_signature(q::select_fast_paths(each, usual)) == q::prompt_dense_signature(q::select_fast_paths(each, exact)),
+                          "a saved cache names its prompts' attention, the timing presets do not");
+        bool refused = false;
+        try {
+            (void)q::select_fast_paths(each, alone);
+        } catch (const std::invalid_argument&) { refused = true; }
+        failures += check(refused, "prompt-pv8 alone over INT8 KV is not refused");
+    }
+    failures += check(!q::fast_path_applies(FastPath::PromptInt8Scores, {24, ActivationClass::A4, KvCacheStorage::BFloat16, GateUpFormat::Nvfp4}, infernix::EngineOptions{}), "prompt-int8-scores needs INT8 KV");
     failures += check(!q::fast_path_applies(FastPath::PromptPv8, int8_24, original),
                       "prompt-pv8 needs the fast INT8 prompt kernel");
     original                                = options;
@@ -197,9 +223,25 @@ int main() {
                           KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A4, kv, GateUpFormat::Nvfp4}),
                           "prompt-pv8 is qualified for 24 heads and 4-bit activations on these KV formats");
-        failures += check(q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A16, kv, GateUpFormat::Nvfp4}) &&
+        failures += check(!q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A16, kv, GateUpFormat::Nvfp4}) &&
                               !q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A8, kv, GateUpFormat::Nvfp4}),
-                          "prompt-pv8 is qualified for the NVFP4 27B under --a16-activations, not at 8 bits");
+                          "prompt-pv8 is qualified for the NVFP4 27B neither under --a16-activations nor at 8 bits");
+        // --a16-activations: 16-bit class arithmetic everywhere, also where an artifact is of 16 bits by itself.
+        infernix::EngineOptions sixteen;
+        sixteen.expert_a16_activations = true;
+        for (const FastPathConfiguration& each : {FastPathConfiguration{24, ActivationClass::A16, kv, GateUpFormat::Nvfp4}, FastPathConfiguration{24, ActivationClass::A16, kv, GateUpFormat::GroupwiseQ4},
+                                                  FastPathConfiguration{16, ActivationClass::A16, kv, GateUpFormat::NoDenseMlp}, FastPathConfiguration{32, ActivationClass::A8, kv, GateUpFormat::NoDenseMlp, true}}) {
+            for (const FastPath path : q::select_fast_paths(each, sixteen).paths) {
+                failures += check(!infernix::eight_bit_class(path), std::string("--a16-activations runs ") + infernix::fast_path_name(path));
+            }
+            infernix::EngineOptions asked = sixteen;
+            asked.fast_path_candidates    = {FastPath::PromptPv8};
+            bool refused                  = false;
+            try {
+                (void)q::select_fast_paths(each, asked);
+            } catch (const std::invalid_argument& error) { refused = std::string(error.what()).find("8-bit class, and --a16-activations") != std::string::npos; }
+            failures += check(refused, "prompt-pv8 beside --a16-activations is not refused");
+        }
     }
     failures += check(q::describe(int8_24) == "24 heads, 4-bit activations, int8 KV, NVFP4 gate/up",
                       "configuration description changed");
@@ -281,8 +323,8 @@ int main() {
                           "the NVFP4 27B under --a16-activations drafts with its own round costs");
     }
     // expert-a4-residual (either term count) acts on offloaded W4A16 experts (Qwen3.5-122B-A10B: 32 heads, 8-bit
-    // FP8 activations) only, and it couples a column to its call. Two terms are registered there on every KV
-    // format (measured faster, 2026-10-28); three terms stay a candidate.
+    // FP8 activations) only, and it couples a column to its call. Three terms are registered there on every KV
+    // format (2026-12-28, the 16-bit class at two terms' speed); two terms stay a candidate.
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                                     KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
                                     KvCacheStorage::Fp8KeyNvfp4Value,
@@ -292,9 +334,9 @@ int main() {
             failures += check(q::fast_path_applies(path, offloaded, options),
                               "expert-a4-residual applies to the 122B's offloaded experts");
         }
-        failures += check(q::fast_path_qualified(FastPath::ExpertA4Residual, offloaded) &&
-                              !q::fast_path_qualified(FastPath::ExpertA4Residual3, offloaded),
-                          "two-term expert-a4-residual is registered on the 122B, three terms are not");
+        failures += check(q::fast_path_qualified(FastPath::ExpertA4Residual3, offloaded) &&
+                              !q::fast_path_qualified(FastPath::ExpertA4Residual, offloaded),
+                          "three-term expert-a4-residual-3 is registered on the 122B, two terms are not");
         // free-cache-resume and preemption measured faster there (2026-11-03: continuing-turn TTFT, a short pool);
         // gdn-f16-accumulate level.
         failures += check(q::fast_path_qualified(FastPath::FreeCacheResume, offloaded) &&
@@ -854,7 +896,7 @@ int main() {
                               q::describe(q6_recipe) == "24 heads, 16-bit activations, int8 KV",
                           "the gate/up format is described");
         for (const FastPath path : {FastPath::BatchedDecode, FastPath::Fp16GdnState, FastPath::IdleWidePrefill,
-                                    FastPath::GdnF16Accumulate, FastPath::PromptPv8, FastPath::AdaptiveSpeculation,
+                                    FastPath::GdnF16Accumulate, FastPath::AdaptiveSpeculation,
                                     FastPath::FreeCacheResume, FastPath::Preemption, FastPath::DecodeSplit64}) {
             failures += check(q::fast_path_qualified(path, nvidia_16) && !q::fast_path_qualified(path, q6_recipe) &&
                                   !q::fast_path_qualified(path, gguf_q8_0),

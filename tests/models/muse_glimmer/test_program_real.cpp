@@ -202,12 +202,12 @@ int main(int argc, char** argv) {
                 if (summed_rows == all) { throw std::runtime_error("the comparison does not see a prompt's integer attention"); }
             }
             // Replies with other activations than prompts, wherever these are computed; a prompt that repeats a reply has other bits. The default: a prompt's 4-bit MLP
-            // and two terms in replies. --a16-activations: three terms, and BF16 values in the replies' MLP.
+            // and two terms in replies. --a16-activations: three terms, in the replies' attention projections too, and BF16 values in their MLP.
             for (const bool values : {false, true}) {
                 if (eight_bit) { break; }
                 mlp_terms = reply_terms = values ? 3 : 0;
                 const Request same_as_prompts = generate(true, 640, 0);
-                reply_terms = 2, bf16_replies = values; // the attention projections' two terms with either
+                reply_terms = values ? 3 : 2, bf16_replies = values; // the attention projections' terms
                 const Request finer = generate(true, 640, 0), again = generate(true, 77, 25), after = generate(true, 640, 0, KvCacheStorage::BFloat16, false, &finer);
                 mlp_terms = reply_terms = 0, bf16_replies = false;
                 std::size_t same = 0, repeated = 0, prompts = 0;
@@ -820,8 +820,8 @@ int main(int argc, char** argv) {
             const auto shipped          = construct_muse_glimmer(usual, device);
             std::vector<Request> want{requests[0], requests[1], requests[2], copying[0], copying[1]}, got = want;
             {
-                ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640, .terms = true, .head_terms = true, .int8_scores = true, .pv8 = true, .kv = KvCacheStorage::Int8Group64};
-                spec.reply_terms = eight_bit ? 0U : 2U;
+                ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640, .terms = true, .head_terms = true, .int8_scores = !sixteen, .pv8 = !sixteen, .kv = KvCacheStorage::Int8Group64};
+                spec.reply_terms = eight_bit ? 0U : sixteen ? 3U : 2U;
                 spec.mlp_terms   = sixteen ? 3U : 0U, spec.bf16_replies = sixteen;
                 spec.pages       = minimum_pages(spec);
                 Program eager(shipped.instance->trunk, plan_program(fitted(shipped.instance->trunk, spec)), device);

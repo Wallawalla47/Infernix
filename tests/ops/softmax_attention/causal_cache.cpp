@@ -47,10 +47,10 @@ constexpr std::int32_t kNvfp4CodeBytes   = kHeadDim / 2;
 constexpr float kAttentionScale          = 0.0625f;
 constexpr std::uint16_t kOutputCanary    = 0x7fc1u;
 
-// A1 and A3 use one fixed criterion for each registered storage profile; token count, geometry,
-// execution envelope, and private launch route do not select or relax it.
-// Native INT8-G64 / FP8 Q quantization is an accepted production approximation. The unchanged
-// FP64 oracle includes its error. Small, unit-RMS and RMS1.8 Q/K fixtures qualify that budget.
+// A1 and A3 use one fixed criterion for each registered storage profile and precision of Q; geometry and
+// private launch route do not select or relax it.
+// FP8 Q quantization, and INT8-G64's in the prompt kernels without CausalAttentionExecutionEnvelope::query16
+// (attention_criterion), are accepted production approximations. The unchanged FP64 oracle includes their error. Small, unit-RMS and RMS1.8 Q/K fixtures qualify that budget.
 // These are conformance-domain budgets, not bounds for arbitrary BF16 inputs or KV quality scores.
 constexpr ReductionCriterion kAttentionBf16Criterion{
     /*relative_l2*/ 2.8e-3,
@@ -171,6 +171,8 @@ struct AttentionCase {
     float value_amplitude   = 1.0f;
     // With fast_prompt_kernel over INT8 KV: run the kernel's 8-bit PV form.
     bool fast_prompt_pv8 = false;
+    // INT8 KV: the query as 16-bit integers (CausalAttentionExecutionEnvelope::query16).
+    bool query16 = false;
     // Envelope bound on the FP32 partials of a prompt launch's key splits.
     std::size_t split_workspace_bytes = ops::kCausalPromptSplitWorkspaceDefaultBytes;
     // The decode-split64 fast path (FastPath::DecodeSplit64).
@@ -1919,7 +1921,15 @@ ReductionCriterion storage_attention_criterion(KvCacheStorage storage) {
 }
 
 // pv8 selects the 8-bit PV form; INT8's keeps V exact and meets the INT8 criterion.
-ReductionCriterion attention_criterion(KvCacheStorage storage, bool pv8 = false) {
+// The reference decodes the stored K and V exactly, so where INT8 KV's query has 16 bits BF16 attention's criterion holds: with query16, and in every call of
+// up to 256 columns (the grouped routes). Its absolute part is for V within 1 and grows with V, as the outputs and the step of their BF16 values do: half a
+// step at the largest output of |V| <= 2,048 is 2.0, where the relative part allows 1.6.
+ReductionCriterion attention_criterion(KvCacheStorage storage, std::int32_t columns, bool pv8 = false, bool query16 = false, float value_amplitude = 1.0f) {
+    if (storage == KvCacheStorage::Int8Group64 && (query16 || columns <= 256)) {
+        ReductionCriterion bf16 = kAttentionBf16Criterion;
+        bf16.gross_absolute *= std::max(1.0f, value_amplitude);
+        return bf16;
+    }
     ReductionCriterion criterion = storage_attention_criterion(storage);
     if (pv8 && (storage == KvCacheStorage::Nvfp4Group16 ||
                 storage == KvCacheStorage::Fp8KeyNvfp4Value)) {
@@ -1950,7 +1960,7 @@ std::string case_label(const char* entry, const Geometry& geometry, KvCacheStora
                 ? " value_amplitude=" + std::to_string(test_case.value_amplitude)
                 : std::string()) +
            (test_case.fast_prompt_kernel ? " fast-prompt" : "") +
-           (test_case.fast_prompt_pv8 ? " pv8" : "") +
+           (test_case.fast_prompt_pv8 ? " pv8" : "") + (test_case.query16 ? " query16" : "") +
            (test_case.decode_split64 ? " decode-split64" : "") +
            (test_case.graph_replay ? " graph-replay" : "");
 }
@@ -2050,7 +2060,7 @@ int run_a1_case(DeviceExecutionView execution, const Geometry& geometry, KvCache
     // (Q quantization) would hide the history drift it looks for. The 8-bit PV form also rounds V to E4M3.
     const ReductionCriterion criterion = test_case.flat_scores && !test_case.fast_prompt_pv8
                                              ? kAttentionBf16Criterion
-                                             : attention_criterion(storage, test_case.fast_prompt_pv8);
+                                             : attention_criterion(storage, test_case.tokens, test_case.fast_prompt_pv8, test_case.query16, test_case.value_amplitude);
     std::vector<std::int32_t> positions(static_cast<std::size_t>(test_case.tokens));
     for (std::int32_t token = 0; token < test_case.tokens; ++token) {
         positions[static_cast<std::size_t>(token)] = test_case.base + token;
@@ -2059,6 +2069,7 @@ int run_a1_case(DeviceExecutionView execution, const Geometry& geometry, KvCache
                                                    test_case.envelope_max};
     envelope.fast_prompt_kernel           = test_case.fast_prompt_kernel;
     envelope.fast_prompt_pv8              = test_case.fast_prompt_pv8;
+    envelope.query16                      = test_case.query16;
     envelope.prompt_split_workspace_bytes = test_case.split_workspace_bytes;
     envelope.decode_split64               = test_case.decode_split64;
 
@@ -2187,6 +2198,7 @@ int run_a3_case(DeviceExecutionView execution, const Geometry& geometry, KvCache
                                                    test_case.envelope_max};
     envelope.fast_prompt_kernel           = test_case.fast_prompt_kernel;
     envelope.fast_prompt_pv8              = test_case.fast_prompt_pv8;
+    envelope.query16                      = test_case.query16;
     envelope.prompt_split_workspace_bytes = test_case.split_workspace_bytes;
     envelope.decode_split64               = test_case.decode_split64;
 
@@ -2231,7 +2243,7 @@ int run_a3_case(DeviceExecutionView execution, const Geometry& geometry, KvCache
                                     bf16_bits_to_double(select_query_columns(
                                         output_bits, kHeadDim * geometry.q_heads, oracle_queries)),
                                     reference,
-                                    attention_criterion(storage, test_case.fast_prompt_pv8));
+                                    attention_criterion(storage, test_case.tokens, test_case.fast_prompt_pv8, test_case.query16, test_case.value_amplitude));
     failures += verify_cache(label + " cache unchanged", cache.snapshot(), cache_host);
     failures += verify_input(label + " q unchanged", dq, q_bits);
     failures += verify_positions(label + " positions unchanged", dp, positions);
@@ -2257,6 +2269,7 @@ struct BatchAttentionCase {
     std::vector<std::vector<std::int32_t>> replay_contexts;
     bool fast_prompt_kernel = false;
     bool fast_prompt_pv8    = false;
+    bool query16            = false;
     bool decode_split64     = false;
     bool row_invariant_partition = false;
     bool column_invariant        = false;
@@ -2333,6 +2346,7 @@ int run_batch_case(DeviceExecutionView execution, const Geometry& geometry, KvCa
         static_cast<unsigned>(std::max(maximum_visible, envelope_max))};
     envelope.fast_prompt_kernel = test_case.fast_prompt_kernel;
     envelope.fast_prompt_pv8    = test_case.fast_prompt_pv8;
+    envelope.query16            = test_case.query16;
     envelope.decode_split64     = test_case.decode_split64;
     envelope.row_invariant_partition = test_case.row_invariant_partition;
     envelope.column_invariant        = test_case.column_invariant;
@@ -2516,14 +2530,14 @@ int run_batch_case(DeviceExecutionView execution, const Geometry& geometry, KvCa
                 failures += verify_attention(batch == 1 ? label : label + " row " + std::to_string(b) + " after " + std::to_string(contexts[b]),
                                              std::vector<double>(values.begin() + from, values.begin() + to),
                                              std::vector<double>(reference.begin() + from, reference.begin() + to),
-                                             attention_criterion(storage, test_case.fast_prompt_pv8));
+                                             attention_criterion(storage, test_case.width, test_case.fast_prompt_pv8, test_case.query16));
             }
         } else {
             failures += verify_attention(label + " (" + std::to_string(oracle_columns.size()) + " oracle columns)",
                                          bf16_bits_to_double(select_query_columns(output, q_column_elements,
                                                                                   oracle_columns)),
                                          select_query_columns(reference, q_column_elements, oracle_columns),
-                                         attention_criterion(storage, test_case.fast_prompt_pv8));
+                                         attention_criterion(storage, test_case.width, test_case.fast_prompt_pv8, test_case.query16));
         }
         failures += verify_invalid_columns_zero(label, output, geometry, width, valid);
         BatchDeviceCache::Bytes after = cache.snapshot_bytes();
@@ -3466,12 +3480,13 @@ int run_wide_batch_copy_cases(DeviceExecutionView execution, KvCacheStorage stor
 // across CTAs (including an envelope far past the populated keys, so late splits own no visible
 // key), V magnitudes on either side of its FP16-partial scale limit, graph replay, masked rows, and
 // the production 3584-token prefill chunk as a first chunk and after a long history.
-int run_int8_fast_prompt_cases(DeviceExecutionView execution, bool pv8) {
+int run_int8_fast_prompt_cases(DeviceExecutionView execution, bool pv8, bool query16 = false) {
         constexpr KvCacheStorage storage = KvCacheStorage::Int8Group64;
         int failures                     = 0;
-        const auto fast                  = [pv8](AttentionCase test_case) {
+        const auto fast                  = [pv8, query16](AttentionCase test_case) {
             test_case.fast_prompt_kernel = true;
             test_case.fast_prompt_pv8    = pv8;
+            test_case.query16            = query16;
             return test_case;
         };
         const auto values = [&](AttentionCase test_case, float amplitude) {
@@ -3521,15 +3536,27 @@ int run_int8_fast_prompt_cases(DeviceExecutionView execution, bool pv8) {
             run_a1_case(execution, h24, storage, scaled, MappingPattern::Identity, chunk_queries);
         failures += run_a3_case(execution, h16, storage, chunk(2000, 915u), MappingPattern::Offset,
                                 chunk_queries);
+        // Q and K of unit RMS, as a model's normalized ones: scores with a standard deviation of 16, where the rounding of Q shows (at the default amplitude of
+        // 0.25 every form's error is the output's BF16 rounding). Unsplit, split over the keys, and the production chunk, at every head geometry.
+        for (const Geometry* geometry : {&h24, &h16, &kGeometries[2]}) {
+            for (AttentionCase peaked : {AttentionCase{300, 700, 1000, 930u}, AttentionCase{1100, 3000, 4100, 931u}, AttentionCase{3584, 8192, 11776, 932u}}) {
+                peaked.qk_amplitude = 1.7320508f;
+                const std::span<const int> queries = peaked.tokens == 3584 ? std::span<const int>(chunk_queries) : std::span<const int>{};
+                failures += run_a1_case(execution, *geometry, storage, fast(peaked), MappingPattern::Fragmented, queries);
+                failures += run_a3_case(execution, *geometry, storage, fast(peaked), MappingPattern::Identity, queries);
+            }
+        }
         // Inactive columns of a masked single-row prompt publish zeros.
         BatchAttentionCase masked{300, {0}, {250}, {0}, MappingPattern::Identity, 916u};
         masked.fast_prompt_kernel = true;
         masked.fast_prompt_pv8    = pv8;
+        masked.query16            = query16;
         failures += run_batch_case(execution, h24, storage, masked);
         BatchAttentionCase split_masked{300, {3000}, {211}, {0}, MappingPattern::Fragmented, 919u};
         split_masked.graph_replay       = true;
         split_masked.fast_prompt_kernel = true;
         split_masked.fast_prompt_pv8    = pv8;
+        split_masked.query16            = query16;
         failures += run_batch_case(execution, h24, storage, split_masked);
         return failures;
 }
@@ -3847,6 +3874,7 @@ int run_storage_cases(DeviceExecutionView execution, KvCacheStorage storage) {
     if (storage == KvCacheStorage::Int8Group64) {
         failures += run_int8_fast_prompt_cases(execution, false);
         failures += run_int8_fast_prompt_cases(execution, true);
+        failures += run_int8_fast_prompt_cases(execution, false, true);
         failures += run_int8_decode_split64_cases(execution);
     }
     failures += run_tree_mask_cases(execution, storage);

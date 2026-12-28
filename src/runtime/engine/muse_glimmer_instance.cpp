@@ -9,6 +9,7 @@
 #include "core/vram_budget.h"
 #include "models/muse_glimmer/execution/dflash2_drafter.h"
 #include "models/muse_glimmer/execution/dflash2_parameters.h"
+#include "models/precision_class.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/engine_plan.h"
 #include "runtime/engine/expert_memory.h"
@@ -55,14 +56,17 @@ bool runs(FastPath path, const EngineOptions& o, bool eight_bit);
 std::uint32_t prompt_terms(const EngineOptions& o, bool eight_bit) {
     return eight_bit ? 0U : o.expert_a16_activations ? 3U : o.a8_activations ? 2U : 0U;
 }
-std::uint32_t reply_terms(const EngineOptions& o, bool eight_bit) { // with reply-mlp-bf16 the attention projections' alone
-    return runs(FastPath::ReplyMlpBf16, o, eight_bit) || runs(FastPath::ReplyMlpA4Residual, o, eight_bit) ? 2U : prompt_terms(o, eight_bit);
+std::uint32_t reply_terms(const EngineOptions& o, bool eight_bit) { // with reply-mlp-bf16 the attention projections' alone: two, and three under --a16-activations
+    const std::uint32_t prompts = prompt_terms(o, eight_bit);
+    return runs(FastPath::ReplyMlpBf16, o, eight_bit) ? std::max(2U, prompts) : runs(FastPath::ReplyMlpA4Residual, o, eight_bit) ? 2U : prompts;
 }
 // Whether a token has other bits in a prompt than in a reply. Two terms in replies are enough, also beside two in prompts: their tiles sum in another order.
 bool prompts_differ(const EngineOptions& o, bool eight_bit) {
-    return (o.a8_activations && eight_bit) || reply_terms(o, eight_bit) == 2 || runs(FastPath::PromptInt8Scores, o, eight_bit) || runs(FastPath::PromptPv8, o, eight_bit);
+    return (o.a8_activations && eight_bit) || reply_terms(o, eight_bit) == 2 || runs(FastPath::ReplyMlpBf16, o, eight_bit) ||
+           runs(FastPath::PromptInt8Scores, o, eight_bit) || runs(FastPath::PromptPv8, o, eight_bit);
 }
 bool applies(FastPath path, const EngineOptions& o, bool eight_bit) {
+    if (models::below_asked_precision(path, o)) { return false; }
     if (path == FastPath::FreeCacheResume) { return o.purpose == EnginePurpose::Generation && o.context_cache.enabled && prompts_differ(o, eight_bit); }
     // --a8-activations and --a16-activations set the MLP's inputs in replies too.
     if (path == FastPath::ReplyMlpA4Residual) { return !eight_bit && !o.lossless && o.purpose == EnginePurpose::Generation && prompt_terms(o, eight_bit) == 0; }
@@ -170,6 +174,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
     refuse(o.expert_a16_activations && o.lossless, "the lossless route sets its own activations: it refuses --a16-activations");
     // Its rows are 2.7 GB in BF16, of which a call reads 13 KB a token.
     o.embedding_host = o.embedding_host || eight_bit;
+    models::refuse_below_asked_precision(o);
     for (const auto* paths : {&o.fast_path_candidates, &o.fast_path_exclusions}) {
         for (const FastPath path : *paths) {
             refuse(std::ranges::find(kPaths, path) == kPaths.end(),
@@ -184,7 +189,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
             refuse(path == FastPath::FreeCacheResume && !applies(path, o, eight_bit),
                    "free-cache-resume is a choice only beside reply-mlp-a4-residual, reply-mlp-bf16, prompt-int8-scores, prompt-pv8 or --a8-activations: without them a cached reply changes no output, and "
                    "the prefix cache always keeps it");
-            refuse(!applies(path, o, eight_bit), "--fast-path and --no-fast-path take prompt-int8-scores and prompt-pv8 with --kv-dtype int8 only");
+            refuse(!applies(path, o, eight_bit), "--no-fast-path leaves out prompt-int8-scores and prompt-pv8 where they run: with --kv-dtype int8 and without --a16-activations");
         }
     }
     refuse(!o.fast_path_exclusions.empty() && !o.fast_paths, "--no-fast-path leaves a path out of the default route");
@@ -564,7 +569,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     if (spec.pv8) { load.prefill_signature += "+pv8"; }
     if (spec.a8) { load.prefill_signature += "+a8"; }
     if (spec.mlp_terms != 0) { load.prefill_signature += spec.mlp_terms == 2 ? "+mlp-a4r2" : "+a4r3"; }
-    if (spec.bf16_replies) { load.prefill_signature += "+replies-bf16"; }
+    if (spec.bf16_replies) { load.prefill_signature += spec.reply_terms == 3 ? "+replies-bf16-a4r3" : "+replies-bf16"; }
     if (spec.reply_tiles() == ReplyTiles::Terms) { load.prefill_signature += "+replies-a4r2-tiles"; }
     if (spec.replies && prompts_differ(options, eight_bit)) { load.prefill_signature += "+free-cache-resume"; }
     if (options.reference) { load.prefill_signature += "+reference"; }

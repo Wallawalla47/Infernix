@@ -734,7 +734,7 @@ int main() {
                 for (const FastPath a4_route : {FastPath::ExpertA4Residual, FastPath::ExpertA4Residual3H2}) {
                     infernix::EngineOptions asked = a16;
                     asked.fast_path_candidates    = {a4_route};
-                    failures += check(refusal(*config, asked).find("--a16-activations") != std::string::npos,
+                    failures += check(refusal(*config, asked).find("8-bit class, and --a16-activations") != std::string::npos,
                                       "a lossier A4-residual candidate beside --a16-activations is refused, naming the "
                                       "option");
                 }
@@ -751,6 +751,37 @@ int main() {
                 const q::FastPathSelection reproducible = q::select_fast_paths(*config, a16_reproducible);
                 failures += check(reproducible.paths.empty() && reproducible.forward().expert_a4_terms == 0,
                                   "--reproducible with --a16-activations selects no path (exact A16 everywhere)");
+            }
+            // --a16-activations is 16-bit class arithmetic everywhere (the owner, 2026-12-27; eight_bit_class): on Flash-Next's 16-bit banks (FP4-Local's and the
+            // QAD artifacts', recipe C's) the prompt experts take three A4 terms, two only without the option; no configuration runs a path of the 8-bit class
+            // under it, by default or by name.
+            {
+                infernix::EngineOptions usual = served, a16 = served;
+                a16.expert_a16_activations    = true;
+                const q::Config recipe_c = model(QType::FP8_E4M3FN_ROW_BF16, true, QType::NVFP4_MUL, 0);
+                for (const q::Config* config : {&fp4_local, &recipe_c}) {
+                    const q::FastPathSelection two = q::select_fast_paths(*config, usual), three = q::select_fast_paths(*config, a16);
+                    failures += check(two.forward().expert_a4_terms == 2 && !two.selected(FastPath::ExpertA4Residual3) && three.forward().expert_a4_terms == 3 &&
+                                          three.forward().expert_a4_h_terms == 3 && !three.selected(FastPath::ExpertA4Residual) && three.paths.size() == two.paths.size(),
+                                      "Flash-Next's 16-bit banks: two A4 terms by default, three under --a16-activations");
+                }
+                for (const q::Config* config : std::initializer_list<const q::Config*>{&fp4_local, &recipe_c, &nvfp4_dense8, &gguf_import, &fp8_import, &qwen4_35b, &qwen4_35b_exact}) {
+                    q::Config banks           = *config;
+                    banks.text.moe.a16_experts = true; // as the load makes them under the option
+                    for (const auto backend : {infernix::SpeculativeBackend::None, infernix::SpeculativeBackend::Mtp, infernix::SpeculativeBackend::DFlash2}) {
+                        a16.speculative.backend = backend;
+                        for (const FastPath path : q::select_fast_paths(banks, a16).paths) {
+                            failures += check(!infernix::eight_bit_class(path), std::string("--a16-activations runs ") + infernix::fast_path_name(path));
+                        }
+                    }
+                    for (const FastPath path : infernix::kFastPaths) {
+                        if (!infernix::eight_bit_class(path)) { continue; }
+                        infernix::EngineOptions asked = a16;
+                        asked.fast_path_candidates    = {path};
+                        failures += check(refusal(banks, asked).find("8-bit class, and --a16-activations") != std::string::npos,
+                                          std::string(infernix::fast_path_name(path)) + " beside --a16-activations is not refused");
+                    }
+                }
             }
             // dflash2-rows is registered at Qwen4-35B-A3B's 2,048 only: Flash-Next's configurations keep two-row rounds.
             infernix::EngineOptions flash_dflash2 = served;

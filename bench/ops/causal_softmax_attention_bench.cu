@@ -75,6 +75,7 @@ struct Options {
     bool profile     = false;
     bool fast_prompt = false;
     bool fast_prompt_pv8 = false;
+    bool query16         = false;
     bool decode_split64  = false;
     std::size_t split_workspace_bytes = ops::kCausalPromptSplitWorkspaceDefaultBytes;
     std::string csv_out;
@@ -85,6 +86,7 @@ struct Options {
 // --decode-split64 runs the decode-split64 fast path (FastPath::DecodeSplit64).
 bool envelope_fast_prompt                 = false;
 bool envelope_fast_prompt_pv8             = false;
+bool envelope_query16                     = false;
 bool envelope_decode_split64              = false;
 // --shared-pages N: every row's first N logical pages map to row 0's physical pages, as the lanes that
 // fork one cached prefix share it (append entry; N pages must lie inside every row's context).
@@ -276,6 +278,8 @@ Options parse_options(int argc, char** argv) {
             options.profile = true;
         } else if (argument == "--fast-prompt") {
             options.fast_prompt = true;
+        } else if (argument == "--query16") {
+            options.query16 = true;
         } else if (argument == "--fast-prompt-pv8") {
             options.fast_prompt     = true;
             options.fast_prompt_pv8 = true;
@@ -446,6 +450,7 @@ ops::CausalAttentionExecutionEnvelope execution_envelope(int visible, int maximu
         static_cast<unsigned>(maximum == 0 ? visible : maximum)};
     envelope.fast_prompt_kernel = envelope_fast_prompt;
     envelope.fast_prompt_pv8    = envelope_fast_prompt_pv8;
+    envelope.query16            = envelope_query16;
     envelope.prompt_split_workspace_bytes = envelope_split_workspace_bytes;
     envelope.decode_split64               = envelope_decode_split64;
     return envelope;
@@ -978,6 +983,7 @@ int main(int argc, char** argv) {
         const Options options = parse_options(argc, argv);
         envelope_fast_prompt     = options.fast_prompt;
         envelope_fast_prompt_pv8 = options.fast_prompt_pv8;
+        envelope_query16         = options.query16;
         envelope_split_workspace_bytes = options.split_workspace_bytes;
         envelope_decode_split64        = options.decode_split64;
         DeviceContext device;

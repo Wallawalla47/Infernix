@@ -67,6 +67,18 @@ __device__ __forceinline__ std::int8_t kv_cache_int8_quant_code(float x, float i
     return static_cast<std::int8_t>(q);
 }
 
+// A query value as a 16-bit integer against its group's largest magnitude, in two INT8 limbs: value = (256 hi + lo) step, step = largest / 32,512, so hi
+// lies in [-127, 127] and lo in [-128, 127]. The limbs' products with INT8 keys add up exactly in INT32: 256 (hi . k) + (lo . k).
+inline constexpr float kInt8QueryLimbLargest = 32512.0f;
+struct Int8QueryLimbs {
+    std::int8_t hi, lo;
+};
+__device__ __forceinline__ Int8QueryLimbs int8_query_limbs(float x, float inv_step) {
+    const int code = inv_step == 0.0f ? 0 : max(-32512, min(32512, __float2int_rn(x * inv_step)));
+    const int hi   = (code + 128) >> 8;
+    return {static_cast<std::int8_t>(hi), static_cast<std::int8_t>(code - hi * 256)};
+}
+
 __device__ __forceinline__ int4 kv_cache_int8_dequant_i8x8_from(const std::int8_t* codes8,
                                                                 float s) {
     const int2 raw = load_vec<int2>(codes8);

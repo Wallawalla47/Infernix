@@ -292,4 +292,8 @@ struct PromptDenseRoutes {
 // ":out+in"): prompt-computed KV and state differ between the routes, so a saved state never restores under another.
 [[nodiscard]] std::string prompt_dense_signature(const FastPathSelection& selection);
 
+// The same of prompts' attention over INT8 KV (";int8_attention=q8p8": the query's and the probabilities' bits; "" over another format). Only the
+// persistent cache's: the timing presets keep one key for both.
+[[nodiscard]] std::string prompt_attention_signature(const FastPathSelection& selection);
+
 } // namespace infernix::models::qwen3_5

@@ -44,7 +44,7 @@ CausalCachePlan make_causal_cache_plan(const CausalCachePlanTraits& traits, int 
     // groups would leave over 10% of the SMs idle.
     const std::int64_t sms = multiprocessor_count;
     const bool two_ctas =
-        (traits.two_cta_budget == CausalCachePlanTraits::TwoCtaBudget::Narrow ? narrow : heads == 24 || width <= 4) ||
+        (traits.two_cta_budget == CausalCachePlanTraits::TwoCtaBudget::Narrow ? narrow : query_tile * causal_group_size(heads) <= 48) ||
         causal_query_tiles_underfill_sms(independent_tiles, multiprocessor_count);
     CausalKvPartition partition{1, causal_partition_target(two_ctas ? 2 * sms : sms, independent_tiles)};
     // Bound partial traffic by keeping enough KV work in each split. decode-split64 lets 24-head single-column rows

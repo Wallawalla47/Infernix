@@ -1182,12 +1182,11 @@ startup
 - <a id="a16-activations"></a>**`--a16-activations`** (off by default) runs NVIDIA's W4A4 experts
   (recipes A and B, Dense8, and the NVFP4-QAD artifacts, whose shared experts follow) with 16-bit activations: the
   stored NVFP4 codes, block scales and multipliers on the weight-only banks' exact arithmetic (design §16.2.1), the
-  activation scales left unread. It gives the NVFP4-QAD artifacts FP4-Local's default fast-path configuration, so
-  `expert-a4-residual` then takes their routed and shared experts' prefill calls. The output changes, and the engine warns at launch. Measured 2026-10-31 on Dense8 (as above):
+  activation scales left unread. On the NVFP4-QAD artifacts, FP4-Local and the
+  weight-only exports prompts then take the experts' inputs as three 4-bit terms (`expert-a4-residual-3`, 16-bit class) where the default of the latter two takes two. The output changes, and the engine warns at launch. Measured 2026-10-31 on Dense8 (as above):
   5 %, 6 % and 2 % more decode rounds a second than the 4-bit route at 8K, 128K and 250K (the 16-bit
   banks' tensor-core narrow kernels), the first token level at 8K but 38 % and 37 % later at 128K and
-  250K (16.73 against 12.16 s at 128K), since only the 4-bit route reads the prompt on FP4 tensor cores. Artifacts whose experts already run 16-bit accept it unchanged;
-  `--expert-a4-activations`, `--a8-activations` and `--lossless` refuse it.
+  250K (16.73 against 12.16 s at 128K), since only the 4-bit route reads the prompt on FP4 tensor cores.   `--expert-a4-activations`, `--a8-activations` and `--lossless` refuse it.
 - On a system without CUDA virtual memory management the cache cannot resize: the headroom with a
   display is then 1 GiB, and a warning names the headroom to set when free VRAM runs short.
 - `--kv-capacity auto` means `--max-context` x `--max-concurrency`, the same as omitting it.

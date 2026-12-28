@@ -5,6 +5,7 @@
 
 #include "artifact/binder.h"
 #include "infernix/ops/linear.h"
+#include "models/precision_class.h"
 #include "models/qwen3_5/load.h"
 
 #include <algorithm>
@@ -296,16 +297,16 @@ constexpr std::array kQualified{
     Qualification{FastPath::GdnTreeClosedForm, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
     Qualification{FastPath::GdnTreeClosedForm, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::GdnTreeClosedForm, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
-    // expert-a4-residual on the Qwen3.5-122B-A10B (32 heads, 8-bit FP8 activations, offloaded NVFP4 W4A16 experts)
-    // by the owner's rule of 2026-10-25 (a path measured faster goes on before its gate): Ornith-1.5-122B MTP
-    // decode +2.0 % (ABBA, RTX 5090, 2026-10-28, 4 of 4 pairs, worst +1.69 %). Only the experts' wide calls change,
-    // so every KV format.
-    Qualification{FastPath::ExpertA4Residual, {32, ActivationClass::A8, KvCacheStorage::BFloat16, GateUpFormat::NoDenseMlp, true}},
-    Qualification{FastPath::ExpertA4Residual, {32, ActivationClass::A8, KvCacheStorage::Int8Group64, GateUpFormat::NoDenseMlp, true}},
-    Qualification{FastPath::ExpertA4Residual, {32, ActivationClass::A8, KvCacheStorage::Fp8E4M3Row256, GateUpFormat::NoDenseMlp, true}},
-    Qualification{FastPath::ExpertA4Residual, {32, ActivationClass::A8, KvCacheStorage::Nvfp4Group16, GateUpFormat::NoDenseMlp, true}},
-    Qualification{FastPath::ExpertA4Residual, {32, ActivationClass::A8, KvCacheStorage::Fp8KeyNvfp4Value, GateUpFormat::NoDenseMlp, true}},
-    Qualification{FastPath::ExpertA4Residual, {32, ActivationClass::A8, KvCacheStorage::Q4KeyVq2Value, GateUpFormat::NoDenseMlp, true}},
+    // expert-a4-residual-3 on the Qwen3.5-122B-A10B (32 heads, 8-bit FP8 activations, offloaded NVFP4 W4A16 experts). Two terms ran until 2026-12-28
+    // (MTP decode +2.0 % over 16-bit values, 2026-10-28). Three, the 16-bit class, cost next to nothing more: Ornith-1.5-122B, INT8 KV, pp16384 5,199.7
+    // tok/s against 5,213.0 with two (-0.3 %) and 5,101.8 with 16-bit values, MTP replies level (ABC CBA, RTX 5090). A term costs 0.3 % of a prompt, whose
+    // time is the experts' transfers, so no 8-bit form could be noticeably faster. Only the experts' wide calls change, so every KV format.
+    Qualification{FastPath::ExpertA4Residual3, {32, ActivationClass::A8, KvCacheStorage::BFloat16, GateUpFormat::NoDenseMlp, true}},
+    Qualification{FastPath::ExpertA4Residual3, {32, ActivationClass::A8, KvCacheStorage::Int8Group64, GateUpFormat::NoDenseMlp, true}},
+    Qualification{FastPath::ExpertA4Residual3, {32, ActivationClass::A8, KvCacheStorage::Fp8E4M3Row256, GateUpFormat::NoDenseMlp, true}},
+    Qualification{FastPath::ExpertA4Residual3, {32, ActivationClass::A8, KvCacheStorage::Nvfp4Group16, GateUpFormat::NoDenseMlp, true}},
+    Qualification{FastPath::ExpertA4Residual3, {32, ActivationClass::A8, KvCacheStorage::Fp8KeyNvfp4Value, GateUpFormat::NoDenseMlp, true}},
+    Qualification{FastPath::ExpertA4Residual3, {32, ActivationClass::A8, KvCacheStorage::Q4KeyVq2Value, GateUpFormat::NoDenseMlp, true}},
     // free-cache-resume on the Qwen3.5-122B-A10B by the same rule: infernix-serve, Ornith-1.5-122B, INT8 KV, a
     // 15,027-token first turn and a short continuing one (2026-11-03, two servers an arm, ABBA): continuing-turn TTFT
     // 1.69 / 1.65 / 1.69 / 1.65 s (the 16,384-token grid holds no point below the first turn: 0 % reused) -> 0.44 /
@@ -364,10 +365,6 @@ constexpr std::array kQualified{
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
-    Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kNvfp4}},
-    Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kNvfp4}},
-    Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::BFloat16, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
@@ -658,8 +655,17 @@ bool takes_free_trees(const FastPathConfiguration& configuration, const EngineOp
 }
 } // namespace
 
+namespace {
+// Whether prompt calls over INT8 KV round the query to INT8 (prompt-int8-scores) under these options.
+bool int8_prompt_scores(const EngineOptions& options) {
+    const auto lists = [](const std::vector<FastPath>& paths) { return std::ranges::find(paths, FastPath::PromptInt8Scores) != paths.end(); };
+    return !options.expert_a16_activations && !lists(options.fast_path_exclusions) && (options.fast_paths || lists(options.fast_path_candidates));
+}
+} // namespace
+
 bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration,
                        const EngineOptions& options) {
+    if (below_asked_precision(path, options)) { return false; }
     switch (path) {
     case FastPath::BatchedDecode:
     case FastPath::SingleColumnDecode:
@@ -674,7 +680,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::FreeCacheResume: return options.context_cache.enabled;
     case FastPath::PromptPv8:
         switch (configuration.kv) {
-        case KvCacheStorage::Int8Group64: return !options.original_int8_prefill_kernel;
+        case KvCacheStorage::Int8Group64: return !options.original_int8_prefill_kernel && int8_prompt_scores(options); // its kernel has INT8 scores
         case KvCacheStorage::Nvfp4Group16: return !options.original_nvfp4_prefill_kernel;
         case KvCacheStorage::Fp8KeyNvfp4Value:
         case KvCacheStorage::Q4KeyVq2Value: return true;
@@ -688,8 +694,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::Q8SlicedK:
     case FastPath::GdnConvFused:
     case FastPath::QsaPrepareFused: return false; // Qwen3.8-Flash-Next kernels only
-    case FastPath::PromptPv16:
-    case FastPath::PromptInt8Scores: return false; // Inkling 2's and Muse Glimmer 1.5's prompt attention only
+    case FastPath::PromptPv16: return false; // Inkling 2's prompt attention only
+    case FastPath::PromptInt8Scores: return configuration.kv == KvCacheStorage::Int8Group64 && !options.original_int8_prefill_kernel;
     // The resident 16-head MoE with Q8 mixer projections (the Qwen3.6-35B-A3B groupwise recipe): its prompt calls' output
     // projections (q8-dual-int8) and input projections (q8-dual-int8-input) on int8 tensor cores; qualified in kQualified.
     case FastPath::Q8DualInt8:
@@ -718,8 +724,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // The W4A8 gate/up kernel runs only on groupwise Q4 weights (the text MLP's linear_swiglu).
     case FastPath::Q4W4A8: return configuration.gate_up == GateUpFormat::GroupwiseQ4;
     // The offloaded experts' wide calls (Qwen3.5-122B-A10B: every offloaded bank is NVFP4 W4A16, its
-    // shared expert one more job of the call). Two terms are registered on the 122B (kQualified); three
-    // run only as a --fast-path candidate.
+    // shared expert one more job of the call). Three terms are registered on the 122B (kQualified); two
+    // run only as a --fast-path candidate, without three (--no-fast-path expert-a4-residual-3).
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3: return configuration.offloaded_experts;
     // The narrow form is Flash-Next's geometry only (its CPU engine and narrow A4 kernels); three x terms with two h
@@ -798,6 +804,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
 }
 
 bool fast_path_qualified(FastPath path, const FastPathConfiguration& configuration) {
+    // Until 2026-12-27 the only arithmetic of prompts over INT8 KV, on every route and configuration.
+    if (path == FastPath::PromptInt8Scores) { return configuration.kv == KvCacheStorage::Int8Group64; }
     return std::any_of(kQualified.begin(), kQualified.end(), [&](const Qualification& entry) {
         return entry.path == path && entry.configuration == configuration;
     });
@@ -964,6 +972,7 @@ FastPathSelection select_fast_paths(const Model& model, const EngineOptions& opt
 
 FastPathSelection select_fast_paths(const FastPathConfiguration& configuration, const EngineOptions& options) {
     FastPathSelection out{.configuration = configuration, .paths = {}};
+    refuse_below_asked_precision(options);
     for (const FastPath path : options.fast_path_candidates) {
         if (!fast_path_applies(path, out.configuration, options)) {
             throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
@@ -1022,9 +1031,14 @@ PromptDenseRoutes prompt_dense_routes(const FastPathSelection& selection) noexce
     return routes;
 }
 
+std::string prompt_attention_signature(const FastPathSelection& selection) {
+    if (selection.configuration.kv != KvCacheStorage::Int8Group64) { return {}; }
+    return std::string(";int8_attention=") + (selection.selected(FastPath::PromptInt8Scores) ? "q8" : "q16") + (selection.selected(FastPath::PromptPv8) ? "p8" : "p16");
+}
+
 std::string prompt_dense_signature(const FastPathSelection& selection) {
     const PromptDenseRoutes routes = prompt_dense_routes(selection);
-    // The exact route adds no term: a state saved before this term existed was computed by it, so it still restores.
+    // The exact route adds no term: the timing presets' keys have none.
     if (!routes.any()) { return {}; }
     return std::string(";prompt_dense=q8dual:") +
            (routes.output != ops::LinearRoutes::Exact && routes.input != ops::LinearRoutes::Exact ? "out+in"

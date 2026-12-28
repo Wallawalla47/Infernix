@@ -29,6 +29,10 @@
 //     (255 = that maximum); the INT32 partial times that row's step joins the FP32 accumulator.
 //     The k32 MMA consumes each lane's own QK keys in a fixed permuted key order, matched by the
 //     V fragments, so no probability crosses lanes.
+//   * The 16-bit query form (Q16, CausalAttentionExecutionEnvelope::query16) keeps each query group as 16-bit integers against its largest value, split into
+//     two INT8 limbs (256 hi + lo) that run on the same Tensor Cores: hi products, a shift by 8, lo products, one exact INT32. The second limb's 32 KiB come
+//     from the stages: K and V have one buffer each and take turns, V loading while the CTA works on QK and the next K while it works on PV, with a
+//     barrier after each.
 //   * CTAs are issued longest-first so a causal prompt's heaviest row blocks do not form the tail.
 //   * With CausalWindowStageKeys as Metadata the kernel sweeps only the pairs a windowed call of another format reads
 //     exactly (kv_window_exact_key), from the call's stage rows (kv_window.h) in place of cache pages, and publishes
@@ -73,13 +77,14 @@ inline constexpr int kCausalPromptI8FastStageBytes =
 
 // Each warp owns 16 query rows. Eight warps fill an SM's register file; four warps serve
 // launches too narrow to occupy every SM with 128-row CTAs.
-template <int Warps>
+template <int Warps, bool Q16 = false>
 struct CausalPromptI8FastShape {
     static_assert(Warps == 4 || Warps == 8);
     static constexpr int Threads   = Warps * 32;
     static constexpr int Br        = Warps * 16;
-    static constexpr int QBytes    = Br * kCausalPromptHeadDim;
-    static constexpr int SmemBytes = QBytes + 2 * kCausalPromptI8FastStageBytes;
+    static constexpr int LimbBytes = Br * kCausalPromptHeadDim;
+    static constexpr int QBytes    = (Q16 ? 2 : 1) * LimbBytes;
+    static constexpr int SmemBytes = QBytes + (Q16 ? 1 : 2) * kCausalPromptI8FastStageBytes;
 };
 
 // A 64-key FP16 partial is bounded by 64 * 127 * max_scale (every probability is at most one).
@@ -89,6 +94,7 @@ inline constexpr float kCausalPromptI8FastF16PartialScaleLimit = 8.0f;
 static_assert(kCausalPromptI8FastBc == kPagedKVPageSize);
 static_assert(kCausalPromptI8FastGroups == 4);
 static_assert(CausalPromptI8FastShape<8>::SmemBytes == 100352);
+static_assert(CausalPromptI8FastShape<8, true>::SmemBytes == 99328);
 
 __device__ __forceinline__ void causal_prompt_i8_fast_mma_f16_acc(unsigned& c0, unsigned& c1,
                                                                   unsigned a0, unsigned a1,
@@ -153,9 +159,9 @@ inline constexpr bool kCausalStageKeys = false;
 template <>
 inline constexpr bool kCausalStageKeys<CausalWindowStageKeys> = true;
 
-template <typename Geometry, typename Metadata, int Warps, bool Pv8, bool Split>
+template <typename Geometry, typename Metadata, int Warps, bool Pv8, bool Split, bool Q16 = false>
 __global__ __launch_bounds__(
-    CausalPromptI8FastShape<Warps>::Threads,
+    CausalPromptI8FastShape<Warps, Q16>::Threads,
     1) void causal_attention_prompt_i8_fast_kernel(const __nv_bfloat16* __restrict__ q,
                                                    const std::int8_t* __restrict__ cache_k,
                                                    const std::int8_t* __restrict__ cache_v,
@@ -169,7 +175,7 @@ __global__ __launch_bounds__(
                                                    float2* __restrict__ partial_stats) {
     constexpr int D             = kCausalPromptHeadDim;
     constexpr int DB16          = D / 2;
-    using Shape                 = CausalPromptI8FastShape<Warps>;
+    using Shape                 = CausalPromptI8FastShape<Warps, Q16>;
     constexpr int Threads       = Shape::Threads;
     constexpr int Br            = Shape::Br;
     constexpr int Bc            = kCausalPromptI8FastBc;
@@ -186,6 +192,7 @@ __global__ __launch_bounds__(
     static_assert(GroupKc == 2);
     static_assert(GroupDBlocks == 4);
     static_assert(!Split || Warps == 8, "only eight-warp CTAs split");
+    static_assert(!Q16 || !Pv8, "the 16-bit query goes with FP16 PV");
     constexpr bool Staged = kCausalStageKeys<Metadata>;
     static_assert(!Staged || (Split && kKVWindowSinkTokens == Bc), "staged rows publish partials; the sinks are a tile");
 
@@ -267,11 +274,20 @@ __global__ __launch_bounds__(
             const float x0  = q_values[2 * grp];
             const float x1  = q_values[2 * grp + 1];
             const float mx  = warp_max(fmaxf(fabsf(x0), fabsf(x1)), FullMask);
-            const float qs  = mx > 0.0f ? mx / 127.0f : 0.0f;
+            const float qs  = mx > 0.0f ? mx / (Q16 ? kInt8QueryLimbLargest : 127.0f) : 0.0f;
             const float inv = qs > 0.0f ? 1.0f / qs : 0.0f;
-            causal_prompt_store_byte_swizzled(q_i8, row, d0, kv_cache_int8_quant_code(x0, inv));
-            causal_prompt_store_byte_swizzled(q_i8, row, d0 + 32,
-                                              kv_cache_int8_quant_code(x1, inv));
+            if constexpr (Q16) {
+                std::int8_t* q_lo      = q_i8 + Shape::LimbBytes;
+                const Int8QueryLimbs a = int8_query_limbs(x0, inv), b = int8_query_limbs(x1, inv);
+                causal_prompt_store_byte_swizzled(q_i8, row, d0, a.hi);
+                causal_prompt_store_byte_swizzled(q_i8, row, d0 + 32, b.hi);
+                causal_prompt_store_byte_swizzled(q_lo, row, d0, a.lo);
+                causal_prompt_store_byte_swizzled(q_lo, row, d0 + 32, b.lo);
+            } else {
+                causal_prompt_store_byte_swizzled(q_i8, row, d0, kv_cache_int8_quant_code(x0, inv));
+                causal_prompt_store_byte_swizzled(q_i8, row, d0 + 32,
+                                                  kv_cache_int8_quant_code(x1, inv));
+            }
             if (gid == (r & 7)) { q_scale_r[r >> 3][grp] = qs; }
         }
     }
@@ -279,13 +295,14 @@ __global__ __launch_bounds__(
     int metadata_stride = 0;
     if constexpr (Staged) metadata_stride = metadata.stride;
     const auto stage_base = [&](int stage) {
-        return smem_raw + Shape::QBytes + stage * kCausalPromptI8FastStageBytes;
+        return smem_raw + Shape::QBytes + (Q16 ? 0 : stage * kCausalPromptI8FastStageBytes);
     };
 
     // One tile is one physical page of this KV head: 16 KiB of K codes, 16 KiB of V codes and
     // their G64 scales, all contiguous in the cache. Keys past the CTA's last visible key are
     // zero-filled so masked columns stay finite.
-    const auto issue_tile = [&](int kb) {
+    // The 16-bit query form issues a page's K and V apart.
+    const auto issue_tile = [&](int kb, bool keys = true, bool values = true) {
         unsigned char* base = stage_base(kb & 1);
         std::int8_t* k_s    = reinterpret_cast<std::int8_t*>(base);
         std::int8_t* v_s    = k_s + kCausalPromptI8FastTileBytes;
@@ -308,10 +325,10 @@ __global__ __launch_bounds__(
             const int dst          = key * D + ((c ^ (key & 7)) << 4);
             const int bytes        = key < valid && (!Staged || key >= skip) ? 16 : 0;
             const std::int64_t src = code_base + key * D + c * 16;
-            cp_async_zfill<16, Cache::cg>(k_s + dst, cache_k + src, bytes);
-            cp_async_zfill<16, Cache::cg>(v_s + dst, cache_v + src, bytes);
+            if (keys) { cp_async_zfill<16, Cache::cg>(k_s + dst, cache_k + src, bytes); }
+            if (values) { cp_async_zfill<16, Cache::cg>(v_s + dst, cache_v + src, bytes); }
         }
-        if (tid < 2 * Bc) {
+        if (tid < 2 * Bc && (tid < Bc ? keys : values)) {
             const int key = tid & (Bc - 1);
             const std::int64_t src =
                 Staged ? (row_base + key) * Groups
@@ -362,6 +379,28 @@ __global__ __launch_bounds__(
     int tile_shift    = 0;
     bool tile_live    = false;
 
+    // Every probability is at most one, so a 64-key FP16 partial is bounded by 64 * 127 * max_scale. A tile whose largest V scale exceeds the limit decodes V
+    // with its scales divided by an exact power of two and multiplies the partial back at promotion. The 8-bit form accumulates exact INT32 partials and needs
+    // no rescale.
+    [[maybe_unused]] const auto value_shift = [&](int kb) {
+        static_assert(Bc * Groups == 32 * 8);
+        const __half* vs_s = reinterpret_cast<const __half*>(stage_base(kb & 1) + 2 * kCausalPromptI8FastTileBytes) + Bc * Groups;
+        const uint4 v8     = load_vec<uint4>(&vs_s[8 * lane]);
+        const __half2 vmax2 = __hmax2(
+            __hmax2(__habs2(load_vec<__half2>(&v8.x)), __habs2(load_vec<__half2>(&v8.y))),
+            __hmax2(__habs2(load_vec<__half2>(&v8.z)), __habs2(load_vec<__half2>(&v8.w))));
+        const float vmax = warp_max(fmaxf(__low2float(vmax2), __high2float(vmax2)), FullMask);
+        tile_shift       = 0;
+        if (vmax > kCausalPromptI8FastF16PartialScaleLimit) {
+            // An infinite scale would never halve below the limit; the largest finite FP16
+            // value takes 13 halvings.
+            const float bounded = fminf(vmax, 65504.0f);
+            while (ldexpf(bounded, -tile_shift) > kCausalPromptI8FastF16PartialScaleLimit) {
+                ++tile_shift;
+            }
+        }
+    };
+
     const auto qk_softmax = [&](int kb) {
         tile_live    = false;
         const int k0 = tile_key(kb);
@@ -372,7 +411,6 @@ __global__ __launch_bounds__(
         const __nv_bfloat16* k_b16 = reinterpret_cast<const __nv_bfloat16*>(base);
         const __half* ks_s =
             reinterpret_cast<const __half*>(base + 2 * kCausalPromptI8FastTileBytes);
-        [[maybe_unused]] const __half* vs_s = ks_s + Bc * Groups;
 
         float score[QKNt][4];
 #pragma unroll
@@ -382,9 +420,14 @@ __global__ __launch_bounds__(
 #pragma unroll
         for (int grp = 0; grp < Groups; ++grp) {
             unsigned af[GroupKc][4];
+            [[maybe_unused]] unsigned al[GroupKc][4];
 #pragma unroll
             for (int kk = 0; kk < GroupKc; ++kk) {
                 const int acol = (grp * GroupKc + kk) * 16 + a_coloff;
+                if constexpr (Q16) {
+                    ldmatrix_x4(al[kk][0], al[kk][1], al[kk][2], al[kk][3],
+                                smem_addr(&q_b16[(Br + row_base + a_rowoff) * DB16 + causal_prompt_swz(row_base + a_rowoff, acol)]));
+                }
                 ldmatrix_x4(af[kk][0], af[kk][1], af[kk][2], af[kk][3],
                             smem_addr(&q_b16[(row_base + a_rowoff) * DB16 +
                                              causal_prompt_swz(row_base + a_rowoff, acol)]));
@@ -392,6 +435,7 @@ __global__ __launch_bounds__(
 #pragma unroll
             for (int nt = 0; nt < QKNt; ++nt) {
                 int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                [[maybe_unused]] unsigned kept[GroupKc][2];
 #pragma unroll
                 for (int kk = 0; kk < GroupKc; ++kk) {
                     const int brow = nt * 8 + a_rin;
@@ -401,6 +445,14 @@ __global__ __launch_bounds__(
                                 smem_addr(&k_b16[brow * DB16 + causal_prompt_swz(brow, bcol)]));
                     mma_s8(c0, c1, c2, c3, af[kk][0], af[kk][1], af[kk][2], af[kk][3], bf[0],
                            bf[1]);
+                    if constexpr (Q16) { kept[kk][0] = bf[0], kept[kk][1] = bf[1]; }
+                }
+                if constexpr (Q16) { // |hi products| < 2^20 and |lo products| <= 2^20: the sum stays below 2^29
+                    c0 <<= 8, c1 <<= 8, c2 <<= 8, c3 <<= 8;
+#pragma unroll
+                    for (int kk = 0; kk < GroupKc; ++kk) {
+                        mma_s8(c0, c1, c2, c3, al[kk][0], al[kk][1], al[kk][2], al[kk][3], kept[kk][0], kept[kk][1]);
+                    }
                 }
                 const int keya  = nt * 8 + 2 * lid;
                 const float ks0 = __half2float(ks_s[keya * Groups + grp]);
@@ -469,27 +521,7 @@ __global__ __launch_bounds__(
         running_l0 = __fmaf_rn(running_l0, tile_alpha0, bl0);
         running_l1 = __fmaf_rn(running_l1, tile_alpha1, bl1);
 
-        // Every probability is at most one, so a 64-key FP16 partial is bounded by
-        // 64 * 127 * max_scale. A tile whose largest V scale exceeds the limit decodes V with its
-        // scales divided by an exact power of two and multiplies the partial back at promotion.
-        // The 8-bit form accumulates exact INT32 partials and needs no rescale.
-        if constexpr (!Pv8) {
-            static_assert(Bc * Groups == 32 * 8);
-            const uint4 v8 = load_vec<uint4>(&vs_s[8 * lane]);
-            const __half2 vmax2 = __hmax2(
-                __hmax2(__habs2(load_vec<__half2>(&v8.x)), __habs2(load_vec<__half2>(&v8.y))),
-                __hmax2(__habs2(load_vec<__half2>(&v8.z)), __habs2(load_vec<__half2>(&v8.w))));
-            const float vmax = warp_max(fmaxf(__low2float(vmax2), __high2float(vmax2)), FullMask);
-            tile_shift       = 0;
-            if (vmax > kCausalPromptI8FastF16PartialScaleLimit) {
-                // An infinite scale would never halve below the limit; the largest finite FP16
-                // value takes 13 halvings.
-                const float bounded = fminf(vmax, 65504.0f);
-                while (ldexpf(bounded, -tile_shift) > kCausalPromptI8FastF16PartialScaleLimit) {
-                    ++tile_shift;
-                }
-            }
-        }
+        if constexpr (!Pv8 && !Q16) { value_shift(kb); }
         tile_live = true;
     };
 
@@ -605,6 +637,7 @@ __global__ __launch_bounds__(
         if constexpr (Pv8) {
             pv8(kb);
         } else {
+            if constexpr (Q16) { value_shift(kb); }
             const std::int8_t* v_s =
                 reinterpret_cast<const std::int8_t*>(stage_base(kb & 1)) + kCausalPromptI8FastTileBytes;
             const __half* vs_s =
@@ -691,7 +724,20 @@ __global__ __launch_bounds__(
 
     // Every warp publishes one tile per barrier; the next tile's copy overlaps this tile's math.
     // The unsplit launch keeps its own loop, so it compiles to the same code as before splits.
-    if constexpr (Split) {
+    if constexpr (Q16) { // K and V in turns: each one's load runs beside the other's work
+        if (kb_begin < kb_end) { issue_tile(kb_begin, true, false); }
+#pragma unroll 1
+        for (int kb = kb_begin; kb < kb_end; ++kb) {
+            cp_wait<0>();
+            __syncthreads();
+            issue_tile(kb, false, true);
+            qk_softmax(kb);
+            cp_wait<0>();
+            __syncthreads();
+            if (kb + 1 < kb_end) { issue_tile(kb + 1, true, false); }
+            pv(kb);
+        }
+    } else if constexpr (Split) {
         if (kb_begin < kb_end) { issue_tile(kb_begin); }
 #pragma unroll 1
         for (int kb = kb_begin; kb < kb_end; ++kb) {

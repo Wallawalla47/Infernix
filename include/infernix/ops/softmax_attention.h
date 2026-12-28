@@ -37,6 +37,10 @@ struct CausalAttentionExecutionEnvelope {
     //     E4M3 Tensor Cores.
     // Other routes and cache formats ignore it.
     bool fast_prompt_pv8 = false;
+    // INT8-G64 with fast_prompt_kernel: the query as 16-bit integers against each 64 values' largest, in two INT8 limbs, in place of INT8 codes (16-bit class
+    // arithmetic; the scores' products stay exact). Goes with FP16 PV, not with fast_prompt_pv8. The grouped routes (up to 256 columns: decoding,
+    // verification, short prompt calls) always take the query so.
+    bool query16 = false;
     // BF16 KV prompt-route launches (more than 256 columns): every query tile's key blocks split
     // into the equal shares that fill whole waves of the SMs, their FP32 partials merged in split
     // order, a different softmax merge order (the bf16-prompt-split fast path). The splits take the

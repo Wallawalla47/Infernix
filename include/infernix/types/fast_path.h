@@ -400,6 +400,28 @@ inline constexpr std::array<FastPath, 55> kFastPaths{
     return "unknown";
 }
 
+// Whether a path computes in the 8-bit class: an operand as one 8-bit value or two 4-bit terms (0.7 to 0.9 % rms off the 35B's hidden states), or in fewer bits.
+// The 16-bit class is BF16 or FP16, packed or not, two 8-bit terms (no error there) and three 4-bit terms (0.08 %, where BF16's own rounding is 0.11 %).
+// EngineOptions::expert_a16_activations runs none of these paths, on any model (the owner, 2026-12-27). attention-a4-residual is not among them: it takes three
+// terms under that option.
+[[nodiscard]] constexpr bool eight_bit_class(FastPath path) noexcept {
+    switch (path) {
+    case FastPath::PromptPv8:
+    case FastPath::PromptInt8Scores:
+    case FastPath::BatchedA8Decode:
+    case FastPath::BatchedA8SubsetDecode:
+    case FastPath::BatchedA4Decode:
+    case FastPath::BatchedA4ResidualDecode:
+    case FastPath::ExpertA4Residual:
+    case FastPath::ExpertA4Residual3H2:
+    case FastPath::ExpertA4ResidualDecode:
+    case FastPath::ExpertFp8Pair2H1:
+    case FastPath::Q4W4A8:
+    case FastPath::ReplyMlpA4Residual: return true;
+    default: return false;
+    }
+}
+
 // The fast path named by fast_path_name, or empty.
 [[nodiscard]] constexpr std::optional<FastPath> parse_fast_path(std::string_view name) noexcept {
     for (const FastPath path : kFastPaths) {

@@ -4,6 +4,7 @@
 #include "models/qwen4/program/fast_paths.h"
 
 #include "core/temporary_switches.h"
+#include "models/precision_class.h"
 #include "models/qwen4/config.h"
 
 #include <algorithm>
@@ -354,6 +355,20 @@ constexpr std::array kQualified{
     Qualification{FastPath::ExpertA4Residual, {DenseKernels::Mxfp8, false, KvCacheStorage::Nvfp4Group16}},
     Qualification{FastPath::ExpertA4Residual, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::ExpertA4Residual, {DenseKernels::Mxfp8, false, KvCacheStorage::Q4KeyVq2Value}},
+    // Under --a16-activations three terms in their place, on the same banks (FP4-Local, the QAD artifacts, recipe C): the 16-bit class, by the owner's rule of
+    // 2026-12-27. Gated on recipe C before two terms replaced them (2026-10-15, pp32768 / pp65536 +25.7 / +26.9 % over exact sums; model-quality.md 6.7).
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Mxfp8, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Mxfp8, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Mxfp8, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Mxfp8, false, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Fp8Row, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Fp8Row, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Fp8Row, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Fp8Row, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Fp8Row, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Fp8Row, false, KvCacheStorage::Q4KeyVq2Value}},
     // dflash2-pairs on every configuration and KV format by the owner's decision (2026-10-24), ahead of
     // its gate (not run): measured on Dense8 with the DFlash2 companion, two requests, INT8 KV, decode
     // +28 % median, 4 of 4 blocks (2026-10-24); the other configurations are not timed.
@@ -869,6 +884,7 @@ FastPathConfiguration fast_path_configuration(const Config& config, const Engine
 
 bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration,
                        const EngineOptions& options) {
+    if (below_asked_precision(path, options)) { return false; }
     switch (path) {
     // The request-coupling behaviours: two-row speculative rounds, free cache resume, preemption.
     // Flash-Next's decode is already request-invariant at every batch, so the batched-decode and
@@ -939,21 +955,17 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Qwen4-35B-A3B's experts run 16-bit activations too (RadixArk's static input scales unused by default), whatever
     // its dense format; its prompt calls take the wide A4 residual routes (two or three terms) at its registered geometry
     // (2048 / 512), its decode and verification calls the exact route (Forward::expert_wide_a16). The narrow (decode)
-    // form is Flash-Next's geometry only. --a16-activations there keeps the 16-bit class (owner, 2026-12-12;
-    // qwen4_35b_a3b-design.md §9.4, plan row 8a): the three-term route, whose error measured that of 16-bit
-    // activations (Dense8 KL 0.019360 against 0.019344, the bit-exact artifact 0.018876 against 0.018633) in less time,
-    // applies under it; the two-term route (the 8-bit class) and three x terms with two h terms do not.
-    // (Flash-Next's --a16-activations only runs W4A4 banks as 16-bit banks, where expert-a4-residual stays registered:
-    // qwen3_8-flash-next-design.md §16.2.1.)
+    // form is Flash-Next's geometry only. Under --a16-activations the three-term route alone applies, on both models: its error measured that of 16-bit
+    // activations (the 35B's Dense8 KL 0.019360 against 0.019344, the bit-exact artifact 0.018876 against 0.018633) in less time; two terms are the 8-bit
+    // class (eight_bit_class), as are three x terms with two h terms.
     // Block-FP8 banks (Qwen4-35B-A3B FP8, which shares the bit-exact artifact's configuration) have no A4 route.
     // expert-a4-residual-3h2 (three x terms, two h terms) is Qwen4-35B-A3B's opt-in only.
     case FastPath::ExpertA4Residual3H2:
-        return !configuration.a4_experts && configuration.hidden == kQwen4MoeHidden && !configuration.fp8_experts &&
-               !options.expert_a16_activations;
+        return !configuration.a4_experts && configuration.hidden == kQwen4MoeHidden && !configuration.fp8_experts;
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3:
         if (!configuration.a4_experts && configuration.hidden == kQwen4MoeHidden) {
-            return !configuration.fp8_experts && (path == FastPath::ExpertA4Residual3 || !options.expert_a16_activations);
+            return !configuration.fp8_experts;
         }
         [[fallthrough]];
     case FastPath::ExpertA4ResidualDecode:
@@ -1083,14 +1095,8 @@ FastPathSelection select_fast_paths(const Config& config, const EngineOptions& o
                           .verifying_lanes = options.max_concurrency > 1 &&
                                              (options.speculative.backend != SpeculativeBackend::None ||
                                               options.speculative.ngram_draft_tokens != 0)};
+    refuse_below_asked_precision(options);
     for (const FastPath path : options.fast_path_candidates) {
-        if ((path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3H2) &&
-            out.configuration.hidden == kQwen4MoeHidden && options.expert_a16_activations) {
-            throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
-                                        ": --a16-activations keeps Qwen4-35B-A3B's prompt experts in the 16-bit class "
-                                        "(three A4 terms, or 16-bit activations with --no-fast-path "
-                                        "expert-a4-residual-3)");
-        }
         if (path == FastPath::ExpertFp8Pair2H1 && options.a8_activations) {
             throw std::invalid_argument("fast path expert-fp8-pair-2h1: --a8-activations runs the prompt experts on one term for both activations; "
                                         "give one of the two");
@@ -1115,6 +1121,8 @@ FastPathSelection select_fast_paths(const Config& config, const EngineOptions& o
         const bool own_prompt_experts = (path == FastPath::ExpertA4Residual3 && out.configuration.hidden == kQwen4MoeHidden &&
                                         (options.a8_activations || config.text.moe.a4_prompts ||
                                          asked(FastPath::ExpertA4Residual) || asked(FastPath::ExpertA4Residual3H2))) ||
+                                        // Flash-Next's three terms are its --a16-activations' form of the two that it runs otherwise.
+                                        (path == FastPath::ExpertA4Residual3 && out.configuration.hidden == kFlashNextHidden && !options.expert_a16_activations) ||
                                         (path == FastPath::ExpertFp8Pair && asked(FastPath::ExpertFp8Pair2H1));
         const bool qualified = options.fast_paths && !own_prompt_experts &&
                                fast_path_applies(path, out.configuration, options) &&

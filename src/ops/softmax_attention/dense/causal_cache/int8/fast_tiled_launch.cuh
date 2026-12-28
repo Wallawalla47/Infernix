@@ -22,6 +22,7 @@ void launch_int8_kv_fast_tiled_mma(const CausalAttentionOperands& p, Int8KvReadV
                                    CausalAttentionExecutionEnvelope envelope,
                                    WorkspaceArena& workspace, cudaStream_t stream) {
     const bool pv8 = envelope.fast_prompt_pv8;
+    if (pv8 && envelope.query16) { throw std::invalid_argument("INT8 fast prompt attention: a 16-bit query goes with FP16 PV"); }
     validate_quantized_causal_operands<G>(p, cache);
     if (p.batch != 1)
         throw std::invalid_argument(
@@ -33,10 +34,10 @@ void launch_int8_kv_fast_tiled_mma(const CausalAttentionOperands& p, Int8KvReadV
     if (plan.splits > 1)
         partials = allocate_fast_prompt_partials(workspace, G::QHeads, p.width, plan.splits);
     const auto invoke = [&]<class Metadata>(Metadata metadata, const std::int32_t* valid) {
-        const auto launch = [&]<int Warps, bool Pv8, bool Split>() {
-            using Shape = CausalPromptI8FastShape<Warps>;
+        const auto launch = [&]<int Warps, bool Pv8, bool Split, bool Q16 = false>() {
+            using Shape = CausalPromptI8FastShape<Warps, Q16>;
             constexpr auto kernel =
-                causal_attention_prompt_i8_fast_kernel<G, Metadata, Warps, Pv8, Split>;
+                causal_attention_prompt_i8_fast_kernel<G, Metadata, Warps, Pv8, Split, Q16>;
             static const auto status = cudaFuncSetAttribute(
                 kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Shape::SmemBytes);
             CUDA_CHECK(status);
@@ -48,7 +49,12 @@ void launch_int8_kv_fast_tiled_mma(const CausalAttentionOperands& p, Int8KvReadV
             CUDA_CHECK(cudaGetLastError());
         };
         if (plan.splits == 1) {
-            if (pv8) {
+            if (envelope.query16) {
+                if (plan.warps == 4)
+                    launch.template operator()<4, false, false, true>();
+                else
+                    launch.template operator()<8, false, false, true>();
+            } else if (pv8) {
                 if (plan.warps == 4)
                     launch.template operator()<4, true, false>();
                 else
@@ -61,7 +67,9 @@ void launch_int8_kv_fast_tiled_mma(const CausalAttentionOperands& p, Int8KvReadV
             return;
         }
         // Only eight-warp CTAs split.
-        if (pv8)
+        if (envelope.query16)
+            launch.template operator()<8, false, true, true>();
+        else if (pv8)
             launch.template operator()<8, true, true>();
         else
             launch.template operator()<8, false, true>();

@@ -13,25 +13,26 @@ namespace infernix::ops::detail {
 
 // INT8 grouped attention for rows of two or more columns (W = 1 keeps the staged kernel).
 //
-// Same arithmetic as int8_kv_grouped_mma_kernel: native INT8 QK per G64 group with FP32 scales,
+// Same arithmetic as int8_kv_grouped_mma_kernel: INT8 QK on the query's two limbs per G64 group with FP32 scales,
 // the same online softmax over 32-key blocks and FP16 P, and PV on FP16 Tensor Cores with FP32
 // accumulation in the same key order, under the same KV partition. V codes stay INT8 in shared
 // memory and each of eight warps widens its own 32-dimension slice exactly to FP16 with one FP16
 // multiply by the represented group scale, which rounds like the FP32 product the staged kernel
-// rounds to FP16, so outputs and partials are bitwise equal. Dropping the FP16 V stage pays for
-// double-buffered K/V tiles at two CTAs per SM: the next tile streams through the current tile's
-// QK and PV, and a split without appended rows starts its first tile before the query setup.
+// rounds to FP16, so outputs and partials are bitwise equal. K and V have one 32-key buffer each and take
+// turns: a tile's V streams through its QK, the next tile's K through its PV, at the two barriers a tile has
+// anyway. Two CTAs share an SM up to 48 rows. A split without appended rows starts its first K before the
+// query setup.
 struct Int8KvGroupedPipelinedShape {
     static constexpr int kWarps      = 8;
     static constexpr int kThreads    = kWarps * 32;
     static constexpr int kKeyRows    = 32;
-    static constexpr int kStageBytes = 2 * kKeyRows * 256 + 2 * kKeyRows * kKVCacheInt8Groups * 2;
-    static constexpr int kArenaBytes = 2 * kStageBytes;
+    static constexpr int kArenaBytes = 2 * kKeyRows * 256 + 2 * kKeyRows * kKVCacheInt8Groups * 2;
 };
 
 template <class Geometry, int TokenTile, bool MultiBatch, bool Masked, class CacheInput,
           bool ParallelQueries = false, bool Tree = false>
-__launch_bounds__(256, 2) __global__ void int8_kv_grouped_pipelined_kernel(
+// Two CTAs share an SM up to 48 rows, whose shared memory is under half an SM's.
+__launch_bounds__(256, TokenTile * Geometry::GroupSize <= 48 ? 2 : 1) __global__ void int8_kv_grouped_pipelined_kernel(
     const __nv_bfloat16* q, CacheInput input, const std::int32_t* pos,
     typename Int8KvCacheView<CacheInput::writes_cache>::Code* cache_k_i8,
     typename Int8KvCacheView<CacheInput::writes_cache>::Code* cache_v_i8,
@@ -55,35 +56,30 @@ __launch_bounds__(256, 2) __global__ void int8_kv_grouped_pipelined_kernel(
     constexpr int QKKs          = D / 32;
     constexpr int QKNt          = Bc / 8;
     constexpr int PVKs          = Bc / 16;
-    constexpr int StageBytes    = Shape::kStageBytes;
     constexpr float Log2E       = kLog2E;
     constexpr unsigned FullMask = 0xffffffffu;
 
-    // Two CTAs share an SM up to 48 rows (8 tokens of the 24/4 geometry).
-    static_assert(TokenTile >= 2 && RowCount <= 48);
-    static_assert(RowTiles >= 1 && RowTiles <= 3 && RowTiles <= Wc);
+    static_assert(TokenTile >= 2 && RowCount <= 64);
+    static_assert(RowTiles >= 1 && RowTiles <= 4 && RowTiles <= Wc);
     static_assert(D / Wc == 32);
     static_assert(QKKs == Groups * GroupKc);
     static_assert(Bc <= kPagedKVPageSize && kPagedKVPageSize % Bc == 0);
 
-    __shared__ __align__(16) std::int8_t q_s[Br * D];
+    __shared__ __align__(16) std::int8_t q_s[2 * Br * D]; // the limbs hi, then lo
     extern __shared__ __align__(16) std::int8_t arena[];
     __shared__ __align__(16) __half p_s[Br * Bc];
     __shared__ float alpha_s[Br];
     std::int8_t* q_i8    = q_s;
     __nv_bfloat16* q_b16 = reinterpret_cast<__nv_bfloat16*>(q_i8);
-    // Stage one is free until the first tile is issued into it: it holds the append's H64
-    // exchange and the query scales during the prologue.
-    float* stage1_scratch = reinterpret_cast<float*>(arena + StageBytes);
-    float* q_scale_tmp    = stage1_scratch;
-    const auto stage_k    = [&](int s) { return arena + s * StageBytes; };
-    const auto stage_v    = [&](int s) { return arena + s * StageBytes + Bc * D; };
-    const auto stage_ks   = [&](int s) {
-        return reinterpret_cast<__half*>(arena + s * StageBytes + 2 * Bc * D);
-    };
-    const auto stage_vs = [&](int s) {
-        return reinterpret_cast<__half*>(arena + s * StageBytes + 2 * Bc * D) + Bc * Groups;
-    };
+    std::int8_t* const k_i8   = arena;
+    std::int8_t* const v_i8   = arena + Bc * D;
+    __half* const k_scale_s   = reinterpret_cast<__half*>(arena + 2 * Bc * D);
+    __half* const v_scale_s   = k_scale_s + Bc * Groups;
+    // V's buffer is free until the first tile's QK: it holds the append's H64 exchange and the query
+    // scales during the prologue.
+    static_assert(TokenTile * D * sizeof(float) <= Bc * D && RowCount * Groups * sizeof(float) <= Bc * D);
+    float* v_scratch   = reinterpret_cast<float*>(v_i8);
+    float* q_scale_tmp = v_scratch;
 
     static_assert(!ParallelQueries || !CacheInput::writes_cache);
     const int kv_head      = ParallelQueries ? blockIdx.x % Geometry::KVHeads : blockIdx.x;
@@ -146,22 +142,18 @@ __launch_bounds__(256, 2) __global__ void int8_kv_grouped_pipelined_kernel(
 
     // K keeps the staged kernel's swizzled B16-pair layout for QK; V uses the 16-byte chunk XOR
     // swizzle that ldmatrix.trans reads without bank conflicts.
-    auto issue_kv_tile = [&](int stage, int tile_k0) {
+    auto issue_tile = [&]<bool Keys>(int tile_k0) {
         const int physical_page = block_table[tile_k0 >> kPagedKVPageShift];
-        std::int8_t* k_i8       = stage_k(stage);
-        std::int8_t* v_i8       = stage_v(stage);
-        __half* k_scale_s       = stage_ks(stage);
-        __half* v_scale_s       = stage_vs(stage);
+        __half* scales          = Keys ? k_scale_s : v_scale_s;
+        const auto* cached      = Keys ? cache_k_scale : cache_v_scale;
         for (int key_l = tid; key_l < Bc; key_l += Threads) {
             const int key = tile_k0 + key_l;
             if (key >= split_start && key < load_end) {
                 const std::int64_t off = kv_cache_int8_quant_scale_index<Geometry>(
                     physical_page, kv_head, 0, key & kPagedKVPageMask);
-                infernix::ops::cp_async<8>(&k_scale_s[key_l * Groups], &cache_k_scale[off]);
-                infernix::ops::cp_async<8>(&v_scale_s[key_l * Groups], &cache_v_scale[off]);
+                infernix::ops::cp_async<8>(&scales[key_l * Groups], &cached[off]);
             } else {
-                store_vec(&k_scale_s[key_l * Groups], make_int2(0, 0));
-                store_vec(&v_scale_s[key_l * Groups], make_int2(0, 0));
+                store_vec(&scales[key_l * Groups], make_int2(0, 0));
             }
         }
 #pragma unroll 1
@@ -170,16 +162,13 @@ __launch_bounds__(256, 2) __global__ void int8_kv_grouped_pipelined_kernel(
             const int dc    = chunk - key_l * (D / 16);
             const int d     = dc * 16;
             const int key   = tile_k0 + key_l;
-            std::int8_t* k_dst = &k_i8[key_l * D + causal_swizzle(key_l, dc * 8) * 2];
-            std::int8_t* v_dst = &v_i8[key_l * D + ((dc ^ (key_l & 7)) << 4)];
+            std::int8_t* dst = Keys ? &k_i8[key_l * D + causal_swizzle(key_l, dc * 8) * 2] : &v_i8[key_l * D + ((dc ^ (key_l & 7)) << 4)];
             if (key >= split_start && key < load_end) {
                 const std::int64_t off = kv_cache_int8_quant_code_index<Geometry>(
                     physical_page, kv_head, d, key & kPagedKVPageMask);
-                infernix::ops::cp_async<16>(k_dst, &cache_k_i8[off]);
-                infernix::ops::cp_async<16>(v_dst, &cache_v_i8[off]);
+                infernix::ops::cp_async<16>(dst, Keys ? &cache_k_i8[off] : &cache_v_i8[off]);
             } else {
-                store_vec(k_dst, make_int4(0, 0, 0, 0));
-                store_vec(v_dst, make_int4(0, 0, 0, 0));
+                store_vec(dst, make_int4(0, 0, 0, 0));
             }
         }
         infernix::ops::cp_commit();
@@ -191,10 +180,10 @@ __launch_bounds__(256, 2) __global__ void int8_kv_grouped_pipelined_kernel(
     if constexpr (CacheInput::writes_cache) {
         owns_append = !(pos[valid_tokens - 1] < split_start || pos[0] >= split_end);
     }
-    if (!owns_append && key_blocks > 0) issue_kv_tile(0, first_tile);
+    if (!owns_append && key_blocks > 0) issue_tile.template operator()<true>(first_tile);
 
     if constexpr (CacheInput::writes_cache) {
-        float* k_h64_s = stage1_scratch;
+        float* k_h64_s = v_scratch;
         for (int pair = warp; pair < valid_tokens * Groups; pair += Wc) {
             const int token    = pair / Groups;
             const int grp      = pair - token * Groups;
@@ -265,9 +254,9 @@ __launch_bounds__(256, 2) __global__ void int8_kv_grouped_pipelined_kernel(
         }
         __syncthreads();
     }
-    if (owns_append && key_blocks > 0) issue_kv_tile(0, first_tile);
+    if (owns_append && key_blocks > 0) issue_tile.template operator()<true>(first_tile);
 
-    for (int i = tid; i < Br * D; i += Threads) { q_i8[i] = 0; }
+    for (int i = tid; i < 2 * Br * D; i += Threads) { q_i8[i] = 0; }
     for (int i = tid; i < RowCount * Groups; i += Threads) { q_scale_tmp[i] = 0.0f; }
     __syncthreads();
 
@@ -293,10 +282,13 @@ __launch_bounds__(256, 2) __global__ void int8_kv_grouped_pipelined_kernel(
             const float x1  = q_values[2 * grp + 1];
             float amax      = fmaxf(fabsf(x0), fabsf(x1));
             amax            = warp_max(amax, FullMask);
-            const float qs  = amax > 0.0f ? amax / 127.0f : 0.0f;
+            const float qs  = amax > 0.0f ? amax / kInt8QueryLimbLargest : 0.0f;
             const float inv = qs > 0.0f ? 1.0f / qs : 0.0f;
-            causal_store_query_code(q_i8, row, d0, kv_cache_int8_quant_code(x0, inv));
-            causal_store_query_code(q_i8, row, d1, kv_cache_int8_quant_code(x1, inv));
+            const Int8QueryLimbs a = int8_query_limbs(x0, inv), b = int8_query_limbs(x1, inv);
+            causal_store_query_code(q_i8, row, d0, a.hi);
+            causal_store_query_code(q_i8, row, d1, b.hi);
+            causal_store_query_code(q_i8 + Br * D, row, d0, a.lo);
+            causal_store_query_code(q_i8 + Br * D, row, d1, b.lo);
             if (lane == 0) { q_scale_tmp[row * Groups + grp] = qs; }
         }
     }
@@ -351,14 +343,12 @@ __launch_bounds__(256, 2) __global__ void int8_kv_grouped_pipelined_kernel(
 #pragma unroll 1
     for (int kb = 0; kb < key_blocks; ++kb) {
         const int k0    = first_tile + kb * Bc;
-        const int stage = kb & 1;
         infernix::ops::cp_wait<0>();
         __syncthreads();
-        if (kb + 1 < key_blocks) issue_kv_tile(stage ^ 1, k0 + Bc);
+        issue_tile.template operator()<false>(k0);
 
         if (warp < RowTiles) {
-            const __nv_bfloat16* k_b16 = reinterpret_cast<const __nv_bfloat16*>(stage_k(stage));
-            const __half* k_scale_s    = stage_ks(stage);
+            const __nv_bfloat16* k_b16 = reinterpret_cast<const __nv_bfloat16*>(k_i8);
             const int producer_row_base = warp * 16;
             __half* p_sw                = &p_s[producer_row_base * Bc];
             float score[QKNt][4];
@@ -372,30 +362,39 @@ __launch_bounds__(256, 2) __global__ void int8_kv_grouped_pipelined_kernel(
 
 #pragma unroll
             for (int g = 0; g < Groups; ++g) {
-                unsigned af[GroupKc][4];
+                unsigned af[2][GroupKc][4]; // the limbs hi and lo
 #pragma unroll
-                for (int kk = 0; kk < GroupKc; ++kk) {
-                    const int k    = g * GroupKc + kk;
-                    const int acol = k * 16 + a_coloff;
-                    ldmatrix_x4(
-                        af[kk][0], af[kk][1], af[kk][2], af[kk][3],
-                        smem_addr(&q_b16[(producer_row_base + a_rowoff) * DB16 +
-                                         causal_swizzle(producer_row_base + a_rowoff, acol)]));
+                for (int limb = 0; limb < 2; ++limb) {
+#pragma unroll
+                    for (int kk = 0; kk < GroupKc; ++kk) {
+                        const int acol    = (g * GroupKc + kk) * 16 + a_coloff;
+                        unsigned (&f)[4] = af[limb][kk];
+                        ldmatrix_x4(f[0], f[1], f[2], f[3],
+                                    smem_addr(&q_b16[(limb * Br + producer_row_base + a_rowoff) * DB16 +
+                                                     causal_swizzle(producer_row_base + a_rowoff, acol)]));
+                    }
                 }
 
 #pragma unroll
                 for (int nt = 0; nt < QKNt; ++nt) {
-                    int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                    unsigned bf[GroupKc][2];
 #pragma unroll
                     for (int kk = 0; kk < GroupKc; ++kk) {
-                        const int k    = g * GroupKc + kk;
                         const int brow = nt * 8 + b_rin;
-                        const int bcol = k * 16 + b_koff;
-                        unsigned bf[2];
-                        ldmatrix_x2(bf[0], bf[1],
+                        const int bcol = (g * GroupKc + kk) * 16 + b_koff;
+                        ldmatrix_x2(bf[kk][0], bf[kk][1],
                                     smem_addr(&k_b16[brow * DB16 + causal_swizzle(brow, bcol)]));
-                        mma_s8(c0, c1, c2, c3, af[kk][0], af[kk][1], af[kk][2], af[kk][3], bf[0],
-                               bf[1]);
+                    }
+                    // 256 (hi . k) + (lo . k), exact: |hi . k| < 2^20 and |lo . k| <= 2^20.
+                    int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+#pragma unroll
+                    for (int limb = 0; limb < 2; ++limb) {
+                        if (limb == 1) { c0 <<= 8, c1 <<= 8, c2 <<= 8, c3 <<= 8; }
+#pragma unroll
+                        for (int kk = 0; kk < GroupKc; ++kk) {
+                            const unsigned (&f)[4] = af[limb][kk];
+                            mma_s8(c0, c1, c2, c3, f[0], f[1], f[2], f[3], bf[kk][0], bf[kk][1]);
+                        }
                     }
                     const int keya = nt * 8 + 2 * lid;
                     const int keyb = keya + 1;
@@ -508,12 +507,12 @@ __launch_bounds__(256, 2) __global__ void int8_kv_grouped_pipelined_kernel(
                 alpha_s[row1] = alpha1;
             }
         }
+        infernix::ops::cp_wait<0>();
         __syncthreads();
+        if (kb + 1 < key_blocks) issue_tile.template operator()<true>(k0 + Bc);
 
         // PV: this warp's 32 dimensions for every row tile. Each lane decodes its own V codes;
         // the even/odd n8 tiles of a 16-dimension block hold dimensions 16b + 2n and 16b + 2n + 1.
-        const std::int8_t* v_i8 = stage_v(stage);
-        const __half* v_scale_s = stage_vs(stage);
 #pragma unroll
         for (int t = 0; t < RowTiles; ++t) {
             const float alpha0 = alpha_s[t * 16 + gid];

@@ -193,7 +193,7 @@ Meta's NVFP4 release runs the MLP, the largest matrices, on 4-bit activations. I
 | `--no-fast-path reply-mlp-a4-residual`: the release's | 4 bits | 4 bits | 8-bit class | 0.0306 | 94.5 % |
 | default | 4 bits | 8-bit class | 8-bit class | 0.0204 | 95.6 % |
 | `--a8-activations` | 8-bit class | 8-bit class | 8-bit class | 0.0192 | 95.7 % |
-| `--a16-activations` | 16-bit class | BF16 | 16-bit class, in replies 8-bit class | 0.0191 | 95.7 % |
+| `--a16-activations` | 16-bit class | BF16 | 16-bit class | 0.0191 | 95.7 % |
 | the same with `--no-fast-path reply-mlp-bf16` | 16-bit class | 16-bit class | 16-bit class | 0.0191 | 95.7 % |
 | `--fast-path reply-mlp-bf16` | 4 bits | BF16 | 8-bit class | 0.0204 | 95.5 % |
 

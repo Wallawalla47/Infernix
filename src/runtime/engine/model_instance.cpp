@@ -232,6 +232,9 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
         throw std::invalid_argument(
             "the original INT8 prefill kernel requires the INT8 KV cache (--kv-dtype int8)");
     }
+    if (options.original_int8_prefill_kernel && options.expert_a16_activations) {
+        throw std::invalid_argument("--use-original-int8-prefill-kernel rounds the query to 8 bits, and --a16-activations runs 16-bit class arithmetic alone: give one of the two");
+    }
     if (options.prefill_split_workspace_mib > kMaximumPrefillSplitWorkspaceMiB) {
         throw std::invalid_argument("Engine prefill_split_workspace_mib must be in [0,16384]");
     }
@@ -2027,8 +2030,8 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
             append_draft_signature(cache_signature, instance->model->info().draft_artifact_id);
             // The dense projections' prompt arithmetic (q8-dual-int8, q8-dual-int8-input on the Qwen3.6-35B-A3B): prompt-computed
             // KV and state differ between the routes, so a saved state restores under its own only.
-            cache_signature += models::qwen3_5::prompt_dense_signature(
-                models::qwen3_5::select_fast_paths(*instance->model, options));
+            const models::qwen3_5::FastPathSelection prompt_paths = models::qwen3_5::select_fast_paths(*instance->model, options);
+            cache_signature += models::qwen3_5::prompt_dense_signature(prompt_paths) + models::qwen3_5::prompt_attention_signature(prompt_paths);
             const runtime::prefix_cache::PersistResult loaded =
                 instance->program->attach_hybrid_cache_file(
                     file, hybrid_cache_fingerprint(options, cache_signature, device.props),

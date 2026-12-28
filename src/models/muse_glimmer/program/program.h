@@ -65,7 +65,7 @@ struct ProgramSpec {
     WeightPrecision weights  = WeightPrecision::Nvfp4ModelOpt; // the trunk's matrices
     bool a8                  = false; // --a8-activations: TrunkCall::a8 of the prompt calls, with 8-bit weights
     std::uint32_t mlp_terms  = 0;     // TrunkCall::mlp_terms of the prompt calls, with NVFP4 ones: 2 under --a8-activations, 3 under --a16-activations
-    std::uint32_t reply_terms = 0;    // of decoding, verification and recomputed replies: 2 with reply-mlp-a4-residual or bf16_replies, else mlp_terms
+    std::uint32_t reply_terms = 0;    // of decoding, verification and recomputed replies: 2 with reply-mlp-a4-residual, 2 or 3 with bf16_replies, else mlp_terms
     bool bf16_replies        = false; // reply-mlp-bf16: ReplyTiles::Bf16 of the same calls; reply_terms are the attention projections' then
     [[nodiscard]] ReplyTiles reply_tiles() const noexcept { return bf16_replies ? ReplyTiles::Bf16 : reply_terms == 2 ? ReplyTiles::Terms : ReplyTiles::None; }
     [[nodiscard]] std::uint32_t most_terms() const noexcept { return mlp_terms > reply_terms ? mlp_terms : reply_terms; }

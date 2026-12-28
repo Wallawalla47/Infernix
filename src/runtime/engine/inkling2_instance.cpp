@@ -8,6 +8,7 @@
 #include "models/inkling2/config.h"
 #include "models/inkling2/execution/forward.h"
 #include "models/inkling2/load.h"
+#include "models/precision_class.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/engine_plan.h"
 #include "runtime/engine/expert_memory.h"
@@ -271,6 +272,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     // as the option table states them (infernix/option_table.h; the rest below, in this family's words).
     // Options that take a default are refused when they differ from it: a default given explicitly asks for nothing.
     refuse_inapplicable_options(options, option_models(OptionModel::Inkling2), model_kind(OptionModel::Inkling2).refusal_prefix);
+    models::refuse_below_asked_precision(options);
     for (const FastPath path : options.fast_path_candidates) {
         refuse_option(path != FastPath::PromptPv16 && path != FastPath::PromptInt8Scores && path != FastPath::ExpertA4Residual3 &&
                           path != FastPath::FreeCacheResume,

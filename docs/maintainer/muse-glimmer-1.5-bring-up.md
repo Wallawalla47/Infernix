@@ -94,8 +94,8 @@ same bits in decoding, a draft round and a recomputed reply, but other ones in a
 
 **In replies `--a16-activations` gives the MLP its inputs' BF16 values** (fast path `reply-mlp-bf16`, 26 and 27 December; `ops::detail::rounded_mlp_nvfp4_f16`, `ReplyTiles::Bf16`):
 closer to the exact products than three terms, and faster at the widths of nearly all rounds. The header `nvfp4_f16.h` has the arithmetic, `nvfp4_f16_tile.cuh` the tile. Prompts keep three
-terms, which are faster above 64 columns. The replies' attention projections take two, as by default: BF16 values are slower there at every width, and a third term costs 2 to 10 µs a
-layer and gains nothing that shows. The residual step writes the values as the tile's columns (`NextPlanes::Form::F16`). Beside other prompts the path is a choice
+terms, which are faster above 64 columns. The replies' attention projections take three as well since 27 December (the option is 16-bit class arithmetic everywhere), two before and by
+default: BF16 values are slower there at every width, and the third term costs 2 to 10 µs a layer. The residual step writes the values as the tile's columns (`NextPlanes::Form::F16`). Beside other prompts the path is a choice
 (`--fast-path reply-mlp-bf16`).
 
 **By default** (fast path `reply-mlp-a4-residual`, 26 December, the owner's choice for quality) decoding, verification and recomputed replies take two
@@ -588,7 +588,7 @@ code and reasoning; mean KL from the BF16 release's weights in FP32, the mean of
 | the release's 4 bits: one term in the MLP, two in the attention projections (the default until 26 December) | 0.0302 | 0.0306 | 94.5 % |
 | `--a8-activations`: two and two | 0.0192 | 0.0192 | 95.7 % |
 | `--a16-activations`, until 26 December in replies as well: three and three | 0.0191 | 0.0191 | 95.7 % |
-| `--a16-activations` since: BF16 values in the replies' MLP, two terms in their attention projections | 0.0191 | 0.0191 | 95.7 % |
+| `--a16-activations`, 26 and 27 December: BF16 values in the replies' MLP, two terms in their attention projections (three since) | 0.0191 | 0.0191 | 95.7 % |
 
 Against the release's 4 bits the options gain 0.011 (95 % intervals 0.0102 to 0.0122, passages resampled); between them the difference is 0.0001 (−0.0001 to
 0.0002). By kind, prompts, default and `--a8-activations`: encyclopedia 0.0545 and 0.0352, chat 0.0391 and 0.0245, code 0.0119 and 0.0078, reasoning

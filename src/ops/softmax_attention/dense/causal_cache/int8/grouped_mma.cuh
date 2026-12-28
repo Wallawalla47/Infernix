@@ -10,7 +10,7 @@
 
 namespace infernix::ops::detail {
 
-// Native INT8 QK accumulates each G64 group in INT32, then applies Q/K scales in FP32.
+// Q is quantized to 16-bit integers per G64 group, in two INT8 limbs (int8_query_limbs); INT8 QK accumulates each group in INT32, then applies Q/K scales in FP32.
 // PV dequantizes represented V to FP16 and accumulates in FP32. Tree instances also apply the
 // per-column ancestor masks of a verification tree; chain instances carry no mask arithmetic.
 template <class Geometry, class Schedule, bool MultiBatch, bool Masked, class CacheInput,
@@ -64,7 +64,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     // 64-dimension group at a time instead of carrying all eight fragments in
     // registers across the whole kernel. The main arena holds K i8, V i8, and
     // V FP16 during the key loop.
-    __shared__ __align__(16) std::int8_t q_s[Br * D];
+    __shared__ __align__(16) std::int8_t q_s[2 * Br * D]; // the limbs hi, then lo
     __shared__ __align__(16) std::int8_t static_r_s[DynamicArena ? 16 : 4 * Bc * D];
     extern __shared__ __align__(16) std::int8_t dynamic_r_s[];
     std::int8_t* r_s     = DynamicArena ? dynamic_r_s : static_r_s;
@@ -218,7 +218,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         __syncthreads();
     }
 
-    for (int i = tid; i < Br * D; i += Threads) { q_i8[i] = 0; }
+    for (int i = tid; i < 2 * Br * D; i += Threads) { q_i8[i] = 0; }
     for (int i = tid; i < RowCount * Groups; i += Threads) { q_scale_tmp[i] = 0.0f; }
     __syncthreads();
 
@@ -244,10 +244,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
             const float x1  = q_values[2 * grp + 1];
             float amax      = fmaxf(fabsf(x0), fabsf(x1));
             amax            = warp_max(amax, FullMask);
-            const float qs  = amax > 0.0f ? amax / 127.0f : 0.0f;
+            const float qs  = amax > 0.0f ? amax / kInt8QueryLimbLargest : 0.0f;
             const float inv = qs > 0.0f ? 1.0f / qs : 0.0f;
-            causal_store_query_code(q_i8, row, d0, kv_cache_int8_quant_code(x0, inv));
-            causal_store_query_code(q_i8, row, d1, kv_cache_int8_quant_code(x1, inv));
+            const Int8QueryLimbs a = int8_query_limbs(x0, inv), b = int8_query_limbs(x1, inv);
+            causal_store_query_code(q_i8, row, d0, a.hi);
+            causal_store_query_code(q_i8, row, d1, b.hi);
+            causal_store_query_code(q_i8 + Br * D, row, d0, a.lo);
+            causal_store_query_code(q_i8 + Br * D, row, d1, b.lo);
             if (lane == 0) { q_scale_tmp[row * Groups + grp] = qs; }
         }
     }
@@ -349,30 +352,39 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
 
 #pragma unroll
             for (int g = 0; g < Groups; ++g) {
-                unsigned af[GroupKc][4];
+                unsigned af[2][GroupKc][4]; // the limbs hi and lo
 #pragma unroll
-                for (int kk = 0; kk < GroupKc; ++kk) {
-                    const int k    = g * GroupKc + kk;
-                    const int acol = k * 16 + a_coloff;
-                    ldmatrix_x4(
-                        af[kk][0], af[kk][1], af[kk][2], af[kk][3],
-                        smem_addr(&q_b16[(producer_row_base + a_rowoff) * DB16 +
-                                         causal_swizzle(producer_row_base + a_rowoff, acol)]));
+                for (int limb = 0; limb < 2; ++limb) {
+#pragma unroll
+                    for (int kk = 0; kk < GroupKc; ++kk) {
+                        const int acol    = (g * GroupKc + kk) * 16 + a_coloff;
+                        unsigned (&f)[4] = af[limb][kk];
+                        ldmatrix_x4(f[0], f[1], f[2], f[3],
+                                    smem_addr(&q_b16[(limb * Br + producer_row_base + a_rowoff) * DB16 +
+                                                     causal_swizzle(producer_row_base + a_rowoff, acol)]));
+                    }
                 }
 
 #pragma unroll
                 for (int nt = 0; nt < QKNt; ++nt) {
-                    int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                    unsigned bf[GroupKc][2];
 #pragma unroll
                     for (int kk = 0; kk < GroupKc; ++kk) {
-                        const int k    = g * GroupKc + kk;
                         const int brow = nt * 8 + b_rin;
-                        const int bcol = k * 16 + b_koff;
-                        unsigned bf[2];
-                        ldmatrix_x2(bf[0], bf[1],
+                        const int bcol = (g * GroupKc + kk) * 16 + b_koff;
+                        ldmatrix_x2(bf[kk][0], bf[kk][1],
                                     smem_addr(&k_b16[brow * DB16 + causal_swizzle(brow, bcol)]));
-                        mma_s8(c0, c1, c2, c3, af[kk][0], af[kk][1], af[kk][2], af[kk][3], bf[0],
-                               bf[1]);
+                    }
+                    // 256 (hi . k) + (lo . k), exact: |hi . k| < 2^20 and |lo . k| <= 2^20.
+                    int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+#pragma unroll
+                    for (int limb = 0; limb < 2; ++limb) {
+                        if (limb == 1) { c0 <<= 8, c1 <<= 8, c2 <<= 8, c3 <<= 8; }
+#pragma unroll
+                        for (int kk = 0; kk < GroupKc; ++kk) {
+                            const unsigned (&f)[4] = af[limb][kk];
+                            mma_s8(c0, c1, c2, c3, f[0], f[1], f[2], f[3], bf[kk][0], bf[kk][1]);
+                        }
                     }
                     const int keya = nt * 8 + 2 * lid;
                     const int keyb = keya + 1;

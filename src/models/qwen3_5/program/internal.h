@@ -31,6 +31,7 @@ inline constexpr std::int64_t kA8SubsetMinColumns = 65;
 // Execution settings of a Program that select among equivalent arithmetic. Causal attention
 // (CausalAttentionExecutionEnvelope), for prefill chunks: fast selects the storage's fast prompt
 // kernel (INT8 or NVFP4 KV); pv8 runs the prompt kernel's PV in 8 bits (the prompt-pv8 fast path);
+// query16 gives the fast INT8 kernel the query in 16 bits (without the prompt-int8-scores fast path);
 // and split_workspace_bytes bounds the FP32 partials of a launch's key splits. For every launch
 // (prefill, decode, verification, MTP): decode_split64 is the decode-split64 fast path.
 //
@@ -55,6 +56,7 @@ inline constexpr std::int64_t kA8SubsetMinColumns = 65;
 struct ExecutionSchedule {
     bool fast                         = false;
     bool pv8                          = false;
+    bool query16                      = false;
     bool bf16_prompt_split            = false;
     std::size_t split_workspace_bytes = ops::kCausalPromptSplitWorkspaceDefaultBytes;
     bool decode_split64               = false;
@@ -192,6 +194,7 @@ struct ExecutionSchedule {
                 .max_visible_keys             = max_visible_keys,
                 .fast_prompt_kernel           = fast,
                 .fast_prompt_pv8              = pv8,
+                .query16                      = query16,
                 .bf16_prompt_split            = bf16_prompt_split,
                 .prompt_split_workspace_bytes = split_workspace_bytes,
                 .decode_split64               = decode_split64,

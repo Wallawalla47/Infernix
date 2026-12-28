@@ -239,6 +239,10 @@ std::string outcome(const Kind& kind, std::vector<std::string> arguments) {
             four_bit("--fast-path reply-mlp-bf16", {.fast_path_candidates = {FastPath::ReplyMlpBf16}}, "");
             four_bit("--a8-activations --fast-path reply-mlp-bf16", {.a8_activations = true, .fast_path_candidates = {FastPath::ReplyMlpBf16}}, "");
             four_bit("--a16-activations --no-fast-path reply-mlp-bf16", {.expert_a16_activations = true, .fast_path_exclusions = {FastPath::ReplyMlpBf16}}, "");
+            for (const FastPath path : {FastPath::PromptPv8, FastPath::PromptInt8Scores, FastPath::ReplyMlpA4Residual}) { // 16-bit class arithmetic alone
+                four_bit("--a16-activations and a path of the 8-bit class", {.expert_a16_activations = true, .fast_path_candidates = {path}}, "8-bit class, and --a16-activations");
+            }
+            four_bit("--a16-activations --no-fast-path prompt-pv8", {.expert_a16_activations = true, .fast_path_exclusions = {FastPath::PromptPv8}}, "where they run");
             four_bit("--a16-activations --reproducible --fast-path reply-mlp-bf16",
                      {.expert_a16_activations = true, .fast_paths = false, .fast_path_candidates = {FastPath::ReplyMlpBf16}}, "");
             // Beside BF16 keys and values a cached reply differs from a prompt that repeats it where replies have more bits.
