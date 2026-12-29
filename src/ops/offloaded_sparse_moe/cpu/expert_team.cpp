@@ -52,7 +52,11 @@ void pin_current_thread(std::uint64_t cpus) {
 inline void fetch_ahead(const std::uint8_t* record) {
 #if defined(__x86_64__) || defined(_M_X64)
     const char* p = reinterpret_cast<const char*>(record);
-    for (int line = 0; line < 4; ++line) { _mm_prefetch(p + 64 * line, _MM_HINT_T1); }
+    // Written out: of a loop over the four, MSVC keeps the first alone.
+    _mm_prefetch(p, _MM_HINT_T1);
+    _mm_prefetch(p + 64, _MM_HINT_T1);
+    _mm_prefetch(p + 128, _MM_HINT_T1);
+    _mm_prefetch(p + 192, _MM_HINT_T1);
 #else
     (void)record;
 #endif
