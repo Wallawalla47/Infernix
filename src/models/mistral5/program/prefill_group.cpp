@@ -17,7 +17,7 @@ int Program::group_unit(SequenceHandle s) const noexcept {
     if (!valid(s)) { return 0; }
     const auto& l = lanes_[s.lane];
     // A pending tap, an image or a gate probe ends a call of its own.
-    if (l.replay_end || l.processed >= l.prompt || !l.prefix.taps.empty() || l.media || l.gate.limit() ||
+    if (l.replay_end || l.restart || l.processed >= l.prompt || !l.prefix.taps.empty() || l.media || l.gate.limit() ||
         !l.options.requested_output_tokens || !l.options.readout_tokens.empty()) {
         return 0;
     }

@@ -86,24 +86,24 @@ void Program::start_prefix_pressure(const EngineOptions& o, bool automatic) {
 bool Program::hybrid_poll_storage() { return prefix_ && paged::poll_storage(*prefix_); }
 
 pc::MatchResult Program::usable_prefixes(const RequestBasePlan& base, const ResumeState* resume) {
-    const auto& prompt = *base.prompt;
-    // Until the gate decides, keep the allocation private. A cut rewinds
-    // the request in place. Its resume would need the cut's own keys.
-    if (base.gate.undecided() || !prompt.reusable || !base.options.allow_prefix_reuse ||
-        (resume && (resume->saved.gate.undecided() || resume->saved.gate.cut() != base.gate.cut()))) {
-        return {};
-    }
+    // A paused request the gate cut has the cut's keys. Before the gate
+    // has read a user message, a source past it would skip its column.
+    const auto& prompt = resume ? *resume->saved.source : *base.prompt;
+    const auto& gate   = resume ? resume->saved.gate : base.gate;
+    const auto unread  = gate.limit();
+    if (!prompt.reusable || !base.options.allow_prefix_reuse) { return {}; }
     auto& index = prefix_->index();
     const auto usable = [&](pc::MatchResult&& match) {
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
             // Generated tokens were computed on another route than a prompt's.
             return (!plan_.free_resume && index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint) ||
-                   !prompt.can_restore(c.frontier) || (base.gate.cut() && c.frontier < pc::kBlockTokens) ||
+                   !prompt.can_restore(c.frontier) || (unread && c.frontier > *unread) ||
+                   (gate.cut() && c.frontier < pc::kBlockTokens) || // no block key tells it from a stock request's
                    (resume && c.frontier > resume->frontier());
         });
         return std::move(match);
     };
-    if (plan_.free_resume && resume && !base.gate.cut() && resume->frontier() >= base.limits.prompt_tokens) {
+    if (plan_.free_resume && resume && !gate.cut() && resume->frontier() >= base.limits.prompt_tokens) {
         const std::span<const TokenId> ledger(resume->saved.tokens);
         const auto extras = prompt.ledger_extras(ledger, plan_.mtp);
         return usable(index.match(ledger, pc::block_lookup_hashes(ledger, extras), extras, source_limit(base, resume)));
@@ -158,7 +158,7 @@ bool Program::await_sibling(const RequestBasePlan& base, std::uint32_t reuse) {
     std::size_t count = 0;
     for (std::uint32_t i = 0; i < lanes_.size(); ++i) {
         const auto& l = lanes_[i];
-        // A replay plans no snapshot of its prompt, and a gate may still rewind one.
+        // A replay plans no snapshot of its prompt, and a gate may still restart one.
         if (!l.active || l.replay_end || l.processed >= l.prompt || !l.prefix.identity || l.gate.undecided() || l.gate.cut()) { continue; }
         const auto& own   = *l.prefix.identity;
         siblings[count++] = {.keys = {std::span<const TokenId>(l.tokens).first(l.prompt), own.block_hashes, own.block_extras},
@@ -254,16 +254,16 @@ void Program::capture_generated(Lane& l, std::uint32_t slot, std::uint32_t gain,
     if (!captures_generated(l, gain)) { return; }
     auto& p = l.prefix;
     const std::span<const TokenId> ledger(l.tokens);
-    p.cut_extras = p.identity->ledger_extras(ledger, plan_.mtp);
-    p.cut_hashes = pc::block_lookup_hashes(ledger, p.cut_extras);
+    p.reply_extras = p.identity->ledger_extras(ledger, plan_.mtp);
+    p.reply_hashes = pc::block_lookup_hashes(ledger, p.reply_extras);
     (void)capture_state(l, slot, pc::SnapshotKind::Endpoint, pausing);
 }
 
 bool Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind, bool pausing) {
     auto& p = l.prefix;
     if (!ledger_.usable() || (flags_ && static_cast<int*>(flags_->data())[slot])) { return false; }
-    const pc::PromptKeys keys{l.tokens, p.cut_hashes.empty() ? p.identity->block_hashes : p.cut_hashes,
-                              p.cut_extras.empty() ? p.identity->block_extras : p.cut_extras};
+    const pc::PromptKeys keys{l.tokens, p.reply_hashes.empty() ? p.identity->block_hashes : p.reply_hashes,
+                              p.reply_extras.empty() ? p.identity->block_extras : p.reply_extras};
     return paged::capture_ledger(*prefix_, p, keys, l.pages,
                                  {.id = ++next_capture_, .lane = slot, .frontier = l.processed, .kind = kind, .ends = kind == pc::SnapshotKind::Endpoint,
                                   .prompt = l.prompt, .background = l.options.background, .resume_point = pausing},

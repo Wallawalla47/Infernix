@@ -222,6 +222,11 @@ restart through the prefix cache file.
 its `mtp` and `dflash2` entries) checks the same contract there: a cut ends the probing pass, pauses the lane without a
 preemption and resumes it by the cut's keys (from the root for a prompt cut in its first pass, from another request's
 cut snapshot over a shared system prefix), and the request keeps the always-on sidecar's bits.
+`infernix_mistral5_ablate_turns_real_test` (Mistral 5 Nano, the reproducible route) checks that a new user message
+reuses the conversation's cached state before the gate has read it, that a prompt dropped on the way is resumed from
+the snapshot it left, that a gate firing over cached state leaves that state to others, and that the next turn of a gated
+conversation reuses the state its adapter pass left, each reply but the last with an uncached run's
+bits; `INFERNIX_TEST_MISTRAL5_FAST=1` runs the same requests on the default route without comparing bits.
 `infernix_qwen4_ablate_real_test` (Flash-Next, the reproducible route) checks that a negligible cut keeps the
 plain run's bits on every cut path, that cuts of the last layer's lanes and of layer 0's move the first-token
 readouts, that a strong cut's decode agrees with its own prefill, and that a cut prompt reads the same bits at two

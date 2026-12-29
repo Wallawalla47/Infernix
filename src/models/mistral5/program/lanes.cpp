@@ -42,6 +42,12 @@ runtime::ExecutionTiming elapsed(Clock::time_point begin, std::uint64_t wait = 0
     time.submit_host_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count() - wait;
     return time;
 }
+
+// Keys a prompt by the cut: its state is never a stock request's.
+void key_by_cut(PreparedPromptData& prompt) {
+    prompt.block_extras = ablate::cut_extras(std::move(prompt.block_extras), prompt.token_ids.size());
+    prompt.block_hashes = pc::block_lookup_hashes(prompt.token_ids, prompt.block_extras);
+}
 } // namespace
 
 void testing::set_long_copies(bool always) { long_copies = always; }
@@ -72,10 +78,7 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
     ablate::RequestGate gate;
     if (plan_.dynamic_ablation && data->gateable) {
         gate = ablate::plan_request_gate(user_turns(*data), data->gate_thinking, *model_.gate, gate_table_);
-        if (gate.cut() && prefix_ && data->reusable && options.allow_prefix_reuse) {
-            data->block_extras = ablate::cut_extras(std::move(data->block_extras), n);
-            data->block_hashes = pc::block_lookup_hashes(data->token_ids, data->block_extras);
-        }
+        if (gate.cut() && prefix_ && data->reusable && options.allow_prefix_reuse) { key_by_cut(*data); }
     }
     return {std::move(data), options, {n, options.requested_output_tokens, budget, reason, false, false},
             std::move(gate)};
@@ -120,6 +123,8 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     std::uint32_t end = std::min(base.limits.prompt_tokens,
                                  source.reused_tokens + static_cast<std::uint32_t>(plan_.prompt_step()));
     const auto target = resume ? resume->frontier() : 0;
+    // The prompt up to here has had its snapshots. A cut's own pass begins at the restart, below what the stock pass computed.
+    const auto computed = !resume ? 0 : resume->saved.restart ? 0 : resume->saved.gate.cut() ? resume->saved.processed : target;
     if (resume) {
         end = std::max(end, target);
         if (target >= base.limits.prompt_tokens) {
@@ -157,7 +162,9 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         next.images = {}; // its cell store is this lane's now
         next.replay_end = target;
         next.processed = 0;
+        next.restart = false;
     } else {
+        next.source = base.prompt;
         copy_pressure_.start_request();
         next.prompt = base.limits.prompt_tokens;
         next.reused = source.reused_tokens;
@@ -179,24 +186,21 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         }
     }
     next.indexed = 0;
-    next.source = base.prompt;
     next.pages.reserve(pages_through(extent));
     next.permit = std::move(*permit);
     if (prefix_) { prefix_->order_lane_reuse(id.value); } // the last request's end may still be copied out of the lane
     reset_lane(id.value);
     switch_cut(id.value, next.gate.cut());
-    // A resume captures what its prompt still has to compute, under the
-    // keys of its first binding. A cut the gate chose later has others.
-    if (prefix_ && ledger_.usable() && base.prompt->reusable && base.options.allow_prefix_reuse &&
-        (target < next.prompt || plan_.free_resume) &&
-        (!resume || (!next.gate.undecided() && next.gate.cut() == base.gate.cut()))) {
+    // A resume captures what its prompt still has to compute, a cut's also what it computes again (advance_replay).
+    if (prefix_ && ledger_.usable() && next.source->reusable && base.options.allow_prefix_reuse &&
+        (target < next.prompt || plan_.free_resume)) {
         auto& p = next.prefix;
-        p.identity = base.prompt;
+        p.identity = next.source;
         p.path.reserve(next.prompt / pc::kBlockTokens);
         if (target < next.prompt) {
             p.taps = plan_prompt_taps(
-                {.tokens = next.prompt, .base = source.reused_tokens, .computed = target, .cached = source.branch_tokens},
-                base.prompt->tap_hints, base.prompt->media_exclusions, prefix_->taps(), prefix_->index().config().cost,
+                {.tokens = next.prompt, .base = source.reused_tokens, .computed = computed, .cached = source.branch_tokens},
+                next.source->tap_hints, next.source->media_exclusions, prefix_->taps(), prefix_->index().config().cost,
                 static_cast<std::uint32_t>(plan_.prompt_step(next.media != nullptr)), plan_.mtp, [&](std::uint32_t at) {
                     return p.identity->can_restore(at) && !(next.gate.cut() && at < pc::kBlockTokens);
                 });
@@ -293,7 +297,9 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
         n = l.processed < l.prompt ? std::min<std::uint32_t>(n, l.prompt - l.processed)
                                    : std::min<std::uint32_t>(n, static_cast<std::uint32_t>(generated_limit()));
     }
+    if (!l.prefix.taps.empty()) { n = std::min(n, l.prefix.taps.front().position - l.processed); } // below replay_end: a cut's
     run({&s, 1}, n, false, false);
+    if (l.gate.cut() && l.processed < l.prompt) { l.gate.cut_tokens += std::min(n, l.prompt - l.processed); }
     l.processed += n;
     const bool complete = l.processed == l.replay_end;
     if (complete) {
@@ -302,6 +308,7 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
     }
     sync();
     if (route_columns_) { settle_experts({}, !complete); }
+    if (l.processed < l.prompt) { capture_prefix(l, s.lane); }
     return {n, complete, elapsed(start, wait_ns_)};
 }
 
@@ -360,31 +367,22 @@ bool Program::probe_gate(SequenceHandle s) {
     if (!ablate::record_gate_score(l.gate, score, gate, gate_table_)) {
         expert_diagnostic(DiagnosticLevel::Warning, "Mistral 5 ablation gate ignored nonfinite features");
     }
-    auto& p = l.prefix;
-    if (!l.gate.cut()) {
-        if (!l.gate.undecided()) {
-            std::erase_if(p.taps, [&](const auto& tap) { return tap.position < l.processed; });
-        }
-        return false;
-    }
+    if (!l.gate.cut()) { return false; }
     if (route_columns_) { settle_experts(); }
-    // The undecided pass used private pages and published no
-    // snapshots. Reuse those allocations, overwriting every valid
-    // position. The first successor also replaces the draft carry.
-    reset_lane(s.lane);
-    switch_cut(s.lane, true);
-    if (p.identity) {
-        p.cut_extras = ablate::cut_extras(p.identity->block_extras, l.prompt);
-        p.cut_hashes = pc::block_lookup_hashes(std::span<const TokenId>(l.tokens).first(l.prompt), p.cut_extras);
-        std::erase_if(p.taps, [](const auto& tap) { return tap.position < pc::kBlockTokens; });
+    // The lane may share its pages with the cache. Its resume takes others,
+    // and the deepest of the cut's own state that the cache holds.
+    if (prefix_ && l.source->reusable && l.options.allow_prefix_reuse) {
+        auto cut = std::make_shared<PreparedPromptData>(*l.source);
+        key_by_cut(*cut);
+        l.source = std::move(cut);
     }
-    l.processed = 0;
+    l.restart = true;
     return true;
 }
 
 std::uint32_t Program::next_prompt_call(const Lane& l) const noexcept {
-    const auto n = std::min<std::uint32_t>(std::max(prompt_limit(), pair_limit(l)), l.prompt - l.processed);
-    if (const auto probe = l.gate.limit()) { return std::min(n, *probe + 1 - l.processed); }
+    auto n = std::min<std::uint32_t>(std::max(prompt_limit(), pair_limit(l)), l.prompt - l.processed);
+    if (const auto probe = l.gate.limit()) { n = std::min(n, *probe + 1 - l.processed); }
     return l.prefix.taps.empty() ? n : std::min(n, l.prefix.taps.front().position - l.processed);
 }
 
@@ -425,15 +423,19 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     if (l.gate.cut()) { l.gate.cut_tokens += n; }
     const auto advanced = l.processed;
     if (probe && *probe + 1 == advanced && probe_gate(s)) {
+        // The stock call is dropped: the resumed lane computes the prompt with the cut up to where it began, and goes on.
+        l.processed -= n;
+        result.processed_prompt_tokens = 0;
+        result.recut_prompt_tokens = n;
         result.complete = false;
-        result.rewound_prompt_tokens = advanced;
+        result.ablation_restart = true;
     } else if (sample) {
         if (!l.options.readout_tokens.empty()) { result.readout.emplace(); }
         result.pending.emplace(draw({&s, 1}, false, masks, result.readout ? &*result.readout : nullptr));
     } else {
         sync();
         if (route_columns_) { settle_experts({}, !result.complete); }
-        if (!result.complete && !l.gate.undecided()) { capture_prefix(l, s.lane); }
+        if (!result.complete) { capture_prefix(l, s.lane); }
     }
     time();
     return result;

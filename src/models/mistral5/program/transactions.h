@@ -79,9 +79,8 @@ using SourceCandidate = runtime::paged_prefix::SourceCandidate;
 
 struct LanePrefix : runtime::paged_prefix::LaneUse {
     std::shared_ptr<const PreparedPromptData> identity;
-    // A previously unknown gate can choose the cut after starting
-    // stock. Preserve the original shared prompt for queued Replay.
-    std::vector<std::uint64_t> cut_hashes, cut_extras;
+    // The keys of the prompt and the reply behind it, for a snapshot that ends in the reply (capture_generated).
+    std::vector<std::uint64_t> reply_hashes, reply_extras;
 };
 
 // What a lane's cell store (ProgramLayout::image_cells) holds: the image encoded last, and one in steps.
@@ -95,7 +94,8 @@ struct Lane {
     LanePrefix prefix;
     ablate::RequestGate gate;
     std::shared_ptr<const PreparedPromptData> media;
-    std::shared_ptr<const PreparedPromptData> source; // the request's prompt: its listings
+    // The request's prompt: its listings and cache keys, the cut's once its gate has chosen the cut.
+    std::shared_ptr<const PreparedPromptData> source;
     LaneImages images; // of this lane's current binding
     DeviceKVPageReservation permit;
     std::vector<DeviceKVPageLease> pages;
@@ -118,6 +118,7 @@ struct Lane {
     ExpertCacheStats cache_at_admission;
     GenerationTimings timings;
     bool active = false;
+    bool restart = false; // the gate cut the prompt: the Engine pauses the lane, and its resume computes the prompt again
 };
 
 struct ResumeState {
@@ -184,7 +185,7 @@ private:
 struct PrefillProgress {
     runtime::BeginSummary summary;
     std::uint32_t rewound_prompt_tokens = 0, processed_prompt_tokens = 0, recut_prompt_tokens = 0;
-    bool complete = false, capacity_released = false, snapshot_published = false;
+    bool complete = false, capacity_released = false, snapshot_published = false, ablation_restart = false;
     runtime::ExecutionTiming timing;
     std::optional<PendingBatch> pending;
     std::optional<PromptReadout> readout;
@@ -261,7 +262,7 @@ struct RuntimeTypes {
         .round_groups         = runtime::absent("every lane runs the model's own passes"),
         .held_finish          = runtime::absent("a context transaction ends at its first poll"),
         .binding_cancellation = runtime::absent("not built: a cancelled request is released at the binding's poll"),
-        .ablation_rebind      = runtime::absent("a cut rewinds the prompt in place"),
+        .ablation_rebind      = runtime::kBuilt,
         .score_lookahead      = runtime::kBuilt,
         .tap_retries          = runtime::kBuilt,
         .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),

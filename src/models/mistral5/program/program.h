@@ -249,7 +249,9 @@ public:
                                                   ResumeState*, ExecutionUnitKind, std::uint32_t);
     [[nodiscard]] ContextProgress poll_context(runtime::CancellationFlagView);
     bool has_context_transaction() const noexcept { return binding_.has_value() || pause_.has_value(); }
-    bool context_blocks(SequenceHandle s) const noexcept { return pause_ && *pause_ == s; }
+    bool context_blocks(SequenceHandle s) const noexcept {
+        return (pause_ && *pause_ == s) || (valid(s) && lanes_[s.lane].restart);
+    }
     [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit>,
                                                             runtime::ReserveMode = runtime::ReserveMode::Reclaim);
     void release_units(std::span<const SequenceHandle>) noexcept {}

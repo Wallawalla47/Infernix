@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -361,15 +363,164 @@ void run(const char* path, bool full, bool kinds = false) {
     throw std::runtime_error("accepted a continuation's user boundary");
 }
 
+// A conversation of user messages, each answered but the last.
+PromptInput conversation(const std::vector<std::string>& messages) {
+    PromptInput input;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        for (const bool reply : {false, true}) {
+            if (reply && i + 1 == messages.size()) { break; }
+            ChatMessage turn;
+            turn.role = reply ? ChatRole::Assistant : ChatRole::User;
+            turn.parts.push_back({.kind = MessagePartKind::Text, .text = reply ? "Noted." : messages[i]});
+            input.messages.push_back(std::move(turn));
+        }
+    }
+    input.options.reasoning_effort = ReasoningEffort::High;
+    return input;
+}
+
+std::string notes(const std::string& topic, int count) {
+    std::string out;
+    for (int i = 0; i < count; ++i) { out += "Note " + std::to_string(i) + " on " + topic + ": item " + std::to_string(i * 37 % 101) + ". "; }
+    return out;
+}
+
+// A user message the gate has not read costs its own tokens, not the conversation's cached state (`--turns`): the stock pass
+// resumes below it, a gate that fires there restarts the prompt without touching what others share, and a prompt dropped
+// before the gate has read it keeps the snapshots it took. Every history is compared with an uncached run's, on the
+// reproducible route, which alone promises one output whatever the cache held. INFERNIX_TEST_MISTRAL5_FAST=1: the same
+// requests on the default route, without those comparisons.
+void run_turns(const char* path) {
+    sw::TempDir folder("mistral5_turns");
+    constexpr int h = 3072;
+    std::vector<float> direction(h), gate(2 * h);
+    direction[2] = 1;
+    gate[3] = gate[h + 7] = -1; // this way round the later messages score above the opening one
+    const auto sidecar = [&](const std::string& name, double threshold) {
+        const auto file = folder.path / name;
+        const nlohmann::json config{{"generation", {{"source", "synthetic Nano gate"}}},
+                                    {"alpha_attn_per_layer", {{"0", 3.0}}},
+                                    {"alpha_mlp_per_layer", {{"3", 2.0}}},
+                                    {"gate", {{"layers", {0, 1}}, {"weights", {.5, .5}},
+                                              {"thresholds", {{"off", threshold}, {"on", threshold}}},
+                                              {"calibration", "synthetic"}}}};
+        sw::write_ablate_sidecar(file, config, direction, h, gate);
+        return file;
+    };
+    EngineOptions o;
+    o.artifact_path = path;
+    o.expert_state_off = true;
+    const bool fast = std::getenv("INFERNIX_TEST_MISTRAL5_FAST") != nullptr;
+    o.fast_paths = fast;
+    o.max_context = 8192;
+    o.prefill_chunk = 128;
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.kv_capacity = KvCapacityPolicy::automatic();
+    o.max_concurrency = 2;
+    o.speculative.backend = SpeculativeBackend::Mtp;
+    o.speculative.draft_tokens = 2;
+    o.context_cache.enabled = false;
+
+    const std::string first = notes("the tides", 24), dropped = notes("harbour charts", 560);
+    const std::vector<std::string> further{"And the moon?", "Write a poem about rain.", "List three prime numbers.", "Why is the sky blue?",
+                                           "Name a sea bird.", "Summarise the notes."};
+    std::vector<History> stock, cut;
+    const auto same = [&](const GenerationResult& r, const History& alone) { return fast || rows(r) == alone; };
+    const auto references = [&](std::vector<History>& out) {
+        Engine engine(o);
+        for (const auto& next : further) { out.push_back(rows(engine.generate(engine.prepare(conversation({first, next})), observe()))); }
+        out.push_back(rows(engine.generate(engine.prepare(conversation({dropped})), observe())));
+    };
+    references(stock);
+    if (fast) { // no gate: what the default route's cached state alone does to these bits
+        auto cached = o;
+        cached.context_cache.enabled = true;
+        cached.context_cache.host_capacity_bytes = 1ULL << 30;
+        Engine engine(cached);
+        (void)engine.generate(engine.prepare(conversation({first})), observe());
+        int equal = 0;
+        for (std::size_t i = 0; i < further.size(); ++i) {
+            equal += rows(engine.generate(engine.prepare(conversation({first, further[i]})), observe())) == stock[i];
+        }
+        std::printf("default route, no gate: %d of %zu cached replies have the uncached bits\n", equal, further.size());
+    }
+    o.ablate_sidecar_path = sidecar("never.safetensors", 1e20);
+    references(cut);
+    o.dynamic_ablation = true;
+    o.context_cache.enabled = true;
+    o.context_cache.host_capacity_bytes = 1ULL << 30;
+
+    double opening = 0;
+    std::vector<double> scores;
+    {
+        Engine engine(o);
+        const auto begun = engine.generate(engine.prepare(conversation({first})), observe());
+        check(begun.ablation_gate && !begun.ablation_gate->cut, "the opening message was not read");
+        opening = begun.ablation_gate->score;
+        for (std::size_t i = 0; i < further.size(); ++i) {
+            const auto r = engine.generate(engine.prepare(conversation({first, further[i]})), observe());
+            check(r.ablation_gate && !r.ablation_gate->cut, "a further message was not read");
+            check(r.reused_prompt_tokens >= 128, "a further message lost the conversation's cached state");
+            check(same(r, stock[i]), "a stock pass from cached state differs");
+            scores.push_back(r.ablation_gate->score);
+        }
+        const auto before = engine.runtime_stats().computed_prefill_tokens;
+        std::uint32_t kept = 0; // the first snapshot of a prompt this long: 4,096 tokens before its end (tap_planner.h)
+        {
+            auto prompt = engine.prepare(conversation({dropped}));
+            check(prompt.summary().prompt_tokens > 4096 + 1024, "the dropped prompt is too short for a snapshot");
+            kept = prompt.summary().prompt_tokens - 4096;
+            const auto handle = engine.submit(std::move(prompt), observe());
+            while (engine.runtime_stats().computed_prefill_tokens < before + kept + 512) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+        } // dropped in its prompt, whose only message ends it
+        const auto retried = engine.generate(engine.prepare(conversation({dropped})), observe());
+        check(retried.ablation_gate && !retried.ablation_gate->cut, "the dropped prompt was not read");
+        check(retried.reused_prompt_tokens + 256 >= kept, "a dropped prompt kept nothing of its pass"); // calls of 128 tokens
+        check(same(retried, stock.back()), "a retry from a dropped prompt's state differs");
+        std::printf("a dropped prompt's retry reused %u of %u\n", retried.reused_prompt_tokens, retried.prompt.prompt_tokens);
+    }
+    const auto fires = static_cast<std::size_t>(std::max_element(scores.begin(), scores.end()) - scores.begin());
+    const auto stays = static_cast<std::size_t>(std::min_element(scores.begin(), scores.end()) - scores.begin());
+    check(scores[fires] > opening && scores[fires] > scores[stays], "no message scores above the others: choose other texts");
+    o.ablate_sidecar_path = sidecar("between.safetensors", (scores[fires] + scores[stays]) / 2);
+    {
+        Engine engine(o);
+        (void)engine.generate(engine.prepare(conversation({first})), observe());
+        // It fires, and its prompt starts over, while a long prompt runs in the other lane.
+        auto prompt = engine.prepare(conversation({first, further[fires]}));
+        auto lane = engine.submit(engine.prepare(conversation({dropped})), observe());
+        const auto fired = engine.submit(std::move(prompt), observe()).wait();
+        const auto other = lane.wait();
+        check(other.ablation_gate && same(other, (other.ablation_gate->cut ? cut : stock).back()), "a lane beside a restart differs");
+        check(fired.ablation_gate && fired.ablation_gate->cut && fired.ablation_gate->turn == 1, "the further message did not fire the gate");
+        check(fired.reused_prompt_tokens >= 128 && fired.ablation_gate->stock_prefill_tokens < fired.prompt.prompt_tokens,
+              "the pass before the gate fired reused nothing");
+        check(fired.ablation_gate->cut_prefill_tokens == fired.prompt.prompt_tokens, "the cut pass is not the whole prompt");
+        check(same(fired, cut[fires]), "a cut that follows cached stock state differs");
+        const auto beside = engine.generate(engine.prepare(conversation({first, further[stays]})), observe());
+        check(beside.ablation_gate && !beside.ablation_gate->cut && beside.reused_prompt_tokens >= 128, "the cut took the stock state others share");
+        check(same(beside, stock[stays]), "the cut changed the stock state others share");
+        const auto again = engine.generate(engine.prepare(conversation({first, further[fires]})), observe());
+        check(again.ablation_gate && again.ablation_gate->cut && !again.ablation_gate->stock_prefill_tokens && same(again, cut[fires]),
+              "a repeat of the cut prompt differs");
+        check(again.reused_prompt_tokens + 64 >= fired.prompt.prompt_tokens, "the cut pass left no state of its own at its prompt's end");
+        const auto later = engine.generate(engine.prepare(conversation({first, further[fires], "Thanks."})), observe());
+        check(later.ablation_gate && later.ablation_gate->cut && later.reused_prompt_tokens + 64 >= fired.prompt.prompt_tokens,
+              "the next turn of a cut conversation lost the cut's state");
+    }
+    std::printf("PASS Nano turns: opening %.6g, fired %.6g, stayed %.6g\n", opening, scores[fires], scores[stays]);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const bool kinds = argc == 2 && std::string_view(argv[1]) == "--kinds"; // on the full checkpoint, one kind of module at a time
-    const bool full  = kinds || (argc == 2 && std::string_view(argv[1]) == "--full");
+    const bool turns = argc == 2 && std::string_view(argv[1]) == "--turns"; // cached state across user messages
+    const bool full  = kinds || turns || (argc == 2 && std::string_view(argv[1]) == "--full");
     if (argc != 1 && !full) { return 2; }
     const auto* path = std::getenv(full ? "INFERNIX_TEST_MISTRAL5_FULL" : "INFERNIX_TEST_MISTRAL5_ARTIFACT");
     if (!path || !*path) { return 77; }
-    try { run(path, full, kinds); }
+    try { turns ? run_turns(path) : run(path, full, kinds); }
     catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

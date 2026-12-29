@@ -137,10 +137,15 @@ retention and write operations. Only native execution takes a sidecar.
 
 The dynamic gate reads the hidden rows at each user message's `[/INST]`.
 Low effort uses the sidecar's `off` threshold. High and max use `on`.
-An unknown decision starts on private pages so a positive probe can
-rewind without overwriting shared state. This costs a fresh prefill
-when a new turn needs a probe. A known decision can reuse matching
-snapshots. Cut snapshots require at least one complete block, keyed
+A request with an unread user message resumes from the deepest stock
+snapshot that ends before it, so a new turn costs its own tokens, and
+publishes stock snapshots on the way: a client that drops the request
+and sends it again goes on from the last of them. When a probe fires,
+the Engine pauses the request and binds it again on other pages, which
+leaves the shared stock state as it was. Its prompt is then computed
+with the cut from the deepest cut snapshot, else from the start. A
+known decision reuses matching snapshots at once. Cut snapshots
+require at least one complete block, keyed
 separately from stock. Raw inputs, next-turn history and dynamic
 scoring use stock. The fitting tool asks for `last_user_end` when
 recording gates and `open_answer` to score the first answer token. Its
