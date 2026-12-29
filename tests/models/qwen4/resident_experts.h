@@ -7,10 +7,12 @@
 // shows no expert cache either, and two cases of its groups skipped for that (2026-12-25).
 
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 
 namespace infernix::test {
 
 [[nodiscard]] inline bool resident_experts(EngineOptions options) {
+    engine_host().release(); // the plan counts the model that an earlier case left there as taken memory: a 35B then looks offloaded
     const EnginePlan plan = Engine::plan(std::move(options));
     return plan.architecture == "Qwen4MoeForCausalLM" && plan.vram.expert_frames.value_or(0) == 0 && plan.vram.expert_cache_bytes.value_or(0) == 0;
 }
