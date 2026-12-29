@@ -349,7 +349,7 @@ remembers that decision for follow-ups. Replay adds first-token latency. Raw pro
 | Model | Gate download | Suggested LoRA on Hugging Face |
 |---|---|---|
 | Muse Glimmer 1.5 30B | [NVFP4](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) · [INT8](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) | [meepen, 59.3 MiB](https://huggingface.co/meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora) for NVFP4 · [MuXodious, 7.4 MiB](https://huggingface.co/MuXodious/Muse-Glimmer-1.5-30B-SCA-LoRA) for INT8 |
-| Mistral 5 Nano | [Nano](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) | [abliter8-ai NemoChonk, 2.22 MiB](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw-Abliteration-LoRA) · built for a different quantization |
+| Mistral 5 Nano | [Nano](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) | [Heretic rank 2, 1.4 MiB](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/tree/main/ablation/Mistral-5-Nano-Heretic-r2-004), in the model's own repository ([how to use it](#mistral-5-nano-with-heretic)) · [abliter8-ai NemoChonk, 2.22 MiB](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw-Abliteration-LoRA) · built for a different quantization |
 | Qwen4-35B-A3B | [Qwen4 gate](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix/resolve/main/ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors) | [JoseCarlosGarcia95, 0.95 MiB](https://huggingface.co/JoseCarlosGarcia95/Qwen4-35B-A3B-Abliterated-LoRA) for NVFP4 Dense8 · [caglios, 66.4 MiB](https://huggingface.co/caglios/Qwen4-35B-A3B-heretic-v2-trial25-lora) for other conversions |
 | Inkling 2 Mini | [Inkling gate](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/resolve/main/ablation/refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors) | [OpenUncensored, 0.83 MiB](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored-LoRA) |
 | Qwen3.8-Flash-Next | [NVFP4 Dense8](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix/resolve/main/ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors) · [QAD](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix/resolve/main/ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors) | [loraforge, 303 MiB](https://huggingface.co/loraforge/qwen3.8-flash-next-orcarouter-r1) |
@@ -379,6 +379,25 @@ Some linked files also contain a direction cut. Only the gate is read.
 You can also [export a standalone gate](docs/ablate-fitting.md#export-a-gate) from a fitted run.
 Leave `--ablate` and `--dynamic-ablation` unset with this pair. A LoRA for every request, such as a coding-agent adapter,
 can run beside it with `--lora`: selected conversations then run with both ([details](docs/lora.md#an-always-on-adapter-beside-it)).
+
+##### Mistral 5 Nano with Heretic
+
+The [Heretic adapter](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/tree/main/ablation/Mistral-5-Nano-Heretic-r2-004) and the gate it runs with are in
+[Nano's repository](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix#dynamic-lora). If you downloaded the whole repository, you have both. If not, run the first line in the folder that
+holds the two model parts. The second line starts the server there:
+
+```bat
+hf download wallawalla47/Mistral-5-Nano-95B-A7B-Infernix ablation/Mistral-5-Nano-Heretic-r2-004/adapter_config.json ablation/Mistral-5-Nano-Heretic-r2-004/adapter_model.safetensors ablation/gate-v1/gate.safetensors --local-dir .
+infernix-serve.exe Mistral-5-Nano-95B-A7B-Infernix-00001-of-00002.infernix --max-context 262144 --kv-dtype int8 --spec auto --dynamic-lora ablation/Mistral-5-Nano-Heretic-r2-004 --ablation-gate ablation/gate-v1/gate.safetensors
+```
+
+`--dynamic-lora` takes the adapter's folder, `--ablation-gate` the gate's file. In the launcher, click **Rescan** on **Models**, open **Dynamic LoRA**,
+choose the Nano configuration, then the folder `ablation/Mistral-5-Nano-Heretic-r2-004` and the gate `ablation/gate-v1/gate.safetensors`, save, and load the model again.
+The **Gate** column under **Recent requests** shows which requests ran with the adapter.
+
+It is [stakeval0's Heretic adapter](https://huggingface.co/stakeval0/Mistral-5-Nano-Basalt-Heretic-LoRA-r2), fitted on Basalt's version of Nano and converted for Infernix. It can reduce refusals,
+also of unsafe requests. I have not measured its effect on refusals or on the quality of the answers. The gate is not exact either: in
+[its test](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/blob/main/ablation/gate-v1/README.md) it missed about half of the unsafe prompts of XSTest and picked 27 of 100 harmless ones of JailbreakBench.
 
 If you lack a compatible adapter, [dynamic direction cuts](docs/ablate.md#dynamic-ablation) remain available with
 `--ablate FILE --dynamic-ablation on`.
