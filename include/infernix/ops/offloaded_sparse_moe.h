@@ -235,6 +235,10 @@ struct MoeCpuChannel {
     std::int32_t one_column_divisor     = 0;
     const std::int32_t* one_column_divisor_device = nullptr;
     std::int32_t max_job_columns        = offloaded_moe::kMaxCpuColumns; // 1..kMaxCpuColumns
+    // Host-memory misses of more than kMaxCpuColumns and at most this many columns (0: none; at most kMaxCpuSplitColumns) are offered too, as
+    // one job for every kMaxCpuColumns columns, in calls that plan in a kernel of their own (more than kRouteDispatchColumns columns) with
+    // plan_cost_params.
+    std::int32_t max_split_columns      = 0;
     // Whether the service holds this layer's low-rank expert factors: it adds all three terms of an expert it computes itself, so the y it returns is whole
     // (the same bits as the GPU's). moe_experts requires it of a call with such terms.
     bool expert_lora                    = false;

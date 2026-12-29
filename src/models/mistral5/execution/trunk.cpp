@@ -46,7 +46,8 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
     const auto arithmetic = p.lossless ? moe::WideA16::kLossless :
                             shared8 ? moe::WideA16::kExact :
                             layer.mxfp8_experts ? moe::WideA16::kA8 :
-                            prompt == PromptExperts::Bf16 ? moe::WideA16::kBf16 : moe::WideA16::kExact;
+                            prompt == PromptExperts::Bf16 ? moe::WideA16::kBf16 :
+                            prompt == PromptExperts::Mixed ? moe::WideA16::kBf16Wide : moe::WideA16::kExact;
     const auto activation = prompt == PromptExperts::A4 ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16;
     auto frame = work.scope();
     ops::MoeRouting routing{work.alloc(DType::I32, {kTop, n}), work.alloc(DType::FP32, {kTop, n}),

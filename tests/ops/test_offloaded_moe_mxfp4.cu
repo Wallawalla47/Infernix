@@ -535,6 +535,132 @@ std::vector<std::uint16_t> test_bank(const Bank& bank, const std::uint16_t* tabl
     std::printf("%s, worst per-entry relative L2 %.8g, max error/peak %.8g\n", name.c_str(), worst, peak);
     return gold;
 }
+
+// WideA16::kBf16Wide: an expert of more than eight of the call's columns has kBf16's bits and any other kExact's, wherever its record
+// is: in VRAM, staged, or computed by the CPU. test_bank and run hold those two routes to their oracles.
+void test_mixed(const Bank& bank, const std::uint16_t* table, bool raised) {
+    constexpr auto shape = moe::kMistral5Shape;
+    constexpr int H = 768, K = 10, E = 80, popular = 36;
+    const auto bytes = moe::mxfp4_record_bytes(shape);
+    PinnedHostBuffer host(E * bytes);
+    auto* records = static_cast<std::uint8_t*>(host.data());
+    std::vector<std::uint8_t> refs(E * H);
+    std::vector<int> frames(E);
+    for (int e = 0; e < E; ++e) {
+        std::memcpy(records + e * bytes, bank.records[e % bank.records.size()].data(), bytes);
+        if (raised) { moe::tall::raise_down_matrix(shape, records + e * bytes, refs.data() + e * H); }
+        frames[e] = e % 3 ? -1 : e;
+    }
+    auto vram = test::to_device(std::vector<std::uint8_t>(records, records + E * bytes));
+    auto mapping = test::to_device(frames);
+    auto scales = test::to_device(std::vector<moe::ExpertScales>(E));
+    constexpr int slots = 48;
+    DeviceBuffer staging(slots * bytes);
+    void* mapped = nullptr;
+    cuda_check(cudaHostGetDevicePointer(&mapped, host.data(), 0), "mapped records");
+    ops::MoeExpertSource source{.frame_base = static_cast<const std::uint8_t*>(vram.p), .frames = static_cast<int*>(mapping.p),
+                                .host_records = static_cast<const std::uint8_t*>(mapped), .record_stride = bytes,
+                                .scales = static_cast<moe::ExpertScales*>(scales.p),
+                                .staging_base = static_cast<std::uint8_t*>(staging.p), .staging_slots = slots};
+    source.shape = shape;
+    source.activation = moe::ExpertActivation::kA16;
+    source.ggml = {.gate_up_format = QType::MXFP4_E2M1_G32_E8M0, .down_format = QType::MXFP4_E2M1_G32_E8M0,
+                   .record_bytes = bytes, .relu2 = table, .tall_down = raised};
+    cudaStream_t stream;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "mixed stream");
+    std::mt19937 rng(20261229);
+    std::normal_distribution<float> normal(0.0F, 0.65F);
+    for (int count : {128, 129, 300, 2048, 4096}) {
+        const auto label = "MXFP4 mixed route T=" + std::to_string(count) + (raised ? " tall" : "");
+        const int entries = count * K;
+        std::vector<std::uint16_t> input(count * H);
+        for (auto& v : input) { v = test::f32_to_bf16(normal(rng)); }
+        // Rare expert r takes 1 + r % (few + 1) columns: some have few + 1, the first count of the BF16 tiles.
+        constexpr int few = moe::kMixedExactColumns;
+        std::vector<int> rare;
+        for (int e = popular; e < E; ++e) { rare.insert(rare.end(), 1 + e % (few + 1), e); }
+        std::vector<int> ids(entries), uses(E);
+        for (int t = 0; t < count; ++t) {
+            for (int k = 0; k < K; ++k) { ids[t * K + k] = (t * 7 + k * 3 + t / popular) % popular; }
+        }
+        // At most four rare experts a column, of different ids.
+        check(rare.size() <= 4 * static_cast<std::size_t>(count), label + ": the rare experts fit");
+        for (std::size_t i = 0; i < rare.size(); ++i) { ids[(i * 53 % count) * K + 9 - i / count] = rare[i]; }
+        for (int e : ids) { ++uses[e]; }
+        auto routed = test::to_device(ids);
+        auto x = test::to_device(input);
+        DeviceBuffer scores(entries * 4), gate(count * 4), scratch(ops::moe_dispatch_bytes(E, entries));
+        scores.fill();
+        gate.fill();
+        auto dispatch = ops::carve_moe_dispatch(scratch.p, E, entries);
+        ops::MoeRouting routes{Tensor(routed.p, DType::I32, {K, count}), Tensor(scores.p, DType::FP32, {K, count}),
+                               Tensor(gate.p, DType::FP32, {count})};
+        ops::moe_dispatch(routes, E, dispatch, nullptr, stream);
+        Tensor in(x.p, DType::BF16, {H, count});
+        const auto call = [&](const ops::MoeExpertSource& src) {
+            test::GuardedDeviceBuffer work(ops::moe_experts_workspace_bytes(shape, E, entries, count, src.activation, src.wide_a16));
+            test::GuardedDeviceBuffer out(2ULL * H * entries);
+            work.fill(0xa5);
+            out.fill(0xff);
+            Tensor y(out.data(), DType::BF16, {H, entries});
+            ops::moe_experts(in, dispatch, src, K, E, work.data(), y, stream);
+            test::cuda_synchronize(stream);
+            check(!work.verify_guards(label) && !out.verify_guards(label), label + " guards");
+            return test::from_device<std::uint16_t>(out.data(), H * entries);
+        };
+        source.wide_a16 = moe::WideA16::kExact;
+        const auto exact = call(source);
+        source.wide_a16 = moe::WideA16::kBf16;
+        const auto wide = call(source);
+        source.wide_a16 = moe::WideA16::kBf16Wide;
+        const auto expect = [&](const std::vector<std::uint16_t>& got, const std::string& how) {
+            int narrow = 0, differ = 0;
+            for (int i = 0; i < entries; ++i) {
+                const bool rarely = uses[ids[i]] <= few;
+                narrow += rarely;
+                const auto* want = (rarely ? exact : wide).data() + static_cast<std::size_t>(i) * H;
+                differ += !std::equal(want, want + H, got.data() + static_cast<std::size_t>(i) * H);
+            }
+            check(narrow > 100 && narrow < entries, label + ": the routing has experts on both sides");
+            check(differ == 0, label + how + ": " + std::to_string(differ) + " entries differ from their route's");
+        };
+        check(exact != wide, label + ": the two routes round alike, so the test shows nothing");
+        expect(call(source), " on the GPU");
+        moe::CpuMissService service({{.records = records, .record_stride = bytes, .refs = raised ? refs.data() : nullptr}},
+                                    {.workers = 4, .max_jobs = 16, .max_columns = 64, .pcie_divisor = 2,
+                                     .wide_from = 65, .wide_jobs = 256, .cpus = {},
+                                     .activation = moe::ExpertActivation::kA16, .mxfp4 = true, .mxfp4_clamp = kClamp, .shape = shape});
+        service.wake();
+        auto shared = source;
+        shared.cpu = service.channel(0);
+        shared.cpu.max_columns = count;
+        shared.cpu.wide_from = 1;
+        const auto before = service.served_experts();
+        expect(call(shared), " with the CPU");
+        check(test::served_experts_past(service, before) > before, label + ": the CPU served none");
+        // An idle CPU beside a slow link takes every missing expert it may, those of more than eight columns as several jobs.
+        moe::MissCostParams costs{};
+        costs.pcie_expert_us = 1e6F;
+        costs.cpu_base_us = costs.cpu_per_col_us = 1.0F;
+        auto prices = test::to_device(std::vector<moe::MissCostParams>{costs});
+        shared.plan_cost_params = static_cast<const moe::MissCostParams*>(prices.p);
+        const auto all_of = [&](int most) {
+            shared.cpu.max_split_columns = most;
+            std::uint64_t missing = 0;
+            for (int e = 0; e < E; ++e) { missing += frames[e] < 0 && uses[e] > 0 && uses[e] <= most; }
+            const auto had = service.served_experts();
+            const auto got = call(shared);
+            const auto took = test::served_experts_past(service, had + missing - 1) - had;
+            check(took == missing, label + ": the CPU took " + std::to_string(took) + " of " + std::to_string(missing) + " experts of up to " +
+                                       std::to_string(most) + " columns");
+            return got;
+        };
+        expect(all_of(few), " with wider CPU jobs");
+        shared.wide_a16 = moe::WideA16::kExact; // whose every expert has the CPU's sums
+        check(all_of(moe::kMaxCpuSplitColumns) == exact, label + ": the exact route with wider CPU jobs");
+    }
+    cuda_check(cudaStreamDestroy(stream), "mixed stream");
+}
 } // namespace mx_test
 
 void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2, const std::uint16_t* d_relu2,
@@ -1135,9 +1261,10 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4) {
         auto* d_relu2 = device_copy(relu2);
         const bool mx8 = argc > 1 && std::strcmp(argv[1], "--bench-a8") == 0;
         const bool mx4 = argc > 1 && std::strcmp(argv[1], "--bench-a4") == 0;
+        const bool mixed = argc > 1 && std::strcmp(argv[1], "--bench-mixed-tall") == 0;
         const bool b16_tall = argc > 1 && std::strcmp(argv[1], "--bench-b16-tall") == 0;
         const bool b16 = b16_tall || (argc > 1 && std::strcmp(argv[1], "--bench-b16") == 0);
-        const bool raised = b16_tall || (argc > 1 && std::strcmp(argv[1], "--bench-tall") == 0);
+        const bool raised = b16_tall || mixed || (argc > 1 && std::strcmp(argv[1], "--bench-tall") == 0);
         if (mx8 || mx4 || b16 || raised || (argc > 1 && std::strcmp(argv[1], "--bench") == 0)) {
             const int spread = argc > 2 ? std::atoi(argv[2]) : 2;
             std::vector<int> widths;
@@ -1145,7 +1272,7 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4) {
             if (widths.empty()) { widths = {1, 2, 4, 8, 16, 64}; }
             std::puts(mx8 ? "MXFP4 x MXFP8" : mx4 ? "MXFP4 x MXFP4" : b16 ? "MXFP4 x BF16" : "MXFP4 x A16");
             bench(spread, widths, d_relu2, rng,
-                  mx8 ? moe::WideA16::kA8 : b16 ? moe::WideA16::kBf16 : moe::WideA16::kExact,
+                  mx8 ? moe::WideA16::kA8 : b16 ? moe::WideA16::kBf16 : mixed ? moe::WideA16::kBf16Wide : moe::WideA16::kExact,
                   mx4 ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16, raised);
             cudaFree(d_relu2);
             return 0;
@@ -1158,6 +1285,8 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4) {
         const auto stored = mx_test::test_bank(bank, d_relu2, mx_test::Input::Bf16);
         check(mx_test::test_bank(bank, d_relu2, mx_test::Input::Bf16, true) == stored,
               "the BF16 route's bits differ over tall down matrices");
+        mx_test::test_mixed(bank, d_relu2, false);
+        mx_test::test_mixed(bank, d_relu2, true);
         std::printf("bank: %d checkpoint experts", bank.fixtures);
         for (int e = 0; e < bank.fixtures; ++e) { std::printf(" %s", bank.names[static_cast<std::size_t>(e)].c_str()); }
         std::printf(", %d random\n", static_cast<int>(bank.records.size()) - bank.fixtures);

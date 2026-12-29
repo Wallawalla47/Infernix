@@ -214,15 +214,16 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     const bool prompt_mma = candidate(o, FastPath::Bf16PromptMma);
     const bool prompt_q8 = candidate(o, FastPath::Q8DualInt8);
     const bool prompt_experts = candidate(o, FastPath::Mxfp4Bf16Prompt);
+    const bool short_prompts = candidate(o, FastPath::Mxfp4Bf16ShortPrompt);
     const bool free_resume = candidate(o, FastPath::FreeCacheResume);
     const bool groups = candidate(o, FastPath::PrefillGroups);
     if (o.fast_path_candidates.size() != std::size_t(sampled) + std::size_t(prompt_mma) +
                                              std::size_t(prompt_experts) + std::size_t(prompt_q8) +
-                                             std::size_t(free_resume) + std::size_t(groups) ||
+                                             std::size_t(short_prompts) + std::size_t(free_resume) + std::size_t(groups) ||
         ((sampled || free_resume || groups) && scoring) ||
         (!o.fast_path_candidates.empty() && (!o.fast_paths || o.lossless))) {
         throw std::invalid_argument("Mistral 5 requires distinct native candidates with fast paths enabled. "
-                                    "Only bf16-prompt-mma, mxfp4-bf16-prompt and q8-dual-int8 support scoring");
+                                    "Only bf16-prompt-mma, mxfp4-bf16-prompt, mxfp4-bf16-short-prompt and q8-dual-int8 support scoring");
     }
     if (groups) {
         const char* const blocker = o.max_concurrency <= 1     ? "one lane (--max-concurrency 1)"
@@ -235,6 +236,9 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     }
     if (prompt_experts && (o.a8_activations || o.expert_a4_activations || o.expert_a16_activations)) {
         throw std::invalid_argument("Mistral 5 mxfp4-bf16-prompt excludes the activation overrides");
+    }
+    if (short_prompts && !prompt_experts) {
+        throw std::invalid_argument("Mistral 5 mxfp4-bf16-short-prompt requires mxfp4-bf16-prompt");
     }
     if (prompt_q8 && (!prompt_path_applies(o, FastPath::Q8DualInt8) || o.a8_activations)) {
         throw std::invalid_argument("Mistral 5 q8-dual-int8 requires dense8 or mixed8 weights and 16-bit activations");
@@ -884,6 +888,13 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (!o.lossless) {
         summary.fast_paths_applicable.emplace_back("bf16-prompt-mma");
         summary.fast_paths_applicable.emplace_back("mxfp4-bf16-prompt");
+    }
+    if (candidate(o, FastPath::Mxfp4Bf16Prompt)) {
+        summary.fast_paths_applicable.emplace_back("mxfp4-bf16-short-prompt");
+    }
+    if (candidate(o, FastPath::Mxfp4Bf16ShortPrompt)) {
+        summary.fast_paths.emplace_back("mxfp4-bf16-short-prompt");
+        summary.prefill_signature += "-mxfp4-bf16-short-prompt";
     }
     if (candidate(o, FastPath::Mxfp4Bf16Prompt)) {
         summary.fast_paths.emplace_back("mxfp4-bf16-prompt");

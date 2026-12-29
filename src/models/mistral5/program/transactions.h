@@ -92,6 +92,8 @@ struct LaneImages {
 
 struct Lane {
     LanePrefix prefix;
+    // Where two stretches of the prompt between chat boundaries end that one call may hold (Program::pair_boundaries).
+    std::uint32_t paired_end = 0;
     ablate::RequestGate gate;
     std::shared_ptr<const PreparedPromptData> media;
     // The request's prompt: its listings and cache keys, the cut's once its gate has chosen the cut.

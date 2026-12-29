@@ -135,6 +135,7 @@ template <bool Up, int Tiles, bool Tall, bool kLora = false>
 __global__ void __launch_bounds__(kWarpsPerBlock * 32)
 tile(Mxfp4Args a, const int* h_emax) {
     static_assert(!(Up && Tall)); // the up matrix keeps the stored form
+    const int most = Tiles == 1 ? a.most : 0; // launch: the wider tiles take whole calls
     constexpr int groups = Up ? G::kUpBlocks : G::kDownBlocks;
     const int job = a.job_base + blockIdx.y;
     if (job >= *a.dispatch.job_count || (a.cpu_flags && a.cpu_flags[job])) { return; }
@@ -143,6 +144,7 @@ tile(Mxfp4Args a, const int* h_emax) {
     if (!record) { return; }
     const int first = a.dispatch.offsets[expert];
     const int count = a.dispatch.offsets[expert + 1] - first;
+    if (most && count > most) { return; }
     const int start = 8 * Tiles * blockIdx.z;
     if (start >= count) { return; }
     const int lane = threadIdx.x % 32, i = lane / 4, q = lane % 4;
@@ -158,8 +160,8 @@ tile(Mxfp4Args a, const int* h_emax) {
         const A16Act* x[Tiles];
 #pragma unroll
         for (int u = 0; u < Tiles; ++u) {
-            const int entry = first + min(c + u * 8 + i, count - 1);
-            const int t = Up ? a.dispatch.entries[entry] / a.top_k : entry;
+            const int column = min(c + u * 8 + i, count - 1);
+            const int t = Up ? a.dispatch.entries[first + column] / a.top_k : mxfp4_h_row(most, job, first, column);
             x[u] = acts + static_cast<std::size_t>(t) * (2 * groups);
         }
         exact::I128 result[Tiles][4]{};
@@ -177,8 +179,8 @@ tile(Mxfp4Args a, const int* h_emax) {
             for (int j = 0; j < 2; ++j) {
                 const int column = c + 8 * u + 2 * q + j;
                 if (column >= count) { continue; }
-                const int dst = first + column;
-                const int slot = a.dispatch.entries[dst];
+                const int dst = mxfp4_h_row(most, job, first, column);
+                const int slot = a.dispatch.entries[first + column];
                 const int exp = Up ? a.x_emax[slot / a.top_k] : h_emax[dst];
                 const auto lo = mxfp4::output_bf16(result[u][j], e0, exp);
                 const auto hi = mxfp4::output_bf16(result[u][j + 2], e1, exp);
@@ -207,8 +209,10 @@ __global__ void __launch_bounds__(kThreads) encode_hidden(Mxfp4Args a, int* h_em
     __shared__ A16Act acts[kThreads];
     __shared__ int e;
     __shared__ unsigned key[kWarps][1];
-    const int end = a.dispatch.offsets[expert + 1];
-    for (int t = a.dispatch.offsets[expert] + blockIdx.x; t < end; t += gridDim.x) {
+    const int first = a.dispatch.offsets[expert], count = a.dispatch.offsets[expert + 1] - first;
+    if (a.most && count > a.most) { return; }
+    for (int c = blockIdx.x; c < count; c += gridDim.x) {
+        const int t = mxfp4_h_row(a.most, job, first, c);
         auto* h = a.h_rows + static_cast<std::size_t>(t) * G::kHRowElements;
         encode_a16_columns<1, true>([&](int) { return h; }, 1, G::kIntermediate, acts, &e, key);
         if (!threadIdx.x) { h_emax[t] = e; }
@@ -220,12 +224,12 @@ __global__ void __launch_bounds__(kThreads) encode_hidden(Mxfp4Args a, int* h_em
 template <int Tiles>
 void launch_tiles(Mxfp4Args a, int* h_emax, int jobs, int columns, bool tall, cudaStream_t stream) {
     constexpr int threads = kWarpsPerBlock * 32;
-    const int slices = std::min(16, 1 + (columns * a.top_k - 1) / (8 * Tiles * 512));
+    const int slices = a.most ? (a.most + 8 * Tiles - 1) / (8 * Tiles) : std::min(16, 1 + (columns * a.top_k - 1) / (8 * Tiles * 512));
     with_expert_lora(a.source, [&]<bool kLora>() {
         tile<true, Tiles, false, kLora><<<dim3(G::kUpRowGroups / kWarpsPerBlock, jobs, slices), threads, 0, stream>>>(a, h_emax);
     });
     check_launch("MXFP4 integer MMA up");
-    encode_hidden<<<dim3(std::min(128, columns), jobs), kThreads, 0, stream>>>(a, h_emax);
+    encode_hidden<<<dim3(a.most ? a.most : std::min(128, columns), jobs), kThreads, 0, stream>>>(a, h_emax);
     check_launch("MXFP4 encode hidden");
     const dim3 grid(G::kDownRowGroups / kWarpsPerBlock, jobs, slices);
     if (tall) { tile<false, Tiles, true><<<grid, threads, 0, stream>>>(a, h_emax); }
@@ -237,6 +241,7 @@ void launch(Mxfp4Args a, int* h_emax, int jobs, int columns, bool tall, cudaStre
     // On a 5090, extra tiles help resident experts much earlier
     // than they help full requests with concurrent transfers. Keep
     // one tile through the 4K case (Nano design §9.8).
+    if (a.most) { return launch_tiles<1>(a, h_emax, jobs, columns, tall, stream); }
     if (columns >= 16384) { return launch_tiles<4>(a, h_emax, jobs, columns, tall, stream); }
     if (columns >= 8192) { return launch_tiles<2>(a, h_emax, jobs, columns, tall, stream); }
     launch_tiles<1>(a, h_emax, jobs, columns, tall, stream);

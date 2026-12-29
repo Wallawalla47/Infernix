@@ -87,6 +87,12 @@ struct WorkspaceLoans {
 inline constexpr int kResidentPromptColumns = 128;
 // At this width, pinned banks can copy ahead of the router instead of sharing misses with the CPU.
 inline constexpr int kAheadPromptColumns = 1536;
+// The widest prompt call on BF16 expert kernels that keeps the exact sums for experts of few of its columns, which the CPU shares
+// (PromptExperts::Mixed). A whole chunk of 16,384 took 3 to 5 % longer so (design §16.15).
+inline constexpr int kMixedPromptColumns = 14336;
+// The mixed sums depend on which tokens share a call, so such calls hold one request's. With more lanes than these, prompts that
+// arrive together gain more by sharing calls on the BF16 sums.
+inline constexpr int kMixedPromptLanes = 4;
 // The widest call of a prompt whose chunk is wider while the expert cache cannot lend the whole chunk's scratch.
 inline constexpr int kFallbackPromptColumns = 4096;
 
@@ -197,6 +203,17 @@ struct ProgramLayout {
     bool generation = false;
     int tail_skip_rank = 0;
     PromptExperts prompt_experts = PromptExperts::A16;
+    int exact_prompt_columns = kAheadPromptColumns - 1; // the widest call whose every expert keeps the exact sums where the CPU shares it
+    int shared_prompt_columns = kAheadPromptColumns - 1; // the widest call it may share
+    // The experts' arithmetic of a prompt call of n columns where the CPU shares calls of up to `shared` columns. It computes on
+    // 16-bit activations exactly, as the GPU does for the experts it may take, so an expert's outputs do not depend on where it was.
+    [[nodiscard]] PromptExperts prompt_route(int n, int shared) const noexcept {
+        if (prompt_experts != PromptExperts::Bf16 || n > shared) { return prompt_experts; }
+        return n > exact_prompt_columns ? PromptExperts::Mixed : PromptExperts::A16;
+    }
+    // Scoring whose calls of more than 128 columns take the arithmetic of a prompt's (mxfp4-bf16-short-prompt). An expert's sums then
+    // depend on how many of the call's columns take it, so every window is computed whole. Otherwise scoring runs one arithmetic.
+    bool mixed_scoring = false;
     bool bf16_prompt_mma = false;
     bool q8_dual_int8 = false;
     std::size_t bytes = 0;
@@ -397,7 +414,9 @@ private:
              runtime::TokenMaskProvider* masks = nullptr, bool copied = false,
                  const DraftPaths* paths = nullptr, std::span<const PinnedUpload> beside = {});
     std::span<GdpState> prompt_state(int slot, std::span<GdpState> views);
-    int second_boundary(SequenceHandle s, int first) const noexcept;
+    int adjacent_boundary(const Lane& l, int first) const noexcept;
+    int pair_boundaries(Lane& l, int first) noexcept;
+    [[nodiscard]] bool shares_boundaries(SequenceHandle s) const noexcept;
     void run_boundaries(SequenceHandle s, int first, int second, int spare);
     // Execute a mapped call. Segments are consecutive chunks of one lane or one independent prompt unit per lane.
     void run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCall& sparse, std::span<GdpState> recurrent,
@@ -552,13 +571,12 @@ private:
     int cpu_prompt_columns_ = 0;
     std::unique_ptr<PinnedHostBuffer> prompt_costs_;
     const ops::offloaded_moe::MissCostParams* prompt_costs_device_ = nullptr;
-    // The experts' arithmetic of a prompt call of n columns. A call the CPU shares computes on 16-bit activations exactly, on
-    // both sides, so an expert's outputs do not depend on where it was.
     [[nodiscard]] PromptExperts prompt_experts(int n) const noexcept {
-        return n <= cpu_prompt_columns_ && plan_.prompt_experts == PromptExperts::Bf16 ? PromptExperts::A16
-                                                                                       : plan_.prompt_experts;
+        const auto route = plan_.prompt_route(n, cpu_prompt_columns_);
+        return paired_ && route == PromptExperts::Mixed ? PromptExperts::Bf16 : route;
     }
-    [[nodiscard]] ops::MoeCpuChannel prompt_channel(std::size_t bank, int columns) const;
+    bool paired_ = false; // the call under way is one of a pair's, or both (pair_boundaries)
+    [[nodiscard]] ops::MoeCpuChannel prompt_channel(std::size_t bank, int columns, PromptExperts experts) const;
     [[nodiscard]] const ops::offloaded_moe::MissCostParams* prompt_prices(int columns) const;
     std::filesystem::path expert_file_;
     std::string expert_identity_;
@@ -598,6 +616,7 @@ private:
     std::unique_ptr<runtime::expert_offload::ElasticFrames> elastic_;
     std::vector<std::uint8_t> likely_;
     void start_ahead();
+    [[nodiscard]] std::uint32_t guess_slots(int columns) const noexcept;
     [[nodiscard]] std::size_t ahead_bytes(int columns, std::size_t room) const;
     void copy_ahead(DeviceSpan ring, int columns);
     std::uint64_t graph_allowance_ = 0, graph_bytes_ = 0;

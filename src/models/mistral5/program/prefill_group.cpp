@@ -17,19 +17,33 @@ std::span<GdpState> Program::prompt_state(int slot, std::span<GdpState> views) {
 
 // Two adjacent shared prefixes (e.g. tools and system instructions) can use one expert pass.
 // Both calls stop short of sampling. Their combined extent must fit the current prompt permit.
-int Program::second_boundary(SequenceHandle s, int first) const noexcept {
-    if (!plan_.prefill_groups || lanes_.size() != 2 || lanes_[1 - s.lane].active || has_context_transaction() ||
-        plan_.state.spec.storage != KvCacheStorage::Int8Group64 || tier_ || first < kAheadPromptColumns) { return 0; }
-    const auto& l = lanes_[s.lane];
+// The second one's tokens behind a call of `first`, by the prompt alone (0: none).
+int Program::adjacent_boundary(const Lane& l, int first) const noexcept {
+    if (lanes_.size() != 2 || plan_.state.spec.storage != KvCacheStorage::Int8Group64 || tier_ || first < kAheadPromptColumns) { return 0; }
     const auto& taps = l.prefix.taps;
-    if (l.media || l.replay_end || l.restart || !l.options.readout_tokens.empty() ||
-        taps.size() < 2 || !taps[0].boundary || !taps[1].boundary ||
+    if (l.media || !l.options.readout_tokens.empty() || taps.size() < 2 || !taps[0].boundary || !taps[1].boundary ||
         taps[0].position != l.processed + first || taps[1].position >= l.prompt ||
         taps[1].position - l.processed > static_cast<std::uint32_t>(prompt_limit())) { return 0; }
     const int second = static_cast<int>(taps[1].position - taps[0].position);
-    if (second < kAheadPromptColumns || prompt_experts(first) != PromptExperts::Bf16 ||
-        prompt_experts(second) != PromptExperts::Bf16) { return 0; }
+    if (second < kAheadPromptColumns || prompt_experts(first) == PromptExperts::A16 ||
+        prompt_experts(second) != prompt_experts(first)) { return 0; }
     return second;
+}
+
+// Before a prompt call of `first` tokens: the tokens of the second call it may hold as well. The two keep the BF16 sums whether
+// they share a call or not, so an idle slot changes no reply.
+int Program::pair_boundaries(Lane& l, int first) noexcept {
+    paired_ = false;
+    const bool last = l.processed + static_cast<std::uint32_t>(first) <= l.paired_end;
+    const int second = last ? 0 : adjacent_boundary(l, first);
+    if (second) { l.paired_end = l.processed + static_cast<std::uint32_t>(first + second); }
+    paired_ = last || second;
+    return second;
+}
+
+bool Program::shares_boundaries(SequenceHandle s) const noexcept {
+    const auto& l = lanes_[s.lane];
+    return plan_.prefill_groups && !lanes_[1 - s.lane].active && !has_context_transaction() && !l.replay_end && !l.restart;
 }
 
 void Program::run_boundaries(SequenceHandle s, int first, int second, int spare) {
@@ -86,8 +100,9 @@ bool Program::prefill_joins(std::span<const SequenceHandle> units, SequenceHandl
         columns += unit;
     }
     if (columns > prompt_limit()) { return false; }
-    // Keep each prompt's own expert products. The chunk budget can describe the BF16
-    // kernel even though this group needs the exact kernel's larger workspace.
+    // Keep each prompt's own arithmetic. Mixed counts an expert's columns, which would be the whole group's.
+    // The chunk budget can describe the BF16 kernel even though this group needs the exact kernel's larger workspace.
+    if (arithmetic == PromptExperts::Mixed) { return false; }
     if (arithmetic == PromptExperts::A16) {
         if (columns > ops::offloaded_moe::kMaxCpuCallColumns) { return false; }
         if (prompt_experts(columns) != arithmetic) {
@@ -109,6 +124,7 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     if (pending_ || count < 2 || !prefill_joins(rows.first(count - 1), rows.back())) {
         throw std::logic_error("invalid Mistral 5 prefill group");
     }
+    paired_ = false;
     const auto stream = device_.stream;
     std::array<std::array<GdpState, 32>, kMaxLanes> states;
     std::array<TrunkCall::Segment, kMaxLanes> segments;

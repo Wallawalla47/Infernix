@@ -147,12 +147,13 @@ ScoreResult run(const Planned& planned_run) {
 // Windows with one long beginning: the third continues from the state
 // the second saved, and must give what it gives after another window.
 // `name`'s KV format. K4V2, NVFP4 and K8V4 have an exact recent-key window, whose ring no longer holds the beginning's
-// last keys when a later window comes, so they compute every window whole: only the results are checked, not the time.
+// last keys when a later window comes, so they compute every window whole: only the results are checked, not the time. So do the
+// mixed expert sums (mxfp4-bf16-short-prompt), which depend on a call's width.
 void run_shared(EngineOptions options, const char* name) {
     const bool int8 = options.kv_cache == KvCacheStorage::Int8Group64;
     const bool continues = options.kv_cache != KvCacheStorage::Q4KeyVq2Value &&
                            options.kv_cache != KvCacheStorage::Nvfp4Group16 &&
-                           options.kv_cache != KvCacheStorage::Fp8KeyNvfp4Value;
+                           options.kv_cache != KvCacheStorage::Fp8KeyNvfp4Value && options.fast_path_candidates.empty();
     options.max_context = 8192;
     if (!int8) { options.prefill_chunk = 1024; } // the default is 128 there
     // Lossless scoring is many times slower, so its beginnings are shorter (one of 1,024 tokens is worth keeping).
@@ -227,6 +228,9 @@ int main(int argc, char** argv) {
             if (kv == "int8") {
                 options.kv_cache = KvCacheStorage::Int8Group64;
                 run_shared(options, "int8");
+                options.fast_path_candidates = {FastPath::Mxfp4Bf16ShortPrompt};
+                run_shared(options, "int8");
+                options.fast_path_candidates.clear();
                 options.fast_paths = false;
                 run_shared(options, "int8");
             } else if (kv == "k4v2") {

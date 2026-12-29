@@ -180,7 +180,7 @@ namespace {
 struct Offsets {
     std::size_t job_records, cpu_flags, cpu_call, tiles, pass_tiles;
     std::size_t h_blocks, x_plane;                      // W4A4
-    std::size_t x_limbs, h_rows, x_emax, h_emax, job_ctas, job_lines; // W4A16
+    std::size_t x_limbs, h_rows, x_emax, h_emax, job_ctas, job_lines, narrow_h; // W4A16
     std::size_t x_terms_plane, x_row_scale, x_slot_entries, h_terms_plane, h_row_scale; // W4A16 two-term A4
     std::size_t lossless;                              // kLossless
     std::size_t x_acts, h_acts, ring_jobs, ring_counters; // the narrow ring (ring_call)
@@ -217,7 +217,7 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     o.job_records = take(j * sizeof(void*));
     o.cpu_flags   = take(j * sizeof(std::int32_t));
     o.cpu_call    = take(kCpuCallBytes);
-    const bool b16 = wide_a16 == WideA16::kBf16;
+    const bool exact_narrow = wide_a16 == WideA16::kBf16Wide, b16 = wide_a16 == WideA16::kBf16 || exact_narrow;
     o.tiles = take(static_cast<std::size_t>(b16 ? b16_max_tiles(max_jobs, entries) : max_tiles(max_jobs, entries)) * 2 *
                    sizeof(std::int32_t));
     o.pass_tiles  = take((j + 2) * sizeof(std::int32_t));
@@ -233,7 +233,15 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     } else if (b16) {
         // The BF16 prompt route reads x as given; its only plane is every entry's BF16 h. Smaller than kExact's
         // layout (x limbs, limb-sized h rows, exponents) at every call, so a capacity sized for kExact covers it.
+        // kBf16Wide adds the exact planes of its narrow jobs, kMixedExactColumns rows a job.
         o.h_rows = take(e * static_cast<std::size_t>(shape.intermediate) * sizeof(std::uint16_t));
+        if (exact_narrow) {
+            o.x_limbs  = take(t * x_row);
+            o.x_emax   = take(t * sizeof(std::int32_t));
+            o.narrow_h = take(j * kMixedExactColumns * h_row);
+            o.h_emax   = take(j * kMixedExactColumns * sizeof(std::int32_t));
+            o.job_ctas = take(j * sizeof(std::uint32_t));
+        }
     } else if (terms.x != 0) {
         // The narrow route still needs its h rows (BF16 h of every entry) and exponents, and a ring
         // call (ring_call) its x exponents.
@@ -696,8 +704,15 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
     } else if (shape == kMistral5Shape && (activation == ExpertActivation::kA4 || wide_a16 == WideA16::kA8)) {
         w.x_limbs = reinterpret_cast<std::uint8_t*>(p + o.x_limbs);
         w.h_rows = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
-    } else if (wide_a16 == WideA16::kBf16) {
+    } else if (wide_a16 == WideA16::kBf16 || wide_a16 == WideA16::kBf16Wide) {
         w.h_rows = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
+        if (wide_a16 == WideA16::kBf16Wide) {
+            w.x_limbs  = reinterpret_cast<std::uint8_t*>(p + o.x_limbs);
+            w.x_emax   = reinterpret_cast<std::int32_t*>(p + o.x_emax);
+            w.narrow_h = reinterpret_cast<std::uint8_t*>(p + o.narrow_h);
+            w.h_emax   = reinterpret_cast<std::int32_t*>(p + o.h_emax);
+            w.job_ctas = reinterpret_cast<std::uint32_t*>(p + o.job_ctas);
+        }
     } else if (activation == ExpertActivation::kA16 && residual_terms(wide_a16).x != 0) {
         w.h_rows      = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
         w.x_emax      = o.has_ring || o.has_nmma ? reinterpret_cast<std::int32_t*>(p + o.x_emax) : nullptr;

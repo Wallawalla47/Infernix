@@ -62,20 +62,23 @@ static std::uint32_t ahead_slots(int columns) {
     return 0;
 }
 
-// The same for a narrower call, whose copies follow a routed guess
-// (RouteGuess) and whose other misses the CPU shares. Below 512 columns
-// the guess took longer than its copies saved, and above the shared
-// widths it lost to the ranked ones (design §16.14).
-static std::uint32_t guess_slots(int columns) { return columns >= 512 && columns < kAheadPromptColumns ? 96 : 0; }
+// The same for a call whose copies follow a routed guess (RouteGuess)
+// and whose other misses the CPU shares. Below 512 columns the guess
+// took longer than its copies saved, and in wider calls the CPU has no
+// part in it lost to the ranked ones (design §16.14, §16.15).
+std::uint32_t Program::guess_slots(int columns) const noexcept {
+    if (columns < 512 || columns > std::max(cpu_prompt_columns_, kAheadPromptColumns - 1)) { return 0; }
+    return columns >= 8192 ? 288 : columns >= 4096 ? 192 : 96;
+}
 // Guessed columns above which an expert is copied: the CPU takes the
 // narrower ones, and does not take a copied one.
-static_assert(ops::offloaded_moe::kMaxCpuColumns == 8);
-constexpr std::int32_t kGuessedColumns = ops::offloaded_moe::kMaxCpuColumns;
+constexpr std::int32_t kGuessedColumns = ops::offloaded_moe::kMixedExactColumns;
 
 // The ring for a call of `columns`, at most `room` bytes. The last 256
 // align its start inside a lease.
 std::size_t Program::ahead_bytes(int columns, std::size_t room) const {
-    const std::size_t wanted = ahead_ ? std::max(ahead_slots(columns), guess_slots(columns)) : 0;
+    const auto guessed = guess_slots(columns);
+    const std::size_t wanted = !ahead_ ? 0 : guessed ? guessed : ahead_slots(columns);
     const std::size_t fixed = (likely_.size() * sizeof(std::int32_t) + 255) / 256 * 256 + 256;
     if (!wanted || room <= fixed) { return 0; }
     const auto pair = 2 * ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);

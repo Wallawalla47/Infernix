@@ -309,9 +309,10 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
         const auto staging = borrowed.data ? borrowed : plan_.staging.bind(backing_);
         for (std::size_t i = 0; i < sources_.size(); ++i) {
             auto& source = sources_[i];
-            const bool shared = cpu_ && !decode && unit <= cpu_prompt_columns_ && call.prompt_experts == PromptExperts::A16;
+            const bool shared = cpu_ && !decode && unit <= cpu_prompt_columns_ && n <= ops::offloaded_moe::kMaxCpuWideCallColumns &&
+                                (call.prompt_experts == PromptExperts::A16 || call.prompt_experts == PromptExperts::Mixed);
             if (cpu_) {
-                source.cpu = decode ? cpu_->channel(static_cast<int>(i)) : shared ? prompt_channel(i, n) : ops::MoeCpuChannel{};
+                source.cpu = decode ? cpu_->channel(static_cast<int>(i)) : shared ? prompt_channel(i, n, call.prompt_experts) : ops::MoeCpuChannel{};
             }
             source.plan_cost_params = shared ? prompt_prices(n) : nullptr;
             source.landing_slots = landing_slots;

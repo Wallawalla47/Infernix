@@ -113,6 +113,7 @@ struct ConfigurationWeights {
     case FastPath::Q8DualInt8Input:
     case FastPath::Bf16PromptMma:
     case FastPath::Mxfp4Bf16Prompt:
+    case FastPath::Mxfp4Bf16ShortPrompt:
     case FastPath::AttentionA4Residual: // another model's
     case FastPath::HeadA4Residual3:
     case FastPath::ReplyMlpA4Residual:

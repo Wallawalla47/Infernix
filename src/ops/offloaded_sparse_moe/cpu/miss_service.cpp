@@ -564,9 +564,11 @@ void CpuMissService::serve() {
             *volatile_status = status;
             std::atomic_thread_fence(std::memory_order_release);
             *volatile_done = sequence;
+            int experts = count;
+            for (int j = 1; j < count; ++j) { experts -= r.expert[j] == r.expert[j - 1]; } // one job for every eight columns of an expert
             if (message) { empty(r, x); }
             served_.fetch_add(1, std::memory_order_relaxed);
-            experts_.fetch_add(static_cast<std::uint64_t>(count), std::memory_order_relaxed);
+            experts_.fetch_add(static_cast<std::uint64_t>(experts), std::memory_order_relaxed);
             serving_layer = -1;
             last          = std::chrono::steady_clock::now();
             polls         = 0;

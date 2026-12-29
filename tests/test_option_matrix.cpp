@@ -608,6 +608,9 @@ int refusals_name_server_options() {
         {{"--spec", "mtp", "--draft-tokens", "3", "--spec-min-p", "0.3", "--draft-tree-nodes", "8"},
          "refused: Mistral 5 trees take no --lossless, --dynamic-ablation or packed KV, and MTP trees no --spec-min-p or "
          "sampled-mtp-drafts"},
+        {{"--kv-dtype", "int8", "--fast-path", "mxfp4-bf16-short-prompt"}, "ok"},
+        {{"--kv-dtype", "int8", "--fast-path", "mxfp4-bf16-short-prompt", "--no-fast-path", "mxfp4-bf16-prompt"},
+         "refused: Mistral 5 mxfp4-bf16-short-prompt requires mxfp4-bf16-prompt"},
     };
     std::vector<std::vector<std::string>> rows = kRows;
     int failures                               = 0;

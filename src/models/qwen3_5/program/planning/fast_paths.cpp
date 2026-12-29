@@ -702,7 +702,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Not on the reproducible route (options.fast_paths off): its prompt projections keep their exact arithmetic.
     case FastPath::Q8DualInt8Input: return options.fast_paths && q8_dual_int8_geometry(configuration);
     case FastPath::Bf16PromptMma:
-    case FastPath::Mxfp4Bf16Prompt: return false; // Mistral 5 only
+    case FastPath::Mxfp4Bf16Prompt:
+    case FastPath::Mxfp4Bf16ShortPrompt: return false; // Mistral 5 only
     case FastPath::ExpertFp8Pair:
     case FastPath::ExpertFp8Pair2H1:
     case FastPath::ExpertFp8Decode: return false;  // Qwen4-35B-A3B FP8's block-FP8 experts only

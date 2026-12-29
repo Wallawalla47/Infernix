@@ -497,9 +497,13 @@ void prompt_routes(const char* path, const char* corpus) {
         if (chunk >= 4096) { throw std::runtime_error("automatic prefill ignored the memory pressure"); }
     }
     const bool by_width = !opts.fast_path_candidates.empty();
-    std::vector<std::uint32_t> references[2];
+    // On the BF16 paths a call of more than kWidestSharedCall tokens picks each expert's sums by how many of them it takes: one call of the
+    // same tokens gives the same bits whatever the chunk, and so does the same split.
+    std::vector<std::uint32_t> narrow, wide[2];
     bool different = false;
-    for (auto chunk : {128U, 512U, 1024U, 2048U, 4096U}) {
+    std::vector<std::uint32_t> chunks{128, 512, 1024, 2048, 4096};
+    if (by_width) { chunks.insert(chunks.end(), {2048, 4096}); }
+    for (auto chunk : chunks) {
         opts.prefill_chunk = chunk == 4096 ? 0 : chunk;
         Engine engine = infernix::test::start_engine(opts);
         if (engine.options().prefill_chunk != chunk || engine.load_summary().prefill_chunk != chunk) {
@@ -509,14 +513,19 @@ void prompt_routes(const char* path, const char* corpus) {
             throw std::runtime_error("a requested prompt path did not engage");
         }
         std::vector<std::uint32_t> got;
+        std::size_t one_call = 0; // the words of the prompt that every wide chunk takes whole
         for (int length : {2047, 4096}) {
             const auto words = capture(engine, ids, length);
             got.insert(got.end(), words.begin(), words.end());
+            if (length == 2047) { one_call = got.size(); }
         }
-        auto& reference = references[by_width && chunk > kWidestSharedCall];
+        const bool counted = by_width && chunk > kWidestSharedCall;
+        auto& reference    = counted ? wide[chunk == 4096] : narrow;
         if (reference.empty()) { reference = got; }
         std::size_t count = 0;
-        for (std::size_t i = 0; i < got.size(); ++i) { count += got[i] != reference[i]; }
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            count += got[i] != reference[i] || (counted && i < one_call && got[i] != wide[0][i]);
+        }
         std::printf("chunk %u differing %zu/%zu\n", chunk, count, got.size());
         different |= count != 0;
     }

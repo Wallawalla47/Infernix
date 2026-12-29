@@ -1276,7 +1276,7 @@ const ROUTES: FormSection = {
       flag: "--fast-path",
       label: "Fast paths added",
       help: "Names of fast paths to run as well, qualified for this configuration or not. A path that cannot apply to the model fails the start. None by default.",
-      usage: "Leave empty for normal use. Nano already runs mxfp4-bf16-prompt, bf16-prompt-mma and q8-dual-int8 with INT8 KV. Its candidate to add is sampled-mtp-drafts. On Muse Glimmer 1.5 prompt-headers shows a reply's first text one decode round sooner.",
+      usage: "Leave empty for normal use. Nano already runs mxfp4-bf16-prompt, bf16-prompt-mma and q8-dual-int8 with INT8 KV. Its candidates to add are sampled-mtp-drafts and mxfp4-bf16-short-prompt, which starts short turns sooner. On Muse Glimmer 1.5 prompt-headers shows a reply's first text one decode round sooner.",
       placeholder: "none",
       more: true,
     },

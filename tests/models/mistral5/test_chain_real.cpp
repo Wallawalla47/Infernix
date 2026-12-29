@@ -855,7 +855,8 @@ void grouped_prompts(const char* path, bool mtp) {
         check(!exercise({9, 1, 40, 23}), "short requests waited for a group");
         check(exercise({323, 390, 511, 280}), "no staged prompts grouped");
         check(exercise({800, 802, 817, 853}), "no prompts grouped across the expert threshold");
-        check(exercise({1601, 1640, 1900, 2112}), "no wide prompts grouped");
+        // Up to four lanes such calls count how many of their tokens an expert takes, and hold one request's.
+        check(!exercise({1601, 1640, 1900, 2112}), "wide prompts shared a call whose sums depend on its tokens");
         exercise({360, 1630}); // the individual calls can require different expert arithmetic
         {
             struct RestoreLoans {
@@ -867,6 +868,7 @@ void grouped_prompts(const char* path, bool mtp) {
         check(exercise({260, 275, 287, 298}, true), "no cached prompts grouped");
     } else {
         check(exercise({129, 136, 153, 167, 184, 192, 213, 219}), "no eight-lane prompts grouped");
+        check(exercise({1601, 1640, 1900, 2112}), "no wide prompts grouped");
     }
     std::puts("PASS grouped prompts");
 }

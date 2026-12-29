@@ -25,12 +25,11 @@ constexpr int kWorkers = 16;
 // drafting between two rounds' expert layers (+2.3 % decode).
 constexpr int kSpins = 1 << 19;
 
-// The widest prompt call the team shares. A prompt call of 30 to 1,500 columns misses hundreds of experts that few of its columns
-// read, 121 us each on the link, while the team, 43 us for one column and 127 for eight, sat idle.
-constexpr int kSharedPromptColumns = kAheadPromptColumns - 1;
+// The team shares prompt calls (ProgramLayout::shared_prompt_columns). One of 30 to 1,500 columns misses hundreds of experts that few
+// of its columns read, 121 us each on the link, while the team, 43 us for one column and 127 for eight, sat idle.
 using PromptPrices = moe::MissCostParams[3];
 static_assert(kMaxVerifyColumns <= kCpuSharedColumns); // --a8-activations: the GPU sums as the CPU does up to there
-static_assert(kSharedPromptColumns <= moe::kMaxCpuCallColumns);
+static_assert(kAheadPromptColumns - 1 <= moe::kMaxCpuCallColumns && kMixedPromptColumns <= moe::kMaxCpuWideCallColumns);
 
 // What a miss costs on either side. The team streams a one-column expert at the memory's speed when it runs alone; beside the
 // link's copies it gets what they leave.
@@ -203,7 +202,7 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
     // their inputs to MXFP8 (--a8-activations): sharing was measured with 16-bit experts. A prompt call that borrows
     // no workspace has the exact route's up to kResidentPromptColumns (plan_program).
     const bool rounded = std::any_of(model_.layers.begin(), model_.layers.end(), [](const auto& layer) { return layer.mxfp8_experts; });
-    const int prompts = tier_ || rounded ? 0 : plan_.prompt_required ? kSharedPromptColumns : std::min(kSharedPromptColumns, kResidentPromptColumns);
+    const int prompts = tier_ || rounded ? 0 : plan_.prompt_required ? plan_.shared_prompt_columns : kResidentPromptColumns;
     cpu_ = std::make_unique<Service>(std::move(layers), Service::Options{
         .workers = static_cast<int>(placement.workers), .max_jobs = kJobs, .max_columns = kMaxVerifyColumns,
         .pcie_share = share, .wide_from = prompts ? kMaxVerifyColumns + 1 : 0, .wide_jobs = prompts ? moe::kMaxCpuJobs : 0,
@@ -246,10 +245,11 @@ const moe::MissCostParams* Program::prompt_prices(int columns) const {
     return prompt_costs_device_ + (columns <= 512 ? 2 : columns <= 1024 ? 1 : 0);
 }
 
-ops::MoeCpuChannel Program::prompt_channel(std::size_t bank, int columns) const {
+ops::MoeCpuChannel Program::prompt_channel(std::size_t bank, int columns, PromptExperts experts) const {
     auto channel        = cpu_->channel(static_cast<int>(bank));
     channel.max_columns = columns;
     channel.wide_from   = 1; // whatever its width: up to wide_jobs experts, the narrow decode cap does not apply
+    channel.max_split_columns = experts == PromptExperts::Mixed ? moe::kMixedExactColumns : moe::kMaxCpuSplitColumns; // those with the CPU's sums
     return channel;
 }
 

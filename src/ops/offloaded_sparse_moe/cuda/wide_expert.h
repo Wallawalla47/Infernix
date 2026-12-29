@@ -181,7 +181,7 @@ INFERNIX_WIDE_HD constexpr bool fp8_pair_route(WideA16 route) { return route == 
     if (shape != kMistral5Shape) { return false; }
     if (activation == ExpertActivation::kA4) { return wide_a16 == WideA16::kExact; }
     return activation == ExpertActivation::kA16 &&
-           (wide_a16 == WideA16::kExact || wide_a16 == WideA16::kBf16 || wide_a16 == WideA16::kA8 ||
+           (wide_a16 == WideA16::kExact || wide_a16 == WideA16::kBf16 || wide_a16 == WideA16::kBf16Wide || wide_a16 == WideA16::kA8 ||
             wide_a16 == WideA16::kLossless);
 }
 
@@ -306,6 +306,7 @@ struct ExpertsWorkspace {
                                   // row-pair narrow kernels (nvfp4_pass.cu's narrow_rows_a16.cuh)
     std::uint8_t* h_rows;         // [entries][a16_h_row_bytes(shape)]: BF16 h, rewritten as limbs for wide entries;
                                   // kBf16: BF16 [entries][shape.intermediate] (its only activation plane)
+    std::uint8_t* narrow_h;       // kBf16Wide: [max_jobs][kMixedExactColumns][a16_h_row_bytes(shape)], h_rows of its exact jobs; h_emax alike
     std::int32_t* x_emax;         // [columns]: column exponent of each token's x
     std::int32_t* h_emax;         // [entries]: column exponent of each wide entry's h (and each narrow entry's on
                                   // a GGUF bank's tensor-core route)

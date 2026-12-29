@@ -327,7 +327,8 @@ rate file causes a fresh calibration on the first load of the tall route.
 **The up matrices stream** at up to 8 columns: one block an SM copies them through a ring of six stages into integer tensor cores, where the
 kernel before held 163 registers a thread and an SM ran one short block at a time.
 
-**Prompts.** By default the experts run on BF16 tensor cores over exactly widened weights (`mxfp4-bf16-prompt`). `--a8-activations` uses MXFP8
+**Prompts.** By default the experts run on BF16 tensor cores over exactly widened weights (`mxfp4-bf16-prompt`), except those the CPU
+may take (section 11), which keep the exact sums on either side. `--a8-activations` uses MXFP8
 inputs, and `--expert-a4-activations` 4-bit ones in prompts. Both are approximate options. In calls of up to 64 tokens, whose missing
 experts the CPU may take, `--a8-activations` rounds the inputs to MXFP8 and then sums exactly, on the GPU as on the CPU: a token's bits
 do not depend on where its experts are or on the draft beside it. Longer calls sum in FP32 on the tensor cores.
@@ -406,10 +407,12 @@ calls still take serial passes. At 80 slots this costs 48 × 3,342,336 bytes (15
 **Prefill.** With a context of at least 4,096 tokens a chunk is 4,096 tokens (128 with `fp8-blocked` KV), and up to 16,384 with INT8 KV. A lone
 request's call takes two such chunks where the expert cache can lend its workspace: each layer's experts then cross PCIe once for
 32,768 tokens. A call of 1,536 tokens or more copies each layer's likeliest missing experts ahead of its router, 64 to 320 a layer by
-width. That changes time only. In calls of up to 1,535 tokens the CPU takes the missing experts that few tokens read.
-Both sides compute those experts exactly, so an expert's placement changes no bit. From 512 tokens such a call also copies
-up to 96 experts a layer ahead, by a guess: while a routed layer computes, its input goes through the next routed layer's router
-too, and the experts that more than eight tokens of the guess read cross PCIe at once (`RouteGuess`). The planner counts them as
+width. That changes time only. In calls of up to 14,336 tokens the CPU takes missing experts that few tokens read, one job
+for every eight tokens of an expert. Both sides compute those experts exactly, so an expert's placement changes no bit. Up to 1,535 tokens
+every expert has the exact sums and the CPU may take those of up to 32 tokens. In wider calls the experts of at most 16 tokens
+have them and the others the BF16 kernels (`PromptExperts::Mixed`). From 512 tokens such a call also copies
+experts ahead, by a guess (96 a layer, 192 from 4,096 tokens and 288 from 8,192): while a routed layer computes, its input goes
+through the next routed layer's router too, and the experts that more than 16 tokens of the guess read cross PCIe at once (`RouteGuess`). The planner counts them as
 the link's work, so the CPU's share stays as it was. The guess chooses copies, never what is computed. For Dense8 with INT8 KV,
 a pinned tall bank and A16 experts, if the CPU team's measured single-column rate in bytes/s is at least
 twice the link rate, the planner charges three times the bulk transfer cost through 512 columns and twice
@@ -424,11 +427,14 @@ added to collect a batch. A group uses the same workspace loan, staging buffers 
 The mixers, KV maps, draft history and snapshots belong to each lane. The group selects the expert arithmetic of its
 individual units, which must agree. Thus four 800-token units still use the exact products of the CPU-shared route
 even though one 3,200-token prompt would take the BF16 kernels. Exact groups stop at 4,096 columns and the Program
-checks the loan for their own scratch. BF16 groups can fill the available prompt chunk.
+checks the loan for their own scratch. BF16 groups can fill the available prompt chunk. Mixed sums (§9.8) go by how many of a
+call's tokens an expert takes, so a call that has them holds one request's: sharing a call changes no bit. With more than four lanes prompts of
+1,536 tokens or more keep the BF16 sums for every expert and go on sharing calls, which serves many of them at once sooner.
 
 **Two shared boundaries in one prompt.** On a two-lane server with INT8 KV and a pinned expert bank,
 `prefill-groups` also lets a text prompt cover two successive shared boundaries in one call while the
-other lane is idle. Each section must already use BF16 experts and contain at least 1,536 tokens.
+other lane is idle. Each section must contain at least 1,536 tokens. Both take the BF16 sums for every
+expert, in one call or, beside an active lane, in two.
 Both must fit together in the current chunk and stop before sampling. A request that arrives during
 the call can wait until the second boundary. No new device storage is reserved.
 
@@ -1103,6 +1109,51 @@ rounds, about 3 ms a reply after a short prompt and 22 ms after a cold one.
 | 13,700 | | | | 1,254 | 1,227 | 1,252 |
 | 15,700 | | | | 1,336 | 1,238 | 1,266 |
 
+### 16.15 The CPU in long prompt calls (night of 29 December)
+
+A call of 1,536 tokens or more left the CPU idle: its experts ran on the BF16 kernels, whose bits the CPU does not make. One of 6,082 tokens misses
+216 experts a layer, many of them read by a few tokens, at 121 µs each on the link. Two changes:
+
+- **Mixed sums.** In calls of 1,536 to 14,336 tokens an expert of at most 16 tokens keeps the exact sums of decoding, whether the GPU or the
+  CPU computes it. The others stay on the BF16 kernels. This rounds less than before. A whole chunk of 16,384 tokens took 3 to 5 % longer
+  so and keeps the BF16 kernels alone.
+  A server of more than four lanes keeps them too (§11, prefill groups).
+- **CPU jobs of more than eight tokens.** An expert of 9 to 32 tokens is offered as one job for every eight. The planner prices them as
+  it does the others. It helps the shorter calls too, whose bits it does not change.
+
+Control `9cec035bf`, the conditions of section 16.14, 48 fixed requests, two starts an arm in ABBA order. Prompt time, ms:
+
+| Uncached tokens (requests) | Control | Mixed sums | and wider jobs | and `mxfp4-bf16-short-prompt` |
+|---|---:|---:|---:|---:|
+| 129-256 (3) | 162.4 | 150.9 | 147.2 (−9.4%) | 130.2 (−19.8%) |
+| 257-512 (9) | 218.6 | 204.2 | 191.4 (−12.4%) | 159.1 (−27.2%) |
+| 513-1,024 (13) | 289.7 | 279.9 | 261.7 (−9.7%) | 233.4 (−19.5%) |
+| 1,025-1,535 (6) | 384.1 | 374.7 | 371.6 (−3.3%) | 314.0 (−18.2%) |
+| 1,536-4,096 (12) | 741.3 | 421.6 | 380.2 (−48.7%) | 380.8 (−48.6%) |
+| 4,097-16,384 (4) | 986.8 | 815.0 | 769.0 (−22.1%) | 770.6 (−21.9%) |
+| 28,000 (1) | 2,602.5 | 2,559.6 | 2,541.1 (−2.4%) | 2,534.8 (−2.6%) |
+| All (48) | 499.4 | 397.0 | 374.5 (−25.0%) | 352.6 (−29.4%) |
+
+The mean first token went from 516.4 to 392.2 ms (−24.1%), by request between −54% and +5%. The slowest change of a prompt was +8% (one of
+1,025 to 1,535 tokens). Decode took 5.377 ms a round against 5.364 (+0.2%). The replies differ from the control's, as the rounding does.
+
+**Quality.** `infernix-perplexity`, windows of 4,096 tokens in one call each, INT8 KV, against the saved logits of `--lossless` (BF16 KV). On the first eight texts the
+KL rose by 4.2 % from the build before. So the rule was written down before a second run on sixteen new texts, two of each of eight kinds: on the new texts, and on all together,
+at most 0.15 points more positions with another top choice, +3 % KL, and +2 % KL with each position capped at 0.1. Mixed sums against the control, 95 % intervals from resampled windows:
+
+| Texts (positions) | Other top choice | KL | KL, capped | Perplexity |
+|---|---:|---:|---:|---:|
+| Sixteen new (170,244) | +0.06 points [+0.01, +0.12] | +0.3 % [−1.7, +2.4] | −0.1 % [−2.0, +1.7] | 3.7314 → 3.7305 (`--lossless` 3.7298) |
+| First eight (74,332) | −0.02 [−0.10, +0.06] | +4.2 % [+0.9, +8.3] | +2.4 % [+0.1, +4.9] | 3.4400 → 3.4407 |
+| All (244,576) | +0.04 [−0.01, +0.08] | +1.3 % [−0.5, +3.3] | +0.6 % [−0.9, +2.1] | |
+
+The rule is met. A rise of up to 3.3 % is not excluded. Every expert on the exact sums would give −1.1 % [−3.0, +0.9] on all texts, so neither form can be told from the control. The mean KL is 0.0016 on the
+new texts and 0.0013 to 0.0014 on the first.
+
+`mxfp4-bf16-short-prompt` takes the mixed sums to calls of 129 to 1,535 tokens (the prompt table's last column). Those have the exact sums for every expert by default, so it
+rounds more, and stays opt-in. In calls of 1,024, against the exact sums: other top choices +0.03 points [−0.02, +0.08], KL +0.9 % [−0.7, +2.6], capped +0.9 % [−0.5, +2.4] on
+all texts, and +0.07 [+0.02, +0.13], +1.4 % and +1.6 % on the new ones.
+
 ## 17. Tried and left out
 
 | Idea | Result |
@@ -1110,7 +1161,7 @@ rounds, about 3 ms a reply after a short prompt and 22 ms after a cold one.
 | Waiting for the router before the mixer in calls from 1,536 tokens | prompts +0.0 to +0.8 % |
 | The guess at 1,536 to 4,096 tokens, where the CPU takes no share | prompts 5.2 % slower |
 | The CPU taking experts of few tokens in whole calls of 16,384 | prompts 0.6 to 0.8 % slower: the records copied ahead are already those experts |
-| Prompt experts on two MXFP8 terms, four kernel forms | the kernel 0 to 7 % slower up to 4,096 columns, prompts +0.2 % there and −3 % from 8,800 tokens. The link bounds a call, not this kernel |
+| Prompt experts on two MXFP8 terms, the first three of four kernel forms | the kernel 9 % faster to 7 % slower than BF16's, by size |
 | Compressing the experts without loss for the link | at most 7.6 % smaller |
 | A DFlash2 drafter in place of MTP | 277.9 tok/s against 344.9, ahead only on JSON. Even perfect round lengths would give 358 |
 | A retrained MTP block | 1,852 rounds against 1,848 |

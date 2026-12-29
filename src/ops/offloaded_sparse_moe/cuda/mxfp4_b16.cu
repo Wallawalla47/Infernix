@@ -82,10 +82,10 @@ struct Args {
     ExpertLoraHook lora; // MoeExpertSource::lora
 };
 
-// The pass's work tiles in job order. At most kMaxPassJobs jobs a pass, so two rounds of 256.
+// The pass's work tiles in job order, of the jobs of more than `least` columns. At most kMaxPassJobs jobs a pass, so two rounds of 256.
 constexpr int kPlanThreads = 256;
 __global__ void __launch_bounds__(kPlanThreads)
-    plan_kernel(MoeDispatch d, int base, int jobs, int columns, std::int32_t* tiles, std::int32_t* count) {
+    plan_kernel(MoeDispatch d, int base, int jobs, int columns, int least, std::int32_t* tiles, std::int32_t* count) {
     __shared__ int counts[kPlanThreads];
     const int id = static_cast<int>(threadIdx.x);
     const int live = min(base + jobs, *d.job_count);
@@ -95,7 +95,8 @@ __global__ void __launch_bounds__(kPlanThreads)
         int n = 0;
         if (job < live) {
             const int expert = d.jobs[job];
-            n = (d.offsets[expert + 1] - d.offsets[expert] + columns - 1) / columns;
+            n = d.offsets[expert + 1] - d.offsets[expert];
+            n = n > least ? (n + columns - 1) / columns : 0;
         }
         counts[id] = n;
         __syncthreads();
@@ -342,7 +343,8 @@ void launch_pass_mxfp4_b16(const bf16* x, const MoeDispatch& dispatch, const Moe
                            const offloaded_moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
                            int columns) {
     const int tile = wide::b16_tile_columns(columns);
-    plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, base, jobs, tile, layout.tiles, layout.pass_tiles);
+    const int least = source.wide_a16 == offloaded_moe::WideA16::kBf16Wide ? offloaded_moe::kMixedExactColumns : 0; // the exact pass has those
+    plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, base, jobs, tile, least, layout.tiles, layout.pass_tiles);
     CUDA_CHECK(cudaGetLastError());
     const Args args{dispatch, job_records, x, reinterpret_cast<std::uint16_t*>(layout.h_rows),
                     reinterpret_cast<std::uint16_t*>(outputs), source.ggml.relu2, layout.tiles, layout.pass_tiles, top_k, source.lora};

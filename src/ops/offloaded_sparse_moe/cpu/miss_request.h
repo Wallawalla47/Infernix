@@ -10,6 +10,7 @@ namespace infernix::ops::offloaded_moe {
 
 inline constexpr int kMaxCpuJobs        = 512;  // CPU-served experts per layer call (a prefill call's CPU share: up to every expert)
 inline constexpr int kMaxCpuColumns     = 8;    // columns per CPU-served expert (the narrow route's n)
+inline constexpr int kMaxCpuSplitColumns = 32; // columns of an expert that several jobs serve (MoeCpuChannel::max_split_columns)
 inline constexpr int kMaxCpuCallColumns = 4096; // columns of a CPU-served call (decode: 8 lanes x width 16; prefill: one chunk)
 inline constexpr int kMaxCpuXColumns    = 4096; // x columns one request publishes (compacted: at most jobs x columns per job)
 // The widest gated prefill call whose CPU share the plan compacts (Flash-Next's split): its CPU experts still publish at

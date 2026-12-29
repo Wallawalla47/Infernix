@@ -298,6 +298,7 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
                                    : std::min<std::uint32_t>(n, static_cast<std::uint32_t>(generated_limit()));
     }
     if (!l.prefix.taps.empty()) { n = std::min(n, l.prefix.taps.front().position - l.processed); } // below replay_end: a cut's
+    (void)pair_boundaries(l, static_cast<int>(n)); // the sums the prompt's own calls had
     run({&s, 1}, n, false, false);
     if (l.gate.cut() && l.processed < l.prompt) { l.gate.cut_tokens += std::min(n, l.prompt - l.processed); }
     l.processed += n;
@@ -413,7 +414,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
         time();
         return result;
     }
-    if (const int second = second_boundary(s, n)) {
+    if (const int second = pair_boundaries(l, static_cast<int>(n)); second && shares_boundaries(s)) {
         const auto spare = 1U - s.lane;
         run_boundaries(s, n, second, spare);
         result.processed_prompt_tokens = n + second;

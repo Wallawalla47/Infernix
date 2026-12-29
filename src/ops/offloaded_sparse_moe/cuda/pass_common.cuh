@@ -219,6 +219,7 @@ inline bool fp8_b16_lined(const MoeExpertSource& source, int columns, int max_jo
 inline bool forked(const MoeExpertSource& source, std::int32_t max_jobs, std::int32_t columns) {
     // The BF16 prompt route runs its own serial passes (moe_experts).
     return source.fork_stream != nullptr && source.staging_slots > 0 && source.wide_a16 != moe::WideA16::kBf16 &&
+           source.wide_a16 != moe::WideA16::kBf16Wide &&
            !fp8_b16_in_place(source, columns) && max_jobs <= std::min(source.staging_slots, 512) && moe::route_width(source, columns) <= narrow_call_columns(source);
 }
 
@@ -353,8 +354,9 @@ __device__ __forceinline__ PassJob pass_job(const Args& a, int job, uint4 (&line
 struct CpuCall {
     std::int32_t pending; // the published sequence, 0 when nothing was published
     std::int32_t jobs;
-    std::int32_t job[offloaded_moe::kMaxCpuJobs];
+    std::int32_t job[offloaded_moe::kMaxCpuJobs]; // | which kMaxCpuColumns of its entries << kCpuPartShift
 };
+constexpr int kCpuPartShift = 24;
 
 // Device bookkeeping of a call's fetch request (MoeFetchChannel), in the caller's workspace after
 // its CpuCall. Written by fetch_plan_kernel; the stage kernels of the call's passes share it.

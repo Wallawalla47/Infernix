@@ -191,7 +191,10 @@ struct Mxfp4Args {
     bf16* outputs;              // [entries][hidden]
     PassPhase phase;
     int job_wait;               // 1: down CTAs wait for their job's h count; 0: the PDL wait
+    // The integer tiles (mxfp4_a16_mma.cuh). Not 0: only jobs of at most `most` entries, whose h rows and exponents lie `most` a job.
+    int most = 0;
 };
+__device__ __forceinline__ int mxfp4_h_row(int most, int job, int first, int column) { return most ? job * most + column : first + column; }
 
 // A job as a pass reads it: its record (null: another pass's or the CPU's), its entries and, in calls of at most kJobLineColumns
 // columns, the column of each.
@@ -543,6 +546,13 @@ void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& sourc
     }
     Mxfp4Args args{dispatch, source, top_k, job_records, flags, base, layout.x_limbs, layout.x_emax,
                    reinterpret_cast<std::uint16_t*>(layout.h_rows), layout.job_ctas, outputs, phase};
+    if (source.wide_a16 == moe::WideA16::kBf16Wide) { // the jobs that launch_pass_mxfp4_b16 leaves
+        require(columns >= 128 && part == PassPart::Both, "experts: the mixed prompt route takes calls of at least 128 columns");
+        args.h_rows = reinterpret_cast<std::uint16_t*>(layout.narrow_h);
+        args.most   = moe::kMixedExactColumns;
+        nano_integer::launch(args, layout.h_emax, jobs, columns, tall, stream);
+        return;
+    }
     // The exact 16x8 tiles amortize their activation encoding
     // at 128 columns (§9.8). Split passes keep BF16 h until down.
     if (columns >= 128 && part == PassPart::Both) {

@@ -1531,7 +1531,6 @@
   "_ZN8infernix3ops9a8_linear_GLOBAL__N__ggml_linear_a8_tiled_cu22tiled_mma_mixed_kernelILNS_5QTypeE11ELS4_12ELi4EEEvNS1_7A8GroupEiPKiiiiii": {"stack": 8, "local": 0, "stl": 2, "ldl": 2},
   "_ZN8infernix3ops9a8_linear_GLOBAL__N__ggml_linear_a8_tiled_cu22tiled_mma_mixed_kernelILNS_5QTypeE12ELS4_13ELi4EEEvNS1_7A8GroupEiPKiiiiii": {"stack": 16, "local": 0, "stl": 3, "ldl": 3},
   "_ZN8infernix3ops9a8_linear_GLOBAL__N__ggml_linear_a8_tiled_cu22tiled_mma_mixed_kernelILNS_5QTypeE12ELS4_17ELi4EEEvNS1_7A8GroupEiPKiiiiii": {"stack": 16, "local": 0, "stl": 3, "ldl": 3},
-  "_ZN8infernix3ops9moe_nvfp412nano_integer4tileILb0ELi1ELb1ELb0EEEvNS1_9Mxfp4ArgsEPKi": {"stack": 8, "local": 0, "stl": 1, "ldl": 1},
   "_ZN8infernix3ops9moe_nvfp412nano_integer4tileILb0ELi2ELb0ELb0EEEvNS1_9Mxfp4ArgsEPKi": {"stack": 16, "local": 0, "stl": 2, "ldl": 2},
   "_ZN8infernix3ops9moe_nvfp412nano_integer4tileILb0ELi2ELb1ELb0EEEvNS1_9Mxfp4ArgsEPKi": {"stack": 8, "local": 0, "stl": 1, "ldl": 1},
   "_ZN8infernix3ops9moe_nvfp419gate_up_rows_kernelINS0_13offloaded_moe14ExpertGeometryILi2560ELi640EEELi3ELb0EEEvNS1_8RowsArgsE": {"stack": 8, "local": 0, "stl": 1, "ldl": 1},

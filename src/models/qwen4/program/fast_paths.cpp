@@ -1011,7 +1011,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
                options.kv_cache != KvCacheStorage::Bf16Packed && !options.dynamic_lora();
     case FastPath::Q8DualInt8Input: return false; // Qwen3.6-35B-A3B only (the Qwen3.5 family's input projections)
     case FastPath::Bf16PromptMma:
-    case FastPath::Mxfp4Bf16Prompt: return false; // Mistral 5 only
+    case FastPath::Mxfp4Bf16Prompt:
+    case FastPath::Mxfp4Bf16ShortPrompt: return false; // Mistral 5 only
     // Qwen3.5's dense causal attention only (Flash-Next attends through QSA).
     case FastPath::Bf16PromptSplit: return false;
     // Every Flash-Next artifact's BF16 router (512 experts plus the shared expert's score).

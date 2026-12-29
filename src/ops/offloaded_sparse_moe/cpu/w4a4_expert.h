@@ -233,8 +233,10 @@ enum class WideA16 : std::uint8_t {
     kBf16,
     kFp8Pair,
     kFp8Pair2H1,
-    kA4Residual3H2
+    kA4Residual3H2,
+    kBf16Wide // MXFP4 banks: kBf16 for experts of more than kMixedExactColumns columns, kExact (the CPU's sums) for the others
 };
+inline constexpr int kMixedExactColumns = 16;
 
 // The narrow route of 16-bit-activation experts (calls of at most kMaxColumns columns per expert:
 // decode and verification) and of the CPU engine: kExact, the exact limb arithmetic of §16.2.1;

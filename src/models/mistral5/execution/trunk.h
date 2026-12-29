@@ -33,7 +33,8 @@ struct TrunkWorkspace {
 // supplies both selectors. The caller owns the position and append tables.
 // The routed experts' arithmetic in prompt and scoring calls. Decode and
 // verification always take the exact A16 route.
-enum class PromptExperts : std::uint8_t { A16, Bf16, A4 };
+// Mixed: A16 (the CPU's sums) for experts of at most kMixedExactColumns of the call's columns, Bf16 for the others.
+enum class PromptExperts : std::uint8_t { A16, Bf16, Mixed, A4 };
 
 // The widest call whose missing experts the CPU may take, prompts of 16-bit experts aside.
 inline constexpr int kCpuSharedColumns = 64;
