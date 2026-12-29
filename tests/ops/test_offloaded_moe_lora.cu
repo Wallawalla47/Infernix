@@ -310,7 +310,17 @@ public:
         if (dx_.read(x_.size()) != x_) { out += " x"; }
         if (ids_.read(host_ids_.size()) != host_ids_) { out += " ids"; }
         const std::size_t bytes = static_cast<std::size_t>(bank_.stride) * kRecords;
-        if (bank_.frames->read(bytes) != std::vector<std::uint8_t>(bank_.host->host, bank_.host->host + bytes)) { out += " frames"; }
+        const std::vector<std::uint8_t> got = bank_.frames->read(bytes);
+        if (!std::equal(got.begin(), got.end(), bank_.host->host)) { // where, and whether a second read has it too: a stray write or a bad read
+            std::size_t n = 0, first = bytes, last = 0;
+            for (std::size_t i = 0; i < bytes; ++i) {
+                if (got[i] != bank_.host->host[i]) { ++n, first = std::min(first, i), last = i; }
+            }
+            char text[240];
+            std::snprintf(text, sizeof(text), " frames (%zu bytes, %zu to %zu of %zu, stride %llu, %02x for %02x; a second read %s)", n, first, last, bytes,
+                          static_cast<unsigned long long>(bank_.stride), got[first], bank_.host->host[first], bank_.frames->read(bytes) == got ? "agrees" : "differs");
+            out += text;
+        }
         return out;
     }
 
