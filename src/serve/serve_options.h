@@ -265,6 +265,7 @@ struct ServeOptions {
     bool greedy                 = false; // --greedy: force temperature 0 (exact argmax)
     product::LogLevel log_level = product::LogLevel::Info;
     bool gpu_step_trace = false; // EngineOptions::gpu_step_trace
+    std::uint32_t gpu_awake_seconds = 0; // EngineOptions::gpu_awake_seconds
     std::string log_file; // --log-file PATH: duplicate log records to a plain file beside the console
 
     // Exact process argv for the server-start record. Secret-bearing option values are redacted

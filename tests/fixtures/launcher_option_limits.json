@@ -59,6 +59,7 @@
     "--loop-cd-omega": {"min": 0},
     "--request-log-max-mib": {"min": 1},
     "--request-log-keep": {"min": 0, "max": 1000, "default": 4},
+    "--gpu-awake-seconds": {"min": 0, "max": 3600},
     "--log-stats-interval-ms": {"min": 0, "default": 5000}
   },
   "models": {

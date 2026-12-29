@@ -284,6 +284,10 @@ struct EngineOptions {
     // stand still once nothing has finished for a second. It costs a little speed and some VRAM and leaves the model's
     // kernels as they are. For the whole process, from the first Engine or plan that asks for it.
     bool gpu_step_trace = false;
+    // Generation (--gpu-awake-seconds; 0: off): so long after the Engine's last work the GPU's clocks are held up, by one SM kept busy
+    // half of the time (core/clock_hold.h). The driver lowers them after about five seconds without work, and the next request's first
+    // token waits for them. Changes no output. It draws about 75 W more than an idle RTX 5090 meanwhile.
+    std::uint32_t gpu_awake_seconds = 0;
     // Qwen3.8-Flash-Next and Mistral 5 Nano, approximate (--expert-tail-skip R, 1..9, 0 off).
     // Nano needs CPU assistance and limits skips to jobs of at most eight entries. In decode and verification
     // rounds, a routed expert not resident in VRAM that every token of the round routes at top-10

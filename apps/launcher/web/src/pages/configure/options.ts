@@ -1483,6 +1483,17 @@ const LOGGING: FormSection = {
       more: true,
     },
     {
+      kind: "number",
+      flag: "--gpu-awake-seconds",
+      label: "Hold GPU clocks (s)",
+      help: "How long the server holds the GPU's clocks up after its last request. An idle GPU lowers them after about 5 seconds, and the next reply then starts 0.1 to 0.2 s later. Holding them takes about 75 W on an RTX 5090. 0 (default) leaves the clocks to the driver.",
+      usage: "Set 30 to 120 when an agent's tools run for some seconds between its requests. Leave at 0 to save power.",
+      placeholder: "0 (default: off)",
+      min: 0,
+      max: 3600,
+      more: true,
+    },
+    {
       kind: "switch",
       flag: "--gpu-step-trace",
       label: "GPU step trace",

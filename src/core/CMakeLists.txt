@@ -47,6 +47,7 @@ add_library(infernix_core STATIC
   decode_graph_gate.cu
   gpu_steps.cu
   gpu_steps_report.cpp
+  clock_hold.cu
   graph_node_name.cpp
 )
 if(INFERNIX_PDL_SKEW)

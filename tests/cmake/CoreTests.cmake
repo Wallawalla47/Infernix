@@ -118,6 +118,8 @@ infernix_add_test(infernix_gpu_steps_report_test CPU SOURCES "${CMAKE_CURRENT_LI
 infernix_add_test(infernix_gpu_steps_test GPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_gpu_steps.cu"
   LIBRARIES infernix_core)
 set_tests_properties(infernix_gpu_steps_test PROPERTIES SKIP_RETURN_CODE 77)
+infernix_add_test(infernix_clock_hold_test GPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_clock_hold.cu"
+  LIBRARIES infernix_core)
 
 if(INFERNIX_PDL_SKEW)
   # The PDL skew build's graph skew (core/pdl_skew.h): stale reads before the wait, none after it.

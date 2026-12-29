@@ -117,6 +117,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--ram-free-mib"},
     ServeOptionArity{"--ram-resize"},
     ServeOptionArity{"--keep-awake"},
+    ServeOptionArity{"--gpu-awake-seconds"},
     ServeOptionArity{"--cpu-rates"},
     ServeOptionArity{"--expert-ram-mib"},
     ServeOptionArity{"--expert-ram-layout"},
@@ -634,6 +635,11 @@ std::string serve_usage_text(const char* argv0) {
            "                             request runs, or within ten minutes of the last\n"
            "                             one (an agent's tools run between its requests);\n"
            "                             the screen may still turn off. No effect on Linux\n"
+           "  --gpu-awake-seconds N      hold the GPU's clocks up for N seconds after the\n"
+           "                             last request, 0 to 3600 (default 0: off). An idle\n"
+           "                             GPU lowers them after about 5 s, and the next\n"
+           "                             reply then starts 0.1 to 0.2 s later. Holding\n"
+           "                             them takes about 75 W on an RTX 5090\n"
            "  --cpu-rates saved|measure  Qwen4 and Mistral 5 CPU expert teams. Saved\n"
            "                             (default) uses matching rates beside the expert\n"
            "                             state or measures on first use. Measure probes\n"
@@ -1148,6 +1154,11 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
             const std::string mode = require_value("--keep-awake");
             if (mode != "on" && mode != "off") { throw std::invalid_argument("--keep-awake must be on or off"); }
             options.keep_awake = mode == "on";
+            continue;
+        }
+        if (arg == "--gpu-awake-seconds") {
+            options.gpu_awake_seconds = static_cast<std::uint32_t>(parse_nonnegative_int(require_value("--gpu-awake-seconds"), "gpu-awake-seconds"));
+            if (options.gpu_awake_seconds > 3600) { throw std::invalid_argument("--gpu-awake-seconds must be in [0,3600]"); }
             continue;
         }
         if (arg == "--gpu-step-trace") {
