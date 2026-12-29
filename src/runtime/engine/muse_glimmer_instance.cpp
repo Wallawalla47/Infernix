@@ -37,9 +37,6 @@ constexpr std::uint32_t kLosslessChunk = 256; // a call's exact attention over a
 constexpr std::uint32_t kScoreRows    = 64;
 // What the kernels' images take as they load, beyond the pages planned_start_device_bytes counts.
 constexpr std::uint64_t kKernelAllowance = 16ULL << 20, kLosslessKernelAllowance = 64ULL << 20;
-// A captured graph's executable: an estimate until the start measures them (MemorySummary names both).
-// A start with one graph measured 4 MiB with 8-bit weights, one with fourteen 10.
-constexpr std::uint64_t kGraphAllowance = 3ULL << 20, kFirstGraphExtra = 1ULL << 20;
 
 void refuse(bool condition, const char* what) {
     if (condition) { throw std::invalid_argument(std::string("Muse Glimmer 1.5: ") + what); }
@@ -424,7 +421,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
         return drafted ? DFlash2Drafter::device_bytes(spec.context, spec.lanes, spec.chunk, call_widths(spec).back(), options.head_screens, spec.trees()) : 0;
     };
     const auto graph_bytes = [&](const ProgramSpec& spec) -> std::uint64_t {
-        return graphs ? kFirstGraphExtra + kGraphAllowance * graph_count(spec) * gpu_steps::graph_memory_share() : 0;
+        return graphs ? models::muse_glimmer::graph_bytes(spec, gpu_steps::graph_memory_share()) : 0; // an estimate until the start measures them (MemorySummary names both)
     };
     // Everything beside the weights with the smallest pool.
     const auto floor_bytes = [&](const ProgramSpec& spec) -> std::uint64_t {

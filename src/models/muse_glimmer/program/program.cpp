@@ -62,6 +62,27 @@ std::uint32_t graph_count(const ProgramSpec& spec) {
     return 2 * calls + stock + spec.lanes * (trees != 0 ? static_cast<std::uint32_t>(kDraftDepths.size()) + 1 : 1);
 }
 
+// Bounds of what 20 starts took (RTX 5090, 29 December 2026, INT8 KV), MiB used:
+//   without a drafter 2 (one graph) and 4 (four); with chains 6 (five); with trees and no reply tiles, 8-bit weights included, 12 to 22 (16 to 34).
+//   Reply tiles of two terms: 18 with calls of up to 64 columns (16 graphs), 54 with 96 (18), and with 128 96, 98, 102 and 114 (20, 26, 38 and 62 graphs: 1, 2, 4 and 8 lanes);
+//   those of BF16 values 24 with 96 columns (18), and with 128 70 and 76 (20 and 38).
+// So the graphs themselves take about half a MiB each, and the tiles' two widest calls a fixed amount, however many graphs there are. An adapter on the MLP takes another
+// route than the tiles (22 MiB with 128 columns); the plan does not look at which layers it adapts.
+std::uint64_t graph_bytes(const ProgramSpec& spec, std::uint32_t share) {
+    constexpr std::uint64_t kMiB = 1ULL << 20, kFirst = 8 * kMiB, kEach = 1 * kMiB;
+    const std::vector<std::uint32_t> rows = tree_call_rows(spec);
+    const std::uint32_t columns           = rows.empty() ? 0 : rows.back() * kRowColumns;
+    std::uint64_t tiles                   = 0;
+    if (columns >= 96) {
+        switch (spec.reply_tiles()) {
+        case ReplyTiles::None: break;
+        case ReplyTiles::Terms: tiles = (columns >= 128 ? 84 : 42) * kMiB; break;
+        case ReplyTiles::Bf16: tiles = (columns >= 128 ? 56 : 10) * kMiB; break;
+        }
+    }
+    return (kFirst + kEach * graph_count(spec)) * share + tiles;
+}
+
 ProgramLayout plan_program(const ProgramSpec& spec) {
     if (spec.lanes == 0 || spec.lanes > kMaxLanes || spec.context == 0 || spec.context > kTargetMaxContext ||
         spec.chunk == 0 || spec.chunk > spec.context || spec.drafts >= kMaxDraftWidth ||

@@ -106,8 +106,9 @@ every KV format, so the start counts as one whose prompts differ (`prompts_diffe
 `--a8-activations`, its calls run on tiles made for few columns: `nvfp4_reply_tile.cuh` has what they share with those of BF16 values, `nvfp4_terms_tile.cuh` the
 arithmetic, `nvfp4_terms_tile.h` the contract. The gate and up projection keeps every bit of the prompts' tiles; the down projection sums three slices of K apart, which
 rounds four outputs in a thousand the other way and is no less exact (`infernix_linear_nvfp4_terms_tile_test`). The residual step writes the input as the tile's records
-(`NextPlanes::Form::Records`). Rounds may also have 48 or 96 columns (`tree_call_rows`). With a drafter that takes 16 MiB more for one request and 22 for four: the graphs of those widths
-and the slices' sums.
+(`NextPlanes::Form::Records`). Rounds may also have 48 or 96 columns (`tree_call_rows`). The tiles' calls of 96 and 128
+columns take device memory of their own as they first run, 78 MiB together (50 with BF16 values), however many graphs there are; a graph itself takes about half a MiB
+(29 December 2026, `graph_bytes`, which bounds both; `infernix_muse_glimmer_graph_memory_real_test` holds it to that).
 
 **Attention.** A row's keys are folded in segments, always in the same order, so a thread block can do all of a row's segments or a
 few of them with the same result. A call of up to 16 tokens cuts every block over the SMs. A wider one does so with the blocks that do

@@ -76,6 +76,12 @@ infernix_add_test(infernix_muse_glimmer_gate_real_test GPU
   LIBRARIES infernix_engine infernix::json)
 set_tests_properties(infernix_muse_glimmer_gate_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# The room planned for the CUDA graphs against what they take, on the real artifact.
+infernix_add_test(infernix_muse_glimmer_graph_memory_real_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_graph_memory_real.cpp"
+  LIBRARIES infernix_engine)
+set_tests_properties(infernix_muse_glimmer_graph_memory_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # Native DFlash2 contract only: no artifact payloads, CUDA execution, or Engine dispatch.
 infernix_add_test(infernix_muse_glimmer_dflash2_native_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dflash2_native.cpp"

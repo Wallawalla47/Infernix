@@ -116,6 +116,8 @@ struct ProgramLayout {
 [[nodiscard]] std::vector<std::uint32_t> tree_call_rows(const ProgramSpec& spec);
 // Graphs start_graphs() captures (the drafter's included).
 [[nodiscard]] std::uint32_t graph_count(const ProgramSpec& spec);
+// Device memory that start_graphs() may take: the captured graphs, `share` times as much with --gpu-step-trace, and what the first runs of their kernels load.
+[[nodiscard]] std::uint64_t graph_bytes(const ProgramSpec& spec, std::uint32_t share);
 
 class Program {
 public:
