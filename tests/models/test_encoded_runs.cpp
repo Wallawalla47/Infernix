@@ -167,7 +167,8 @@ void run() {
         bench.read(request({{3, 0, 8}}, 8, 8), 0, 8);
         int units = 0;
         while (!bench.prepare(a)) {
-            check(!bench.has(a), "a picture still being encoded counts as encoded");
+            // Both images are encoded once the last step of the second is enqueued, though that prepare() still says false.
+            check(bench.has(a) == (units + 1 == 2 * kSteps), "has() does not follow the pictures' last step");
             check(++units < 100, "a prompt computed again never has all of its images");
         }
         check(bench.has(a), "an encoded picture does not count as encoded");

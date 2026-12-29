@@ -518,6 +518,7 @@ int check_memory_exhausted(const infernix::DeviceContext& ctx) {
     };
     const auto value = [&] {
         int host = 0;
+        (void)cudaStreamSynchronize(ctx.stream); // the fills run on a stream that a plain copy does not wait for
         (void)cudaMemcpy(&host, word, sizeof(int), cudaMemcpyDeviceToHost);
         return host;
     };
