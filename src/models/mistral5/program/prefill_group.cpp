@@ -78,6 +78,8 @@ int Program::group_unit(SequenceHandle s) const noexcept {
     // A short request pays more waiting for its companions than it saves on transfers.
     // The short tail after a longer request's snapshot can still join the others.
     if (l.prompt - l.reused <= kResidentPromptColumns) { return 0; }
+    // A group ends at its members' snapshots. Their last tokens then share the next call.
+    if (const auto tap = tail_tap(l)) { return static_cast<int>(tap); }
     return static_cast<int>(next_prompt_call(l));
 }
 
@@ -128,7 +130,8 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     const auto stream = device_.stream;
     std::array<std::array<GdpState, 32>, kMaxLanes> states;
     std::array<TrunkCall::Segment, kMaxLanes> segments;
-    const bool complete = prefill_may_complete(rows.front());
+    const auto& front = lane(rows.front());
+    const bool complete = front.processed + static_cast<std::uint32_t>(group_unit(rows.front())) == front.prompt;
     const auto ids = plan_.ids.bind(backing_);
     int n = 0;
     for (int i = 0; i < count; ++i) {

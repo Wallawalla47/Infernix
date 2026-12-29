@@ -357,6 +357,13 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.sample = b.add(sample, 256, "sampler");
         if (options.context_cache.enabled && plan.state.windows.empty()) {
             plan.capture_stage = b.add(plan.prefix_image_bytes(), 256, "snapshot on its way to the Host");
+            if (!plan.dynamic_ablation && plan.prompt_experts != PromptExperts::A4) { // Program::tail_tap
+                std::size_t one = 0;
+                for (const auto* planes : {&plan.state.recurrent.conv, &plan.state.recurrent.recurrent}) {
+                    for (const auto& p : *planes) { one += (p.bytes / static_cast<std::size_t>(plan.lanes) + 255) / 256 * 256; }
+                }
+                plan.tail_state = b.add(one, 256, "recurrent state behind a snapshot");
+            }
         }
         plan.bytes = b.finish(256);
         return plan;

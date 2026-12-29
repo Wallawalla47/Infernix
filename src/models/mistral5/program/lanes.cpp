@@ -381,7 +381,23 @@ bool Program::probe_gate(SequenceHandle s) {
     return true;
 }
 
+std::uint32_t Program::tail_tap(const Lane& l) const noexcept {
+    const auto& taps = l.prefix.taps;
+    if (!plan_.tail_state.bytes || flags_ || taps.size() != 1 || taps[0].position + 1 != l.prompt || taps[0].position <= l.processed || l.media ||
+        l.replay_end || l.restart || l.gate.undecided() || l.gate.limit() || !l.options.requested_output_tokens) {
+        return 0;
+    }
+    const auto width = taps[0].position - l.processed;
+    if (width >= static_cast<std::uint32_t>(std::min(prompt_limit(), plan_.chunk))) { return 0; }
+    // The reply's first token must not take another arithmetic than in a call of its own. mxfp4-bf16-short-prompt asks for that
+    // of the wider calls. Without it no call under kAheadPromptColumns is mixed.
+    const int columns = static_cast<int>(width) + 1;
+    const auto experts = prompt_experts(columns);
+    return experts == prompt_experts(1) || (experts == PromptExperts::Mixed && columns < kAheadPromptColumns) ? width : 0;
+}
+
 std::uint32_t Program::next_prompt_call(const Lane& l) const noexcept {
+    if (const auto tap = tail_tap(l)) { return tap + 1; }
     auto n = std::min<std::uint32_t>(std::max(prompt_limit(), pair_limit(l)), l.prompt - l.processed);
     if (const auto probe = l.gate.limit()) { n = std::min(n, *probe + 1 - l.processed); }
     return l.prefix.taps.empty() ? n : std::min(n, l.prefix.taps.front().position - l.processed);
@@ -431,7 +447,14 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     result.processed_prompt_tokens = n;
     result.complete = l.processed + n == l.prompt;
     const bool sample = result.complete && l.options.requested_output_tokens != 0;
-    run({&s, 1}, n, false, sample);
+    const int tap = static_cast<int>(tail_tap(l));
+    // What the call publishes inside it goes again if the call, or the draw behind it, fails.
+    struct Withdraw {
+        bool& withdraw;
+        bool armed;
+        ~Withdraw() { withdraw = withdraw || armed; }
+    } published{l.prefix.withdraw, tap != 0};
+    run({&s, 1}, n, false, sample, false, nullptr, false, nullptr, {}, tap);
     l.processed += n;
     if (!sample) { index_copies(s.lane, l.processed); } // while the call runs; with a first token to draw, once that is launched (draw)
     if (probe) { l.gate.stock_tokens += n; }
@@ -447,6 +470,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     } else if (sample) {
         if (!l.options.readout_tokens.empty()) { result.readout.emplace(); }
         result.pending.emplace(draw({&s, 1}, false, masks, result.readout ? &*result.readout : nullptr));
+        published.armed = false;
     } else {
         sync();
         if (!result.complete) { capture_prefix(l, s.lane); }

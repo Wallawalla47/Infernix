@@ -449,7 +449,10 @@ ops::LoraLaneMask Program::head_lanes(const Tensor& selectors, int width) const 
 
 namespace {
 std::atomic<bool> prompt_loans{true};
+std::atomic<std::uint64_t> inside_calls{0};
 }
+
+std::uint64_t testing::snapshots_inside_calls() noexcept { return inside_calls.load(); }
 
 void testing::set_prompt_loans(bool available) { prompt_loans = available; }
 
@@ -482,7 +485,7 @@ int Program::pair_limit(const Lane& l) const noexcept {
 
 void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify,
                   runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths,
-                  std::span<const PinnedUpload> beside) {
+                  std::span<const PinnedUpload> beside, int tap) {
     const int batch = paths ? paths->count : static_cast<int>(rows.size());
     const int n = batch * width;
     if (batch < 1 || width < 1 || (verify ? !decode || !head || width < 2 : decode ? width != 1 : batch != 1)) {
@@ -505,7 +508,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     // Verification already has packed anchors and proposals on device.
     const PinnedUpload tokens{ids.data, input.data(), ids.bytes()};
     if (decode && !verify) { beside = {&tokens, 1}; }
-    const int lead = decode ? width : std::min(width, plan_.chunk); // a pair's first chunk, or the whole call
+    const int lead = decode ? width : tap ? tap : std::min(width, plan_.chunk); // a pair's first chunk, the tokens before a snapshot, or the whole call
     const bool sent = std::exchange(staged_columns_, false) && verify && batch == 1 && !paths;
     auto sparse = paths ? path_call(rows.front(), *paths) : page_call(rows, 0, lead, verify, 0, 0, beside, sent);
     std::array<GdpState, 32> sequence;
@@ -516,23 +519,39 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         upload_pinned(ids.data, l.tokens.data() + l.processed, ids.bytes(), stream);
         recurrent = prompt_state(slot, sequence);
     }
+    // The state behind a snapshot is built beside the lane's, which keeps the snapshot's until it is on its way.
+    std::array<GdpState, 32> tail;
+    std::span<GdpState> behind;
+    if (tap) {
+        auto* at = static_cast<std::byte*>(plan_.tail_state.bind(backing_).data);
+        behind = std::span(tail).first(recurrent.size());
+        for (std::size_t i = 0; i < recurrent.size(); ++i) {
+            behind[i] = recurrent[i];
+            for (Tensor* t : {&behind[i].history, &behind[i].recurrent}) {
+                t->data = at;
+                at += (t->bytes() + 255) / 256 * 256;
+            }
+        }
+    }
     std::array<TrunkCall::Segment, 2> pair;
     if (lead < width) {
         // In each layer the second chunk starts from the state and the KV the first one leaves.
         pair[0] = {.first = 0, .columns = lead, .recurrent = recurrent, .sparse = sparse};
-        pair[1] = {.first = lead, .columns = width - lead, .recurrent = recurrent,
-                   .sparse = page_call(rows, lead, width - lead, false, 0, lead)};
+        pair[1] = {.first = lead, .columns = width - lead, .recurrent = tap ? behind : recurrent,
+                   .sparse = page_call(rows, lead, width - lead, false, 0, lead),
+                   .initial = tap ? std::span<const GdpState>(recurrent) : std::span<const GdpState>{}};
         sparse.batch.width = width;
         sparse.batch.context_bound = pair[1].sparse.batch.context_bound;
     }
     const auto segments = std::span<const TrunkCall::Segment>(pair).first(lead < width ? 2 : 0);
     Tensor embedded = !decode && model_.vision ? image_input(rows.front(), ids) : Tensor{};
-    run_mapped(rows, sparse, recurrent, segments, embedded, decode, head, masks, copied, paths);
+    run_mapped(rows, sparse, recurrent, segments, embedded, decode, head, masks, copied, paths, {}, behind);
 }
 
 void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                          std::span<const TrunkCall::Segment> segments, Tensor embedded, bool decode, bool head,
-                         runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths, Tensor midpoint_carry) {
+                         runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths, Tensor midpoint_carry,
+                         std::span<const GdpState> behind) {
     const auto stream = device_.stream;
     const int batch = sparse.batch.batch, width = sparse.batch.width, n = batch * width;
     const bool verify = decode && width > 1;
@@ -683,6 +702,21 @@ void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCa
             decode_head(rows, n, {});
         }
     }
+    const auto snapshot = [&] {
+        auto& l = lane(rows.front());
+        const auto slot = rows.front().lane;
+        l.processed += static_cast<std::uint32_t>(segments.front().columns);
+        capture_prefix(l, slot);
+        l.processed -= static_cast<std::uint32_t>(segments.front().columns);
+        prefix_->order_lane_reuse(slot);
+        for (std::size_t i = 0; i < recurrent.size(); ++i) {
+            for (const auto& [to, from] : {std::pair{&recurrent[i].history, &behind[i].history}, std::pair{&recurrent[i].recurrent, &behind[i].recurrent}}) {
+                CUDA_CHECK(cudaMemcpyAsync(to->data, from->data, to->bytes(), cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+        inside_calls.fetch_add(1, std::memory_order_relaxed);
+    };
+    if (!behind.empty() && !plan_.drafts) { snapshot(); }
     if (plan_.drafts && !verify && !segments.empty()) {
         for (std::size_t i = 0; i < segments.size(); ++i) {
             const auto& part = segments[i];
@@ -692,6 +726,7 @@ void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCa
                 const auto carry = plan_.carry.bind(backing_).slice(1, rows.front().lane, 1);
                 CUDA_CHECK(cudaMemcpyAsync(midpoint_carry.data, carry.data, carry.bytes(), cudaMemcpyDeviceToDevice, stream));
             }
+            if (i == 0 && !behind.empty()) { snapshot(); }
         }
     } else if (plan_.drafts && !verify) {
         for (int i = 0; i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }

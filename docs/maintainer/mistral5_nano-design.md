@@ -454,6 +454,13 @@ lane's attention pages. After the call, the two captures read different state im
 the same prefix positions as separate calls. Remapping a duplicate block always updates the owner's
 page table.
 
+**A prompt's last token.** The next turn resumes at a prompt's last token but one, so that token used to run in a call of its own
+behind the snapshot. It now runs in the same call (`Program::tail_tap`): each layer's mixer takes it as a second segment, whose state
+goes to a buffer of one lane (`tail_state`), so the lane still holds the snapshot's state when it is copied out. The reply's first
+token keeps its arithmetic: only calls whose experts are computed as that token's own call would compute them take it in. By default
+these are the calls of up to 1,535 tokens, with `mxfp4-bf16-short-prompt` its wider calls too. Not with images, a dynamic
+gate, several snapshots ahead, `--expert-a4-activations` or a KV format with an exact window or failure flags. A group ends at its members' snapshots as before.
+
 ## 12. Speculation
 
 - **MTP.** `--spec auto` drafts on one to four lanes with INT8 KV and the bundled drafter. One request gets two drafts a round and a third if
@@ -1162,6 +1169,40 @@ new texts and 0.0013 to 0.0014 on the first.
 rounds more, and stays opt-in. In calls of 1,024, against the exact sums: other top choices +0.03 points [−0.02, +0.08], KL +0.9 % [−0.7, +2.6], capped +0.9 % [−0.5, +2.4] on
 all texts, and +0.07 [+0.02, +0.13], +1.4 % and +1.6 % on the new ones.
 
+### 16.16 The CPU's columns, the last token, and prompts that arrive together (night of 29 December)
+
+The conditions of section 16.14.
+
+**CPU kernels for several columns** (§9.8). One core on weights from RAM, time a column against the kernels before: a P-core level at one column, −6 % at two, −21 % at three, −20 % at four, −28 % at
+eight; an E-core −1, −1, −14, −18 and −28 %. The team of 16 serves +12, +5 and +36 % more experts a second at 3, 4 and 8 columns. The team's buffers grow from 11 to 20 MiB.
+
+**A prompt's last token in its last call** (§11). 16 fixed requests, two starts an arm in turn A B C C B A, one lane, prompt time in ms; every text the same in all six starts:
+
+| Uncached tokens (requests) | Before both | CPU kernels | Last token joined |
+|---|---:|---:|---:|
+| 129-256 (2) | 144.1 | 142.4 (−1.2%) | 127.9 (−11.3%) |
+| 257-512 (3) | 197.9 | 195.7 (−1.1%) | 180.6 (−8.7%) |
+| 513-1,024 (3) | 284.6 | 271.6 (−4.6%) | 266.9 (−6.2%) |
+| 1,025-1,535 (2) | 358.5 | 351.6 (−1.9%) | 346.3 (−3.4%) |
+| 1,536-4,096 (4) | 364.1 | 354.1 (−2.8%) | 367.9 (+1.0%) |
+| 28,000-33,000 (2) | 2,598.7 | 2,599.1 (0.0%) | 2,601.5 (+0.1%) |
+
+Each change was timed alone. The first token of requests up to 4,096 tokens came 2.8 % sooner with the kernels (129 to 256 tokens 5.6 % later, two requests, one of them 11 %) and 4.0 % sooner with
+the last token joined. Decode took 5.565 ms a round before, 5.557 and 5.598.
+
+**Prompts that arrive together**, two and four lanes, cold prompts sent at once, main `7fcd14346` against sections 16.14, 16.15 and these kernels, two starts an arm in ABBA order, ms:
+
+| Prompts | Tokens each | Mean first token | Last first token |
+|---:|---:|---:|---:|
+| 2 | 900 | 718 → 505 (−30%) | 919 → 671 (−27%) |
+| 2 | 1,850 | 1,078 → 521 (−52%) | 1,366 → 693 (−49%) |
+| 2 | 3,600 | 1,234 → 677 (−45%) | 1,642 → 908 (−45%) |
+| 4 | 900 | 702 → 470 (−33%) | 981 → 702 (−28%) |
+| 4 | 1,850 | 930 → 581 (−38%) | 1,246 → 1,164 (−7%) |
+| 4 | 3,600 | 902 → 703 (−22%) | 1,349 → 1,415 (+5%) |
+
+Mixed sums keep long prompts out of shared calls (§11), so the last of four waits for the others; with more lanes they share calls as before.
+
 ## 17. Tried and left out
 
 | Idea | Result |
@@ -1179,6 +1220,7 @@ all texts, and +0.07 [+0.02, +0.13], +1.4 % and +1.6 % on the new ones.
 | Better confidence models | 0.0 to 0.4 % in replay, not built |
 | A fixed 30 % PCIe share for decode misses | better and worse by prompt; the measured split stays |
 | Stopping the L2 warming when the CPU has answered | slower in 24 of 30 repeats |
+| More CPU workers than 16 (i9-13900K, a set of physical cores) | 20: first tokens up to 4,096 tokens −3.4 %, all prompts −0.7 %, decode +0.3 %, for four more busy cores. 23: prompts +1.7 %, decode +5.1 % |
 | Attention graphs bounded to one shard of keys | −1.2 to +1.5 %, little more than the unchanged control |
 | Sharing prompt expert weights across more rows | estimated only: the kernel is 13 % of a 16K prompt |
 | Copies of up to 31 tokens for a greedy request | three served requests to return an edited file +8, +5 and +27 %. After a prompt of 16,384 tokens decode was 21 to 27 % slower: a wide round needs many experts that the cache does not hold yet |

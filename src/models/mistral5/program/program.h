@@ -104,6 +104,8 @@ void set_prompt_loans(bool available);
 void set_always_trees(bool always);
 // A round of one request verifies all its copy holds, whatever the experts' misses and the measured times say.
 void set_long_copies(bool always);
+// Prompt calls that took their snapshot inside them (Program::tail_tap).
+[[nodiscard]] std::uint64_t snapshots_inside_calls() noexcept;
 }
 
 struct ProgramLayout {
@@ -142,6 +144,7 @@ struct ProgramLayout {
     TensorRegion packed_failures;
     LayoutRegion sample;
     LayoutRegion capture_stage; // one lane's snapshot image, on its way to the Host
+    LayoutRegion tail_state;    // one lane's recurrent state behind a snapshot that a prompt call takes inside it
     TensorRegion draft_ids, carry, previous, embeddings, draft_hidden, winners, acceptance, counts_copy;
     TensorRegion confidence; // of one row's drafts, a column each
     TensorRegion support;    // rows the screened head kept for each sampled column
@@ -406,13 +409,16 @@ private:
     // The tokens the lane's next prompt call computes: what the expert cache lends room for now, cut behind a gate's probe or
     // at an exact tap.
     std::uint32_t next_prompt_call(const Lane& l) const noexcept;
+    // The next turn resumes at a prompt's last token but one. The tokens up to that snapshot, where the last token runs in their
+    // call too, with the arithmetic of a call of its own; run() takes the snapshot between them. 0: two calls.
+    [[nodiscard]] std::uint32_t tail_tap(const Lane& l) const noexcept;
     // Whether prompts have a route of their own. Generated tokens fed again then run the exact one, in a
     // workspace planned for narrow calls (plan_program), and one call holds generated_limit() of them.
     bool prompt_route() const noexcept;
     int generated_limit() const noexcept;
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
              runtime::TokenMaskProvider* masks = nullptr, bool copied = false,
-                 const DraftPaths* paths = nullptr, std::span<const PinnedUpload> beside = {});
+                 const DraftPaths* paths = nullptr, std::span<const PinnedUpload> beside = {}, int tap = 0);
     std::span<GdpState> prompt_state(int slot, std::span<GdpState> views);
     int adjacent_boundary(const Lane& l, int first) const noexcept;
     int pair_boundaries(Lane& l, int first) noexcept;
@@ -421,7 +427,8 @@ private:
     // Execute a mapped call. Segments are consecutive chunks of one lane or one independent prompt unit per lane.
     void run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                     std::span<const TrunkCall::Segment> segments, Tensor embedded, bool decode, bool head,
-                    runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths, Tensor midpoint_carry = {});
+                    runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths, Tensor midpoint_carry = {},
+                    std::span<const GdpState> behind = {}); // behind a snapshot between two segments (tail_tap)
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {},
                       bool probe = false, bool prompt_math = false, bool copied = false,

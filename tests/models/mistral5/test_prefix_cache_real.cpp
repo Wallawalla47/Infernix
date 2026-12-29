@@ -18,6 +18,10 @@
 #include <thread>
 #include <vector>
 
+namespace infernix::models::mistral5::testing {
+std::uint64_t snapshots_inside_calls() noexcept;
+}
+
 namespace {
 using namespace infernix;
 
@@ -98,8 +102,13 @@ void exercise(const char* file, bool mtp) {
         return ids;
     };
     auto start = make(194, 0);
+    const auto inside = models::mistral5::testing::snapshots_inside_calls();
     const auto first = engine.generate(engine.prepare_tokens(start), request(true, 12));
+    // Its call holds the snapshot at 193 tokens and the token behind it.
+    require(models::mistral5::testing::snapshots_inside_calls() == inside + 1, "the last token ran in a call of its own");
     require(!first.reused_prompt_tokens && first.generated_token_ids.size() == 12, "initial generation");
+    const auto apart = engine.generate(engine.prepare_tokens(start, false), request(true, 12));
+    require(apart.generated_token_ids == first.generated_token_ids, "a snapshot inside the call changed the reply");
     const auto hit = engine.generate(engine.prepare_tokens(start), request(true, 12));
     require(hit.reused_prompt_tokens == 193 && hit.generated_token_ids == first.generated_token_ids,
             "identical prompt after generated suffix");
