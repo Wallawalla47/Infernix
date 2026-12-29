@@ -42,6 +42,7 @@
 
 
 #include "utf8proc.h"
+#include <string.h>
 
 #ifndef SSIZE_MAX
 #define SSIZE_MAX ((size_t)SIZE_MAX/2)
