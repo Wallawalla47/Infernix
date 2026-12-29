@@ -161,6 +161,9 @@ void ExpertStream::begin(DeviceSpan ring, const std::int32_t* residency, cudaStr
     }
     std::fill(guessed_.begin(), guessed_.end(), std::uint8_t{0});
     std::fill(ahead_.begin(), ahead_.end(), 0U);
+    // No expert has a slot until its layer's row arrives. The ring's bytes are the lender's records: a row whose upload the device
+    // lost (out of memory) would send the kernels to addresses made of weights before a wait reports the loss.
+    CUDA_CHECK(cudaMemsetAsync(tables_, 0xFF, static_cast<std::size_t>(layers_) * experts_ * sizeof(std::int32_t), compute));
     if (gated) {
         uploading_ = false;
         std::fill(streams_.begin(), streams_.end(), std::uint8_t{0});
