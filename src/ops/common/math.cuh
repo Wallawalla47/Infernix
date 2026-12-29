@@ -50,6 +50,13 @@ __device__ __forceinline__ float exp2_approx_ftz(float x) {
     return y;
 }
 
+// 1 / x to within an ulp: inf of a zero or a subnormal.
+__device__ __forceinline__ float rcp_approx_ftz(float x) {
+    float y;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
 __device__ __forceinline__ float exp_approx_ftz(float x) { return exp2_approx_ftz(x * kLog2E); }
 
 __device__ __forceinline__ std::uint32_t pack_bf16x2(float lo, float hi) {

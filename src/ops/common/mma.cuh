@@ -54,6 +54,14 @@ __device__ __forceinline__ void ldmatrix_x4_t(unsigned& r0, unsigned& r1, unsign
                  : "r"(addr));
 }
 
+// Two 16x16 tiles of bytes, transposed: lanes 0 to 15 name the 16-byte rows of the first, the others those of the second. The four words are
+// an m16 k32 MMA's A fragment whose rows are the tiles' columns and whose k are their rows.
+__device__ __forceinline__ void ldmatrix_b8_x2_t(unsigned& a0, unsigned& a1, unsigned& a2, unsigned& a3, unsigned addr) {
+    asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
+                 : "r"(addr));
+}
+
 __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float& c3, unsigned a0,
                                          unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
@@ -118,6 +126,14 @@ __device__ __forceinline__ void mma_s8u8_k32_zero(int& d0, int& d1, int& d2, int
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+}
+
+__device__ __forceinline__ void mma_s8u8_k32(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1,
+                                             unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 __device__ __forceinline__ void mma_u8s8_k32(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1,

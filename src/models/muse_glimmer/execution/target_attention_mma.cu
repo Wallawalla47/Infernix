@@ -124,6 +124,11 @@ __device__ __forceinline__ unsigned swizzle_address(unsigned base, unsigned colu
     return base + ((column | matrix) ^ row);
 }
 
+__device__ __forceinline__ __half half_of(unsigned word, int which) {
+    const auto bits = static_cast<unsigned short>(which == 0 ? word & 0xFFFFU : word >> 16);
+    return load_vec<__half>(&bits);
+}
+
 // The first history row of a lane's 64-key unit.
 __device__ __forceinline__ std::int64_t unit_row(const Args& a, int lane, int unit) {
     if (a.tables != nullptr) { return static_cast<std::int64_t>(a.tables[lane * a.pages_per_lane + unit]) * kUnit; }
@@ -238,21 +243,32 @@ __device__ __forceinline__ const __half* code_scales(const void* tile) {
 }
 __device__ __forceinline__ void stage_integers(void* tile, const void* history, const __half* scales, std::int64_t history_row, int kv,
                                                int k0, int low, int high, int tid) {
-    constexpr int kGroups = kD / kScaleGroup;
+    constexpr int kGroups = kD / kScaleGroup, kBanks = kD / 16;
     auto* codes           = static_cast<std::int8_t*>(tile);
+    const bool whole      = k0 >= low && k0 + kUnit - 1 <= high;
+    if (whole) { // a thread's copies are kApart keys apart, which leaves their banks alone: constants from one to the next
+        constexpr int kApart = kThreads / kBanks;
+        static_assert(kApart % 8 == 0);
+        const int key           = tid / kBanks, bank = tid % kBanks;
+        std::int8_t* target     = codes + key * kD + (bank ^ (key & 7)) * 16;
+        const std::int8_t* from = static_cast<const std::int8_t*>(history) + (history_row + key) * (kKvHeads * kD) + kv * kD + bank * 16;
 #pragma unroll
-    for (int chunk = tid; chunk < kUnit * kD / 16; chunk += kThreads) {
-        const int key = chunk / (kD / 16), bank = chunk % (kD / 16);
-        std::int8_t* target = codes + key * kD + (bank ^ (key & 7)) * 16;
-        if (k0 + key < low || k0 + key > high) {
-            store_vec(target, make_int4(0, 0, 0, 0));
-        } else {
-            cp_async<16, Cache::cg>(target, static_cast<const std::int8_t*>(history) + (history_row + key) * (kKvHeads * kD) + kv * kD + bank * 16);
+        for (int i = 0; i < kUnit / kApart; ++i) { cp_async<16, Cache::cg>(target + i * (kApart * kD), from + i * (kApart * kKvHeads * kD)); }
+    } else {
+#pragma unroll
+        for (int chunk = tid; chunk < kUnit * kBanks; chunk += kThreads) {
+            const int key = chunk / kBanks, bank = chunk % kBanks;
+            std::int8_t* target = codes + key * kD + (bank ^ (key & 7)) * 16;
+            if (k0 + key < low || k0 + key > high) {
+                store_vec(target, make_int4(0, 0, 0, 0));
+            } else {
+                cp_async<16, Cache::cg>(target, static_cast<const std::int8_t*>(history) + (history_row + key) * (kKvHeads * kD) + kv * kD + bank * 16);
+            }
         }
     }
     if (tid < kUnit) {
         __half* target = reinterpret_cast<__half*>(codes + kUnit * kD) + tid * kGroups;
-        if (k0 + tid < low || k0 + tid > high) {
+        if (!whole && (k0 + tid < low || k0 + tid > high)) {
             *reinterpret_cast<std::uint32_t*>(target) = 0;
         } else {
             cp_async<4, Cache::ca>(target, scales + (history_row + tid) * (kKvHeads * kGroups) + kv * kGroups);
@@ -371,8 +387,8 @@ struct State {
 // Folds a later segment (or a row's first) into a row's state and returns the factors of the two sums.
 __device__ __forceinline__ float2 fold_state(State& into, const State& next) {
     const float maximum = fmaxf(into.maximum, next.maximum);
-    const float2 factor = make_float2(into.sum > 0.F ? exp2_approx(into.maximum - maximum) : 0.F,
-                                      next.sum > 0.F ? exp2_approx(next.maximum - maximum) : 0.F);
+    const float2 factor = make_float2(into.sum > 0.F ? exp2_approx_ftz(into.maximum - maximum) : 0.F,
+                                      next.sum > 0.F ? exp2_approx_ftz(next.maximum - maximum) : 0.F);
     into.sum     = __fmaf_rn(next.sum, factor.y, into.sum * factor.x);
     into.maximum = maximum;
     return factor;
@@ -391,6 +407,10 @@ __device__ __forceinline__ float bf16_round(float x) { return __bfloat162float(_
 __device__ __forceinline__ std::uint32_t gated_pair(float low, float high, __nv_bfloat16 gate_low, __nv_bfloat16 gate_high) {
     const auto open = [](__nv_bfloat16 g) { return bf16_round(1.F / (1.F + expf(-__bfloat162float(g)))); };
     return pack_bf16x2(bf16_round(low) * open(gate_low), bf16_round(high) * open(gate_high));
+}
+__device__ __forceinline__ __nv_bfloat16 output_value(const Args& a, int row, int at, float value) {
+    const float gate = a.gate == nullptr ? 0.F : __bfloat162float(a.gate[static_cast<std::size_t>(row) * a.gate_stride + at]);
+    return __float2bfloat16_rn(a.gate == nullptr ? value : bf16_round(value) * bf16_round(1.F / (1.F + expf(-gate))));
 }
 __device__ __forceinline__ std::uint32_t output_pair(const Args& a, int row, int at, float low, float high) {
     if (a.gate == nullptr) { return pack_bf16x2(low, high); }
@@ -654,7 +674,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
                     const float low = value[r][2 * g], high = value[r][2 * g + 1];
                     const float top     = warp_max(fmaxf(fabsf(low), fabsf(high)), 0xFFFFFFFFU);
                     const float inverse = top > 0.F ? 127.F / top : 0.F;
-                    if (gid == (r & 7)) { q_scale[r >> 3][g] = top / 127.F; }
+                    if (gid == (r & 7)) { q_scale[r >> 3][g] = top * (kScaleLog2 / 127.F); } // so the scores are in log2 units
                     const auto put = [&](int d, float x) {
                         to[r * kD + ((((d >> 4) ^ (r & 7)) << 4) | (d & 15))] = static_cast<std::int8_t>(__float2int_rn(x * inverse));
                     };
@@ -666,16 +686,21 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
         }
     }
 
+    // Pv8: the sums are absolute, against a maximum of 0. A normalized query and key score at most 3.87 sqrt(128) log2(e) = 63.2 binades either
+    // way, which FP32 holds, so no later unit rescales what is there. Their accumulators have the values as the product's rows: acc[2 b + h]
+    // are columns 16 b + gid and + 8 of rows 8 h + 2 lid and the next.
     constexpr int kScoreTiles = kUnit / 8, kValueTiles = kD / 8;
-    State state[2] = {{-CUDART_INF_F, 0.F}, {-CUDART_INF_F, 0.F}}; // the segment's; sum is this lane's share
-    State total[2] = {{-CUDART_INF_F, 0.F}, {-CUDART_INF_F, 0.F}};
+    const float fresh = Pv8 ? 0.F : -CUDART_INF_F;
+    State state[2] = {{fresh, 0.F}, {fresh, 0.F}}; // the segment's; sum is this lane's share
+    State total[2] = {{fresh, 0.F}, {fresh, 0.F}};
     float acc[kValueTiles][4], all[Split ? 1 : kValueTiles][4];
+    // V as an MMA's k-by-column bytes: k slot 4 i + {0 .. 3} of a 16-key half step is key 2 i + {0, 1, 8, 9}, as a lane has its scores.
+    const int v_slot      = lane & 15, v_key = 2 * (v_slot >> 2) + (v_slot & 1) + 8 * ((v_slot >> 1) & 1);
+    const unsigned pv_base = smem_addr(v_tile) + static_cast<unsigned>((16 * (lane >> 4) + v_key) * kD);
+    const unsigned pv_x    = static_cast<unsigned>((v_key & 7) << 4);
     // The lane's n-th pair of adjacent values of row gid + 8 half: their column and where the tiles keep them.
-    const auto pair_column = [&](int n) { return Pv8 ? 16 * (n >> 1) + 4 * lid + 2 * (n & 1) : 8 * n + 2 * lid; };
-    const auto pair_of     = [&](const auto& tiles, int n, int half) {
-        return Pv8 ? make_float2(tiles[n & ~1][2 * half + (n & 1)], tiles[n | 1][2 * half + (n & 1)])
-                   : make_float2(tiles[n][2 * half], tiles[n][2 * half + 1]);
-    };
+    const auto pair_column = [&](int n) { return 8 * n + 2 * lid; };
+    const auto pair_of     = [&](const auto& tiles, int n, int half) { return make_float2(tiles[n][2 * half], tiles[n][2 * half + 1]); };
 #pragma unroll
     for (int n = 0; n < kValueTiles; ++n) {
 #pragma unroll
@@ -729,6 +754,12 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
             };
             load(0, 0);
             int dots[Q8 ? kScoreTiles : 1][4];
+            uint2 key_scales[Q8 ? kScoreTiles : 1]; // of keys 8 n + 2 lid and the next, a word each of both groups' scales
+            if constexpr (Q8) {
+                static_assert(kGroups == 2);
+#pragma unroll
+                for (int n = 0; n < kScoreTiles; ++n) { key_scales[n] = load_vec<uint2>(code_scales(k_tile) + (8 * n + 2 * lid) * kGroups); }
+            }
 #pragma unroll
             for (int step = 0; step < kSteps; ++step) {
                 const int slot = step & 1;
@@ -747,12 +778,10 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
                 }
                 if constexpr (Q8) {
                     if ((step + 1) % kGroupSteps != 0) { continue; }
-                    const int g          = step / kGroupSteps;
-                    const __half* scales = code_scales(k_tile) + g;
+                    const int g = step / kGroupSteps;
 #pragma unroll
                     for (int n = 0; n < kScoreTiles; ++n) {
-                        const int key    = 8 * n + 2 * lid;
-                        const float low  = __half2float(scales[key * kGroups]), high = __half2float(scales[(key + 1) * kGroups]);
+                        const float low = __half2float(half_of(key_scales[n].x, g)), high = __half2float(half_of(key_scales[n].y, g));
                         score[n][0] = __fmaf_rn(q_scale[0][g] * low, static_cast<float>(dots[n][0]), score[n][0]);
                         score[n][1] = __fmaf_rn(q_scale[0][g] * high, static_cast<float>(dots[n][1]), score[n][1]);
                         score[n][2] = __fmaf_rn(q_scale[1][g] * low, static_cast<float>(dots[n][2]), score[n][2]);
@@ -788,49 +817,54 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
                 top1 = fmaxf(top1, fmaxf(score[n][2], score[n][3]));
             }
             // A unit a row reads holds at least one of its keys, so both maxima are finite.
-            const float max0 = fmaxf(state[0].maximum, warp_max<4>(top0) * kScaleLog2);
-            const float max1 = fmaxf(state[1].maximum, warp_max<4>(top1) * kScaleLog2);
-            const float keep0 = exp2_approx(state[0].maximum - max0), keep1 = exp2_approx(state[1].maximum - max1);
-            state[0].maximum = max0;
-            state[1].maximum = max1;
+            constexpr float kLog2 = Q8 ? 1.F : kScaleLog2;
+            float max0 = warp_max<4>(top0) * kLog2, max1 = warp_max<4>(top1) * kLog2;
+            if constexpr (!Pv8) { max0 = fmaxf(state[0].maximum, max0), max1 = fmaxf(state[1].maximum, max1); }
+            const auto weight = [](float s, float maximum) { return exp2_approx_ftz(Q8 ? s - maximum : __fmaf_rn(s, kScaleLog2, -maximum)); };
             float sum0 = 0.F, sum1 = 0.F;
             unsigned pf[kUnit / 16][4];
 #pragma unroll
             for (int n = 0; n < kScoreTiles; ++n) {
-                const float p00 = exp2_approx(__fmaf_rn(score[n][0], kScaleLog2, -max0));
-                const float p01 = exp2_approx(__fmaf_rn(score[n][1], kScaleLog2, -max0));
-                const float p10 = exp2_approx(__fmaf_rn(score[n][2], kScaleLog2, -max1));
-                const float p11 = exp2_approx(__fmaf_rn(score[n][3], kScaleLog2, -max1));
+                const float p00 = weight(score[n][0], max0), p01 = weight(score[n][1], max0);
+                const float p10 = weight(score[n][2], max1), p11 = weight(score[n][3], max1);
                 sum0 += p00 + p01;
                 sum1 += p10 + p11;
                 pf[n >> 1][2 * (n & 1)]     = pack_f16x2(p00, p01);
                 pf[n >> 1][2 * (n & 1) + 1] = pack_f16x2(p10, p11);
             }
-            state[0].sum = __fmaf_rn(state[0].sum, keep0, sum0);
-            state[1].sum = __fmaf_rn(state[1].sum, keep1, sum1);
+            const float scale[2] = {exp2_approx_ftz(max0), exp2_approx_ftz(max1)}; // Pv8: of the unit's weights
+            if constexpr (Pv8) {
+                state[0].sum = __fmaf_rn(sum0, scale[0], state[0].sum);
+                state[1].sum = __fmaf_rn(sum1, scale[1], state[1].sum);
+            } else {
+                const float keep0 = exp2_approx_ftz(state[0].maximum - max0), keep1 = exp2_approx_ftz(state[1].maximum - max1);
+                state[0] = {max0, __fmaf_rn(state[0].sum, keep0, sum0)};
+                state[1] = {max1, __fmaf_rn(state[1].sum, keep1, sum1)};
 #pragma unroll
-            for (int n = 0; n < kValueTiles; ++n) {
-                acc[n][0] *= keep0;
-                acc[n][1] *= keep0;
-                acc[n][2] *= keep1;
-                acc[n][3] *= keep1;
+                for (int n = 0; n < kValueTiles; ++n) {
+                    acc[n][0] *= keep0;
+                    acc[n][1] *= keep0;
+                    acc[n][2] *= keep1;
+                    acc[n][3] *= keep1;
+                }
             }
             constexpr int kPairs = kValueTiles / 2, kLoads = kUnit / 16 * kPairs;
             if constexpr (Pv8) {
                 // A lane has the probabilities of keys 16 j + {2 lid, + 1, + 8, + 9} for rows gid (words 0, 2) and gid + 8 (1, 3): the
-                // bytes of a 32-key step's A fragments. The tiles of 16 dimensions 16 b + {0 .. 15} are its even ones, then the odd.
-                const __half* const scales = code_scales(v_tile);
-                const auto halves          = [](const unsigned& w) { return load_vec<__half2>(&w); };
-                const __half2 origin       = __float2half2_rn(1024.F); // FP16 1024 + n has n in its low byte
+                // bytes of a 32-key step's B fragments.
+                uint2 value_scales[kUnit / 16][2]; // of keys 16 j + 8 i + 2 lid and the next, a word each of both groups' scales
+#pragma unroll
+                for (int j = 0; j < kUnit / 8; ++j) { value_scales[j >> 1][j & 1] = load_vec<uint2>(code_scales(v_tile) + (8 * j + 2 * lid) * kGroups); }
+                const auto halves    = [](const unsigned& w) { return load_vec<__half2>(&w); };
+                const __half2 origin = __float2half2_rn(1024.F); // FP16 1024 + n has n in its low byte
 #pragma unroll
                 for (int g = 0; g < kGroups; ++g) {
                     __half2 product[kUnit / 16][4];
                     __half2 top[2] = {__float2half2_rn(0.F), __float2half2_rn(0.F)};
 #pragma unroll
                     for (int j = 0; j < kUnit / 16; ++j) {
-                        const int key    = 16 * j + 2 * lid;
-                        const __half2 lo = __halves2half2(scales[key * kGroups + g], scales[(key + 1) * kGroups + g]);
-                        const __half2 hi = __halves2half2(scales[(key + 8) * kGroups + g], scales[(key + 9) * kGroups + g]);
+                        const auto pair = [&](const uint2& of) { return halves(__byte_perm(of.x, of.y, g == 0 ? 0x5410 : 0x7632)); };
+                        const __half2 lo = pair(value_scales[j][0]), hi = pair(value_scales[j][1]);
 #pragma unroll
                         for (int w = 0; w < 4; ++w) {
                             product[j][w] = __hmul2(halves(pf[j][w]), w < 2 ? lo : hi);
@@ -838,16 +872,18 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
                         }
                     }
                     __half2 inverse[2];
-                    float step[2];
+                    float step[2][2]; // of rows 8 half + 2 lid and the next
 #pragma unroll
                     for (int half = 0; half < 2; ++half) {
                         const float row = warp_max<4>(fmaxf(__low2float(top[half]), __high2float(top[half])));
-                        // Rounded down, so no code passes 255; its exact reciprocal decodes them.
-                        const __half represented = __float2half_rd(row > 0.F ? fminf(255.F / row, 65504.F) : 0.F);
+                        // Rounded down, so no code passes 255; its reciprocal decodes them. A row of zeros has zero codes.
+                        const __half represented = __float2half_rd(fminf(255.F * rcp_approx_ftz(row), 65504.F));
                         inverse[half]            = __half2half2(represented);
-                        step[half]               = row > 0.F ? 1.F / __half2float(represented) : 0.F;
+                        const float decode       = rcp_approx_ftz(__half2float(represented)) * scale[half];
+                        step[half][0]            = __shfl_sync(0xFFFFFFFFU, decode, 8 * lid);
+                        step[half][1]            = __shfl_sync(0xFFFFFFFFU, decode, 8 * lid + 4);
                     }
-                    unsigned code[kUnit / 16][4], af[kUnit / 32][4];
+                    unsigned code[kUnit / 16][4], bf[kUnit / 32][2][2];
 #pragma unroll
                     for (int j = 0; j < kUnit / 16; ++j) {
 #pragma unroll
@@ -858,31 +894,37 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
                     }
 #pragma unroll
                     for (int s = 0; s < kUnit / 32; ++s) {
-                        af[s][0] = __byte_perm(code[2 * s][0], code[2 * s][2], 0x6420);
-                        af[s][1] = __byte_perm(code[2 * s][1], code[2 * s][3], 0x6420);
-                        af[s][2] = __byte_perm(code[2 * s + 1][0], code[2 * s + 1][2], 0x6420);
-                        af[s][3] = __byte_perm(code[2 * s + 1][1], code[2 * s + 1][3], 0x6420);
+#pragma unroll
+                        for (int half = 0; half < 2; ++half) {
+                            bf[s][half][0] = __byte_perm(code[2 * s][half], code[2 * s][half + 2], 0x6420);
+                            bf[s][half][1] = __byte_perm(code[2 * s + 1][half], code[2 * s + 1][half + 2], 0x6420);
+                        }
                     }
 #pragma unroll
                     for (int b = 0; b < kScaleGroup / 16; ++b) {
-                        const int n = 2 * (g * (kScaleGroup / 16) + b);
-                        int dots[2][4] = {};
+                        const int bank = g * (kScaleGroup / 16) + b;
+                        int dots[2][4];
 #pragma unroll
                         for (int s = 0; s < kUnit / 32; ++s) {
-                            unsigned r[4];
-                            ldmatrix_x4_t(r[0], r[1], r[2], r[3],
-                                          swizzle_address(smem_addr(v_tile) + static_cast<unsigned>((32 * s + lane) * kD),
-                                                          static_cast<unsigned>(n / 2 * 16), 0U, r_x));
-                            mma_u8s8_k32(dots[0][0], dots[0][1], dots[0][2], dots[0][3], af[s][0], af[s][1], af[s][2], af[s][3],
-                                         __byte_perm(r[0], r[1], 0x6420), __byte_perm(r[2], r[3], 0x6420));
-                            mma_u8s8_k32(dots[1][0], dots[1][1], dots[1][2], dots[1][3], af[s][0], af[s][1], af[s][2], af[s][3],
-                                         __byte_perm(r[0], r[1], 0x7531), __byte_perm(r[2], r[3], 0x7531));
+                            unsigned af[4];
+                            ldmatrix_b8_x2_t(af[0], af[1], af[2], af[3],
+                                             swizzle_address(pv_base + static_cast<unsigned>(32 * s * kD), static_cast<unsigned>(bank << 4), 0U, pv_x));
+#pragma unroll
+                            for (int half = 0; half < 2; ++half) {
+                                int(&to)[4] = dots[half];
+                                if (s == 0) {
+                                    mma_s8u8_k32_zero(to[0], to[1], to[2], to[3], af[0], af[1], af[2], af[3], bf[s][half][0], bf[s][half][1]);
+                                } else {
+                                    mma_s8u8_k32(to[0], to[1], to[2], to[3], af[0], af[1], af[2], af[3], bf[s][half][0], bf[s][half][1]);
+                                }
+                            }
                         }
 #pragma unroll
-                        for (int odd = 0; odd < 2; ++odd) {
+                        for (int half = 0; half < 2; ++half) {
 #pragma unroll
                             for (int i = 0; i < 4; ++i) {
-                                acc[n + odd][i] = __fmaf_rn(step[i >> 1], static_cast<float>(dots[odd][i]), acc[n + odd][i]);
+                                float& to = acc[2 * bank + half][i];
+                                to        = __fmaf_rn(step[half][i & 1], static_cast<float>(dots[half][i]), to);
                             }
                         }
                     }
@@ -918,11 +960,29 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
             for (int half = 0; half < 2; ++half) {
                 float* to = record(a, query_row, kv * kGroup + gid + 8 * half, segment);
                 if (lid == 0) { *reinterpret_cast<float2*>(to) = make_float2(state[half].maximum, state[half].sum); }
+                if constexpr (Pv8) {
+#pragma unroll
+                    for (int b = 0; b < kD / 16; ++b) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            record(a, query_row, kv * kGroup + 8 * half + 2 * lid + (i & 1), segment)[kStatFloats + 16 * b + gid + 8 * (i >> 1)] = acc[2 * b + half][i];
+                        }
+                    }
+                    continue;
+                }
                 if (!(state[half].sum > 0.F)) { continue; }
 #pragma unroll
                 for (int n = 0; n < kValueTiles; ++n) {
                     *reinterpret_cast<float2*>(to + kStatFloats + pair_column(n)) = pair_of(acc, n, half);
                 }
+            }
+        } else if constexpr (Pv8) { // fold_state and fold_value of equal maxima
+            total[0].sum += state[0].sum;
+            total[1].sum += state[1].sum;
+#pragma unroll
+            for (int n = 0; n < kValueTiles; ++n) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { all[n][i] += acc[n][i]; }
             }
         } else {
 #pragma unroll
@@ -936,12 +996,32 @@ __global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
                 }
             }
         }
-        state[0] = state[1] = State{-CUDART_INF_F, 0.F};
+        state[0] = state[1] = State{fresh, 0.F};
 #pragma unroll
         for (int n = 0; n < kValueTiles; ++n) { acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.F; }
     }
 
-    if constexpr (!Split) {
+    if constexpr (!Split && Pv8) {
+        if (!live) { return; }
+        static_assert(!kRotated);
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const float inverse = 1.F / total[half].sum;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const float of = __shfl_sync(0xFFFFFFFFU, inverse, 8 * lid + 4 * i);
+                const int head = kv * kGroup + 8 * half + 2 * lid + i;
+#pragma unroll
+                for (int b = 0; b < kD / 16; ++b) {
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int column = head * kD + 16 * b + gid + 8 * j;
+                        a.out[static_cast<std::size_t>(query_row) * (kHeads * kD) + column] = output_value(a, query_row, column, all[2 * b + half][2 * j + i] * of);
+                    }
+                }
+            }
+        }
+    } else if constexpr (!Split) {
         if (!live) { return; }
 #pragma unroll
         for (int half = 0; half < 2; ++half) {

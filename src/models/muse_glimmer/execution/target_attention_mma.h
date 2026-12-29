@@ -69,7 +69,8 @@ struct TargetAttentionCall {
     const std::uint16_t* history_vs = nullptr;
     // Over an INT8-G64 history, other arithmetic (prompt calls): the scores on integer tensor cores from the key codes, the query as int8
     // codes of 64 values; and the value products from the value codes, a 64-key unit's probabilities as uint8 codes. A row's
-    // bits still depend only on its position, its query and its keys.
+    // bits still depend only on its position, its query and its keys. pv8 sums in absolute units: no score may pass 2^+-100, which
+    // the model's normalized queries and keys keep far from (63 binades).
     bool int8_scores = false;
     bool pv8         = false;
     // A node call: `batch` blocks of rows = 4 columns, each column a node of its block's lane. `position` then holds each block's

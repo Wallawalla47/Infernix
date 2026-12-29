@@ -43,7 +43,8 @@ they would overwrite rows it still reads.
 unit's codes in the tile's own shared memory. A prompt call does not expand them (fast paths `prompt-int8-scores` and `prompt-pv8`):
 the scores are integer products of the key codes with the query as int8 codes of 64 values, and the output is integer products of
 the value codes with a 64-key unit's probabilities as uint8 codes. A row's codes come from that row alone, so its bits do not
-depend on the call's width.
+depend on the call's width. Its sums are in absolute units: a normalized query and key score at most 63 binades either way, which
+FP32 holds, so no later unit rescales what is there.
 
 The other formats (`bf16p`, `fp8`, `nvfp4`, `k8v4`, `k4v2`) use the shared codecs of rows of 128 values
 (`ops/inkling2/kv_codec.cuh`), and the attention expands them in place. `k4v2` holds rows turned by a Hadamard matrix: the query
@@ -448,6 +449,10 @@ Tried and left out:
   32,768, so there is little to price.
 - A tile of 128 columns and 256 rows for the MLP's gate and up projection in rounds of 65 to 128 columns: 125 µs a layer against 94.
 - Judged from traces, not built: queueing a prompt call behind the one before it (0.15 % of a prompt).
+- Prompt calls wider than 2,048 tokens (29 December), after 27,648 tokens: 3,328 took 1.5 % less, 4,096 2.4 % and 8,192 2.2 %. The projections'
+  last waves have fewer empty places, but the power limit then lowers the clock, and a wider call holds up the other requests for longer.
+- Shorter prompt calls beside other prompts (29 December), 1,024 tokens in place of 2,048 in the README's replay of four lanes: requests that arrive
+  beside a prompt wait 156 ms on average in place of 142, and all prompts take 9 % longer.
 
 **Replies in the prefix cache, 23 December.** After a reply of up to 400 tokens that the client sends back whole, the next turn's first
 token takes 18 ms in place of 47; without its reasoning nothing changes (18 ms). Four clients with requests nobody continues: 1,714 tok/s with
@@ -469,6 +474,42 @@ sixteen rows; the tiles waited for those copies, not for the weights. The fused 
 drawn from the candidates its own top-p, top-k and min-p leave, not from all sixteen. A copy goes on after a changed line, and a file
 that was read with line numbers is a source without them.
 Left out: asking the next layer's weights into the L2 cache ahead of their use, which made rounds 2 % longer.
+
+**The prompt form of the global attention, 29 December.** A profile of the kernel over an INT8 history showed its tensor cores busy for 31 % of the
+time and 1,593 instructions a warp for every 64 keys, of which 64 were products. Three changes: the sums of `prompt-pv8` are in absolute units, so
+the accumulators are no longer rescaled at every unit; the value codes are the product's first operand, so a warp loads them once and not
+transposed into two; and a whole unit is staged with constant offsets. µs a launch, main `7fcd14346` against the new form (RTX 5090, 517.5 W,
+memory at 15,801 MHz):
+
+| Rows of the call | 256 | 1,024 | 2,048 |
+|---|---:|---:|---:|
+| From position 2,048 | 80 → 72.5 | 208 → 194 | 402 → 347 |
+| From position 26,624 | 555 → 484 | 1,720 → 1,434 | 3,000 → 2,551 |
+| From position 61,440 | 1,043 → 873 | 3,584 → 3,218 | 6,700 → 6,051 |
+
+Through `infernix-serve` (24 requests of 129 to 45,000 new tokens, two starts an arm in ABBA order) prompts took 3.1 % less time, every request
+between 1 and 6 %. The first token came 2.6 % sooner over all, but 10 % later in the class of 129 to 256 tokens (2 requests) and 2 % later in that of
+513 to 1,024 (6): the reply's first round follows other text and drafts. Decoding is unchanged (13.46 ms a round against 13.48). A prompt's
+bits change: 16 of the 24 sampled replies part from the old build's. Against FP64 the kernel's relative error past the first 8,192 keys is
+1.85e-3 to 1.99e-3, where it was 2.02e-3 to 2.09e-3.
+
+The model's quality did not move. Against the logits of `--reproducible`, on 120 windows of 4,096 tokens, the mean KL divergence is 0.7 % lower than with the
+form before (standard error of the paired difference 1.1 %) and the top choice agrees 0.03 points more often (0.055). In windows of
+32,768 tokens the KL is 0.02583 against 0.02571 and the perplexity 4.27260 against 4.27222.
+
+**Header drafts** (night of 29 December, same conditions, 24 requests, one lane, two starts an arm in ABBA order). First token of text, ms:
+
+| Uncached tokens (requests) | Without | `prompt-headers` | Change |
+|---|---:|---:|---:|
+| 129-256 (2) | 67.7 | 45.0 | −33.5 % |
+| 257-512 (4) | 68.3 | 50.5 | −26.1 % |
+| 513-1,024 (6) | 97.2 | 80.9 | −16.8 % |
+| 1,025-1,535 (3) | 114.5 | 100.4 | −12.3 % |
+| 1,536-4,096 (7) | 192.4 | 176.9 | −8.1 % |
+| 11,754 and 27,648 (2) | 1,468.1 | 1,459.5 | −0.6 % |
+
+It is one round, about 16 ms, and no request lost by it. Prompts took 0.4 % longer. A round took 13.29 ms against 13.20 (+0.7 %) at more tokens a round (6.82 against
+6.29, on partly different texts: 15 of the 24 are the same).
 
 ### 5.3 Memory
 
