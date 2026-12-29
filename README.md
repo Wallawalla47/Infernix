@@ -230,17 +230,27 @@ Mistral's 95B mixture of experts with about 7B active, for text and images, with
 
 ### Qwen4-35B-A3B
 
-NVFP4 fits in VRAM; FP8 keeps its experts in system RAM. Each also needs an n-gram volume, on an NVMe drive, and holds the
-MTP and DFlash2 drafters and the vision tower ([guide](docs/qwen4-35b-a3b.md)).
+NVFP4 fits in VRAM. FP8 keeps its experts in system RAM. Each artifact includes the MTP and DFlash2 drafters
+and the vision tower ([guide](docs/qwen4-35b-a3b.md)). Download one n-gram volume from the table below as well.
 
 | Repository | From | Notes |
 |---|---|---|
-| **[Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix)** | [nvidia/Qwen4-35B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-NVFP4) | **Recommended.** NVIDIA's NVFP4 experts bit-exact, dense projections in 8 bits. Uses the FP8 n-gram volume of the RadixArk Dense8 repository below |
-| **[Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-FP8-Infernix)** | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | **Recommended for quality.** Qwen's official FP8 weights bit-exact, with 30 GiB of experts in RAM ([guide](docs/qwen4-35b-a3b.md#experts-in-ram)): [slower](#qwen4-35b-a3b-infernix-vs-basalt-ninfer-sglang-and-vllm), and faster with `--weights dense8`, in `windows-2026.12.29` and later. Holds its own n-gram volume |
-| [Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix) | [nvidia/Qwen4-35B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-NVFP4) | Every weight exactly as NVIDIA stores it. Uses the same FP8 volume |
-| [Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | RadixArk's NVFP4 experts bit-exact, dense projections in 8 bits. **Holds the FP8 n-gram volume every NVFP4 artifact uses** |
-| [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | Every weight exactly as RadixArk stores it. Holds the lossless BF16 P12 n-gram volume |
-| [Swift-Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/wallawalla47/Swift-Qwen4-35B-A3B-FP8-Infernix) | [ukisai/Swift-Qwen4-35B-A3B-FP8](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-FP8) | UkisAI's fine-tune that thinks in fewer tokens, bit-exact, experts in RAM (smoke-tested only). Uses the FP8 artifact's n-gram volume |
+| **[Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix)** | [nvidia/Qwen4-35B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-NVFP4) | **Recommended.** NVIDIA's NVFP4 experts bit-exact, dense projections in 8 bits |
+| **[Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-FP8-Infernix)** | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | **Recommended for quality.** Qwen's official FP8 weights bit-exact, with 30 GiB of experts in RAM ([guide](docs/qwen4-35b-a3b.md#experts-in-ram)): [slower](#qwen4-35b-a3b-infernix-vs-basalt-ninfer-sglang-and-vllm), and faster with `--weights dense8`, in `windows-2026.12.29` and later |
+| [Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix) | [nvidia/Qwen4-35B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-NVFP4) | Every weight exactly as NVIDIA stores it |
+| [Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | RadixArk's NVFP4 experts bit-exact, dense projections in 8 bits |
+| [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | Every weight exactly as RadixArk stores it |
+| [Swift-Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/wallawalla47/Swift-Qwen4-35B-A3B-FP8-Infernix) | [ukisai/Swift-Qwen4-35B-A3B-FP8](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-FP8) | UkisAI's fine-tune that thinks in fewer tokens, bit-exact, experts in RAM (smoke-tested only) |
+
+**N-gram volume (PLE)** — choose **one** for all your Qwen4-35B-A3B conversions. Store it on an NVMe drive
+and pass its path with `--ngram-volume`. Both FP8 files are the same size, but they use
+[different rounding](docs/qwen4-35b-a3b.md#n-gram-tables).
+
+| Volume | Format | Size | Use |
+|---|---|---:|---|
+| [`Qwen4-35B-A3B-NVFP4-Infernix.ngram`](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix/blob/main/Qwen4-35B-A3B-NVFP4-Infernix.ngram) | FP8 | 20.5 GB | **Recommended for NVIDIA and RadixArk NVFP4**, including both Dense8 conversions |
+| [`Qwen4-35B-A3B-FP8-Infernix.ngram`](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-FP8-Infernix/blob/main/Qwen4-35B-A3B-FP8-Infernix.ngram) | FP8 | 20.5 GB | **Recommended for Qwen FP8 and Swift FP8**. Matches Qwen’s official FP8 table |
+| [`Qwen4-35B-A3B-BF16-P12.ngram`](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix/blob/main/Qwen4-35B-A3B-BF16-P12.ngram) | BF16 P12 | 34.5 GB | Preserves every value of Qwen’s original BF16 table with lossless packing |
 
 **DSpine2 drafter** (optional, any Qwen4-35B-A3B artifact, 389 MB, for long agent sessions at one request):
 [Qwen4-35B-A3B-DSpine2-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix),
