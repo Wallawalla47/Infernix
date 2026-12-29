@@ -511,7 +511,7 @@
       "title": "Qwen3.8-Flash-Next NVIDIA FP4-Local",
       "family": "qwen3.8-flash-next",
       "kind": "model",
-      "description": "Recommended for quality. NVIDIA's quantization-aware-distilled FP4 checkpoint bit-exact (NVFP4 experts, MXFP8 dense, its own NVFP4 n-gram volume): closer to the official FP8 model than NVFP4 Dense8 (KL divergence 0.042 against 0.049), and a little slower without a drafter.",
+      "description": "Recommended for quality. NVIDIA's quantization-aware-distilled FP4 checkpoint bit-exact (NVFP4 experts, MXFP8 dense, its own NVFP4 n-gram volume): closer to the official FP8 model than NVFP4 Dense8 (KL divergence 0.042 against 0.049), and 3 % slower for one request.",
       "recommended": true,
       "source_repo": "nvidia/Qwen3.8-Flash-Next-FP4-Local",
       "tags": [

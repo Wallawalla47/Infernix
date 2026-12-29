@@ -347,13 +347,26 @@ divergence from the FP8 artifact's distribution is 0.042 (4-bit activations 0.05
 Speed on the same day (RTX 5090, INT8 KV, n-gram rows read from the volume, one request, three
 repetitions): pp8192 3,352 and pp32768 11,299 tok/s (8,387 on the exact route; the
 `expert-a4-residual` fast path), tg256 110 plain and 150-162 with MTP; with
-`--expert-a4-activations` pp32768 11,985, tg256 135 plain and 216 with MTP. Dense8 in the same
-session: 11,531, 120 and 159. Since 2026-11-02, wide verification rounds give the CPU more of their misses and the
+`--expert-a4-activations` pp32768 11,985, tg256 135 plain and 216 with MTP. Since 2026-11-02, wide verification rounds give the CPU more of their misses and the
 4-bit route's CPU experts quantize and apply SwiGLU in AVX2 (the same bits); with DFlash2 auto and INT8 KV each step
 measured faster on its own: the 4-bit route's struct fixture +3.6 % and then +4.2 %, short context +0.3 % and +2.7 %,
 after a 16K prompt +0.7 % and +1.9 %, the default route's struct fixture +2.5 % and short context +0.7 %
 (Dense8's struct fixture +4.3 %)
 ([design §19.3.47](maintainer/qwen3_8-flash-next-design.md#19347-fp4-locals-4-bit-route-wide-call-split-vector-cpu-kernels-2026-11-02-same-bits-default)).
+
+**Against NVIDIA's NVFP4 Dense8** (29 December 2026, `1a362f0a2`, RTX 5090 at the stock memory clock). Both ran `infernix-serve` with the [recommended options](#run), DFlash2 and
+FP4-Local's n-gram volume, FP4-Local with its default 16-bit expert activations. Seven prompts, four short ones and three agent conversations of 32,000 to 43,000 tokens, sampled replies of up to 500 tokens, the
+same seeds, two starts each in mirrored order, `--expert-state off`:
+
+| | NVFP4 Dense8 | FP4-Local |
+|---|---:|---:|
+| One request, a reply | 173.4 tok/s (172.2, 174.5) | 167.8 (168.9, 166.7) |
+| One request, a round | 14.8 ms | 15.5 |
+| Two at once, each reply | 100.9 tok/s (101.7, 100.1) | 99.6 (103.1, 95.9) |
+| New long prompts | 8,446 and 8,544 tok/s | 8,666 and 8,536 |
+
+FP4-Local is 3 % slower for one request, on short prompts and in the agent conversations alike; two at once and prompts are level. It is a short test: 42 replies for one request and 28 for two in each column, and
+the expert cache starts empty, so both are faster in longer use.
 
 Its qualified fast paths (2026-10-21; on by default, `--reproducible` turns them off) are the
 request-coupling paths (two-row MTP rounds: two concurrent requests decode 84 -> 126 tok/s with
