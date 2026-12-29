@@ -518,7 +518,7 @@ int main(int argc, char** argv) {
     const bool turns = argc == 2 && std::string_view(argv[1]) == "--turns"; // cached state across user messages
     const bool full  = kinds || turns || (argc == 2 && std::string_view(argv[1]) == "--full");
     if (argc != 1 && !full) { return 2; }
-    const auto* path = std::getenv(full ? "INFERNIX_TEST_MISTRAL5_FULL" : "INFERNIX_TEST_MISTRAL5_ARTIFACT");
+    const auto* path = std::getenv(full ? "INFERNIX_TEST_MISTRAL5_FULL" : "INFERNIX_TEST_MISTRAL5_SLICE");
     if (!path || !*path) { return 77; }
     try { turns ? run_turns(path) : run(path, full, kinds); }
     catch (const std::exception& e) {

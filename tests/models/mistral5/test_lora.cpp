@@ -324,7 +324,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 1) { projections(); }
         else if (argc == 2 && std::string_view(argv[1]) == "--slice") {
-            const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_ARTIFACT");
+            const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_SLICE");
             if (!path || !*path) { return 77; }
             scoring(path);
         } else if (argc == 2 && (std::string_view(argv[1]) == "--full" || std::string_view(argv[1]) == "--mild")) {

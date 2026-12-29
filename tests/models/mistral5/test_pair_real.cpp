@@ -258,7 +258,9 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     {
         Engine engine(opts);
         const auto& load = engine.load_summary();
-        check(load.weights_converted_at_load && load.weights_converted_at_load->weight_set == layout &&
+        // "served" names the source slice with its scale tensors. The
+        // Engine reports the selected weight set independently of that layout.
+        check(load.weights_converted_at_load && load.weights_converted_at_load->weight_set == (exact ? "exact" : "mixed8") &&
               load.prefill_signature == (blocked ? "mistral5-reference-bf16-fp8-blocked" :
                                          serving ? "mistral5-reference-bf16" :
                                          lossless ? "mistral5-lossless" : "mistral5-a16"), "unexpected arithmetic");
@@ -312,9 +314,23 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     for (auto id : generated) { request.execution.constraint.steps.push_back({id}); }
     request.execution.constraint.capture_logits = true;
     const auto forced = engine->generate(engine->prepare_tokens(prompt), request);
-    engine.reset();
     check(forced.generated_token_ids == generated && forced.constrained_draws.size() == generated.size(),
           "history mismatch");
+    // Native Mixed8 uses wide Q8 projections for scoring and the prompt,
+    // then column-invariant projections for decode (projection.h, call_policy).
+    // The first draw still comes from the prompt. Every later row must
+    // repeat exactly on the same schedule and match its tapped decode below.
+    const bool separate_rounding = !exact && !opts.lossless;
+    if (separate_rounding) {
+        const auto repeat = engine->generate(engine->prepare_tokens(prompt), request);
+        check(repeat.generated_token_ids == generated && repeat.constrained_draws.size() == generated.size(),
+              "repeated history mismatch");
+        for (std::size_t i = 0; i < generated.size(); ++i) {
+            check(repeat.constrained_draws[i].logits == forced.constrained_draws[i].logits,
+                  "forced decode logits changed on repeat");
+        }
+    }
+    engine.reset();
     std::vector<float> decoded;
     bool equal = true;
     for (std::size_t i = 0; i < generated.size(); ++i) {
@@ -357,7 +373,9 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     marker.exceptions(std::ios::failbit | std::ios::badbit);
     marker << result.dump(2);
     marker.close();
-    check(equal, "decode disagrees with scoring");
+    check(std::equal(decoded.begin(), decoded.begin() + V, logits.end() - decoded.size()),
+          "first draw disagrees with prompt scoring");
+    if (!separate_rounding) { check(equal, "decode disagrees with scoring"); }
     std::printf("PASS %d layers, %zu inputs, %zu vocabulary rows, %zu forced steps\n",
                 layers, tokens.size() - 1, query.logits_positions.size(), generated.size());
 }

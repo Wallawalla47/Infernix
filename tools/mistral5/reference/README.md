@@ -76,8 +76,12 @@ python3.11 -m tools.mistral5.upstream_check --source "$out/served" \
 ```
 
 Repeat with R1-SB-native and fresh trace and result paths. The test
-requires a repeat capture. It compares the public scoring logits to a
-block-by-block run and to forced decoding. The reader checks the slice
+requires a repeat capture. Scoring and forced decode must each match their
+own block-by-block run bit for bit. The first draw must match scoring.
+Native Mixed8 uses different Q8 reduction orders for prompt and decode,
+so the test records later differences and requires a bitwise repeat of
+forced decode. Exact weights and the lossless and reference routes still
+require equality with scoring at every step. The reader checks the slice
 digest, verifies the artifact against the source and reports the first
 free-running mismatch. It continues comparing logits on the frozen
 history after that point. Positions include the two sides of the

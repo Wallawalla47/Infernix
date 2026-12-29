@@ -1137,7 +1137,7 @@ Mistral 5 Nano's variables:
 |---|---|---|
 | `INFERNIX_TEST_MISTRAL5_FULL`, `_ARTIFACT`, `_INDEXED`, `_HOST` | the full artifact | `mistral5` |
 | `INFERNIX_TEST_MISTRAL5_SCREENED` | the artifact stores its head screens | `mistral5.screened_heads` |
-| `INFERNIX_TEST_MISTRAL5_SLICE`, `_TIER` | a test slice (`tools/mistral5/reference/build_slices.py`, then convert) | `mistral5_slice` |
+| `INFERNIX_TEST_MISTRAL5_SLICE`, `_TIER` | the positions 4,5 slice used by the CPU-assist, ablation and LoRA slice tests (`tools/mistral5/reference/build_slices.py`, then convert) | `mistral5_slice` |
 | `INFERNIX_TEST_MISTRAL5_TEKKEN` | the checkpoint's `tekken.json` | `mistral5_tekken` |
 | `INFERNIX_TEST_MISTRAL5_CORPUS` | at least 16,384 token ids as text | `mistral5_corpus` |
 | `INFERNIX_TEST_MISTRAL5_TOKENIZER_GOLDEN` | optional: another golden file | `mistral5_tokenizer_golden` |
