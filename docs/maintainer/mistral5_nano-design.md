@@ -385,11 +385,27 @@ projections. The tests compare the output bits with exact arithmetic.
 splits them between CPU and PCIe by measured rates. While a kernel waits for the CPU it warms the L2 cache with the next weights. The
 sampled tokens, counts and faults of a round reach the host in one pinned buffer.
 
+On a multi-lane Dense8 server with INT8 KV, a full pinned bank, CPU assistance, 16-bit activations and a prompt chunk
+of at least 512, the fixed staging area covers up to eight decode columns, ten routed experts each. Size it for one
+column per lane, two with MTP, with the existing minimum of 32 slots. When this takes more than 32 slots, the Program
+overlaps copies with the resident experts in calls that fit one pass and warms L2 during CPU waits. Wider verification
+calls still take serial passes. At 80 slots this costs 48 × 3,342,336 bytes (153 MiB) of expert cache.
+
 **Prefill.** With a context of at least 4,096 tokens a chunk is 4,096 tokens (128 with `fp8-blocked` KV), and up to 16,384 with INT8 KV. A lone
 request's call takes two such chunks where the expert cache can lend its workspace: each layer's experts then cross PCIe once for
 32,768 tokens. A call of 1,536 tokens or more copies each layer's likeliest missing experts ahead of its router, 64 to 384 a layer by
 width. That changes time only. In calls of up to 1,535 tokens the CPU takes the missing experts that few tokens read, by the same measured rates as in
 decoding; such a call computes its experts exactly on both sides, so an expert's place changes no bit.
+
+**Prefill groups.** The `prefill-groups` path is automatic for multi-lane Dense8 generation with INT8 KV and the default
+activation settings, except under a dynamic gate. `--prefill-groups off` keeps the calls separate. Each request needs
+more than 128 uncached tokens. One call takes each lane up to its own next snapshot, or all the way to its first
+draw. Finishing and nonfinishing units stay separate, as do requests with media or a prompt readout. No wait is
+added to collect a batch. A group uses the same workspace loan, staging buffers and copies ahead as a single call.
+The mixers, KV maps, draft history and snapshots belong to each lane. The group selects the expert arithmetic of its
+individual units, which must agree. Thus four 800-token units still use the exact products of the CPU-shared route
+even though one 3,200-token prompt would take the BF16 kernels. Exact groups stop at 4,096 columns and the Program
+checks the loan for their own scratch. BF16 groups can fill the available prompt chunk.
 
 ## 12. Speculation
 
@@ -552,8 +568,8 @@ or verification. The limits were set before the first measurement, as the change
 
 - **Copies** of the request's text made decoding 50 to 88 % faster on two prompts that reprint a file, and between 1.7 % slower and 2.7 %
   faster on five others.
-- **Prefill groups** (`--fast-path prefill-groups`) give every logit of the solo prompt. Four 30-token prompts waited 103 ms for a first
-  token in place of 84, and the total time was level, so they are off.
+- **Short prompts.** The original grouping trial fit at most 128 tokens in total. Four 30-token prompts waited 103 ms
+  for a first token in place of 84, and the total time was level. These short requests still run alone (§11).
 - **Free-cache resume** (`free-cache-resume`) keeps decoded state for the next turn. Decode and prompt rows round differently, so an output
   can depend on what the cache holds. It is on by default since 23 December 2026, ahead of its quality gate, as on the Qwen and Inkling
   models. After a reply of up to 400 tokens sent back whole, the next turn's first token takes 32 ms in place of 234 to 240. Four clients
@@ -749,6 +765,77 @@ temperature 1, two starts of each build in mirrored order on a quiet PC, RTX 509
   would take 555 MB from the expert cache, and the round was no faster with it. Projections onto 64 fixed directions tighten the bound by a sixth
   for 34 MB: not built.
 - **What is left** is 0.16 ms a round: the bound reads 580 MB of codes, scales and norms.
+
+### 16.10 Concurrent requests (29 December)
+
+Compared with `9029c8e57` on Windows, RTX 5090, CUDA 13.4, i9-13900K, 16 CPU workers. The server ran
+`Mistral-5-Nano-95B-A7B-Infernix-00001-of-00002.infernix`, Dense8, `--kv-dtype int8 --max-context 16384 --host-context-mib 2048`,
+one lane per concurrent request, default speculation (automatic MTP through four lanes, plain at eight).
+Each fresh server started with the same saved ranking (7,076 experts) and CPU rates. After warm-up each burst
+submitted different Python tutorial requests, with 0, 10, 48 or 100 records of pump readings. Each reply ran
+192 tokens with low reasoning. Two passes were greedy and the third used temperature 1, top-p 1 and min-p 0.005
+with fixed seeds. No prompt tokens were reused. A separate one-lane case used 560 records.
+
+Each cell is the arithmetic mean of the burst measurements, before → after. TTFT is the server's time to the
+first token including queueing. Effective prefill is the burst's uncached tokens divided by its last TTFT,
+including intervening decode work. Aggregate decode divides the token intervals by the time in decode rounds,
+counting each shared round once. Elapsed is client wall time until all responses returned. The gap is the
+longest pause in a reply in each burst. The last column averages the server's per-request prefill rates.
+Each request is charged the whole shared call, so that number can fall while more prompts finish per second.
+
+Across the 72 paired bursts with two to eight requests, every burst finished sooner (1.8 to 48.1%) and
+aggregate decode rose in every pair (5.5 to 39.2%). Mean TTFT fell in 69, rising at worst 1.5%, and effective
+prefill improved in 69, falling at worst 3.7%. Giving every burst equal weight, mean TTFT fell 24.5% and
+elapsed time fell 27.8%. The earliest reply took 17.5% longer on average, at worst 356 → 763 ms.
+The longest gap increased 10.6% on average, at worst 319 → 689 ms by relative change. Per-request prefill
+fell 26.9% on average (worst −58.6%). Use `--prefill-groups off` when a shorter interruption matters more.
+Aggregate decode includes the effects of grouping on cache contents and how many lanes decode together.
+
+With one lane neither optimization applies. Over 26 pairs including the long control, TTFT rose 0.55%,
+effective prefill and decode each fell 0.43%, and elapsed time rose 0.44%. The largest losses were +9.6% TTFT,
+−8.7% prefill, −3.5% decode and +3.5% elapsed. The cause of these small average losses is unresolved.
+All 362 response messages in the 98 paired bursts matched their controls, including reasoning. This compares
+the two Infernix builds. It does not establish parity with the publisher's full model (§14.4).
+
+Each pair ran in both orders. Six paired bursts contribute to each row, two to the 10,144-token control.
+The second pair at one and two lanes used the final check for a group without enough resident exact workspace.
+The measured calls used the same workspace policy throughout.
+
+| Lanes | Tokens each | Mean TTFT ms | Last TTFT ms | Effective prefill tok/s | Aggregate decode tok/s | Elapsed s | First TTFT ms | Gap ms | Per-request prefill tok/s |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 65 | 129 → 134 | 129 → 134 | 503 → 487 | 412 → 409 | 0.61 → 0.62 | 129 → 134 | 9 → 9 | 504 → 488 |
+| 1 | 244 | 217 → 219 | 217 → 219 | 1123 → 1113 | 411 → 407 | 0.71 → 0.71 | 217 → 219 | 8 → 8 | 1125 → 1114 |
+| 1 | 928 | 344 → 345 | 344 → 345 | 2699 → 2690 | 412 → 412 | 0.83 → 0.83 | 344 → 345 | 7 → 8 | 2701 → 2693 |
+| 1 | 1864 | 568 → 567 | 568 → 567 | 3285 → 3289 | 395 → 394 | 1.07 → 1.08 | 568 → 567 | 7 → 7 | 3287 → 3292 |
+| 1 | 10144 | 1021 → 1027 | 1021 → 1027 | 9931 → 9880 | 361 → 361 | 1.57 → 1.58 | 1021 → 1027 | 8 → 8 | 9940 → 9889 |
+| 2 | 64 | 176 → 170 | 246 → 229 | 524 → 563 | 546 → 590 | 0.95 → 0.89 | 107 → 110 | 128 → 114 | 621 → 643 |
+| 2 | 243 | 345 → 312 | 462 → 365 | 1054 → 1391 | 536 → 597 | 1.16 → 1.02 | 229 → 259 | 218 → 111 | 1190 → 1020 |
+| 2 | 927 | 531 → 498 | 707 → 586 | 2623 → 3292 | 542 → 596 | 1.40 → 1.24 | 354 → 411 | 342 → 174 | 2807 → 2399 |
+| 2 | 1863 | 901 → 742 | 1193 → 841 | 3124 → 4797 | 546 → 598 | 1.90 → 1.50 | 609 → 643 | 569 → 198 | 3176 → 2935 |
+| 4 | 65 | 320 → 308 | 516 → 485 | 511 → 544 | 714 → 786 | 1.53 → 1.39 | 128 → 111 | 141 → 133 | 666 → 748 |
+| 4 | 244 | 571 → 472 | 907 → 554 | 1077 → 1789 | 688 → 843 | 1.92 → 1.46 | 228 → 274 | 221 → 264 | 1291 → 837 |
+| 4 | 928 | 879 → 780 | 1400 → 937 | 2652 → 3993 | 695 → 881 | 2.39 → 1.83 | 351 → 470 | 342 → 453 | 2971 → 1751 |
+| 4 | 1864 | 1486 → 938 | 2340 → 1268 | 3186 → 6130 | 745 → 849 | 3.36 → 2.19 | 620 → 719 | 566 → 533 | 3263 → 2689 |
+| 8 | 66 | 470 → 427 | 800 → 726 | 663 → 734 | 926 → 1061 | 2.37 → 2.10 | 107 → 103 | 109 → 99 | 825 → 931 |
+| 8 | 245 | 964 → 613 | 1690 → 697 | 1159 → 2824 | 826 → 1117 | 3.26 → 2.08 | 221 → 254 | 209 → 412 | 1450 → 648 |
+| 8 | 929 | 1495 → 1322 | 2649 → 1641 | 2805 → 4530 | 828 → 1126 | 4.21 → 3.01 | 339 → 521 | 325 → 687 | 3228 → 1619 |
+| 8 | 1865 | 2339 → 1331 | 4072 → 1588 | 3664 → 9399 | 930 → 1097 | 5.66 → 3.01 | 570 → 666 | 506 → 888 | 3769 → 2254 |
+
+The original narrow grouping trial (§16.2) and a four-lane trial with 65-token prompts (elapsed +10.2% in one
+run) motivated the short-request cutoff. A first version also left 930-token prompts separate because the combined
+width selected different arithmetic. Keeping each unit's original arithmetic lets them share a call.
+
+Separate decode trials on an eight-lane server, 512-token replies, one greedy and one sampled burst per width,
+included repeated prefixes. Increasing staging alone changed aggregate decode by −1.5 to +0.4% with one or two
+requests, +1.5 to +7.2% with four to eight. Adding the copy overlap and L2 warming gave +2.9 to +11.6% over
+the original across one, two, four, six and eight requests. These trials do not separate the last two effects.
+Extending the exact head screen to min-p 0.005 at temperature 1 gave only +0.5 to +1.9% on the sampled cases
+with greedy controls ranging from −0.1 to +1.2%. The min-p change was dropped.
+
+The real-model check `infernix_mistral5_groups_real_test` compares all 262,144 FP32 logits of three draws
+bit for bit with solo calls. It covers MTP and plain decoding, both sides of the expert threshold, and prefix
+restores. A comparison of a cached prompt with an uncached control initially differed because just one of them
+stopped at a snapshot. The test uses the same snapshot policy on both sides with fresh caches.
 
 ## 17. Tried and left out
 

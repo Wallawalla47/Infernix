@@ -405,12 +405,12 @@ each request keeps its own chunk grid, so no output bit depends on it.
 
 **Prefill groups.** Every family's Program can take several lanes in one prompt call
 (`prefill_joins`, `advance_prefill_group`) and runs the permit's unit with companions: each other prefilling lane
-whose whole remaining prompt is one unit the Program admits joins the permit's prompt call, on a unit
+whose next prompt unit the Program admits joins the permit's prompt call, on a unit
 reservation of its own taken after the cycle's other rows'. A companion never reclaims, pauses or waits for
 capacity, and none joins during a service turn or a hand-over; a Replay, the next-turn pass and a lane
 waiting for its grammar never join. The lanes that complete sample together and commit as one pending
-batch; each lane's prefill time is the whole call's, and prompts admitted in one cycle reach their first
-tokens together instead of one call apart. `EngineOptions::prefill_groups` (`--prefill-groups off`) takes no
+batch. Each lane's prefill time includes the whole call. Prompts finishing in one call reach their first
+tokens together. `EngineOptions::prefill_groups` (`--prefill-groups off`) takes no
 companions: one prompt a call.
 - Inkling 2 admits a unit of any width, the call within the prefill chunk. Its prompt route computes every
   column from its own inputs, so each lane's bits are its unit alone's (the forward test's prompt lanes case),
@@ -433,9 +433,11 @@ companions: one prompt a call.
   width (`ops/linear.h`), so groups form only with the request-coupling `prefill-groups` fast path; the last layer
   runs untrimmed and one head samples every finishing lane. A pair window without room cuts that lane's pass at its
   tap, as alone, and the lane stays prefilling (`infernix_qwen3_5_prefill_group_real_test`).
-- Mistral 5 Nano, with the `prefill-groups` fast path only, admits a lane's last prompt call without a tap, an image
-  or a gate probe in it, the group within 128 columns (its resident scratch, so no group borrows expert frames). Every
-  request's mixers run on its own columns and state (`src/models/mistral5/program/prefill_group.cpp`).
+- Mistral 5 Nano groups text requests with more than 128 uncached tokens on the `prefill-groups` path
+  (automatic on Dense8 with INT8 KV and default activations). Units all stop at their own snapshot or all finish.
+  A gate, an image or a prompt readout keeps a lane separate. Each lane retains its own mixer state, KV pages,
+  history and expert arithmetic. The group must fit the current prompt workspace, including any loan from the
+  expert cache. CPU-shared units can total at most 4,096 columns. See [Nano design §11](mistral5_nano-design.md#11-decoding-and-prefill).
 - Muse Glimmer admits short prompts, and the short ends of prompts a cached prefix covers, at most 256 tokens a lane.
   Every column takes the kernels a decode round does, so its bits are the ones it has alone
   (`src/models/muse_glimmer/program/prompt_group.h`).

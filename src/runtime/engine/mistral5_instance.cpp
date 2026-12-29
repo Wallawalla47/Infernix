@@ -52,6 +52,11 @@ bool replies_registered(const EngineOptions& o) {
            o.context_cache.host_capacity_bytes != 0;
 }
 
+bool groups_registered(const EngineOptions& o) {
+    return prompt_paths_registered(o) && o.dense_weights == DenseWeights::Dense8 &&
+           o.purpose == EnginePurpose::Generation && o.max_concurrency > 1 && o.prefill_groups && !o.dynamic_ablation;
+}
+
 // The default route's selection joins the named candidates, so every
 // later reader sees one list.
 void select_default_paths(EngineOptions& o) {
@@ -61,7 +66,8 @@ void select_default_paths(EngineOptions& o) {
         const bool prompt = prompt_path_applies(o, path) &&
                             std::find(std::begin(kPromptPaths), std::end(kPromptPaths), path) != std::end(kPromptPaths);
         const bool replies = path == FastPath::FreeCacheResume && replies_registered(o);
-        if (candidate(o, path) || !(replies || (registered && prompt))) {
+        const bool groups = path == FastPath::PrefillGroups && groups_registered(o);
+        if (candidate(o, path) || !(replies || groups || (registered && prompt))) {
             throw std::invalid_argument(std::string("Mistral 5 --no-fast-path ") + fast_path_name(path) +
                                         ": the default route of this configuration does not select it");
         }
@@ -71,6 +77,9 @@ void select_default_paths(EngineOptions& o) {
         o.fast_path_candidates.push_back(FastPath::FreeCacheResume);
     }
     if (!registered) { return; }
+    if (groups_registered(o) && !candidate(o, FastPath::PrefillGroups) && !excluded(FastPath::PrefillGroups)) {
+        o.fast_path_candidates.push_back(FastPath::PrefillGroups);
+    }
     for (const auto path : kPromptPaths) {
         if (prompt_path_applies(o, path) && !candidate(o, path) && !excluded(path)) {
             o.fast_path_candidates.push_back(path);
@@ -901,9 +910,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         summary.fast_paths_applicable.emplace_back("sampled-mtp-drafts");
     }
     if (o.context_cache.enabled && !o.lossless) { summary.fast_paths_applicable.emplace_back("free-cache-resume"); }
-    // The same bits as alone. Off by default, since four 30-token
-    // prompts waited 23 % longer on average (design §16.2).
-    if (o.max_concurrency > 1 && !o.lossless && !o.dynamic_ablation && !o.expert_a4_activations && !o.a8_activations &&
+    if (o.max_concurrency > 1 && o.prefill_groups && !o.lossless && !o.dynamic_ablation && !o.expert_a4_activations && !o.a8_activations &&
         o.purpose == EnginePurpose::Generation) {
         summary.fast_paths_applicable.emplace_back("prefill-groups");
         if (candidate(o, FastPath::PrefillGroups)) { summary.fast_paths.emplace_back("prefill-groups"); }

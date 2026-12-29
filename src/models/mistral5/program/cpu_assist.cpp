@@ -229,9 +229,9 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
     expert_diagnostic(DiagnosticLevel::Info, msg + cpu.readings_text());
 }
 
-ops::MoeCpuChannel Program::prompt_channel(std::size_t bank) const {
+ops::MoeCpuChannel Program::prompt_channel(std::size_t bank, int columns) const {
     auto channel        = cpu_->channel(static_cast<int>(bank));
-    channel.max_columns = cpu_prompt_columns_;
+    channel.max_columns = columns;
     channel.wide_from   = 1; // whatever its width: up to wide_jobs experts, the narrow decode cap does not apply
     return channel;
 }

@@ -225,7 +225,8 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
     if (cpu_assist_requested(o)) { start_cpu_assist(o, identity); }
     // Each waiting CPU merge warms the GPU's L2 cache with the next
     // block's route, then its first projection in the remaining budget.
-    if (cpu_ && !tier && plan_.lanes == 1) {
+    const bool batch = plan_.staging_slots > 32;
+    if (cpu_ && !tier && (plan_.lanes == 1 || batch)) {
         // 24 and 48 MiB measured alike and ahead of none (design §16.1).
         constexpr std::size_t kWarmBytes = 48ULL << 20;
         std::size_t bank = 0;
@@ -255,14 +256,12 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
             }
         }
     }
-    // Full-bank prompts have the same staging geometry at every draft
-    // depth, lane count and KV storage: a prompt call holds one lane.
-    // Decode forks only in the profile its graphs were measured in.
+    // A batch with room to stage its misses in one pass computes resident experts beside the copies.
     const bool profile = plan_.lanes == 1 && o.kv_cache == KvCacheStorage::Int8Group64;
     if (cpu_ && !tier && (plan_.chunk >= 512 || profile)) {
         stage_.start();
         if (plan_.chunk >= 512) { start_ahead(); }
-        stage_.fork = profile && plan_.drafts <= 1;
+        stage_.fork = batch || (profile && plan_.drafts <= 1);
         // Every width of the drafter's rounds uses the same expert arena.
         // Extra staging is a scoped slice only on calls exceeding
         // the fixed slots. The wide prompt and verification cannot

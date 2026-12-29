@@ -394,6 +394,10 @@ private:
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
              runtime::TokenMaskProvider* masks = nullptr, bool copied = false,
                  const DraftPaths* paths = nullptr, std::span<const PinnedUpload> beside = {});
+    // Execute a mapped call. Segments are consecutive chunks of one lane or one independent prompt unit per lane.
+    void run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCall& sparse, std::span<GdpState> recurrent,
+                    std::span<const TrunkCall::Segment> segments, Tensor embedded, bool decode, bool head,
+                    runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths);
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {},
                       bool probe = false, bool prompt_math = false, bool copied = false,
@@ -414,9 +418,8 @@ private:
     // `beside`: up to five uploads of the caller's, taken in the same launch.
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false,
                             int row = 0, int column = 0, std::span<const PinnedUpload> beside = {}, bool staged = false);
-    // A lane's whole remaining prompt, or 0 when it must run alone.
+    // The next prompt unit up to its own tap or end, or 0 when it must run alone.
     [[nodiscard]] int group_unit(SequenceHandle s) const noexcept;
-    [[nodiscard]] int group_limit() const noexcept;
     // With `runners` each step keeps its four best tokens and scores.
     // One row can draft just tokens [from, to) of its chain.
     int propose(const SparseMqaCall& target, bool runners = false, int from = 0, int to = 0);
@@ -536,8 +539,8 @@ private:
     std::unique_ptr<PinnedHostBuffer> read_back_; // a prompt readout's record
     std::unique_ptr<PinnedHostBuffer> expert_error_;
     std::unique_ptr<ops::offloaded_moe::CpuMissService> cpu_;
-    // Prompt calls of at most cpu_prompt_columns_ columns share their missing experts with the CPU team: the narrowest go to it
-    // up to the balance of these costs (ops/expert_miss_plan.h; mapped host memory), the rest over the link.
+    // Prompt units of at most cpu_prompt_columns_ columns share their missing experts with the CPU team, even in a wider
+    // group of such units. The team takes the narrowest jobs up to the balance of these costs (ops/expert_miss_plan.h).
     int cpu_prompt_columns_ = 0;
     std::unique_ptr<PinnedHostBuffer> prompt_costs_;
     const ops::offloaded_moe::MissCostParams* prompt_costs_device_ = nullptr;
@@ -547,7 +550,7 @@ private:
         return n <= cpu_prompt_columns_ && plan_.prompt_experts == PromptExperts::Bf16 ? PromptExperts::A16
                                                                                        : plan_.prompt_experts;
     }
-    [[nodiscard]] ops::MoeCpuChannel prompt_channel(std::size_t bank) const;
+    [[nodiscard]] ops::MoeCpuChannel prompt_channel(std::size_t bank, int columns) const;
     std::filesystem::path expert_file_;
     std::string expert_identity_;
     DiagnosticObserver expert_observer_;

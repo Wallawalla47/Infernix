@@ -194,7 +194,14 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         scratch.experts = std::max(scratch.experts, decode.experts);
         narrow = std::max(narrow, decode.experts);
     }
-    const std::size_t fixed = record * static_cast<std::size_t>(std::min(32, 10 * columns));
+    // A compact batch routes ten experts per column. Cover one full pass through eight columns,
+    // including one-draft verification. Longer speculative rounds can still stage in several passes.
+    const bool batch = plan.generation && plan.lanes > 1 && !trunk.expert_store && cpu_assist_requested(options) &&
+                       options.kv_cache == KvCacheStorage::Int8Group64 && options.dense_weights == DenseWeights::Dense8 &&
+                       !options.a8_activations && !options.expert_a4_activations && plan.chunk >= 512;
+    const int staged = batch ? std::min(8, plan.lanes * (plan.drafts ? 2 : 1)) : 0;
+    plan.staging_slots = std::min(std::max(32, 10 * staged), 10 * columns);
+    const std::size_t fixed = record * static_cast<std::size_t>(plan.staging_slots);
     // A verification that stages beside its scratch leaves room for the
     // fixed slots of every narrower call, one of which runs at a time.
     plan.shared_staging = resident < columns && plan.lanes == 1 && plan.drafts >= 3;
@@ -221,7 +228,6 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     if (trunk.vision) {
         plan.vision_window = {plan.main.offset, plan.experts.offset + plan.experts.bytes - plan.main.offset, 256};
     }
-    plan.staging_slots = std::min(32, 10 * columns);
     if (plan.shared_staging) {
         plan.staging = {plan.experts.offset + (plan.experts.bytes - fixed) / 256 * 256, fixed, 256};
     } else {

@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -718,52 +719,87 @@ void draft_rows(const char* path) {
     }
     models::mistral5::testing::set_always_trees(false);
     std::puts("PASS trees of copies and MTP drafts");
+}
 
-    // Four short prompts end in one call. Every logit of their first three
-    // draws is the one each gets alone.
-    {
-        EngineOptions grouped;
-        grouped.artifact_path = path;
-        grouped.max_context = 512;
-        grouped.max_concurrency = 4;
-        grouped.expert_state_off = true;
-        grouped.kv_cache = KvCacheStorage::Int8Group64;
-        grouped.kv_capacity = KvCapacityPolicy::automatic();
-        grouped.context_cache.enabled = false;
-        grouped.fast_path_candidates = {FastPath::PrefillGroups};
-        grouped.speculative.backend = SpeculativeBackend::Mtp;
-        grouped.speculative.draft_tokens = 3;
-        Engine engine = infernix::test::start_engine(grouped);
-        const auto words = engine.tokenize_text("Paris is the capital of France. The capital of Italy is Rome. ");
+// Compare every logit across the staged prompt boundary, with and without a draft history.
+// An active CPU team shares the shorter prompts. Crossing into BF16 would change those logits.
+void grouped_prompts(const char* path, bool mtp) {
+    EngineOptions o;
+    o.artifact_path = path;
+    o.max_context = o.prefill_chunk = 8192;
+    o.max_concurrency = mtp ? 4 : 8;
+    o.expert_state_off = true;
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.kv_capacity = KvCapacityPolicy::automatic();
+    o.context_cache.enabled = true;
+    o.context_cache.host_capacity_bytes = 1024ULL << 20;
+    if (mtp) {
+        o.speculative.backend = SpeculativeBackend::Mtp;
+        o.speculative.draft_tokens = 3;
+    }
+    std::optional<Engine> engine(infernix::test::start_engine(o));
+    const auto words = engine->tokenize_text("Paris is the capital of France. The capital of Italy is Rome. ");
+    RequestOptions forced;
+    forced.output.raw = true;
+    forced.stop.include_model_defaults = false;
+    forced.execution.requested_output_tokens = 3;
+    forced.execution.sampling.temperature = 0.0F;
+    forced.execution.constraint.steps = {{words[1]}, {words[2]}, {words[3]}};
+    forced.execution.constraint.capture_logits = true;
+    const auto exercise = [&](std::vector<int> lengths, bool reuse = false) {
         std::vector<std::vector<TokenId>> prompts;
-        for (const int n : {9, 1, 40, 23}) {
-            std::vector<TokenId> ids;
-            for (int j = 0; j < n; ++j) { ids.push_back(words[(j + 3 * n) % words.size()]); }
-            prompts.push_back(std::move(ids));
-        }
-        auto forced = raw;
-        forced.execution.requested_output_tokens = 3;
-        forced.execution.constraint.steps = {{words[1]}, {words[2]}, {words[3]}};
-        forced.execution.constraint.capture_logits = true;
         std::vector<GenerationResult> alone;
-        for (const auto& ids : prompts) { alone.push_back(engine.generate(engine.prepare_tokens(ids), forced)); }
-        const auto before = engine.runtime_stats().host_work.prefill_shared_units;
+        forced.execution.allow_prefix_reuse = reuse;
+        for (const int n : lengths) {
+            std::vector<TokenId> ids;
+            for (int j = 0; j < n; ++j) { ids.push_back(words[(j + prompts.size()) % words.size()]); }
+            prompts.push_back(std::move(ids));
+            alone.push_back(engine->generate(engine->prepare_tokens(prompts.back()), forced));
+            check(alone.back().constrained_draws.size() == 3, "solo draws");
+        }
+        if (reuse) {
+            // The solo prompt must stop at the same taps. Start cold again so the group creates its own snapshots.
+            engine.reset();
+            engine.emplace(infernix::test::start_engine(o));
+        }
+        const auto before = engine->runtime_stats().host_work.prefill_shared_units;
         for (int pass = 0; pass < 2; ++pass) {
+            std::vector<PreparedPrompt> inputs;
+            for (const auto& ids : prompts) { inputs.push_back(engine->prepare_tokens(ids)); }
             std::vector<GenerationHandle> handles;
-            for (const auto& ids : prompts) { handles.push_back(engine.submit(engine.prepare_tokens(ids), forced)); }
+            for (auto& input : inputs) { handles.push_back(engine->submit(std::move(input), forced)); }
             for (std::size_t i = 0; i < handles.size(); ++i) {
                 const auto got = handles[i].wait();
                 check(got.constrained_draws.size() == 3, "grouped draws");
+                if (reuse && pass) { check(got.reused_prompt_tokens > 0, "a grouped prompt lost its snapshot"); }
                 for (int j = 0; j < 3; ++j) {
-                    check(got.constrained_draws[j].logits.size() == 262144 &&
-                          got.constrained_draws[j].logits == alone[i].constrained_draws[j].logits,
+                    const auto& logits = got.constrained_draws[j].logits;
+                    check(logits.size() == 262144 && alone[i].constrained_draws[j].logits.size() == logits.size() &&
+                          !std::memcmp(logits.data(), alone[i].constrained_draws[j].logits.data(), logits.size() * sizeof(float)),
                           "a grouped prompt's logits differ from its own");
                 }
             }
         }
-        const auto shared = engine.runtime_stats().host_work.prefill_shared_units - before;
-        std::printf("prompt groups: %llu prompts shared a call\n", static_cast<unsigned long long>(shared));
-        check(shared > 0, "no prompts were grouped");
+        const auto shared = engine->runtime_stats().host_work.prefill_shared_units - before;
+        std::printf("prompt groups: first width %d, %llu shared units\n", lengths.front(), static_cast<unsigned long long>(shared));
+        return shared;
+    };
+    if (mtp) {
+        check(!exercise({9, 1, 40, 23}), "short requests waited for a group");
+        check(exercise({323, 390, 511, 280}), "no staged prompts grouped");
+        check(exercise({800, 802, 817, 853}), "no prompts grouped across the expert threshold");
+        check(exercise({1601, 1640, 1900, 2112}), "no wide prompts grouped");
+        exercise({360, 1630}); // the individual calls can require different expert arithmetic
+        {
+            struct RestoreLoans {
+                ~RestoreLoans() { models::mistral5::testing::set_prompt_loans(true); }
+            } restore;
+            models::mistral5::testing::set_prompt_loans(false);
+            exercise({256, 267, 281, 288}); // resident chunks, then shorter tails that can share scratch
+        }
+        check(exercise({260, 275, 287, 298}, true), "no cached prompts grouped");
+    } else {
+        check(exercise({129, 136, 153, 167, 184, 192, 213, 219}), "no eight-lane prompts grouped");
     }
     std::puts("PASS grouped prompts");
 }
@@ -1140,6 +1176,11 @@ int main(int argc, char** argv) {
             else if (codec == "k4v2") { concurrent_chain(opts, K::Q4KeyVq2Value, 3); }
             else { return 2; }
             std::printf("PASS chain vs plain %s\n", argv[2]);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--groups") {
+            grouped_prompts(path, true);
+            grouped_prompts(path, false);
             return 0;
         }
         if (rows) {

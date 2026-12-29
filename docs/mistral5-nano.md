@@ -60,6 +60,12 @@ new. The model rounds a reply's state differently from a prompt that repeats it,
 never depend on the cache, since the default prompt kernels round by where a prompt's calls begin. The cache lives in RAM
 (`--host-context-mib`, which takes no 0); `--no-prefix-reuse` turns it off.
 
+With Dense8, INT8 KV and the default activation settings, concurrent text prompts with more than 128 uncached
+tokens each can share the transfer of an expert from RAM. Each request still uses its own attention, recurrent
+state and prefix snapshots. A group can finish sooner, but the first request may wait longer and a reply
+already in progress may pause longer. Use `--prefill-groups off` to run one prompt per call.
+Images, dynamic gates and `--reproducible` stay separate.
+
 ## Speed
 
 RTX 5090 on PCIe Gen5 x8, Windows 11, one request, INT8 KV, the settings above (23 December 2026; the long
