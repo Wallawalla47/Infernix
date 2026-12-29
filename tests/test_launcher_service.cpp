@@ -1644,6 +1644,52 @@ void test_a_server_silent_about_a_request_is_restarted() {
     chat.join();
 }
 
+// "Will it fit?" beside a loaded model: what that model holds counts as free, as it is unloaded before another loads.
+void test_a_plan_counts_the_loaded_models_memory_as_free() {
+    const fs::path fake = g_self.parent_path() / (std::string("infernix_launcher_fake_serve") + g_self.extension().string());
+    const fs::path data = fresh_dir("infernix-launcher-service-plan-loaded");
+    {
+        Service service(data, Json::object(), fake);
+        const std::string base = service.model();
+        const auto plan  = [&] { return service.post(base + "/plan", {{"args", Json::array({"--max-context", "8192"})}}).body; };
+        const auto freed = [](const Json& answer) { return answer["report"].value("freed_mib", Json::object()); };
+        const auto state = [&] { return service.get("/launcher/api/instance").body.value("state", ""); };
+        const Json before = plan();
+        check(freed(before) == Json{{"vram", 0}, {"ram", 0}}, "with no model loaded nothing is counted as free: " + before.dump());
+        check(before.value("summary", "").find("loaded") == std::string::npos, "...nor said to be");
+
+        check(service.post(base + "/load", Json::object()).status == 200 && wait_until([&] { return state() == "ready"; }),
+              "the stand-in serves");
+        Json memory;
+        check(wait_until([&] {
+                  memory = service.get("/launcher/api/metrics").body.value("memory", Json());
+                  return memory.is_object();
+              }), "it reports its memory");
+        const Json beside = plan();
+        const auto held   = [&](const char* where) { return memory[where]["process_bytes"].get<std::uint64_t>() >> 20; };
+        check(freed(beside) == Json{{"vram", held("device")}, {"ram", held("host")}},
+              "the loaded model's memory counts as free, got " + freed(beside).dump());
+        check(beside.value("summary", "").find("the memory it holds counts as free") != std::string::npos,
+              "...and the answer says so, got " + beside.value("summary", ""));
+
+        check(service.post("/launcher/api/unload", Json::object()).status == 200 && wait_until([&] { return state() == "idle"; }),
+              "the stand-in is unloaded");
+        check(freed(plan()) == Json{{"vram", 0}, {"ram", 0}}, "an unloaded model's memory is not counted twice");
+
+        // A server that reports no memory: nothing to count, and the answer says what that means.
+        check(service.put(base + "/config", {{"args", Json::array({"--fake-no-memory"})}}).status == 200 &&
+                  service.post(base + "/load", Json::object()).status == 200 && wait_until([&] { return state() == "ready"; }),
+              "a stand-in that reports no memory serves");
+        const Json silent = plan();
+        check(freed(silent) == Json{{"vram", 0}, {"ram", 0}} &&
+                  silent.value("summary", "").find("its memory counts as used") != std::string::npos,
+              "memory nobody reported counts as used, and the answer says so, got " + silent.value("summary", ""));
+        service.post("/launcher/api/unload", Json::object());
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1693,6 +1739,7 @@ int main(int argc, char** argv) {
         {"missing address", test_a_missing_address_is_served_on_loopback},
         {"LAN address", test_the_lan_address_is_this_computer},
         {"silent server", test_a_server_silent_about_a_request_is_restarted},
+        {"plan beside a loaded model", test_a_plan_counts_the_loaded_models_memory_as_free},
     };
     for (const auto& [name, test] : tests) {
         try {

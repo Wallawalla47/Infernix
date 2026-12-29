@@ -259,6 +259,13 @@ struct WeightConversionSummary {
     std::optional<double> seconds;
 };
 
+// Memory other processes hold that a plan counts as free: a server that will have stopped before the planned one starts
+// (the launcher's loaded model). At most what is in use; other programs' memory still counts as used.
+struct EnginePlanRelease {
+    std::uint64_t vram_bytes = 0; // on EngineOptions::device
+    std::uint64_t ram_bytes  = 0;
+};
+
 // Engine::plan: the Engine's startup sizing of a set of options on this machine, made as a start
 // makes it (the same option checks, RAM ledger, VRAM checks and capacity curves) but without reading
 // the weights into device or pinned memory or allocating the Program, its KV cache, workspace,

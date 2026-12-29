@@ -157,10 +157,21 @@ private:
     // POST /scripts/import: the script's server commands, matched to the library.
     [[nodiscard]] Json import_script_json(const std::string& text, const std::string& file_name) const;
     // POST /models/{id}/plan: infernix-serve --plan for these parameters, as a FitPlan; a plan not
-    // finished within `timeout` is reported as not finished.
+    // finished within `timeout` is reported as not finished. The memory the loaded server holds counts as free
+    // (loaded_memory), as it stops before another model loads.
     [[nodiscard]] Json fit_plan_json(const std::string& config_id, const ScannedModel& model, const Args& args,
                                      const EnvVars& env,
                                      std::chrono::milliseconds timeout = std::chrono::minutes(3)) const;
+    // What the server that is ready holds, by its own metrics: its RAM, and its VRAM where it computes on the GPU that
+    // `args` and `env` name. Zeros where it is not known (no server, one still loading, an older one).
+    struct LoadedMemory {
+        std::string alias; // empty: no server holds memory
+        bool own       = false; // the configuration asked about is the loaded one
+        bool other_gpu = false; // on another GPU, or one the launcher cannot place
+        std::uint64_t vram = 0;
+        std::uint64_t ram  = 0;
+    };
+    [[nodiscard]] LoadedMemory loaded_memory(const std::string& config_id, const Args& args, const EnvVars& env) const;
     [[nodiscard]] std::string effective_alias(const std::string& config_id, const ScannedModel& model,
                                               const LibraryScan& scan) const;
     // Not under the library lock: it may run --help and looks for the files the arguments name.

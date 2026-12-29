@@ -67,6 +67,12 @@ public:
     [[nodiscard]] virtual void* change_event() { return nullptr; }
 };
 
+// The free device memory of a reading, once its sources are read. `released` (core/released_memory.h, a plan only) is
+// device memory another process holds that counts as free: it comes off NVML's memory in use, and on a device without an
+// OS budget off cudaMemGetInfo's (which counts every process there; under WDDM neither that figure nor the budget moves
+// with another process's memory). Then device_free is at most what NVML finds free, where it could be read.
+void settle_free_memory(VramSnapshot& snapshot, bool physical_known, std::uint64_t released) noexcept;
+
 // The source for `device`: DXGI and NVML where present (both loaded or created lazily; their
 // absence never fails, it only leaves fields unknown), else CUDA alone.
 //

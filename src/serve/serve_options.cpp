@@ -174,6 +174,8 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--log-level"},
     ServeOptionArity{"--gpu-step-trace", false},
     ServeOptionArity{"--plan"},
+    ServeOptionArity{"--plan-freed-vram-mib"},
+    ServeOptionArity{"--plan-freed-ram-mib"},
 };
 
 } // namespace
@@ -238,6 +240,18 @@ std::uint64_t parse_u64(const char* text, const char* label) {
         throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
     }
     return static_cast<std::uint64_t>(value);
+}
+
+// --plan and what it counts as free. Apart from the parser's chain of branches, which is as deep as MSVC nests blocks (C1061).
+void set_plan_option(ServeOptions& options, const std::string& arg, const char* value) {
+    if (arg == "--plan") {
+        options.plan_path = value;
+        if (options.plan_path.empty()) { throw std::invalid_argument("--plan must name a file"); }
+        return;
+    }
+    const std::uint64_t mib = parse_u64(value, arg.c_str() + 2);
+    if (mib > (std::numeric_limits<std::uint64_t>::max() >> 20)) { throw std::invalid_argument(arg + " is out of range"); }
+    (arg == "--plan-freed-vram-mib" ? options.plan_release.vram_bytes : options.plan_release.ram_bytes) = mib << 20;
 }
 
 std::size_t parse_host_context_mib(const char* text) {
@@ -344,6 +358,10 @@ std::string serve_usage_text(const char* argv0) {
            "                             weight is uploaded), write the plan to FILE as\n"
            "                             JSON and exit: 0 it fits, 3 it does not (the\n"
            "                             plan's error says why), 1 no plan could be made\n"
+           "  --plan-freed-vram-mib N    with --plan: count N MiB of the VRAM in use as free\n"
+           "                             (a server that will have stopped by then; the\n"
+           "                             launcher gives its loaded model's)\n"
+           "  --plan-freed-ram-mib N     with --plan: the same for system RAM\n"
            "\n"
            "MODEL & CONTEXT\n"
            "  --max-context N|auto       max context tokens per request (default 8192); auto\n"
@@ -1720,9 +1738,8 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
             options.greedy = true;
         } else if (arg == "--log-level") {
             options.log_level = product::parse_log_level(require_value("--log-level"));
-        } else if (arg == "--plan") {
-            options.plan_path = require_value("--plan");
-            if (options.plan_path.empty()) { throw std::invalid_argument("--plan must name a file"); }
+        } else if (arg.starts_with("--plan")) {
+            set_plan_option(options, arg, require_value(arg.c_str()));
         } else {
             throw std::logic_error("serve option " + arg + " has no parser");
         }
@@ -1868,6 +1885,9 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
     }
     if (options.ngram_native_sessions && options.speculative.ngram_archive_bytes == 0) {
         throw std::invalid_argument("--ngram-native-sessions requires --ngram-archive-mib");
+    }
+    if ((options.plan_release.vram_bytes != 0 || options.plan_release.ram_bytes != 0) && options.plan_path.empty()) {
+        throw std::invalid_argument("--plan-freed-vram-mib and --plan-freed-ram-mib require --plan");
     }
     if (options.request_log_rotation.max_bytes != 0 && options.request_log_jsonl.empty()) {
         throw std::invalid_argument("--request-log-max-mib requires --request-log-jsonl");

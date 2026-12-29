@@ -1,6 +1,7 @@
 #include "core/host_memory.h"
 
 #include "core/page_lock_limit.h"
+#include "core/released_memory.h"
 
 #include <cuda_runtime.h>
 
@@ -180,7 +181,16 @@ HostMemorySnapshot host_memory_snapshot() {
     out.process_private  = proc_kib_field("/proc/self/status", "VmRSS:").value_or(0);
     out.process_resident = out.process_private;
 #endif
+    count_released_memory(out, released_ram_bytes());
     return out;
+}
+
+void count_released_memory(HostMemorySnapshot& snapshot, std::uint64_t released) noexcept {
+    const std::uint64_t in_use =
+        snapshot.total_physical > snapshot.available_physical ? snapshot.total_physical - snapshot.available_physical : 0;
+    const std::uint64_t given_back = std::min(released, in_use);
+    snapshot.available_physical += given_back;
+    snapshot.available_commit += given_back;
 }
 
 bool kernel_release_is_wsl(std::string_view release) noexcept {

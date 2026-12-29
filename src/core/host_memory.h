@@ -35,6 +35,8 @@ struct HostMemorySnapshot {
 };
 
 [[nodiscard]] HostMemorySnapshot host_memory_snapshot();
+// Counts `released` bytes another process holds as available (core/released_memory.h, a plan only), up to the total.
+void count_released_memory(HostMemorySnapshot& snapshot, std::uint64_t released) noexcept;
 
 // The cgroup v2 path of a /proc/self/cgroup reading (its "0::" line), or none (cgroup v1 alone).
 [[nodiscard]] std::optional<std::string> cgroup_v2_path(std::string_view proc_self_cgroup);

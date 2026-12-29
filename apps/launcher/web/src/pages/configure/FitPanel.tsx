@@ -33,7 +33,7 @@ function FitBadge({ fits }: { fits: boolean | null }) {
 }
 
 /** Planned memory against what is available for the model (the rest of the total is in use by
- * other programs, and by the loaded model unless it is the one planned). */
+ * other programs; what the loaded model holds counts as available). */
 function BudgetBar({ label, icon: Icon, budget }: { label: string; icon: typeof Gpu; budget: PlanBudget }) {
   const total = Math.max(budget.total, 1);
   const others = Math.max(0, budget.total - budget.available);

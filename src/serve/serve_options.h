@@ -3,6 +3,7 @@
 #include "infernix/types/basic.h"
 #include "infernix/types/choices.h"
 #include "infernix/types/fast_path.h"
+#include "infernix/types/memory.h"
 #include "infernix/types/options.h"
 #include "infernix/types/request.h"
 #include "product/config/config_file.h"
@@ -61,6 +62,8 @@ struct ServeOptions {
     // --plan FILE: size a start with these options without loading the model (Engine::plan), write
     // the plan to FILE as JSON (serve/plan_report.h) and exit.
     std::filesystem::path plan_path;
+    // --plan-freed-vram-mib N, --plan-freed-ram-mib N: memory in use that the plan counts as free (EnginePlanRelease).
+    infernix::EnginePlanRelease plan_release;
     std::string artifact_path;
     // This executable (build id, size, modification time), set by main; empty: not known.
     std::string build_identity;

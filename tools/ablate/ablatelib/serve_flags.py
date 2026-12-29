@@ -194,6 +194,8 @@ RULES: dict[str, Rule] = {
     # the tool's own
     "--causal-scoring": Rule(OWNED, "the tool's scoring engine (POST /v1/score)"),
     "--plan": Rule(OWNED, "doctor sizes the tool's engines with it"),
+    "--plan-freed-vram-mib": Rule(OWNED, "a plan's option; doctor plans for the memory free now"),
+    "--plan-freed-ram-mib": Rule(OWNED, "a plan's option; doctor plans for the memory free now"),
     "--config": Rule(OWNED, "read by production.py, never passed on"),
 }
 

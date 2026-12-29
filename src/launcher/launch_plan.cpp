@@ -8,6 +8,7 @@
 #include "launcher/option_support.h"
 #include "launcher/process.h"
 #include "launcher/route_support.h"
+#include "launcher/telemetry.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -158,6 +159,31 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
     return {{"commands", commands}};
 }
 
+Launcher::LoadedMemory Launcher::loaded_memory(const std::string& config_id, const Args& args, const EnvVars& env) const {
+    LoadedMemory out;
+    const auto [instance, metrics] = supervisor_->snapshot_with_metrics();
+    if (instance.state != InstanceState::Ready && instance.state != InstanceState::Starting) { return out; }
+    out.alias = instance.alias.empty() ? "a model" : instance.alias;
+    out.own   = instance.model_key == config_id;
+    // Read once it is ready: while it loads, what it holds still grows and it reports nothing.
+    if (instance.state != InstanceState::Ready || !metrics.is_object()) { return out; }
+    const Json memory = metrics.value("memory", Json::object());
+    const auto held   = [&memory](const char* where) -> std::uint64_t {
+        if (!memory.is_object() || !memory.contains(where) || !memory[where].is_object()) { return 0; }
+        return json_or<std::uint64_t>(memory[where], "process_bytes", 0);
+    };
+    out.ram = held("host");
+    // Another GPU's memory frees nothing on the planned one. With one GPU there is nothing to tell apart.
+    if (const std::optional<SystemReading> reading = telemetry_->latest(); reading && reading->gpus.size() > 1) {
+        const auto planned = effective_gpu_position(reading->gpus, device_selection(args, env));
+        const auto loaded  = effective_gpu_position(
+            reading->gpus, device_selection(instance.argv, instance.attached ? EnvVars{} : effective_env(instance.model_key)));
+        out.other_gpu = !planned || !loaded || *planned != *loaded;
+    }
+    if (!out.other_gpu) { out.vram = held("device"); }
+    return out;
+}
+
 Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& model, const Args& args,
                              const EnvVars& env, std::chrono::milliseconds timeout) const {
     Json out = {{"supported", true},    {"fits", nullptr},       {"summary", ""},      {"vram", nullptr},
@@ -179,6 +205,11 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
     strip_managed_flags(own, takes);
     strip_unsupported_options(serve.option_table, own, model, takes);
     own = completed_args(config_id, std::move(own)); // the plan of what a load would run
+    // The loaded model is unloaded before another one (or this one again) loads: what it holds counts as free.
+    LoadedMemory loaded = loaded_memory(config_id, args, env);
+    if (!serve.known("--plan-freed-vram-mib")) { loaded.vram = loaded.ram = 0; } // an infernix-serve before these options
+    if (loaded.vram >> 20 != 0) { own.insert(own.end(), {"--plan-freed-vram-mib", std::to_string(loaded.vram >> 20)}); }
+    if (loaded.ram >> 20 != 0) { own.insert(own.end(), {"--plan-freed-ram-mib", std::to_string(loaded.ram >> 20)}); }
     // From the data directory, as the load runs, so relative options mean the same.
     const PlanCapture captured =
         capture_serve_plan(serve_executable(), model.path, own, options_.data_dir, timeout, env);
@@ -261,12 +292,16 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
     } else {
         summary = out["error"].is_string() ? out["error"].get<std::string>() : "no answer";
     }
-    // The running model holds memory the plan counts as used.
-    const InstanceSnapshot instance = supervisor_->snapshot();
-    if ((instance.state == InstanceState::Ready || instance.state == InstanceState::Starting) && !instance.alias.empty()) {
-        summary += instance.model_key == config_id
-                       ? " (measured with this model loaded: its own memory counts as used; unload it for an exact answer)"
-                       : " (measured with " + instance.alias + " loaded: its memory counts as used)";
+    // What the running model holds, and whether the plan could count it as free.
+    if (!loaded.alias.empty()) {
+        const std::string who = loaded.own ? "this model" : loaded.alias;
+        if (loaded.vram != 0 && loaded.ram != 0) {
+            summary += " (" + who + " is loaded: the memory it holds counts as free)";
+        } else if (loaded.ram != 0 && loaded.other_gpu) {
+            summary += " (" + who + " is loaded, on another GPU as far as the launcher can tell: only the RAM it holds counts as free)";
+        } else {
+            summary += " (measured with " + who + " loaded: its memory counts as used; unload it for an exact answer)";
+        }
     }
     out["summary"] = summary;
 

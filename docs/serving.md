@@ -219,7 +219,11 @@ one JSON object to `FILE` and exits:
 | `1` | no plan could be made (invalid options, an unreadable artifact); `FILE` then holds `{"schema": 1, "error": "..."}` when it can be written. A command line or artifact refused before the plan starts writes it only where nothing can be lost: standard output, a pipe, no file yet, an empty one or an earlier report |
 
 Free memory is read live, so another process's VRAM and RAM count as used: with another server on the
-GPU, `gpu.free_bytes` is far below `gpu.total_bytes`.
+GPU, `gpu.free_bytes` is far below `gpu.total_bytes`. To plan for the machine once that server has stopped, give what it
+holds as `--plan-freed-vram-mib N` and `--plan-freed-ram-mib N` (its `/metrics?format=json` has both, as
+`memory.device.process_bytes` and `memory.host.process_bytes`): the plan counts that much of the memory in use as free,
+in `gpu.free_bytes` and `ram.available_bytes` too, and never more than is in use. The launcher's **Will it fit?** does
+so for its loaded model.
 
 ```json
 {"schema": 1, "fits": true, "estimated": true, "architecture": "Qwen3_5ForCausalLM", "error": null,
@@ -2758,6 +2762,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--config FILE` | read options, and the artifact path, from a TOML file ([Configuration file](#configuration-file)); command-line options override it, except that a repeatable option's values add to the file's and a flag the file sets stays set | unset |
 | `--option-table` | print, as JSON, which model kinds each option that does not apply to every model applies to (`{"models": [...], "kinds": [{"name", "model_type", "architecture", "offloaded_experts"}], "options": [{"flag", "applies", "why"}]}`; the table the Engine's starts enforce, `include/infernix/option_table.h`) and exit; the launcher reads it. Given alone | unset |
 | `--plan FILE` | size a start with the other options on this machine without loading the model, write the plan to `FILE` (`-`: standard output) as JSON and exit `0` (fits), `3` (does not fit) or `1` (no plan) ([Sizing a start without loading](#sizing-a-start-without-loading)) | unset: start the server |
+| `--plan-freed-vram-mib N`, `--plan-freed-ram-mib N` | with `--plan`: count N MiB of the VRAM or RAM in use as free, for a server that will have stopped before this one starts ([Sizing a start without loading](#sizing-a-start-without-loading)) | `0` |
 | `--host H` | listen address | `127.0.0.1` |
 | `--port N` | listen port | `8080` |
 | `--api-key KEY` | required bearer or `x-api-key` value | unset |

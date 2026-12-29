@@ -427,8 +427,12 @@ the residual), the CUDA graph reserve, expert cache, headroom), the RAM (experts
 table, what stays free), and the largest `--max-context` that fits. Qwen4-35B-A3B with resident experts under
 `--kv-capacity auto` shows the KV capacity as a range: the start backs what its CUDA graphs leave of their reserve
 once they are captured, so the pool it reports lies between the two. A configuration that does not
-fit gets the same suggestions as a failed load ([Watchdog](#watchdog)). The plan reads the GPU as it
-is now, so a loaded model's memory counts against it; unload first to plan for an empty GPU.
+fit gets the same suggestions as a failed load ([Watchdog](#watchdog)). A model can stay loaded
+and keep answering while you check another: the VRAM and RAM it holds, by its own metrics, count as free, since it is
+unloaded before the other loads (`--plan-freed-vram-mib`, `--plan-freed-ram-mib`), and the answer says so. What other
+programs hold still counts as used. A loaded model's memory counts as used only while it is still loading, where its
+server does not report its memory or is on another GPU (its VRAM), or where the installed `infernix-serve` is older than
+these options; the answer says that too.
 Turning on **Vision** checks at once: the vision tower takes VRAM a 27B's default context was sized
 without, so the default context no longer fits beside it (on a 32 GB GPU the official NVFP4 27B
 fits 177,856 tokens with `--vision` against 222,272 without). Setting or changing the **LoRA adapter** checks at

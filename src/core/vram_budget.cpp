@@ -1,7 +1,10 @@
 #include "core/vram_budget.h"
 
+#include "core/released_memory.h"
+
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -239,9 +242,7 @@ public:
         // expert frames then left ~180 MiB of the card free, and VRAM pressure from another program put the W4A4
         // row-pair decode into a slow state that outlasted the process). Startup sizing, the frames' growth and
         // the pressure check all read it here.
-        if (physical_known && out.physical_free < out.device_free) {
-            out.device_free = static_cast<std::size_t>(out.physical_free);
-        }
+        settle_free_memory(out, physical_known, released_vram_bytes());
         const int active = nvml_->display_active();
         if (out.outputs > 0 || active == 1) {
             out.display = DisplayState::Attached;
@@ -332,6 +333,20 @@ private:
 };
 
 } // namespace
+
+void settle_free_memory(VramSnapshot& snapshot, bool physical_known, std::uint64_t released) noexcept {
+    if (!snapshot.has_budget && snapshot.device_total > snapshot.device_free) {
+        snapshot.device_free += static_cast<std::size_t>(
+            std::min<std::uint64_t>(released, snapshot.device_total - snapshot.device_free));
+    }
+    if (!physical_known) { return; }
+    const std::uint64_t given_back = std::min(released, snapshot.physical_used);
+    snapshot.physical_used -= given_back;
+    snapshot.physical_free += given_back;
+    if (snapshot.physical_free < snapshot.device_free) {
+        snapshot.device_free = static_cast<std::size_t>(snapshot.physical_free);
+    }
+}
 
 std::uint64_t spill_shortfall(std::uint64_t free_before, std::uint64_t free_after, std::uint64_t bytes,
                               std::uint64_t tolerance) noexcept {

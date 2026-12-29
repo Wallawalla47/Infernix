@@ -127,7 +127,9 @@ public:
     // into device or pinned memory and no Program. A start that would not fit returns with
     // EnginePlan::fits false and the refusing check's message; anything else a start would refuse
     // (invalid options, an unreadable artifact) throws as the constructor does.
-    [[nodiscard]] static EnginePlan plan(EngineOptions options);
+    // `release`: memory of other processes the plan counts as free. For the whole process while the plan runs: not
+    // beside an Engine of this process.
+    [[nodiscard]] static EnginePlan plan(EngineOptions options, EnginePlanRelease release = {});
 
     // The architecture a start of `artifact` reports (LoadSummary::architecture), read from its directory alone: no
     // CUDA context, weight or plan, so a frontend can refuse options the model does not take before it loads

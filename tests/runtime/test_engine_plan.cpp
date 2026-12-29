@@ -4,6 +4,9 @@
 // beside the arena, totals its RAM, and finds the largest --max-context a start accepts. Pure: no GPU.
 
 #include "core/evictable_weight_pool.h"
+#include "core/host_memory.h"
+#include "core/released_memory.h"
+#include "core/vram_budget.h"
 #include "runtime/engine/engine_plan.h"
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/expert_offload/memory_plan.h"
@@ -49,8 +52,63 @@ SequenceCapacityCurve curve_for(std::uint32_t context, std::uint32_t lanes) {
 
 } // namespace
 
-int main() {
+// Memory of a server that will have stopped (EnginePlanRelease): what the readings make of it.
+int test_released_memory() {
+    using namespace infernix;
+    constexpr std::uint64_t kMiB = 1ULL << 20;
     int failures = 0;
+    // Windows, the figures of an RTX 5090 beside a loaded Mistral 5 Nano (2026-12-29): the budget and cudaMemGetInfo do not
+    // move with the other process, NVML does.
+    VramSnapshot card;
+    card.device_total  = 32580 * kMiB;
+    card.device_free   = 31100 * kMiB;
+    card.has_budget    = true;
+    card.physical_used = 31583 * kMiB;
+    card.physical_free = 605 * kMiB;
+    VramSnapshot now = card;
+    settle_free_memory(now, true, 0);
+    failures += check(now.device_free == 605 * kMiB, "without a release the other server's memory is used");
+    VramSnapshot part = card;
+    settle_free_memory(part, true, 20000 * kMiB);
+    failures += check(part.device_free == 20605 * kMiB && part.physical_used == 11583 * kMiB,
+                      "what other programs hold beside the release still counts as used");
+    VramSnapshot all = card;
+    settle_free_memory(all, true, 31729 * kMiB); // more than NVML counts in use, as that server reported
+    failures += check(all.device_free == 31100 * kMiB && all.physical_used == 0 && all.physical_free == 32188 * kMiB,
+                      "a release is at most what is in use, and free memory at most the budget's");
+    // Linux: cudaMemGetInfo counts every process.
+    VramSnapshot other = card;
+    other.has_budget   = false;
+    other.device_free  = 700 * kMiB;
+    settle_free_memory(other, true, 20000 * kMiB);
+    failures += check(other.device_free == 20605 * kMiB, "without a budget the release adds to cudaMemGetInfo's figure");
+    other.device_free = 700 * kMiB;
+    settle_free_memory(other, false, 40000 * kMiB);
+    failures += check(other.device_free == card.device_total, "...up to the device's memory");
+
+    HostMemorySnapshot host;
+    host.total_physical     = 98000 * kMiB;
+    host.available_physical = 4000 * kMiB;
+    host.available_commit   = 160000 * kMiB;
+    HostMemorySnapshot freed = host;
+    count_released_memory(freed, 77000 * kMiB);
+    failures += check(freed.available_physical == 81000 * kMiB && freed.available_commit == 237000 * kMiB,
+                      "released RAM is available, and can be committed again");
+    count_released_memory(host, 200000 * kMiB);
+    failures += check(host.available_physical == host.total_physical, "...at most all of it");
+
+    // The live reading takes it while the scope lasts, and only then.
+    {
+        const ScopedReleasedMemory scope(0, ~std::uint64_t{0});
+        const HostMemorySnapshot live = host_memory_snapshot();
+        failures += check(live.available_physical == live.total_physical, "a plan's Host reading leaves the release out");
+    }
+    failures += check(released_ram_bytes() == 0 && released_vram_bytes() == 0, "a release outlives its plan");
+    return failures;
+}
+
+int main() {
+    int failures = test_released_memory();
 
     // ---- an automatic capacity that fits: the start's resolution, and the device totals ----
     {

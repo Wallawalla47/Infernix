@@ -1548,6 +1548,8 @@ export const LAUNCHER_FLAGS: readonly string[] = [
   "--cors",
   "--config",
   "--plan",
+  "--plan-freed-vram-mib",
+  "--plan-freed-ram-mib",
   "--help",
   "--option-table",
 ];

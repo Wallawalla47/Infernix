@@ -269,7 +269,7 @@ int run_plan(const infernix::serve::ServeOptions& options, const std::shared_ptr
     int status = kPlanFailedExitStatus;
     try {
         const infernix::EnginePlan plan = infernix::Engine::plan(
-            make_engine_options(options, {}, infernix::product::engine_diagnostic_observer(logger)));
+            make_engine_options(options, {}, infernix::product::engine_diagnostic_observer(logger)), options.plan_release);
         // The start would refuse these once its model has loaded: no plan of it.
         refuse_unsupported_options(options, plan.architecture);
         body   = render_plan_json(plan);
