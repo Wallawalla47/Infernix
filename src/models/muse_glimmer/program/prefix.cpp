@@ -25,7 +25,8 @@ namespace paged = runtime::paged_prefix;
 
 std::uint32_t Program::capture_reach() const noexcept {
     // A position F reads keys from F - 2047 on: the target's ring holds [E - kTargetRingSlots, E).
-    return kRingSpareRows;
+    // A prompt's last call goes on through the reply's header.
+    return kRingSpareRows - plan_.spec.header;
 }
 
 void Program::start_prefix(const ContextCacheOptions& options) {
@@ -244,6 +245,9 @@ std::uint32_t Program::next_chunk(const Lane& l) const noexcept {
         if (tap.position + capture_reach() < l.processed + count) { return tap.position - l.processed; }
         break;
     }
+    // The last call has room for the reply's header, or it is not the last: the header never depends on how the prompt was cut.
+    const auto header = static_cast<std::uint32_t>(reply_header(l).size());
+    if (header != 0 && l.processed + count == l.prompt && count + header > plan_.spec.chunk) { return count - header; }
     return count;
 }
 

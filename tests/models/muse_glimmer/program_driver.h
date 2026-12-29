@@ -57,8 +57,10 @@ struct Request {
     ResolvedSamplingParameters sampling;
     TokenConstraint constraint;
     std::vector<TokenId> readout_tokens;
+    std::vector<TokenId> header; // PreparedPromptData::reply_header, for prompt-headers
 
     std::vector<TokenId> out;
+    std::size_t first = 0; // the tokens its prompt's last call gave
     std::uint32_t reused = 0;
     std::uint64_t rounds = 0, drafted = 0, accepted = 0, plain = 0; // plain: its rounds without a draft
     std::uint64_t copies = 0, copied = 0; // rounds that verified a copy, and the copied tokens they accepted
@@ -89,6 +91,11 @@ public:
         options.readout_tokens          = r.readout_tokens;
         auto prompt = frontend_.prepare_tokens(r.ids);
         if (archive != nullptr) { archived = prompt.bind_ngram(*archive, {.key = "session"}); }
+        if (!r.header.empty()) {
+            auto data          = std::move(prompt).take();
+            data->reply_header = r.header;
+            prompt             = PreparedPrompt(std::move(data));
+        }
         r.base.emplace(program_.plan_request(std::move(prompt), options));
         SourceCandidate source;
         if (reuse) { source = program_.hybrid_sources(*r.base, nullptr).front(); }
@@ -194,6 +201,7 @@ private:
             auto progress      = program_.advance_prefill(r.sequence, nullptr, r.ruled ? &masks : nullptr);
             if (!progress.complete) { continue; }
             commit(std::move(*progress.pending), {&row, 1});
+            r.first     = r.out.size();
             r.readout   = std::move(progress.readout);
             r.last_call = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
             return;

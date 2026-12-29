@@ -92,6 +92,7 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
         (spec.lossless && (spec.drafts != 0 || spec.copies != 0 || spec.terms || spec.head_terms || spec.gated ||
                            spec.kv != KvCacheStorage::BFloat16)) ||
         spec.copies > kMaxCopies || (spec.copies != 0 && spec.drafts != 0 && !spec.adaptive) || spec.pages < minimum_pages(spec) ||
+        spec.header > kMostReplyHeader || (spec.header != 0 && (spec.lossless || spec.chunk <= 2 * spec.header)) ||
         spec.lane_columns < 2 * kRowColumns || spec.lane_columns > kMaxLaneColumns || spec.lane_columns % kRowColumns != 0) {
         throw std::invalid_argument("Muse Glimmer: invalid lanes, context, prompt chunk, draft length or page pool");
     }
@@ -100,6 +101,7 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     const auto rows       = tree_call_rows(spec);
     std::uint32_t columns = rows.empty() ? 0 : rows.back() * kRowColumns;
     for (const std::uint32_t width : call_widths(spec)) { columns = std::max(columns, spec.lanes * width); }
+    if (spec.header != 0) { columns = std::max(columns, spec.header + 1); } // a prompt's last call draws after each token of it
     const int sampled           = static_cast<int>(columns);
     const int mask_words        = ops::sampling_support_words(kVocab);
     LayoutBuilder layout;
@@ -480,7 +482,8 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     const std::uint32_t target = resume != nullptr ? resume->frontier() : 0;
     // A fresh request binds with its first prompt call and reserve_units() covers each later one. A resumed request holds
     // its whole replay and one round, so it makes new progress before it can be short again.
-    std::uint32_t end = std::min(prompt, source.reused_tokens + plan_.spec.chunk);
+    const auto header = static_cast<std::uint32_t>(reply_header(base.prompt.get(), base.options).size());
+    std::uint32_t end = std::min(prompt + header, source.reused_tokens + plan_.spec.chunk);
     if (resume != nullptr) {
         end = std::max(end, target);
         if (target >= prompt) { end = std::min(extent, target + plan_.width()); }
@@ -633,7 +636,9 @@ runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUni
         Lane& l           = lane(unit.sequence);
         std::uint32_t end = 0;
         switch (unit.kind) {
-        case ExecutionUnitKind::Prefill: end = std::min(l.prompt, l.processed + plan_.spec.chunk); break;
+        case ExecutionUnitKind::Prefill:
+            end = std::min(l.prompt + static_cast<std::uint32_t>(reply_header(l).size()), l.processed + plan_.spec.chunk);
+            break;
         case ExecutionUnitKind::Replay: end = l.replay_end; break;
         // The pending inputs, then a round at its full width whatever the row's budget.
         case ExecutionUnitKind::Decode: end = static_cast<std::uint32_t>(l.tokens.size()) + plan_.spec.overhang(); break;
@@ -768,6 +773,10 @@ CommitResult Program::commit(PendingBatch&& batch, std::span<const runtime::Comm
             columns[i].count = d.accepted_tokens;
             l.processed += d.accepted_tokens;
             enters = true;
+        } else {
+            // The header's tokens before the last one entered with the prompt.
+            l.headed = d.accepted_tokens - 1;
+            l.processed += l.headed;
         }
         if (!l.options.constraint.empty()) {
             draws_[i].token = tokens.front();

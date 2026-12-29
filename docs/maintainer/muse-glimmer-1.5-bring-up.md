@@ -138,6 +138,15 @@ call that takes a prefix snapshot fills them first, as the snapshot holds them. 
 outputs uses two 4-bit terms, which can change what is drafted and never what is generated. The rows of short prompts that shared a call
 enter the drafter in as few calls as hold them (`fill_contexts`).
 
+**Header drafts** (`--fast-path prompt-headers`, off by default). Nearly every reply opens its reasoning with the same three tokens, ` to`, `=self` and
+`<|message|>`, and a client sees text only behind them. The first token came from the prompt's call and the header from the next round. With this path
+the prompt's last call holds the header's tokens as three more columns and verifies them as a round verifies drafts: each column's draw is the
+target's own, with the purpose and position it has in a round, and the first that differs ends the row. The keys of a refused column lie past
+the lane's end, where the next call writes its own. The three columns take the prompt's arithmetic, so on the NVFP4 weights their MLP has 4-bit inputs
+where a reply's has the 8-bit class, and a recomputed reply gives them the prompt's kernels again (`Lane::headed`): a reply does not depend on pauses, on the
+prompt's calls or on other lanes. A request whose later draws depend on earlier ones (a grammar, penalties, a readout), whose
+reasoning is closed at once or whose reply is shorter than the header goes without, and a prompt with a header runs alone, not in a prompt group.
+
 The drafter ranks its candidates through a 2-bit copy of the output head and computes exact logits for the survivors
 (`--no-head-screens` turns that off); the drafts are the same. `--ngram-draft-tokens` also proposes text copied from the request
 itself, up to 127 tokens, when the round policy expects it to beat the drafter. With `--ngram-archive-mib` the copies may also come from

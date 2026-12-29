@@ -1001,7 +1001,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::AttentionA4Residual:
     case FastPath::HeadA4Residual3:
     case FastPath::ReplyMlpA4Residual:
-    case FastPath::ReplyMlpBf16: return false; // Muse Glimmer 1.5's
+    case FastPath::ReplyMlpBf16:
+    case FastPath::PromptHeaders: return false; // Muse Glimmer 1.5's
     // The Program runs it where the experts are resident. MTP's cells follow decoding's columns, and a gated adapter's head
     // terms are the decode graphs' alone. With a loop adapter a prompt's call may run the loop's core once (--loop-prompt-split), which a reply must not.
     case FastPath::BlockCopies:

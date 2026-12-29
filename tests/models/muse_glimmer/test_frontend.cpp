@@ -409,6 +409,7 @@ void opened_answers(const muse::Frontend& f) {
     const auto open           = f.prepare(input);
     const auto opener         = generated(f, "<|start|>assistant to=user<|message|>");
     require(std::ranges::equal(open.token_ids().last(opener.size()), opener) && !open.summary().opens_reasoning, "open answer");
+    require(open.data().reply_header.empty(), "an opened answer has no header to come");
     auto session = f.make_output_session(open, {});
     auto got     = walk(f, session, "Yes<|eot|>");
     require(got.finished && got.content == "Yes", "an opened answer's first token is content");
@@ -425,6 +426,13 @@ void opened_answers(const muse::Frontend& f) {
     require(off == tokens() && off != usual, "thinking off renders the lowest effort");
     input.options.reasoning_effort = ReasoningEffort::High;
     require(off != tokens(), "an explicit effort stays");
+    { // The header a prompt's last call may verify is what the model writes first, and the text after it the first a client sees.
+        input.options.open_answer = false;
+        const auto header         = f.prepare(input).data().reply_header;
+        input.options.open_answer = true;
+        require(header == generated(f, " to=self<|message|>") && header.size() <= muse::kMostReplyHeader, "the reply's header");
+        require(f.prepare_tokens({200000, 5}).data().reply_header.empty(), "a raw prompt has a header");
+    }
     input.options.reasoning_effort.reset();
     input.options.enable_thinking.reset();
 

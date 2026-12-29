@@ -117,6 +117,7 @@ struct ConfigurationWeights {
     case FastPath::HeadA4Residual3:
     case FastPath::ReplyMlpA4Residual:
     case FastPath::ReplyMlpBf16:
+    case FastPath::PromptHeaders:
     case FastPath::BlockCopies:
     case FastPath::ExpertFp8Pair:
     case FastPath::ExpertFp8Pair2H1:

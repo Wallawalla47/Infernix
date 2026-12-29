@@ -735,7 +735,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::AttentionA4Residual:
     case FastPath::HeadA4Residual3:
     case FastPath::ReplyMlpA4Residual:
-    case FastPath::ReplyMlpBf16: return false; // Muse Glimmer 1.5's
+    case FastPath::ReplyMlpBf16:
+    case FastPath::PromptHeaders: return false; // Muse Glimmer 1.5's
     case FastPath::BlockCopies: return false; // the qwen4 family's
     // Qwen3.8-Flash-Next's two-row DFlash2 rounds; Qwen3.5's several-row DFlash2 rounds are
     // adaptive-speculation's.

@@ -66,6 +66,7 @@ struct Lane {
     std::uint64_t epoch  = 0;
     std::uint32_t prompt = 0;
     std::uint32_t processed  = 0; // tokens in the K/V state
+    std::uint32_t headed     = 0; // the reply's first tokens that entered it with the prompt's last call (prompt-headers), on the prompt's kernels
     std::uint32_t replay_end = 0; // a resumed lane recomputes up to here first
     std::uint32_t reused = 0;            // prompt tokens the first binding reused
     std::optional<std::uint32_t> cached; // those the request has cached across its pauses; empty: it does not use the cache

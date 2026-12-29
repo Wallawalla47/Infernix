@@ -38,8 +38,14 @@ struct FrontendOptions {
     bool listings                = false; // prompts carry their numbered tool listings for copy drafting
 };
 
+// The most tokens of PreparedPromptData::reply_header.
+inline constexpr std::uint32_t kMostReplyHeader = 4;
+
 struct PreparedPromptData {
     std::vector<TokenId> token_ids;
+    // What the reply is likeliest to begin with after the generation opener `<|start|>assistant`: ` to=self<|message|>`, at every
+    // effort. Empty where the prompt has opened the message, or is raw.
+    std::vector<TokenId> reply_header;
     std::shared_ptr<const ToolDeclarations> tools;
     PromptPreparationStats stats;
     bool raw_prompt    = false;

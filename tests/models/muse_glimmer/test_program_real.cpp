@@ -17,7 +17,9 @@
 //   - while its rounds verify trees of drafts and of copies, side paths winning some, over histories of every kind, also under masks that
 //     follow each path;
 //   - beside a request that a grammar's masks, a penalty or another sampling route apart from its own;
-//   - while it copies from an earlier request of its session.
+//   - while it copies from an earlier request of its session;
+//   - when its prompt's last call verifies a header (prompt-headers), kept, kept in part or refused.
+// On the default route, where a header has the prompt's bits, those tokens do not depend on a pause, on the prompt's calls or on other lanes.
 //
 // A scoring window that goes on from the last one's beginning scores as a fresh one, whatever part of the rings that left.
 
@@ -384,6 +386,72 @@ int main(int argc, char** argv) {
                 driver.start(r, 0);
                 Request* const row = &r;
                 driver.run({&row, 1});
+            }
+        }
+        // `want` as its prompt's last call verifies the first tokens of its reply: all of them, one and then others, or none.
+        const auto headed = [&](const Request& want, std::size_t right) {
+            Request r = want;
+            r.header  = {want.out.at(0), want.out.at(1), want.out.at(2)};
+            for (std::size_t i = right; i < r.header.size(); ++i) { r.header[i] = r.header[i] == 1000 ? 1001 : 1000; }
+            r.out.clear();
+            return r;
+        };
+        const auto kept = [&](const Request& got, std::size_t right) {
+            if (got.first != right + 1) { throw std::runtime_error("a prompt's last call gave " + std::to_string(got.first) + " tokens with " + std::to_string(right) + " of its header right"); }
+        };
+        {
+            Request masked = request(500, 200, 60, 1);
+            masked.ruled   = true;
+            for (const std::uint32_t chunk : {640U, 650U, 77U}) { // the first prompt is four calls of 650: the header takes a fifth
+                ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = chunk, .header = kMostReplyHeader};
+                spec.pages = minimum_pages(spec);
+                Program program(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
+                Driver driver(program, frontend);
+                const auto run = [&](Request r) {
+                    Request* const row = &r;
+                    driver.start(r, 0);
+                    driver.run({&row, 1});
+                    return r;
+                };
+                if (masked.out.empty()) { masked = run(masked); }
+                const std::array<const Request*, 3> wants{&plain[0], &plain[1], &masked};
+                const char* const what[] = {"greedy", "sampled", "under masks"};
+                for (std::size_t i = 0; i < wants.size(); ++i) {
+                    for (const std::size_t right : {3, 1, 0}) {
+                        const Request got = run(headed(*wants[i], right));
+                        kept(got, right);
+                        same(*wants[i], got, std::string(what[i]) + ", with " + std::to_string(right) + " of 3 header tokens right in calls of " + std::to_string(chunk));
+                    }
+                }
+                const Request penalised = run(headed(plain[2], 3)); // whose draws depend on the ones before: no header
+                kept(penalised, 0);
+                same(plain[2], penalised, "penalised, a header offered");
+            }
+        }
+        // The default route's arithmetic: other bits in a prompt than in a reply. The header's stay the prompt's however the request runs.
+        if (!eight_bit) {
+            const auto generate = [&](const Request& of, std::uint32_t header, std::uint32_t chunk, int pause) {
+                ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = chunk, .header = header, .terms = true, .head_terms = true, .int8_scores = true, .pv8 = true, .kv = KvCacheStorage::Int8Group64};
+                spec.reply_terms = 2;
+                spec.pages       = minimum_pages(spec) * 2;
+                Program program(load.instance->trunk, plan_program(fitted(load.instance->trunk, spec)), device);
+                Driver driver(program, frontend);
+                Request r          = of;
+                Request* const row = &r;
+                driver.start(r, 0);
+                for (int n = 0; n < pause; ++n) { driver.round({&row, 1}); }
+                if (pause >= 0) { driver.replay(r, 1); }
+                driver.run({&row, 1});
+                return r;
+            };
+            for (std::size_t i = 0; i < 4; ++i) {
+                const Request first = generate(request(100 * i, 300 + 250 * i, 240, 1), 0, 640, -1);
+                const Request of    = headed(first, 3);
+                const Request whole = generate(of, kMostReplyHeader, 640, -1);
+                kept(whole, 3);
+                same(whole, generate(of, kMostReplyHeader, 77, -1), "a header on the default route, in other prompt calls");
+                same(whole, generate(of, kMostReplyHeader, 640, 0), "a header on the default route, paused at once");
+                same(whole, generate(of, kMostReplyHeader, 77, 9), "a header on the default route, paused later");
             }
         }
         const char* const copiers[] = {"copying greedily", "copying, sampled"};
@@ -807,6 +875,44 @@ int main(int argc, char** argv) {
             chained.run(live);
             for (std::size_t i = 0; i < now.size(); ++i) { same(plain[i], now[i], std::string(names[i]) + ", in rounds of seven drafts"); }
             if (now[0].accepted == 0 || chains.instance->program->tree_rounds() != 0) { throw std::runtime_error("the rounds verified no chains"); }
+        }
+        { // Headers beside a drafter and other lanes, some resumed from a cached prefix, some paused.
+            EngineOptions with        = options;
+            with.fast_path_candidates = {FastPath::PromptHeaders};
+            const auto headers        = construct_muse_glimmer(with, device);
+            Program& program          = *headers.instance->program;
+            Driver both(program, headers.instance->frontend);
+            for (const std::size_t right : {3, 1}) {
+                std::vector<Request> now{headed(plain[0], right), headed(plain[1], right), plain[2]};
+                now[2].out.clear();
+                std::vector<Request*> live;
+                for (std::size_t i = 0; i < now.size(); ++i) {
+                    both.start(now[i], static_cast<std::uint32_t>(i), true); // the first pass publishes what the second resumes from
+                    live.push_back(&now[i]);
+                    if (i < 2) { kept(now[i], right); }
+                    both.round(live);
+                }
+                if (right == 1 && now[0].reused == 0) { throw std::runtime_error("no header after a cached prefix"); }
+                if (now[0].drafted == 0) { throw std::runtime_error("no drafts after a header"); }
+                both.run(live);
+                for (std::size_t i = 0; i < now.size(); ++i) { same(plain[i], now[i], std::string(names[i]) + ", after a header, drafted beside others"); }
+                for (int wait = 0; right == 3 && wait < 200; ++wait) { // the snapshots' transfers land
+                    program.maintain();
+                    const auto again = program.plan_request(headers.instance->frontend.prepare_tokens(plain[0].ids), {.requested_output_tokens = plain[0].tokens});
+                    if (program.hybrid_sources(again, nullptr).front().reused_tokens != 0) { break; }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
+            for (std::size_t i = 0; i < 2; ++i) {
+                Request r          = headed(plain[i], 3);
+                Request* const row = &r;
+                both.start(r, 0);
+                both.replay(r, 1);
+                both.round({&row, 1});
+                both.replay(r, 0);
+                both.run({&row, 1});
+                same(plain[i], r, std::string(names[i]) + ", after a header, drafted and paused");
+            }
         }
         // The default route, then --a16-activations': every fast path over INT8 keys and values. Drafted, three side by side, as each plain and alone.
         for (const bool sixteen : {false, true}) {

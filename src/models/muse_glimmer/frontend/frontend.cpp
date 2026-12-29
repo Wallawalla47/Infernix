@@ -488,6 +488,7 @@ struct Frontend::Impl {
     std::shared_ptr<const std::vector<TokenId>> thinking_close, thinking_answer;
     std::vector<TokenId> system_role, developer_role; // their headers
     std::uint32_t thinking_open_tokens = 0, reasoning_opener_tokens = 0;
+    std::vector<TokenId> reasoning_header; // PreparedPromptData::reply_header
     bool exact_budget;
     std::size_t grammar_cache_bytes;
     bool vision;
@@ -558,6 +559,9 @@ struct Frontend::Impl {
         answer.push_back(kMessageBody);
         thinking_close       = std::make_shared<const std::vector<TokenId>>(std::move(close));
         thinking_answer      = std::make_shared<const std::vector<TokenId>>(std::move(answer));
+        reasoning_header = plain(" to=self");
+        reasoning_header.push_back(kMessageBody);
+        if (reasoning_header.size() > kMostReplyHeader) { throw std::invalid_argument("Muse tokenizer splits a message header finer than the release"); }
         thinking_open_tokens = static_cast<std::uint32_t>(plain(" to=self").size()) + 1;
         reasoning_opener_tokens = static_cast<std::uint32_t>(plain("assistant to=self").size()) + 3; // and <|eom|>, <|start|>, <|message|>
         system_role          = plain("system");
@@ -1017,6 +1021,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     data->answer_opened = input.options.open_answer ||
                           input.options.continuation == PromptContinuationMode::ContinueFinalAssistant;
     data->token_ids = std::move(out.ids);
+    if (!data->answer_opened) { data->reply_header = impl_->reasoning_header; }
     if (doc.declarations->allow_undeclared || !doc.declarations->schemas.empty()) {
         data->tools = std::move(doc.declarations);
     }

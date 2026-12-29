@@ -308,9 +308,13 @@ enum class FastPath : std::uint8_t {
     // otherwise takes copy rounds of at most 16 columns on decoding's kernels. Its tokens are still the model's own draws, on the prompt kernels in decoding's 16-bit class:
     // a reply's text can part from the one that copy rounds give (runtime/speculative/block_copies.h). The NVFP4 artifacts' default since 2026-12-28.
     BlockCopies,
+    // Muse Glimmer 1.5: a prompt's last call takes the reply's likeliest header (` to=self<|message|>`, which no client is shown) after the prompt and
+    // verifies it as drafts, so the reply's first text comes with the prompt's call and not a decode round later. Its tokens are still the
+    // model's own draws, but the header and the token after it are computed on the prompt's kernels: a choice, --fast-path (2026-12-29).
+    PromptHeaders,
 };
 
-inline constexpr std::array<FastPath, 56> kFastPaths{
+inline constexpr std::array<FastPath, 57> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -341,7 +345,8 @@ inline constexpr std::array<FastPath, 56> kFastPaths{
     FastPath::Q8DualInt8Input,     FastPath::Bf16PromptMma,
     FastPath::Mxfp4Bf16Prompt,     FastPath::AttentionA4Residual,
     FastPath::HeadA4Residual3,     FastPath::ReplyMlpA4Residual,
-    FastPath::ReplyMlpBf16,        FastPath::BlockCopies};
+    FastPath::ReplyMlpBf16,        FastPath::BlockCopies,
+    FastPath::PromptHeaders};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -401,6 +406,7 @@ inline constexpr std::array<FastPath, 56> kFastPaths{
     case FastPath::ReplyMlpA4Residual: return "reply-mlp-a4-residual";
     case FastPath::ReplyMlpBf16: return "reply-mlp-bf16";
     case FastPath::BlockCopies: return "block-copies";
+    case FastPath::PromptHeaders: return "prompt-headers";
     }
     return "unknown";
 }
