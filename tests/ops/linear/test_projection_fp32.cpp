@@ -483,6 +483,8 @@ INFERNIX_OP_TEST(projection_fp32) {
         bf16_case({7, 300, 1, 64}, 1024, 15); // four segments, one of a single row
         bf16_wide_case({512, 1}, 2560, 64, 31);    // the narrowest wide call
         bf16_wide_case({512, 1}, 2560, 4096, 37);  // a 4096-token prefill chunk's router
+        bf16_wide_case({512}, 3072, 65, 39);       // Nano's router, partial final column tile
+        bf16_wide_case({512}, 3072, 16384, 40);    // full Nano prefill chunk
         bf16_wide_case({7, 300, 1, 64}, 3072, 301, 41); // K at its limit, partial CTA range and pass
         bf16_wide_case({129}, 1024, 135, 43);
         router_mma_case({512, 1}, 2560, 256, 51);   // the narrowest router-mma call

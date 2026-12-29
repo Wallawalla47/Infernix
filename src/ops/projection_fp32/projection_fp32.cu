@@ -219,10 +219,14 @@ __device__ __forceinline__ void stage16(uint4* dst, const void* src, bool valid)
 }
 
 // row_block_offset: the first row block (router-mma computes the rows before it on tensor cores).
+// Nano's 512 x 3072 router has one segment, full row tiles and twelve full K
+// slices. Resolve its weight addresses without testing segments or padding.
+template <bool FullRouter>
 __global__ void __launch_bounds__(kWideThreads, 1)
     projection_wide_kernel(const bf16* __restrict__ x, int k, int columns, Segments segments, float* __restrict__ out,
                            int row_block_offset) {
     extern __shared__ uint4 stage[]; // [2][rows then columns][kSliceChunks]
+    if constexpr (FullRouter) { k = 3072; }
     const int chunks       = k / 8;
     const int slices       = (chunks + kSliceChunks - 1) / kSliceChunks;
     const int rows         = total_rows(segments);
@@ -236,9 +240,13 @@ __global__ void __launch_bounds__(kWideThreads, 1)
             const int line  = i / kSliceChunks;
             const int chunk = slice * kSliceChunks + i % kSliceChunks;
             if (line < kWideRows) {
-                const int row    = first_row + line;
-                const bool valid = row < rows && chunk < chunks;
-                stage16(base + i, valid ? static_cast<const void*>(row_chunk(segments, row, k, chunk)) : x, valid);
+                const int row = first_row + line;
+                if constexpr (FullRouter) {
+                    stage16(base + i, segments.data[0] + row * k + 8 * chunk, true);
+                } else {
+                    const bool valid = row < rows && chunk < chunks;
+                    stage16(base + i, valid ? static_cast<const void*>(row_chunk(segments, row, k, chunk)) : x, valid);
+                }
             } else {
                 const int column = first_column + line - kWideRows;
                 const bool valid = column < columns && chunk < chunks;
@@ -253,6 +261,7 @@ __global__ void __launch_bounds__(kWideThreads, 1)
     const int c0 = (warp / kWideRowWarps) * kWideTileColumns;
     float sums[kWideTileRows][kWideTileColumns] = {};
     issue(0, 0);
+#pragma unroll 1
     for (int s = 0; s < slices; ++s) {
         if (s + 1 < slices) {
             issue(s + 1, (s + 1) & 1);
@@ -593,12 +602,12 @@ void projection_fp32_router_mma(const Tensor& x, std::span<const Tensor* const> 
     if (rows > first_rows) {
         // The other weights' rows: the wide SIMT kernel's own bits, from the row block after the first weight.
         static const bool configured = [] {
-            return cudaFuncSetAttribute(projection_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            return cudaFuncSetAttribute(projection_wide_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         kWideSharedBytes) == cudaSuccess;
         }();
         require(configured, "the wide kernel's shared memory could not be configured");
         const int offset = first_rows / kWideRows;
-        projection_wide_kernel<<<dim3((rows + kWideRows - 1) / kWideRows - offset, (columns + kWideColumns - 1) / kWideColumns),
+        projection_wide_kernel<false><<<dim3((rows + kWideRows - 1) / kWideRows - offset, (columns + kWideColumns - 1) / kWideColumns),
                                  kWideThreads, kWideSharedBytes, stream>>>(
             static_cast<const bf16*>(x.data), k, columns, segments, static_cast<float*>(out.data), offset);
     }
@@ -741,14 +750,16 @@ void detail::projection_fp32_route(const Tensor& x, std::span<const Tensor* cons
     } else if (columns <= kTallMaxColumns && tall_route(rows, columns, kTallMinColumnsBf16, route)) {
         launch_tall(x, k, columns, rows, TallBf16{segments, k}, out, stream);
     } else if (columns >= kWideMinColumns) {
-        static const bool configured = [] {
-            return cudaFuncSetAttribute(projection_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        kWideSharedBytes) == cudaSuccess;
-        }();
-        require(configured, "the wide kernel's shared memory could not be configured");
-        projection_wide_kernel<<<dim3((rows + kWideRows - 1) / kWideRows, (columns + kWideColumns - 1) / kWideColumns),
-                                 kWideThreads, kWideSharedBytes, stream>>>(
-            static_cast<const bf16*>(x.data), k, columns, segments, static_cast<float*>(out.data), 0);
+        const auto launch = [&]<bool FullRouter>() {
+            static const bool configured = cudaFuncSetAttribute(projection_wide_kernel<FullRouter>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, kWideSharedBytes) == cudaSuccess;
+            require(configured, "the wide kernel's shared memory could not be configured");
+            const dim3 grid((rows + kWideRows - 1) / kWideRows, (columns + kWideColumns - 1) / kWideColumns);
+            projection_wide_kernel<FullRouter><<<grid, kWideThreads, kWideSharedBytes, stream>>>(
+                static_cast<const bf16*>(x.data), k, columns, segments, static_cast<float*>(out.data), 0);
+        };
+        if (segments.count == 1 && rows == 512 && k == 3072) { launch.operator()<true>(); }
+        else { launch.operator()<false>(); }
     } else if (columns <= kNarrowMaxColumns) {
         constexpr int threads = 128, rows_per_warp = 1, rows_per_cta = threads / 32 * rows_per_warp;
         static const bool configured = cudaFuncSetAttribute(projection_kernel<threads, rows_per_warp>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxStaged) == cudaSuccess;

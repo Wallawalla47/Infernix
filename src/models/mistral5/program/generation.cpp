@@ -313,7 +313,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
             if (cpu_) {
                 source.cpu = decode ? cpu_->channel(static_cast<int>(i)) : shared ? prompt_channel(i, n) : ops::MoeCpuChannel{};
             }
-            source.plan_cost_params = shared ? prompt_costs_device_ : nullptr;
+            source.plan_cost_params = shared ? prompt_prices(n) : nullptr;
             source.landing_slots = landing_slots;
             source.tail_skip_rank = decode ? plan_.tail_skip_rank : 0;
             // Decode forks only one-pass jobs. The prompt path

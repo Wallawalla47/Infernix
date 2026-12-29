@@ -274,7 +274,9 @@ norm. The coefficients are folded at load.
   queries in one launch. With at most 2,048 visible keys no scoring is needed.
 - **Calls of up to 16 columns** score 512 keys a block into device memory first and select the shards from there. One block a shard left most
   of the GPU idle, and each pair of keys waited for its own loads. Every warp now has eight pairs on their way. The scores, and so the
-  keys, are the same (section 16.8).
+  keys, are the same (section 16.8). These calls merge up to five lists at a time using warp scans.
+  Wider calls merge four with a raking scan. Each query writes its ids at the first level that covers
+  its visible history, even in a graph captured for a longer context.
 
 ### 9.6 Sparse MQA attention
 
@@ -404,8 +406,12 @@ calls still take serial passes. At 80 slots this costs 48 × 3,342,336 bytes (15
 **Prefill.** With a context of at least 4,096 tokens a chunk is 4,096 tokens (128 with `fp8-blocked` KV), and up to 16,384 with INT8 KV. A lone
 request's call takes two such chunks where the expert cache can lend its workspace: each layer's experts then cross PCIe once for
 32,768 tokens. A call of 1,536 tokens or more copies each layer's likeliest missing experts ahead of its router, 64 to 384 a layer by
-width. That changes time only. In calls of up to 1,535 tokens the CPU takes the missing experts that few tokens read, by the same measured rates as in
-decoding; such a call computes its experts exactly on both sides, so an expert's place changes no bit.
+width. That changes time only. In calls of up to 1,535 tokens the CPU takes the missing experts that few tokens read.
+Both sides compute those experts exactly, so an expert's placement changes no bit. For Dense8 with INT8 KV,
+a pinned tall bank and A16 experts, if the CPU team's measured single-column rate in bytes/s is at least
+twice the link rate, the planner charges three times the bulk transfer cost through 512 columns and twice
+through 1,024. These empirical factors apply to the combined call across lanes. Larger calls and decode
+use their usual measured rates.
 
 **Prefill groups.** The `prefill-groups` path is automatic for multi-lane Dense8 generation with INT8 KV and the default
 activation settings, except under a dynamic gate. `--prefill-groups off` keeps the calls separate. Each request needs
@@ -982,6 +988,73 @@ Forcing a 25% link share lost 2.8% and 8.4%. A 10% share on an intermediate CPU 
 +0.2% and +0.4% against the original, mean TTFT +9.9%. The measured split stays.
 Larger up claims, more down partitions, early reads of activation-dependent lines, a uniform
 three-limb up product and a shortcut for rounding small sums gave mixed CPU results.
+
+### 16.13 Sparse selection, router projection and short prefill (29 December)
+
+Control `9bd303fee`, Windows Release, RTX 5090 on PCIe Gen5 x8, CUDA 13.4, Core i9-13900K,
+16 CPU workers. The selector benchmark used captured graphs with a 160,000-token bound.
+For widths 1, 3, 4 and 8, the arithmetic mean change in median cold time over contexts
+2,560 / 12,000 / 24,000 / 50,000 / 68,000 / 100,000 / 160,000 was −6.1%, −4.2%,
+−3.7% and −5.6% respectively (45 repeats). The range was −21.1% to +5.6%, with all four
+widths slower at 50,000. Narrow graphs use four nodes instead of five at this bound and
+1.00 instead of 1.05 MiB of scratch per column. The cap stays at 34 MiB.
+
+At widths 128 and 800, contexts 12,000 / 50,000 / 80,000, the same five-list merge
+and warp scans increased cold times by 2.9–14.8%. Keeping four lists and the existing
+scan on wide calls gave −1.9% to +0.7% (17 repeats). Selected-id digests agreed in all
+34 cases. A warp histogram and larger blocks gave worse or mixed results.
+
+**Router.** For a single BF16 matrix of 512 rows and 3,072 inputs the wide FP32 projection
+now uses full row tiles and twelve complete K slices. The last column tile can still be partial.
+In a standalone comparison of eight CUDA mappings with the same operands, specializing the
+original tile cut time by 12–15% at 256–16,384 columns. At 16,384 it took 1.33 ms against
+1.56 ms. A smaller tile took 1.36 ms there but 51 instead of 59 µs at 512. The original
+tile keeps one layout across the two kernel variants. The 8 × 8 per-warp tile spilled and
+took 2.01 ms at 16,384. In the production Op the specialized call took 1.34 ms. All columns
+at 65 and 16,384 matched the narrow mapping bit for bit, with the first and last three also
+checked against FP64. The other mapping retains 106 registers, the single matrix uses 104.
+
+**Short calls.** On a two-lane server, 18 uncached prompts with 32-token sampled replies,
+three at each of 65, 244, 496, 928, 1,468 and 2,044 tokens. A uniform 1.5×, 2× or 3×
+transfer price reduced mean TTFT from 309 ms to 300, 295 and 296 ms. At 3× the 65-token
+mean fell 13.1%, the 1,468-token mean fell only 0.8% and the 2,044-token control rose 1.4%.
+At 2× and 3× harmonic mean decode fell 1.0% and 0.7%. The size-dependent prices in §11
+cost 128 more bytes of mapped host memory per assisted Program.
+With all three changes mean TTFT was 299 ms (−12.4%, −9.1%, −9.0%, −5.7%, +0.7%,
++1.4% respectively) and harmonic decode 370.2 against 373.2 tok/s. All 18 messages matched.
+
+**Agentic replay.** Same seed 42 setup as §16.12. The two new runs reused its measured CPU rates,
+ranking and frame count. The link probe gave 27.7, 27.7 and 27.2 GB/s. Each run finished 130 turns
+without errors. The 61,496 output tokens, prompt and cache counts, tool counts and finish reasons
+matched. The hit rate was 90.95%. One run each, so small speed changes have no repeatability estimate.
+
+| Measure | Control | Selection and prices | Including router |
+|---|---:|---:|---:|
+| Wall time (s) | 318.14 | 317.11 | 317.21 |
+| Mean / median / p90 TTFT (s) | 1.1735 / 0.8205 / 2.4267 | 1.1633 / 0.8205 / 2.3988 | 1.1584 / 0.8130 / 2.4132 |
+| Continuing TTFT (s) | 0.9993 | 0.9919 | 0.9854 |
+| Summed prefill / queue / decode times (s) | 81.35 / 62.57 / 186.87 | 80.31 / 62.22 / 186.09 | 80.11 / 61.87 / 187.04 |
+| Matched cold prefill tok/s | 9,712 | 9,687 | 9,649 |
+| Decode tok/s, alone / per overlapping reply / all writing time | 383.99 / 242.64 / 339.21 | 388.71 / 244.16 / 343.46 | 385.74 / 243.64 / 341.66 |
+
+With all three changes TTFT fell on 86 turns, tied on 10 and rose on 34. The largest changes,
+−734 and +781 ms, included −734 and +777 ms in the queue. Dividing fresh tokens by summed server
+prefill time, the 43 turns through 512 tokens went from 1,169 to 1,340 tok/s and the 33 through
+1,024 above that from 2,125 to 2,228. The remaining bins (1,025–1,535, 1,536–4,095 and 4,096 up)
+lost 0.2%, 1.4% and 0.2%. The router's isolated gain did not translate to a clear replay gain.
+
+**Concurrent requests.** Same eight-lane burst protocol as §16.12. Mean server TTFT at 1, 2, 4 and
+8 requests changed from 290 / 410 / 714 / 1,125 to 280 / 410 / 605 / 1,345 ms. Aggregate decode
+went from 274.0 / 473.0 / 753.6 / 1,066.2 to 272.5 / 465.0 / 753.9 / 1,060.9 tok/s.
+All 45 messages matched. Individual bursts ranged from −34.1% to +40.2% mean TTFT, −30.0% to
++46.1% effective prefill, −2.7% to +0.6% aggregate decode and −7.5% to +11.4% wall time.
+Grouping varied, including the eight-way 1,468-token burst with the largest TTFT increase.
+That width is outside the new price schedule. These runs do not establish a batched speedup.
+
+**Other trial.** Using rejected draft columns to predict which missing experts to retain
+looked promising in an offline replay. Over the first 24 agentic turns it took 56.78 s against
+56.95 s with aggregate decode 355.07 against 354.82 tok/s, but median TTFT rose from 0.781
+to 0.852 s and p90 from 2.380 to 2.455 s. The control also logged routes. This trial was removed.
 
 ## 17. Tried and left out
 

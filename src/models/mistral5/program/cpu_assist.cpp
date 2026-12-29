@@ -28,6 +28,7 @@ constexpr int kSpins = 1 << 19;
 // The widest prompt call the team shares. A prompt call of 30 to 1,500 columns misses hundreds of experts that few of its columns
 // read, 121 us each on the link, while the team, 43 us for one column and 127 for eight, sat idle.
 constexpr int kSharedPromptColumns = kAheadPromptColumns - 1;
+using PromptPrices = moe::MissCostParams[3];
 static_assert(kMaxVerifyColumns <= kCpuSharedColumns); // --a8-activations: the GPU sums as the CPU does up to there
 static_assert(kSharedPromptColumns <= moe::kMaxCpuCallColumns);
 
@@ -135,7 +136,7 @@ bool cpu_assist_requested(const EngineOptions& o) {
 }
 
 std::uint64_t cpu_channel_bytes() {
-    return Service::mapped_bytes(moe::kMistral5Shape, kJobs, true) + sizeof(std::uint32_t) + sizeof(moe::MissCostParams);
+    return Service::mapped_bytes(moe::kMistral5Shape, kJobs, true) + sizeof(std::uint32_t) + sizeof(PromptPrices);
 }
 
 std::filesystem::path cpu_rate_path(const EngineOptions& o) {
@@ -210,16 +211,26 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
     cpu_->set_reference_rates(cpu.experts, cpu.columns);
     kept_cpu_rate_ = cpu.kept;
     if (prompts) {
-        prompt_costs_ = std::make_unique<PinnedHostBuffer>(sizeof(moe::MissCostParams));
+        prompt_costs_ = std::make_unique<PinnedHostBuffer>(sizeof(PromptPrices));
         const auto costs = prompt_costs(static_cast<double>(stride), link, cpu.experts, cpu.columns);
-        *static_cast<moe::MissCostParams*>(prompt_costs_->data()) = costs;
+        auto* prices = static_cast<moe::MissCostParams*>(prompt_costs_->data());
+        prices[0] = prices[1] = prices[2] = costs;
+        // A short call stages a sparse set of records and gets less overlap than
+        // the bulk link probe. Charge the measured penalty only on the tested
+        // tall A16 path when the team can stream at least twice the link rate.
+        if (records.front().refs && options.dense_weights == DenseWeights::Dense8 &&
+            options.kv_cache == KvCacheStorage::Int8Group64 && cpu.experts * stride >= 2 * link) {
+            prices[1].pcie_expert_us *= 2;
+            prices[2].pcie_expert_us *= 3;
+        }
         void* device = nullptr;
         CUDA_CHECK(cudaHostGetDevicePointer(&device, prompt_costs_->data(), 0));
         prompt_costs_device_ = static_cast<const moe::MissCostParams*>(device);
         cpu_prompt_columns_  = prompts;
         char line[200];
-        std::snprintf(line, sizeof(line), "Mistral 5 prompt calls of up to %d tokens share missing experts with the CPU: link %.0f us, "
-                      "CPU %.0f + %.1f us a column", prompts, costs.pcie_expert_us, costs.cpu_base_us, costs.cpu_per_col_us);
+        std::snprintf(line, sizeof(line), "Mistral 5 prompt calls of up to %d tokens share missing experts with the CPU: "
+                      "link estimates %.0f/%.0f/%.0f us, CPU %.0f + %.1f us a column", prompts, prices[2].pcie_expert_us,
+                      prices[1].pcie_expert_us, prices[0].pcie_expert_us, costs.cpu_base_us, costs.cpu_per_col_us);
         expert_diagnostic(DiagnosticLevel::Debug, line);
     }
     char msg[320];
@@ -227,6 +238,11 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
                   "%.0f columns/s, %d/256 link share, %s", placement.workers, link / 1.e9, cpu.experts,
                   cpu.columns, share, cpu.note.c_str());
     expert_diagnostic(DiagnosticLevel::Info, msg + cpu.readings_text());
+}
+
+const moe::MissCostParams* Program::prompt_prices(int columns) const {
+    // Price the whole physical call, including other lanes sharing these copies.
+    return prompt_costs_device_ + (columns <= 512 ? 2 : columns <= 1024 ? 1 : 0);
 }
 
 ops::MoeCpuChannel Program::prompt_channel(std::size_t bank, int columns) const {

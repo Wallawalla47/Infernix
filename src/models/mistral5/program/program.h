@@ -556,6 +556,7 @@ private:
                                                                                        : plan_.prompt_experts;
     }
     [[nodiscard]] ops::MoeCpuChannel prompt_channel(std::size_t bank, int columns) const;
+    [[nodiscard]] const ops::offloaded_moe::MissCostParams* prompt_prices(int columns) const;
     std::filesystem::path expert_file_;
     std::string expert_identity_;
     DiagnosticObserver expert_observer_;

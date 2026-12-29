@@ -401,6 +401,15 @@ INFERNIX_OP_TEST(qsa_index_select_fp8) {
         run(Fixture(9200, columns, lengths), columns == 17);
     }
     run(Fixture(133121, 1, {133121, 131073, 132000, 8193, 2048, 1}), true);
+    // A single graph can finish different rows in the leaf, first merge
+    // or second merge. Cross both fan sizes with partial last lists.
+    for (int columns : {8, 17}) {
+        std::vector<int> lengths{8192, 8193, 32768, 32769, 40959, 40960, 40961, 160000};
+        lengths.resize(columns, 2049);
+        const Fixture mixed(160000, 1, lengths);
+        run(mixed, true);
+        run(mixed, true, true);
+    }
     // Cross the query-group seam on a full and a partial merge
     // tree. Only rows near the seam need to score long histories.
     for (const auto bound : {16384, 133121}) {
