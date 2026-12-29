@@ -60,7 +60,7 @@ the probabilities that the engine gives every possible next word are compared wi
   9 % less time and writes 24 % faster. By default it keeps the 16 bits and is the closest to Qwen's model: replies 5 % faster than Basalt's, the whole workload 6 % longer, with 30 % more text.
 - **TrueTok**, a public benchmark, on Qwen4-35B-A3B: Infernix Dense8 and Basalt score level (83.5 % and 83.8 %), at 1,154 and 978 tok/s.
 
-Infernix's rows in this table are from builds of `main` that are newer than the current release, `windows-2026.12.25`. [Benchmarks](#benchmarks) has every table, also for
+Infernix's rows in this table are from builds of 23 to 28 December, whose changes are all in `windows-2026.12.29`. [Benchmarks](#benchmarks) has every table, also for
 [Inkling 2 Mini](#inkling-2-mini-infernix-vs-ninfer-basalt-and-llamacpp), [Qwen3.8-Flash-Next](#qwen38-flash-next-nvfp4-infernix-vs-strata-and-basalt) and
 [Qwen3.8-27B](#qwen38-27b-infernix-vs-ninfer-and-ignis), last compared in November 2026.
 
@@ -76,7 +76,7 @@ Infernix's rows in this table are from builds of `main` that are newer than the 
 - **Fast without tuning.** It picks the fastest measured drafter for each model (`--spec auto`), the draft length
   (`--draft-tokens auto`) and the longest context your GPU holds (`--max-context auto`).
 - **Quick with repeated text.** What the conversation already holds is copied, and every token still verified: on Muse Glimmer 1.5 file
-  edits ran 1.2-2.3 times as fast. Builds newer than `windows-2026.12.25` continue lists the same way: a long JSON list was written
+  edits ran 1.2-2.3 times as fast. Lists are continued the same way: a long JSON list was written
   22-73 % faster on four of five models ([figures](docs/ngram.md)).
 - **Quality kept.** Every expert runs, and every word that the model could write stays possible. Activations keep at least the checkpoint's precision,
   with two exceptions: Qwen4-35B-A3B Dense8's dense layers read prompts at 8 bits (`--a16-activations` for 16), and Mistral 5 Nano's
@@ -106,7 +106,8 @@ Infernix's rows in this table are from builds of `main` that are newer than the 
    RTX 50-series GPU with NVIDIA driver 580 or later (no CUDA toolkit). Keep the zip's files together: the
    programs need the DLLs beside them.
 2. Run `infernix-launcher.exe`. It opens `http://127.0.0.1:1234` in your browser.
-3. On **Discover**, pick a model (the [recommended ones](#models) are a good start) and press **Download**.
+3. On **Discover**, pick a model (the [recommended ones](#models) are a good start) and press **Download**. It shows
+   which models run on your PC.
    The launcher also suggests the drafter and n-gram volume the model needs. Models you already have: add
    their folder on **Models**.
 4. On **Models**, press **Load**. Each model starts from its recommended settings; **Configure** changes any
@@ -236,7 +237,7 @@ MTP and DFlash2 drafters and the vision tower ([guide](docs/qwen4-35b-a3b.md)).
 | Repository | From | Notes |
 |---|---|---|
 | **[Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix)** | [nvidia/Qwen4-35B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-NVFP4) | **Recommended.** NVIDIA's NVFP4 experts bit-exact, dense projections in 8 bits. Uses the FP8 n-gram volume of the RadixArk Dense8 repository below |
-| **[Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-FP8-Infernix)** | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | **Recommended for quality.** Qwen's official FP8 weights bit-exact, with 30 GiB of experts in RAM ([guide](docs/qwen4-35b-a3b.md#experts-in-ram)): [slower](#qwen4-35b-a3b-infernix-vs-basalt-ninfer-sglang-and-vllm), and faster with `--weights dense8`, which is newer than `windows-2026.12.25`. Holds its own n-gram volume |
+| **[Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-FP8-Infernix)** | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | **Recommended for quality.** Qwen's official FP8 weights bit-exact, with 30 GiB of experts in RAM ([guide](docs/qwen4-35b-a3b.md#experts-in-ram)): [slower](#qwen4-35b-a3b-infernix-vs-basalt-ninfer-sglang-and-vllm), and faster with `--weights dense8`, in `windows-2026.12.29` and later. Holds its own n-gram volume |
 | [Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix) | [nvidia/Qwen4-35B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-NVFP4) | Every weight exactly as NVIDIA stores it. Uses the same FP8 volume |
 | [Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | RadixArk's NVFP4 experts bit-exact, dense projections in 8 bits. **Holds the FP8 n-gram volume every NVFP4 artifact uses** |
 | [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | Every weight exactly as RadixArk stores it. Holds the lossless BF16 P12 n-gram volume |
@@ -425,7 +426,7 @@ time, but not in the speeds.
 
 ### Muse Glimmer 1.5 30B: Infernix vs Basalt, vLLM, NInfer-all and SGLang
 
-*25-28 December 2026: Infernix (`23fcd8fb2`, not in a release yet), Basalt 0.11.0 and NInfer-all 2026-12-25.5 on Windows; vLLM and
+*25-28 December 2026: Infernix (`23fcd8fb2`, in `windows-2026.12.29` and later), Basalt 0.11.0 and NInfer-all 2026-12-25.5 on Windows; vLLM and
 SGLang development builds in WSL2, since no release of either loads this model yet. All but Infernix INT8 run Meta's own 4-bit (NVFP4) release.*
 
 **Speed.** The agentic replay with a 160,000-token context, four requests at once, 50 GiB of RAM: the mean of three runs.
@@ -470,7 +471,7 @@ Full tables, settings and methods: [speed](docs/performance/engine-comparison.md
 
 ### Mistral 5 Nano: Infernix vs Basalt and NInfer-all
 
-*25-28 December 2026: Infernix (`1a362f0a2`, not in a release yet), Basalt 0.11.0 and NInfer-all 2026-12-25.5, all on Windows from
+*25-28 December 2026: Infernix (`1a362f0a2`, in `windows-2026.12.29` and later), Basalt 0.11.0 and NInfer-all 2026-12-25.5, all on Windows from
 Mistral's own release with 4-bit experts.*
 
 **Speed.** The agentic replay with a 160,000-token context, two requests at once, 71 GiB of RAM: the mean of three runs.
@@ -512,8 +513,8 @@ Mistral's own release with 4-bit experts.*
 ### Qwen4-35B-A3B: Infernix vs Basalt, NInfer, SGLang and vLLM
 
 *24 December 2026: Basalt 0.11.0, NInfer `06013e64`, SGLang 1.0.1 and a vLLM development build
-(0.36.0rc1; vLLM 0.36.0, the first release with this architecture, came out a day later). 28 December: Infernix `23fcd8fb2`, not in a
-release yet.*
+(0.36.0rc1; vLLM 0.36.0, the first release with this architecture, came out a day later). 28 December: Infernix `23fcd8fb2`, in
+`windows-2026.12.29` and later.*
 
 **Speed.** The agentic replay with a 160,000-token context: the mean of three runs.
 
@@ -757,7 +758,7 @@ Intervals, KV formats and methods: [Quality](docs/quality.md).
 
 Prerequisites: Visual Studio 2026 (or 2022, MSVC 14.44) with its C++ CMake tools (they bring Ninja); the CUDA
 13.4 toolkit (CMake refuses an older one; later ones are untested: [build system](docs/maintainer/build-system.md)); FFmpeg with dav1d (`ffmpeg[dav1d]`), libjpeg-turbo and curl from vcpkg
-(`x64-windows`, at `C:\vcpkg`; adjust the paths at the top of `build_native.bat`); and Python 3.11 or later
+(`x64-windows`, at `C:\vcpkg`, of November 2026 or later: older ones' dav1d does not compile with Visual Studio 2026; adjust the paths at the top of `build_native.bat`); and Python 3.11 or later
 for the PDFium download.
 
 ```bat

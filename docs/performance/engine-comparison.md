@@ -139,7 +139,7 @@ Two rules differ from Qwen4-35B-A3B's table, and hold for every engine:
 
 | Engine | Version | Weights | Settings beyond the context, 8-bit KV and the RAM budget |
 |---|---|---|---|
-| Infernix | [`23fcd8fb2`](https://github.com/Wallawalla47/Infernix/commit/23fcd8fb2), not in a release yet | Meta's NVFP4 as published | `--spec dflash2 --draft-tokens auto` |
+| Infernix | [`23fcd8fb2`](https://github.com/Wallawalla47/Infernix/commit/23fcd8fb2), in `windows-2026.12.29` and later | Meta's NVFP4 as published | `--spec dflash2 --draft-tokens auto` |
 | Infernix INT8 | the same | 8-bit, made from Meta's BF16 release | the same |
 | Basalt | 0.11.0 | its own pack of Meta's NVFP4, bit for bit | default drafter (DFlash 2); 64 conversations may stay in RAM (default 4) |
 | NInfer-all | 2026-12-25.5 | its own file of Meta's NVFP4 | its default drafter |
@@ -207,7 +207,7 @@ prompt with up to 64 cached tokens counts as uncached for every engine (Qwen4-35
 
 | Engine | Version | Weights | Settings beyond the context, 8-bit KV and the RAM budget |
 |---|---|---|---|
-| Infernix | [`1a362f0a2`](https://github.com/Wallawalla47/Infernix/commit/1a362f0a2), not in a release yet | Mistral's release: MXFP4 experts as published; the large dense layers read in 8 bits (Dense8, its default) | `--spec auto` (the MTP drafter) |
+| Infernix | [`1a362f0a2`](https://github.com/Wallawalla47/Infernix/commit/1a362f0a2), in `windows-2026.12.29` and later | Mistral's release: MXFP4 experts as published; the large dense layers read in 8 bits (Dense8, its default) | `--spec auto` (the MTP drafter) |
 | Basalt | 0.11.0 | its own pack: the release's MXFP4 experts bit for bit, the dense projections and the head in MXFP8 | default drafter (MTP); 64 conversations may stay in RAM (default 4) |
 | NInfer-all | 2026-12-25.5 | its own file: the release's MXFP4 experts, the dense matrices in MXFP8 | its default drafter (MTP); `--expert-residency host` |
 
@@ -298,7 +298,7 @@ rests on few requests.
 
 | Engine | Version | Weights | Settings beyond the context, 8-bit KV and the RAM budget |
 |---|---|---|---|
-| Infernix Dense8, non-Dense8 | [`23fcd8fb2`](https://github.com/Wallawalla47/Infernix/commit/23fcd8fb2), not in a release yet | NVIDIA's NVFP4 | `--spec dflash2 --draft-tokens auto --lm-head-draft` |
+| Infernix Dense8, non-Dense8 | [`23fcd8fb2`](https://github.com/Wallawalla47/Infernix/commit/23fcd8fb2), in `windows-2026.12.29` and later | NVIDIA's NVFP4 | `--spec dflash2 --draft-tokens auto --lm-head-draft` |
 | Infernix FP8 | the same | Qwen's FP8 (dense layers BF16) | `--spec auto --draft-tokens auto --lm-head-draft` (DFlash2, and copies of repeated text); experts in RAM behind the VRAM expert cache |
 | Infernix FP8, 8-bit dense layers | the same | the same file, dense layers converted to 8 bits while loading | the same and `--weights dense8` |
 | Basalt | 0.11.0 | its own NVFP4 and MXFP8 packs, rounded from Qwen's BF16 (MXFP8: dense layers 8-bit too) | default drafter (DFlash 2); 64 conversations may stay in RAM (default 4) |

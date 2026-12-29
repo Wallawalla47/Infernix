@@ -579,7 +579,7 @@ const SPECULATION: FormSection = {
       flag: "--ngram-draft-tokens",
       label: "N-gram copy drafts",
       help: "Beside the drafter, proposes copies of earlier text when the output starts repeating it (code, files read, quoted text), and verifies them. 1-63 tokens a round (1-127 on Muse Glimmer 1.5; 1-15 on Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 and Mistral 5 Nano), 0 off; auto takes the configuration's measured window. Left empty (the default), Speculative decoding Auto takes that window too, and any other choice copies nothing.",
-      usage: "Helps most on agent and coding work that repeats text; other text decodes as fast. Auto copies up to 63 tokens on the Qwen3.8-27B (31 with several requests), 127 on Muse Glimmer 1.5, 15 on Qwen4-35B-A3B unless some of its experts are read from the SSD, 15 on Inkling 2 beside a drafter and 7 on Mistral 5 Nano with one request and INT8 KV. Elsewhere it keeps copies off. Give 0 to turn copies off.",
+      usage: "Helps most on agent and coding work that repeats text; other text decodes as fast. Auto copies up to 63 tokens on the Qwen3.8-27B (31 with several requests), 127 on Muse Glimmer 1.5, 15 on Qwen4-35B-A3B unless some of its experts are read from the SSD (its NVFP4 versions then check up to 127 in one step while a long copy goes on, which can change a reply's wording; block-copies under Fast paths left out turns that off), 15 on Inkling 2 beside a drafter and 7 on Mistral 5 Nano with one request and INT8 KV. Elsewhere it keeps copies off. Give 0 to turn copies off.",
       placeholder: "with Auto: measured",
       min: 0,
       max: 63,

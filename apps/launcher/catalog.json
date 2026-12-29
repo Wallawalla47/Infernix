@@ -51,7 +51,7 @@
           "recommended": false
         }
       ],
-      "notes": "Its repository carries no n-gram volume: NVIDIA's table is the published RadixArk FP8 volume byte for byte. Needs a 32 GB GPU. The n-gram volume belongs on an NVMe drive."
+      "notes": "Its repository carries no n-gram volume: NVIDIA's table is the published RadixArk FP8 volume byte for byte. Tuned on a 32 GB GPU. The n-gram volume belongs on an NVMe drive."
     },
     {
       "repo": "wallawalla47/Qwen4-35B-A3B-FP8-Infernix",
@@ -59,7 +59,7 @@
       "title": "Qwen4-35B-A3B FP8 (official, experts in RAM)",
       "family": "qwen4-35b-a3b",
       "kind": "model",
-      "description": "Qwen's official FP8 checkpoint bit-exact, with its own FP8 n-gram table. Its 30 GiB of FP8 experts live in RAM behind a VRAM expert cache, as Qwen3.8-Flash-Next's do: about 250 tok/s drafted on sampled real text at one lane (164 tok/s plain, greedy), slower than the NVFP4 artifacts. Bundles the MTP and DFlash2 drafters, the vision tower and a proposal head.",
+      "description": "Qwen's official FP8 checkpoint bit-exact, with its own FP8 n-gram table. Its 30 GiB of FP8 experts live in RAM behind a VRAM expert cache, as Qwen3.8-Flash-Next's do: about 400 tok/s for one request in agent sessions, and about 480 with the dense layers in 8 bits (Dense layers on the Configure page); slower than the NVFP4 artifacts. Bundles the MTP and DFlash2 drafters, the vision tower and a proposal head.",
       "recommended": true,
       "source_repo": "Qwen/Qwen4-35B-A3B-FP8",
       "tags": [
@@ -96,7 +96,7 @@
           "recommended": false
         }
       ],
-      "notes": "Needs a 32 GB GPU and about 50 GB of free RAM (the experts VRAM does not hold, and the n-gram table). The artifact and the n-gram volume belong on an NVMe drive."
+      "notes": "Tuned on a 32 GB GPU. Needs about 50 GB of free RAM (the experts VRAM does not hold, and the n-gram table). The artifact and the n-gram volume belong on an NVMe drive."
     },
     {
       "repo": "wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix",
@@ -149,7 +149,7 @@
           "recommended": false
         }
       ],
-      "notes": "Its repository carries no n-gram volume: NVIDIA's table is the published RadixArk FP8 volume byte for byte. Needs a 32 GB GPU. The n-gram volume belongs on an NVMe drive."
+      "notes": "Its repository carries no n-gram volume: NVIDIA's table is the published RadixArk FP8 volume byte for byte. Tuned on a 32 GB GPU. The n-gram volume belongs on an NVMe drive."
     },
     {
       "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix",
@@ -157,7 +157,7 @@
       "title": "Qwen4-35B-A3B NVFP4 Dense8",
       "family": "qwen4-35b-a3b",
       "kind": "model",
-      "description": "RadixArk's NVFP4 experts and FP8 n-gram table bit-exact, dense projections in 8 bits, every routed expert resident in VRAM: 272 tok/s plain and about 980 tok/s drafted on a word problem, at the bit-exact conversion's quality (perplexity 4.7177 against 4.7195). Bundles the MTP and DFlash2 drafters, the vision tower and a proposal head.",
+      "description": "RadixArk's NVFP4 experts and FP8 n-gram table bit-exact, dense projections in 8 bits, every routed expert resident in VRAM: faster than the bit-exact conversion, at its quality (perplexity 4.7177 against 4.7195). Bundles the MTP and DFlash2 drafters, the vision tower and a proposal head.",
       "recommended": false,
       "source_repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
       "tags": [
@@ -194,7 +194,7 @@
           "recommended": false
         }
       ],
-      "notes": "Needs a 32 GB GPU. The n-gram volume belongs on an NVMe drive."
+      "notes": "Tuned on a 32 GB GPU. The n-gram volume belongs on an NVMe drive."
     },
     {
       "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix",
@@ -202,7 +202,7 @@
       "title": "Qwen4-35B-A3B NVFP4 (bit-exact)",
       "family": "qwen4-35b-a3b",
       "kind": "model",
-      "description": "Every weight of the main model and vision tower exactly as RadixArk stores it: 213 tok/s plain and about 845 tok/s drafted on a word problem, at the same measured quality as Dense8. Its repository hosts the lossless BF16 P12 n-gram table (Qwen's BF16 table, every value bit for bit).",
+      "description": "Every weight of the main model and vision tower exactly as RadixArk stores it: slower than Dense8, at the same measured quality. Its repository hosts the lossless BF16 P12 n-gram table (Qwen's BF16 table, every value bit for bit).",
       "recommended": false,
       "source_repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
       "tags": [
@@ -239,7 +239,7 @@
           "recommended": false
         }
       ],
-      "notes": "Needs a 32 GB GPU. The n-gram volume belongs on an NVMe drive."
+      "notes": "Tuned on a 32 GB GPU. The n-gram volume belongs on an NVMe drive."
     },
     {
       "repo": "wallawalla47/Swift-Qwen4-35B-A3B-FP8-Infernix",
@@ -285,7 +285,7 @@
           "recommended": false
         }
       ],
-      "notes": "Its repository carries no n-gram volume; Qwen's FP8 volume is the table it stores. Needs a 32 GB GPU and about 50 GB of free RAM."
+      "notes": "Its repository carries no n-gram volume; Qwen's FP8 volume is the table it stores. Tuned on a 32 GB GPU. Needs about 50 GB of free RAM."
     },
     {
       "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
@@ -1120,7 +1120,7 @@
       },
       "drafter": null,
       "ngram_options": [],
-      "notes": "Needs a 32 GB GPU. The repository's drafter folder holds an optional DFlash2 drafter (515 MB): faster than the bundled DSpark on short prompts, slower on long contexts and in agentic use. Tick it below the model's files, then choose it on the model's Configure page."
+      "notes": "Tuned on a 32 GB GPU. The repository's drafter folder holds an optional DFlash2 drafter (515 MB): faster than the bundled DSpark on short prompts, slower on long contexts and in agentic use. Tick it below the model's files, then choose it on the model's Configure page."
     },
     {
       "repo": "wallawalla47/Mistral-5-Nano-95B-A7B-Infernix",
@@ -1144,7 +1144,7 @@
       },
       "drafter": null,
       "ngram_options": [],
-      "notes": "Needs a 32 GB GPU and about 46 GiB of free RAM for the experts (64 GB installed)."
+      "notes": "Tuned on a 32 GB GPU. Needs about 46 GiB of free RAM for the experts (64 GB installed)."
     },
     {
       "repo": "wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix",
@@ -1169,7 +1169,7 @@
       },
       "drafter": null,
       "ngram_options": [],
-      "notes": "Needs a 32 GB GPU."
+      "notes": "Tuned on a 32 GB GPU."
     },
     {
       "repo": "wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix",
