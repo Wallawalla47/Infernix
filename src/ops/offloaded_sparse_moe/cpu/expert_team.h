@@ -42,6 +42,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <thread>
 #include <vector>
@@ -211,12 +212,17 @@ private:
     std::vector<std::atomic<int>> h_left_; // h_slices_ a column
     std::vector<std::atomic<int>> h_peak_; // [job][col]: the largest magnitude bits of the h its up claims wrote
     int h_slices_ = 1;
-    // Rounds whose down matrices are in the tall form: per job its live hidden units and its parts not yet packed, and per
-    // band of its rows the sums of each part of the blocks and the parts not yet summed.
+    bool several_ = false; // a job of the round has several columns: the distinct inputs' quads are
+                           // worked out too
+    std::vector<UpQuads> x_quads_;
+    // Rounds whose down matrices are in the tall form: each column's live hidden units, per band of
+    // a job's rows the sums of each part of the blocks and the parts not yet summed, and each
+    // worker's room for the lines it gathers.
     bool tall_ = false;
-    std::vector<tall::LiveUnits> live_;            // [job]
+    std::vector<tall::LiveUnits> live_;            // [job][col]
     std::vector<tall::BandSums> band_sums_;        // [job][band][part][col]
-    std::vector<std::atomic<int>> live_left_, band_left_; // [job], [job][band]
+    std::vector<std::atomic<int>> band_left_;      // [job][band]
+    std::vector<std::unique_ptr<tall::Codes>> codes_; // [worker]
     // NVFP4 rounds' per-column phases hand out only the round's real columns (set by run()): every column as
     // job * kMaxColumns + col, and the A4 round's x encodes as (job * kMaxColumns + col) * 2 + up (up only for
     // an expert whose up input scale differs from its gate's). Walking every job's kMaxColumns slots instead
@@ -231,7 +237,6 @@ private:
     alignas(64) std::atomic<int> next_quantize_{0};
     alignas(64) std::atomic<int> next_unit_{0};
     alignas(64) std::atomic<int> next_encode_h_{0};
-    alignas(64) std::atomic<int> next_live_{0};
     alignas(64) std::atomic<int> next_rows_{0};
     alignas(64) std::atomic<int> next_terms_{0}, next_added_{0};
     alignas(64) std::atomic<int> inputs_left_{0}; // MXFP4 rounds: distinct inputs not yet encoded

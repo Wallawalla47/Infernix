@@ -52,6 +52,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <span>
 #include <sstream>
@@ -75,8 +76,8 @@ void check(bool ok, const std::string& what) {
     }
 }
 
-// Columns: N(0, 1) (mostly narrow blocks), a 40-binade range (wide blocks), column 4 with a NaN, and from column 5 on
-// four elements of five zero.
+// Columns: N(0, 1) (mostly narrow blocks), a 40-binade range (wide blocks), column 3 the largest
+// significand throughout, column 4 with a NaN, and from column 5 on four elements of five zero.
 std::vector<std::vector<std::uint16_t>> make_columns(int k, int n, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.0F, 1.0F);
     std::uniform_int_distribution<int> e(-30, 10);
@@ -85,10 +86,47 @@ std::vector<std::vector<std::uint16_t>> make_columns(int k, int n, std::mt19937&
         for (int j = 0; j < k; ++j) {
             cols[c][j] = canon::f32_to_bf16_rn(c % 3 == 1 ? std::ldexp(nd(rng), e(rng)) : nd(rng));
         }
+        if (c == 3) { std::fill(cols[c].begin(), cols[c].end(), std::uint16_t{0x3FFFU}); }
         if (c == 4) { cols[c][k / 2] = 0x7FC1U; }
         if (c > 4) { for (auto& v : cols[c]) { if (rng() % 5 != 0) { v = 0; } } }
     }
     return cols;
+}
+
+// `m` with rows as a checkpoint's in three row groups of four: every scale word, of zero codes too,
+// within `spread` binades. The first group's codes are the largest, +12 or -12 doubled.
+Plain plain_rows(Plain m, int spread, std::mt19937& rng) {
+    const int blocks = m.k / 32;
+    for (int r = 0; r < m.rows; ++r) {
+        if (r / 16 % 4 == 3) { continue; }
+        std::uint8_t* words = &m.scales[static_cast<std::size_t>(r) * blocks];
+        for (int b = 0; b < blocks; ++b) {
+            words[b] = static_cast<std::uint8_t>(118 + rng() % static_cast<unsigned>(spread + 1));
+        }
+        if (r < 16) {
+            std::fill_n(&m.codes[static_cast<std::size_t>(r) * m.k / 2], m.k / 2,
+                        static_cast<std::uint8_t>(r % 2 != 0 ? 0xFF : 0x77));
+        }
+    }
+    return m;
+}
+
+// Row groups whose rows all span at most three binades: those the kernels take with their scales in
+// the weights.
+int flat_groups(const Plain& m) {
+    const int blocks = m.k / 32;
+    int flat         = 0;
+    for (int g = 0; g < m.rows / 16; ++g) {
+        int widest = 0;
+        for (int r = 16 * g; r < 16 * g + 16; ++r) {
+            const auto [least, most] =
+                std::minmax_element(&m.scales[static_cast<std::size_t>(r) * blocks],
+                                    &m.scales[static_cast<std::size_t>(r) * blocks] + blocks);
+            widest = std::max(widest, *most - *least);
+        }
+        flat += widest <= 3;
+    }
+    return flat;
 }
 
 struct Encoded {
@@ -97,9 +135,12 @@ struct Encoded {
     std::vector<int> emax;
     std::vector<const moe::A16CpuBlock*> ptrs;
     std::vector<const std::uint8_t*> narrow_ptrs;
+    std::vector<moe::UpQuads> quads; // an up input's
+    std::vector<const moe::UpQuads*> quad_ptrs;
 };
 
-Encoded encode(const std::vector<std::vector<std::uint16_t>>& cols, int n, bool zeros) {
+Encoded encode(const std::vector<std::vector<std::uint16_t>>& cols, int n, bool zeros,
+               moe::CpuIsa isa = moe::CpuIsa::kScalar) {
     Encoded e;
     const int k = static_cast<int>(cols[0].size());
     e.blocks.assign(n, std::vector<moe::A16CpuBlock>(k / 16));
@@ -110,6 +151,15 @@ Encoded encode(const std::vector<std::vector<std::uint16_t>>& cols, int n, bool 
         e.emax[c] = encoder(cols[c].data(), k, e.blocks[c].data(), e.narrow[c].data());
         e.ptrs.push_back(e.blocks[c].data());
         e.narrow_ptrs.push_back(e.narrow[c].data());
+    }
+    if (k == moe::kMistral5Shape.hidden) {
+        e.quads.resize(n);
+        std::memset(static_cast<void*>(e.quads.data()), 0xA5,
+                    sizeof(moe::UpQuads) * e.quads.size());
+        for (int c = 0; c < n; ++c) {
+            moe::mxfp4_up_quads(isa, e.ptrs[c], e.quads[c]);
+            e.quad_ptrs.push_back(&e.quads[c]);
+        }
     }
     return e;
 }
@@ -245,11 +295,13 @@ void check_expert(const moe::ExpertShape& shape, const Plain& up, const Plain& d
         for (int pass = 0; pass < 2 * moe::kMaxColumns; ++pass) {
             const int n      = pass / 2 + 1;
             const bool zeros = pass % 2 != 0;
-            const Encoded x  = encode(xs, n, zeros);
+            const Encoded x  = encode(xs, n, zeros, isa);
             std::vector<std::vector<std::uint16_t>> h(n, std::vector<std::uint16_t>(shape.intermediate));
             std::vector<std::uint16_t*> hp;
             for (auto& v : h) { hp.push_back(v.data()); }
-            moe::mxfp4_up(isa, shape, record.data(), x.ptrs.data(), x.narrow_ptrs.data(), x.emax.data(), n, 0,
+            // Both ways through the up rows: pairs of columns, and one unpacking for all of them.
+            moe::mxfp4_up(isa, shape, record.data(), x.ptrs.data(), x.narrow_ptrs.data(),
+                          zeros ? x.quad_ptrs.data() : nullptr, x.emax.data(), n, 0,
                           shape.intermediate / 16, relu2.data(), hp.data());
             const Encoded he = encode(h, n, zeros);
             std::vector<std::vector<std::uint16_t>> y(n, std::vector<std::uint16_t>(shape.hidden));
@@ -362,23 +414,31 @@ void check_tall(const moe::ExpertShape& shape, const Plain& down, const std::vec
 
     std::vector<std::vector<std::uint16_t>> want;
     for (const auto& column : h) { want.push_back(exact_rows(down, column)); }
-    const int parts[] = {0, blocks / 3, blocks / 3 + 1, blocks};
-    std::vector<tall::LiveUnits> live(1);
+    const int parts[] = {0, 48, 64,
+                         blocks}; // whole runs, the first ending inside a piece of 32 blocks
+    std::vector<tall::LiveUnits> live(moe::kMaxColumns);
+    const auto lines = std::make_unique<tall::Codes>();
     std::vector<tall::BandSums> sums(3 * moe::kMaxColumns);
     int differ = 0;
     for (const moe::CpuIsa isa : {moe::CpuIsa::kScalar, moe::CpuIsa::kAvx2, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx512Vnni}) {
         if (!moe::cpu_isa_supported(isa)) { continue; }
         for (int n = 1; n <= static_cast<int>(h.size()); ++n) {
             const Encoded he = encode(h, n, true);
-            std::memset(static_cast<void*>(live.data()), 0xA5, sizeof(tall::LiveUnits)); // a round before this one's
-            for (int p = 0; p < 3; ++p) { tall::pack_live(isa, he.ptrs.data(), n, parts[p], parts[p + 1], live.front()); }
+            std::memset(static_cast<void*>(live.data()), 0xA5,
+                        sizeof(tall::LiveUnits) * live.size()); // a round before this one's
+            for (int p = 0; p < 3; ++p) {
+                for (int c = 0; c < n; ++c) {
+                    tall::pack_live(isa, he.ptrs[c], parts[p], parts[p + 1], live[c]);
+                }
+            }
             std::vector<std::vector<std::uint16_t>> y(n, std::vector<std::uint16_t>(shape.hidden));
             std::vector<std::uint16_t*> yp;
             for (auto& v : y) { yp.push_back(v.data()); }
             for (int band = 0; band < shape.hidden / tall::kRows; ++band) {
                 for (int p = 0; p < 3; ++p) {
-                    tall::band_sums(isa, shape, record.data(), refs.data(), live.front(), n, band, parts[p], parts[p + 1],
-                                    &sums[static_cast<std::size_t>(p) * moe::kMaxColumns]);
+                    tall::band_sums(isa, shape, record.data(), refs.data(), live.data(), n, band,
+                                    parts[p], parts[p + 1],
+                                    &sums[static_cast<std::size_t>(p) * moe::kMaxColumns], *lines);
                 }
                 tall::round_band(isa, shape, record.data(), refs.data(), he.ptrs.data(), he.emax.data(), n, band, sums.data(), 3, yp.data());
             }
@@ -464,8 +524,8 @@ void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng, bool
         std::vector<std::vector<std::uint16_t>> h(n, std::vector<std::uint16_t>(shape.intermediate));
         std::vector<std::uint16_t*> hp;
         for (auto& v : h) { hp.push_back(v.data()); }
-        moe::mxfp4_up(isa, shape, record.data(), x.ptrs.data(), x.narrow_ptrs.data(), x.emax.data(), n, 0,
-                      shape.intermediate / 16, relu2.data(), hp.data());
+        moe::mxfp4_up(isa, shape, record.data(), x.ptrs.data(), x.narrow_ptrs.data(), nullptr,
+                      x.emax.data(), n, 0, shape.intermediate / 16, relu2.data(), hp.data());
         if (a8) { for (auto& v : h) { moe::mxfp8_round(v.data(), shape.intermediate, v.data()); } }
         const Encoded he = encode(h, n, false);
         auto& y = want[static_cast<std::size_t>(j)];
@@ -586,12 +646,14 @@ void check_refusals(const std::vector<std::uint16_t>& relu2) {
     std::uint16_t* hp[1] = {h};
     bool refused         = false;
     try {
-        moe::mxfp4_up(moe::CpuIsa::kScalar, moe::kMistral5Shape, record.data(), x, xn, emax, 9, 0, 1, relu2.data(), hp);
+        moe::mxfp4_up(moe::CpuIsa::kScalar, moe::kMistral5Shape, record.data(), x, xn, nullptr,
+                      emax, 9, 0, 1, relu2.data(), hp);
     } catch (const std::invalid_argument&) { refused = true; }
     check(refused, "nine columns must be refused");
     refused = false;
     try {
-        moe::mxfp4_up(moe::CpuIsa::kScalar, moe::kMistral5Shape, record.data(), x, xn, emax, 1, 256, 257, relu2.data(), hp);
+        moe::mxfp4_up(moe::CpuIsa::kScalar, moe::kMistral5Shape, record.data(), x, xn, nullptr,
+                      emax, 1, 256, 257, relu2.data(), hp);
     } catch (const std::invalid_argument&) { refused = true; }
     check(refused, "up rows beyond the intermediate size must be refused");
 }
@@ -611,6 +673,17 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4_cpu) {
             const Plain up   = random_matrix(shape.intermediate, shape.hidden, wide, rng);
             const Plain down = random_matrix(shape.hidden, shape.intermediate, wide, rng);
             check_expert(shape, up, down, "random expert, spread " + std::to_string(wide), relu2, rng, nullptr);
+        }
+        for (const int spread : {2, 3, 4}) { // three binades are the most a flat row group takes
+            const Plain up =
+                plain_rows(random_matrix(shape.intermediate, shape.hidden, 26, rng), spread, rng);
+            const Plain down =
+                plain_rows(random_matrix(shape.hidden, shape.intermediate, 26, rng), spread, rng);
+            const int flat = flat_groups(up) + flat_groups(down);
+            check(spread < 4 ? flat == 3 * (shape.intermediate + shape.hidden) / 64 : flat < 8,
+                  "flat row groups of the plain expert: " + std::to_string(flat));
+            check_expert(shape, up, down, "plain rows, spread " + std::to_string(spread), relu2,
+                         rng, nullptr);
         }
         if (const char* list = std::getenv("INFERNIX_MXFP4_EXPERT_FIXTURE"); list != nullptr && *list != '\0') {
             std::stringstream dirs(list);

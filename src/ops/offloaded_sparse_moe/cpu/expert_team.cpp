@@ -104,13 +104,16 @@ CpuExpertTeam::CpuExpertTeam(Options options)
         h_left_         = std::vector<std::atomic<int>>(jobs);
         h_peak_         = std::vector<std::atomic<int>>(jobs * kMaxColumns);
         input_of_.resize(jobs * kMaxColumns);
+        x_quads_.resize(jobs * kMaxColumns);
         inputs_.reserve(jobs * kMaxColumns);
         if (options.mxfp4_tall) {
             const auto bands = jobs * static_cast<std::size_t>(shape_.hidden / tall::kRows);
-            live_.resize(jobs);
+            live_.resize(jobs * kMaxColumns);
             band_sums_.resize(bands * kTallParts * kMaxColumns);
-            live_left_ = std::vector<std::atomic<int>>(jobs);
             band_left_ = std::vector<std::atomic<int>>(bands);
+            for (int w = 0; w < workers_; ++w) {
+                codes_.push_back(std::make_unique_for_overwrite<tall::Codes>());
+            } // mostly never touched
         }
     } else if (!registered_shape(shape_) ||
                (shape_ != kFlashNextShape && (activation_ != ExpertActivation::kA16 || (ggml_ && !fp8_shape(shape_))))) {
@@ -314,9 +317,10 @@ constexpr Claims<kMistral5Shape.hidden / 16> kDownClaims{2};
 
 } // namespace
 
-// The down rows of a round whose records are in the tall form (mxfp4_tall.h): each job's live hidden units packed in parts,
-// then each band of its rows summed over the same parts of the blocks; whoever sums a band's last part rounds the band. The
-// live units' lines are all it reads of a matrix. As in work_mxfp4 an item waits only for what it reads.
+// The down rows of a round whose records are in the tall form (mxfp4_tall.h): each band of a job's
+// rows summed over parts of the blocks, from the live units its columns' encoders packed; whoever
+// sums a band's last part rounds the band. The live units' lines are all it reads of a matrix. As
+// in work_mxfp4 an item waits only for what it reads.
 void CpuExpertTeam::down_tall(int w) {
     const int n_jobs = static_cast<int>(jobs_.size()), h_blocks = shape_.h_blocks();
     const int blocks = mxfp4_blocks(shape_.intermediate), bands = shape_.hidden / tall::kRows;
@@ -324,27 +328,13 @@ void CpuExpertTeam::down_tall(int w) {
     const auto wait  = [](const std::atomic<int>& left) {
         while (left.load(std::memory_order_acquire) != 0) { cpu_relax(); }
     };
-    const auto encoded = [&](int j, const A16CpuBlock* (&hb)[kMaxColumns]) {
-        for (int c = 0; c < jobs_[static_cast<std::size_t>(j)].ncols; ++c) { hb[c] = &h16_[h_index(j, c, h_blocks)]; }
-    };
-    for (int i = next(next_live_); i < n_jobs * kTallParts; i = next(next_live_)) {
-        const int j = i / kTallParts, part = i % kTallParts;
-        if (jobs_[static_cast<std::size_t>(j)].ncols == 1) { continue; } // packed by the encoders
-        const A16CpuBlock* hb[kMaxColumns]{};
-        encoded(j, hb);
-        wait(h_left_[static_cast<std::size_t>(j)]);
-        tall::pack_live(isa_, hb, jobs_[static_cast<std::size_t>(j)].ncols, blocks * part / kTallParts,
-                        blocks * (part + 1) / kTallParts, live_[static_cast<std::size_t>(j)]);
-        live_left_[static_cast<std::size_t>(j)].fetch_sub(1, std::memory_order_acq_rel);
-        beat(w);
-    }
     const int items = n_jobs * bands * kTallParts;
     for (int i = next(next_rows_); i < items; i = next(next_rows_)) {
         const int part = i % kTallParts, whole = i / kTallParts, band = whole % bands, j = whole / bands;
         const auto index = static_cast<std::size_t>(j);
         const auto& job  = jobs_[index];
-        const auto& live = live_[index];
-        const auto& left = job.ncols == 1 ? h_left_[index] : live_left_[index];
+        const auto* live = &live_[index * kMaxColumns];
+        const auto& left = h_left_[index];
         const int begin = blocks * part / kTallParts, end = blocks * (part + 1) / kTallParts;
 #if defined(__x86_64__) || defined(_M_X64)
         // The weight lines depend on the live hidden units. Their scale lines
@@ -358,10 +348,11 @@ void CpuExpertTeam::down_tall(int w) {
 #endif
         wait(left);
         tall::band_sums(isa_, shape_, job.record, job.refs, live, job.ncols, band, begin, end,
-                        &band_sums_[static_cast<std::size_t>(i) * kMaxColumns]);
+                        &band_sums_[static_cast<std::size_t>(i) * kMaxColumns],
+                        *codes_[static_cast<std::size_t>(w)]);
         if (band_left_[static_cast<std::size_t>(whole)].fetch_sub(1, std::memory_order_acq_rel) == 1) {
             const A16CpuBlock* hb[kMaxColumns]{};
-            encoded(j, hb);
+            for (int c = 0; c < job.ncols; ++c) { hb[c] = &h16_[h_index(j, c, h_blocks)]; }
             tall::round_band(isa_, shape_, job.record, job.refs, hb, &h_exp_[static_cast<std::size_t>(j) * kMaxColumns], job.ncols,
                              band, &band_sums_[static_cast<std::size_t>(whole) * kTallParts * kMaxColumns], kTallParts, job.y);
         }
@@ -407,6 +398,7 @@ void CpuExpertTeam::work_mxfp4(int w) {
             x = rounded;
         }
         x_exp_[k] = encode_a16(x, hidden, &x16_[k * x_blocks], &x16n_[k * x_blocks]);
+        if (several_) { mxfp4_up_quads(isa_, &x16_[k * x_blocks], x_quads_[k]); }
         inputs_left_.fetch_sub(1, std::memory_order_release);
         beat(w);
     }
@@ -416,6 +408,7 @@ void CpuExpertTeam::work_mxfp4(int w) {
         const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
         const A16CpuBlock* xb[kMaxColumns];
         const std::uint8_t* xf[kMaxColumns];
+        const UpQuads* xq[kMaxColumns]{};
         std::uint16_t* hv[kMaxColumns];
         int exps[kMaxColumns];
         const int rows = kUpClaims.begin[claim], end = kUpClaims.begin[claim + 1];
@@ -424,11 +417,13 @@ void CpuExpertTeam::work_mxfp4(int w) {
             const auto k = static_cast<std::size_t>(input_of_[column(j, c)]);
             xb[c]   = &x16_[k * x_blocks];
             xf[c]   = &x16n_[k * x_blocks];
+            xq[c]        = several_ ? &x_quads_[k] : nullptr;
             exps[c] = x_exp_[k];
             hv[c]   = &hv_[column(j, c) * intermediate];
         }
         CpuExpertTerms terms;
-        mxfp4_up(isa_, shape_, job.record, xb, xf, exps, job.ncols, rows, end, relu2_.data(), hv, prefetch_bytes_, terms_of(j, terms));
+        mxfp4_up(isa_, shape_, job.record, xb, xf, several_ ? xq : nullptr, exps, job.ncols, rows,
+                 end, relu2_.data(), hv, prefetch_bytes_, terms_of(j, terms));
         for (int c = 0; h_slices_ > 1 && c < job.ncols; ++c) {
             int peak = 0;
             for (int row = 16 * rows; row < 16 * end; ++row) { peak = std::max(peak, hv[c][row] & 0x7FFF); }
@@ -461,12 +456,9 @@ void CpuExpertTeam::work_mxfp4(int w) {
             encode_a16_blocks(h, emax, first, first + count, blocks, tall_ ? nullptr : flags);
             if (!tall_) { mxfp4_mark_zeros(blocks + first, count, flags + first); }
         }
-        if (tall_ && jobs_[static_cast<std::size_t>(j)].ncols == 1) {
-            // Every slice already knows its live units. Only a multi-column expert
-            // needs the union across columns before packing the down projection.
-            const A16CpuBlock* own[] = {blocks};
+        if (tall_) {
             const int span = h_blocks / (2 * h_slices_);
-            tall::pack_live(isa_, own, 1, slice * span, (slice + 1) * span, live_[static_cast<std::size_t>(j)]);
+            tall::pack_live(isa_, blocks, slice * span, (slice + 1) * span, live_[column(j, c)]);
         }
         h_left_[static_cast<std::size_t>(j)].fetch_sub(1, std::memory_order_acq_rel);
         beat(w);
@@ -994,10 +986,11 @@ void CpuExpertTeam::run_tile(std::span<const CpuExpertJob> jobs, CpuExpertHeartb
             h_left_[j].store(jobs[j].ncols * h_slices_, std::memory_order_relaxed);
         }
         inputs_left_.store(static_cast<int>(inputs_.size()), std::memory_order_relaxed);
-        tall_ = raised;
+        tall_    = raised;
+        several_ = std::any_of(jobs.begin(), jobs.end(),
+                               [](const CpuExpertJob& job) { return job.ncols > 1; });
         if (raised) {
             const std::size_t bands = static_cast<std::size_t>(shape_.hidden / tall::kRows);
-            for (std::size_t j = 0; j < jobs.size(); ++j) { live_left_[j].store(kTallParts, std::memory_order_relaxed); }
             for (std::size_t b = 0; b < jobs.size() * bands; ++b) { band_left_[b].store(kTallParts, std::memory_order_relaxed); }
         }
     }
@@ -1005,7 +998,6 @@ void CpuExpertTeam::run_tile(std::span<const CpuExpertJob> jobs, CpuExpertHeartb
     next_quantize_.store(0, std::memory_order_relaxed);
     next_unit_.store(0, std::memory_order_relaxed);
     next_encode_h_.store(0, std::memory_order_relaxed);
-    next_live_.store(0, std::memory_order_relaxed);
     next_rows_.store(0, std::memory_order_relaxed);
     epoch_.fetch_add(1, std::memory_order_seq_cst); // seq_cst with worker_main's park (see there)
     if (sleepers_.load(std::memory_order_seq_cst) > 0) { epoch_.notify_all(); }

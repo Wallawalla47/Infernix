@@ -30,6 +30,20 @@ int mxfp4_encode(const std::uint16_t* v, int n, A16CpuBlock* out, std::uint8_t* 
 // Marks the zero quads of `count` encoded blocks: bit 4 + q of flags[b] where elements 4 q..4 q + 3 of block b have X = 0.
 void mxfp4_mark_zeros(const A16CpuBlock* blocks, int count, std::uint8_t* flags);
 
+// An encoded up input's quads of four elements in balanced digits, X = d0 + 256 d1 + 65536 d2 with
+// each a signed byte: first those without a top digit, then those of all three, then those without
+// a low one. Quads of zeros are left out.
+struct UpQuads {
+    static constexpr int kQuads = kMistral5Shape.hidden / 4;
+    int count, top, low;               // quads; [0, top) have no d2, [low, count) no d0
+    std::uint32_t at[kQuads + 8];      // 64 x the quad's place in the column
+    std::int32_t digit[3][kQuads + 8]; // the four elements' digits, a byte each
+    std::int64_t sum;                  // of the column's X
+};
+
+// The quads of a column of H / 16 encoded blocks.
+void mxfp4_up_quads(CpuIsa isa, const A16CpuBlock* x, UpQuads& out);
+
 // The routed experts' clamped ReLU² of every BF16 input (table[u] = mxfp4::expert_relu2_bf16(u, clamp); `clamp` the
 // checkpoint's activation_tanh_clamp_scale), built once by a bank's owner: 65,536 entries.
 void mxfp4_relu2_table(float clamp, std::uint16_t* table);
@@ -41,13 +55,16 @@ void mxfp4_relu2_table(float clamp, std::uint16_t* table);
 // with MoeGgmlBank::mxfp8_inputs; its tensor cores (WideA16::kA8) round their FP32 sums and agree to that rounding.
 void mxfp8_round(const std::uint16_t* v, int n, std::uint16_t* out);
 
-// Up rows [16 rg_begin, 16 rg_end) of a record (rg_end <= I / 16) through the clamped ReLU² (`relu2`, the bank's
-// mxfp4_relu2_table): h[col][row] in BF16. `x[col]`: H / 16 encoded blocks, flags x_flags[col], A16 exponent
-// x_emax[col].
-void mxfp4_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const A16CpuBlock* const* x,
-              const std::uint8_t* const* x_flags, const int* x_emax, int ncols, int rg_begin, int rg_end,
-              const std::uint16_t* relu2, std::uint16_t* const* h, int prefetch_bytes = kDefaultPrefetchBytes,
-              const CpuExpertTerms* terms = nullptr);
+// Up rows [16 rg_begin, 16 rg_end) of a record (rg_end <= I / 16) through the clamped ReLU²
+// (`relu2`, the bank's mxfp4_relu2_table): h[col][row] in BF16. `x[col]`: H / 16 encoded blocks,
+// flags x_flags[col], A16 exponent x_emax[col]. `x_quads[col]` (mxfp4_up_quads), or null for all:
+// with them several columns share one unpacking of the weights where the scales allow it (same
+// bits).
+void mxfp4_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record,
+              const A16CpuBlock* const* x, const std::uint8_t* const* x_flags,
+              const UpQuads* const* x_quads, const int* x_emax, int ncols, int rg_begin, int rg_end,
+              const std::uint16_t* relu2, std::uint16_t* const* h,
+              int prefetch_bytes = kDefaultPrefetchBytes, const CpuExpertTerms* terms = nullptr);
 
 // Down rows [16 rg_begin, 16 rg_end) of a record (rg_end <= H / 16): y[col][row] in BF16. `h[col]`: I / 16 encoded
 // blocks, flags h_flags[col] (either encoder's: without zero-quad bits every quad is summed), A16 exponent h_emax[col].
@@ -55,20 +72,22 @@ void mxfp4_down(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record
                 const std::uint8_t* const* h_flags, const int* h_emax, int ncols, int rg_begin, int rg_end,
                 std::uint16_t* const* y, int prefetch_bytes = kDefaultPrefetchBytes);
 
-// The down rows of a record in the tall form (mxfp4_tall.h), in three steps with mxfp4_down's bits: the job's live hidden
-// units packed once, each band's sums over any split of its blocks, and one rounding of their total.
+// The down rows of a record in the tall form (mxfp4_tall.h), in three steps with mxfp4_down's bits:
+// each column's live hidden units packed once, each band's sums over any split of its blocks, and
+// one rounding of their total.
 namespace tall {
 
-// A job's live hidden units: per 32-element block those whose X is not zero in one of the job's columns, in quads. The
-// spare places of a block's last quad repeat its last unit with X = 0.
+// One column's live hidden units, those whose X is not zero, in quads of one 32-element block each,
+// in balanced digits as UpQuads'. The spare places of a block's last quad repeat its last unit with
+// X = 0. Runs of 16 blocks are packed apart, so that several encoders can share a column.
 struct LiveUnits {
-    std::uint8_t quads[mxfp4_blocks(kMistral5Shape.intermediate)]; // 0..8 a block
-    alignas(32) std::uint8_t unit[mxfp4_blocks(kMistral5Shape.intermediate)][32];
-    struct alignas(32) Limbs { // of the units' X (A16CpuBlock's canonical limbs), a word a quad
-        std::uint32_t lo[8], mid[8], hi[8];
-        std::int32_t bias; // 12 x the high limbs' sum
-    };
-    Limbs limbs[kMaxColumns][mxfp4_blocks(kMistral5Shape.intermediate)];
+    static constexpr int kBlocks = mxfp4_blocks(kMistral5Shape.intermediate);
+    static constexpr int kRun = 16, kRunQuads = 8 * kRun;
+    std::uint16_t end[kBlocks / kRun]; // run r's quads are [kRunQuads r, end[r])
+    alignas(32) std::uint8_t block[8 * kBlocks];
+    alignas(32) std::uint8_t unit[8 * kBlocks][4]; // places in the block
+    alignas(32) std::int32_t digit[3][8 * kBlocks];
+    std::int32_t sum[kBlocks]; // of a block's X
 };
 
 // One column's exact sums of a band's rows, in the kernels' lane order.
@@ -76,13 +95,21 @@ struct alignas(32) BandSums {
     std::int64_t lane[kRows];
 };
 
-// Packs blocks [begin, end) of a job's `ncols` encoded columns h[c] (I / 16 blocks each).
-void pack_live(CpuIsa isa, const A16CpuBlock* const* h, int ncols, int begin, int end, LiveUnits& out);
+// One caller's room for the lines band_sums gathers.
+struct alignas(64) Codes {
+    std::uint8_t bytes[kMaxColumns]
+                      [kGroups * 8 * 32 * 32]; // a vector per row group and quad of 32 blocks
+};
 
-// sums[c]: the products of `band`'s rows with blocks [begin, end) of the packed columns, relative to refs[row] (a record's
-// refs, raise_down_matrix; a kWideRow row's sums have no meaning).
-void band_sums(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const std::uint8_t* refs,
-               const LiveUnits& live, int ncols, int band, int begin, int end, BandSums* sums);
+// Packs blocks [begin, end), whole runs, of an encoded column h (I / 16 blocks).
+void pack_live(CpuIsa isa, const A16CpuBlock* h, int begin, int end, LiveUnits& out);
+
+// sums[c]: the products of `band`'s rows with blocks [begin, end), whole runs, of the packed
+// columns live[0..ncols), relative to refs[row] (a record's refs, raise_down_matrix; a kWideRow
+// row's sums have no meaning).
+void band_sums(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record,
+               const std::uint8_t* refs, const LiveUnits* live, int ncols, int band, int begin,
+               int end, BandSums* sums, Codes& codes);
 
 // y[c][row] for the rows of `band` from the `parts` sums that cover its blocks: parts[p * kMaxColumns + c] is part p's
 // column c. A kWideRow row is summed here, in int128, from h.

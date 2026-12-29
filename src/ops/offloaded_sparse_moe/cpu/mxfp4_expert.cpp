@@ -38,6 +38,16 @@ inline bool unit_row_live(const std::uint8_t* unit, int r) {
     return (any & (r < 8 ? 0x07U : 0x70U)) != 0;
 }
 
+// The widest span of a row's scale words in a flat row group (below).
+constexpr int kFlatSpread = 3;
+
+#if defined(INFERNIX_CPU_X86)
+inline bool all_flat(__m128i spans) {
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_subs_epu8(spans, _mm_set1_epi8(kFlatSpread)),
+                                            _mm_setzero_si128())) == 0xFFFF;
+}
+#endif
+
 // A row group's 16 reference exponents and which rows sum in int128: a row whose scale words (live or dead) span at
 // most kInt64Spread takes its smallest word; another takes its smallest live word, in int128 when its live words span
 // more than kInt64Spread. (An all-dead row sums to zero whatever its reference.)
@@ -45,6 +55,8 @@ struct RowPlan {
     alignas(16) std::uint8_t e_ref[16];
     bool wide[16];
     bool any_wide;
+    bool flat; // every row's words, live or dead, span at most three binades (only the vector ISAs'
+               // plans say so)
 };
 
 RowPlan row_plan(const std::uint8_t* units, int blocks) {
@@ -58,7 +70,9 @@ RowPlan row_plan(const std::uint8_t* units, int blocks) {
         most            = _mm_max_epu8(most, s);
     }
     _mm_store_si128(reinterpret_cast<__m128i*>(plan.e_ref), least);
-    const __m128i beyond = _mm_subs_epu8(_mm_sub_epi8(most, least), _mm_set1_epi8(kInt64Spread));
+    const __m128i spans  = _mm_sub_epi8(most, least);
+    plan.flat            = all_flat(spans);
+    const __m128i beyond = _mm_subs_epu8(spans, _mm_set1_epi8(kInt64Spread));
     if (_mm_movemask_epi8(_mm_cmpeq_epi8(beyond, _mm_setzero_si128())) == 0xFFFF) { return plan; }
     _mm_store_si128(reinterpret_cast<__m128i*>(hi), most);
 #else
@@ -317,6 +331,183 @@ void rg_sums_vector(CpuIsa isa, int n, bool zeros, const std::uint8_t* units, in
 #undef INFERNIX_MXFP4_CALL
 }
 
+// ---------------------------------------------------------------- flat row groups on balanced
+// digits
+//
+// The scale words of almost every row span at most three binades (99.7 % of Nano's rows span at
+// most two). A row group of such rows alone is flat: each weight, times its block's 2^(e_b -
+// e_ref), is a small integer c2 2^s with |c2 2^s| <= 96, and one row's whole sum is a sum of such
+// products, with no scaling a block. The weights are kept as unsigned bytes c2 2^s + 96, so that X
+// can take balanced digits, X = d0 + 256 d1 + 65536 d2 with each a signed byte: a quad of X rarely
+// needs all three, and a digit that is zero in a whole quad is left out. The offset adds 96 X an
+// element, the same for every row: one subtraction a column. |a digit's sum| <= 4,096 * 192 * 128 <
+// 2^27, exact in int32.
+constexpr int kCodeBias = 12; // kBiasedCodes' offset
+constexpr int kFlatBias = 96;
+static_assert(kCodeBias << kFlatSpread == kFlatBias && 2 * kFlatBias <= 255);
+
+// One block's scales for a flat row group: per half (rows 0-7, 8-15; a lane a row) the shift s and
+// the bytes 96 - 12 2^s.
+struct FlatScales {
+    __m256i shift[2], offset[2];
+};
+
+INFERNIX_TARGET("avx2")
+
+inline void flat_scales(__m128i s, FlatScales& out) {
+    const __m128i offsets =
+        _mm_setr_epi8(kFlatBias - kCodeBias, kFlatBias - 2 * kCodeBias, kFlatBias - 4 * kCodeBias,
+                      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    const __m256i spread = _mm256_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12, 0,
+                                            0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12);
+    const __m128i o      = _mm_shuffle_epi8(offsets, s);
+    out.shift[0]         = _mm256_cvtepu8_epi32(s);
+    out.shift[1]         = _mm256_cvtepu8_epi32(_mm_srli_si128(s, 8));
+    out.offset[0]        = _mm256_shuffle_epi8(_mm256_cvtepu8_epi32(o), spread);
+    out.offset[1]        = _mm256_shuffle_epi8(_mm256_cvtepu8_epi32(_mm_srli_si128(o, 8)), spread);
+}
+
+// Eight rows' int64 sums l + 256 m + 65536 h - bias, those of the even and of the odd lanes.
+INFERNIX_TARGET("avx2")
+
+inline __m256i even_digit_rows(__m256i l, __m256i m, __m256i h, __m256i bias) {
+    const __m256i low = _mm256_mul_epi32(l, _mm256_set1_epi64x(1)),
+                  mid = _mm256_mul_epi32(m, _mm256_set1_epi64x(256));
+    return _mm256_sub_epi64(_mm256_add_epi64(_mm256_add_epi64(low, mid),
+                                             _mm256_mul_epi32(h, _mm256_set1_epi64x(65536))),
+                            bias);
+}
+INFERNIX_TARGET("avx2")
+
+inline void digit_rows(__m256i l, __m256i m, __m256i h, __m256i bias, __m256i& even, __m256i& odd) {
+    even = even_digit_rows(l, m, h, bias);
+    odd  = even_digit_rows(_mm256_srli_epi64(l, 32), _mm256_srli_epi64(m, 32),
+                           _mm256_srli_epi64(h, 32), bias);
+}
+
+// A flat row group's weights, per quad the 32 bytes of rows 0-7 and of rows 8-15 (lane i row i, or
+// 8 + i).
+INFERNIX_TARGET("avx2")
+
+void flat_weights(const std::uint8_t* units, int blocks, const std::uint8_t* e_ref,
+                  std::uint8_t* out, int prefetch_bytes) {
+    const __m256i lut = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(kBiasedCodes.data())));
+    const __m256i low4 = _mm256_set1_epi8(0x0F);
+    const __m128i eref = _mm_load_si128(reinterpret_cast<const __m128i*>(e_ref));
+    for (int b = 0; b < blocks; ++b) {
+        const std::uint8_t* unit = units + static_cast<std::size_t>(b) * kMxfp4UnitBytes;
+        prefetch_unit(unit, prefetch_bytes);
+        FlatScales s;
+        flat_scales(
+            _mm_sub_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(unit + 256)), eref), s);
+        for (int q = 0; q < 8; ++q, out += 64) {
+            const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(unit + 32 * q));
+            const __m256i w0  = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw, low4));
+            const __m256i w1 =
+                _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), low4));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(out),
+                               _mm256_add_epi8(_mm256_sllv_epi32(w0, s.shift[0]), s.offset[0]));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(out + 32),
+                               _mm256_add_epi8(_mm256_sllv_epi32(w1, s.shift[1]), s.offset[1]));
+        }
+    }
+}
+
+// One column's 16 int64 row sums over a flat row group's weights. The quads of two digits run three
+// at a time and those of three two at a time: a dot product's result is ready five cycles later,
+// and two start each cycle.
+#    define INFERNIX_MXFP4_QUAD_DOTS(DOT, l0, l1, h0, h1, i, first, second)                        \
+        {                                                                                          \
+            const __m256i w0 =                                                                     \
+                _mm256_load_si256(reinterpret_cast<const __m256i*>(weights + x.at[i]));            \
+            const __m256i w1 =                                                                     \
+                _mm256_load_si256(reinterpret_cast<const __m256i*>(weights + x.at[i] + 32));       \
+            __m256i d = _mm256_set1_epi32(x.digit[first][i]);                                      \
+            l0        = DOT(l0, w0, d);                                                            \
+            l1        = DOT(l1, w1, d);                                                            \
+            d         = _mm256_set1_epi32(x.digit[second][i]);                                     \
+            h0        = DOT(h0, w0, d);                                                            \
+            h1        = DOT(h1, w1, d);                                                            \
+        }
+#    define INFERNIX_MXFP4_QUAD_SUMS(NAME, TARGET, DOT)                                            \
+        template <int kLow>                                                                        \
+        INFERNIX_TARGET(TARGET)                                                                    \
+        void NAME##_two(const std::uint8_t* weights, const UpQuads& x, int i, int end,             \
+                        __m256i* acc) {                                                            \
+            const __m256i zero = _mm256_setzero_si256();                                           \
+            __m256i a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];                            \
+            __m256i b0 = zero, b1 = zero, b2 = zero, b3 = zero, c0 = zero, c1 = zero, c2 = zero,   \
+                    c3 = zero;                                                                     \
+            for (; i + 3 <= end; i += 3) {                                                         \
+                INFERNIX_MXFP4_QUAD_DOTS(DOT, a0, a1, a2, a3, i, kLow, kLow + 1)                   \
+                INFERNIX_MXFP4_QUAD_DOTS(DOT, b0, b1, b2, b3, i + 1, kLow, kLow + 1)               \
+                INFERNIX_MXFP4_QUAD_DOTS(DOT, c0, c1, c2, c3, i + 2, kLow, kLow + 1)               \
+            }                                                                                      \
+            for (; i < end; ++i) {                                                                 \
+                INFERNIX_MXFP4_QUAD_DOTS(DOT, a0, a1, a2, a3, i, kLow, kLow + 1)                   \
+            }                                                                                      \
+            acc[0] = _mm256_add_epi32(a0, _mm256_add_epi32(b0, c0));                               \
+            acc[1] = _mm256_add_epi32(a1, _mm256_add_epi32(b1, c1));                               \
+            acc[2] = _mm256_add_epi32(a2, _mm256_add_epi32(b2, c2));                               \
+            acc[3] = _mm256_add_epi32(a3, _mm256_add_epi32(b3, c3));                               \
+        }                                                                                          \
+        INFERNIX_TARGET(TARGET)                                                                    \
+        void NAME(const std::uint8_t* weights, const UpQuads& x, std::int64_t* out) {              \
+            const __m256i zero = _mm256_setzero_si256();                                           \
+            __m256i acc[6]     = {zero, zero, zero,                                                \
+                                  zero, zero, zero}; /* d0, d1, d2: rows 0-7, 8-15 each */         \
+            NAME##_two<0>(weights, x, 0, x.top, acc);                                              \
+            NAME##_two<1>(weights, x, x.low, x.count, acc + 2);                                    \
+            __m256i a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3], a4 = acc[4], a5 = acc[5];  \
+            __m256i b0 = zero, b1 = zero, b2 = zero, b3 = zero, b4 = zero, b5 = zero;              \
+            int i = x.top;                                                                         \
+            for (; i < x.low; ++i) {                                                               \
+                {                                                                                  \
+                    const __m256i w0 =                                                             \
+                        _mm256_load_si256(reinterpret_cast<const __m256i*>(weights + x.at[i]));    \
+                    const __m256i w1 = _mm256_load_si256(                                          \
+                        reinterpret_cast<const __m256i*>(weights + x.at[i] + 32));                 \
+                    __m256i d = _mm256_set1_epi32(x.digit[0][i]);                                  \
+                    a0        = DOT(a0, w0, d);                                                    \
+                    a1        = DOT(a1, w1, d);                                                    \
+                    d         = _mm256_set1_epi32(x.digit[1][i]);                                  \
+                    a2        = DOT(a2, w0, d);                                                    \
+                    a3        = DOT(a3, w1, d);                                                    \
+                    d         = _mm256_set1_epi32(x.digit[2][i]);                                  \
+                    a4        = DOT(a4, w0, d);                                                    \
+                    a5        = DOT(a5, w1, d);                                                    \
+                }                                                                                  \
+                if (++i == x.low) { break; }                                                       \
+                const __m256i w0 =                                                                 \
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(weights + x.at[i]));        \
+                const __m256i w1 =                                                                 \
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(weights + x.at[i] + 32));   \
+                __m256i d = _mm256_set1_epi32(x.digit[0][i]);                                      \
+                b0        = DOT(b0, w0, d);                                                        \
+                b1        = DOT(b1, w1, d);                                                        \
+                d         = _mm256_set1_epi32(x.digit[1][i]);                                      \
+                b2        = DOT(b2, w0, d);                                                        \
+                b3        = DOT(b3, w1, d);                                                        \
+                d         = _mm256_set1_epi32(x.digit[2][i]);                                      \
+                b4        = DOT(b4, w0, d);                                                        \
+                b5        = DOT(b5, w1, d);                                                        \
+            }                                                                                      \
+            const __m256i bias = _mm256_set1_epi64x(kFlatBias * x.sum);                            \
+            __m256i even, odd;                                                                     \
+            digit_rows(_mm256_add_epi32(a0, b0), _mm256_add_epi32(a2, b2),                         \
+                       _mm256_add_epi32(a4, b4), bias, even, odd);                                 \
+            store_rows(even, odd, out);                                                            \
+            digit_rows(_mm256_add_epi32(a1, b1), _mm256_add_epi32(a3, b3),                         \
+                       _mm256_add_epi32(a5, b5), bias, even, odd);                                 \
+            store_rows(even, odd, out + 8);                                                        \
+        }
+
+INFERNIX_MXFP4_QUAD_SUMS(quad_sums_avxvnni, "avx2,avxvnni", dot4_avxvnni)
+INFERNIX_MXFP4_QUAD_SUMS(quad_sums_avx512, "avx2,avx512f,avx512vl,avx512vnni", dot4_avx512vl)
+#    undef INFERNIX_MXFP4_QUAD_SUMS
+#    undef INFERNIX_MXFP4_QUAD_DOTS
+
 #endif // INFERNIX_CPU_X86
 
 // ---------------------------------------------------------------- the tall form (mxfp4_tall.h)
@@ -350,23 +541,29 @@ const std::uint8_t* tall_band(const ExpertShape& shape, const std::uint8_t* reco
            static_cast<std::size_t>(band) * mxfp4_blocks(shape.intermediate) * tall::kUnitBytes;
 }
 
-void tall_sums_scalar(const std::uint8_t* units, const std::uint8_t* refs, const tall::LiveUnits& live, int ncols,
-                      int begin, int end, tall::BandSums* sums) {
-    for (int c = 0; c < ncols; ++c) { std::fill_n(sums[c].lane, tall::kRows, std::int64_t{0}); }
-    for (int b = begin; b < end; ++b) {
-        const std::uint8_t* unit = units + static_cast<std::size_t>(b) * tall::kUnitBytes;
-        for (int c = 0; c < ncols && live.quads[b] != 0; ++c) {
-            const auto& limbs = live.limbs[c][b];
-            std::int32_t x[32];
-            for (int j = 0; j < 4 * live.quads[b]; ++j) {
-                const auto limb = [&](const std::uint32_t* words) { return words[j / 4] >> (8 * (j % 4)) & 0xFFU; };
-                x[j] = static_cast<std::int32_t>(limb(limbs.lo) + (limb(limbs.mid) << 8)) + 65536 * static_cast<std::int8_t>(limb(limbs.hi));
-            }
-            for (int r = 0; r < tall::kRows; ++r) {
-                if (refs[r] == tall::kWideRow) { continue; }
-                std::int32_t p = 0;
-                for (int j = 0; j < 4 * live.quads[b]; ++j) { p += canon::e2m1_x2(tall_code(unit, r, live.unit[b][j])) * x[j]; }
-                sums[c].lane[tall_lane(r)] += static_cast<std::int64_t>(p) * (std::int64_t{1} << (unit[tall::kScales + r] - refs[r]));
+using tall::LiveUnits;
+
+void tall_sums_scalar(const std::uint8_t* units, const std::uint8_t* refs, const LiveUnits* live,
+                      int ncols, int begin, int end, tall::BandSums* sums) {
+    for (int c = 0; c < ncols; ++c) {
+        const LiveUnits& x = live[c];
+        std::fill_n(sums[c].lane, tall::kRows, std::int64_t{0});
+        for (int run = begin / LiveUnits::kRun; run < end / LiveUnits::kRun; ++run) {
+            for (int q = run * LiveUnits::kRunQuads; q < x.end[run]; ++q) {
+                const std::uint8_t* unit =
+                    units + static_cast<std::size_t>(x.block[q]) * tall::kUnitBytes;
+                for (int k = 0; k < 4; ++k) {
+                    std::int64_t v = 0;
+                    for (int d = 2; d >= 0; --d) {
+                        v = 256 * v + static_cast<std::int8_t>(x.digit[d][q] >> (8 * k) & 0xFF);
+                    }
+                    for (int r = 0; r < tall::kRows; ++r) {
+                        if (refs[r] == tall::kWideRow) { continue; }
+                        sums[c].lane[tall_lane(r)] +=
+                            canon::e2m1_x2(tall_code(unit, r, x.unit[q][k])) * v *
+                            (std::int64_t{1} << (unit[tall::kScales + r] - refs[r]));
+                    }
+                }
             }
         }
     }
@@ -387,152 +584,451 @@ constexpr auto kPlaces = [] {
     return table;
 }();
 
-// tall::pack_live: a block's live units eight at a time, their places in a byte of the live mask by table.
 INFERNIX_TARGET("avx2")
-void pack_live_avx2(const A16CpuBlock* const* h, int ncols, int begin, int end, tall::LiveUnits& out) {
-    const __m256i zero = _mm256_setzero_si256();
-    for (int b = begin; b < end; ++b) {
-        std::uint32_t live = 0;
-        for (int c = 0; c < ncols; ++c) {
-            const A16CpuBlock* two = h[c] + 2 * b;
-            const __m256i lo  = _mm256_set_m128i(_mm_load_si128(reinterpret_cast<const __m128i*>(two[1].lo)), _mm_load_si128(reinterpret_cast<const __m128i*>(two[0].lo)));
-            const __m256i mid = _mm256_set_m128i(_mm_load_si128(reinterpret_cast<const __m128i*>(two[1].mid)), _mm_load_si128(reinterpret_cast<const __m128i*>(two[0].mid)));
-            const __m256i hi  = _mm256_set_m128i(_mm_load_si128(reinterpret_cast<const __m128i*>(two[1].hi)), _mm_load_si128(reinterpret_cast<const __m128i*>(two[0].hi)));
-            const __m256i any = _mm256_or_si256(_mm256_or_si256(lo, mid), hi);
-            live |= ~static_cast<std::uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(any, zero)));
+
+inline __m256i two_blocks(const void* low, const void* high) {
+    return _mm256_set_m128i(_mm_load_si128(static_cast<const __m128i*>(high)),
+                            _mm_load_si128(static_cast<const __m128i*>(low)));
+}
+
+// The sum of 32 bytes' products u[i] s[i], u unsigned and s signed, |u s| < 2^14.
+INFERNIX_TARGET("avx2")
+
+inline std::int32_t byte_products(__m256i u, __m256i s) {
+    const __m256i words = _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1));
+    const __m128i four =
+        _mm_add_epi32(_mm256_castsi256_si128(words), _mm256_extracti128_si256(words, 1));
+    const __m128i two = _mm_add_epi32(four, _mm_unpackhi_epi64(four, four));
+    return _mm_cvtsi128_si32(two) + _mm_extract_epi32(two, 1);
+}
+
+// 32 elements' balanced digits from their limbs: a byte of 128 or more is, as a signed byte, itself
+// less 256, and carries one into the next limb. (The low digit is the low limb itself.)
+INFERNIX_TARGET("avx2")
+
+inline void upper_digits(__m256i lo, __m256i mid, __m256i hi, __m256i& second, __m256i& third) {
+    const __m256i zero = _mm256_setzero_si256(), carry = _mm256_cmpgt_epi8(zero, lo);
+    second = _mm256_sub_epi8(mid, carry);
+    third  = _mm256_sub_epi8(
+        hi, _mm256_or_si256(_mm256_cmpgt_epi8(zero, second),
+                            _mm256_and_si256(carry, _mm256_cmpeq_epi8(second, zero))));
+}
+
+// The 32-bit lanes of a byte's set bits, first ones first (the rest repeat lane 0).
+constexpr auto kLanes = [] {
+    std::array<std::array<std::int32_t, 8>, 256> table{};
+    for (unsigned mask = 0; mask < 256; ++mask) {
+        int n = 0;
+        for (int bit = 0; bit < 8; ++bit) {
+            if ((mask >> bit & 1U) != 0) { table[mask][static_cast<std::size_t>(n++)] = bit; }
         }
-        const int n     = std::popcount(live);
-        const int quads = (n + 3) / 4;
-        out.quads[b]    = static_cast<std::uint8_t>(quads);
-        if (n == 0) { continue; }
-        for (int c = 0; c < ncols; ++c) {
-            auto& limbs = out.limbs[c][b];
-            _mm256_store_si256(reinterpret_cast<__m256i*>(limbs.lo), zero);
-            _mm256_store_si256(reinterpret_cast<__m256i*>(limbs.mid), zero);
-            _mm256_store_si256(reinterpret_cast<__m256i*>(limbs.hi), zero);
-            limbs.bias = h[c][2 * b].wide_bias + h[c][2 * b + 1].wide_bias;
+    }
+    return table;
+}();
+
+INFERNIX_TARGET("avx2")
+
+inline unsigned zero_lanes(__m256i v) {
+    return static_cast<unsigned>(
+        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, _mm256_setzero_si256()))));
+}
+
+INFERNIX_TARGET("avx2")
+
+inline void store_lanes(void* to, __m256i v, __m256i lanes) {
+    _mm256_storeu_si256(static_cast<__m256i*>(to), _mm256_permutevar8x32_epi32(v, lanes));
+}
+
+// mxfp4_up_quads: the digits of eight quads at a time, then each class's quads moved together. A
+// move writes eight places, those past its own overwritten by the next one's; the classes follow
+// each other in the arrays, which hold eight places more.
+INFERNIX_TARGET("avx2")
+
+void up_quads_avx2(const A16CpuBlock* x, UpQuads& out) {
+    constexpr int kEights = UpQuads::kQuads / 8;
+    const __m256i one     = _mm256_set1_epi8(1);
+    __m256i digit[kEights][3];
+    unsigned classes[3][kEights];
+    int counts[3]    = {};
+    std::int64_t sum = 0;
+    for (int e = 0; e < kEights; ++e) {
+        const A16CpuBlock* two = x + 2 * e;
+        const __m256i lo       = two_blocks(two[0].lo, two[1].lo),
+                      mid      = two_blocks(two[0].mid, two[1].mid),
+                      hi       = two_blocks(two[0].hi, two[1].hi);
+        digit[e][0]            = lo;
+        upper_digits(lo, mid, hi, digit[e][1], digit[e][2]);
+        sum +=
+            byte_products(lo, one) + 256 * byte_products(mid, one) + 65536 * byte_products(one, hi);
+        const unsigned no_top = zero_lanes(digit[e][2]), no_low = zero_lanes(lo);
+        const unsigned none = no_top & no_low & zero_lanes(digit[e][1]);
+        classes[0][e]       = no_top & ~none;
+        classes[1][e]       = ~no_top & ~no_low & 0xFFU;
+        classes[2][e]       = no_low & ~no_top;
+        for (int k = 0; k < 3; ++k) { counts[k] += std::popcount(classes[k][e]); }
+    }
+    out.top             = counts[0];
+    out.low             = out.top + counts[1];
+    out.count           = out.low + counts[2];
+    out.sum             = sum;
+    const __m256i eight = _mm256_setr_epi32(0, 64, 128, 192, 256, 320, 384, 448);
+    int n               = 0;
+    for (const auto& masks : classes) {
+        for (int e = 0; e < kEights; ++e) {
+            if (masks[e] == 0) { continue; }
+            const __m256i lanes =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kLanes[masks[e]].data()));
+            store_lanes(out.at + n, _mm256_add_epi32(eight, _mm256_set1_epi32(512 * e)), lanes);
+            for (int d = 0; d < 3; ++d) { store_lanes(out.digit[d] + n, digit[e][d], lanes); }
+            n += std::popcount(masks[e]);
         }
-        int at = 0; // units packed so far: at most eight a part, so eight bytes from here stay inside the block's 32
-        for (int part = 0; part < 4; ++part) {
-            const unsigned mask = live >> (8 * part) & 0xFFU;
-            if (mask == 0) { continue; }
-            const __m128i places = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kPlaces[mask].data()));
-            _mm_storel_epi64(reinterpret_cast<__m128i*>(out.unit[b] + at), _mm_add_epi8(places, _mm_set1_epi8(static_cast<char>(8 * part))));
-            for (int c = 0; c < ncols; ++c) {
-                const A16CpuBlock& block = h[c][2 * b + part / 2];
-                auto& limbs              = out.limbs[c][b];
-                const int from           = 8 * (part % 2);
-                const __m128i lo  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(block.lo + from));
-                const __m128i mid = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(block.mid + from));
-                const __m128i hi  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(block.hi + from));
-                _mm_storel_epi64(reinterpret_cast<__m128i*>(reinterpret_cast<std::uint8_t*>(limbs.lo) + at), _mm_shuffle_epi8(lo, places));
-                _mm_storel_epi64(reinterpret_cast<__m128i*>(reinterpret_cast<std::uint8_t*>(limbs.mid) + at), _mm_shuffle_epi8(mid, places));
-                _mm_storel_epi64(reinterpret_cast<__m128i*>(reinterpret_cast<std::uint8_t*>(limbs.hi) + at), _mm_shuffle_epi8(hi, places));
+    }
+}
+
+// tall::pack_live: a block's live units eight at a time, their places in a byte of the live mask by
+// table.
+INFERNIX_TARGET("avx2")
+
+void pack_live_avx2(const A16CpuBlock* h, int begin, int end, LiveUnits& out) {
+    const __m256i zero = _mm256_setzero_si256(), one = _mm256_set1_epi8(1);
+    for (int run = begin / LiveUnits::kRun; run < end / LiveUnits::kRun; ++run) {
+        int n = run * LiveUnits::kRunQuads;
+        for (int b = run * LiveUnits::kRun; b < (run + 1) * LiveUnits::kRun; ++b) {
+            const A16CpuBlock* two = h + 2 * b;
+            const __m256i lo       = two_blocks(two[0].lo, two[1].lo),
+                          mid      = two_blocks(two[0].mid, two[1].mid),
+                          hi       = two_blocks(two[0].hi, two[1].hi);
+            const __m256i any      = _mm256_or_si256(_mm256_or_si256(lo, mid), hi);
+            const auto live =
+                ~static_cast<std::uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(any, zero)));
+            if (live == 0) {
+                out.sum[b] = 0;
+                continue;
             }
-            at += std::popcount(mask);
+            __m256i second, third;
+            upper_digits(lo, mid, hi, second, third);
+            alignas(32) std::uint8_t digit[3][32];
+            _mm256_store_si256(reinterpret_cast<__m256i*>(digit[0]), lo);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(digit[1]), second);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(digit[2]), third);
+            out.sum[b] = byte_products(lo, one) + 256 * byte_products(mid, one) +
+                         65536 * byte_products(one, hi);
+            alignas(32) std::uint8_t unit[40], packed[3][64];
+            for (auto& p : packed) { _mm256_store_si256(reinterpret_cast<__m256i*>(p), zero); }
+            int at = 0; // units packed so far: at most eight a part, so eight bytes from here stay
+                        // inside the block's 32
+            for (int part = 0; part < 4; ++part) {
+                const unsigned mask = live >> (8 * part) & 0xFFU;
+                if (mask == 0) { continue; }
+                const __m128i places =
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kPlaces[mask].data()));
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(unit + at),
+                                 _mm_add_epi8(places, _mm_set1_epi8(static_cast<char>(8 * part))));
+                for (int d = 0; d < 3; ++d) {
+                    const __m128i eight =
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(digit[d] + 8 * part));
+                    _mm_storel_epi64(reinterpret_cast<__m128i*>(packed[d] + at),
+                                     _mm_shuffle_epi8(eight, places));
+                }
+                at += std::popcount(mask);
+            }
+            const int quads = (at + 3) / 4;
+            for (int j = at; j < 4 * quads; ++j) { unit[j] = unit[at - 1]; }
+            // Eight quads' places each, those past the block's own overwritten by the next block's.
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.unit[n]),
+                                _mm256_load_si256(reinterpret_cast<const __m256i*>(unit)));
+            for (int d = 0; d < 3; ++d) {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(&out.digit[d][n]),
+                                    _mm256_load_si256(reinterpret_cast<const __m256i*>(packed[d])));
+            }
+            std::memset(out.block + n, b, 8);
+            n += quads;
         }
-        for (int j = n; j < 4 * quads; ++j) { out.unit[b][j] = out.unit[b][n - 1]; }
+        out.end[run] = static_cast<std::uint16_t>(n);
     }
 }
 
-// How many blocks ahead of its sums a band's live lines are asked for.
-constexpr int kTallAhead = 4;
+constexpr int kPiece     = 32; // the blocks whose codes band_sums gathers at a time
+constexpr int kTallAhead = 12; // the quads whose lines are fetched ahead
+static_assert(sizeof(tall::Codes) ==
+              static_cast<std::size_t>(kMaxColumns) * tall::kGroups * 8 * kPiece * 32);
 
-inline void prefetch_tall(const std::uint8_t* units, const tall::LiveUnits& live, int b) {
-    const int places = 4 * live.quads[b];
-    if (places == 0) { return; }
-    const char* unit = reinterpret_cast<const char*>(units) + static_cast<std::size_t>(b) * tall::kUnitBytes;
-    _mm_prefetch(unit + tall::kScales, _MM_HINT_T0);
-    _mm_prefetch(unit + tall::kScales + 64, _MM_HINT_T0);
-    for (int j = 0; j < places; ++j) { _mm_prefetch(unit + tall::kLineBytes * live.unit[b][j], _MM_HINT_T0); }
-}
+// Brings in a column's lines kTallAhead quads before they are read, across runs, a block's scale
+// lines with its first quad.
+struct Fetch {
+    const std::uint8_t* units;
+    const LiveUnits& x;
+    int run, stop, q;
+    int block = -1;
 
-// Sums of a band's rows over blocks [begin, end) against N columns, live.limbs[c0 + n]. Per block the live quads' lines are
-// interleaved into each row group's vectors (raw[a][q]: lane i the quad's codes of row 16 a + i in the low nibbles, 16 a + i + 8
-// in the high ones), then every row group takes three dot products a quad and scales P_b into its rows' int64 sums as
-// the stored form's kernels do.
-#define INFERNIX_MXFP4_TALL_SUMS(NAME, TARGET, DOT)                                                                   \
-    template <int N>                                                                                                  \
-    INFERNIX_TARGET(TARGET)                                                                                           \
-    void NAME(const std::uint8_t* units, const std::uint8_t* refs, const tall::LiveUnits& live, int c0, int begin,    \
-              int end, tall::BandSums* sums) {                                                                        \
-        const __m256i lut_s = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kSignedCodes.data()))); \
-        const __m256i lut_b = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kBiasedCodes.data()))); \
-        const __m256i low4  = _mm256_set1_epi8(0x0F);                                                                 \
-        const __m256i one   = _mm256_set1_epi32(1);                                                                   \
-        const __m128i cap   = _mm_set1_epi8(kInt64Spread);                                                            \
-        for (int c = 0; c < N; ++c) { std::memset(sums[c0 + c].lane, 0, sizeof(sums[c0 + c].lane)); }                 \
-        for (int b = begin; c0 == 0 && b < std::min(begin + kTallAhead, end); ++b) { prefetch_tall(units, live, b); } \
-        for (int b = begin; b < end; ++b) {                                                                           \
-            if (c0 == 0 && b + kTallAhead < end) { prefetch_tall(units, live, b + kTallAhead); }                      \
-            const int quads = live.quads[b];                                                                          \
-            if (quads == 0) { continue; }                                                                             \
-            const std::uint8_t* unit = units + static_cast<std::size_t>(b) * tall::kUnitBytes;                        \
-            __m256i raw[tall::kGroups][8];                                                                            \
-            for (int q = 0; q < quads; ++q) {                                                                         \
-                const std::uint8_t* at = live.unit[b] + 4 * q;                                                        \
-                for (int half = 0; half < 2; ++half) {                                                                \
-                    const std::uint8_t* lines = unit + 32 * half;                                                     \
-                    const __m256i e0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lines + tall::kLineBytes * at[0])); \
-                    const __m256i e1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lines + tall::kLineBytes * at[1])); \
-                    const __m256i e2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lines + tall::kLineBytes * at[2])); \
-                    const __m256i e3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lines + tall::kLineBytes * at[3])); \
-                    const __m256i a = _mm256_unpacklo_epi8(e0, e1), b2 = _mm256_unpackhi_epi8(e0, e1);                \
-                    const __m256i d = _mm256_unpacklo_epi8(e2, e3), f = _mm256_unpackhi_epi8(e2, e3);                 \
-                    raw[4 * half][q]     = _mm256_unpacklo_epi16(a, d);                                               \
-                    raw[4 * half + 1][q] = _mm256_unpackhi_epi16(a, d);                                               \
-                    raw[4 * half + 2][q] = _mm256_unpacklo_epi16(b2, f);                                              \
-                    raw[4 * half + 3][q] = _mm256_unpackhi_epi16(b2, f);                                              \
-                }                                                                                                     \
-            }                                                                                                         \
-            for (int g = 0; g < tall::kGroups; ++g) {                                                                 \
-                __m256i l0[N], m0[N], h0[N], l1[N], m1[N], h1[N];                                                     \
-                for (int c = 0; c < N; ++c) { l0[c] = m0[c] = h0[c] = l1[c] = m1[c] = h1[c] = _mm256_setzero_si256(); } \
-                for (int q = 0; q < quads; ++q) {                                                                     \
-                    const __m256i i0 = _mm256_and_si256(raw[g][q], low4);                                             \
-                    const __m256i i1 = _mm256_and_si256(_mm256_srli_epi16(raw[g][q], 4), low4);                       \
-                    const __m256i s0 = _mm256_shuffle_epi8(lut_s, i0), b0 = _mm256_shuffle_epi8(lut_b, i0);           \
-                    const __m256i s1 = _mm256_shuffle_epi8(lut_s, i1), b1 = _mm256_shuffle_epi8(lut_b, i1);           \
-                    for (int c = 0; c < N; ++c) {                                                                     \
-                        const auto& x      = live.limbs[c0 + c][b];                                                   \
-                        const __m256i lo   = _mm256_set1_epi32(static_cast<std::int32_t>(x.lo[q]));                   \
-                        const __m256i mid  = _mm256_set1_epi32(static_cast<std::int32_t>(x.mid[q]));                  \
-                        const __m256i high = _mm256_set1_epi32(static_cast<std::int32_t>(x.hi[q]));                   \
-                        l0[c] = DOT(l0[c], lo, s0);                                                                   \
-                        m0[c] = DOT(m0[c], mid, s0);                                                                  \
-                        h0[c] = DOT(h0[c], b0, high);                                                                 \
-                        l1[c] = DOT(l1[c], lo, s1);                                                                   \
-                        m1[c] = DOT(m1[c], mid, s1);                                                                  \
-                        h1[c] = DOT(h1[c], b1, high);                                                                 \
-                    }                                                                                                 \
-                }                                                                                                     \
-                const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(unit + tall::kScales + 16 * g)); \
-                const __m128i d     = _mm_min_epu8(_mm_subs_epu8(words, _mm_loadu_si128(reinterpret_cast<const __m128i*>(refs + 16 * g))), cap); \
-                const __m256i sw0   = _mm256_sllv_epi32(one, _mm256_cvtepu8_epi32(d));                                \
-                const __m256i sw1   = _mm256_sllv_epi32(one, _mm256_cvtepu8_epi32(_mm_srli_si128(d, 8)));             \
-                const __m256i sw0o = _mm256_srli_epi64(sw0, 32), sw1o = _mm256_srli_epi64(sw1, 32);                   \
-                for (int c = 0; c < N; ++c) {                                                                         \
-                    const __m256i bias = _mm256_set1_epi32(live.limbs[c0 + c][b].bias);                               \
-                    const __m256i p0 = _mm256_add_epi32(_mm256_add_epi32(l0[c], _mm256_slli_epi32(m0[c], 8)),         \
-                                                        _mm256_slli_epi32(_mm256_sub_epi32(h0[c], bias), 16));        \
-                    const __m256i p1 = _mm256_add_epi32(_mm256_add_epi32(l1[c], _mm256_slli_epi32(m1[c], 8)),         \
-                                                        _mm256_slli_epi32(_mm256_sub_epi32(h1[c], bias), 16));        \
-                    __m256i* out = reinterpret_cast<__m256i*>(sums[c0 + c].lane) + 4 * g;                             \
-                    _mm256_store_si256(out, _mm256_add_epi64(_mm256_load_si256(out), _mm256_mul_epi32(p0, sw0)));     \
-                    _mm256_store_si256(out + 1, _mm256_add_epi64(_mm256_load_si256(out + 1),                          \
-                                                                 _mm256_mul_epi32(_mm256_srli_epi64(p0, 32), sw0o))); \
-                    _mm256_store_si256(out + 2, _mm256_add_epi64(_mm256_load_si256(out + 2), _mm256_mul_epi32(p1, sw1))); \
-                    _mm256_store_si256(out + 3, _mm256_add_epi64(_mm256_load_si256(out + 3),                          \
-                                                                 _mm256_mul_epi32(_mm256_srli_epi64(p1, 32), sw1o))); \
-                }                                                                                                     \
-            }                                                                                                         \
-        }                                                                                                             \
+    Fetch(const std::uint8_t* record, const LiveUnits& column, int first_run, int last_run)
+        : units(record), x(column), run(first_run), stop(last_run),
+          q(first_run * LiveUnits::kRunQuads) {
+        for (int i = 0; i < kTallAhead; ++i) { next(); }
     }
 
-INFERNIX_MXFP4_TALL_SUMS(tall_sums_avx2, "avx2", dot4_avx2)
-INFERNIX_MXFP4_TALL_SUMS(tall_sums_avxvnni, "avx2,avxvnni", dot4_avxvnni)
-INFERNIX_MXFP4_TALL_SUMS(tall_sums_avx512, "avx2,avx512f,avx512vl,avx512vnni", dot4_avx512vl)
-#undef INFERNIX_MXFP4_TALL_SUMS
+    void next() {
+        for (; run < stop && q == x.end[run]; q = run * LiveUnits::kRunQuads) { ++run; }
+        if (run >= stop) { return; }
+        const char* unit = reinterpret_cast<const char*>(units) +
+                           static_cast<std::size_t>(x.block[q]) * tall::kUnitBytes;
+        if (x.block[q] != block) {
+            block = x.block[q];
+            _mm_prefetch(unit + tall::kScales, _MM_HINT_T0);
+            _mm_prefetch(unit + tall::kScales + 64, _MM_HINT_T0);
+        }
+        // Written out: of a loop over the four, MSVC keeps the first alone.
+        _mm_prefetch(unit + tall::kLineBytes * x.unit[q][0], _MM_HINT_T0);
+        _mm_prefetch(unit + tall::kLineBytes * x.unit[q][1], _MM_HINT_T0);
+        _mm_prefetch(unit + tall::kLineBytes * x.unit[q][2], _MM_HINT_T0);
+        _mm_prefetch(unit + tall::kLineBytes * x.unit[q][3], _MM_HINT_T0);
+        ++q;
+    }
+};
+
+// Quad q's four lines interleaved into each row group's vector: out[g pitch] holds its codes of row
+// 16 g + r in lane r's low nibbles, those of row 16 g + r + 8 in its high ones.
+INFERNIX_TARGET("avx2")
+
+inline void gather_quad(const std::uint8_t* units, const LiveUnits& x, int q, int pitch,
+                        __m256i* out) {
+    const std::uint8_t* unit = units + static_cast<std::size_t>(x.block[q]) * tall::kUnitBytes;
+    for (int half = 0; half < 2; ++half, out += static_cast<std::ptrdiff_t>(4) * pitch) {
+        const std::uint8_t* lines = unit + 32 * half;
+        const __m256i e0          = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(lines + tall::kLineBytes * x.unit[q][0]));
+        const __m256i e1 = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(lines + tall::kLineBytes * x.unit[q][1]));
+        const __m256i e2 = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(lines + tall::kLineBytes * x.unit[q][2]));
+        const __m256i e3 = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(lines + tall::kLineBytes * x.unit[q][3]));
+        const __m256i a = _mm256_unpacklo_epi8(e0, e1), b = _mm256_unpackhi_epi8(e0, e1);
+        const __m256i c = _mm256_unpacklo_epi8(e2, e3), d = _mm256_unpackhi_epi8(e2, e3);
+        _mm256_store_si256(out, _mm256_unpacklo_epi16(a, c));
+        _mm256_store_si256(out + pitch, _mm256_unpackhi_epi16(a, c));
+        _mm256_store_si256(out + 2 * static_cast<std::ptrdiff_t>(pitch),
+                           _mm256_unpacklo_epi16(b, d));
+        _mm256_store_si256(out + 3 * static_cast<std::ptrdiff_t>(pitch),
+                           _mm256_unpackhi_epi16(b, d));
+    }
+}
+
+// flat_quads: a column's quads [from, to) against a flat row group, l, m and h (acc[0], [1]; [2],
+// [3]; [4], [5]) the digits' sums. scaled_blocks: one column's blocks [begin, end) against the row
+// groups of the mask `groups`, whatever their scales: each block's lines are gathered and its P_b
+// scaled into the rows' int64 sums as the stored form's kernels do, while the next lines arrive.
+#    define INFERNIX_MXFP4_TALL_FLAT(NAME, TARGET, DOT)                                            \
+        INFERNIX_TARGET(TARGET)                                                                    \
+        void NAME(const __m256i* codes, const LiveUnits& x, int from, int to,                      \
+                  const FlatScales* scales, __m256i* acc) {                                        \
+            const __m256i lut = _mm256_broadcastsi128_si256(                                       \
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(kBiasedCodes.data())));           \
+            const __m256i low4 = _mm256_set1_epi8(0x0F);                                           \
+            __m256i l0 = acc[0], l1 = acc[1], m0 = acc[2], m1 = acc[3], h0 = acc[4], h1 = acc[5];  \
+            for (int q = from; q < to; ++q) {                                                      \
+                const __m256i raw   = _mm256_load_si256(codes++);                                  \
+                const FlatScales& s = scales[x.block[q] % kPiece];                                 \
+                const __m256i w0    = _mm256_add_epi8(                                             \
+                    _mm256_sllv_epi32(_mm256_shuffle_epi8(lut, _mm256_and_si256(raw, low4)),       \
+                                      s.shift[0]),                                                 \
+                    s.offset[0]);                                                                  \
+                const __m256i w1 = _mm256_add_epi8(                                                \
+                    _mm256_sllv_epi32(_mm256_shuffle_epi8(                                         \
+                                          lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), low4)), \
+                                      s.shift[1]),                                                 \
+                    s.offset[1]);                                                                  \
+                __m256i d = _mm256_set1_epi32(x.digit[0][q]);                                      \
+                l0        = DOT(l0, w0, d);                                                        \
+                l1        = DOT(l1, w1, d);                                                        \
+                d         = _mm256_set1_epi32(x.digit[1][q]);                                      \
+                m0        = DOT(m0, w0, d);                                                        \
+                m1        = DOT(m1, w1, d);                                                        \
+                d         = _mm256_set1_epi32(x.digit[2][q]);                                      \
+                h0        = DOT(h0, w0, d);                                                        \
+                h1        = DOT(h1, w1, d);                                                        \
+            }                                                                                      \
+            acc[0] = l0, acc[1] = l1, acc[2] = m0, acc[3] = m1, acc[4] = h0, acc[5] = h1;          \
+        }
+
+#    define INFERNIX_MXFP4_TALL_SCALED(NAME, TARGET, DOT)                                          \
+        INFERNIX_TARGET(TARGET)                                                                    \
+        void NAME(const std::uint8_t* units, const std::uint8_t* refs, const LiveUnits& x,         \
+                  int begin, int end, unsigned groups, __m256i* sums) {                            \
+            const __m256i lut = _mm256_broadcastsi128_si256(                                       \
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(kBiasedCodes.data())));           \
+            const __m256i low4 = _mm256_set1_epi8(0x0F), one = _mm256_set1_epi32(1);               \
+            const __m128i cap = _mm_set1_epi8(kInt64Spread);                                       \
+            Fetch ahead(units, x, begin / LiveUnits::kRun, end / LiveUnits::kRun);                 \
+            for (int run = begin / LiveUnits::kRun; run < end / LiveUnits::kRun; ++run) {          \
+                const int first = run * LiveUnits::kRunQuads, last = x.end[run];                   \
+                for (int q = first; q < last;) {                                                   \
+                    const int b = x.block[q];                                                      \
+                    __m256i codes[8 * tall::kGroups];                                              \
+                    int n = 0;                                                                     \
+                    for (; q + n < last && x.block[q + n] == b; ++n) {                             \
+                        ahead.next();                                                              \
+                        gather_quad(units, x, q + n, 8, codes + n);                                \
+                    }                                                                              \
+                    const std::uint8_t* words =                                                    \
+                        units + static_cast<std::size_t>(b) * tall::kUnitBytes + tall::kScales;    \
+                    const __m256i bias = _mm256_set1_epi32(kCodeBias * x.sum[b]);                  \
+                    for (unsigned left = groups; left != 0; left &= left - 1) {                    \
+                        const int g = std::countr_zero(left);                                      \
+                        __m256i l0 = _mm256_setzero_si256(), l1 = l0, m0 = l0, m1 = l0, h0 = l0,   \
+                                h1 = l0;                                                           \
+                        for (int i = 0; i < n; ++i) {                                              \
+                            const __m256i raw = _mm256_load_si256(codes + 8 * g + i);              \
+                            const __m256i w0 =                                                     \
+                                _mm256_shuffle_epi8(lut, _mm256_and_si256(raw, low4));             \
+                            const __m256i w1 = _mm256_shuffle_epi8(                                \
+                                lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), low4));           \
+                            __m256i d = _mm256_set1_epi32(x.digit[0][q + i]);                      \
+                            l0        = DOT(l0, w0, d);                                            \
+                            l1        = DOT(l1, w1, d);                                            \
+                            d         = _mm256_set1_epi32(x.digit[1][q + i]);                      \
+                            m0        = DOT(m0, w0, d);                                            \
+                            m1        = DOT(m1, w1, d);                                            \
+                            d         = _mm256_set1_epi32(x.digit[2][q + i]);                      \
+                            h0        = DOT(h0, w0, d);                                            \
+                            h1        = DOT(h1, w1, d);                                            \
+                        }                                                                          \
+                        const __m128i e =                                                          \
+                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(words + 16 * g));     \
+                        const __m128i s = _mm_min_epu8(                                            \
+                            _mm_subs_epu8(e, _mm_loadu_si128(reinterpret_cast<const __m128i*>(     \
+                                                 refs + 16 * g))),                                 \
+                            cap);                                                                  \
+                        const __m256i s0 = _mm256_sllv_epi32(one, _mm256_cvtepu8_epi32(s)),        \
+                                      s1 = _mm256_sllv_epi32(                                      \
+                                          one, _mm256_cvtepu8_epi32(_mm_srli_si128(s, 8)));        \
+                        const __m256i p0 = _mm256_sub_epi32(                                       \
+                            _mm256_add_epi32(_mm256_add_epi32(l0, _mm256_slli_epi32(m0, 8)),       \
+                                             _mm256_slli_epi32(h0, 16)),                           \
+                            bias);                                                                 \
+                        const __m256i p1 = _mm256_sub_epi32(                                       \
+                            _mm256_add_epi32(_mm256_add_epi32(l1, _mm256_slli_epi32(m1, 8)),       \
+                                             _mm256_slli_epi32(h1, 16)),                           \
+                            bias);                                                                 \
+                        __m256i* out = sums + 4 * g;                                               \
+                        _mm256_store_si256(out, _mm256_add_epi64(_mm256_load_si256(out),           \
+                                                                 _mm256_mul_epi32(p0, s0)));       \
+                        _mm256_store_si256(                                                        \
+                            out + 1,                                                               \
+                            _mm256_add_epi64(_mm256_load_si256(out + 1),                           \
+                                             _mm256_mul_epi32(_mm256_srli_epi64(p0, 32),           \
+                                                              _mm256_srli_epi64(s0, 32))));        \
+                        _mm256_store_si256(out + 2, _mm256_add_epi64(_mm256_load_si256(out + 2),   \
+                                                                     _mm256_mul_epi32(p1, s1)));   \
+                        _mm256_store_si256(                                                        \
+                            out + 3,                                                               \
+                            _mm256_add_epi64(_mm256_load_si256(out + 3),                           \
+                                             _mm256_mul_epi32(_mm256_srli_epi64(p1, 32),           \
+                                                              _mm256_srli_epi64(s1, 32))));        \
+                    }                                                                              \
+                    q += n;                                                                        \
+                }                                                                                  \
+            }                                                                                      \
+        }
+
+INFERNIX_MXFP4_TALL_FLAT(flat_quads_avxvnni, "avx2,avxvnni", dot4_avxvnni)
+INFERNIX_MXFP4_TALL_FLAT(flat_quads_avx512, "avx2,avx512f,avx512vl,avx512vnni", dot4_avx512vl)
+INFERNIX_MXFP4_TALL_SCALED(scaled_blocks_avx2, "avx2", dot4_avx2)
+INFERNIX_MXFP4_TALL_SCALED(scaled_blocks_avxvnni, "avx2,avxvnni", dot4_avxvnni)
+INFERNIX_MXFP4_TALL_SCALED(scaled_blocks_avx512, "avx2,avx512f,avx512vl,avx512vnni", dot4_avx512vl)
+#    undef INFERNIX_MXFP4_TALL_FLAT
+#    undef INFERNIX_MXFP4_TALL_SCALED
+
+// Few columns block by block. More of them (and eight-bit dot products) by the piece: each column's
+// lines are gathered first, then every flat row group runs over all the columns with its blocks'
+// scales worked out once.
+constexpr int kFlatColumns = 3;
+
+INFERNIX_TARGET("avx2")
+
+void tall_sums_vector(CpuIsa isa, const std::uint8_t* units, const std::uint8_t* refs,
+                      const LiveUnits* live, int ncols, int begin, int end, tall::BandSums* sums,
+                      tall::Codes& codes) {
+    const auto flat_quads    = isa == CpuIsa::kAvxVnni ? flat_quads_avxvnni : flat_quads_avx512;
+    const auto scaled_blocks = isa == CpuIsa::kAvx2      ? scaled_blocks_avx2
+                               : isa == CpuIsa::kAvxVnni ? scaled_blocks_avxvnni
+                                                         : scaled_blocks_avx512;
+    for (int c = 0; c < ncols; ++c) { std::memset(sums[c].lane, 0, sizeof(sums[c].lane)); }
+    if (ncols < kFlatColumns || isa == CpuIsa::kAvx2) {
+        for (int c = 0; c < ncols; ++c) {
+            scaled_blocks(units, refs, live[c], begin, end, (1U << tall::kGroups) - 1,
+                          reinterpret_cast<__m256i*>(sums[c].lane));
+        }
+        return;
+    }
+    for (int piece = begin, stop = 0; piece < end; piece = stop) {
+        stop                = std::min(end, (piece / kPiece + 1) * kPiece);
+        const int first_run = piece / LiveUnits::kRun, last_run = stop / LiveUnits::kRun;
+        int quads[kMaxColumns];
+        __m256i bias[kMaxColumns];
+        for (int c = 0; c < ncols; ++c) {
+            const LiveUnits& x = live[c];
+            quads[c]           = 0;
+            for (int run = first_run; run < last_run; ++run) {
+                quads[c] += x.end[run] - run * LiveUnits::kRunQuads;
+            }
+            auto* out = reinterpret_cast<__m256i*>(codes.bytes[c]);
+            Fetch ahead(units, x, first_run, last_run);
+            for (int run = first_run; run < last_run; ++run) {
+                const int from = run * LiveUnits::kRunQuads, to = x.end[run];
+                for (int q = from; q < to; ++q) {
+                    ahead.next();
+                    gather_quad(units, x, q, quads[c], out++);
+                }
+            }
+            std::int64_t sum = 0;
+            for (int b = piece; b < stop; ++b) { sum += x.sum[b]; }
+            bias[c] = _mm256_set1_epi64x(kFlatBias * sum);
+        }
+        unsigned wide = 0; // the row groups that are not flat here
+        for (int g = 0; g < tall::kGroups; ++g) {
+            const std::uint8_t* words = units + tall::kScales + 16 * g;
+            const __m128i group = _mm_loadu_si128(reinterpret_cast<const __m128i*>(refs + 16 * g));
+            FlatScales scales[kPiece];
+            __m128i most = _mm_setzero_si128();
+            for (int b = piece; b < stop; ++b) {
+                const __m128i e = _mm_loadu_si128(reinterpret_cast<const __m128i*>(
+                    words + static_cast<std::size_t>(b) * tall::kUnitBytes));
+                const __m128i s = _mm_subs_epu8(e, group);
+                most            = _mm_max_epu8(most, s);
+                flat_scales(s, scales[b % kPiece]);
+            }
+            if (!all_flat(most)) {
+                wide |= 1U << g;
+                continue;
+            }
+            for (int c = 0; c < ncols; ++c) {
+                const LiveUnits& x = live[c];
+                const auto* in     = reinterpret_cast<const __m256i*>(codes.bytes[c]) +
+                                     static_cast<std::ptrdiff_t>(g) * quads[c];
+                auto* out          = reinterpret_cast<__m256i*>(sums[c].lane) + 4 * g;
+                __m256i acc[6]     = {_mm256_setzero_si256(), _mm256_setzero_si256(),
+                                      _mm256_setzero_si256(), _mm256_setzero_si256(),
+                                      _mm256_setzero_si256(), _mm256_setzero_si256()};
+                for (int run = first_run; run < last_run; ++run) {
+                    const int from = run * LiveUnits::kRunQuads, to = x.end[run];
+                    flat_quads(in, x, from, to, scales, acc);
+                    in += to - from;
+                }
+                for (int half = 0; half < 2; ++half) {
+                    __m256i even, odd;
+                    digit_rows(acc[half], acc[2 + half], acc[4 + half], bias[c], even, odd);
+                    out[2 * half]     = _mm256_add_epi64(out[2 * half], even);
+                    out[2 * half + 1] = _mm256_add_epi64(out[2 * half + 1], odd);
+                }
+            }
+        }
+        for (int c = 0; wide != 0 && c < ncols; ++c) {
+            scaled_blocks(units, refs, live[c], piece, stop, wide,
+                          reinterpret_cast<__m256i*>(sums[c].lane));
+        }
+    }
+}
 
 // The parts' total of one row group, in row order.
 INFERNIX_TARGET("avx2")
@@ -592,59 +1088,67 @@ void raise_down_matrix(const ExpertShape& shape, std::uint8_t* record, std::uint
     }
 }
 
-void pack_live(CpuIsa isa, const A16CpuBlock* const* h, int ncols, int begin, int end, LiveUnits& out) {
-    if (ncols < 1 || ncols > kMaxColumns || begin < 0 || end < begin || end > static_cast<int>(std::size(out.quads))) {
+void pack_live(CpuIsa isa, const A16CpuBlock* h, int begin, int end, LiveUnits& out) {
+    if (begin < 0 || end < begin || end > LiveUnits::kBlocks || begin % LiveUnits::kRun != 0 ||
+        end % LiveUnits::kRun != 0) {
         throw std::invalid_argument("offloaded_moe: invalid MXFP4 live-unit range");
     }
 #if defined(INFERNIX_CPU_X86)
     if (isa != CpuIsa::kScalar) {
-        pack_live_avx2(h, ncols, begin, end, out);
+        pack_live_avx2(h, begin, end, out);
         return;
     }
 #endif
     (void)isa;
-    for (int b = begin; b < end; ++b) {
-        int n = 0;
-        for (int c = 0; c < ncols; ++c) { out.limbs[c][b] = {}; }
-        for (int k = 0; k < 32; ++k) {
-            bool live = false;
-            for (int c = 0; c < ncols; ++c) { live = live || a16_cpu_x(h[c][2 * b + k / 16], k % 16) != 0; }
-            if (!live) { continue; }
-            out.unit[b][n] = static_cast<std::uint8_t>(k);
-            for (int c = 0; c < ncols; ++c) {
-                const auto x = static_cast<std::uint32_t>(a16_cpu_x(h[c][2 * b + k / 16], k % 16));
-                auto& limbs  = out.limbs[c][b];
-                limbs.lo[n / 4] |= (x & 0xFFU) << (8 * (n % 4));
-                limbs.mid[n / 4] |= (x >> 8 & 0xFFU) << (8 * (n % 4));
-                limbs.hi[n / 4] |= (x >> 16 & 0xFFU) << (8 * (n % 4));
+    for (int run = begin / LiveUnits::kRun; run < end / LiveUnits::kRun; ++run) {
+        int n = run * LiveUnits::kRunQuads;
+        for (int b = run * LiveUnits::kRun; b < (run + 1) * LiveUnits::kRun; ++b) {
+            int at     = 0;
+            out.sum[b] = 0;
+            for (int k = 0; k < 32; ++k) {
+                const std::int32_t x = a16_cpu_x(h[2 * b + k / 16], k % 16);
+                if (x == 0) { continue; }
+                const int q = n + at / 4, place = at % 4;
+                if (place == 0) {
+                    out.block[q] = static_cast<std::uint8_t>(b);
+                    for (auto& digits : out.digit) { digits[q] = 0; }
+                }
+                for (int rest = place; rest < 4; ++rest) {
+                    out.unit[q][rest] = static_cast<std::uint8_t>(k);
+                }
+                // The bytes of X + 0x808080, each less 128.
+                const std::uint32_t bytes = (static_cast<std::uint32_t>(x) + 0x808080U) ^ 0x808080U;
+                for (int d = 0; d < 3; ++d) {
+                    out.digit[d][q] =
+                        static_cast<std::int32_t>(static_cast<std::uint32_t>(out.digit[d][q]) |
+                                                  (bytes >> (8 * d) & 0xFFU) << (8 * place));
+                }
+                out.sum[b] += x;
+                ++at;
             }
-            ++n;
+            n += (at + 3) / 4;
         }
-        out.quads[b] = static_cast<std::uint8_t>((n + 3) / 4);
-        for (int j = n; j < 4 * out.quads[b]; ++j) { out.unit[b][j] = out.unit[b][n - 1]; }
-        for (int c = 0; c < ncols; ++c) { out.limbs[c][b].bias = h[c][2 * b].wide_bias + h[c][2 * b + 1].wide_bias; }
+        out.end[run] = static_cast<std::uint16_t>(n);
     }
 }
 
-void band_sums(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const std::uint8_t* refs,
-               const LiveUnits& live, int ncols, int band, int begin, int end, BandSums* sums) {
+void band_sums(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record,
+               const std::uint8_t* refs, const LiveUnits* live, int ncols, int band, int begin,
+               int end, BandSums* sums, Codes& codes) {
+    if (ncols < 1 || ncols > kMaxColumns || begin < 0 || end < begin || end > LiveUnits::kBlocks ||
+        begin % LiveUnits::kRun != 0 || end % LiveUnits::kRun != 0) {
+        throw std::invalid_argument("offloaded_moe: invalid MXFP4 band range");
+    }
     const std::uint8_t* units = tall_band(shape, record, band);
     refs += static_cast<std::size_t>(band) * kRows;
 #if defined(INFERNIX_CPU_X86)
-#    define INFERNIX_MXFP4_TALL_CALL(NAME)                                                                            \
-        for (int c = 0; c < ncols; c += 2) {                                                                          \
-            c + 1 < ncols ? NAME<2>(units, refs, live, c, begin, end, sums) : NAME<1>(units, refs, live, c, begin, end, sums); \
-        }
-    switch (isa) {
-    case CpuIsa::kScalar: break;
-    case CpuIsa::kAvx2: INFERNIX_MXFP4_TALL_CALL(tall_sums_avx2) return;
-    case CpuIsa::kAvxVnni: INFERNIX_MXFP4_TALL_CALL(tall_sums_avxvnni) return;
-    default: INFERNIX_MXFP4_TALL_CALL(tall_sums_avx512) return;
+    if (isa != CpuIsa::kScalar) {
+        tall_sums_vector(isa, units, refs, live, ncols, begin, end, sums, codes);
+        return;
     }
-#    undef INFERNIX_MXFP4_TALL_CALL
-#else
-    (void)isa;
 #endif
+    (void)isa;
+    (void)codes;
     tall_sums_scalar(units, refs, live, ncols, begin, end, sums);
 }
 
@@ -714,14 +1218,68 @@ void mxfp4_mark_zeros(const A16CpuBlock* blocks, int count, std::uint8_t* flags)
     }
 }
 
+void mxfp4_up_quads(CpuIsa isa, const A16CpuBlock* x, UpQuads& out) {
+#if defined(INFERNIX_CPU_X86)
+    if (isa != CpuIsa::kScalar) {
+        up_quads_avx2(x, out);
+        return;
+    }
+#endif
+    (void)isa;
+    constexpr std::uint32_t kTops = 0x80808080U;
+    std::uint32_t digit[UpQuads::kQuads][3];
+    std::uint8_t kind[UpQuads::kQuads]; // 0: no top digit, 1: all three, 2: no low one, 3: all zero
+    int counts[4]    = {};
+    std::int64_t low = 0, mid = 0, high = 0; // the limbs' sums
+    const auto bytes = [](std::uint32_t w) {
+        return ((w & 0x00FF00FFU) + (w >> 8 & 0x00FF00FFU)) * 0x00010001U >> 16;
+    };
+    for (int q = 0; q < UpQuads::kQuads; ++q) {
+        const A16CpuBlock& block = x[q / 4];
+        std::uint32_t l, m, h;
+        std::memcpy(&l, block.lo + 4 * (q % 4), 4);
+        std::memcpy(&m, block.mid + 4 * (q % 4), 4);
+        std::memcpy(&h, block.hi + 4 * (q % 4), 4);
+        low += bytes(l);
+        mid += bytes(m);
+        high += static_cast<std::int64_t>(bytes(h ^ kTops)) - 4 * 128;
+        // Four bytes at a time: one of 128 or more is, as a signed byte, itself less 256, and
+        // carries one into the next limb.
+        const std::uint32_t carry = (l & kTops) >> 7, second = ((m & ~kTops) + carry) ^ (m & kTops);
+        const std::uint32_t next  = ((second | (m & ~second)) & kTops) >> 7,
+                            third = ((h & ~kTops) + next) ^ (h & kTops);
+        digit[q][0] = l, digit[q][1] = second, digit[q][2] = third;
+        kind[q] = static_cast<std::uint8_t>((l | second | third) == 0 ? 3
+                                            : third == 0              ? 0
+                                            : l == 0                  ? 2
+                                                                      : 1);
+        ++counts[kind[q]];
+    }
+    int place[4] = {0, counts[0], counts[0] + counts[1], 0};
+    out.top      = place[1];
+    out.low      = place[2];
+    out.count    = place[2] + counts[2];
+    out.sum      = low + 256 * mid + 65536 * high;
+    for (int q = 0; q < UpQuads::kQuads; ++q) {
+        if (kind[q] == 3) { continue; }
+        const int i = place[kind[q]]++;
+        out.at[i]   = static_cast<std::uint32_t>(64 * q);
+        for (int d = 0; d < 3; ++d) { out.digit[d][i] = static_cast<std::int32_t>(digit[q][d]); }
+    }
+}
+
 namespace {
 
-// Rows [16 rg_begin, 16 rg_end) of one MXFP4 matrix (`matrix`: its row group 0; `blocks` = K / 32 units a row group)
-// against `ncols` columns: put(rg, col, u) receives the 16 BF16 outputs of row group rg. Rows whose live words span at
-// most kInt64Spread binades sum in int64 on the vector ISAs, wider ones in int128.
+// Rows [16 rg_begin, 16 rg_end) of one MXFP4 matrix (`matrix`: its row group 0; `blocks` = K / 32
+// units a row group) against `ncols` columns: put(rg, col, u) receives the 16 BF16 outputs of row
+// group rg. Rows whose live words span at most kInt64Spread binades sum in int64 on the vector
+// ISAs, wider ones in int128. With `quads` (the columns' own) and the eight-bit dot products, a
+// flat row group's weights are unpacked once for all of several columns.
 template <class Put>
-void rows_bf16(CpuIsa isa, const std::uint8_t* matrix, int blocks, int rg_begin, int rg_end, const A16CpuBlock* const* acts,
-               const std::uint8_t* const* flags, const int* emax, int ncols, int prefetch_bytes, Put&& put) {
+void rows_bf16(CpuIsa isa, const std::uint8_t* matrix, int blocks, int rg_begin, int rg_end,
+               const A16CpuBlock* const* acts, const std::uint8_t* const* flags,
+               const UpQuads* const* quads, const int* emax, int ncols, int prefetch_bytes,
+               Put&& put) {
     if (ncols < 1 || ncols > kMaxColumns) { throw std::invalid_argument("offloaded_moe: MXFP4 ncols must be in [1, 8]"); }
     if (blocks < 1 || blocks > mxfp4::kMaxBlocks || rg_begin < 0 || rg_end < rg_begin) {
         throw std::invalid_argument("offloaded_moe: MXFP4 rows of at most 4,096 elements, whole row groups");
@@ -733,6 +1291,8 @@ void rows_bf16(CpuIsa isa, const std::uint8_t* matrix, int blocks, int rg_begin,
     };
 #if defined(INFERNIX_CPU_X86)
     if (isa != CpuIsa::kScalar) {
+        const bool digits =
+            quads != nullptr && ncols > 1 && isa != CpuIsa::kAvx2 && 8 * blocks == UpQuads::kQuads;
         // Per pair of columns, the blocks' forms: narrow where both are, a quad zero where both are.
         std::uint8_t forms[(kMaxColumns + 1) / 2][2 * mxfp4::kMaxBlocks];
         bool zeros[(kMaxColumns + 1) / 2]{};
@@ -748,6 +1308,22 @@ void rows_bf16(CpuIsa isa, const std::uint8_t* matrix, int blocks, int rg_begin,
         for (int rg = rg_begin; rg < rg_end; ++rg) {
             const std::uint8_t* units = matrix + static_cast<std::size_t>(rg) * blocks * kMxfp4UnitBytes;
             const RowPlan plan        = row_plan(units, blocks);
+            if (digits && plan.flat) {
+                alignas(64) std::uint8_t weights[64 * UpQuads::kQuads];
+                flat_weights(units, blocks, plan.e_ref, weights, prefetch_bytes);
+                for (int c = 0; c < ncols; ++c) {
+                    alignas(32) std::int64_t sums[16];
+                    if (emax[c] == canon::kA16NonFinite) {
+                        std::fill_n(u[0], 16, std::uint16_t{0x7FC0U});
+                    } else {
+                        isa == CpuIsa::kAvxVnni ? quad_sums_avxvnni(weights, *quads[c], sums)
+                                                : quad_sums_avx512(weights, *quads[c], sums);
+                        round_rows(sums, plan.e_ref, emax[c], u[0]);
+                    }
+                    put(rg, c, u[0]);
+                }
+                continue;
+            }
             for (int c0 = 0; c0 < ncols; c0 += 2) {
                 const int n = std::min(2, ncols - c0);
                 alignas(32) std::int64_t sums[16 * 2];
@@ -772,6 +1348,7 @@ void rows_bf16(CpuIsa isa, const std::uint8_t* matrix, int blocks, int rg_begin,
     }
 #endif
     (void)flags;
+    (void)quads;
     (void)prefetch_bytes;
     for (int rg = rg_begin; rg < rg_end; ++rg) {
         const std::uint8_t* units = matrix + static_cast<std::size_t>(rg) * blocks * kMxfp4UnitBytes;
@@ -818,12 +1395,14 @@ void mxfp4_relu2_table(float clamp, std::uint16_t* table) {
     for (unsigned u = 0; u < 65536; ++u) { table[u] = mxfp4::expert_relu2_bf16(static_cast<std::uint16_t>(u), clamp); }
 }
 
-void mxfp4_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const A16CpuBlock* const* x,
-              const std::uint8_t* const* x_flags, const int* x_emax, int ncols, int rg_begin, int rg_end,
-              const std::uint16_t* relu2, std::uint16_t* const* h, int prefetch_bytes, const CpuExpertTerms* terms) {
+void mxfp4_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record,
+              const A16CpuBlock* const* x, const std::uint8_t* const* x_flags,
+              const UpQuads* const* x_quads, const int* x_emax, int ncols, int rg_begin, int rg_end,
+              const std::uint16_t* relu2, std::uint16_t* const* h, int prefetch_bytes,
+              const CpuExpertTerms* terms) {
     if (rg_end > shape.intermediate / 16) { throw std::invalid_argument("offloaded_moe: MXFP4 up rows beyond I"); }
-    rows_bf16(isa, record, shape.hidden / 32, rg_begin, rg_end, x, x_flags, x_emax, ncols, prefetch_bytes,
-              [&](int rg, int c, const std::uint16_t* u) {
+    rows_bf16(isa, record, shape.hidden / 32, rg_begin, rg_end, x, x_flags, x_quads, x_emax, ncols,
+              prefetch_bytes, [&](int rg, int c, const std::uint16_t* u) {
                   std::uint16_t up[16];
                   if (terms != nullptr && terms->column[c] != nullptr) {
                       expert_lora::cpu_adapt(isa != CpuIsa::kScalar, u, terms->column[c] + 16 * rg, 16, up);
@@ -837,8 +1416,9 @@ void mxfp4_down(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record
                 const std::uint8_t* const* h_flags, const int* h_emax, int ncols, int rg_begin, int rg_end,
                 std::uint16_t* const* y, int prefetch_bytes) {
     if (rg_end > shape.hidden / 16) { throw std::invalid_argument("offloaded_moe: MXFP4 down rows beyond H"); }
-    rows_bf16(isa, record + mxfp4_up_bytes(shape), shape.intermediate / 32, rg_begin, rg_end, h, h_flags, h_emax, ncols,
-              prefetch_bytes, [&](int rg, int c, const std::uint16_t* u) { std::copy_n(u, 16, y[c] + 16 * rg); });
+    rows_bf16(isa, record + mxfp4_up_bytes(shape), shape.intermediate / 32, rg_begin, rg_end, h,
+              h_flags, nullptr, h_emax, ncols, prefetch_bytes,
+              [&](int rg, int c, const std::uint16_t* u) { std::copy_n(u, 16, y[c] + 16 * rg); });
 }
 
 } // namespace infernix::ops::offloaded_moe

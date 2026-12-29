@@ -1,35 +1,45 @@
-// Benchmark of the CPU expert team on MXFP4 experts (Mistral 5 Nano's CPU-served misses), as the miss service runs it:
-// rounds of --jobs experts of --columns columns each, over --records records of 3.34 MB. Host-only.
+// Benchmark of the CPU expert team on MXFP4 experts (Mistral 5 Nano's CPU-served misses), as the
+// miss service runs it: rounds of --jobs experts of --columns columns each, over --records records
+// of 3.34 MB. Host-only.
 //
-//   infernix_mxfp4_team_bench [--records 256] [--workers 16] [--jobs 1,2,4,8,16] [--columns 1,3,8] [--shared 0|1]
-//                             [--live 0.144] [--spread 0.8] [--a8 0|1] [--ms 400] [--trials 5] [--prefetch BYTES]
-//                             [--isa avxvnni] [--fixture FILE] [--phases 0|1] [--cpu N] [--tall 0|1] [--pause US]
+//   infernix_mxfp4_team_bench [--records 256] [--workers 16] [--jobs 1,2,4,8,16] [--columns 1,3,8]
+//   [--shared 0|1]
+//                             [--live 0.144] [--spread 0.8] [--a8 0|1] [--ms 400] [--trials 5]
+//                             [--prefetch BYTES]
+//                             [--isa avxvnni] [--fixture FILE] [--phases 0|1] [--cpu N] [--tall
+//                             0|1] [--pause US]
 //
-// The records' codes and scale words are random, with each up row leaning against the inputs' common direction so that
-// on average --live of a column's 4,096 activations pass the ReLU (--spread: how unevenly that share falls on the
-// neurons, the standard deviation of a neuron's threshold in units of its product's). The first line prints the share
-// of zero activations and of all-zero groups of 4, 8, 16 and 32 consecutive ones over the bench's own columns.
-// --shared 1: a round's jobs all take the same input columns (one token's experts). A small --records keeps the
-// records in the caches (the arithmetic's own limit); 256 read DRAM, as decode does.
+// The records' codes and scale words are random, a row's scales spanning at most two binades
+// in 99.7 % of rows as Nano's do, with each up row leaning against the inputs' common direction so
+// that on average --live of a column's 4,096 activations pass the ReLU (--spread: how unevenly that
+// share falls on the neurons, the standard deviation of a neuron's threshold in units of its
+// product's). The first line prints the share of zero activations and of all-zero groups of 4, 8,
+// 16 and 32 consecutive ones over the bench's own columns.
+// --shared 1: a round's jobs all take the same input columns (one token's experts). A small
+// --records keeps the records in the caches (the arithmetic's own limit); 256 read DRAM, as decode
+// does.
 //
-// --tall 1: the records' down matrices in the tall form (mxfp4_tall.h), as Nano's program loads them. The hash is the stored
-// form's.
+// --tall 1: the records' down matrices in the tall form (mxfp4_tall.h), as Nano's program loads
+// them. The hash is the stored form's.
 //
 // --fixture: real experts and their real inputs in place of the random ones. A file of
-// little-endian int32 "MXT1", records R, inputs J; R records; then J times int32 record, int32 columns n and n columns
-// of 768 BF16 values. A job takes one input's record and its first columns.
+// little-endian int32 "MXT1", records R, inputs J; R records; then J times int32 record, int32
+// columns n and n columns of 768 BF16 values. A job takes one input's record and its first columns.
 //
-// --pause US: the calling thread waits that long (spinning, as the miss service does between two layers' requests) before
-// each round, and the rates count the rounds alone: what a round costs after the memory has rested.
+// --pause US: the calling thread waits that long (spinning, as the miss service does between two
+// layers' requests) before each round, and the rates count the rounds alone: what a round costs
+// after the memory has rested.
 //
-// --phases 1: one thread alone, no team: cycles a job of x's encoding, the up rows, h's encoding and the down rows over
-// warm records (the least of the trials, on the thread's own cycle count, so a busy machine disturbs it little). Down
-// rows run as a worker of a 16-worker team meets them: four row groups of one job, then of another. --cpu: the logical
-// CPU it runs on (a P-core and an E-core differ).
+// --phases 1: one thread alone, no team: cycles a job of x's encoding, the up rows, h's encoding
+// and the down rows over warm records (the least of the trials, on the thread's own cycle count, so
+// a busy machine disturbs it little). Down rows run as a worker of a 16-worker team meets them:
+// four row groups of one job, then of another. --cpu: the logical CPU it runs on (a P-core and an
+// E-core differ).
 //
-// Per configuration: experts a second (median and best of --trials runs of --ms milliseconds each), the record bytes a
-// second they stand for, microseconds a round, and the FNV-1a hash of one pass's outputs over the first 32 records
-// (equal across builds, ISAs and worker counts: the sums are exact).
+// Per configuration: experts a second (median and best of --trials runs of --ms milliseconds each),
+// the record bytes a second they stand for, microseconds a round, and the FNV-1a hash of one pass's
+// outputs over the first 32 records (equal across builds, ISAs and worker counts: the sums are
+// exact).
 
 #include "bench_io.h"
 #include "ops/common/canonical_math.h"
@@ -161,10 +171,18 @@ Records make_records(int count, double live, double spread, const std::vector<in
                 const auto scales = [&](std::uint8_t* units, int rgs, int blocks) {
                     for (int rg = 0; rg < rgs; ++rg) {
                         int level[16];
-                        for (int& l : level) { l = 118 + static_cast<int>(rng() % 5); }
+                        bool wide[16];
+                        for (int r = 0; r < 16; ++r) {
+                            level[r] = 118 + static_cast<int>(rng() % 5),
+                            wide[r]  = rng() % 1000 < 3;
+                        }
                         for (int b = 0; b < blocks; ++b) {
                             std::uint8_t* s = units + (static_cast<std::size_t>(rg) * blocks + b) * moe::kMxfp4UnitBytes + 256;
-                            for (int r = 0; r < 16; ++r) { s[r] = static_cast<std::uint8_t>(level[r] + std::lround(jitter(rng))); }
+                            for (int r = 0; r < 16; ++r) {
+                                const long step = std::clamp(std::lround(jitter(rng)), -1L, 1L);
+                                s[r] = static_cast<std::uint8_t>(level[r] + step -
+                                                                 (wide[r] && b % 11 == 5 ? 4 : 0));
+                            }
                         }
                     }
                 };
@@ -248,23 +266,27 @@ void phases(moe::CpuIsa isa, const Records& bank, const std::vector<Input>& inpu
     std::vector<moe::A16CpuBlock> xb(count * n * kHidden / 16), hb(count * n * kIntermediate / 16);
     std::vector<std::uint8_t> xn(xb.size()), hn(hb.size());
     std::vector<int> xe(count * n), he(count * n);
+    std::vector<moe::UpQuads> xq(count * n);
     const auto encode_x = [&](std::size_t j) {
         for (int c = 0; c < n; ++c) {
             const std::size_t k = j * n + c;
             xe[k] = moe::encode_a16(&x[static_cast<std::size_t>(jobs[j].first + c) * kHidden], kHidden, &xb[k * kHidden / 16],
                                     &xn[k * kHidden / 16]);
+            moe::mxfp4_up_quads(isa, &xb[k * kHidden / 16], xq[k]);
         }
     };
     const auto up = [&](std::size_t j) {
         const moe::A16CpuBlock* xp[moe::kMaxColumns];
         const std::uint8_t* np[moe::kMaxColumns];
+        const moe::UpQuads* qp[moe::kMaxColumns];
         std::uint16_t* hp[moe::kMaxColumns];
         for (int c = 0; c < n; ++c) {
             const std::size_t k = j * n + c;
-            xp[c] = &xb[k * kHidden / 16], np[c] = &xn[k * kHidden / 16], hp[c] = &h[k * kIntermediate];
+            xp[c] = &xb[k * kHidden / 16], np[c] = &xn[k * kHidden / 16], qp[c] = &xq[k],
+            hp[c] = &h[k * kIntermediate];
         }
-        moe::mxfp4_up(isa, moe::kMistral5Shape, bank.at(jobs[j].record), xp, np, &xe[j * n], n, 0, kIntermediate / 16,
-                      relu2.data(), hp, prefetch);
+        moe::mxfp4_up(isa, moe::kMistral5Shape, bank.at(jobs[j].record), xp, np, qp, &xe[j * n], n,
+                      0, kIntermediate / 16, relu2.data(), hp, prefetch);
     };
     const auto encode_h = [&](std::size_t j) {
         for (int c = 0; c < n; ++c) {
@@ -405,7 +427,8 @@ int main(int argc, char** argv) {
             const moe::A16CpuBlock* xp[1] = {xb.data()};
             const std::uint8_t* np[1] = {xn.data()};
             std::uint16_t* hp[1] = {h.data()};
-            moe::mxfp4_up(isa, moe::kMistral5Shape, bank.at(inputs[k].record), xp, np, &emax, 1, 0, kIntermediate / 16, relu2.data(), hp);
+            moe::mxfp4_up(isa, moe::kMistral5Shape, bank.at(inputs[k].record), xp, np, nullptr,
+                          &emax, 1, 0, kIntermediate / 16, relu2.data(), hp);
             total += kIntermediate;
             zero += static_cast<std::size_t>(std::count(h.begin(), h.end(), 0));
             for (int g = 0; g < 4; ++g) {

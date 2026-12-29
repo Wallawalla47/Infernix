@@ -316,13 +316,21 @@ and the outputs their bits. The SSD tier, `--lossless`, `--reference` and the ap
 
 The CPU team serving tall matrices validates all jobs before starting, then handles up to 16 at a time.
 The GPU can still hand it up to 512 jobs for one layer. This bounds the scratch for hidden values,
-encoded columns, live units and partial sums. At the maximum, those buffers alone take about 11 MiB
+encoded columns, live units and partial sums. At the maximum, those buffers alone take about 20 MiB
 instead of 347 MiB on the Windows build, excluding LoRA, weights and the GPU message buffers.
-For the down projection, the team reads only the canonical A16 limbs. A single column's encoders
-pack their own slices immediately. With several columns the packer waits for all of them and uses
-the union of their live units. While waiting, x86 workers fetch the scale lines of their own output
+For the down projection, the team reads only the canonical A16 limbs. Each column's encoders pack
+its own live units at once. While waiting, x86 workers fetch the scale lines of their own output
 rows. The integer sums and the rounding between projections stay the same. A new key in the CPU
 rate file causes a fresh calibration on the first load of the tall route.
+
+**Several columns share the work on the weights** (AVX-VNNI and AVX-512 VNNI). In 99.7 % of Nano's
+rows the scales span at most two binades. In a row group whose rows all span at most three, a code
+times its scale, 2c times 2 to the 0..3, still fits a byte. Such a group's up weights are unpacked
+once with the scales in them, for all columns, and its down lines are summed over 32 blocks before
+one shift and one 64-bit addition. An input in balanced digits (X = d0 + 256 d1 + 65536 d2, each a
+signed byte) leaves out the digits that are zero, a quad of four elements at a time. Other row
+groups, one column's up rows, and AVX2 keep the earlier way. The sums are the same integers, so the
+bits are too.
 
 **The up matrices stream** at up to 8 columns: one block an SM copies them through a ring of six stages into integer tensor cores, where the
 kernel before held 163 registers a thread and an SM ran one short block at a time.
