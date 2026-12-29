@@ -376,6 +376,9 @@ void load_forms() {
     bad("empty load forms", [](Json& u, Json&) { u["load_forms"] = Json::array(); });
     bad("a duplicate load form", [](Json& u, Json&) { u["load_forms"] = {"mxfp8_stored_v1", "mxfp8_stored_v1"}; });
     bad("mxfp8_stored_v1 without scales", [](Json& u, Json&) { u.erase("auxiliaries"); });
+    bad("a scale count that would wrap to the right size", [](Json&, Json& root) {
+        root["objects"][1]["shape"] = {(1ULL << 59) + 4};
+    });
     bad("a scale plane of the wrong size", [](Json& u, Json&) {
         u["auxiliaries"]["weight_scale"] = {{"parts", Json::array({{{"object", "w_scale"}, {"range", {0, 3}}}})}};
     });

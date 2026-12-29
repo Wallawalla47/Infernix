@@ -29,6 +29,22 @@ def _gguf(path, *, metadata=(("general.alignment", 32),), tensors=(("a", 0), ("b
     return path
 
 
+@pytest.mark.parametrize("length", [0, 7, 23, 35, 66])
+def test_short_gguf_directory(tmp_path, length):
+    path = _gguf(tmp_path / "short.gguf")
+    path.write_bytes(path.read_bytes()[:length])
+    with pytest.raises(ValueError, match="truncated GGUF"):
+        GgufStore([path])
+
+
+def test_nested_metadata_arrays(tmp_path):
+    path = tmp_path / "nested.gguf"
+    header = b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + _string("array") + struct.pack("<I", 9)
+    path.write_bytes(header + struct.pack("<IQ", 9, 1) * 1000 + struct.pack("<IQ", 4, 0))
+    with pytest.raises(ValueError, match="array nesting"):
+        GgufStore([path])
+
+
 def test_a_well_formed_file_is_read(tmp_path):
     with GgufStore([_gguf(tmp_path / "ok.gguf")]) as store:
         assert sorted(store.tensors) == ["a", "b"]

@@ -385,7 +385,7 @@ std::vector<LoadForm> parse_load_forms(const Directory& out, const Use& use, con
         if (scale == use.auxiliaries.end()) {
             throw ArtifactError(label + ": mxfp8_stored_v1 needs its weight_scale auxiliary");
         }
-        if (bf16_group_elements(out, scale->second, 1, label + "/weight_scale") * 32 != elements) {
+        if (checked_mul(bf16_group_elements(out, scale->second, 1, label + "/weight_scale"), 32, label) != elements) {
             throw ArtifactError(label + ": weight_scale must hold one word a 32 weights");
         }
     }

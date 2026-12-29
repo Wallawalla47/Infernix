@@ -1086,6 +1086,7 @@ std::string Downloads::commit_staged(DownloadJob& job) {
     }
     std::error_code error;
     std::string problem;
+    std::string rollback_errors;
     // Two steps on one destination would share its part and backup (the second parks the first's original and loses it).
     {
         std::set<std::string> destinations;
@@ -1105,7 +1106,9 @@ std::string Downloads::commit_staged(DownloadJob& job) {
             if (!live) {
                 std::filesystem::rename(step.backup, step.final_path, error);
                 if (error) {
-                    problem = "cannot restore " + path_utf8(step.final_path) + " from its backup: " + error_text(error);
+                    problem = "cannot resume the update";
+                    rollback_errors = "cannot restore " + path_utf8(step.final_path) + " from " + path_utf8(step.backup) +
+                                      ": " + error_text(error);
                     break;
                 }
             } else if (!part) {
@@ -1135,11 +1138,21 @@ std::string Downloads::commit_staged(DownloadJob& job) {
         step.installed = true;
     }
     if (!problem.empty()) {
-        // All or none: what was installed goes back to its place beside the download, the old files return.
+        // Keep the original backup if moving the new file back fails. A
+        // later retry can resume that step as an interrupted installation.
+        const auto put_back = [&](const auto& from, const auto& to) {
+            std::error_code failure;
+            std::filesystem::rename(from, to, failure);
+            if (!failure) { return true; }
+            if (!rollback_errors.empty()) { rollback_errors += "; "; }
+            rollback_errors += "cannot move " + path_utf8(from) + " to " + path_utf8(to) + ": " + error_text(failure);
+            return false;
+        };
         for (auto step = steps.rbegin(); step != steps.rend(); ++step) {
-            if (step->installed) { std::filesystem::rename(step->final_path, step->part, error); }
-            if (step->moved_old) { std::filesystem::rename(step->backup, step->final_path, error); }
+            if (step->installed && !put_back(step->final_path, step->part)) { continue; }
+            if (step->moved_old) { put_back(step->backup, step->final_path); }
         }
+        if (!rollback_errors.empty()) { return problem + " (rollback incomplete: " + rollback_errors + ")"; }
         return problem + " (the files already installed were left as they were)";
     }
     for (const Step& step : steps) {

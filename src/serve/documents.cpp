@@ -532,8 +532,8 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
                 unread.emplace(part.document.get(), std::move(message));
             };
             if (!media::pdf::available()) {
-                document_error("PDF documents need PDFium, and this build of Infernix has none",
-                               "documents_not_supported");
+                refuse("PDF documents need PDFium, and this build of Infernix has none", "documents_not_supported");
+                continue;
             }
             PdfInput input;
             input.bytes = options.acquire(part.document->pdf);
@@ -543,10 +543,11 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
                     input.text = cache.text(input.bytes, kPdfMaximumPages - total_pages, options.checkpoint);
                 } catch (const media::pdf::Error& error) {
                     if (error.kind() != media::pdf::ErrorKind::TooManyPages || total_pages == 0) { throw; }
-                    document_error(std::string(error.what()) + "; the request's PDFs may hold " +
-                                       std::to_string(kPdfMaximumPages) + " pages together (" +
-                                       std::to_string(total_pages) + " already read)",
-                                   "pdf_too_many_pages");
+                    refuse(std::string(error.what()) + "; the request's PDFs may hold " +
+                               std::to_string(kPdfMaximumPages) + " pages together (" +
+                               std::to_string(total_pages) + " already read)",
+                           "pdf_too_many_pages");
+                    continue;
                 }
                 total_pages += static_cast<std::uint32_t>(input.text->size());
             } catch (const media::pdf::Error& error) {

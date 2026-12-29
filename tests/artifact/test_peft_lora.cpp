@@ -326,6 +326,7 @@ void refusals() {
         t.push_back({"model.embed_tokens.weight", "BF16", {4, 4}, pattern(16, 6)});
         with_tensors("foreign tensor", t, "not a PEFT adapter's");
     }
+    with_tensors("short tensor name", {{"w", "BF16", {4, 4}, pattern(16, 6)}}, "not a PEFT adapter's");
     {
         auto t   = factors("BF16");
         t[0].shape = {16, 64, 1};

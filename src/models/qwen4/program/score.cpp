@@ -158,7 +158,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
     // (candidates RX-306). The Engine has checked the positions; the cursor relies on that order, so a Program caller is
     // held to it too.
     const auto vocab_size = static_cast<std::size_t>(vocab_);
-    if (!std::ranges::is_sorted(options.logits_positions, std::ranges::less_equal{}) ||
+    if (std::ranges::adjacent_find(options.logits_positions, std::ranges::greater_equal{}) != options.logits_positions.end() ||
         (!options.logits_positions.empty() && options.logits_positions.back() >= scored)) {
         throw std::invalid_argument("causal score logits positions must be strictly ascending scored positions");
     }

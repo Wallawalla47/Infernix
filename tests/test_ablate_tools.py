@@ -124,6 +124,7 @@ def start_run(rig, held_out: int = 6) -> Path:
 
 
 def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.CaptureFixture) -> None:
+    rig.run = rig.tmp / "run {one}"
     run = start_run(rig)
     assert cli("doctor", run) == 0
     assert "ready" in capsys.readouterr().out

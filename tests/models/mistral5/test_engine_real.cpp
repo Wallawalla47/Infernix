@@ -86,6 +86,14 @@ ScoreResult run(const Planned& planned_run) {
     try { (void)engine.score_tokens(ids, 2, bad); }
     catch (const std::invalid_argument&) { refused = true; }
     check(refused, "accepted bad candidate");
+    for (const auto position : {0U, 1U}) {
+        bad = query;
+        bad.logits_positions = {1, position};
+        refused = false;
+        try { (void)engine.score_tokens(ids, 2, bad); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "accepted descending or duplicate logit positions");
+    }
     const auto result = engine.score_tokens(ids, 2, query);
     check(result.hidden_state_layers == (options.lossless ? 0 : 40) &&
           result.hidden_states.size() == (options.lossless ? 0 : 40 * 3072) &&

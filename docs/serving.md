@@ -2235,7 +2235,8 @@ by blank lines); `<search_result>` with its `<source>` and `<title>`, then its b
 pinned release; `build_native.bat` and the Dockerfile use it). A build without it refuses PDF
 documents (`documents_not_supported`). One that needs a password or an unsupported security handler
 is refused (`pdf_encrypted`), and bytes PDFium cannot open are `invalid_pdf`. In a tool's result, which an agent sends again on every
-turn, a PDF that cannot be read becomes a one-line note that says why, and the request goes on. Each page's text comes
+turn, a PDF that cannot be read becomes a one-line note that says why, and the request goes on. This includes
+a build without PDFium and a PDF that would exceed the shared page limit. Each page's text comes
 from its text layer, followed by the values of its filled text, combo-box and list-box form fields
 (one a line). With `--vision`, each page is also rendered, its form fields drawn as a viewer draws
 them, and enters the prompt as an image,

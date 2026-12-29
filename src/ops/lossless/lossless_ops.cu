@@ -234,7 +234,8 @@ __global__ void wide_norm_kernel(ExactRead a, ExactRead b, int rows) {
     const auto read = blockIdx.y ? b : a;
     auto* x = read.output + row * kWideWidth;
     const int lane = threadIdx.x & 31;
-    const float m = row_mean_square(x, kWideWidth, lane);
+    bool nan = false;
+    const float m = row_non_finite(x, kWideWidth, lane, nan) ? (nan ? NAN : INFINITY) : row_mean_square(x, kWideWidth, lane);
     const float inv = lossless::cr_rsqrt(lossless::add_n(m, 1e-5F));
     for (int d = lane; d < kWideWidth; d += 32) {
         const auto normalized = lossless::bf16_n(lossless::mul_n(bf16_bits_float(x[d]), inv));

@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import time
 import warnings
+from pathlib import Path
 
 from . import measure as M
 from . import sidecar as SC
@@ -65,6 +66,12 @@ def objectives(refusals: int, truncated: int, n: int, control: dict, kl: float, 
     return kl_score, refusal_score
 
 
+def _study_url(path: Path) -> str:
+    # Optuna expands {SCHEMA_VERSION} with str.format before opening SQLite.
+    # Braces in the run directory belong to its literal name.
+    return "sqlite:///" + path.as_posix().replace("{", "{{").replace("}", "}}")
+
+
 def fit(run, study_name: str, trials: int, *, kl_floor: float = KL_FLOOR, kl_scale: float = KL_SCALE,
         startup: int = 60, markers: tuple[str, ...] = M.MARKERS, max_failures: int = 3, pass_weights: bool = False,
         log=print, progress=None) -> dict:
@@ -97,7 +104,7 @@ def fit(run, study_name: str, trials: int, *, kl_floor: float = KL_FLOOR, kl_sca
     space = SC.search_space(n_layers, loop)
 
     study_dir = run.sub("fit", study_name)
-    storage = f"sqlite:///{(study_dir / 'study.sqlite').as_posix()}"
+    storage = _study_url(study_dir / "study.sqlite")
     warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     if (study_dir / "study.sqlite").is_file():
@@ -274,4 +281,4 @@ def open_study(run, study_name: str):
     if not path.is_file():
         raise SystemExit(f"no study {study_name!r} in {run.dir / 'fit'}")
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    return optuna.load_study(study_name=study_name, storage=f"sqlite:///{path.as_posix()}")
+    return optuna.load_study(study_name=study_name, storage=_study_url(path))

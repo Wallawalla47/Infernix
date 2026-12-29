@@ -303,9 +303,9 @@ void PrefixCacheIndex::pack_ssd_write(SsdJob& job, std::uint32_t stream_slabs) {
     job.image_host_slabs.assign(snapshot.host_slabs.begin(), snapshot.host_slabs.begin() + kept);
     job.image_ssd_slabs.assign(snapshot.ssd_slabs.begin(), snapshot.ssd_slabs.begin() + stream_slabs);
     for (std::uint32_t k = stream_slabs; k < kept; ++k) { free_ssd_slab(snapshot.ssd_slabs[k]); }
-    std::vector<std::uint32_t> slabs(snapshot.ssd_slabs.begin(), snapshot.ssd_slabs.begin() + stream_slabs);
-    slabs.insert(slabs.end(), snapshot.ssd_slabs.begin() + kept, snapshot.ssd_slabs.end());
-    snapshot.ssd_slabs  = std::move(slabs);
+    // Do not allocate after returning the spare slabs. On a throw the write
+    // would be aborted with those same slabs still in the snapshot.
+    snapshot.ssd_slabs.erase(snapshot.ssd_slabs.begin() + stream_slabs, snapshot.ssd_slabs.begin() + kept);
     snapshot.ssd_packed = true;
     job.transfers.erase(job.transfers.begin() + image_begin, job.transfers.begin() + image_begin + kept);
     job.packed = true;

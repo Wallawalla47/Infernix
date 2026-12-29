@@ -688,8 +688,13 @@ int test_render_size() {
 
 int test_pdf() {
     if (!infernix::media::pdf::available()) {
-        std::cout << "SKIP: built without PDFium\n";
-        return check(api_code([] { (void)resolve_documents(pdf_request({make_pdf({"x"})}, false), pdf_options(0, 0)); }) ==
+        auto tool = pdf_request({make_pdf({"x"})}, false);
+        for (auto& turn : tool.messages) { turn.role = infernix::ChatRole::Tool; }
+        const auto noted = resolve_documents(tool, pdf_options(0, 0));
+        const int failures = check(noted.request && noted.request->messages.front().content.front().text.find(
+                                       "[This PDF could not be read: ") != std::string::npos,
+                                   "a tool-result PDF without PDFium needs an unread note");
+        return failures + check(api_code([] { (void)resolve_documents(pdf_request({make_pdf({"x"})}, false), pdf_options(0, 0)); }) ==
                          "documents_not_supported",
                      "a PDF was accepted by a build without PDFium");
     }
@@ -874,6 +879,16 @@ int test_pdf() {
                                   "pdf_too_many_pages" &&
                               read_pages == 0,
                           "cached PDFs of 950 and 300 pages were accepted together");
+        auto tool = pdf_request({big, small}, false);
+        for (auto& turn : tool.messages) { turn.role = infernix::ChatRole::Tool; }
+        const auto noted = resolve_documents(tool, options);
+        std::string content;
+        for (const auto& turn : noted.request->messages) {
+            for (const auto& part : turn.content) { content += part.text; }
+        }
+        failures += check(content.find("Big.") != std::string::npos &&
+                              content.find("950 already read") != std::string::npos && read_pages == 0,
+                          "a tool-result PDF over the shared budget needs a note beside the readable PDF");
     }
     failures += check(api_code([] {
                           (void)resolve_documents(pdf_request({std::vector<std::uint8_t>{'n', 'o', 't'}}, false),

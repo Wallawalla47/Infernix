@@ -596,6 +596,38 @@ void test_download_resume_and_commit() {
         downloads.shutdown();
     }
 
+#ifdef _WIN32
+    // A prior install left the new first file live. Holding it without
+    // delete sharing prevents rollback when the second install fails.
+    {
+        const auto target = dir / "rollback-blocked";
+        write_text(target / "a.bin", "NEW-A");
+        write_text(target / "a.bin.infernix-old", "ORIGINAL-A");
+        write_text(target / "b.bin", "ORIGINAL-B");
+        write_text(target / "b.bin.part", "NEW-B");
+        write_text(target / "b.bin.infernix-old" / "block", "block replacement");
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            return Json::array({job_json("job", target,
+                                         Json::array({Json{{"path", "a.bin"}, {"bytes", 5}, {"done", 5}, {"state", "staged"}},
+                                                      Json{{"path", "b.bin"}, {"bytes", 5}, {"done", 5}, {"state", "staged"}}}),
+                                         true)});
+        };
+        const HANDLE held = CreateFileW((target / "a.bin").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "hold the installed file during rollback");
+        Downloads downloads(hooks);
+        downloads.resume("job");
+        check(wait_state(downloads, "job", "failed"), "a blocked rollback fails the update");
+        const auto error = downloads.list().at(0).value("error", Json("")).dump();
+        downloads.shutdown();
+        if (held != INVALID_HANDLE_VALUE) { CloseHandle(held); }
+        check(error.find("rollback incomplete") != std::string::npos && error.find("a.bin") != std::string::npos &&
+                  error.find("left as they were") == std::string::npos, "a failed restore names the file");
+        check(slurp(target / "a.bin.infernix-old") == "ORIGINAL-A", "a blocked rollback preserves the backup");
+    }
+#endif
+
     // DR-343: a file done earlier and deleted since is fetched again when the job resumes.
     {
         const fs::path target = dir / "deleted-shard";

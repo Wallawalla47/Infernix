@@ -936,6 +936,29 @@ bool check_retention_noise() {
     return pass;
 }
 
+// All inputs are finite. Two maximum BF16 values add to +inf at the
+// mixer's BF16 boundary. Its mean square is +inf and its inverse RMS +0.
+// Thus inf * 0 is NaN and the other positive features become +0.
+bool check_wide_overflow() {
+    constexpr int h = 3072;
+    Words features(3 * h, 0x3f80);
+    features[31] = features[h + 31] = 0x7f7f;
+    DeviceBuffer x = upload16(features), gain = upload16(Words(h, 0x3f80)), y(h * 2);
+    Tensor streams(x.p, DType::BF16, {3 * h, 1});
+    ops::WideResidualRead read{{}, Tensor(gain.p, DType::BF16, {h}), Tensor(y.p, DType::BF16, {h, 1})};
+    read.mix[0] = read.mix[1] = 0x3f80;
+    ops::lossless_wide_residual_read(streams, read, nullptr, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto values = download16(y, h);
+    for (int i = 0; i < h; ++i) {
+        if (i == 31 ? (values[i] & 0x7fff) <= 0x7f80 : values[i] != 0) {
+            std::cerr << "FAIL wide residual overflow, feature " << i << "\n";
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(lossless_ops) {
@@ -945,7 +968,8 @@ INFERNIX_OP_TEST(lossless_ops) {
     }
     std::ifstream in(argv[1], std::ios::binary);
     if (!in || in.peek() == std::char_traits<char>::eof()) { return 1; }
-    int failures = !check_retention_noise();
+    int failures = !check_wide_overflow();
+    failures += !check_retention_noise();
     while (in.peek() != std::char_traits<char>::eof()) {
         const auto head = read_u32(in, 2);
         const std::uint32_t op = head[0];

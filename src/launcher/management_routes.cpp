@@ -1120,8 +1120,10 @@ void Launcher::register_key_routes(const std::string& api) {
         if (!page_checks(q, &s, false)) { return; }
         std::string secret;
         try {
-            secret = trim(json_or<std::string>(Json::parse(q.body), "key", ""));
-        } catch (const Json::exception&) {}
+            secret = trim(json_or<std::string>(parse_client_json(q.body), "key", ""));
+        } catch (const Json::exception&) {
+        } catch (const std::invalid_argument&) {
+        }
         const std::optional<ApiKey> key = store_.use_api_key(secret);
         if (!key || key->scope != "admin") {
             event("warn", "settings", "a sign-in from " + q.remote_addr + " was refused");

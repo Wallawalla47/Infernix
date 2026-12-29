@@ -164,7 +164,13 @@ cudaEvent_t PrefixCache::take_event() {
 }
 
 void PrefixCache::recycle(cudaEvent_t event) noexcept {
-    if (event != nullptr) { spare_events_.push_back(event); }
+    if (!event) { return; }
+    try {
+        spare_events_.push_back(event);
+    } catch (...) {
+        // Reuse is optional, including while unwinding a failed capture.
+        (void)cudaEventDestroy(event);
+    }
 }
 
 std::size_t PrefixCache::copy_image(std::uint32_t lane, std::span<const std::uint32_t> slabs, std::uint32_t frontier, bool to_host,

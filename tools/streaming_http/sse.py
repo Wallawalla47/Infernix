@@ -68,7 +68,10 @@ class SseDecoder:
             elif field == "id" and "\x00" not in value:
                 self._event_id = value
             elif field == "retry" and value.isascii() and value.isdigit():
-                self._retry_ms = int(value)
+                try:
+                    self._retry_ms = int(value)
+                except ValueError as error:
+                    raise SseDecodeError("SSE retry exceeds the integer conversion limit") from error
         if not data:
             return None
         return SseEvent(

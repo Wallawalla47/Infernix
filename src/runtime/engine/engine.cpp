@@ -830,7 +830,7 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
             "score_tokens needs candidates_per_position candidates for every scored position");
     }
     if (options.logits_positions.size() > kMaximumScoreLogitPositions ||
-        !std::ranges::is_sorted(options.logits_positions, std::ranges::less_equal{}) ||
+        std::ranges::adjacent_find(options.logits_positions, std::ranges::greater_equal{}) != options.logits_positions.end() ||
         (!options.logits_positions.empty() && options.logits_positions.back() >= positions)) {
         throw std::invalid_argument("score_tokens logits_positions must be strictly ascending scored positions, at "
                                     "most kMaximumScoreLogitPositions");

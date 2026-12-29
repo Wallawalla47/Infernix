@@ -1085,6 +1085,7 @@ std::filesystem::path requested_plan_path(int argc, char** argv) noexcept {
 
 ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchitectureReader reader) {
     ServeOptions options;
+    bool plan_memory_given = false;
     infernix::product::DynamicLoraOptions conditional;
     options.startup_argv.reserve(static_cast<std::size_t>(argc));
     bool redact_next = false;
@@ -1741,6 +1742,7 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
             options.log_level = product::parse_log_level(require_value("--log-level"));
         } else if (arg.starts_with("--plan")) {
             set_plan_option(options, arg, require_value(arg.c_str()));
+            if (arg != "--plan") { plan_memory_given = true; }
         } else {
             throw std::logic_error("serve option " + arg + " has no parser");
         }
@@ -1887,7 +1889,7 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
     if (options.ngram_native_sessions && options.speculative.ngram_archive_bytes == 0) {
         throw std::invalid_argument("--ngram-native-sessions requires --ngram-archive-mib");
     }
-    if ((options.plan_release.vram_bytes != 0 || options.plan_release.ram_bytes != 0) && options.plan_path.empty()) {
+    if (plan_memory_given && options.plan_path.empty()) {
         throw std::invalid_argument("--plan-freed-vram-mib and --plan-freed-ram-mib require --plan");
     }
     if (options.request_log_rotation.max_bytes != 0 && options.request_log_jsonl.empty()) {

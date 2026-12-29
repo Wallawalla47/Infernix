@@ -242,7 +242,9 @@ int main() {
         failures += check(beside.plan_release.vram_bytes == (31729ULL << 20) && beside.plan_release.ram_bytes == (77113ULL << 20) &&
                               planned.plan_release.vram_bytes == 0 && planned.plan_release.ram_bytes == 0,
                           "the memory a plan counts as free");
-        failures += check(!parse_error({"infernix-serve", "model.ninfer", "--plan-freed-ram-mib", "1"}).empty() &&
+        failures += check(!parse_error({"infernix-serve", "model.ninfer", "--plan-freed-ram-mib", "0"}).empty() &&
+                              !parse_error({"infernix-serve", "model.ninfer", "--plan-freed-vram-mib", "0"}).empty() &&
+                              !parse_error({"infernix-serve", "model.ninfer", "--plan-freed-ram-mib", "1"}).empty() &&
                               !parse_error({"infernix-serve", "model.ninfer", "--plan-freed-vram-mib", "1"}).empty() &&
                               !parse_error({"infernix-serve", "model.ninfer", "--plan", "p.json", "--plan-freed-vram-mib",
                                             "18446744073709551615"}).empty(),

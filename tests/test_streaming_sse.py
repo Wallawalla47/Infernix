@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
 from tools.infernix_serve.client import InfernixServeClient, ProtocolRequest, ServeProtocolError
 from tools.streaming_http.client import HttpExchangeResult
-from tools.streaming_http.sse import SseDecoder, SseEvent
+from tools.streaming_http.sse import SseDecodeError, SseDecoder, SseEvent
 
 
 def chunk_frame(text: str = "hi", **extra: object) -> str:
@@ -147,6 +148,14 @@ def test_sse_bom_cr_terminators_empty_event_names_and_ascii_retry() -> None:
     decoder.feed(b"retry: 250\n\n", 1)
     events = decoder.feed("retry: ٣٢\ndata: a\n\nretry: ²\ndata: b\n\nretry: 7\ndata: c\n\n".encode(), 2)
     assert [(e.data, e.retry_ms) for e in events] == [("a", 250), ("b", 250), ("c", 7)]
+
+
+def test_retry_over_integer_limit_is_a_protocol_error():
+    limit = sys.get_int_max_str_digits()
+    if not limit:
+        pytest.skip("integer conversion limit disabled")
+    with pytest.raises(SseDecodeError, match="retry"):
+        SseDecoder().feed(b"retry: " + b"9" * (limit + 1) + b"\n\n", 1)
 
 
 class _FakeSocket:

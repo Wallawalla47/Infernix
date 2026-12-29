@@ -63,7 +63,7 @@ std::string json_body_model(const std::string& body, bool& stream, bool& parsed,
     stream = false;
     if (model_is_not_text) { *model_is_not_text = false; }
     try {
-        const Json value = Json::parse(body);
+        const Json value = parse_client_json(body);
         parsed           = value.is_object();
         if (!parsed) { return {}; }
         stream = json_or<bool>(value, "stream", false);
@@ -72,7 +72,11 @@ std::string json_body_model(const std::string& body, bool& stream, bool& parsed,
             *model_is_not_text = true;
         }
         return json_or<std::string>(value, "model", "");
-    } catch (const Json::exception&) { return {}; }
+    } catch (const Json::exception&) {
+        return {};
+    } catch (const std::invalid_argument&) {
+        return {};
+    }
 }
 
 // A JSON object body with its `model` set. One nested past kMaxJsonNesting goes out as it came, for

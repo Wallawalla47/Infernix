@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import struct
 
@@ -307,6 +308,23 @@ def test_an_unread_shard_replaced_by_one_of_the_same_size_and_time_is_refused(tm
         assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
         with pytest.raises(ValueError, match="shard changed"):
             store.read_flat("b")
+
+
+@pytest.mark.parametrize("field", ["shape", "dtype", "data_offsets"])
+def test_missing_tensor_fields_are_refused(tmp_path, field):
+    item = {"shape": [1], "dtype": "U8", "data_offsets": [0, 1]}
+    del item[field]
+    header = json.dumps({"w": item}).encode()
+    (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header + bytes(1))
+    with pytest.raises(ValueError, match=field):
+        SafetensorsSource(tmp_path)
+
+
+@pytest.mark.parametrize("header", [{}, {"weight_map": []}, {"weight_map": {"w": 1}}])
+def test_invalid_index_map_is_refused(tmp_path, header):
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(header), encoding="utf-8")
+    with pytest.raises(ValueError, match="weight_map"):
+        SafetensorsSource(tmp_path)
 
 
 def test_overlapping_tensor_spans_in_a_header_are_refused(tmp_path):

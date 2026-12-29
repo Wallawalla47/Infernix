@@ -882,6 +882,14 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         served += status == 200
         check("requests are recorded with the key's name", status == 200 and activity(port)[-1]["key_name"] == "check")
         status, admin_key = call(port, "POST", "/launcher/api/keys", {"name": "admin", "scope": "admin"})
+        nested = None
+        for _ in range(256):
+            nested = [nested]
+        status, _ = call(port, "POST", "/launcher/api/session", {"key": admin_key["secret"], "extra": nested})
+        check("sign-in applies the launcher JSON depth limit", status == 401)
+        status, _ = call(port, "POST", "/v1/chat/completions", {**chat(named_alias, 8), "extra": nested},
+                         headers={"x-api-key": secret})
+        check("generation applies the launcher JSON depth limit before forwarding", status == 400)
         status, refused = call(port, "POST", "/launcher/api/session", {"key": secret})
         check("signing in needs an admin key", status == 401, str(refused)[:100])
         status, session, response = call(port, "POST", "/launcher/api/session", {"key": admin_key["secret"]}, full=True)

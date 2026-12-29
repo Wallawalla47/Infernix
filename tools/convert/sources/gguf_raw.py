@@ -59,44 +59,54 @@ class GgufTensor:
 
 
 class _Cursor:
-    def __init__(self, data: memoryview):
+    def __init__(self, data: memoryview, path: Path):
+        self.path = path
         self.data = data
         self.at = 0
 
+    def require(self, size: int) -> None:
+        if size > len(self.data) - self.at:
+            raise ValueError(f"{self.path}: truncated GGUF header at byte {self.at} or header exceeds read limit")
+
     def take(self, fmt: str):
         size = struct.calcsize(fmt)
+        self.require(size)
         value = struct.unpack_from(fmt, self.data, self.at)
         self.at += size
         return value[0] if len(value) == 1 else value
 
     def string(self) -> str:
         length = self.take("<Q")
+        self.require(length)
         value = bytes(self.data[self.at : self.at + length]).decode("utf-8")
         self.at += length
         return value
 
-    def value(self, kind: int):
+    def value(self, kind: int, depth: int = 0):
         if kind in _SCALARS:
             return self.take(_SCALARS[kind])
         if kind == _STRING:
             return self.string()
         if kind == _ARRAY:
+            if depth >= 64:
+                raise ValueError(f"{self.path}: GGUF metadata array nesting exceeds 64 levels")
             inner = self.take("<I")
             count = self.take("<Q")
             if inner in _SCALARS and inner != 7:
                 fmt = _SCALARS[inner]
                 size = struct.calcsize(fmt)
+                self.require(size * count)
                 values = np.frombuffer(self.data, dtype=np.dtype(fmt), count=count, offset=self.at)
                 self.at += size * count
                 return values.tolist()
-            return [self.value(inner) for _ in range(count)]
+            return [self.value(inner, depth + 1) for _ in range(count)]
         raise ValueError(f"unknown GGUF metadata type {kind}")
 
 
 def _parse(path: Path) -> tuple[dict, list[GgufTensor]]:
     with path.open("rb") as stream:
         head = stream.read(1 << 26)  # metadata of these files is a few MB; tokenizer arrays included
-    cursor = _Cursor(memoryview(head))
+    cursor = _Cursor(memoryview(head), path)
     if cursor.take("4s") != _MAGIC:
         raise ValueError(f"{path}: not a GGUF file")
     version = cursor.take("<I")

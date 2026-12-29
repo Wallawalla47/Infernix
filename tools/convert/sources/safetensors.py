@@ -95,9 +95,12 @@ class SafetensorsSource:
             )
             if index.is_file():
                 data = _load_json(index.read_text(encoding="utf-8"), index)
+                mapping = data.get("weight_map") if isinstance(data, dict) else None
+                if not isinstance(mapping, dict) or not all(isinstance(file, str) for file in mapping.values()):
+                    raise ValueError(f"{index}: expected a weight_map of tensor names to shard names")
                 self.weight_map = {
                     name: index.parent / file
-                    for name, file in data["weight_map"].items()
+                    for name, file in mapping.items()
                 }
                 # Shards are first read lazily, possibly hours later: note which file every shard that exists now
                 # is, so a refresh of the model directory cannot mix generations. Size and time alone do not tell: a
@@ -149,13 +152,22 @@ class SafetensorsSource:
             if length > file_bytes - 8:
                 raise ValueError(f"{file}: safetensors header exceeds file")
             data = _load_json(stream.read(length), file)
+        if not isinstance(data, dict):
+            raise ValueError(f"{file}: expected a safetensors header object")
         result = {}
         spans: list[tuple[int, int, str]] = []
         for name, item in data.items():
             if name == "__metadata__":
                 continue
-            begin, end = item["data_offsets"]
-            dims = tuple(item["shape"])
+            if not isinstance(item, dict) or not isinstance(item.get("dtype"), str):
+                raise ValueError(f"{file}/{name}: invalid or missing dtype")
+            offsets, shape = item.get("data_offsets"), item.get("shape")
+            if not isinstance(offsets, list) or len(offsets) != 2 or not all(type(i) is int for i in offsets):
+                raise ValueError(f"{file}/{name}: invalid or missing data_offsets")
+            if not isinstance(shape, list) or not all(type(i) is int and i >= 0 for i in shape):
+                raise ValueError(f"{file}/{name}: invalid or missing shape")
+            begin, end = offsets
+            dims = tuple(shape)
             if not 0 <= begin <= end <= file_bytes - length - 8:
                 raise ValueError(f"{file}/{name}: invalid source range")
             if begin < end:
