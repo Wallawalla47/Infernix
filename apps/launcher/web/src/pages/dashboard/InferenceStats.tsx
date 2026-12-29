@@ -7,7 +7,7 @@ import { Hint } from "@/components/ui/tooltip";
 import type { StatsRow } from "@/lib/api-types";
 import { useLive } from "@/lib/events";
 import { formatInt, formatRatio, formatSeconds, formatTokS } from "@/lib/format";
-import { dashboardStats } from "@/lib/stats";
+import { dashboardStats, runsExperts } from "@/lib/stats";
 import { cn } from "@/lib/utils";
 
 interface MetricRow {
@@ -83,7 +83,8 @@ export function InferenceStats({ className }: { className?: string }) {
       cell: (row) => fixed(row.batch),
     });
   }
-  if (session.drafted > 0) {
+  // Rows for what the server runs, there before its first request: they do not push the table down later.
+  if (stats.drafter !== null || session.drafted > 0) {
     rows.push({
       label: `${drafter} acceptance`,
       hint: `Accepted / drafted tokens of the model drafter (n-gram rounds excluded); "no drafts" when none of these requests' rounds drafted`,
@@ -118,7 +119,7 @@ export function InferenceStats({ className }: { className?: string }) {
       cell: (row) => formatRatio(row.archive_acceptance),
     });
   }
-  if (session.expert_lookups > 0) {
+  if (runsExperts(metrics)) {
     rows.push({
       label: "Expert VRAM cache hit",
       hint: "Routed experts served from the VRAM expert cache / all routed-expert lookups",
@@ -210,7 +211,8 @@ export function InferenceStats({ className }: { className?: string }) {
             ))}
             <TableRow className="hover:bg-transparent">
               <TableCell className="pl-4 text-muted-foreground">Now</TableCell>
-              <TableCell colSpan={2} className="pr-4 text-right whitespace-normal tabular-nums">
+              {/* One line whatever it says: this row changes with every request. */}
+              <TableCell colSpan={2} className="truncate pr-4 text-right tabular-nums">
                 {busy ? (
                   <span className="font-medium">
                     {formatTokS(live.tok_s)}

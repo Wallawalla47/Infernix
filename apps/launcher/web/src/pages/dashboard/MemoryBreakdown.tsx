@@ -2,7 +2,7 @@
 // from `memory` in its /metrics?format=json: one stacked bar per pool, the server's parts first,
 // then its unnamed memory, other programs and what is free.
 
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import { Gpu, HardDrive, Info, Layers, MemoryStick } from "lucide-react";
 
 import { Card, CardContent } from "@/components/ui/card";
@@ -347,10 +347,10 @@ function LegendItem({ segment, total, note }: { segment: Segment; total: number 
   return (
     <li className="min-w-0">
       <Hint label={<SegmentTip segment={segment} total={total} />}>
-        <span className="inline-flex cursor-default items-center gap-1.5">
+        <span className="flex w-fit max-w-full cursor-default items-center gap-1.5">
           <Swatch segment={segment} />
-          <span className="text-foreground">{segment.label}</span>
-          <span className="text-muted-foreground tabular-nums">
+          <span className="shrink-0 text-foreground">{segment.label}</span>
+          <span className="min-w-0 truncate text-muted-foreground tabular-nums">
             {formatMemory(segment.bytes)}
             {extra.length > 0 ? ` · ${extra.join(" · ")}` : ""}
           </span>
@@ -371,7 +371,10 @@ function PoolBar({
   view: PoolView;
   freeNote?: string;
 }) {
-  const listed = view.segments.filter((segment) => segment.bytes > 0 || segment.kind === "free");
+  // A part stays in the list once it has held something: one that empties and fills again would move the others.
+  const seen = useRef(new Set<string>());
+  for (const segment of view.segments) if (segment.bytes > 0) seen.current.add(segment.id);
+  const listed = view.segments.filter((segment) => segment.kind === "free" || seen.current.has(segment.id));
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
@@ -385,7 +388,11 @@ function PoolBar({
         </span>
       </div>
       <StackedBar label={label} view={view} />
-      <ul className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs" aria-label={`${label} parts`}>
+      {/* Columns of one width: a figure that gains a digit never moves the next part or makes a new line. */}
+      <ul
+        className="grid grid-cols-[repeat(auto-fill,minmax(min(17rem,100%),1fr))] gap-x-4 gap-y-1.5 text-xs"
+        aria-label={`${label} parts`}
+      >
         {listed.map((segment) => (
           <LegendItem key={segment.id} segment={segment} total={view.total} note={segment.kind === "free" ? freeNote : undefined} />
         ))}

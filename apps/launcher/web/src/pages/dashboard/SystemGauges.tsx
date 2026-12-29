@@ -205,9 +205,7 @@ export function SystemGauges() {
           max={100}
           unit="%"
           format={whole}
-          sub={
-            <span>{facts(cpuTemp !== null ? `${whole(cpuTemp)} °C` : null, info ? `${info.cores} cores · ${info.threads} threads` : null) ?? "—"}</span>
-          }
+          sub={[info ? `${info.cores} cores · ${info.threads} threads` : "—", cpuTemp !== null ? `${whole(cpuTemp)} °C` : null]}
           footer={<Spark series={series.cpu} label="CPU" format={(v) => `${whole(v)}%`} domain={[0, 100]} />}
         />
         <GaugeCard
@@ -218,12 +216,10 @@ export function SystemGauges() {
           unit="%"
           format={whole}
           {...memoryLimits(ramTotal)}
-          sub={
-            <>
-              <span>{ramUsed !== null && ramTotal !== null ? `${(ramUsed / GiB).toFixed(1)} of ${formatGiB(ramTotal, 0)}` : "—"}</span>
-              {server ? <span>server {formatGiB(server.working_set)}</span> : null}
-            </>
-          }
+          sub={[
+            ramUsed !== null && ramTotal !== null ? `${(ramUsed / GiB).toFixed(1)} of ${formatGiB(ramTotal, 0)}` : "—",
+            server ? `server ${formatGiB(server.working_set)}` : null,
+          ]}
           footer={<Spark series={series.ram} label="RAM in use" format={(v) => `${whole(v)}%`} domain={[0, 100]} />}
         />
         {showGpu ? (
@@ -235,7 +231,7 @@ export function SystemGauges() {
               max={100}
               unit="%"
               format={whole}
-              sub={<span>{facts(gpuTemp !== null ? `${whole(gpuTemp)} °C` : null, power !== null ? `${whole(power)} W` : null) ?? "—"}</span>}
+              sub={[facts(gpuTemp !== null ? `${whole(gpuTemp)} °C` : null, power !== null ? `${whole(power)} W` : null) ?? "—"]}
               footer={<Spark series={series.gpu} label="GPU" format={(v) => `${whole(v)}%`} domain={[0, 100]} />}
             />
             <GaugeCard
@@ -245,11 +241,7 @@ export function SystemGauges() {
               max={100}
               unit="%"
               format={whole}
-              sub={
-                <span>
-                  {vramUsed !== null && vramTotal !== null ? `${(vramUsed / GiB).toFixed(1)} of ${formatGiB(vramTotal, 0)}` : "—"}
-                </span>
-              }
+              sub={[vramUsed !== null && vramTotal !== null ? `${(vramUsed / GiB).toFixed(1)} of ${formatGiB(vramTotal, 0)}` : "—"]}
               footer={<Spark series={series.vram} label="VRAM in use" format={(v) => `${whole(v)}%`} domain={[0, 100]} />}
             />
           </>
@@ -264,9 +256,8 @@ export function SystemGauges() {
             unit="°C"
             format={whole}
             {...CPU_TEMP_LIMITS}
-            sub={
-              <>
-                <Hint label={cpuHint}>
+            sub={[
+                <Hint key="source" label={cpuHint}>
                   <span className="cursor-default underline decoration-dotted underline-offset-4">
                     {cpuNote === "hwinfo-sharing-off"
                       ? "HWiNFO not sharing"
@@ -276,10 +267,9 @@ export function SystemGauges() {
                           ? "motherboard zone"
                           : "package"}
                   </span>
-                </Hint>
-                {series.cpuTemp.peak !== null ? <span>peak {whole(series.cpuTemp.peak)} °C</span> : null}
-              </>
-            }
+                </Hint>,
+                series.cpuTemp.peak !== null ? `peak ${whole(series.cpuTemp.peak)} °C` : null,
+            ]}
             footer={<Spark series={series.cpuTemp} label="CPU temperature" format={(v) => `${whole(v)} °C`} domain={[0, 100]} />}
           />
         ) : null}
@@ -294,11 +284,9 @@ export function SystemGauges() {
               unit="°C"
               format={whole}
               {...GPU_TEMP_LIMITS}
-              sub={
-                <span>
-                  {facts(fan !== null ? `fan ${whole(fan)}%` : null, series.gpuTemp.peak !== null ? `peak ${whole(series.gpuTemp.peak)} °C` : null) ?? "—"}
-                </span>
-              }
+              sub={[
+                facts(fan !== null ? `fan ${whole(fan)}%` : null, series.gpuTemp.peak !== null ? `peak ${whole(series.gpuTemp.peak)} °C` : null) ?? "—",
+              ]}
               footer={<Spark series={series.gpuTemp} label="GPU temperature" format={(v) => `${whole(v)} °C`} domain={[0, 100]} />}
             />
             <GaugeCard
@@ -308,11 +296,7 @@ export function SystemGauges() {
               max={powerMax}
               unit="W"
               format={whole}
-              sub={
-                <span>
-                  {facts(powerLimit !== null ? `of ${whole(powerLimit)} W` : "no power limit reported", clock !== null ? `${clock} MHz` : null)}
-                </span>
-              }
+              sub={[powerLimit !== null ? `of ${whole(powerLimit)} W` : "no power limit reported", clock !== null ? `${clock} MHz` : null]}
               footer={<Spark series={series.power} label="GPU power" format={(v) => `${whole(v)} W`} domain={[0, powerMax]} />}
             />
             <GaugeCard
@@ -323,7 +307,7 @@ export function SystemGauges() {
               max={rxMax}
               unit="GB/s"
               format={oneDecimal}
-              sub={<span>{facts(link ?? formatByteRate(rx), series.rx.peak !== null ? `peak ${series.rx.peak.toFixed(1)}` : null)}</span>}
+              sub={[facts(link ?? formatByteRate(rx), series.rx.peak !== null ? `peak ${series.rx.peak.toFixed(1)}` : null)]}
               footer={<Spark series={series.rx} label="Host to GPU" format={(v) => `${v.toFixed(2)} GB/s`} />}
             />
             <GaugeCard
@@ -334,7 +318,7 @@ export function SystemGauges() {
               max={txMax}
               unit="GB/s"
               format={oneDecimal}
-              sub={<span>{facts(link ?? formatByteRate(tx), series.tx.peak !== null ? `peak ${series.tx.peak.toFixed(1)}` : null)}</span>}
+              sub={[facts(link ?? formatByteRate(tx), series.tx.peak !== null ? `peak ${series.tx.peak.toFixed(1)}` : null)]}
               footer={<Spark series={series.tx} label="GPU to host" format={(v) => `${v.toFixed(2)} GB/s`} />}
             />
           </>

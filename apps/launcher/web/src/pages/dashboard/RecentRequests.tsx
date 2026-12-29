@@ -150,11 +150,11 @@ export function RecentRequests({ className }: { className?: string }) {
       </CardHeader>
       <CardContent className="px-0">
         {rows.length === 0 ? (
-          <div className="mx-4 flex h-32 items-center justify-center rounded-lg border border-dashed text-sm text-muted-foreground">
+          <div className="mx-4 flex h-[340px] items-center justify-center rounded-lg border border-dashed text-sm text-muted-foreground">
             No requests yet
           </div>
         ) : (
-          <Table containerClassName="max-h-[340px] overflow-y-auto">
+          <Table containerClassName="h-[340px] overflow-y-auto">
             <TableHeader className="sticky top-0 z-10 bg-card">
               <TableRow className="hover:bg-transparent">
                 <Head className="pl-4">Time</Head>

@@ -96,6 +96,15 @@ export function deriveStatsRow(rows: readonly MetricsRequestRow[]): StatsRow {
   };
 }
 
+/** Whether the server looks routed experts up in a VRAM cache: known from what it holds before its first request. */
+export function runsExperts(metrics: MetricsSnapshot): boolean {
+  const stats = metrics.session_stats;
+  return (
+    metrics.memory?.device.parts.some((part) => part.key === "experts") === true ||
+    (stats ? stats.session.expert_lookups > 0 : metrics.requests.some((row) => row.expert_lookups > 0))
+  );
+}
+
 export function dashboardStats(metrics: MetricsSnapshot): DashboardStats {
   const server = metrics.session_stats;
   if (server) {

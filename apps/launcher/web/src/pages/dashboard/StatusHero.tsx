@@ -33,12 +33,13 @@ import { useLive } from "@/lib/events";
 import { formatContext, formatUptime, quantizationLabel } from "@/lib/format";
 import { useEndpoints, useLibrary, useNow, useSettings } from "@/lib/hooks";
 import { findConfig, findModel } from "@/lib/library";
+import { cn } from "@/lib/utils";
 
-function Chip({ label, value }: { label: string; value: string }) {
+function Chip({ label, value, className }: { label: string; value: string; className?: string }) {
   return (
     <span className="inline-flex items-center gap-1.5 rounded-md border bg-background/50 px-2 py-0.5 text-xs">
       <span className="text-muted-foreground">{label}</span>
-      <span className="font-medium tabular-nums">{value}</span>
+      <span className={cn("font-medium tabular-nums", className)}>{value}</span>
     </span>
   );
 }
@@ -97,6 +98,8 @@ export function StatusHero() {
       : instance?.config_name && instance.config_name !== "Default"
         ? instance.config_name
         : null;
+  // The configuration's own idle limit, else the setting; 0: never.
+  const idleMinutes = config?.idle_unload_min ?? settings?.idle_unload_min ?? 0;
   const idleFor =
     state === "ready" && instance && instance.idle_unload_at !== null && instance.in_flight === 0 && instance.waiting === 0
       ? Math.max(0, instance.idle_unload_at - now)
@@ -313,8 +316,9 @@ export function StatusHero() {
 
       <div className="flex flex-col gap-2 border-t px-4 pt-3 text-xs lg:flex-row lg:items-center lg:justify-between">
         <div className="flex flex-wrap items-center gap-1.5 empty:hidden">
-          {state === "ready" && instance?.ready_at ? <Chip label="Running for" value={formatUptime(now - instance.ready_at)} /> : null}
-          {idleFor !== null ? <Chip label="Unloads" value={`${untilUnload(idleFor)} if idle`} /> : null}
+          {state === "ready" && instance?.ready_at ? (
+            <Chip label="Running for" value={formatUptime(now - instance.ready_at)} className="min-w-[7ch]" />
+          ) : null}
           {engine ? <Chip label="Context" value={formatContext(engine.max_context)} /> : null}
           {engine ? <Chip label="Concurrent requests" value={String(engine.max_concurrency)} /> : null}
           {engine ? <Chip label="KV cache" value={engine.kv} /> : null}
@@ -329,6 +333,14 @@ export function StatusHero() {
             </Hint>
           ) : null}
           {!engine && model ? <Chip label="Context" value={formatContext((config ?? model.config).context_length)} /> : null}
+          {/* Last, and there while requests run too, so the others stay where they are. */}
+          {state === "ready" && !attached && (idleFor !== null || idleMinutes > 0) ? (
+            <Chip
+              label="Unloads"
+              value={idleFor !== null ? `${untilUnload(idleFor)} if idle` : `after ${idleMinutes} min idle`}
+              className="min-w-[17ch]"
+            />
+          ) : null}
         </div>
         <div className="flex min-w-0 flex-wrap gap-x-5 gap-y-1">
           {[["OpenAI", endpoints.openai], ["Anthropic", endpoints.anthropic]].map(([name, url]) => (

@@ -217,7 +217,7 @@ export function Gauge({
 const TONE_WORD: Record<Exclude<GaugeTone, "normal">, string> = { warning: "High", critical: "Critical" };
 
 /** A dial in a card: title (with an optional explanation), the dial, sub-labels and an optional
- * history sparkline beneath. A reading past a limit is named top right ("High", "Critical"). */
+ * history sparkline beneath. A reading past a limit is named in the dial's corner ("High", "Critical"). */
 export function GaugeCard({
   title,
   icon: Icon,
@@ -231,10 +231,12 @@ export function GaugeCard({
   title: string;
   icon?: LucideIcon;
   hint?: ReactNode;
-  /** Top-right slot (a badge); a reading past a limit takes it. */
+  /** A badge in the dial's top right corner; a reading past a limit takes it. It lies over the dial, so the card keeps
+   * its size when the badge comes and goes. */
   aside?: ReactNode;
-  /** Lines under the dial ("Session 142 tok/s"). */
-  sub?: ReactNode;
+  /** The lines under the dial ("Session 142 tok/s"), one entry each and never wrapped. Room for two is always kept, so
+   * the card keeps its size when a line has nothing to say. */
+  sub?: ReactNode[];
   /** Under everything, e.g. a sparkline. */
   footer?: ReactNode;
 }) {
@@ -254,14 +256,20 @@ export function GaugeCard({
           <span className="[overflow-wrap:anywhere]">{title}</span>
           {hint ? <HelpTip title={title}>{hint}</HelpTip> : null}
         </span>
-        {tone !== "normal" ? <Badge variant={tone === "critical" ? "critical" : "warning"}>{TONE_WORD[tone]}</Badge> : aside}
       </div>
-      <div className="px-2">
+      <div className="relative px-2">
         <Gauge label={title} {...gauge} />
+        <div className="absolute top-0 right-2 flex">
+          {tone !== "normal" ? <Badge variant={tone === "critical" ? "critical" : "warning"}>{TONE_WORD[tone]}</Badge> : aside}
+        </div>
       </div>
       {sub ? (
-        <div className="flex min-h-4 flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 px-3 text-center text-[11px] text-muted-foreground tabular-nums [&>*+*]:before:mr-1.5 [&>*+*]:before:opacity-60 [&>*+*]:before:content-['·']">
-          {sub}
+        <div className="min-h-8 px-1.5 text-center text-[11px] leading-4 text-muted-foreground tabular-nums">
+          {sub.map((line, index) => (
+            <div key={index} className="truncate">
+              {line}
+            </div>
+          ))}
         </div>
       ) : null}
       {footer ? <div className="mt-1 px-1">{footer}</div> : null}

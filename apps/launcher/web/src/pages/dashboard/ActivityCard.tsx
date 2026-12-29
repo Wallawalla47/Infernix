@@ -57,19 +57,19 @@ function ProgressLine({ progress }: { progress: RequestProgress }) {
         tone={decoding ? "muted" : "primary"}
         aria-label={`Prompt ${Math.round(promptShare * 100)}% processed`}
       />
-      <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground tabular-nums">
+      <div className="flex items-center gap-x-2 text-[11px] whitespace-nowrap text-muted-foreground tabular-nums">
         {queued ? (
-          <span>queued in the server</span>
+          <span className="shrink-0">queued in the server</span>
         ) : decoding ? (
-          <span className="text-foreground">decoding · {formatCount(progress.output_tokens)} tokens out</span>
+          <span className="shrink-0 text-foreground">decoding · {formatCount(progress.output_tokens)} tokens out</span>
         ) : (
-          <span className="text-foreground">prefill {Math.floor(promptShare * 100)}%</span>
+          <span className="shrink-0 text-foreground">prefill {Math.floor(promptShare * 100)}%</span>
         )}
-        <span>
+        <span className="min-w-0 truncate">
           prompt {formatCount(progress.processed_tokens)} / {formatCount(total)}
           {progress.cached_tokens > 0 ? ` (${formatCount(progress.cached_tokens)} cached)` : ""}
         </span>
-        <span className="ml-auto">{formatMs(progress.elapsed_ms)}</span>
+        <span className="ml-auto shrink-0">{formatMs(progress.elapsed_ms)}</span>
       </div>
     </div>
   );
@@ -102,14 +102,14 @@ export function ActivityCard({ className }: { className?: string }) {
       </CardHeader>
       <CardContent className="px-0">
         {records.length === 0 ? (
-          <div className="mx-4 flex h-32 flex-col items-center justify-center gap-1 rounded-lg border border-dashed px-4 text-center text-sm text-muted-foreground">
+          <div className="mx-4 flex h-[340px] flex-col items-center justify-center gap-1 rounded-lg border border-dashed px-4 text-center text-sm text-muted-foreground">
             <span>No API requests yet.</span>
             <span className="text-xs">
               Point a coding tool at <code className="font-mono">{endpoints.openai}</code>
             </span>
           </div>
         ) : (
-          <ul className="max-h-[340px] divide-y overflow-y-auto border-y text-sm">
+          <ul className="h-[340px] divide-y overflow-y-auto border-y text-sm">
             {records.map((record) => {
               const routed = record.routed_by && record.routed_by !== "name" ? ROUTED[record.routed_by] : undefined;
               const served = servedBy(record, library);

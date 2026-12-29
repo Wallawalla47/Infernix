@@ -5,7 +5,7 @@ import { GaugeCard, useGrowingMax } from "@/components/Gauge";
 import { Badge } from "@/components/ui/badge";
 import { useLive } from "@/lib/events";
 import { formatRateNumber, formatSeconds } from "@/lib/format";
-import { dashboardStats, isCompleted } from "@/lib/stats";
+import { dashboardStats, isCompleted, runsExperts } from "@/lib/stats";
 
 function maxOf(values: (number | null)[]): number | null {
   let best: number | null = null;
@@ -48,8 +48,9 @@ export function InferenceGauges() {
   const prefillMax = useGrowingMax(maxOf([recent?.prefill_tok_s ?? null, peaks.prefill]), 12_000);
   const ttftMax = useGrowingMax(maxOf([recent?.ttft_s ?? null, peaks.ttft]), 10);
 
-  const showExperts = session !== null && session.expert_lookups > 0;
-  const showDrafter = session !== null && session.drafted > 0;
+  // From what the server runs, not from its first request on: a dial that joined then would move the others.
+  const showExperts = metrics !== null && runsExperts(metrics);
+  const showDrafter = stats !== null && (stats.drafter !== null || stats.session.drafted > 0);
   const drafter = stats?.drafter ? stats.drafter.toUpperCase() : "Drafter";
   const empty = metrics === null;
 
@@ -88,13 +89,10 @@ export function InferenceGauges() {
           unit="tok/s"
           format={formatRateNumber}
           aside={generating ? <Badge variant="accent">live</Badge> : null}
-          sub={
-            <>
-              {generating ? <span>Last 10 {formatRateNumber(recent?.decode_tok_s)}</span> : null}
-              <span>Session {formatRateNumber(session?.decode_tok_s)}</span>
-              {peaks.decode !== null ? <span>best {formatRateNumber(peaks.decode)}</span> : null}
-            </>
-          }
+          sub={[
+            `Session ${formatRateNumber(session?.decode_tok_s)} · best ${formatRateNumber(peaks.decode)}`,
+            `${stats?.recentLabel ?? "Last 10"} ${formatRateNumber(recent?.decode_tok_s)}`,
+          ]}
         />
         <GaugeCard
           title="Prefill"
@@ -104,12 +102,7 @@ export function InferenceGauges() {
           max={prefillMax}
           unit="tok/s"
           format={formatRateNumber}
-          sub={
-            <>
-              <span>Session {formatRateNumber(session?.prefill_tok_s)}</span>
-              {peaks.prefill !== null ? <span>best {formatRateNumber(peaks.prefill)}</span> : null}
-            </>
-          }
+          sub={[`Session ${formatRateNumber(session?.prefill_tok_s)}`, `best ${formatRateNumber(peaks.prefill)}`]}
         />
         <GaugeCard
           title="Time to first token"
@@ -119,12 +112,7 @@ export function InferenceGauges() {
           max={ttftMax}
           unit="s"
           format={secondsText}
-          sub={
-            <>
-              <span>Session {formatSeconds(session?.ttft_s)}</span>
-              {peaks.ttft !== null ? <span>slowest {formatSeconds(peaks.ttft)}</span> : null}
-            </>
-          }
+          sub={[`Session ${formatSeconds(session?.ttft_s)}`, `slowest ${formatSeconds(peaks.ttft)}`]}
         />
         <GaugeCard
           title="Prompt cache hit"
@@ -135,7 +123,7 @@ export function InferenceGauges() {
           unit="%"
           format={pctText}
           tickFormat={(value) => String(Math.round(value))}
-          sub={<span>Session {session?.cache_hit_rate != null ? `${pctText(session.cache_hit_rate * 100)}%` : "—"}</span>}
+          sub={[`Session ${session?.cache_hit_rate != null ? `${pctText(session.cache_hit_rate * 100)}%` : "—"}`]}
         />
         {showExperts && session ? (
           <GaugeCard
@@ -147,7 +135,7 @@ export function InferenceGauges() {
             unit="%"
             format={pctText}
             tickFormat={(value) => String(Math.round(value))}
-            sub={<span>Session {session.expert_hit_rate !== null ? `${pctText(session.expert_hit_rate * 100)}%` : "—"}</span>}
+            sub={[`Session ${session.expert_hit_rate !== null ? `${pctText(session.expert_hit_rate * 100)}%` : "—"}`]}
           />
         ) : null}
         {showDrafter && session ? (
@@ -160,17 +148,12 @@ export function InferenceGauges() {
             unit="%"
             format={pctText}
             tickFormat={(value) => String(Math.round(value))}
-            sub={
-              <>
-                <span>Session {session.acceptance !== null ? `${pctText(session.acceptance * 100)}%` : "—"}</span>
-                {session.accepted_per_round !== null ? (
-                  <span>
-                    {session.accepted_per_round.toFixed(2)}
-                    {session.rounds ? ` of ${(session.drafted / session.rounds).toFixed(2)}` : ""} a round
-                  </span>
-                ) : null}
-              </>
-            }
+            sub={[
+              `Session ${session.acceptance !== null ? `${pctText(session.acceptance * 100)}%` : "—"}`,
+              session.accepted_per_round !== null
+                ? `${session.accepted_per_round.toFixed(2)}${session.rounds ? ` of ${(session.drafted / session.rounds).toFixed(2)}` : ""} a round`
+                : null,
+            ]}
           />
         ) : null}
       </div>
