@@ -2799,6 +2799,17 @@ private:
         }
     }
 
+    // Whether this cycle's prompt unit ends its prompt, as the Program foresees it.
+    [[nodiscard]] bool next_unit_begins_reply() const {
+        auto lanes = slots_;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (!runnable_units_[lane] || (lanes[lane] && lanes[lane]->cancelled.load(std::memory_order_acquire))) { lanes[lane].reset(); }
+        }
+        const auto next = prefill_primary_ ? prefill_primary_ : scheduler_.next_prefill(lanes, max_concurrency_);
+        return next && lanes[*next] && lanes[*next]->sequence && lanes[*next]->is_prefilling() &&
+               instance_.program->prefill_may_complete(*lanes[*next]->sequence);
+    }
+
     enum class ReservationScope { Round, Prefill };
 
     // Reserves this cycle's units, the progress owner's first (resource-scheduling §5.1). Under
@@ -3843,6 +3854,7 @@ private:
                     }
                     decode = selected;
                 }
+                if (!decode.empty() && scheduler_.hold_round(next_unit_begins_reply())) { decode = {}; }
                 if (!decode.empty()) {
                     set_host_work_class(HostWorkClass::Decode, decode.lane_span());
                     const ServiceMark mark = service_mark();

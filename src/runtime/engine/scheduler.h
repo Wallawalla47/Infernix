@@ -256,6 +256,15 @@ public:
         return next_prefill(runnable, concurrency);
     }
 
+    // Whether a cycle leaves out its decode round, so that the prompt call behind it runs at once. `begins`: that call ends a prompt, so its
+    // request writes its first token a round sooner, and shares the next round with the others. They wait for the call in either order.
+    // Not where a prompt or replay call ran since the last round, so a reply still pauses for one such call at most, and not during a
+    // service turn.
+    [[nodiscard]] bool hold_round(bool begins) noexcept {
+        called_since_round_ = begins && !called_since_round_ && !progress_owner(); // a round that is not held runs now
+        return called_since_round_;
+    }
+
     // Whether a resident has finished and gives its lane and pages back at the next cycle boundary (the
     // Engine settles terminal requests there). A unit short of capacity waits for that release instead of
     // pausing a resident for it or reporting a capacity contract error: the releaser exists.
@@ -274,6 +283,7 @@ public:
     template <class Slots>
     void prefill_executed(std::uint32_t lane, std::uint32_t concurrency, const Slots& slots,
                           std::uint32_t tokens, bool decision = false, std::uint32_t served_together = 0) noexcept {
+        called_since_round_ = true;
         if (!decision) { prefill_cursor_ = (lane + 1U) % concurrency; }
         for (std::uint32_t other = 0; other < concurrency; ++other) {
             const auto& request = slots[other];
@@ -603,6 +613,7 @@ private:
 
     std::uint64_t last_control_key_    = 0; // the round group and span length the last control unit ran
     std::uint32_t prefill_cursor_      = 0;
+    bool called_since_round_           = false; // a prompt or replay call ran, or is about to, since the last decode round (hold_round)
     // Per lane: the request that has waited for prefill units there, and the tokens other lanes
     // prefilled meanwhile (next_prefill's ageing).
     std::array<std::uint64_t, kMaximumConcurrency> prefill_waiter_{};

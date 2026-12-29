@@ -554,6 +554,27 @@ void test_prefill_order() {
 // can run. An owner the Program blocks (on Qwen3.8-Flash-Next a prefilling lane behind another lane's layer walk) is
 // absent from the runnable view: the permit then goes to the lane it waits behind, which would otherwise never
 // advance, and neither would the owner; its turn is not spent meanwhile.
+// A decode round lets a prompt call that begins a reply go first, but not where another prompt call ran since the last round, nor during a
+// service turn.
+void test_held_rounds() {
+    Scheduler scheduler;
+    require(!scheduler.hold_round(false), "a round waited for a prompt call that begins no reply");
+    require(scheduler.hold_round(true), "a round ran before the call that begins a reply");
+    require(!scheduler.hold_round(true), "two rounds were held in a row");
+    require(scheduler.hold_round(true), "a round ran before the call that begins a reply, one round later");
+    require(!scheduler.hold_round(false) && scheduler.hold_round(true), "a round that ran did not end the wait");
+    require(!scheduler.hold_round(false), "a round waited for a prompt call that begins no reply");
+    Slots slots{};
+    slots[0] = request(7, Request::Phase::Prefill);
+    slots[1] = request(8, Request::Phase::Decode);
+    for (const auto& value : {slots[0], slots[1]}) { admit(scheduler, value); }
+    scheduler.prefill_executed(0, 2, slots, 1024); // a long prompt's call before its last
+    require(!scheduler.hold_round(true), "a reply paused for two calls of a prompt");
+    require(scheduler.hold_round(true) && !scheduler.hold_round(false), "a round ran before the call that begins a reply");
+    scheduler.require_progress(8);
+    require(scheduler.progress_owner() == 8U && !scheduler.hold_round(true), "a round was held during a service turn");
+}
+
 void test_blocked_owner_leaves_the_prefill_permit() {
     Scheduler scheduler;
     Slots slots{};
@@ -981,6 +1002,7 @@ int main() {
         test_ended_owner_ends_the_pressure();
         test_bounded_service_under_continuous_contention();
         test_prefill_order();
+        test_held_rounds();
         test_blocked_owner_leaves_the_prefill_permit();
         test_finished_resident_is_a_pending_release();
         test_decode_and_control_membership();

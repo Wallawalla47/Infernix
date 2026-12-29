@@ -158,7 +158,11 @@ block, counted as restored); Replay and recovering requests keep one chunk
 ([model quality §6.7](model-quality.md#67-fast-path-registry)).
 
 Each cycle runs one Control/Decode batch before its prefill turn, so a decoding lane beside a long
-prompt waits one prefill unit between rounds. Qwen3.8-Flash-Next shortens that wait without
+prompt waits one prefill unit between rounds. A cycle whose prefill unit ends its prompt leaves its
+decode round out (`Scheduler::hold_round`): the new request then draws its first token a round sooner and
+shares the next round, and the decoding lanes wait for that unit in either order. It does so only where no
+prefill or Replay unit ran since the last round, so they never wait for two, and not during a service
+turn. The order changes no request's output. Qwen3.8-Flash-Next shortens that wait without
 changing the units: while another lane decodes, each layer-walk step enqueues about 4,096 tokens
 of one-call work (`kWalkStepTokensBesideDecode`) instead of one call's; a step boundary only
 changes when work is enqueued, never a bit (candidates TX-12, measured below). A decode share,
