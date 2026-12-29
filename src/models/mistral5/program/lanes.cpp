@@ -413,6 +413,20 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
         time();
         return result;
     }
+    if (const int second = second_boundary(s, n)) {
+        const auto spare = 1U - s.lane;
+        run_boundaries(s, n, second, spare);
+        result.processed_prompt_tokens = n + second;
+        index_copies(s.lane, l.processed + result.processed_prompt_tokens);
+        sync();
+        if (route_columns_) { settle_experts({}, true); }
+        l.processed += n;
+        capture_prefix(l, spare);
+        l.processed += second;
+        capture_prefix(l, s.lane);
+        time();
+        return result;
+    }
     result.processed_prompt_tokens = n;
     result.complete = l.processed + n == l.prompt;
     const bool sample = result.complete && l.options.requested_output_tokens != 0;

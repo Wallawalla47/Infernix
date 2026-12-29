@@ -16,6 +16,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -721,6 +722,72 @@ void draft_rows(const char* path) {
     std::puts("PASS trees of copies and MTP drafts");
 }
 
+// One cold chat, then branches after the system prompt and after the tools.
+// The first branch reads the idle slot's image, the second the original lane's.
+void grouped_boundaries(const char* path, bool mtp) {
+    EngineOptions o;
+    o.artifact_path = path;
+    o.max_context = o.prefill_chunk = 8192;
+    o.max_concurrency = 2;
+    o.expert_state_off = true;
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.kv_capacity = KvCapacityPolicy::automatic();
+    o.context_cache.enabled = true;
+    o.context_cache.host_capacity_bytes = 1024ULL << 20;
+    if (mtp) {
+        o.speculative.backend = SpeculativeBackend::Mtp;
+        o.speculative.draft_tokens = 3;
+    }
+    std::string system, description;
+    for (int i = 0; i < 320; ++i) {
+        system += " Read each file before making changes.";
+        description += " Return the contents of a file.";
+    }
+    const auto replay = [&](bool group) {
+        o.prefill_groups = group;
+        auto engine = infernix::test::start_engine(o);
+        const auto words = engine.tokenize_text("Paris is the capital of France.");
+        RequestOptions forced;
+        forced.tool_choice.constraints = ToolConstraintMode::Automatic; // non-strict schema, raw teacher-forced draws
+        forced.output.raw = true;
+        forced.stop.include_model_defaults = false;
+        forced.execution.requested_output_tokens = 3;
+        forced.execution.sampling.temperature = 0.0F;
+        forced.execution.constraint.steps = {{words[1]}, {words[2]}, {words[3]}};
+        forced.execution.constraint.capture_logits = true;
+        std::array<GenerationResult, 3> results;
+        for (int i = 0; i < 3; ++i) {
+            const std::string name = i == 1 ? "inspect" : "read";
+            const auto tool = R"({"type":"function","function":{"name":")" + name +
+                              R"(","description":")" + description + R"(","parameters":{"type":"object"}}})";
+            PromptInput chat;
+            chat.messages.push_back({.role = ChatRole::System, .parts = {{.text = system}}});
+            chat.messages.push_back({.role = ChatRole::User, .parts = {{.text = i == 2 ? "Explain this." : "Read this."}}});
+            chat.options.tool_jsons = {tool};
+            results[i] = engine.generate(engine.prepare(std::move(chat)), forced);
+            check(results[i].constrained_draws.size() == 3, "boundary draws");
+        }
+        check(!results[0].reused_prompt_tokens && results[1].reused_prompt_tokens >= 1536 &&
+              results[2].reused_prompt_tokens >= results[1].reused_prompt_tokens + 1536, "missing chat boundary");
+        return results;
+    };
+    const auto serial = replay(false);
+    const auto shared = replay(true);
+    check(serial[0].engine_timing.prefill_units == shared[0].engine_timing.prefill_units + 1,
+          "the two chat boundaries did not share one call");
+    for (int i = 0; i < 3; ++i) {
+        check(shared[i].reused_prompt_tokens == serial[i].reused_prompt_tokens, "chat boundary moved");
+        for (int j = 0; j < 3; ++j) {
+            const auto& a = serial[i].constrained_draws[j].logits;
+            const auto& b = shared[i].constrained_draws[j].logits;
+            check(a.size() == 262144 && b.size() == a.size() && !std::memcmp(a.data(), b.data(), a.size() * sizeof(float)),
+                  "chat boundary changed logits");
+        }
+    }
+    std::printf("PASS shared chat boundaries (MTP %d): %u and %u tokens reused\n", mtp,
+                shared[1].reused_prompt_tokens, shared[2].reused_prompt_tokens);
+}
+
 // Compare every logit across the staged prompt boundary, with and without a draft history.
 // An active CPU team shares the shorter prompts. Crossing into BF16 would change those logits.
 void grouped_prompts(const char* path, bool mtp) {
@@ -1179,6 +1246,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--groups") {
+            grouped_boundaries(path, true);
+            grouped_boundaries(path, false);
             grouped_prompts(path, true);
             grouped_prompts(path, false);
             return 0;

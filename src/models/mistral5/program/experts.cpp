@@ -57,7 +57,7 @@ static std::uint32_t ahead_slots(int columns) {
     if (columns >= 16384) { return 384; }
     if (columns >= 4096) { return 160; }
     if (columns >= 2048) { return 96; }
-    if (columns >= 1536) { return 64; }
+    if (columns >= kAheadPromptColumns) { return 64; }
     return 0;
 }
 

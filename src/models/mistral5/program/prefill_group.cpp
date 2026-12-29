@@ -7,6 +7,53 @@
 
 namespace infernix::models::mistral5 {
 
+std::span<GdpState> Program::prompt_state(int slot, std::span<GdpState> views) {
+    if (state_.recurrent.size() > views.size()) { throw std::invalid_argument("too many Mistral 5 GDP layers"); }
+    for (std::size_t j = 0; j < state_.recurrent.size(); ++j) {
+        views[j] = {state_.recurrent[j].history.slice(2, slot, 1), state_.recurrent[j].recurrent.slice(3, slot, 1)};
+    }
+    return views.first(state_.recurrent.size());
+}
+
+// Two adjacent shared prefixes (e.g. tools and system instructions) can use one expert pass.
+// Both calls stop short of sampling. Their combined extent must fit the current prompt permit.
+int Program::second_boundary(SequenceHandle s, int first) const noexcept {
+    if (!plan_.prefill_groups || lanes_.size() != 2 || lanes_[1 - s.lane].active || has_context_transaction() ||
+        plan_.state.spec.storage != KvCacheStorage::Int8Group64 || tier_ || first < kAheadPromptColumns) { return 0; }
+    const auto& l = lanes_[s.lane];
+    const auto& taps = l.prefix.taps;
+    if (l.media || l.replay_end || l.restart || !l.options.readout_tokens.empty() ||
+        taps.size() < 2 || !taps[0].boundary || !taps[1].boundary ||
+        taps[0].position != l.processed + first || taps[1].position >= l.prompt ||
+        taps[1].position - l.processed > static_cast<std::uint32_t>(prompt_limit())) { return 0; }
+    const int second = static_cast<int>(taps[1].position - taps[0].position);
+    if (second < kAheadPromptColumns || prompt_experts(first) != PromptExperts::Bf16 ||
+        prompt_experts(second) != PromptExperts::Bf16) { return 0; }
+    return second;
+}
+
+void Program::run_boundaries(SequenceHandle s, int first, int second, int spare) {
+    prefix_->order_lane_reuse(spare);
+    std::array<GdpState, 32> live, saved;
+    const auto own = prompt_state(s.lane, live);
+    const auto middle = prompt_state(spare, saved);
+    const auto ids = plan_.ids.bind(backing_).slice(0, 0, first + second);
+    const auto& l = lane(s);
+    upload_pinned(ids.data, l.tokens.data() + l.processed, ids.bytes(), device_.stream);
+    // Each GDP layer writes the first segment's result into the idle slot and reads it
+    // back for the second. KV stays in the request's pages, in original token order.
+    const std::array parts{
+        TrunkCall::Segment{.first = 0, .columns = first, .recurrent = middle,
+                           .sparse = page_call({&s, 1}, 0, first, false), .initial = own},
+        TrunkCall::Segment{.first = first, .columns = second, .recurrent = own,
+                           .sparse = page_call({&s, 1}, first, second, false, 0, first), .initial = middle}};
+    auto whole = parts.front().sparse;
+    whole.batch.width = first + second;
+    whole.batch.context_bound = parts.back().sparse.batch.context_bound;
+    const auto carry = plan_.mtp ? plan_.carry.bind(backing_).slice(1, spare, 1) : Tensor{};
+    run_mapped({&s, 1}, whole, own, parts, {}, false, false, nullptr, false, nullptr, carry);
+}
+
 int Program::group_unit(SequenceHandle s) const noexcept {
     if (!valid(s)) { return 0; }
     const auto& l = lanes_[s.lane];
@@ -67,7 +114,6 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     std::array<TrunkCall::Segment, kMaxLanes> segments;
     const bool complete = prefill_may_complete(rows.front());
     const auto ids = plan_.ids.bind(backing_);
-    if (state_.recurrent.size() > states[0].size()) { throw std::invalid_argument("too many Mistral 5 GDP layers"); }
     int n = 0;
     for (int i = 0; i < count; ++i) {
         const auto& l = lane(rows[i]);
@@ -75,10 +121,7 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
         const int width = group_unit(rows[i]);
         const auto input = ids.slice(0, n, width);
         upload_pinned(input.data, l.tokens.data() + l.processed, input.bytes(), stream);
-        for (std::size_t j = 0; j < state_.recurrent.size(); ++j) {
-            states[i][j] = {state_.recurrent[j].history.slice(2, slot, 1), state_.recurrent[j].recurrent.slice(3, slot, 1)};
-        }
-        segments[i] = {.first = n, .columns = width, .recurrent = std::span(states[i]).first(state_.recurrent.size()),
+        segments[i] = {.first = n, .columns = width, .recurrent = prompt_state(slot, states[i]),
                        .sparse = page_call({&rows[i], 1}, 0, width, false, i, n)};
         n += width;
     }

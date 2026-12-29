@@ -437,7 +437,9 @@ companions: one prompt a call.
   (automatic on Dense8 with INT8 KV and default activations). Units all stop at their own snapshot or all finish.
   A gate, an image or a prompt readout keeps a lane separate. Each lane retains its own mixer state, KV pages,
   history and expert arithmetic. The group must fit the current prompt workspace, including any loan from the
-  expert cache. CPU-shared units can total at most 4,096 columns. See [Nano design §11](mistral5_nano-design.md#11-decoding-and-prefill).
+  expert cache. CPU-shared units can total at most 4,096 columns. With two lanes, one idle, the Program
+  can also use that lane's image slot to keep an intermediate boundary of a single prefill unit. The
+  original lane owns every KV page and both snapshots. See [Nano design §11](mistral5_nano-design.md#11-decoding-and-prefill).
 - Muse Glimmer admits short prompts, and the short ends of prompts a cached prefix covers, at most 256 tokens a lane.
   Every column takes the kernels a decode round does, so its bits are the ones it has alone
   (`src/models/muse_glimmer/program/prompt_group.h`).

@@ -261,7 +261,9 @@ void Program::capture_generated(Lane& l, std::uint32_t slot, std::uint32_t gain,
 
 bool Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind, bool pausing) {
     auto& p = l.prefix;
-    if (!ledger_.usable() || (flags_ && static_cast<int*>(flags_->data())[slot])) { return false; }
+    // Only the lane image can come from a spare slot. Pages and faults always belong to the request.
+    const auto owner = &l - lanes_.data();
+    if (!ledger_.usable() || (flags_ && static_cast<int*>(flags_->data())[owner])) { return false; }
     const pc::PromptKeys keys{l.tokens, p.reply_hashes.empty() ? p.identity->block_hashes : p.reply_hashes,
                               p.reply_extras.empty() ? p.identity->block_extras : p.reply_extras};
     return paged::capture_ledger(*prefix_, p, keys, l.pages,
@@ -269,7 +271,7 @@ bool Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind, 
                                   .prompt = l.prompt, .background = l.options.background, .resume_point = pausing},
                                  device_.stream, [&](std::size_t i, DeviceKVPageHandle shared) {
         const int page = static_cast<int>(pool_->page_number(shared));
-        auto* row = static_cast<int*>(plan_.pages.bind(backing_).data) + slot * plan_.pages_per_lane;
+        auto* row = static_cast<int*>(plan_.pages.bind(backing_).data) + owner * plan_.pages_per_lane;
         upload_pinned(row + i, &page, sizeof(page), device_.stream);
     });
 }

@@ -407,6 +407,20 @@ individual units, which must agree. Thus four 800-token units still use the exac
 even though one 3,200-token prompt would take the BF16 kernels. Exact groups stop at 4,096 columns and the Program
 checks the loan for their own scratch. BF16 groups can fill the available prompt chunk.
 
+**Two shared boundaries in one prompt.** On a two-lane server with INT8 KV and a pinned expert bank,
+`prefill-groups` also lets a text prompt cover two successive shared boundaries in one call while the
+other lane is idle. Each section must already use BF16 experts and contain at least 1,536 tokens.
+Both must fit together in the current chunk and stop before sampling. A request that arrives during
+the call can wait until the second boundary. No new device storage is reserved.
+
+Each GDP layer reads the request's state, writes the first section's result to the idle slot and reads
+that result for the second section, which writes back to the request. The Program orders reuse of
+the idle slot behind any outstanding snapshot copy. With MTP, it also saves the first section's last
+hidden vector there before the second section advances draft history. Both sections use the original
+lane's attention pages. After the call, the two captures read different state images and publish
+the same prefix positions as separate calls. Remapping a duplicate block always updates the owner's
+page table.
+
 ## 12. Speculation
 
 - **MTP.** `--spec auto` drafts on one to four lanes with INT8 KV and the bundled drafter. One request gets two drafts a round and a third if
@@ -836,6 +850,57 @@ The real-model check `infernix_mistral5_groups_real_test` compares all 262,144 F
 bit for bit with solo calls. It covers MTP and plain decoding, both sides of the expert threshold, and prefix
 restores. A comparison of a cached prompt with an uncached control initially differed because just one of them
 stopped at a snapshot. The test uses the same snapshot policy on both sides with fresh caches.
+
+### 16.11 Two shared boundaries in the agentic replay (29 December)
+
+Compared with `c62fcccff` on the Windows RTX 5090 system of §16.10, CUDA 13.4. Used the
+[agentic replay](../../bench/agentic_ab/README.md), scale 1, corpus `a0c806c5`, temperature 1,
+top-p 0.95 and top-k 20. Dense8 Nano, INT8 KV, two lanes, 160,000 context, `--spec auto`,
+23,808 MiB host cache. Each fresh server started with the same saved 7,207 experts and CPU rates.
+Both builds had 7,646 frames and 32 decode graphs. The build stamp predates both runs.
+
+**Matched cold prompts.** For each seed, divide the combined uncached tokens of A and B by their
+combined client TTFT. Average the three rates equally. Seed 42 comes from the full run. For 43 and
+44 replayed only the opening three requests, treatment first on 43 and control first on 44.
+
+| Seed | Cold tok/s, control → shared | A TTFT (s) | B TTFT (s) | C TTFT (s), 9,751 cached |
+|---|---:|---:|---:|---:|
+| 42 | 8,629 → 9,686 | 7.656 → 6.860 | 5.797 → 5.125 | 1.094 → 1.093 |
+| 43 | 8,596 → 9,644 | 7.719 → 6.938 | 5.797 → 5.109 | 1.141 → 1.109 |
+| 44 | 8,740 → 9,803 | 7.813 → 7.062 | 5.891 → 5.156 | 1.078 → 1.109 |
+
+Cold prefill averaged **8,655 → 9,711 tok/s (+12.2%)**. Mean cold TTFT fell from 6.779 to 6.042 s.
+Each A prompt took six prefill units instead of seven, each B five instead of six. Every opening
+reply matched token for token. C took two units each time. It did not benefit consistently.
+
+**Full replay, seed 42.** One run each, control first. The same 130 turns finished without client
+failures. All 61,496 generated token IDs, prompt lengths, prefix hit lengths, tool counts and finish
+reasons matched. No reply crossed the comparison's 4,000-token exclusion threshold.
+
+| Metric | Control | Shared boundaries |
+|---|---:|---:|
+| Wall time (s) | 320.29 | 318.93 |
+| Mean / median / p90 client TTFT (s) | 1.1875 / 0.8050 / 2.3502 | 1.1821 / 0.8125 / 2.3693 |
+| Continuing mean TTFT (s) | 1.0036 | 1.0089 |
+| Sum of request prefill / queue times (s) | 82.92 / 62.67 | 81.67 / 63.22 |
+| Decode tok/s, alone / per overlapping reply / all writing time | 382.89 / 242.83 / 339.95 | 384.96 / 242.24 / 339.77 |
+| Longest output pause (s) | 1.739 | 1.742 |
+| Cache hit rate | 90.95% | 90.95% |
+
+Only two prompts used one fewer prefill unit. Across all requests TTFT fell on 44, tied on 15 and rose
+on 71. The largest gain was 796 ms on A's initial request. The largest loss was 250 ms on explore-1's
+last turn, including 229 ms more queue time. Server prefill rose on 106 requests, at worst by 203 ms
+on C#7. The small overall wall-time and decode changes have no repeatability estimate.
+
+The real-model group test also compares the original prompt and two branches with grouping off and on.
+The branches restored 2,243 and 4,515 tokens. All 262,144 logits at each of three forced draws matched
+bit for bit on every request, with and without MTP.
+
+**Rejected alternatives.** Adaptive drafting up to three positions on both lanes took 320.75 s on
+the same full seed, p90 TTFT 2.441 s, cold prefill 8,599 tok/s and aggregate decode 340.36 tok/s.
+It used 45 more frames' worth of memory and four more graphs. Pairing adjacent 16K chunks around the
+existing snapshots reduced the first cold prompt by one call but raised its prefill time from 7.60
+to 7.71 s. The second stayed near 5.78 s. Both trials reproduced their control tokens.
 
 ## 17. Tried and left out
 

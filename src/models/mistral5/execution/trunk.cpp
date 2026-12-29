@@ -212,7 +212,8 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
                     for (const auto& part : call.segments) {
                         auto out = update.slice(1, part.first, part.columns);
                         auto& own = part.recurrent[recurrent - 1];
-                        gdp_sequence(p, x.slice(1, part.first, part.columns), own, own, out, work, device, {});
+                        const auto& initial = part.initial.empty() ? own : part.initial[recurrent - 1];
+                        gdp_sequence(p, x.slice(1, part.first, part.columns), initial, own, out, work, device, {});
                     }
                 } else if (call.records) {
                     const auto r = call.records->layer(static_cast<int>(recurrent - 1), call.sparse.batch.batch);
@@ -396,6 +397,7 @@ void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, T
         int next = 0;
         for (const auto& part : call.segments) {
             if (part.first != next || part.columns < 1 || part.recurrent.size() != call.recurrent.size() ||
+                (!part.initial.empty() && part.initial.size() != part.recurrent.size()) ||
                 part.sparse.batch.batch != 1 || part.sparse.batch.width != part.columns) {
                 throw std::invalid_argument("Mistral 5 prompt group geometry");
             }

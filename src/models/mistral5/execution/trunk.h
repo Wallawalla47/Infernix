@@ -51,13 +51,13 @@ struct TrunkCall {
     void* exchange = nullptr;
     // Several requests' prompt columns, in column order. Each one's
     // mixers run on its own columns and state, in place of `recurrent`
-    // and `sparse`. Successive chunks of one request name the same
-    // state: each layer runs them in order. Empty: the call is one
-    // sequence or batch.
+    // and `sparse`. Each layer visits successive chunks in order.
+    // An intermediate snapshot can use a separate output slot.
     struct Segment {
         int first = 0, columns = 0;
         std::span<GdpState> recurrent;
         SparseMqaCall sparse;
+        std::span<const GdpState> initial{}; // empty for in-place updates
     };
     std::span<const Segment> segments;
     int widest_segment = 0; // workspace plan only: the mixers' most columns (0: the call's)

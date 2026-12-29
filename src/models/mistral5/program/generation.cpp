@@ -294,8 +294,8 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
     call.prompt = prompt_math;
-    // Every segment in a group has the same expert arithmetic. A single lane's paired
-    // call always leads with a full 16K chunk and takes the wide route throughout.
+    // Grouped lanes and adjacent boundaries agree on expert arithmetic.
+    // A single-lane server's paired call leads with a full 16K chunk.
     const int unit = segments.empty() ? n : segments.front().columns;
     if (prompt_math) { call.prompt_experts = prompt_experts(unit); }
     call.bf16_prompt_mma = plan_.bf16_prompt_mma && prompt_math;
@@ -512,12 +512,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         const auto& l = lane(rows.front());
         const int slot = static_cast<int>(rows.front().lane);
         upload_pinned(ids.data, l.tokens.data() + l.processed, ids.bytes(), stream);
-        if (recurrent.size() > sequence.size()) { throw std::invalid_argument("too many Mistral 5 GDP layers"); }
-        for (std::size_t i = 0; i < recurrent.size(); ++i) {
-            sequence[i] = {recurrent[i].history.slice(2, slot, 1),
-                           recurrent[i].recurrent.slice(3, slot, 1)};
-        }
-        recurrent = std::span(sequence).first(recurrent.size());
+        recurrent = prompt_state(slot, sequence);
     }
     std::array<TrunkCall::Segment, 2> pair;
     if (lead < width) {
@@ -535,7 +530,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
 
 void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                          std::span<const TrunkCall::Segment> segments, Tensor embedded, bool decode, bool head,
-                         runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths) {
+                         runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths, Tensor midpoint_carry) {
     const auto stream = device_.stream;
     const int batch = sparse.batch.batch, width = sparse.batch.width, n = batch * width;
     const bool verify = decode && width > 1;
@@ -690,6 +685,10 @@ void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCa
             const auto& part = segments[i];
             record_history(rows[grouped ? i : 0], part.first, part.columns, false,
                            embedded.data ? embedded.slice(1, part.first, part.columns) : Tensor{}, grouped ? 0 : part.first);
+            if (i == 0 && midpoint_carry.data) {
+                const auto carry = plan_.carry.bind(backing_).slice(1, rows.front().lane, 1);
+                CUDA_CHECK(cudaMemcpyAsync(midpoint_carry.data, carry.data, carry.bytes(), cudaMemcpyDeviceToDevice, stream));
+            }
         }
     } else if (plan_.drafts && !verify) {
         for (int i = 0; i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }

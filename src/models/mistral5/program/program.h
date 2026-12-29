@@ -85,6 +85,8 @@ struct WorkspaceLoans {
     bool vision = false, prompt = false;
 };
 inline constexpr int kResidentPromptColumns = 128;
+// At this width, pinned banks can copy ahead of the router instead of sharing misses with the CPU.
+inline constexpr int kAheadPromptColumns = 1536;
 // The widest call of a prompt whose chunk is wider while the expert cache cannot lend the whole chunk's scratch.
 inline constexpr int kFallbackPromptColumns = 4096;
 
@@ -364,7 +366,7 @@ private:
                                                                     const ResumeState* resume);
     // The first frontier no source of it may reach.
     [[nodiscard]] std::uint32_t source_limit(const RequestBasePlan& base, const ResumeState* resume) const;
-    // The lane's next prompt tap, if this call reached it.
+    // The next tap, using the image in slot (possibly a spare holding a midpoint).
     void capture_prefix(Lane& lane, std::uint32_t slot);
     // free-cache-resume: the state after its generated tokens, when that
     // is at least `gain` tokens past what is cached.
@@ -394,10 +396,13 @@ private:
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
              runtime::TokenMaskProvider* masks = nullptr, bool copied = false,
                  const DraftPaths* paths = nullptr, std::span<const PinnedUpload> beside = {});
+    std::span<GdpState> prompt_state(int slot, std::span<GdpState> views);
+    int second_boundary(SequenceHandle s, int first) const noexcept;
+    void run_boundaries(SequenceHandle s, int first, int second, int spare);
     // Execute a mapped call. Segments are consecutive chunks of one lane or one independent prompt unit per lane.
     void run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                     std::span<const TrunkCall::Segment> segments, Tensor embedded, bool decode, bool head,
-                    runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths);
+                    runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths, Tensor midpoint_carry = {});
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {},
                       bool probe = false, bool prompt_math = false, bool copied = false,
