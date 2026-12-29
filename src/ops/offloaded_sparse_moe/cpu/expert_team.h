@@ -138,6 +138,7 @@ public:
 private:
 
     void worker_main(int w);
+    void run_tile(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat heartbeat);
     void work(int w);
     // A round with adapted columns: their gate and up terms first, a barrier, the round, a barrier, their down terms.
     void round(int w);

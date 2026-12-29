@@ -101,9 +101,9 @@ eo::CpuRateReading measure(ProbeRecords records, const eo::CpuPlacement& placeme
 eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
                           const eo::CpuPlacement& placement, ProbeRecords records, float clamp, std::string& unsaved) {
     const auto path = cpu_rate_path(options);
-    // kernels=2: the 2026-12-21 team, 3: over down matrices in the tall form. A rate saved for another one does not
-    // describe this one.
-    std::string key = eo::cpu_rate_machine_key() + " | " + identity + (records.front().refs ? "|kernels=3" : "|kernels=2") +
+    // The tall team packs single-column jobs during encoding and fetches scales while waiting.
+    // Its old rate does not describe the new split between CPU and PCIe.
+    std::string key = eo::cpu_rate_machine_key() + " | " + identity + (records.front().refs ? "|kernels=4" : "|kernels=2") +
                       (options.a8_activations ? "|a8-team=" : "|a16-team=") + std::to_string(placement.workers);
     for (auto mask : placement.cpus) { key += "," + std::to_string(mask); }
     const auto prior = path.empty() ? std::nullopt : eo::load_cpu_rate_reference(path, key);

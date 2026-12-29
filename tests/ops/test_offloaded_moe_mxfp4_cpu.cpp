@@ -285,6 +285,39 @@ void check_expert(const moe::ExpertShape& shape, const Plain& up, const Plain& d
     std::fill(sparse[2].begin(), sparse[2].end(), std::uint16_t{0});
     check_tall(shape, down, sparse, label + ", sparse columns");
     check_fp64(up, down, xs, h_last, y_last, relu2, label);
+
+    // A prompt's misses share input columns but own separate output rows. Exercise
+    // scratch reuse with varying widths and a final single-column job. Compare
+    // the actual team directly with the plain matrices' exact products above.
+    constexpr int count = 35;
+    std::vector<std::uint8_t> refs(shape.hidden);
+    moe::tall::raise_down_matrix(shape, record.data(), refs.data());
+    moe::CpuExpertTeam team({.workers = 16, .max_jobs = count, .activation = moe::ExpertActivation::kA16,
+                             .mxfp4 = true, .mxfp4_clamp = kClamp, .mxfp4_tall = true, .shape = shape});
+    std::vector<moe::CpuExpertJob> jobs(count);
+    std::vector<std::vector<std::uint16_t>> out(count * moe::kMaxColumns, std::vector<std::uint16_t>(shape.hidden, 0xFFFF));
+    for (int j = 0; j < count; ++j) {
+        auto& job = jobs[j];
+        job.record = record.data();
+        job.refs = refs.data();
+        job.ncols = j == count - 1 ? 1 : 1 + j % moe::kMaxColumns;
+        for (int c = 0; c < job.ncols; ++c) {
+            job.x[c] = xs[(j + c) % moe::kMaxColumns].data();
+            job.y[c] = out[j * moe::kMaxColumns + c].data();
+        }
+    }
+    jobs.back().ncols = 0;
+    bool refused = false;
+    try { team.run(jobs); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused && out.front().front() == 0xFFFF, label + ": a bad late job partially ran");
+    jobs.back().ncols = 1;
+    team.run(jobs);
+    for (int j = 0; j < count; ++j) {
+        for (int c = 0; c < jobs[j].ncols; ++c) {
+            check(out[j * moe::kMaxColumns + c] == y_ref[(j + c) % moe::kMaxColumns],
+                  label + ": prompt team differs from exact expert");
+        }
+    }
 }
 
 // The tall form of one down matrix: where its bytes lie, and its rows' products with `h`'s columns against `want`.

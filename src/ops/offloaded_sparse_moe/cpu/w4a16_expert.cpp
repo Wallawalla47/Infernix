@@ -639,6 +639,7 @@ void encode_blocks_avx2(const std::uint16_t* v, int emax, int block_begin, int b
         store(o.mid, x.b1);
         store(o.hi, x.b2);
         o.wide_bias     = kBias * signed_sum_avx2(x.b2);
+        if (!narrow) { continue; }
         const __m256i m = _mm256_or_si256(m0, m1);
         __m128i any     = _mm_or_si128(_mm256_castsi256_si128(m), _mm256_extracti128_si256(m, 1));
         any             = _mm_or_si128(any, _mm_unpackhi_epi64(any, any));
@@ -732,7 +733,8 @@ void encode_a16_blocks(const std::uint16_t* v, int emax, int block_begin, int bl
         return;
     }
 #endif
-    for (int b = block_begin; b < block_end; ++b) { encode_block(v + 16 * b, emax, out[b], narrow[b]); }
+    std::uint8_t unused;
+    for (int b = block_begin; b < block_end; ++b) { encode_block(v + 16 * b, emax, out[b], narrow ? narrow[b] : unused); }
 }
 
 // From this many columns the SIMD kernels run as two column groups of at most four (candidates YK-06). AVX2 /

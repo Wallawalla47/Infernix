@@ -312,6 +312,16 @@ of the stored groups of four rows hold one. At load the codes one hidden value m
 the CPU and the narrow GPU kernels read the live lines alone, about a fifth of the matrix for one column. The records keep their size
 and the outputs their bits. The SSD tier, `--lossless`, `--reference` and the approximate options read the stored form.
 
+The CPU team serving tall matrices validates all jobs before starting, then handles up to 16 at a time.
+The GPU can still hand it up to 512 jobs for one layer. This bounds the scratch for hidden values,
+encoded columns, live units and partial sums. At the maximum, those buffers alone take about 11 MiB
+instead of 347 MiB on the Windows build, excluding LoRA, weights and the GPU message buffers.
+For the down projection, the team reads only the canonical A16 limbs. A single column's encoders
+pack their own slices immediately. With several columns the packer waits for all of them and uses
+the union of their live units. While waiting, x86 workers fetch the scale lines of their own output
+rows. The integer sums and the rounding between projections stay the same. A new key in the CPU
+rate file causes a fresh calibration on the first load of the tall route.
+
 **The up matrices stream** at up to 8 columns: one block an SM copies them through a ring of six stages into integer tensor cores, where the
 kernel before held 163 registers a thread and an SM ran one short block at a time.
 
@@ -901,6 +911,77 @@ the same full seed, p90 TTFT 2.441 s, cold prefill 8,599 tok/s and aggregate dec
 It used 45 more frames' worth of memory and four more graphs. Pairing adjacent 16K chunks around the
 existing snapshots reduced the first cold prompt by one call but raised its prefill time from 7.60
 to 7.71 s. The second stayed near 5.78 s. Both trials reproduced their control tokens.
+
+### 16.12 CPU expert processing (29 December)
+
+Compared with `7040a796e` on the same i9-13900K and RTX 5090, Windows, MSVC 14.52, CUDA 13.4.
+The seed 42 control is the shared-boundary run of §16.11. Used the same server options, replay and
+initial expert ranking. The new team measured 28,761 experts/s and 71,451 columns/s at startup
+against saved rates of 29,458 and 71,843. Both selected 38/256 link share and 7,646 expert frames.
+
+| Full agentic replay, seed 42 | Control | CPU changes |
+|---|---:|---:|
+| Wall time (s) | 318.93 | 318.14 |
+| Mean / median / p90 TTFT (s) | 1.1821 / 0.8125 / 2.3693 | 1.1735 / 0.8205 / 2.4267 |
+| Mean continuing TTFT (s) | 1.0089 | 0.9993 |
+| Sum of prefill / queue times (s) | 81.67 / 63.22 | 81.35 / 62.57 |
+| Matched cold prompt tok/s | 9,686 | 9,712 |
+| Decode tok/s, alone / per overlapping reply / all writing time | 384.96 / 242.24 / 339.77 | 383.99 / 242.64 / 339.21 |
+| Longest output pause (s) | 1.742 | 1.742 |
+
+TTFT fell on 69 requests, tied on 17 and rose on 44. The largest swings, −1.156 s on explore-2#1
+and +0.703 s on B#12, included queue changes of −1.117 s and +0.696 s respectively. Server prefill
+fell on 90 requests and rose on 40, at worst by 252 ms. All 130 turns finished. All 61,496 output
+tokens, prompt lengths, reused token counts, tool counts and finish reasons matched. One run per
+build gives no evidence of a reliable workload-wide speed change.
+
+The CPU test compares mixed-width rounds of 35 jobs with exact products of the original matrices,
+including a short final tile. A malformed last job must fail before any output is written. The existing
+checks exercise 1, 3 and 16 workers, MXFP8 input rounding, wide rows and the FP64 criteria.
+
+**CPU throughput.** `infernix_mxfp4_team_bench --tall 1 --records 128 --columns 1,2,3,8 --jobs 1,2,4,8,16 --ms 210 --trials 5`,
+16 workers, 428 MB of synthetic records. Control, change, change, control. Changes below compare the
+means of the two processes' median rates at each shape. All output hashes matched.
+
+| Columns per expert | 1 expert | 2 | 4 | 8 | 16 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | +7.6% | +23.5% | +17.4% | +19.8% | −1.2% |
+| 2 | +1.1% | +0.8% | +0.6% | −1.7% | −2.2% |
+| 3 | +5.7% | +3.3% | −0.3% | +1.2% | +2.1% |
+| 8 | +2.5% | −0.6% | +0.03% | +1.0% | +1.1% |
+
+One expert of one column went from 27,884 and 28,141 experts/s to 29,836 and 30,448.
+At two, four and eight experts of one column, the two control runs differed by 41–52%.
+Against the faster control alone, the changes were +2.4%, +0.4% and +0.7%. The large gains
+in those cells are unreliable. The team's scratch reduction in §9 applies to the service's
+512-job limit. The benchmark itself holds at most 16 jobs.
+
+**Concurrent requests.** One server start per build with the same saved ranking, eight lanes, INT8 KV,
+160,000 context and automatic speculation (plain decoding at this lane count). One burst per width
+at each of approximately 65, 712 and 1,468 input tokens per request, no cache hits. Sampled 384
+output tokens per request at temperature 1, top-p 0.95 and top-k 20. Mean server TTFT across the
+three bursts and all generated tokens after the first over their total decode time, counting each
+shared round once. All 45 returned messages matched.
+
+| Active requests | Mean TTFT ms | Aggregate decode tok/s | Total wall time s |
+|---:|---:|---:|---:|
+| 1 | 292 → 284 | 274.54 → 274.77 | 5.20 → 5.17 |
+| 2 | 428 → 421 | 469.86 → 469.63 | 6.52 → 6.53 |
+| 4 | 727 → 740 | 751.96 → 758.85 | 9.00 → 8.74 |
+| 8 | 1,200 → 1,173 | 1,067.17 → 1,068.71 | 13.84 → 13.60 |
+
+Individual bursts ranged from −12.7% to +7.3% in mean TTFT, −2.2% to +2.2% in aggregate decode,
+and −9.8% to +10.6% in wall time. Grouping differed. In the two-request bursts the last first token
+came 34% earlier at 711 tokens and 42% later at 1,467, changing effective prefill (total fresh
+tokens over last TTFT) by +52% and −30%. These differences cannot be attributed to CPU speed alone.
+
+**Trials left out.** On a two-lane server, 12 sampled requests or pairs of 384-token replies
+with some prefix hits, pinning each worker to one physical core lost 77% of both solo and paired
+throughput. Sharing a physical CPU set among 20 workers changed them by +0.1% and −0.6%.
+Forcing a 25% link share lost 2.8% and 8.4%. A 10% share on an intermediate CPU build gave
++0.2% and +0.4% against the original, mean TTFT +9.9%. The measured split stays.
+Larger up claims, more down partitions, early reads of activation-dependent lines, a uniform
+three-limb up product and a shortcut for rounding small sums gave mixed CPU results.
 
 ## 17. Tried and left out
 

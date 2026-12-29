@@ -53,7 +53,9 @@ inline std::int32_t a16_cpu_x(const A16CpuBlock& b, int j) {
 A16CpuBlock a16_cpu_block(const std::uint16_t* v_bf16, int emax, std::uint8_t& narrow);
 
 // Encodes a BF16 column of `n` (a multiple of 16) elements, all of whose blocks are encoded with
-// one exponent, into n / 16 blocks and their narrow flags; returns that exponent
+// one exponent, into n / 16 blocks and their narrow flags. Both encoders accept
+// a null flag pointer when only the canonical limbs and wide bias are read.
+// Returns the column exponent
 // (canon::a16_column_exponent of the whole column).
 int encode_a16(const std::uint16_t* v, int n, A16CpuBlock* out, std::uint8_t* narrow);
 
