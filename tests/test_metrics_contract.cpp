@@ -146,10 +146,10 @@ int metrics_outcomes_and_rates() {
             return report;
         };
         const auto rates = [&history] {
-            double decode = -1.0, prefill = -1.0;
-            const bool valid = history.rates(decode, prefill);
-            return std::tuple{valid, decode, prefill};
+            const auto measured = history.rates();
+            return measured ? std::tuple{true, measured->decode, measured->prefill} : std::tuple{false, -1.0, -1.0};
         };
+        failures += check(!history.rates(), "no rates before an interval");
         failures += check(publish_throughput_rates(history, interval(50, 100, 1)), "an active interval logs");
         failures += check(rates() == std::tuple{true, 10.0, 20.0}, "active interval rates");
         failures += check(!publish_throughput_rates(history, interval(0, 0, 0)), "an idle interval logs nothing");
@@ -160,6 +160,17 @@ int metrics_outcomes_and_rates() {
         empty.interval_seconds = 0.0;
         (void)publish_throughput_rates(history, empty);
         failures += check(rates() == std::tuple{true, 0.0, 0.0}, "an invalid interval publishes nothing");
+        // The decode rate alone, over the rounds' own time: 50 tokens in 2 of the interval's 5 seconds, the rest prompts.
+        ThroughputReport mixed                 = interval(50, 100, 1);
+        mixed.previous.execution.decode.total_ns = 7'000'000'000;
+        mixed.current.execution.decode.total_ns  = 9'000'000'000;
+        (void)publish_throughput_rates(history, mixed);
+        failures += check(rates() == std::tuple{true, 10.0, 20.0} && history.rates()->decode_only == 25.0, "the decode rate over decode time");
+        ThroughputReport reading = mixed; // prompts alone
+        reading.committed_decode_tokens          = 0;
+        reading.current.execution.decode.total_ns = reading.previous.execution.decode.total_ns;
+        (void)publish_throughput_rates(history, reading);
+        failures += check(history.rates() && !history.rates()->decode_only, "an interval without a decode round has no decode rate");
     }
     {
         using Clock = std::chrono::steady_clock;
@@ -557,7 +568,7 @@ int main() {
     history.done(context, outcome);
     history.failure(context, true);
     history.failure(context, false);
-    history.set_rates(12.5, 3400.0);
+    history.set_rates({.decode = 12.5, .prefill = 3400.0, .decode_only = 40.0});
     const auto rows = history.rows();
     failures += check(rows.size() == 3, "history keeps terminal rows");
     failures += check(rows[0].finish == "stop_token" && rows[1].finish == "cancelled" &&
@@ -565,9 +576,8 @@ int main() {
                       "history classifies terminal outcomes");
     failures += check(rows[0].label == "launcher-7" && rows[1].label == "launcher-7",
                       "completed and failed rows keep the label");
-    double decode  = 0.0;
-    double prefill = 0.0;
-    failures += check(history.rates(decode, prefill) && decode == 12.5 && prefill == 3400.0,
+    const auto measured = history.rates();
+    failures += check(measured && measured->decode == 12.5 && measured->prefill == 3400.0 && measured->decode_only == 40.0,
                       "history carries the measured rates");
 
     // session_stats: the console panel's aggregates as numbers (what the launcher's dashboard

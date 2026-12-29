@@ -5,7 +5,7 @@ import { GaugeCard, useGrowingMax } from "@/components/Gauge";
 import { Badge } from "@/components/ui/badge";
 import { useLive } from "@/lib/events";
 import { formatRateNumber, formatSeconds } from "@/lib/format";
-import { dashboardStats, isCompleted, runsExperts } from "@/lib/stats";
+import { dashboardStats, decodeReading, isCompleted, runsExperts } from "@/lib/stats";
 
 function maxOf(values: (number | null)[]): number | null {
   let best: number | null = null;
@@ -38,13 +38,11 @@ export function InferenceGauges() {
   );
 
   const live = metrics?.live ?? null;
-  // While a prompt is read nothing decodes: the live rate would be 0, not a reading of this dial.
-  const generating = live !== null && live.state === "generating";
   const recent = stats?.recent ?? null;
   const session = stats?.session ?? null;
 
-  const decodeNow = generating && live.tok_s_mean !== null ? live.tok_s_mean : (recent?.decode_tok_s ?? null);
-  const decodeMax = useGrowingMax(maxOf([decodeNow, peaks.decode]), 250);
+  const decode = metrics ? decodeReading(metrics) : null;
+  const decodeMax = useGrowingMax(maxOf([decode?.value ?? null, peaks.decode]), 250);
   const prefillMax = useGrowingMax(maxOf([recent?.prefill_tok_s ?? null, peaks.prefill]), 12_000);
   const ttftMax = useGrowingMax(maxOf([recent?.ttft_s ?? null, peaks.ttft]), 10);
 
@@ -83,15 +81,17 @@ export function InferenceGauges() {
         <GaugeCard
           title="Decode"
           icon={Zap}
-          hint="Output tokens per second (after the first). While the server generates, the needle shows the live rate; otherwise the last ten requests' rate. Batched requests add up."
-          value={decodeNow}
+          hint="Output tokens per second of decode time, all requests together. Live: over the server's last few seconds; the line beneath counts the time it spent on prompts too. Otherwise: over the last ten requests."
+          value={decode?.value ?? null}
           max={decodeMax}
           unit="tok/s"
           format={formatRateNumber}
-          aside={generating ? <Badge variant="accent">live</Badge> : null}
+          aside={decode?.live ? <Badge variant="accent">live</Badge> : null}
           sub={[
             `Session ${formatRateNumber(session?.decode_tok_s)} · best ${formatRateNumber(peaks.decode)}`,
-            `${stats?.recentLabel ?? "Last 10"} ${formatRateNumber(recent?.decode_tok_s)}`,
+            decode?.live
+              ? `${formatRateNumber(decode.withPrompts)} including prompts`
+              : `${stats?.recentLabel ?? "Last 10"} ${formatRateNumber(recent?.decode_tok_s)}`,
           ]}
         />
         <GaugeCard

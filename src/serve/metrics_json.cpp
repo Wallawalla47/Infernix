@@ -10,16 +10,11 @@
 #include <algorithm>
 #include <utility>
 #include <chrono>
-#include <cmath>
 
 namespace infernix::serve {
 namespace {
 
 using Json = nlohmann::json;
-
-Json number_or_null(bool valid, double value) {
-    return valid && std::isfinite(value) ? Json(value) : Json(nullptr);
-}
 
 double milliseconds(double seconds) noexcept { return seconds * 1000.0; }
 
@@ -400,8 +395,12 @@ MetricsJsonRequest make_metrics_json_failure(std::uint64_t id, const RequestLogC
 
 bool publish_throughput_rates(RequestHistory& history, const ThroughputReport& report) {
     if (report.interval_seconds > 0.0) {
-        history.set_rates(static_cast<double>(report.committed_decode_tokens) / report.interval_seconds,
-                          static_cast<double>(report.computed_prefill_tokens) / report.interval_seconds);
+        const auto tokens = static_cast<double>(report.committed_decode_tokens);
+        ThroughputRates rates{.decode  = tokens / report.interval_seconds,
+                              .prefill = static_cast<double>(report.computed_prefill_tokens) / report.interval_seconds};
+        const std::uint64_t rounds_ns = report.current.execution.decode.total_ns - report.previous.execution.decode.total_ns;
+        if (report.committed_decode_tokens != 0 && rounds_ns != 0) { rates.decode_only = tokens / (static_cast<double>(rounds_ns) * 1e-9); }
+        history.set_rates(rates);
     }
     return report_has_activity(report);
 }
@@ -563,9 +562,10 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
               {"device_memory_recoveries", s.stats.device_memory_recoveries},
               {"workspace_overflow_recoveries", s.stats.workspace_overflow_recoveries},
               {"prompt_tokens", nullptr},
-              {"tok_s", number_or_null(s.rates_valid, s.decode_tokens_per_second)},
-              {"tok_s_mean", number_or_null(s.rates_valid, s.decode_tokens_per_second)},
-              {"prefill_tok_s_mean", number_or_null(s.rates_valid, s.prefill_tokens_per_second)},
+              {"tok_s", s.rates ? Json(s.rates->decode) : Json(nullptr)},
+              {"tok_s_mean", s.rates ? Json(s.rates->decode) : Json(nullptr)},
+              {"decode_tok_s", s.rates ? value_or_null(s.rates->decode_only) : Json(nullptr)},
+              {"prefill_tok_s_mean", s.rates ? Json(s.rates->prefill) : Json(nullptr)},
               {"start_time", s.start_time_unix},
               {"instance_id", s.instance_id},
               {"active", std::move(active)}}},
@@ -747,13 +747,10 @@ void RequestHistory::failure(const RequestLogContext& context, bool cancelled) {
     while (rows_.size() > kMetricsRequestLimit) { rows_.pop_front(); }
 }
 
-void RequestHistory::set_rates(double decode_tokens_per_second,
-                               double prefill_tokens_per_second) {
-    if (!(decode_tokens_per_second >= 0.0) || !(prefill_tokens_per_second >= 0.0)) { return; }
+void RequestHistory::set_rates(const ThroughputRates& rates) {
+    if (!(rates.decode >= 0.0) || !(rates.prefill >= 0.0)) { return; }
     std::lock_guard lock(mutex_);
-    decode_rate_  = decode_tokens_per_second;
-    prefill_rate_ = prefill_tokens_per_second;
-    rates_valid_  = true;
+    rates_ = rates;
 }
 
 std::vector<MetricsJsonRequest> RequestHistory::rows() const {
@@ -761,11 +758,9 @@ std::vector<MetricsJsonRequest> RequestHistory::rows() const {
     return {rows_.begin(), rows_.end()};
 }
 
-bool RequestHistory::rates(double& decode, double& prefill) const {
+std::optional<ThroughputRates> RequestHistory::rates() const {
     std::lock_guard lock(mutex_);
-    decode  = decode_rate_;
-    prefill = prefill_rate_;
-    return rates_valid_;
+    return rates_;
 }
 
 void LiveRequests::begin(std::uint64_t id, LiveRequestIdentity identity, std::uint32_t prompt_tokens,

@@ -153,6 +153,14 @@ private:
     std::map<std::uint64_t, Entry> entries_;
 };
 
+// What one reporting interval ran, in tokens a second over all requests.
+struct ThroughputRates {
+    double decode  = 0.0; // over the whole interval, prompts and idle time included
+    double prefill = 0.0;
+    // Over the time its decode rounds took, as the session statistics' decode rate: none in an interval without a round.
+    std::optional<double> decode_only;
+};
+
 struct MetricsJsonSnapshot {
     std::string instance_id;
     std::string model;
@@ -184,9 +192,7 @@ struct MetricsJsonSnapshot {
     infernix::DeviceMemoryReading device_memory{};
     HostMemorySnapshot host_memory{};
     MetricsJsonCounts counts{};
-    double decode_tokens_per_second  = 0.0;
-    double prefill_tokens_per_second = 0.0;
-    bool rates_valid                 = false;
+    std::optional<ThroughputRates> rates; // RequestHistory::rates
     // The requests in flight (LiveRequests::rows), rendered as live.active.
     std::vector<MetricsJsonActiveRequest> active;
     std::vector<MetricsJsonRequest> requests;
@@ -259,22 +265,20 @@ struct SlotsFacts {
                                                            bool cancelled, double time_unix,
                                                            std::chrono::steady_clock::time_point settled);
 
-// Bounded terminal-request window plus the last measured interval rates. Not durable by design:
+// Bounded terminal-request window plus the last reporting interval's rates. Not durable by design:
 // --request-log-jsonl is the durable record.
 class RequestHistory {
 public:
     void done(const RequestLogContext& context, const GenerationOutcome& outcome);
     void failure(const RequestLogContext& context, bool cancelled);
-    void set_rates(double decode_tokens_per_second, double prefill_tokens_per_second);
+    void set_rates(const ThroughputRates& rates);
     [[nodiscard]] std::vector<MetricsJsonRequest> rows() const;
-    [[nodiscard]] bool rates(double& decode, double& prefill) const;
+    [[nodiscard]] std::optional<ThroughputRates> rates() const; // none before the first interval
 
 private:
     mutable std::mutex mutex_;
     std::deque<MetricsJsonRequest> rows_;
-    double decode_rate_  = 0.0;
-    double prefill_rate_ = 0.0;
-    bool rates_valid_    = false;
+    std::optional<ThroughputRates> rates_;
 };
 
 // Whether an interval's rates are published and its log line is due: the rates follow every valid

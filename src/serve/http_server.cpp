@@ -530,8 +530,7 @@ std::string HttpServer::metrics_json_body() const {
                                     .rejected  = counts.rejected};
     snapshot.active              = live_requests_.rows(LiveRequests::Clock::now());
     snapshot.requests            = metrics_json_history_.rows();
-    snapshot.rates_valid         = metrics_json_history_.rates(snapshot.decode_tokens_per_second,
-                                                               snapshot.prefill_tokens_per_second);
+    snapshot.rates               = metrics_json_history_.rates();
     snapshot.session_stats       = console_stats_->snapshot();
     return render_metrics_json(snapshot);
 }

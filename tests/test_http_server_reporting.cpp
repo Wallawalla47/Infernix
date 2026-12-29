@@ -365,7 +365,7 @@ int idle_rates() {
     backend.set_growing(false);
     // The counters stop: the following intervals are idle and the published rates must fall to zero.
     failures += check(wait_for([](const Json& live) {
-                          return live["tok_s"].is_number() && live["tok_s"] == 0.0 &&
+                          return live["tok_s"].is_number() && live["tok_s"] == 0.0 && live["decode_tok_s"].is_null() &&
                                  live["prefill_tok_s_mean"].is_number() && live["prefill_tok_s_mean"] == 0.0;
                       }),
                       "an idle server kept reporting its last nonzero rates");

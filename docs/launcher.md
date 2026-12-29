@@ -109,10 +109,13 @@ One page, top to bottom:
   long (`live.no_progress_s`; it recovers by itself after two minutes by failing the running requests,
   [serving](serving.md)), and **Stalls recovered** counts the times it did. **Restart** and **Switch now** cancel the
   running requests, so they ask first while there are some.
-- **Inference gauges**: speedometer dials for decode tok/s (live while generating), prefill tok/s,
+- **Inference gauges**: speedometer dials for decode tok/s, prefill tok/s,
   time to first token, prompt-cache hit rate, and, when the model reports them, the VRAM expert-cache
   hit rate and drafter acceptance. A dial reads the last ten requests; under it are the session's
   value and the best (or, for time to first token, the slowest) of the requests the server keeps.
+  The decode dial counts all requests' output tokens over the time spent decoding. It is **live** while the
+  server's last reporting interval (5 seconds) decoded anything, and then a line under it gives the same tokens over
+  the whole interval, the time spent on prompts included.
 - **System gauges**: CPU, RAM, GPU and VRAM use, each with a 10-minute history and, under the dial,
   the CPU and GPU temperatures, the GPU's power and the server process's memory. **All gauges** adds
   dials for the CPU and GPU temperature, GPU power and PCIe traffic to and from the GPU (the expert

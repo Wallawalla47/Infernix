@@ -349,6 +349,9 @@ Json metrics_json() {
                         {"ablation_gate", it->gate}});
     }
     const std::uint64_t running = g_state.silent ? 0 : g_state.active.size();
+    const Json interval_rate    = running == 0                         ? Json(0.0)
+                                  : recent["decode_tok_s"].is_number() ? Json(0.7 * recent["decode_tok_s"].get<double>())
+                                                                       : Json(nullptr);
     Json snapshot = {{"schema", 1},
             {"time", unix_now()},
             {"engine",
@@ -372,8 +375,10 @@ Json metrics_json() {
               {"replaying", 0},
               {"materializing", 0},
               {"prompt_tokens", nullptr},
-              {"tok_s", recent["decode_tok_s"]},
-              {"tok_s_mean", recent["decode_tok_s"]},
+              // Prompts take 30 % of its time while it runs.
+              {"tok_s", interval_rate},
+              {"tok_s_mean", interval_rate},
+              {"decode_tok_s", running > 0 ? recent["decode_tok_s"] : Json(nullptr)},
               {"prefill_tok_s_mean", recent["prefill_tok_s"]},
               {"start_time", g_state.start_unix},
               {"instance_id", g_state.instance_id},

@@ -790,8 +790,12 @@ export interface MetricsSnapshot {
     no_progress_s?: number;
     /** Stalls healed that way since the server started. */
     no_progress_recoveries?: number;
+    /** Output tokens over the whole of the last reporting interval, prompts and idle time included. */
     tok_s: number | null;
     tok_s_mean: number | null;
+    /** The same tokens over the interval's decode time, as the statistics' decode_tok_s: null when nothing decoded in
+     * it. Absent from servers built before 2026-12-29. */
+    decode_tok_s?: number | null;
     prefill_tok_s_mean: number | null;
     start_time: number;
     instance_id: string;

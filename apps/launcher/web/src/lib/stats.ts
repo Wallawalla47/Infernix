@@ -96,6 +96,23 @@ export function deriveStatsRow(rows: readonly MetricsRequestRow[]): StatsRow {
   };
 }
 
+export interface DecodeReading {
+  /** Output tokens of all requests per second of decode time: one measure, live or not. */
+  value: number | null;
+  /** From the server's last reporting interval; otherwise from the last ten requests. */
+  live: boolean;
+  /** Live: the interval's tokens over all of its time, the prompts read in it included. */
+  withPrompts: number | null;
+}
+
+/** The decode dial's reading. It is live while the server's last interval decoded anything, also beside a prompt being
+ * read (live.state is "reading" then). */
+export function decodeReading(metrics: MetricsSnapshot): DecodeReading {
+  const now = metrics.live.decode_tok_s ?? null;
+  if (now !== null) return { value: now, live: true, withPrompts: metrics.live.tok_s_mean };
+  return { value: dashboardStats(metrics).recent.decode_tok_s, live: false, withPrompts: null };
+}
+
 /** Whether the server looks routed experts up in a VRAM cache: known from what it holds before its first request. */
 export function runsExperts(metrics: MetricsSnapshot): boolean {
   const stats = metrics.session_stats;
