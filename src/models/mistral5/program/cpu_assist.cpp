@@ -42,6 +42,7 @@ moe::MissCostParams prompt_costs(double record, double link, double experts, dou
     costs.pcie_expert_us = static_cast<float>(1e6 * record / link);
     costs.cpu_base_us    = static_cast<float>(one - column);
     costs.cpu_per_col_us = static_cast<float>(column);
+    costs.copied_ahead_cost = 1;
     return costs;
 }
 

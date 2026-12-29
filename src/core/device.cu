@@ -884,4 +884,33 @@ void store_pinned_group(std::span<const PinnedResult> results, cudaStream_t stre
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+__global__ void store_pinned_rows_kernel(std::uint32_t* __restrict__ dst, const std::uint32_t* __restrict__ src,
+                                         std::uint32_t pitch, std::uint32_t row, std::uint32_t rows) {
+    const std::uint32_t words = row * rows;
+    for (std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < words; i += gridDim.x * blockDim.x) {
+        const std::size_t at = static_cast<std::size_t>(i / row) * pitch + i % row;
+        dst[at] = __ldcg(src + at);
+    }
+}
+
+} // namespace
+
+void store_pinned_rows(void* pinned_dst, const void* device_src, std::size_t pitch, std::size_t row_bytes, std::size_t rows,
+                       cudaStream_t stream) {
+    if (row_bytes == 0 || rows == 0) { return; }
+    if (pitch % 4 || row_bytes % 4 || row_bytes > pitch || pitch / 4 > UINT32_MAX || row_bytes / 4 > UINT32_MAX / 2 / rows ||
+        !pinned_dst || !device_src || reinterpret_cast<std::uintptr_t>(pinned_dst) % 4 || reinterpret_cast<std::uintptr_t>(device_src) % 4) {
+        throw std::invalid_argument("stored rows must be whole 32-bit words within their pitch");
+    }
+    constexpr std::size_t kThreads = 128, kMostBlocks = 32, kWordsPerBlock = 2048;
+    const auto words  = row_bytes / 4 * rows;
+    const auto blocks = std::clamp<std::size_t>((words + kWordsPerBlock - 1) / kWordsPerBlock, 1, kMostBlocks);
+    store_pinned_rows_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
+        static_cast<std::uint32_t*>(pinned_dst), static_cast<const std::uint32_t*>(device_src), static_cast<std::uint32_t>(pitch / 4),
+        static_cast<std::uint32_t>(row_bytes / 4), static_cast<std::uint32_t>(rows));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace infernix

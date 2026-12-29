@@ -684,7 +684,7 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
     auto* d_table = device_copy(table);
     // An expert costs the CPU 10 us a column and the link 40, so both sides get some of a call's misses.
     const moe::MissCostParams costs{.pcie_expert_us = 40.0F, .gpu_mma_per_col_us = 0.0F, .cpu_base_us = 0.0F, .cpu_per_col_us = 10.0F,
-                                    .max_cpu_jobs = 0, .max_cpu_job_columns = 0, .max_forced_cpu_jobs = 0, .pad = 0};
+                                    .max_cpu_jobs = 0, .max_cpu_job_columns = 0, .max_forced_cpu_jobs = 0, .copied_ahead_cost = 0};
     auto* d_costs = device_copy(std::vector<moe::MissCostParams>{costs});
     moe::CpuMissService tier_cpu({{.record_stride = stride}},
                                 {.workers = 2, .max_jobs = 1, .max_columns = 64, .cpus = {},

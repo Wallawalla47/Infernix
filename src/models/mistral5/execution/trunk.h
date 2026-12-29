@@ -3,6 +3,7 @@
 #include "models/mistral5/load/trunk.h"
 #include "runtime/expert_offload/expert_stream.h"
 
+#include <functional>
 #include <span>
 
 namespace infernix::models::mistral5 {
@@ -13,6 +14,14 @@ struct ExpertStream {
     cudaStream_t stream;
     CudaCompletionEvent& ready;
     CudaCompletionEvent& done;
+};
+
+// A prompt call's guess of each routed layer's experts, made a layer early: the router input of the routed layer before it, through
+// its own router. It chooses which records cross PCIe while the layer before still computes, never what is computed.
+struct RouteGuess {
+    std::int32_t* offsets;     // pinned [experts + 1]: the guessed entries by expert, as MoeDispatch::offsets
+    CudaCompletionEvent& told; // behind the kernel that writes them
+    std::function<void(std::uint32_t bank, std::span<const std::int32_t> columns)> plan; // before the bank's launches
 };
 
 struct TrunkWorkspace {
@@ -75,6 +84,7 @@ struct TrunkCall {
     // A wide prompt call's records copied ahead of their layers. Null
     // or inactive, every miss is staged.
     runtime::expert_offload::ExpertStream* ahead = nullptr;
+    const RouteGuess* guess = nullptr; // the stream is gated: each layer's copies follow this guess
 };
 
 [[nodiscard]] TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context,

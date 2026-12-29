@@ -326,6 +326,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
         }
         call.route_log = cache_->route_log();
         call.ahead = decode ? nullptr : ahead_.get();
+        call.guess = !decode && guess_ ? &*guess_ : nullptr;
         call.route_stride = cache_->route_stride();
     }
     call.sparse = sparse;
@@ -627,7 +628,8 @@ void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCa
         embed_tokens(model_, ids, embedded, main_, stream, adapts_prompt(lane(rows.front())) ? &every : nullptr);
     }
     if (cache_) { cache_->before_round(stream, !model_.lossless && decode); }
-    if (ring.data) { copy_ahead(ring); }
+    guess_.reset();
+    if (ring.data) { copy_ahead(ring, n); }
     const bool stock = decode && !gated_round(rows);
     if (decode && !graphs_.empty()) {
         graph(batch, width, sparse.batch.context_bound, copied, paths != nullptr, stock).launch(stream);

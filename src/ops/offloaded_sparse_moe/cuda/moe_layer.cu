@@ -1009,7 +1009,7 @@ struct PlanTables {
 };
 
 // MissCostParams' words before its padding.
-constexpr int kPriceWords = offsetof(offloaded_moe::MissCostParams, pad) / 4 + 1;
+constexpr int kPriceWords = offsetof(offloaded_moe::MissCostParams, copied_ahead_cost) / 4 + 1;
 
 // The same in the block that made the dispatch (dispatch_small's counts; its cursors, which end behind each expert's last
 // entry; its DispatchCopy), with one read of each expert's frame and of the costs. From the device's memory each table is a trip
@@ -1032,6 +1032,7 @@ struct HeldTables {
         out.max_cpu_jobs        = static_cast<std::uint16_t>(w[4]);
         out.max_cpu_job_columns = static_cast<std::uint16_t>(w[4] >> 16);
         out.max_forced_cpu_jobs = static_cast<std::uint16_t>(w[5]);
+        out.copied_ahead_cost   = static_cast<std::uint16_t>(w[5] >> 16);
         return out;
     }
     // The block's other threads send x (route_dispatch_plan_kernel).
@@ -1090,6 +1091,7 @@ __device__ __forceinline__ void cpu_plan_body(const Tables& tables, int shared_f
     // or in cpu_plan_kernel for wider decode/verification calls) with no host feeder and no scratch
     // copy whenever the caller wires plan_cost_params.
     const bool mult_plan = source.plan_cost_params != nullptr;
+    const bool count_streamed = mult_plan && source.prefetched != nullptr && tables.costs().copied_ahead_cost != 0;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     for (int j = threadIdx.x; j < max_jobs; j += kThreads) { cpu_flags[j] = 0; }
     if constexpr (!Named) {
@@ -1108,9 +1110,11 @@ __device__ __forceinline__ void cpu_plan_body(const Tables& tables, int shared_f
         bool host_miss = false; // M counts every host-memory miss; only those of at most max_width columns are candidates
         if (j < jobs) {
             const int expert = tables.job(j);
-            // A streamed record counts as resident: neither staged nor CPU-served.
-            if (!tables.resident(expert) &&
-                (source.prefetched == nullptr || source.prefetched[expert] < 0)) {
+            // A streamed record is neither staged nor CPU-served.
+            const bool resident = tables.resident(expert);
+            const bool streamed = !resident && source.prefetched != nullptr && source.prefetched[expert] >= 0;
+            if (streamed && count_streamed) { ++local_wide_jobs; }
+            if (!resident && !streamed) {
                 const int first = tables.offset(expert);
                 const int count = tables.count(expert);
                 // Tail skip: flagged 2, not a miss.

@@ -27,4 +27,9 @@ struct PinnedResult {
 };
 void store_pinned_group(std::span<const PinnedResult> results, cudaStream_t stream);
 
+// `rows` rows of `row_bytes`, `pitch` apart in both memories, written to pinned host memory by one kernel for the same reason.
+// All three are whole numbers of 32-bit words. What lies between two rows is left alone.
+void store_pinned_rows(void* pinned_dst, const void* device_src, std::size_t pitch, std::size_t row_bytes, std::size_t rows,
+                       cudaStream_t stream);
+
 } // namespace infernix

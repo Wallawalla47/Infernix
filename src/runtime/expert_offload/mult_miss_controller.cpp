@@ -45,7 +45,7 @@ ops::offloaded_moe::MissCostParams calibrate_mult_cost_params(std::uint64_t reco
     p.max_cpu_jobs          = max_cpu_jobs;
     p.max_cpu_job_columns   = max_cpu_job_columns;
     p.max_forced_cpu_jobs   = 0;
-    p.pad                   = 0;
+    p.copied_ahead_cost     = 0;
     return p;
 }
 

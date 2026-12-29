@@ -131,7 +131,6 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     if (!complete) {
         for (int i = 0; i < count; ++i) { index_copies(rows[i].lane, lane(rows[i]).processed + segments[i].columns); }
         sync();
-        if (route_columns_) { settle_experts({}, true); }
     }
     PrefillGroupProgress result;
     result.lanes.resize(count);
@@ -148,6 +147,7 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
         else { capture_prefix(l, rows[i].lane); }
     }
     if (complete) { result.pending.emplace(draw(rows, false, masks)); }
+    else if (route_columns_) { settle_experts({}, true); }
     const auto whole_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
     result.timing.device_wait_ns = wait_ns_;
     result.timing.submit_host_ns = static_cast<std::uint64_t>(whole_ns.count()) - wait_ns_;

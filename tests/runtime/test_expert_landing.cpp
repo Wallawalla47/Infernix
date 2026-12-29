@@ -127,6 +127,37 @@ void run_refill() {
     }
 }
 
+// A short round's end does not wait for the bulk copies another call left on the copy engine (a prompt's promotions, tens of ms):
+// its routes and landings are on the host while such a copy is still under way.
+void run_short_round_beside_copies() {
+    DeviceContext device(0);
+    const auto stream = device.stream;
+    auto budget = open_vram_budget_source(0);
+    constexpr std::size_t stride = 128 * 1024, kBulk = std::size_t{1} << 30;
+    std::vector<std::uint8_t> bank(512 * stride);
+    ExpertResidency cache({.layers = 1, .experts = 512, .top_k = 2}, {bank.data()}, stride, 2, 0);
+    check(cache.resize(64, stream, *budget).frames >= 16, "no landing capacity");
+    const PinnedHostBuffer from(kBulk);
+    DeviceBuffer to(kBulk);
+    cudaStream_t copying = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&copying, cudaStreamNonBlocking));
+    const std::array<int, 4> routes{1, 3, 2, 3};
+    const std::array<int, 3> landed{1, 2, 3};
+    cache.before_round(stream, true);
+    CUDA_CHECK(cudaMemcpyAsync(cache.route_log(), routes.data(), sizeof(routes), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(cache.landed_log(), landed.data(), sizeof(landed), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaMemcpyAsync(to.p, from.data(), kBulk, cudaMemcpyHostToDevice, copying)); // at least 15 ms on any link
+    cache.enqueue_route_download(stream, 2);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const cudaError_t bulk = cudaStreamQuery(copying);
+    cache.after_round(stream, 2, 0);
+    CUDA_CHECK(cudaStreamSynchronize(copying));
+    CUDA_CHECK(cudaStreamDestroy(copying));
+    check(bulk == cudaErrorNotReady, "a short round's end waited for a bulk copy");
+    check(cache.stats().landed == 3 && cache.stats().routed == 3, "the round's routes or landings did not arrive");
+}
+
 // A warm start copies registered records from their device address. The
 // host address is refused where the two differ, since only some drivers
 // copy from it (issue #120).
@@ -197,8 +228,9 @@ int main() {
         run();
         run_registered();
         run_refill();
+        run_short_round_beside_copies();
         run_shortages();
-        std::puts("PASS abandoned, rejected, shared and accepted expert landings, registered banks, refills without landings");
+        std::puts("PASS abandoned, rejected, shared and accepted expert landings, registered banks, refills without landings, a round beside copies");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

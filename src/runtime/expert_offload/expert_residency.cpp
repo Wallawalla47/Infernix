@@ -5,6 +5,7 @@
 #include "core/block_copy.h"
 #include "core/copy_batch.h"
 #include "core/nvtx.h"
+#include "core/pinned_upload.h"
 #include "core/temporary_switches.h"
 #include "ops/offloaded_sparse_moe/csf_expand.h"
 
@@ -899,12 +900,19 @@ void ExpertResidency::enqueue_route_download(cudaStream_t compute, std::int32_t 
     if (used > route_stride_) { throw std::logic_error("expert residency: round exceeds the route log"); }
     // Only the round's columns of each layer's log.
     const std::size_t pitch = route_stride_ * sizeof(std::int32_t);
-    CUDA_CHECK(cudaMemcpy2DAsync(route_host_.data(), pitch, route_device_.p, pitch, used * sizeof(std::int32_t),
-                                 layers_, cudaMemcpyDeviceToHost, compute));
+    const std::size_t row   = used * sizeof(std::int32_t);
+    // A short round's by the SMs: the one copy engine may hold the promotions of the call before it (0.94 GB, 37 ms at x8,
+    // behind a prompt's last wide call), and the round's end would wait for them all.
+    constexpr std::size_t kStoredBytes = std::size_t{1} << 20;
+    if (row * layers_ <= kStoredBytes) {
+        store_pinned_rows(route_host_.data(), route_device_.p, pitch, row, layers_, compute);
+    } else {
+        CUDA_CHECK(cudaMemcpy2DAsync(route_host_.data(), pitch, route_device_.p, pitch, row, layers_, cudaMemcpyDeviceToHost, compute));
+    }
     if (landing_per_layer_ > 0) {
-        CUDA_CHECK(cudaMemcpyAsync(landed_host_.data(), landed_device_.p,
-                                   static_cast<std::size_t>(layers_) * landing_stride(layout_) * sizeof(std::int32_t),
-                                   cudaMemcpyDeviceToHost, compute));
+        const PinnedResult landed{landed_host_.data(), landed_device_.p,
+                                  static_cast<std::size_t>(layers_) * landing_stride(layout_) * sizeof(std::int32_t)};
+        store_pinned_group({&landed, 1}, compute);
     }
 }
 

@@ -307,8 +307,8 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
         recount(static_cast<int>(s.lane));
     }
     sync();
+    if (l.processed < l.prompt) { capture_prefix(l, s.lane); } // before the promotions (settle_experts)
     if (route_columns_) { settle_experts({}, !complete); }
-    if (l.processed < l.prompt) { capture_prefix(l, s.lane); }
     return {n, complete, elapsed(start, wait_ns_)};
 }
 
@@ -419,11 +419,11 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
         result.processed_prompt_tokens = n + second;
         index_copies(s.lane, l.processed + result.processed_prompt_tokens);
         sync();
-        if (route_columns_) { settle_experts({}, true); }
         l.processed += n;
         capture_prefix(l, spare);
         l.processed += second;
         capture_prefix(l, s.lane);
+        if (route_columns_) { settle_experts({}, true); }
         time();
         return result;
     }
@@ -448,8 +448,8 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
         result.pending.emplace(draw({&s, 1}, false, masks, result.readout ? &*result.readout : nullptr));
     } else {
         sync();
-        if (route_columns_) { settle_experts({}, !result.complete); }
         if (!result.complete) { capture_prefix(l, s.lane); }
+        if (route_columns_) { settle_experts({}, !result.complete); }
     }
     time();
     return result;

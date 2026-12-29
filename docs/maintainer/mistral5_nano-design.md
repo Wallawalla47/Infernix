@@ -405,9 +405,12 @@ calls still take serial passes. At 80 slots this costs 48 × 3,342,336 bytes (15
 
 **Prefill.** With a context of at least 4,096 tokens a chunk is 4,096 tokens (128 with `fp8-blocked` KV), and up to 16,384 with INT8 KV. A lone
 request's call takes two such chunks where the expert cache can lend its workspace: each layer's experts then cross PCIe once for
-32,768 tokens. A call of 1,536 tokens or more copies each layer's likeliest missing experts ahead of its router, 64 to 384 a layer by
+32,768 tokens. A call of 1,536 tokens or more copies each layer's likeliest missing experts ahead of its router, 64 to 320 a layer by
 width. That changes time only. In calls of up to 1,535 tokens the CPU takes the missing experts that few tokens read.
-Both sides compute those experts exactly, so an expert's placement changes no bit. For Dense8 with INT8 KV,
+Both sides compute those experts exactly, so an expert's placement changes no bit. From 512 tokens such a call also copies
+up to 96 experts a layer ahead, by a guess: while a routed layer computes, its input goes through the next routed layer's router
+too, and the experts that more than eight tokens of the guess read cross PCIe at once (`RouteGuess`). The planner counts them as
+the link's work, so the CPU's share stays as it was. The guess chooses copies, never what is computed. For Dense8 with INT8 KV,
 a pinned tall bank and A16 experts, if the CPU team's measured single-column rate in bytes/s is at least
 twice the link rate, the planner charges three times the bulk transfer cost through 512 columns and twice
 through 1,024. These empirical factors apply to the combined call across lanes. Larger calls and decode
@@ -1056,10 +1059,59 @@ looked promising in an offline replay. Over the first 24 agentic turns it took 5
 56.95 s with aggregate decode 355.07 against 354.82 tok/s, but median TTFT rose from 0.781
 to 0.852 s and p90 from 2.380 to 2.455 s. The control also logged routes. This trial was removed.
 
+### 16.14 The copy engine, the guess and wider copies ahead (night of 29 December)
+
+Control `7fcd14346`, Windows Release, RTX 5090 on PCIe Gen5 x8 with its memory at 15,801 MHz and a power limit of
+517.5 W (neither is the README's condition), one lane, seeded replies. 24 fixed requests of 129 to 33,000 uncached
+tokens, two server starts an arm in ABBA order. All 24 texts were the same in every start.
+
+Four changes, none of which touches what is computed:
+
+- **Promotions behind the prompt.** A call under 1,536 columns ended by promoting up to ten experts a bank into the
+  expert cache, 0.94 GB. The snapshot's tail page, then the prompt's last tokens, waited 34 to 38 ms behind them on the
+  one copy engine. The promotions now start once the first token's call is launched.
+- **Short rounds stored by the SMs.** A round's routes and landings of up to 1 MiB reach the host from a small kernel
+  (`store_pinned_rows`) and wait for no bulk copy.
+- **The guess** (`RouteGuess`, §11), for 512 to 1,535 columns. The planner prices a record copied ahead as link work.
+  Seen as free, it gave the CPU 57 experts a layer in place of 80, and the call sent more bytes than before.
+- **More records copied ahead**: 256 a layer from 7,168 columns and 320 from 12,288, where it was 160 from 4,096 and
+  384 from 16,384. A call of 16,383 columns missed the old rule and copied 160.
+
+| Uncached tokens (requests) | Prompt, before | After | Change |
+|---|---:|---:|---:|
+| 129-256 (2) | 177.5 ms | 161.5 ms | −9.0% |
+| 257-512 (4) | 238.3 | 217.4 | −8.8% |
+| 513-1,024 (7) | 363.0 | 306.1 | −15.7% |
+| 1,025-1,535 (2) | 489.2 | 383.4 | −21.6% |
+| 1,536-4,096 (6) | 737.3 | 730.3 | −1.0% |
+| 11,700 (1) | 1,199.6 | 1,103.0 | −8.1% |
+| 28,000-33,000 (2) | 2,987.1 | 2,645.3 | −11.4% |
+| All (24) | 684.4 | 619.9 | −9.4% |
+
+The mean first token went from 703.8 to 636.9 ms (−9.5%), by request between −22% and +1%. Decode took 5.523 ms a
+round against 5.457 (+1.2%) at the same 2.16 tokens: the promotions that ran inside the prompt now run beside the first
+rounds, about 3 ms a reply after a short prompt and 22 ms after a cold one.
+
+**Records ahead by width** (one start an arm, the same texts), prompt ms:
+
+| Tokens | 64 | 96 | 160 | 256 | 320 | 384 |
+|---|---:|---:|---:|---:|---:|---:|
+| 3,700 | 869 | 882 | 852 | 900 | | 1,001 |
+| 6,400 | 946 | 939 | 907 | 920 | | 1,027 |
+| 10,100 | 1,200 | 1,166 | 1,144 | 1,060 | | 1,132 |
+| 11,700 | 1,282 | 1,244 | 1,199 | 1,088 | | 1,161 |
+| 13,700 | | | | 1,254 | 1,227 | 1,252 |
+| 15,700 | | | | 1,336 | 1,238 | 1,266 |
+
 ## 17. Tried and left out
 
 | Idea | Result |
 |---|---|
+| Waiting for the router before the mixer in calls from 1,536 tokens | prompts +0.0 to +0.8 % |
+| The guess at 1,536 to 4,096 tokens, where the CPU takes no share | prompts 5.2 % slower |
+| The CPU taking experts of few tokens in whole calls of 16,384 | prompts 0.6 to 0.8 % slower: the records copied ahead are already those experts |
+| Prompt experts on two MXFP8 terms, four kernel forms | the kernel 0 to 7 % slower up to 4,096 columns, prompts +0.2 % there and −3 % from 8,800 tokens. The link bounds a call, not this kernel |
+| Compressing the experts without loss for the link | at most 7.6 % smaller |
 | A DFlash2 drafter in place of MTP | 277.9 tok/s against 344.9, ahead only on JSON. Even perfect round lengths would give 358 |
 | A retrained MTP block | 1,852 rounds against 1,848 |
 | A proposal head of 65,536 rows | 1.6 % slower |

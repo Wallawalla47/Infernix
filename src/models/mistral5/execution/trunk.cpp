@@ -1,6 +1,7 @@
 #include "models/mistral5/execution/trunk.h"
 
 #include "core/layout.h"
+#include "core/pinned_upload.h"
 #include "infernix/ops/cast.h"
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/l2_prefetch.h"
@@ -10,6 +11,7 @@
 #include "models/mistral5/execution/projection.h"
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <stdexcept>
 #include <type_traits>
@@ -31,7 +33,8 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
                    int n, const Tensor& shortcut, Tensor& routed, Arena& work, cudaStream_t stream,
                    PromptExperts prompt, bool prompt_mma, std::int32_t* route_log = nullptr,
                    runtime::expert_offload::ExpertStream* ahead = nullptr, std::uint32_t index = 0,
-                   const LoraLayer* adapter = nullptr, void* exchange = nullptr) {
+                   const LoraLayer* adapter = nullptr, void* exchange = nullptr, const RouteGuess* guess = nullptr,
+                   const LatentOperands* next = nullptr) {
     constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
     auto p = *layer.latent;
     if constexpr (run) { p.lora = adapter; }
@@ -108,6 +111,21 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
                                   scratch.data, results, stream);
             } else {
                 ops::moe_dispatch(routing, kExperts, batch, route_log, stream);
+                if (guess && next) {
+                    WorkspaceArena early({scratch.data, scratch.bytes}); // the experts write it behind these kernels
+                    auto logits = early.alloc(DType::FP32, {kExperts, n});
+                    ops::MoeRouting routes{early.alloc(DType::I32, {kTop, n}), early.alloc(DType::FP32, {kTop, n}),
+                                           early.alloc(DType::FP32, {n}), {}};
+                    auto guessed = ops::carve_moe_dispatch(early.alloc_bytes(ops::moe_dispatch_bytes(kExperts, entries)).data, kExperts, entries);
+                    const Tensor router(const_cast<void*>(next->router.qdata), DType::BF16, {3072, kExperts});
+                    const Tensor* rows[] = {&router};
+                    ops::projection_fp32_router_mma(shortcut, rows, logits, stream);
+                    ops::moe_route_sigmoid(logits, next->bias, next->scale, routes, stream);
+                    ops::moe_dispatch(routes, kExperts, guessed, nullptr, stream);
+                    const PinnedResult told{guess->offsets, guessed.offsets, (kExperts + 1) * sizeof(std::int32_t)};
+                    store_pinned_group({&told, 1}, stream);
+                    guess->told.record(stream);
+                }
             }
             const bool copied = ahead && ahead->active();
             if (copied) {
@@ -188,10 +206,22 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
             if constexpr (run) {
                 experts->ready.record(stream);
                 experts->ready.wait(experts->stream);
+                const LatentOperands* next = nullptr;
+                if (call.guess) {
+                    for (std::size_t j = i + 1; j < trunk.layers.size() && !next; ++j) {
+                        if (trunk.layers[j].latent) { next = &*trunk.layers[j].latent; }
+                    }
+                    std::array<std::int32_t, kExperts> columns{};
+                    if (bank) {
+                        call.guess->told.synchronize();
+                        for (int e = 0; e < kExperts; ++e) { columns[e] = call.guess->offsets[e + 1] - call.guess->offsets[e]; }
+                    }
+                    call.guess->plan(static_cast<std::uint32_t>(bank), columns);
+                }
                 auto* log = call.route_log ? call.route_log + bank * call.route_stride : nullptr;
                 routed_branch(layer, trunk.expert_activation, &call.residency[bank], n, shortcut, routed,
                               expert_work, experts->stream, call.prompt_experts, prompt_mma, log, call.ahead,
-                              static_cast<std::uint32_t>(bank), adapter, call.exchange);
+                              static_cast<std::uint32_t>(bank), adapter, call.exchange, call.guess, next);
                 ++bank;
                 experts->done.record(experts->stream);
             } else {

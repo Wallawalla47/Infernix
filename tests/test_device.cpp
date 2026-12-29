@@ -235,6 +235,44 @@ int check_store_group(const infernix::DeviceContext& ctx) {
     return failures;
 }
 
+// store_pinned_rows: every row's words reach the same place of the pinned memory and what lies between two rows stays, from one
+// word a row to more words than one block's, and a row past its pitch or of a partial word is refused.
+int check_store_rows(const infernix::DeviceContext& ctx) {
+    struct Shape { std::size_t pitch, row, rows; };
+    constexpr Shape shapes[] = {{7, 1, 5}, {64, 64, 3}, {1000, 130, 96}, {4096, 1025, 96}};
+    int failures = 0;
+    for (const auto& s : shapes) {
+        const std::size_t words = s.pitch * s.rows;
+        std::uint32_t *src = nullptr, *dst = nullptr;
+        CUDA_CHECK(cudaMalloc(&src, words * 4));
+        CUDA_CHECK(cudaMallocHost(&dst, words * 4));
+        std::vector<std::uint32_t> from(words), expected(words, 0xEEEEEEEEU);
+        for (std::size_t i = 0; i < words; ++i) {
+            from[i] = static_cast<std::uint32_t>(i * 2654435761U + 11);
+            if (i % s.pitch < s.row) { expected[i] = from[i]; }
+        }
+        CUDA_CHECK(cudaMemcpy(src, from.data(), words * 4, cudaMemcpyHostToDevice));
+        std::fill_n(dst, words, 0xEEEEEEEEU);
+        infernix::store_pinned_rows(dst, src, s.pitch * 4, s.row * 4, s.rows, ctx.stream);
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+        if (!std::equal(expected.begin(), expected.end(), dst)) {
+            std::cerr << "store_pinned_rows delivered other words for rows of " << s.row << '\n';
+            ++failures;
+        }
+        CUDA_CHECK(cudaFreeHost(dst));
+        CUDA_CHECK(cudaFree(src));
+    }
+    std::uint32_t word = 0;
+    for (const auto& [pitch, row] : {std::pair<std::size_t, std::size_t>{8, 12}, {8, 6}}) {
+        try {
+            infernix::store_pinned_rows(&word, &word, pitch, row, 1, ctx.stream);
+            std::cerr << "store_pinned_rows accepted a row of " << row << " bytes in a pitch of " << pitch << '\n';
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    }
+    return failures;
+}
+
 // upload_pinned_when: the copy waits for the published word, reads the data written after the
 // launch (not the poison before it), counts its waits, and a graph replay with a new expected
 // word rejects the word an earlier round left in place.
@@ -596,7 +634,7 @@ int main(int argc, char** argv) {
     failures += check_context(ctx, "ctx");
     failures += check_pinned_gate(ctx);
     failures += check_memory_exhausted(ctx);
-    failures += check_upload_snapshot(ctx) + check_upload_group(ctx) + check_store_group(ctx);
+    failures += check_upload_snapshot(ctx) + check_upload_group(ctx) + check_store_group(ctx) + check_store_rows(ctx);
     int* device_value = nullptr;
     int* host_value   = nullptr;
     CUDA_CHECK(cudaMalloc(&device_value, sizeof(int)));

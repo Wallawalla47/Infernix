@@ -30,7 +30,9 @@ struct alignas(64) MissCostParams {
     std::uint16_t max_cpu_jobs;           // 0: channel's cap; else upper bound on CPU jobs
     std::uint16_t max_cpu_job_columns;    // 0: channel's max_job_columns (<= 8)
     std::uint16_t max_forced_cpu_jobs;    // 0: the job cap; else the cap of the misses outside pinned RAM
-    std::uint16_t pad;                    // no byte of the line stays unwritten
+    // 1: a record copied ahead of its layer (MoeExpertSource::prefetched) counts as one of the link's: a call that copies ahead has
+    // as many of the next layer's on the link while this layer computes. 0: such records cost nothing.
+    std::uint16_t copied_ahead_cost;
 };
 static_assert(sizeof(MissCostParams) == 64);
 

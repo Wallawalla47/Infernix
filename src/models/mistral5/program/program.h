@@ -467,8 +467,11 @@ private:
     PendingBatch draw(std::span<const SequenceHandle> rows, bool decode, runtime::TokenMaskProvider* masks,
                       PromptReadout* readout = nullptr);
     void sync();
-    // `goes_on`: a prompt call whose prompt has another call to come.
+    // `goes_on`: a prompt call whose prompt has another call to come. Its snapshot is taken first (capture_prefix): the copies
+    // this starts hold the copy engine for tens of ms.
     void settle_experts(std::span<const std::uint8_t> live = {}, bool goes_on = false);
+    // Whether a prompt under way has a call to come that runs on frames the expert cache lends (run_mapped).
+    [[nodiscard]] bool borrows_next() const noexcept;
     void save_expert_state(bool shutdown) noexcept;
     // Forgets the CPU rate this start took when the run contradicts it (placement.h cpu_rate_doubted), once.
     void doubt_cpu_rate() noexcept;
@@ -583,15 +586,20 @@ private:
         bool drain() const noexcept;
     } stage_;
     // Wide prompt calls copy each layer's likely misses two layers
-    // early. likely_ marks them for the call.
+    // early. likely_ marks them for the call: the best-ranked ones, or
+    // every one where a RouteGuess chooses among them a layer early.
     std::unique_ptr<runtime::expert_offload::ExpertStream> ahead_;
+    std::unique_ptr<PinnedHostBuffer> guess_offsets_;
+    std::optional<CudaCompletionEvent> guess_told_;
+    std::vector<std::uint8_t> guess_none_; // plan_layer's skip marks: every expert, so it only writes the layer's table
+    std::optional<RouteGuess> guess_;      // the call's, while its copies follow one
     // Its monitor thread stops before the cache goes.
     std::unique_ptr<VramBudgetSource> vram_;
     std::unique_ptr<runtime::expert_offload::ElasticFrames> elastic_;
     std::vector<std::uint8_t> likely_;
     void start_ahead();
     [[nodiscard]] std::size_t ahead_bytes(int columns, std::size_t room) const;
-    void copy_ahead(DeviceSpan ring);
+    void copy_ahead(DeviceSpan ring, int columns);
     std::uint64_t graph_allowance_ = 0, graph_bytes_ = 0;
     std::vector<DecodeGraphExecutable> graphs_, stock_graphs_, proposals_, histories_;
     std::array<float, kMaxDrafts> odds_{}; // the last proposal's confidence

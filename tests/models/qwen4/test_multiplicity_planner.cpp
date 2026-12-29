@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -247,7 +248,7 @@ void test_fused_multiplicity_plan() {
 
     auto run_case = [&](const std::vector<std::vector<int>>& col_experts, MissCostParams cost, int tail_skip_rank,
                         std::int32_t max_cpu_jobs_ch, const std::vector<std::int32_t>* row_valid = nullptr,
-                        std::int32_t mask_width = 0) {
+                        std::int32_t mask_width = 0, const std::vector<std::int32_t>* copied_ahead = nullptr) {
         const int T        = static_cast<int>(col_experts.size());
         const int max_jobs = std::min(E, K * T);
         const auto h_logits = make_logits(col_experts);
@@ -291,6 +292,13 @@ void test_fused_multiplicity_plan() {
         cuda_check(cudaMalloc(&d_costs, sizeof(cost)), "alloc costs");
         cuda_check(cudaMemcpy(d_costs, &cost, sizeof(cost), cudaMemcpyHostToDevice), "copy costs");
 
+        std::int32_t* d_ahead = nullptr; // each expert's slot among the records copied ahead, or -1
+        if (copied_ahead != nullptr) {
+            cuda_check(cudaMalloc(&d_ahead, copied_ahead->size() * sizeof(std::int32_t)), "alloc copied ahead");
+            cuda_check(cudaMemcpy(d_ahead, copied_ahead->data(), copied_ahead->size() * sizeof(std::int32_t), cudaMemcpyHostToDevice),
+                       "copy copied ahead");
+        }
+
         Tensor logits(d_logits, DType::FP32, {E + 1, T});
         Tensor x(d_x, DType::BF16, {H, T});
         Tensor outputs(d_out, DType::BF16, {H, K * T});
@@ -308,6 +316,7 @@ void test_fused_multiplicity_plan() {
         source.staging_slots    = 32;
         source.tail_skip_rank   = tail_skip_rank;
         source.plan_cost_params = d_costs;
+        source.prefetched       = d_ahead;
 
         source.cpu.request         = h_channel;
         source.cpu.message         = h_messages;
@@ -352,6 +361,7 @@ void test_fused_multiplicity_plan() {
         cuda_check(cudaFree(d_ws), "free ws");
         cuda_check(cudaFree(d_rlog), "free rlog");
         cuda_check(cudaFree(d_costs), "free costs");
+        if (d_ahead != nullptr) { cuda_check(cudaFree(d_ahead), "free copied ahead"); }
     };
 
     // Case 1: width 4, the link cheaper than the CPU, max_forced_cpu_jobs = 4.
@@ -430,6 +440,22 @@ void test_fused_multiplicity_plan() {
               "high-multiplicity 8-lane experts (m=8, m=6) stay on GPU");
         check(h_req->ncols[j] == 1, "only m=1 tail misses spilled to CPU in 8-lane split");
     }
+
+    // Case 4b: the same call with the records of 20, 21 and ten of the tail copied ahead, and at most four misses from outside pinned RAM on the CPU.
+    // No side takes the records copied ahead. With copied_ahead_cost the link still carries them, so the CPU takes more of the 14 other pinned ones.
+    std::vector<std::int32_t> ahead(static_cast<std::size_t>(E), -1);
+    std::int32_t slot = 0;
+    for (const int e : {20, 21, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259}) { ahead[static_cast<std::size_t>(e)] = slot++; }
+    std::array<int, 2> spilled{};
+    for (const std::uint16_t counted : {0, 1}) {
+        run_case(cols_8lane, MissCostParams{100.0f, 1.0f, 50.0f, 10.0f, 80, 8, 4, counted}, /*tail_skip_rank=*/0, 80, nullptr, 0, &ahead);
+        spilled[counted] = h_req->jobs;
+        for (int j = 0; j < h_req->jobs; ++j) {
+            check(ahead[static_cast<std::size_t>(h_req->expert[j])] < 0, "the CPU takes no record that was copied ahead");
+        }
+    }
+    check(spilled[1] > spilled[0], "records copied ahead count on the link's side where the prices say so (" + std::to_string(spilled[0]) +
+                                       " and " + std::to_string(spilled[1]) + " CPU jobs)");
 
     // Case 5: Wide fused multi-lane verification (T = 24 > old 16-column limit, <= 32) with
     // routing.mask excluding columns 12..23 (as in n-gram tree rounds).
