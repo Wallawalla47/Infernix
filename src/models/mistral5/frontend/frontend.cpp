@@ -748,6 +748,14 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     }
     data->tools         = impl_->tool_names(input.options);
     data->answer_opened = input.options.open_answer;
+    if (!data->tools && !data->answer_opened && data->images.empty() &&
+        input.options.continuation == PromptContinuationMode::NewAssistantTurn && input.messages.size() >= 2 &&
+        input.messages.back().role == ChatRole::User) {
+        const auto& reply = input.messages[input.messages.size() - 2];
+        if (reply.role == ChatRole::Assistant && reply.tool_calls.empty() && !Impl::empty_reply(reply)) {
+            data->history = reply.reasoning_content.empty() ? ReplyHistory::Answer : ReplyHistory::WithReasoning;
+        }
+    }
     data->inst = impl_->tokens.inst;
     data->inst_end = impl_->tokens.inst_end;
     data->gate_thinking = !data->answer_opened && encoded.effort != Effort::Low;

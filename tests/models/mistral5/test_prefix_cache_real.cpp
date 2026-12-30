@@ -256,6 +256,50 @@ void exercise_window(const char* file, KvCacheStorage kv, const char* name, bool
     std::printf("PASS window prefix %s, MTP=%d\n", name, mtp);
 }
 
+// A short answer-only turn can move the prompt checkpoint. When the previous
+// reply included reasoning, even a short generated suffix is worth keeping.
+void exercise_short_chat(const char* file) {
+    EngineOptions o;
+    o.artifact_path = file;
+    o.max_concurrency = 1;
+    o.max_context = 512;
+    o.prefill_chunk = 128;
+    o.kv_capacity = KvCapacityPolicy::explicit_capacity(512);
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.context_cache.enabled = true;
+    o.context_cache.host_capacity_bytes = 1536ULL << 20;
+    o.fast_paths = true;
+    o.dense_weights = DenseWeights::Dense8;
+    o.fast_path_candidates = {FastPath::FreeCacheResume};
+    o.speculative.backend = SpeculativeBackend::Mtp;
+    o.speculative.draft_tokens = 3;
+    Engine engine(o);
+    PromptInput chat;
+    chat.messages.push_back({.role = ChatRole::User, .parts = {{.text =
+        "I am looking at local food options during a four day holiday in Edinburgh next June. "
+        "We are travelling by train, staying in Leith and have no car. There are four adults in the group, "
+        "including one who is vegetarian. Keep every answer to one short sentence. What dish should we start with?"}}});
+    const auto first = engine.generate(engine.prepare(chat), request(true, 4));
+    chat.messages.push_back({.role = ChatRole::Assistant, .parts = {{.text = "Try vegetarian haggis with neeps and tatties."}}});
+    chat.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Where should we try it?"}}});
+    const auto next = engine.generate(engine.prepare(chat), request(true, 4));
+    require(next.reused_prompt_tokens == first.prompt.prompt_tokens - 1, "first chat checkpoint missed");
+    chat.messages.push_back({.role = ChatRole::Assistant, .parts = {{.text = "Try a pub in Leith."}},
+                             .reasoning_content = "The group is staying there."});
+    chat.messages.push_back({.role = ChatRole::User, .parts = {{.text = "What about a dessert?"}}});
+    auto prompt = engine.prepare(chat);
+    std::vector<TokenId> ids(prompt.token_ids().begin(), prompt.token_ids().end());
+    const auto answer = engine.generate(std::move(prompt), request(true, 24));
+    require(answer.reused_prompt_tokens == next.prompt.prompt_tokens - 1, "short chat did not advance the prompt checkpoint");
+    require(answer.generated_token_ids.size() == 24, "short reply incomplete");
+    ids.insert(ids.end(), answer.generated_token_ids.begin(), answer.generated_token_ids.end());
+    const auto replay = engine.generate(engine.prepare_tokens(ids), request(true, 2));
+    require(replay.reused_prompt_tokens == ids.size() - 1, "short reply endpoint missed");
+    ids[answer.prompt.prompt_tokens + 1] = ids[answer.prompt.prompt_tokens + 1] == 42 ? 43 : 42;
+    require(engine.generate(engine.prepare_tokens(ids), request(true, 2)).reused_prompt_tokens <= answer.prompt.prompt_tokens + 1,
+            "edited history reused a different reply");
+}
+
 // free-cache-resume: a later turn resumes at the end of the reply it
 // repeats, a paused request at its own frontier, and the reproducible
 // route at neither.
@@ -520,6 +564,7 @@ int main(int argc, char** argv) {
     if (!file || !*file) { return 77; }
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--replies") {
+            exercise_short_chat(file);
             exercise_replies(file, true);
             exercise_replies(file, false);
             std::puts("PASS replies and pauses resumed from generated state");

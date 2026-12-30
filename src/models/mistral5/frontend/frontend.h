@@ -93,10 +93,14 @@ struct PromptTools {
     bool open = false;               // the client keeps its own tools: any well-formed name is a call
 };
 
+// What the client sent back for the preceding reply in a text conversation.
+enum class ReplyHistory : std::uint8_t { None, Answer, WithReasoning };
+
 struct PreparedPromptData {
     std::vector<TokenId> token_ids;
     TokenId inst = -1, inst_end = -1;
     bool gateable = false, gate_thinking = true;
+    ReplyHistory history = ReplyHistory::None;
     // Control IDs occur only at actual message boundaries in v15.
     // Stop at the scoring boundary even if the continuation has turns.
     [[nodiscard]] std::vector<std::uint32_t> user_ends(std::size_t limit) const;

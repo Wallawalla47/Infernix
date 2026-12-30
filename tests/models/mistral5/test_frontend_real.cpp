@@ -265,6 +265,16 @@ int main() {
             check(!text.summary().starts_in_reasoning && text.summary().opens_reasoning, "continued text is content");
         }
 
+        {
+            PromptInput chat{.messages = {msg(ChatRole::User, "q"), msg(ChatRole::Assistant, "A.", "old reasoning"),
+                                          msg(ChatRole::User, "more"), msg(ChatRole::Assistant, "B."), msg(ChatRole::User, "why?")}};
+            check(frontend.prepare(chat).data().history == m5::ReplyHistory::Answer, "older reasoning counted as recent");
+            chat.messages[3].reasoning_content = "recent";
+            check(frontend.prepare(chat).data().history == m5::ReplyHistory::WithReasoning, "recent reasoning missed");
+            chat.options.tool_jsons = {kWeather};
+            check(frontend.prepare(chat).data().history == m5::ReplyHistory::None, "tools counted as ordinary chat");
+        }
+
         // Tap hints: the model settings' start (Structural), the leading system block's end, each message's start.
         {
             const auto prompt = frontend.prepare(PromptInput{

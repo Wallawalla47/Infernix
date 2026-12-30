@@ -208,6 +208,16 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     }
     if (source.quote) {
         restore_prefix(next, id.value, source, resume != nullptr);
+        // A client that omits reasoning cannot usually resume at the reply's end. Advance the
+        // prompt snapshot even inside the normal gap, but only within the existing prompt call.
+        if (!resume && plan_.free_resume && lanes_.size() == 1 && next.prefix.identity && next.prefix.taps.empty() &&
+            prefix_->taps().max_new_taps && !next.options.background && next.source->history == ReplyHistory::Answer &&
+            next.prompt - next.processed > pc::kMinimumForwardTokens &&
+            next.prompt - next.processed <= pc::kMinimumTapSeparation &&
+            (!plan_.mtp || (next.prompt - 1) % pc::kBlockTokens) && next.source->can_restore(next.prompt - 1)) {
+            next.prefix.taps.push_back({.position = next.prompt - 1, .placement = pc::TapPlacement::Flexible});
+            if (!tail_tap(next)) { next.prefix.taps.clear(); }
+        }
         pins->path.release(); // the lane's path holds them now
         if (resume && next.processed == target) { next.replay_end = 0; } // nothing to replay
     }
@@ -885,11 +895,13 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
     }
     result.constrained_draws = std::move(l.draws);
     if (prefix_) {
-        // The next turn repeats this reply, so it resumes at its end. An
-        // image is worth copying for a page of tokens or more. A decision
-        // (publish_endpoint) has no next turn.
+        // When the client returns reasoning as well as the answer, even a short reply's
+        // endpoint can save most of the next prompt. Decisions have no next turn.
         try {
-            if (l.options.publish_endpoint) { capture_generated(l, s.lane, pc::kBlockTokens); }
+            if (l.options.publish_endpoint) {
+                const bool repeats = lanes_.size() == 1 && l.source->history == ReplyHistory::WithReasoning;
+                capture_generated(l, s.lane, repeats ? pc::kMinimumForwardTokens : pc::kBlockTokens);
+            }
         } catch (const DeviceMemoryExhausted&) {
             result.device_error = std::current_exception(); // the reply is whole; the Engine recovers the device
         }

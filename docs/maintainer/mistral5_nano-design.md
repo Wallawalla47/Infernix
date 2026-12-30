@@ -463,6 +463,14 @@ token keeps its arithmetic: only calls whose experts are computed as that token'
 these are the calls of up to 1,535 tokens, with `mxfp4-bf16-short-prompt` its wider calls too. Not with images, a dynamic
 gate, several snapshots ahead, `--expert-a4-activations` or a KV format with an exact window or failure flags. A group ends at its members' snapshots as before.
 
+**Short text conversations.** On a single lane with free-cache resume, a new user turn after an
+assistant answer without reasoning usually cannot reuse the generated reply. On a prefix hit with
+17 to 64 tokens left and no planned snapshot, the call can advance the prompt snapshot to one token
+before the end, subject to the same in-call and MTP page checks above. When the client sent back
+the reasoning too, keep a reply endpoint after 16 new tokens instead of waiting for a full page.
+This can spend another state image and change the output on the fast route. Reuse still requires
+matching tokens. These policies skip tool declarations, media, continued messages and raw prompts.
+
 ## 12. Speculation
 
 - **MTP.** `--spec auto` drafts on one to four lanes with INT8 KV and the bundled drafter. One request gets two drafts a round and a third if
