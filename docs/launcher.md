@@ -131,7 +131,10 @@ One page, top to bottom:
   taken to be the one of compute capability 12.0 (the only kind `infernix-serve` runs on) with the most VRAM
   (the first of equals in the driver's order): CUDA numbers the fastest device first, so on a PC with a smaller
   or older second card `infernix-serve`'s default `--device 0` is that one. The same GPU sizes the default launch
-  parameters and the advice for a load that does not fit. When NVML has given no GPU's figures for a minute (after
+  parameters and the advice for a load that does not fit. A fit plan credits the loaded process's VRAM
+  only on a matching device. It uses the settings at process start, so saving a new device selection
+  affects this credit only after a restart. When several GPUs are present and the launcher cannot
+  identify the running device, only the process's RAM counts as available. When NVML has given no GPU's figures for a minute (after
   a driver update, say), the launcher opens it again.
 
   A dial is one arc in the accent colour, a needle and the reading. The dials with a limit turn

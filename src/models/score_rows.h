@@ -10,6 +10,7 @@
 #include "models/score_logits.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -104,13 +105,14 @@ public:
         claimed_.store(0, std::memory_order_relaxed);
         const auto tasks = std::min<std::size_t>(threads_, count_);
         for (std::size_t t = 0; t < tasks; ++t) {
-            running_.push_back(workers_.submit([this, t] {
+            running_[t] = workers_.submit([this, t] {
                 for (std::size_t i = claimed_.fetch_add(1); i < count_; i = claimed_.fetch_add(1)) {
                     const std::size_t each = options_->candidates_per_position;
                     score_row({values_ + i * vocabulary_, vocabulary_}, targets_[i], options_->top_k,
                               std::span(options_->candidates).subspan((first_ + i) * each, each), rows_[i], scratch_[t]);
                 }
-            }));
+            });
+            ++submitted_;
         }
     }
 
@@ -143,7 +145,7 @@ public:
 
 private:
     void wait() {
-        auto tasks = std::exchange(running_, {});
+        const auto tasks = std::span(running_).first(std::exchange(submitted_, 0U));
         for (auto& task : tasks) { task.wait(); } // every one, before the first that failed throws
         count_ = 0;
         for (auto& task : tasks) { task.get(); }
@@ -156,7 +158,9 @@ private:
     HostWorkerPool workers_;
     std::vector<ScoredRow> rows_;
     std::vector<std::vector<TokenId>> scratch_; // by task
-    std::vector<std::future<void>> running_;
+    // Each accepted task has a slot before enqueue. A failure submitting the next task leaves drop() able to join all of them.
+    std::array<std::future<void>, kTileRows> running_;
+    std::size_t submitted_ = 0;
     std::atomic<std::size_t> claimed_{0};
     std::size_t filling_ = 0;
     // The tile the threads work on.

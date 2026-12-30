@@ -189,6 +189,19 @@ def test_mse_takes_the_first_least_error_word_of_a_near_tie(a, largest, word):
     _assert_first_least_error(words, values.float(), divisor, [(0, 0), (0, 1)])
 
 
+def test_mse_ties_are_independent_of_reduction_order():
+    # IC-D506: two small squares can survive together or disappear separately in a binary64 sum.
+    values = torch.zeros(128, 64, dtype=torch.bfloat16)
+    for row, shift in enumerate((0, 1, 3, 7, 9, 15)):
+        values[row, :7] = torch.tensor([1536, 2**-19, 1728, 0, 2**-19, 1024, 1152]) / 2048
+        values[row, :16] = values[row, :16].roll(shift)
+        values[row, 16] = 1792 / 2048
+    divisor = weight_divisor(float(values.max()), MSE_DIVISOR_TARGET)
+    words = quantize_nvfp4_mse(values, divisor)
+    _assert_first_least_error(words, values, divisor, [(row, 0) for row in range(6)])
+    assert words.scales[:6, 0].tolist() == [120] * 6
+
+
 # 2^127 is BF16's last binade, where the unit the errors were compared in overflowed; 255 * 2^120 is its largest value.
 @pytest.mark.parametrize("value", [2.0**127, -(2.0**127), 255 * 2.0**120, 2.0**126, -1.0])
 def test_mse_holds_in_the_last_binade(value):

@@ -237,14 +237,18 @@ with a warning, the earlier predictions kept beside as `predictions-other-model`
 The identity is read again when an attempt ends, also when it failed or was cancelled; what an attempt
 predicted without passing that check (the process was killed, the server changed or had stopped) is kept
 beside as `predictions-unverified`, and the job continues from the predictions confirmed before it, if
-any. A saved result is taken as completed only if it holds a usable primary metric, no failed request
+any. If preparing the cache fails, that attempt cannot certify or discard the existing predictions.
+Restoring a checked copy preserves the copy until the working tree is ready.
+A saved result is taken as completed only if it holds a usable primary metric, no failed request
 and the planned samples; otherwise the job runs again. A report left in a job directory by an earlier attempt is never reused: it
 is moved to `reports-previous` before the attempt starts. A relative `dataset_dir` or
 `dataset_args.local_path` is resolved against the configuration file's directory when it is loaded.
 
 A job is `completed` only when EvalScope returned its report, every prediction request succeeded
 and, for a full dataset run, every planned sample was scored (for Needle-in-a-Haystack, every planned
-context length, depth and language cell, once). Boolean `backend_args` must be `true` or `false`: a
+context length, depth and language cell, once). The needle score averages those same checked cells.
+Extra totals, missing or repeated cells and inconsistent sample counts invalidate the report.
+Boolean `backend_args` must be `true` or `false`: a
 quoted value is refused. Failed requests make the job `failed`
 with their count in `counts.failed` and their positions in `prediction-failures.json`; that count is
 taken before the sample-retention policy prunes any record, so it does not depend on the policy.
@@ -256,7 +260,8 @@ executable, the artifact file, the KV format, the drafter, the route, the adapte
 change a reply (`engine.serving`, for example `--max-thinking-budget`). A rebuilt server, one
 started with another KV format and another conversion of the same model are therefore different identities; the
 same server restarted with the same options is the same one, on whatever port. An `infernix-serve` that does
-not report its build and serving settings, and the launcher's port, cannot be verified: their results are `unverified`, and a resume starts
+not report its build and version 2 serving settings (including the adapter configuration identity),
+and the launcher's port, cannot be verified: their results are `unverified`, and a resume starts
 an unfinished job again. A run interrupted before then has no such identity recorded, so its unfinished jobs start
 again too. `summary.json`
 and `summary.md` carry a run-level `provenance`: `verified` (one identity throughout), `mixed`

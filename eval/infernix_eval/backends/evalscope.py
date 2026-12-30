@@ -370,6 +370,7 @@ class EvalScopeBackend:
                         or not engine.get("build")
                         or not engine.get("artifact")
                         or not isinstance(engine.get("serving"), dict)
+                        or engine["serving"].get("version") != 2  # earlier servers omitted direct adapters' configs
                     ):
                         return None
                     facts = {"model": facts, "engine": engine}
@@ -512,6 +513,7 @@ class EvalScopeBackend:
         copied before the attempt adds to them, so an unconfirmed attempt does not cost the checked work before
         it. Anything else is kept beside the job, not deleted, and the job starts again.
         """
+        context.resume_cache_ready = False
         job_dir = context.job_dir
         reports = job_dir / "reports"
         if reports.exists():
@@ -523,7 +525,7 @@ class EvalScopeBackend:
         checked = job_dir / _CHECKED
         cache = False
         unconfirmed = False
-        if context.resume and ((job_dir / "predictions").exists() or checked.exists()):
+        if context.resume and (checked.exists() or any((job_dir / name).exists() for name in _CACHE_DIRS)):
             identity = context.identity
             recorded, confirmed = _read_stamp(stamp)
             if identity is not None and confirmed and recorded == identity:
@@ -531,28 +533,33 @@ class EvalScopeBackend:
             elif identity is not None and _read_stamp(checked / _STAMP) == (identity, True):
                 unconfirmed = True
                 _set_aside(job_dir, "-unverified")
+                # A failed copy must not leave partial rows under another model's checked stamp.
+                _write_stamp(stamp, None, False)
                 for dirname in _CACHE_DIRS:
                     if (checked / dirname).exists():
-                        (checked / dirname).rename(job_dir / dirname)
+                        # Keep the verified snapshot intact if the copy fails halfway.
+                        shutil.copytree(checked / dirname, job_dir / dirname)
                 cache = (job_dir / "predictions").exists()
             else:
                 unconfirmed = identity is not None and recorded == identity
                 _set_aside(job_dir, "-unverified" if unconfirmed else "-other-model")
-        if cache:
+        if cache and not unconfirmed:
             _save_checked(job_dir, context.identity)
         _write_stamp(stamp, context.identity, False)
+        context.resume_cache_ready = True
         return cache, unconfirmed
 
     def confirm_resume_cache(self, context: RunContext) -> None:
         """The closing identity check passed: what this attempt cached may be continued from."""
-        if context.identity is None:
+        if not context.resume_cache_ready or context.identity is None:
             return
         _write_stamp(context.job_dir / _STAMP, context.identity, True)
         shutil.rmtree(context.job_dir / _CHECKED, ignore_errors=True)
 
     def discard_resume_cache(self, context: RunContext) -> None:
         """Mark the cached predictions as made by no verifiable model: the next resume sets them aside."""
-        _write_stamp(context.job_dir / _STAMP, None, False)
+        if context.resume_cache_ready:
+            _write_stamp(context.job_dir / _STAMP, None, False)
 
     def _task_dict(self, context: RunContext, use_cache: bool = False) -> dict[str, Any]:
         assert context.target is not None
@@ -682,11 +689,12 @@ class EvalScopeBackend:
         if failed:
             problems.append(f"{failed} prediction request failure(s) or unreadable record(s)")
         if context.job.dataset == "needle_haystack":
-            score, num, needle_metrics = self._needle_haystack_metrics(report)
-            metrics.update(needle_metrics)
-            gap = self._needle_grid_gap(context.job, report)
-            if gap:
-                problems.append(f"needle grid incomplete: {gap}")
+            try:
+                score, num, needle_metrics = self._needle_haystack_metrics(context.job, report)
+                metrics.update(needle_metrics)
+            except ValueError as exc:
+                score, num = None, 0
+                problems.append(f"needle grid incomplete: {exc}")
         elif context.job.dataset == "bfcl_v4":
             metrics.update(self._bfcl_metrics(report))
             full_subsets = set(
@@ -826,48 +834,6 @@ class EvalScopeBackend:
         return None if num >= total else f"{num} of {total} rows scored"
 
     @staticmethod
-    def _needle_grid_gap(job: JobConfig, report: dict[str, Any]) -> str | None:
-        """Describe duplicate or missing cells of the planned (context length, depth, language) grid, or None.
-
-        Each metric is one length and depth, named for them; a name that carries no coordinates stands for
-        itself, so the cells are still counted.
-        """
-        lengths, depths = _needle_grid(job)
-        subsets = [name.lower() for name in _subset_list(job) or ("english", "chinese")]
-        cells: dict[str, set[Any]] = {name: set() for name in subsets}
-        seen_lengths: set[int] = set()
-        seen_depths: set[float] = set()
-        for metric in report.get("metrics", []):
-            name = str(metric.get("name", ""))
-            match = _NEEDLE_CELL.search(name)
-            cell: Any = name
-            if match:
-                cell = (int(match[1]), float(match[2]))
-            listed = [
-                str(subset.get("name", "")).lower()
-                for category in metric.get("categories", [])
-                for subset in category.get("subsets", [])
-                if (_whole_count(subset.get("num")) or 0) > 0 and _finite(subset.get("score"))
-            ]
-            for subset in listed:
-                if subset not in cells:
-                    return f"a cell for the unplanned subset {subset!r}"
-                if cell in cells[subset]:
-                    return f"{subset} reports {name!r} twice"
-                cells[subset].add(cell)
-                if match:
-                    seen_lengths.add(cell[0])
-                    seen_depths.add(cell[1])
-        if len(seen_lengths) > lengths or len(seen_depths) > depths:
-            return (
-                f"{len(seen_lengths)} context lengths and {len(seen_depths)} depths where "
-                f"{lengths} and {depths} were planned"
-            )
-        planned = _planned_of(lengths * depths, job.limit)
-        short = [f"{name} {len(found)}/{planned} cells" for name, found in cells.items() if len(found) < planned]
-        return ", ".join(short) or None
-
-    @staticmethod
     def _named_metrics(
         report: dict[str, Any], names: set[str]
     ) -> dict[str, float]:
@@ -882,43 +848,52 @@ class EvalScopeBackend:
         return values
 
     @staticmethod
-    def _needle_haystack_metrics(
-        report: dict[str, Any],
-    ) -> tuple[float, int, dict[str, float]]:
-        """Aggregate EvalScope's per-length/depth NIAH metrics.
-
-        EvalScope 1.9 emits one metric for every generated grid point. Its
-        top-level score is not the aggregate, and its top-level sample count may
-        describe only one grid point. Weight the retained cells by their sample
-        counts so the normalized run reflects every generated request.
-        """
-        weighted_score = 0.0
-        total = 0
-        subset_scores: dict[str, float] = {}
-        subset_counts: dict[str, int] = {}
+    def _needle_haystack_metrics(job: JobConfig, report: dict[str, Any]) -> tuple[float, int, dict[str, float]]:
+        """Aggregate exactly the validated language cells. The report top level can describe a single point."""
+        lengths, depths = _needle_grid(job)
+        planned = _planned_of(lengths * depths, job.limit)
+        cells: dict[str, dict[tuple[int, float], float]] = {
+            name.lower(): {} for name in _subset_list(job) or ("english", "chinese")
+        }
+        seen_lengths: set[int] = set()
+        seen_depths: set[float] = set()
+        multiplicities: set[int] = set()
         for metric in report.get("metrics", []):
-            metric_num = _whole_count(metric.get("num")) or 0
-            metric_score = metric.get("score")
-            if metric_num > 0 and _finite(metric_score):
-                weighted_score += float(metric_score) * metric_num
-                total += metric_num
+            name = str(metric.get("name", ""))
+            match = _NEEDLE_CELL.search(name)
+            if not match:
+                raise ValueError(f"metric {name!r} has no grid coordinates")
+            cell = (int(match[1]), float(match[2]))
+            seen_lengths.add(cell[0])
+            seen_depths.add(cell[1])
+            count = 0
             for category in metric.get("categories", []):
                 for subset in category.get("subsets", []):
-                    name = str(subset.get("name", "")).lower()
-                    count = _whole_count(subset.get("num")) or 0
-                    value = subset.get("score")
-                    if not name or count <= 0 or not _finite(value):
-                        continue
-                    subset_scores[name] = subset_scores.get(name, 0.0) + float(value) * count
-                    subset_counts[name] = subset_counts.get(name, 0) + count
-        if total == 0:
-            return 0.0, 0, {}
-        breakdown = {
-            f"{name}_accuracy": subset_scores[name] / subset_counts[name]
-            for name in sorted(subset_scores)
-            if subset_counts[name] > 0
-        }
-        return weighted_score / total, total, breakdown
+                    language = str(subset.get("name", "")).lower()
+                    if language not in cells:
+                        raise ValueError(f"a cell for the unplanned subset {language!r}")
+                    if cell in cells[language]:
+                        raise ValueError(f"{language} reports {name!r} twice")
+                    n = _whole_count(subset.get("num"))
+                    if not n or not _finite(subset.get("score")):
+                        raise ValueError(f"{language} has no valid samples for {name!r}")
+                    multiplicities.add(n)
+                    count += n
+                    cells[language][cell] = float(subset["score"])
+            if not count or count != _whole_count(metric.get("num")) or not _finite(metric.get("score")):
+                raise ValueError(f"metric {name!r} does not account for its language cells")
+        if len(seen_lengths) > lengths or len(seen_depths) > depths:
+            raise ValueError(f"{len(seen_lengths)} context lengths and {len(seen_depths)} depths where "
+                             f"{lengths} and {depths} were planned")
+        gaps = [f"{name} {len(found)}/{planned} cells" for name, found in cells.items() if len(found) != planned]
+        if gaps:
+            raise ValueError(", ".join(gaps))
+        # EvalScope may count distinct samples or include all repeats. A mix would give some cells more weight.
+        if multiplicities != {1} and multiplicities != {job.repeats}:
+            raise ValueError(f"inconsistent sample counts per cell: {sorted(multiplicities)}")
+        scores = {name + "_accuracy": math.fsum(values.values()) / len(values) for name, values in cells.items()}
+        total = sum(map(len, cells.values())) * multiplicities.pop()
+        return math.fsum(scores.values()) / len(scores), total, scores
 
     @staticmethod
     def _prediction_failures(job_dir: Path) -> list[dict[str, Any]]:

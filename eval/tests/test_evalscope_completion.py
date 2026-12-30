@@ -60,7 +60,8 @@ GOOD = {"model_output": {"error": None, "choices": [{"message": {"content": "ok"
 BAD = {"model_output": {"error": "connection refused", "choices": []}}
 
 
-def run_job(root: Path, job: JobConfig, total, run_task, retention="all", resume=False, identity=None, confirm=True):
+def run_job(root: Path, job: JobConfig, total, run_task, retention="all", resume=False, identity=None, confirm=True,
+            switched=False):
     """Execute backend.run and backend.normalize the way the coordinator does; `confirm` is its closing identity
     check passing (False: the process was killed, or the check found another model)."""
     job_dir = root / "backends" / job.id
@@ -78,7 +79,9 @@ def run_job(root: Path, job: JobConfig, total, run_task, retention="all", resume
                 run = backend.run(context, sink)
             return backend.normalize(context, run)
         finally:
-            if confirm and identity is not None:
+            if switched:
+                backend.discard_resume_cache(context)
+            elif confirm and identity is not None:
                 backend.confirm_resume_cache(context)
     finally:
         sink.close()
@@ -253,6 +256,20 @@ class NeedleGridTest(unittest.TestCase):
         self.assertEqual(result.status, "failed")
         self.assertIn("chinese 1/2", result.error)
 
+    def test_unaccounted_weight_cannot_change_a_grid_score(self):
+        for extra in ({"name": "summary", "num": 4, "score": 1.0, "categories": []},
+                      {"name": "Context#1000 Depth#0", "num": 4, "score": 1.0, "categories": []}):
+            result = self.run_cells(self.grid() + [extra])
+            self.assertEqual(result.status, "failed")
+            self.assertNotIn("accuracy", result.metrics)
+        cells = self.grid()
+        cells[0]["num"] = 4
+        self.assertEqual(self.run_cells(cells).status, "failed")
+        self.assertEqual(self.run_cells(self.grid(), self.job(limit=2)).status, "failed")
+        cells[0] = self.cell(1000, 0, 1, num=2)
+        self.assertEqual(self.run_cells(cells, self.job(repeats=2)).status, "failed")
+        self.assertEqual(self.run_cells(self.grid(), self.job(repeats=2)).status, "completed")
+
     def test_repeats_and_limits_are_complete_runs(self):
         repeated = [self.cell(n, d, 1.0, num=2) for n in (1000, 2000) for d in (0, 100)]
         self.assertEqual(self.run_cells(repeated, self.job(repeats=2)).status, "completed")
@@ -318,6 +335,46 @@ class UnconfirmedCacheTest(unittest.TestCase):
 
     def rows(self, directory):
         return (self.job_dir / directory / "model" / "data.jsonl").read_text(encoding="utf-8").split()
+
+    def test_setup_failure_cannot_certify_another_models_rows(self):
+        self.attempt("A1", confirm=True, resume=False)
+        (self.job_dir / "reports").mkdir(exist_ok=True)
+        with mock.patch.object(Path, "rename", side_effect=PermissionError("reports held")):
+            with self.assertRaises(PermissionError):
+                self.attempt("B1", confirm=True, identity="B")
+        self.attempt("B2", confirm=True, identity="B")
+        self.assertEqual(self.seen, [None, None])
+        self.assertEqual(self.rows("predictions-other-model"), ["A1"])
+        self.assertEqual(self.rows("predictions"), ["B2"])
+
+    def test_failed_snapshot_preserves_the_previous_checked_rows(self):
+        self.attempt("A1", confirm=True, resume=False)
+        self.attempt("A2", confirm=False, fails=True)
+        with mock.patch("shutil.copytree", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.attempt("A3", confirm=True)
+        self.attempt("A4", confirm=True)
+        self.assertEqual(self.rows("predictions"), ["A1", "A4"])
+
+    def test_partial_restore_does_not_inherit_another_models_stamp(self):
+        self.attempt("A1", confirm=True, resume=False)
+        self.attempt("A2", confirm=False, fails=True)
+        # Simulate cleanup of the older checked snapshot being interrupted after B was confirmed.
+        with mock.patch("shutil.rmtree"):
+            self.attempt("B1", confirm=True, identity="B")
+
+        def partial(source, target):
+            target.mkdir()
+            (target / "model").mkdir()
+            (target / "model" / "data.jsonl").write_text("A1")
+            raise OSError("disk full")
+
+        with mock.patch("shutil.copytree", side_effect=partial):
+            with self.assertRaises(OSError):
+                self.attempt("A3", confirm=True)
+        self.attempt("B2", confirm=True, identity="B")
+        self.assertIsNone(self.seen[-1])
+        self.assertEqual(self.rows("predictions"), ["B2"])
 
     def test_an_unconfirmed_first_attempt_is_not_continued(self):
         self.attempt("1", confirm=False, fails=True, resume=False)
@@ -393,10 +450,7 @@ class CustomBfclAndIfbenchEvidenceTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            run_job(root, job, 30, run_task, identity="model-A")
-            context = RunContext("run", job, root / "backends" / "aime", TARGET, 1, threading.Event(), True,
-                                 EvalScopeBackend().plan(job, TARGET), identity="model-A")
-            EvalScopeBackend().discard_resume_cache(context)  # the coordinator saw the alias move
+            run_job(root, job, 30, run_task, identity="model-A", switched=True)
             run_job(root, job, 30, run_task, resume=True, identity="model-A")  # back on the first model
         self.assertEqual(seen, [False, False])
 
@@ -735,7 +789,8 @@ class IdentityTest(unittest.TestCase):
     def test_an_infernix_server_is_identified_by_its_build_artifact_and_options(self):
         """IC-D28: the /v1/models entry of a rebuilt server, or of one with another KV format, is the same."""
         job = JobConfig("j", "evalscope", "aime25", "api", 1, None, 1, {}, {})
-        serving = {"version": 1, "max_thinking_budget": 512}
+        serving = {"version": 2, "max_thinking_budget": 512,
+                   "files": {"lora": "adapter_model.safetensors|adapter_config.json;hash=12"}}
         engine = {"model": "m", "kv": "int8", "build": "a;size=1;mtime=2", "artifact": "m.infernix;size=3;mtime=4",
                   "serving": serving}
 
@@ -747,11 +802,13 @@ class IdentityTest(unittest.TestCase):
         self.assertIsNotNone(first)
         self.assertEqual(first, identity(dict(engine)))  # restarted: another port and start time, the same server
         for change in ({"build": "b;size=1;mtime=5"}, {"kv": "nvfp4"}, {"artifact": "m.infernix;size=3;mtime=9"},
-                       {"serving": {**serving, "max_thinking_budget": 2048}}):
+                       {"serving": {**serving, "max_thinking_budget": 2048}},
+                       {"serving": {**serving, "files": {"lora": "adapter_model.safetensors|adapter_config.json;hash=21"}}}):
             self.assertNotEqual(first, identity({**engine, **change}), change)
         # An older server, one that does not know its build, and one without the endpoint cannot be verified.
         self.assertIsNone(identity({"model": "m", "kv": "int8"}))
         self.assertIsNone(identity({**engine, "build": None}))
+        self.assertIsNone(identity({**engine, "serving": {**serving, "version": 1}}))
         self.assertIsNone(identity({key: value for key, value in engine.items() if key != "serving"}))  # IC-D442
         self.assertIsNone(identity(None))
 

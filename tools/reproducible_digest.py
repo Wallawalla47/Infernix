@@ -23,7 +23,8 @@ one list item per argument. --a and --b are repeatable, one argument each (--a=-
 
 A saved baseline: --record FILE runs process A alone and writes its digests, --against FILE runs process A alone, of a later
 build, and compares it with them. Only for --route lossless, whose bits no build may change, or to explain a difference on
---reproducible. The file names what they were made from (the requests' digest, the arguments, the artifact's parts by size):
+--reproducible. The file names what they were made from (the requests' digest, the arguments, the artifact id and part sizes,
+and the full content digests of the selected adapters and their configurations):
 against another set it is refused, not compared. An artifact or route it does not hold is a failure to run.
 
 Before anything starts, a run whose request log, server output, expert-state copy or --record file is a file the check
@@ -329,6 +330,46 @@ def run_directory(args: argparse.Namespace, models: list[dict], routes: Sequence
     return Path(args.out) if len(models) * len(routes) == 1 else Path(args.out, label or "model", route)
 
 
+def artifact_paths(path: Path) -> list[Path]:
+    """Account for the entire declared set before opening any output, even a part not yet read."""
+    if not path.exists():
+        return [path]
+    with Artifact(path) as opened:
+        return [path, *(path.parent / f.path for f in opened.directory.files[1:])]
+
+
+def adapter_files(flag: str, path: Path) -> tuple[Path, Path]:
+    if flag == "--loop-adapter":
+        if path.is_dir():
+            files = [f for f in path.iterdir() if f.is_file() and f.name.startswith("ckpt_") and f.suffix == ".safetensors"]
+            if len(files) != 1:
+                raise ValueError(f"{path}: expected a single ckpt_*.safetensors")
+            path = files[0]
+        return path, path.with_suffix(".json")
+    weights = path / "adapter_model.safetensors" if path.is_dir() else path
+    return weights, weights.parent / "adapter_config.json"
+
+
+def argument_inputs(extra: Sequence[str]):
+    """Yield (option or literal, files). A bound pair is one option for both collision and identity checks."""
+    args = iter(extra)
+    for token in args:
+        flag, equals, value = token.partition("=")
+        if flag in ("--lora", "--dynamic-lora", "--loop-adapter", "--draft-model"):
+            if not equals:
+                value = next(args, "")
+            if not value:
+                raise ValueError(f"{flag} needs a path")
+            path = Path(value)
+            yield flag, artifact_paths(path) if flag == "--draft-model" else adapter_files(flag, path)
+        else:
+            path = Path(value if equals and token.startswith("--") else token)
+            if not str(path).startswith("--") and path.is_file():
+                yield flag if equals and token.startswith("--") else "", [path]
+            else:
+                yield token, []
+
+
 def check_destinations(args: argparse.Namespace, models: list[dict], routes: Sequence[str]) -> None:
     """Refuses, before any process starts, a file some run would remove or write (its request log, server output and
     expert-state copy, and --record) that is a file the check reads, or another such file."""
@@ -343,29 +384,19 @@ def check_destinations(args: argparse.Namespace, models: list[dict], routes: Seq
                     outputs.append((f"process {tag}'s expert state", out / f"{tag}.expert-state"))
     named = [("--serve", args.serve), ("--b-serve", args.b_serve), ("--requests", args.requests),
              ("--b-warmup", args.b_warmup), ("--against", args.against), ("--expert-state", args.expert_state),
-             ("--models", args.models), *[("the artifact", entry["model"]) for entry in models]]
-    # A further argument that names an existing file (a drafter, an n-gram volume) is one the server reads.
-    for token in [*args.a, *args.b, *(token for entry in models for token in entry.get("args", []))]:
-        value = token.split("=", 1)[1] if token.startswith("--") and "=" in token else token
-        if not value.startswith("--") and Path(value).is_file():
-            named.append(("the argument", value))
+             ("--models", args.models)]
+    for entry in models:
+        named.extend(("the artifact", path) for path in artifact_paths(Path(entry["model"])))
+        for extra in (args.a, args.b):
+            for flag, files in argument_inputs([*entry.get("args", []), *extra]):
+                named.extend((flag or "the argument", path) for path in files)
     refuse_collisions(outputs, [(role, Path(path)) for role, path in named if path])
 
 
 def file_identity(path: Path) -> list:
-    """A file by its name and content: an artifact's own id, else its size and a digest of its first and last 16 MiB."""
-    try:
-        with Artifact(path) as artifact:
-            return [path.name, artifact.artifact_id.hex()]
-    except Exception:  # another kind of file
-        pass
-    size, part, sha = path.stat().st_size, 16 << 20, hashlib.sha256()
+    """A loose companion can change in the middle, including a large PEFT weights file."""
     with path.open("rb") as stream:
-        sha.update(stream.read(part))
-        if size > part:
-            stream.seek(max(part, size - part))
-            sha.update(stream.read(part))
-    return [path.name, size, sha.hexdigest()]
+        return [path.name, hashlib.file_digest(stream, "sha256").hexdigest()]
 
 
 def baseline_key(entry: dict, route: str, extra: Sequence[str]) -> dict:
@@ -373,9 +404,16 @@ def baseline_key(entry: dict, route: str, extra: Sequence[str]) -> dict:
     it from another of the same sizes."""
     with Artifact(entry["model"]) as artifact:
         content = [artifact.artifact_id.hex(), [file.payload_bytes for file in artifact.directory.files], len(artifact.directory.objects)]
-    return {"route": route, "artifact": content,
-            "args": [file_identity(Path(token)) if Path(token).is_file() else Path(token).name if Path(token).exists() else token
-                     for token in extra]}
+    arguments = []
+    for flag, files in argument_inputs(extra):
+        if flag == "--draft-model":
+            with Artifact(files[0]) as draft:
+                arguments.append([flag, draft.artifact_id.hex(), [file.payload_bytes for file in draft.directory.files]])
+        elif files:
+            arguments.append([flag, *map(file_identity, files)])
+        else:
+            arguments.append(flag)
+    return {"route": route, "artifact": content, "args": arguments}
 
 
 def read_baseline(path: Path, requests: str) -> dict:

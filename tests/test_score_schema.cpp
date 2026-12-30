@@ -691,6 +691,19 @@ void test_score_rows() {
     for (const unsigned threads : {1U, 2U, 7U}) {
         std::vector<float> memory(2 * ScoreRows::kTileRows * kVocabulary);
         ScoreRows rows("scoring", memory.data(), kVocabulary, threads);
+        // Cancel a full in-flight tile. Once drop returns, its borrowed targets,
+        // options and both halves of the buffer may immediately go away or be reused.
+        infernix::ScoreResult cancelled;
+        {
+            const auto borrowed = options;
+            const auto ids = targets;
+            std::copy_n(logits.data(), ScoreRows::kTileRows * kVocabulary, rows.next());
+            rows.start(0, std::span(ids).first(ScoreRows::kTileRows), borrowed, cancelled);
+            rows.drop();
+        }
+        std::fill(memory.begin(), memory.end(), std::numeric_limits<float>::quiet_NaN());
+        rows.take(cancelled);
+        check(cancelled.logprobs.empty() && cancelled.logits.empty(), "score rows: a dropped tile was published");
         for (int window = 0; window < 2; ++window) {
             infernix::ScoreResult got;
             run(rows, got);

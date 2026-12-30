@@ -164,13 +164,10 @@ std::shared_ptr<const StoredOpenAIResponse> OpenAIResponsesStore::peek(const std
 }
 
 std::unordered_map<std::string, nlohmann::json> OpenAIResponsesStore::items(const std::vector<std::string>& ids) const {
-    std::vector<std::shared_ptr<const StoredOpenAIResponse>> responses; // the latest used first
+    std::vector<std::shared_ptr<const StoredOpenAIResponse>> responses;
     {
         std::lock_guard lock(mutex_);
-        responses.reserve(records_.size());
-        for (const std::string& id : lru_) {
-            if (const auto found = records_.find(id); found != records_.end()) { responses.push_back(found->second.response); }
-        }
+        responses.assign(published_.begin(), published_.end());
     }
     const std::unordered_set<std::string> wanted(ids.begin(), ids.end());
     std::unordered_map<std::string, nlohmann::json> out;
@@ -232,9 +229,10 @@ void OpenAIResponsesStore::put(StoredOpenAIResponse response) {
     if (records_.contains(owned->id)) {
         throw std::logic_error("duplicate response id in response store");
     }
+    Published added{owned};
     lru_.push_front(owned->id);
     try {
-        records_.emplace(owned->id, Entry{owned, lru_.begin(), envelope_bytes});
+        records_.emplace(owned->id, Entry{owned, lru_.begin(), envelope_bytes, added.begin()});
     } catch (...) {
         lru_.pop_front();
         throw;
@@ -251,6 +249,8 @@ void OpenAIResponsesStore::put(StoredOpenAIResponse response) {
         lru_.pop_front();
         throw;
     }
+
+    published_.splice(published_.begin(), added);
 
     // Eviction allocates nothing (the victim is found by iterator, its key borrowed), and any failure
     // withdraws the new record, so put() never leaves the store over its limits.
@@ -371,6 +371,7 @@ void OpenAIResponsesStore::erase_locked(const RecordMap::iterator found) {
     }
     current_bytes_ -= found->second.envelope_bytes;
     release_context_locked(found->second.response->context);
+    published_.erase(found->second.publication);
     lru_.erase(found->second.lru);
     records_.erase(found);
 }

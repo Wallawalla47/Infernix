@@ -125,8 +125,10 @@ largest group at the largest E4M3FN scale. `nvfp4_mse` gives each group the E4M3
 scale), with a divisor that puts the parent's largest magnitude at 4 on the largest scale so its
 largest group may still take a larger one. Codes round to nearest with ties to even.
 
-Both methods decide codes from `|w| * d_w` in binary64, which is exact, and `nvfp4_mse` decides
-scales that are close in FP32 the same way. Artifacts converted before 2026-12-27 may differ in such
+Both methods decide codes from `|w| * d_w` in binary64, which represents the product exactly.
+`nvfp4_mse` compares close FP32 errors again in binary64. If the sums still overlap for different
+reconstructions, integer arithmetic compares their exact squared errors. Before 2026-12-30,
+rounding in a binary64 sum could break an exact tie differently after a column permutation. Artifacts converted before 2026-12-27 may differ in such
 groups: a scale word or a code beside a midpoint, a tie that did not keep the smaller scale, and
 `nvfp4_mse` groups of a matrix whose largest magnitude is 2^127 or more, whose scales were wrong.
 

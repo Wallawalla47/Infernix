@@ -294,6 +294,7 @@ void Supervisor::start(const LaunchSpec& spec, std::shared_ptr<ChildProcess> exi
                 ready_line_expected_ = level == "trace" || level == "debug" || level == "info";
             }
         }
+        if (!existing) { state_.launch_device = device_selection(spec.args, spec.env); }
         state_.argv       = {path_utf8(spec.executable)};
         state_.argv.insert(state_.argv.end(), spec.args.begin(), spec.args.end());
         stop_requested_   = false;

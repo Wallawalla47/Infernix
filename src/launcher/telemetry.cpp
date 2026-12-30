@@ -713,6 +713,19 @@ DeviceSelection device_selection(const std::vector<std::string>& args,
     return selection;
 }
 
+bool same_inference_gpu(const std::vector<GpuReading>& listing, const DeviceSelection& planned,
+                        const std::optional<DeviceSelection>& running) {
+    if (listing.size() == 1) { return true; }
+    if (!running) { return false; } // Attached process with an unknown environment.
+    if (listing.empty()) {
+        // Without telemetry only identical launch selections establish a match.
+        return running->device == planned.device && running->visible_devices == planned.visible_devices &&
+               running->device_order == planned.device_order;
+    }
+    const auto gpu = effective_gpu_position(listing, planned);
+    return gpu && gpu == effective_gpu_position(listing, *running);
+}
+
 std::optional<std::size_t> effective_gpu_position(const std::vector<GpuReading>& listing, const DeviceSelection& selection) {
     const std::size_t count = listing.size();
     if (count == 0) { return std::nullopt; }

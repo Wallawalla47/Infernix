@@ -467,6 +467,33 @@ int test_item_references() {
     failures += check(resolved.generation.messages.size() == 3 && resolved.generation.messages[1].tool_calls.size() == 1 &&
                           resolved.generation.messages[2].tool_call_id == "call_1",
                       "the Items that references name were not read");
+    // The same client id can be present in two responses. Fetching one only refreshes its eviction priority.
+    OpenAIResponsesStore repeated(2, 1ULL << 20);
+    const auto publish = [&](const std::string& id, const std::string& item) {
+        infernix::serve::StoredOpenAIResponse r;
+        r.id = id;
+        r.response = nlohmann::json{{"id", id}};
+        r.input_items = {{{"id", item}, {"type", "message"}, {"role", "user"}, {"content", id}}};
+        repeated.put(std::move(r));
+    };
+    const auto message = [&] {
+        Json ref{{"model", "m"}, {"input", Json::array({Json{{"type", "item_reference"}, {"id", "shared"}}})}};
+        infernix::serve::resolve_item_references(ref, repeated);
+        const auto counted = resolve_openai_responses_prompt(parse_openai_responses_input_tokens_request(ref, limits()), repeated);
+        const auto created = resolve_openai_responses_prompt(parse_openai_responses_create_request(ref, limits()).prompt, repeated);
+        const auto& text = counted.generation.messages.at(0).content.at(0).text;
+        failures += check(created.generation.messages.at(0).content.at(0).text == text, "count and creation resolved different Items");
+        return text;
+    };
+    publish("older", "shared");
+    publish("newer", "shared");
+    failures += check(message() == "newer" && repeated.get("older") && message() == "newer", "GET changed an Item reference");
+    publish("unrelated", "other");
+    failures += check(!repeated.peek("newer") && message() == "older", "eviction lost the older Item");
+    failures += check(repeated.erase("unrelated"), "unrelated response was not retained");
+    publish("last", "shared");
+    failures += check(message() == "last" && repeated.erase("last") && message() == "older", "delete did not reveal the older Item");
+    failures += check(repeated.erase("older") && api_code(message) == "item_not_found", "reference survived its last owner");
     Json unknown{{"model", "m"}, {"input", Json::array({Json{{"type", "item_reference"}, {"id", "msg_gone"}}})}};
     failures += check(api_code([&] { infernix::serve::resolve_item_references(unknown, store); }) == "item_not_found", "a reference to nothing was taken");
     Json text{{"model", "m"}, {"input", "Hello"}};

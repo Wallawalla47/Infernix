@@ -112,6 +112,10 @@ struct DeviceSelection {
 [[nodiscard]] std::optional<std::size_t> effective_gpu_position(const std::vector<GpuReading>& listing,
                                                                 const DeviceSelection& selection);
 
+// Whether replacing the running server releases its VRAM on the planned device.
+[[nodiscard]] bool same_inference_gpu(const std::vector<GpuReading>& listing, const DeviceSelection& planned,
+                                      const std::optional<DeviceSelection>& running);
+
 struct GpuFacts {
     std::uint32_t index = 0; // NVML's
     std::string name;

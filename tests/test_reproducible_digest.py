@@ -1,13 +1,15 @@
 """tools/reproducible_digest.py: request files, request-log digests and their comparison (no GPU)."""
 
 import json
+import os
 import threading
 import time
 
 import pytest
 
 from tools import reproducible_digest as rd
-from tools.artifact.schema import ResourceSpec
+from tools.artifact.framing import HEADER, MAGIC, PART_MAGIC
+from tools.artifact.schema import ResourceSpec, encode_directory, plan_objects
 from tools.artifact.writer import ArtifactWriter
 
 
@@ -190,13 +192,77 @@ def test_a_baseline_names_its_files_by_content(tmp_path):
     first = tiny_artifact(tmp_path / "a.infernix", "Inkling2LoopForCausalLM")
     again = tiny_artifact(tmp_path / "b.infernix", "Inkling2LoopForCausalLM")  # the same content converted again
     (tmp_path / "one").mkdir(), (tmp_path / "two").mkdir()
-    adapters = [tmp_path / "one" / "adapter.bin", tmp_path / "two" / "adapter.bin"]
+    adapters = [tmp_path / folder / "adapter_model.safetensors" for folder in ("one", "two")]
     for index, adapter in enumerate(adapters):
         adapter.write_bytes(bytes([index]) * 100)
+        (adapter.parent / "adapter_config.json").write_text("{}")
     key = lambda model, *extra: rd.baseline_key({"model": model}, "lossless", [str(token) for token in extra])
     assert key(first, "--lora", adapters[0]) == key(first, "--lora", adapters[0])
     assert key(first) != key(again)
     assert key(first, "--lora", adapters[0]) != key(first, "--lora", adapters[1])
+
+
+@pytest.mark.parametrize("flag", ["--lora", "--dynamic-lora", "--loop-adapter"])
+def test_baseline_tracks_the_resolved_pair(tmp_path, flag):
+    model = tiny_artifact(tmp_path / "model.infernix", "Inkling2LoopForCausalLM")
+    folder = tmp_path / "adapter"
+    folder.mkdir()
+    stem = "ckpt_42" if flag == "--loop-adapter" else "adapter_model"
+    weights = folder / (stem + ".safetensors")
+    config = folder / ("ckpt_42.json" if flag == "--loop-adapter" else "adapter_config.json")
+    with weights.open("wb") as out:
+        out.truncate((32 << 20) + 1)
+    config.write_text('{"alpha":1}')
+    key = lambda path: rd.baseline_key({"model": model}, "reproducible", [flag, str(path)])
+    before = key(folder)
+    assert key(weights) == before
+    config.write_text('{"alpha":2}')
+    assert key(weights) != before and key(folder) != before
+    config.write_text('{"alpha":1}')
+    moved = folder.rename(tmp_path / "moved")
+    assert key(moved) == before
+    with (moved / weights.name).open("r+b") as out:
+        out.seek(16 << 20)
+        out.write(b"x")
+    assert key(moved) != before
+
+
+@pytest.mark.parametrize("secondary", [False, True])
+def test_preflight_protects_continuation_files(tmp_path, monkeypatch, secondary):
+    entry = tmp_path / "multi.infernix"
+    part = tmp_path / "a.jsonl"
+    objects = plan_objects([ResourceSpec("data", 8192)])
+    directory = encode_directory(dict(
+        components={"text": {"config": {}, "resources": {"data": "data"}}},
+        objects=[obj.to_json() for obj in objects], bindings={}, uses=[], metadata={}, provenance={},
+        files=[dict(path=None, payload_bytes=4096), dict(path=part.name, payload_bytes=4096)]))
+    ident = bytes(range(16))
+    entry.write_bytes((HEADER.pack(MAGIC, len(directory), ident) + directory).ljust(4096, bytes(1)) + bytes(4096))
+    data = HEADER.pack(PART_MAGIC, 1, ident).ljust(4096, bytes(1)) + bytes(4096)
+    part.write_bytes(data)
+    requests = tmp_path / "requests.json"
+    requests.write_text(json.dumps([{"label": "x", "body": {}}]))
+    model = tiny_artifact(tmp_path / "main.infernix", "Inkling2LoopForCausalLM") if secondary else str(entry)
+    extra = ["--b=--draft-model", "--b", str(entry)] if secondary else []
+    monkeypatch.setattr(rd, "run_process", lambda *a: pytest.fail("process started before collision check"))
+    monkeypatch.setattr("sys.argv", ["digest", "--model", model, "--serve", "s", "--out", str(tmp_path),
+                                     "--requests", str(requests), *extra])
+    assert rd.main() == 2 and part.read_bytes() == data
+
+
+def test_preflight_protects_implicit_adapter_config_alias(tmp_path, monkeypatch):
+    folder = tmp_path / "adapter"
+    folder.mkdir()
+    cfg = folder / "adapter_config.json"
+    cfg.write_text("{}")
+    os.link(cfg, tmp_path / "b.serve.log")
+    model = tiny_artifact(tmp_path / "model.infernix", "Inkling2LoopForCausalLM")
+    requests = tmp_path / "requests.json"
+    requests.write_text(json.dumps([{"label": "x", "body": {}}]))
+    monkeypatch.setattr(rd, "run_process", lambda *a: pytest.fail("process started before collision check"))
+    monkeypatch.setattr("sys.argv", ["digest", "--model", model, "--serve", "s", "--out", str(tmp_path),
+                                     "--requests", str(requests), "--a=--lora", "--a", str(folder)])
+    assert rd.main() == 2 and cfg.read_text() == "{}"
 
 
 def test_a_saved_baseline_is_compared_only_with_the_same_run(tmp_path, monkeypatch, capsys):

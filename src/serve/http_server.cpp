@@ -38,33 +38,6 @@ void write_exception(httplib::Response& res, const std::exception& ex) {
     write_openai_error(res, internal_server_error(ex));
 }
 
-// A file as `<name>;size=<bytes>;mtime=<file clock count>`, what can be read of it.
-std::string file_identity(const std::string& file) {
-    const std::filesystem::path path(file);
-    std::string out = path.filename().string();
-    std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
-    if (!error) { out += ";size=" + std::to_string(size); }
-    const auto time = std::filesystem::last_write_time(path, error);
-    if (!error) { out += ";mtime=" + std::to_string(time.time_since_epoch().count()); }
-    return out;
-}
-
-// The same of a file, or of every file in an adapter's folder, by name. Empty for no path.
-std::string files_identity(const std::filesystem::path& path) {
-    std::error_code error;
-    if (path.empty() || !std::filesystem::is_directory(path, error)) { return path.empty() ? std::string() : file_identity(path.string()); }
-    std::vector<std::string> files;
-    for (std::filesystem::directory_iterator at(path, error), end; !error && at != end; at.increment(error)) {
-        std::error_code unread;
-        if (at->is_regular_file(unread)) { files.push_back(file_identity(at->path().string())); }
-    }
-    std::ranges::sort(files);
-    std::string out;
-    for (const std::string& file : files) { out += (out.empty() ? "" : "|") + file; }
-    return out;
-}
-
 bool is_anthropic_path(std::string_view path) {
     return canonical_api_path(path).starts_with("/v1/messages");
 }
@@ -948,13 +921,7 @@ void HttpServer::attach(GenerationBackend& service) {
     public_model_id_                    = resolve_public_model_id(options_, load.model_name);
     model_metadata_                     = service.model_metadata();
     artifact_identity_                  = file_identity(options_.artifact_path);
-    serving_settings_                   = serving_settings_json(options_, std::array<ServingFile, 6>{{
-        {"chat_template", files_identity(options_.chat_template_path)},
-        {"ngram_volume", files_identity(options_.ngram_volume_path)},
-        {"lora", files_identity(options_.lora_path)},
-        {"dynamic_lora", files_identity(options_.dynamic_lora_path)},
-        {"loop_adapter", files_identity(options_.loop_adapter_path)},
-        {"ablate", files_identity(options_.ablate_sidecar_path)}}}); // --ablate, or --ablation-gate
+    serving_settings_                   = serving_settings_json(options_);
     chat_template_caps_ = probe_chat_template_caps([&service](const GenerationRequest& request) {
         return service.probe_prompt_tokens(request);
     });

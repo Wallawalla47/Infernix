@@ -3928,6 +3928,14 @@ void test_gpu_order() {
     const auto where = [&](const std::vector<GpuReading>& listing, const Args& args, const EnvVars& env) {
         return effective_gpu_position(listing, device_selection(args, env));
     };
+    const auto original = device_selection({}, {{"CUDA_VISIBLE_DEVICES", "0"}});
+    const auto edited   = device_selection({}, {{"CUDA_VISIBLE_DEVICES", "1"}});
+    check(!same_inference_gpu(two, edited, original) && same_inference_gpu(two, original, original) &&
+              same_inference_gpu(two, edited, edited),
+          "a saved device change only moves the VRAM credit after restart");
+    check(!same_inference_gpu(two, edited, std::nullopt) && !same_inference_gpu({}, edited, original) &&
+              !same_inference_gpu({}, original, std::nullopt) && same_inference_gpu({}, original, original),
+          "an unknown device or missing telemetry must not transfer VRAM between configurations");
     check(where(two, {}, {}) == std::optional<std::size_t>(0), "no --device and no environment: the inference GPU");
     check(where(two, {"--device", "0"}, {}) == std::optional<std::size_t>(0), "--device 0 is the inference GPU");
     check(where(two, {"--device=1"}, {}) == std::optional<std::size_t>(1), "--device 1 of two GPUs is the other one");
@@ -4112,7 +4120,11 @@ void test_controlled_restart_reads_the_card() {
     spec.working_dir = dir;
     spec.port        = port;
     spec.controlled  = true;
+    spec.env = {{"CUDA_VISIBLE_DEVICES", "0"}};
     supervisor.start(spec);
+    spec.env = {{"CUDA_VISIBLE_DEVICES", "1"}};
+    const auto launched = supervisor.snapshot().launch_device;
+    check(launched && launched->visible_devices == "0", "editing a configuration changed the running GPU selection");
     check(supervisor.wait_ready(infernix::AwakeClock::now() + 30s), "IC-D208: the stand-in server became ready");
     {
         std::lock_guard lock(mutex);

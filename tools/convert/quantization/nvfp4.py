@@ -9,6 +9,7 @@ ones, with the least squared reconstruction error (ModelOpt's NVFP4 weight-MSE s
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 import struct
 
@@ -102,22 +103,59 @@ def _binary32(value: float) -> float:
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
+def _exact_word(group: list[float], scales: list[float], candidates: list[int]) -> int:
+    """Compare scales in integer units. Each scaled FP32 product is exact in binary64.
+    An E4M3FN step is a multiple of 2^-9 and E2M1 magnitudes are half integers.
+    The common denominator also covers the quarter-integer rounding thresholds.
+    """
+    ratios = [x.as_integer_ratio() for x in group]
+    unit = max(2048, *(d for _, d in ratios))  # all denominators are powers of two
+    inputs = [n * (unit // d) for n, d in ratios]
+    best = None
+    for index in candidates:
+        scale = scales[index]
+        quarter = int(scale * (unit // 4))
+        levels = [quarter * c for c in (0, 2, 4, 6, 8, 12, 16, 24)]
+        thresholds = [quarter * c for c in (1, 3, 5, 7, 10, 14, 20)]
+        # Either code on a midpoint has the same error. Omit the common sum of input squares.
+        cost = 0
+        for x in inputs:
+            y = levels[bisect_left(thresholds, x)]
+            cost += y * (y - 2 * x)
+        if best is None or cost < best:
+            best, winner = cost, index + 1
+    return winner
+
+
 def _least_error_words(scaled: torch.Tensor) -> torch.Tensor:
     """For each row of ``[groups, 16]`` magnitudes times the divisor (binary64, exact), the first E4M3FN word with the
-    least squared error. Each difference is exact too, so equal reconstructions give equal errors."""
+    least squared error. Resolve overlapping binary64 sums with exact integers."""
 
     magnitudes = torch.tensor(_E2M1_MAGNITUDES, dtype=torch.float64, device=scaled.device)
     midpoints = torch.tensor(_MIDPOINTS, dtype=torch.float64, device=scaled.device)
-    best_error = torch.full(scaled.shape[:1], float("inf"), dtype=torch.float64, device=scaled.device)
-    best_words = torch.zeros(scaled.shape[:1], dtype=torch.uint8, device=scaled.device)
-    for word in _E4M3FN_POSITIVE_WORDS:
-        scale = float(_decode_e4m3fn(torch.tensor([word], dtype=torch.uint8)))
-        code = torch.bucketize(torch.clamp(scaled / scale, max=E2M1_MAX), midpoints)
-        error = (magnitudes[code] * scale - scaled).square().sum(dim=-1)
-        better = error < best_error
-        best_error = torch.where(better, error, best_error)
-        best_words = torch.where(better, word, best_words)
-    return best_words
+    scales = _decode_e4m3fn(torch.arange(1, 127, dtype=torch.uint8))
+    factors = scales.to(device=scaled.device, dtype=torch.float64)[None, :, None]
+    words = torch.empty(scaled.shape[0], dtype=torch.uint8, device=scaled.device)
+    # Compare the 126 words together, bounding scratch even for a matrix full of ties.
+    for groups, result in zip(scaled.split(256), words.split(256)):
+        code = torch.bucketize(groups[:, None, :] / factors, midpoints)
+        values = magnitudes[code] * factors
+        error = (values - groups[:, None, :]).square().sum(dim=-1)
+        best, indices = error.min(dim=1)  # first minimum
+        result.copy_(indices + 1)
+        # One subtraction, one square and at most 15 additions, all normal or zero
+        # for binary32 operands. Allow 64 unit roundoffs per sum (2^-46 for both).
+        close = error <= best[:, None] * (1 + 2.0**-46)
+        chosen = values[torch.arange(len(groups), device=groups.device), indices]
+        # Equal reconstructions always tie and already keep the smaller word.
+        tied = (close & (values != chosen[:, None, :]).any(dim=-1)).any(dim=1)
+        if bool(tied.any()):
+            levels = scales.tolist()
+            masks = close[tied].cpu()
+            exact = [_exact_word(group, levels, mask.nonzero().flatten().tolist())
+                     for group, mask in zip(groups[tied].tolist(), masks)]
+            result[tied] = torch.tensor(exact, dtype=torch.uint8, device=scaled.device)
+    return words
 
 
 def quantize_nvfp4(values: torch.Tensor, divisor: float) -> Nvfp4Words:

@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -216,11 +217,8 @@ enum class MetricsFormat : std::uint8_t { Prometheus, Json, Invalid };
 // `files`: what the options load beside the artifact, each file's option and identity (empty: none), so that an adapter
 // replaced at its path is seen. No ports, paths, counters or times of the run. Raise the version when a key changes its
 // meaning.
-struct ServingFile {
-    const char* option;
-    std::string identity;
-};
-[[nodiscard]] std::string serving_settings_json(const ServeOptions& options, std::span<const ServingFile> files);
+[[nodiscard]] std::string file_identity(const std::filesystem::path& path);
+[[nodiscard]] std::string serving_settings_json(const ServeOptions& options);
 
 inline constexpr const char* kMonitorJsonSchema = "infernix.monitor/1";
 

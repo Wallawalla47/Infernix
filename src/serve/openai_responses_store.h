@@ -90,10 +90,12 @@ public:
     [[nodiscard]] std::size_t bytes() const;
 
 private:
+    using Published = std::list<std::shared_ptr<const StoredOpenAIResponse>>;
     struct Entry {
         std::shared_ptr<const StoredOpenAIResponse> response;
         std::list<std::string>::iterator lru;
         std::size_t envelope_bytes = 0;
+        Published::iterator publication;
     };
 
     void retain_context_locked(const OpenAIResponseContext& context);
@@ -107,6 +109,7 @@ private:
     mutable std::mutex mutex_;
     RecordMap records_;
     std::list<std::string> lru_;
+    Published published_; // newest first, independent of reads
     std::unordered_map<const OpenAIResponseContextNode*, std::size_t> live_context_references_;
     std::size_t current_bytes_ = 0;
 };

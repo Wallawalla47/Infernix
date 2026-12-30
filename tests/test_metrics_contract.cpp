@@ -9,6 +9,7 @@
 #include <cmath>
 #include <chrono>
 #include <iostream>
+#include <fstream>
 #include <memory>
 #include <new>
 #include <span>
@@ -392,21 +393,40 @@ int main() {
         // What infernix-eval keeps predictions by: a changed ceiling is another server, a changed port is not.
         ServeOptions options;
         options.max_thinking_budget = 512;
-        const auto settings         = [](const ServeOptions& o, std::string adapter = {}) {
-            return serving_settings_json(o, std::array<ServingFile, 1>{{{"lora", std::move(adapter)}}});
-        };
+        const auto settings = serving_settings_json;
         const std::string first     = settings(options);
         ServeOptions moved          = options;
         moved.port                  = options.port + 1;
         ServeOptions raised         = options;
         raised.max_thinking_budget  = 2048;
-        failures += check(settings(moved) == first && settings(raised) != first &&
-                              settings(options, "a.safetensors;size=1;mtime=2") != settings(options, "a.safetensors;size=1;mtime=3"),
-                          "serving settings: the ceiling and a replaced adapter tell servers apart, the port does not");
+        failures += check(settings(moved) == first && settings(raised) != first, "serving identity includes the ceiling and excludes the port");
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("infernix-metrics-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directory(dir);
+        for (auto member : {&ServeOptions::lora_path, &ServeOptions::dynamic_lora_path, &ServeOptions::loop_adapter_path}) {
+            const bool loop = member == &ServeOptions::loop_adapter_path;
+            const auto weights = dir / (loop ? "ckpt_1.safetensors" : "adapter_model.safetensors");
+            const auto config = dir / (loop ? "ckpt_1.json" : "adapter_config.json");
+            std::ofstream(weights) << "weights";
+            std::ofstream(config) << R"({"a":1,"b":2})";
+            ServeOptions bound = options;
+            bound.*member = dir;
+            const auto before = settings(bound);
+            bound.*member = weights;
+            failures += check(!before.empty() && before != first && settings(bound) == before, "adapter identity depends on path form");
+            const auto stamp = std::filesystem::last_write_time(config);
+            std::ofstream(config) << R"({"a":2,"b":1})";
+            std::filesystem::last_write_time(config, stamp);
+            failures += check(!settings(bound).empty() && settings(bound) != before, "changed adapter config reused identity");
+            std::filesystem::remove(config);
+            failures += check(settings(bound).empty(), "missing adapter config published a reusable identity");
+            std::filesystem::remove(weights);
+        }
+        std::filesystem::remove(dir);
         MetricsJsonSnapshot served = snapshot;
         served.serving             = first;
         const Json serving         = Json::parse(render_metrics_json(served))["engine"]["serving"];
-        failures += check(serving["version"] == 1 && serving["max_thinking_budget"] == 512 &&
+        failures += check(serving["version"] == 2 && serving["max_thinking_budget"] == 512 &&
                               serving["enable_thinking"].is_null() && serving["sampling"]["seed"].is_null() &&
                               serving["files"]["lora"].is_null() &&
                               serving["reasoning_loop"] == "off" && !serving.contains("port"),

@@ -38,6 +38,8 @@ class RunContext:
     sample_retention: str = "all"
     # Live identity of the model behind the target when the attempt starts (None: not verifiable).
     identity: str | None = None
+    # Set only after the attempt owns its working prediction files, including on resume.
+    resume_cache_ready: bool = False
 
 
 @dataclass

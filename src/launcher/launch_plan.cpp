@@ -173,13 +173,10 @@ Launcher::LoadedMemory Launcher::loaded_memory(const std::string& config_id, con
         return json_or<std::uint64_t>(memory[where], "process_bytes", 0);
     };
     out.ram = held("host");
-    // Another GPU's memory frees nothing on the planned one. With one GPU there is nothing to tell apart.
-    if (const std::optional<SystemReading> reading = telemetry_->latest(); reading && reading->gpus.size() > 1) {
-        const auto planned = effective_gpu_position(reading->gpus, device_selection(args, env));
-        const auto loaded  = effective_gpu_position(
-            reading->gpus, device_selection(instance.argv, instance.attached ? EnvVars{} : effective_env(instance.model_key)));
-        out.other_gpu = !planned || !loaded || *planned != *loaded;
-    }
+    // The configuration can be edited while this process keeps its original CUDA environment.
+    const auto reading = telemetry_->latest();
+    const std::vector<GpuReading> unavailable;
+    out.other_gpu = !same_inference_gpu(reading ? reading->gpus : unavailable, device_selection(args, env), instance.launch_device);
     if (!out.other_gpu) { out.vram = held("device"); }
     return out;
 }

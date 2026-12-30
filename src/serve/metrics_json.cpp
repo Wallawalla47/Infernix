@@ -1,5 +1,6 @@
 #include "serve/metrics_json.h"
 
+#include "core/content_hash.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
 #include "product/speculative_options.h"
@@ -8,6 +9,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <utility>
 #include <chrono>
 
@@ -405,12 +408,69 @@ bool publish_throughput_rates(RequestHistory& history, const ThroughputReport& r
     return report_has_activity(report);
 }
 
-std::string serving_settings_json(const ServeOptions& o, std::span<const ServingFile> files) {
+// A file as `<name>;size=<bytes>;mtime=<file clock count>`, what can be read of it.
+std::string file_identity(const std::filesystem::path& path) {
+    if (path.empty()) { return {}; }
+    std::string out = path.filename().string();
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (!error) { out += ";size=" + std::to_string(size); }
+    const auto time = std::filesystem::last_write_time(path, error);
+    if (!error) { out += ";mtime=" + std::to_string(time.time_since_epoch().count()); }
+    return out;
+}
+
+namespace {
+
+// The server accepts either a directory or the weights file. Fingerprint the same two inputs in both cases.
+// If the files disappeared after load, withhold the settings so evaluation cannot resume on an unknown binding.
+std::optional<std::string> adapter_identity(std::filesystem::path weights, bool loop) {
+    if (weights.empty()) { return std::string{}; }
+    std::error_code error;
+    if (std::filesystem::is_directory(weights, error)) {
+        if (loop) {
+            std::filesystem::path selected;
+            for (std::filesystem::directory_iterator it(weights, error), end; !error && it != end; it.increment(error)) {
+                const auto& path = it->path();
+                if (path.extension() != ".safetensors" || !path.filename().string().starts_with("ckpt_")) { continue; }
+                if (!it->is_regular_file(error)) {
+                    if (error) { return std::nullopt; }
+                    continue;
+                }
+                if (!selected.empty()) { return std::nullopt; }
+                selected = path;
+            }
+            weights = std::move(selected);
+        } else {
+            weights /= "adapter_model.safetensors";
+        }
+    }
+    if (error || !std::filesystem::is_regular_file(weights, error)) { return std::nullopt; }
+    auto config = weights;
+    if (loop) { config.replace_extension(".json"); }
+    else { config.replace_filename("adapter_config.json"); }
+    std::ifstream stream(config, std::ios::binary);
+    if (!stream) { return std::nullopt; }
+    const std::string bytes{std::istreambuf_iterator<char>(stream), {}};
+    if (stream.bad() || bytes.empty()) { return std::nullopt; }
+    return file_identity(weights) + "|" + file_identity(config) + ";hash=" +
+           std::to_string(content_hash(reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()));
+}
+
+} // namespace
+
+std::string serving_settings_json(const ServeOptions& o) {
     const SamplingOverrides& sampling = o.sampling_overrides;
-    Json loaded                       = Json::object();
-    for (const ServingFile& file : files) { loaded[file.option] = text_or_null(file.identity); }
+    const auto lora = adapter_identity(o.lora_path, false);
+    const auto dynamic = adapter_identity(o.dynamic_lora_path, false);
+    const auto loop = adapter_identity(o.loop_adapter_path, true);
+    if (!lora || !dynamic || !loop) { return {}; }
+    Json loaded{{"chat_template", text_or_null(file_identity(o.chat_template_path))},
+                {"ngram_volume", text_or_null(file_identity(o.ngram_volume_path))},
+                {"lora", text_or_null(*lora)}, {"dynamic_lora", text_or_null(*dynamic)},
+                {"loop_adapter", text_or_null(*loop)}, {"ablate", text_or_null(file_identity(o.ablate_sidecar_path))}};
     return Json{
-        {"version", 1},
+        {"version", 2},
         {"enable_thinking", value_or_null(o.enable_thinking)},
         {"reasoning_effort", o.reasoning_effort ? Json(infernix::reasoning_effort_name(*o.reasoning_effort))
                                                 : Json(nullptr)},

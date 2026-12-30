@@ -16,6 +16,7 @@
 #include "serve/awake_clock.h"
 #include "launcher/log_buffer.h"
 #include "launcher/process.h"
+#include "launcher/telemetry.h"
 #include "launcher/util.h"
 
 #include <atomic>
@@ -81,6 +82,7 @@ struct InstanceSnapshot {
     std::optional<std::int64_t> ready_at;
     std::string phase;
     std::vector<std::string> argv;
+    std::optional<DeviceSelection> launch_device; // unknown for a process we did not start
     std::filesystem::path working_dir;
     std::filesystem::path artifact;
     std::optional<int> exit_code;
