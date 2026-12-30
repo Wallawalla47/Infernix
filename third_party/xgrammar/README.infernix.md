@@ -23,6 +23,11 @@ cache forgets it.
 JSON adaptations preserve literal data in cache keys, reject unsupported unions, resolve local
 JSON Pointers and carry typed errors with schema locations. String grammars constrain decoded
 Unicode values before JSON encoding; property-name exclusion also covers escaped spellings.
+For broad token masks the compiler follows a bounded table of byte edges, including direct rule
+entries. A complete path proves acceptance. An absent path only means the normal parser must
+decide. The table never follows returns, bounded repeats or lazy rules, and stays off for
+character budgets. Its storage is local to the compiler worker.
+
 String intersections combine patterns, Unicode length and tool-delimiter exclusion in one automaton.
 Pure JSON length bounds use counted repetitions of JSON-encoded Unicode scalars, with both quotes in
 the string rule (NInfer `0a8530d44`). Any terminal repetition body whose byte DFA has prefix-free

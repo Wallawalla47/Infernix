@@ -257,6 +257,11 @@ grammar. It accepts Unicode text up to the format's parameter delimiter. Pattern
 strings keep their own constraints. Each branch keeps its own name and each invocation starts
 with its own argument state, including parallel calls and calls with open names.
 
+When compiling a large token mask, XGrammar can prove a token fits by following byte ranges
+within one rule and into directly referenced rules. This is useful for free strings after
+a partial closing delimiter. Ambiguous paths that the table cannot follow still go through
+the normal parser. No token is rejected on the strength of a table miss.
+
 The cache key combines the constraint kind and source, the compile options and the model's output
 framing. Different starting content phases can produce different framings; a continuation's concrete
 content prefix only advances a new matcher and is not part of the compiled grammar's identity.

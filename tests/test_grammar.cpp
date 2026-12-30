@@ -39,6 +39,43 @@ void consume(infernix::text::GrammarSession& session, std::string_view text) {
     }
 }
 
+// A vocabulary large enough to exercise precomputed byte paths. The language
+// accepts a, b and a multibyte scalar, forbids ab, and ends at a single '!'.
+void check_recursive_string_masks() {
+    const std::string scalar = "\xe4\xbd\xa0";
+    std::vector<std::string> vocabulary{"!", "!!", "!a", "a!", "ab", "b!", "a", "b", scalar, "\xe4", "\xbd\xa0",
+                                        "\xe4\xbd", "\xa0", "\xed\xa0\x80", "\xc0\x80", "a" + scalar + "b!"};
+    for (unsigned n = 0; n < 8192; ++n) {
+        std::string token;
+        for (unsigned bit = 0; bit < 13; ++bit) token += (n >> bit) & 1U ? "a" : "b";
+        vocabulary.push_back(token);
+    }
+    const int eos = static_cast<int>(vocabulary.size());
+    vocabulary.emplace_back();
+    infernix::text::GrammarCompiler compiler(vocabulary, {eos}, 8 * 1024 * 1024);
+    const auto prefix_of_word = [&](std::string_view rest) {
+        if (rest.find("ab") != rest.npos) return false;
+        while (!rest.empty()) {
+            if (rest.front() == '!') return rest.size() == 1;
+            if (rest.front() == 'a' || rest.front() == 'b') rest.remove_prefix(1);
+            else if (rest.starts_with(scalar)) rest.remove_prefix(scalar.size());
+            else return scalar.starts_with(rest);
+        }
+        return true;
+    };
+    const std::string grammar = "root ::= text \"!\"\n"
+        "text ::= \"\" | \"a\" after | \"b\" text | \"" + scalar + "\" text\n"
+        "after ::= \"\" | \"a\" after | \"" + scalar + "\" text";
+    for (const std::string& prefix : std::vector<std::string>{"", "a", "b", "ba", "a\xe4", "\xe4\xbd", scalar, "a!"}) {
+        auto session = compile(compiler, grammar, {}, prefix);
+        const auto bits = mask(*session);
+        for (int t = 0; t <= eos; ++t) {
+            const bool expected = t == eos ? prefix.ends_with('!') : prefix_of_word(prefix + vocabulary[t]);
+            require(allows(bits, t) == expected, "recursive string mask differs from the language");
+        }
+    }
+}
+
 void check_finite_language_masks() {
     const std::vector<std::string> vocabulary{"a",   "b",    "ab",   "ba",   "aaa",      "bb",
                                               "你",  "\xe4", "\xbd", "\xa0", "\xe4\xbd", "\xbd\xa0",
@@ -605,6 +642,7 @@ int main() {
     try {
         check_compile_growth();
         check_finite_language_masks();
+        check_recursive_string_masks();
         check_counted_units();
         check_compiled_grammar_lifetime();
         check_mid_token_exclusion();

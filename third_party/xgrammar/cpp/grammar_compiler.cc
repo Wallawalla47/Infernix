@@ -6,6 +6,7 @@
 #include <xgrammar/compiler.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <bitset>
 #include <cctype>
@@ -507,6 +508,66 @@ std::pair<bool, std::bitset<256>> GrammarMatcherForTokenMaskCache::GetSpeculativ
   return {can_be_applied, speculative_mask};
 }
 
+namespace {
+
+// Follow one sufficient byte path, including entry to directly referenced rules.
+// Never return to a caller, use a counted repeat or depend on a lazy occurrence.
+// A missing path (including overflow or an unchosen alternative) proves nothing.
+// At each partial tool delimiter most words return to a common free-text rule.
+class BytePaths {
+ public:
+  BytePaths(const Grammar& grammar, const ParserState& initial) {
+    using State = std::pair<int32_t, int32_t>;
+    std::array<State, kCapacity> states;
+    states[0] = {initial.rule_id, initial.element_id};
+    int count = 1;
+    // Bound construction even if a rule starts with many alternatives.
+    int remaining = 1024;
+    for (int i = 0; i < count; ++i) {
+      auto& row = transitions_[i];
+      row.fill(kMiss);
+      const auto [rule, state] = states[i];
+      const auto add = [&](int32_t id, int32_t from) {
+        const auto& body = grammar->GetRule(id);
+        if (body.is_lazy || body.max_tokens >= 0) return;
+        for (const auto& edge : grammar->per_rule_fsms[id]->GetFsm().GetFsm().GetEdges(from)) {
+          if (remaining-- <= 0) break;
+          if (!edge.IsCharRange() || edge.max > 255) continue;
+          const State target{id, edge.target};
+          int next = 0;
+          while (next < count && states[next] != target) ++next;
+          if (next == kCapacity) continue;
+          if (next == count) states[count++] = target;
+          std::fill(row.begin() + edge.min, row.begin() + edge.max + 1, static_cast<uint8_t>(next));
+        }
+      };
+      add(rule, state);
+      for (const auto& edge : grammar->per_rule_fsms[rule]->GetFsm().GetFsm().GetEdges(state)) {
+        if (remaining <= 0) break;
+        if (!edge.IsRuleRef()) continue;
+        const int32_t id = edge.GetRefRuleId();
+        add(id, grammar->per_rule_fsms[id]->GetFsm().GetStart());
+      }
+    }
+  }
+
+  bool Accepts(const std::string& token) const {
+    uint8_t at = 0;
+    for (unsigned char byte : token) {
+      at = transitions_[at][byte];
+      if (at == kMiss) return false;
+    }
+    return !token.empty();
+  }
+
+ private:
+  static constexpr int kCapacity = 32;
+  static constexpr uint8_t kMiss = 255;
+  std::array<std::array<uint8_t, 256>, kCapacity> transitions_;
+};
+
+}  // namespace
+
 bool GrammarMatcherForTokenMaskCache::GetTokenMaskWithFirstCharacterCheck(
     const std::bitset<256>& first_char_mask,
     bool is_root_rule,
@@ -537,6 +598,14 @@ bool GrammarMatcherForTokenMaskCache::GetTokenMaskWithFirstCharacterCheck(
   auto [speculative_calculation, speculative_mask] = GetSpeculativeCalculation();
   if (has_char_budget_rules_) {
     speculative_calculation = false;
+  }
+
+  std::optional<BytePaths> paths;
+  const auto& rule = grammar_->GetRule(init_rule_id_);
+  if (!has_char_budget_rules_ && !rule.is_lazy && rule.max_tokens < 0 &&
+      possible_token_num >= 4096 && grammar_->GetGrammarExpr(rule.body_expr_id).type !=
+          Grammar::Impl::GrammarExprType::kTagDispatch) {
+    paths.emplace(grammar_, initial_state_);
   }
 
   int prev_matched_size = 0;
@@ -608,6 +677,10 @@ bool GrammarMatcherForTokenMaskCache::GetTokenMaskWithFirstCharacterCheck(
             continue;
           }
         }
+      }
+      if (paths && paths->Accepts(token)) {
+        tmp_accepted_indices_.push_back(i);
+        continue;
       }
       // Many tokens may contain the same prefix, so we will avoid unnecessary matching
       // by finding the longest common prefix with the previous token.
