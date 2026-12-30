@@ -246,11 +246,14 @@ raw vocabulary index. It merges back any stop IDs with nonempty spellings and ex
 opener. A prefix lookup must cover every other token with those initial bytes, including tokens
 with identical spellings.
 
-Within one turn grammar, Muse Glimmer reuses one parameter rule for all non-strict invocations.
-Mistral 5 Nano shares a non-strict JSON object rule only across tools with identical ordered lists
-of permitted argument names (including unrestricted tools with an empty list). A strict declaration
-still builds and validates its own schema. Each branch keeps its own tool name, and each invocation
-starts with its own argument state. The same checks apply to parallel calls and open tool names.
+Within one turn grammar, tools with byte-identical strict parameter schemas can share a compiled
+argument rule. Qwen validates each distinct complete schema in declaration order, then shares the
+value matcher by its relaxed schema. Required fields still belong to each tool. Muse Glimmer also
+shares one parameter rule across all non-strict invocations. Mistral 5 Nano additionally requires
+identical ordered lists of permitted argument names for both strict and non-strict sharing
+(including an empty list for unrestricted names). Strict and non-strict rules stay separate.
+Each branch keeps its own name and each invocation starts with its own argument state, including
+parallel calls and calls with open names.
 
 The cache key combines the constraint kind and source, the compile options and the model's output
 framing. Different starting content phases can produce different framings; a continuation's concrete

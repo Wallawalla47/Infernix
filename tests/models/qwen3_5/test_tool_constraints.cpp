@@ -1139,6 +1139,20 @@ void run() {
     require(!accepts(compiled, *fixed, call("\"2\"")), "integer coerced from string");
     require(!accepts(compiled, *fixed, "ordinary answer"), "required choice admitted text");
     require(accepts(compiled, *fixed, call("2") + "\n" + call("3")), "parallel calls rejected");
+    {
+        const auto tool = [](const char* name, int minimum) {
+            const auto parameters = schema({{"type", "integer"}, {"minimum", minimum}});
+            return Json{{"type", "function"},
+                        {"function", {{"name", name}, {"parameters", parameters}, {"strict", true}}}}.dump();
+        };
+        const std::vector<std::string> definitions{tool("add", 2), tool("save", 2), tool("send", 3)};
+        const auto bound = frontend::select_tool_call_contract(
+            frontend::build_tool_call_output_contract(definitions), required);
+        require(accepts(compiled, *bound, call("2", "add") + "\n" + call("2", "save")),
+                "parallel calls to different tools with the same schema rejected");
+        require(!accepts(compiled, *bound, call("1", "save")), "second tool lost its minimum");
+        require(!accepts(compiled, *bound, call("2", "send")), "different minimum ignored");
+    }
     required.parallel = false;
     auto single       = contract(schema({{"type", "integer"}}), true, required);
     require(!accepts(compiled, *single, call("2") + "\n" + call("3")),

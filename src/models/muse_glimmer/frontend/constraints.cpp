@@ -337,13 +337,14 @@ private:
     }
 
     std::int32_t calls(const ToolPolicy& policy) {
-        // Every non-strict invocation takes the same parameter lines and closing tag.
-        // Share the body only. Each alternative still binds its own recipient and invocation name.
-        std::optional<std::int32_t> loose;
+        // Each invocation keeps its own recipient and name. Its parameter lines depend only
+        // on the strict schema bytes (nullopt for a loose call) and always end at the same tag.
+        std::map<std::optional<std::string_view>, std::int32_t> bodies;
         const auto lines_for = [&](const DeclaredTool& tool) {
-            if (tool.strict) { return xgrammar::SubGrammarAdder::Apply(&b_, parameters(tool)); }
-            if (!loose) { loose = xgrammar::SubGrammarAdder::Apply(&b_, parameters(tool)); }
-            return *loose;
+            const auto schema = tool.strict ? std::optional<std::string_view>(tool.parameters) : std::nullopt;
+            const auto [it, added] = bodies.try_emplace(schema);
+            if (added) { it->second = xgrammar::SubGrammarAdder::Apply(&b_, parameters(tool)); }
+            return it->second;
         };
         std::vector<std::int32_t> alternatives;
         for (const DeclaredTool& tool : policy.tools) {

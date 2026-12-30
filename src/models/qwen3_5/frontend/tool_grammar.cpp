@@ -9,6 +9,9 @@
 #include "json_schema_converter.h"
 
 #include <algorithm>
+#include <map>
+#include <set>
+#include <string_view>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -68,13 +71,19 @@ xgrammar::Grammar build(const std::optional<OutputConstraint>& body, std::int32_
 xgrammar::Grammar values(const Contract& contract) {
     xgrammar::GrammarBuilder builder;
     std::vector<int32_t> choices;
+    // Validation includes required properties. The value matcher reads a relaxed
+    // schema, so sharing its body must never skip validation of a different original.
+    std::set<std::string_view> checked;
+    std::map<std::string_view, std::int32_t> bodies;
     for (const auto& tool : contract.tools) {
         if (!tool.strict) continue;
-        (void)arguments(tool, tool.grammar_schema_json.empty() ? tool.schema_json : tool.grammar_schema_json);
+        const auto& schema = tool.grammar_schema_json.empty() ? tool.schema_json : tool.grammar_schema_json;
+        if (checked.insert(schema).second) { (void)arguments(tool, schema); }
         if (!has_constrained(tool)) continue;
-        const auto object = xgrammar::SubGrammarAdder::Apply(&builder, arguments(tool, tool.values_schema_json));
+        const auto [it, added] = bodies.try_emplace(tool.values_schema_json);
+        if (added) { it->second = xgrammar::SubGrammarAdder::Apply(&builder, arguments(tool, tool.values_schema_json)); }
         choices.push_back(builder.AddSequence(
-            {builder.AddByteString(std::string(kFunctionOpen) + tool.name + ">\n"), builder.AddRuleRef(object)}));
+            {builder.AddByteString(std::string(kFunctionOpen) + tool.name + ">\n"), builder.AddRuleRef(it->second)}));
     }
     const auto root = choices.empty() ? builder.AddEmptyStr() : builder.AddChoices(choices);
     return xgrammar::GrammarNormalizer::Apply(builder.Get(builder.AddRuleWithHint("root", root)));

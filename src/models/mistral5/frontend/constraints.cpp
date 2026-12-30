@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <bit>
 #include <map>
+#include <optional>
+#include <string_view>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -221,12 +223,13 @@ private:
 
     // One call of any callable tool, or with open names of any other; then, when parallel, more.
     std::int32_t calls_rule(const ToolPolicy& policy) {
-        // Non-strict calls with identical allowed names have the same JSON language.
-        // Keep strict schema validation per declaration and the name checks per invocation.
-        std::map<std::vector<std::string>, std::int32_t> loose;
+        // Identical strict schemas share one JSON body. Loose calls share only within
+        // an identical ordered list of allowed names. The argument cursor belongs to the call.
+        using Body = std::pair<std::optional<std::string_view>, std::vector<std::string>>;
+        std::map<Body, std::int32_t> bodies;
         const auto args_for = [&](const DeclaredTool& tool) {
-            if (tool.strict) { return xgrammar::SubGrammarAdder::Apply(&b_, call_arguments(tool)); }
-            const auto [it, added] = loose.try_emplace(tool.parameter_names);
+            const auto schema = tool.strict ? std::optional<std::string_view>(tool.parameters) : std::nullopt;
+            const auto [it, added] = bodies.try_emplace(Body{schema, tool.parameter_names});
             if (added) { it->second = xgrammar::SubGrammarAdder::Apply(&b_, call_arguments(tool)); }
             return it->second;
         };

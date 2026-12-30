@@ -227,6 +227,21 @@ void constrained_turns(const muse::Frontend& f) {
     require(got.legal && got.calls.size() == 1 && got.calls[0].name == "weather" &&
             Json::parse(got.calls[0].arguments_json) == Json({{"city", "Z\xC3\xBCrich <b>&"}, {"days", 3}}) && got.pieces > 5,
             "required strict call, as it is written");
+    {
+        auto multiple = input;
+        auto forecast = input.options.tool_jsons.front();
+        forecast.replace(forecast.find("weather"), 7, "forecast");
+        multiple.options.tool_jsons.push_back(forecast);
+        const auto prompt = f.prepare(multiple);
+        const auto make = [&] { return f.make_output_session(prompt, {}, {}, {}, {}, {.mode = ToolChoiceMode::Required}); };
+        auto parallel = make();
+        const auto reply = walk(f, parallel, turn(call("weather", city + days) + "<|eom|><|start|>assistant" +
+                                                  call("forecast", city + days)));
+        require(reply.legal && reply.calls.size() == 2 && reply.calls[0].name == "weather" &&
+                reply.calls[1].name == "forecast", "strict calls with identical schemas lost their names");
+        auto incomplete = make();
+        require(!walk(f, incomplete, turn(call("forecast", city))).legal, "second strict tool lost a required parameter");
+    }
     // A client that keeps its own tools: any name it can send back is one, if the message's recipient and its invocation agree.
     {
         PromptInput open = input;
