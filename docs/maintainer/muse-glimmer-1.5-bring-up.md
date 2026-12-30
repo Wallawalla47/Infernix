@@ -67,7 +67,7 @@ The drafter's context is filled only near the next snapshot a request plans. One
 can so hold up to 2,048 rows of an earlier request. Filling every column instead made prompts 0.2 to 1.3 % slower (later in 33 of 36
 pairs, median 4.5 ms), and four such requests drafted exactly as well either way. It stays as it is (IC-D44).
 
-Short prompts, or short ends of cached ones, share one call (`prefill_joins`), decisions (`/v1/decide`) among them: up to 128 tokens a lane, or 256
+Short prompts, or short ends of cached ones, share one call (`prefill_joins`), decisions (`/v1/decide`) among them, unless they verify a header (`prompt-headers`, below): up to 128 tokens a lane, or 256
 where they end before position 2,176, so that the ring overwrites nothing. A lane's tokens fill as many short rows as they need and only its
 last row is padded (`program/prompt_group.h`): seven tails of 8 tokens beside one of 64 are 120 columns, not 512. Each request has a readout
 of its own. Neither choice changes a bit. After the last layer's keys and values only the rows the output head
@@ -139,7 +139,7 @@ call that takes a prefix snapshot fills them first, as the snapshot holds them. 
 outputs uses two 4-bit terms, which can change what is drafted and never what is generated. The rows of short prompts that shared a call
 enter the drafter in as few calls as hold them (`fill_contexts`).
 
-**Header drafts** (`--fast-path prompt-headers`, off by default). Nearly every reply opens its reasoning with the same three tokens, ` to`, `=self` and
+**Header drafts** (`prompt-headers`, the NVFP4 weights' default since 30 December 2026, a choice with the 8-bit ones; [measurements](#52-speed)). Nearly every reply opens its reasoning with the same three tokens, ` to`, `=self` and
 `<|message|>`, and a client sees text only behind them. The first token came from the prompt's call and the header from the next round. With this path
 the prompt's last call holds the header's tokens as three more columns and verifies them as a round verifies drafts: each column's draw is the
 target's own, with the purpose and position it has in a round, and the first that differs ends the row. The keys of a refused column lie past
@@ -555,6 +555,32 @@ slower at 32 and 64), and segments shared out evenly among the CTAs (above).
 
 It is one round, about 16 ms, and no request lost by it. Prompts took 0.4 % longer. A round took 13.29 ms against 13.20 (+0.7 %) at more tokens a round (6.82 against
 6.29, on partly different texts: 15 of the 24 are the same).
+
+*Quality, 30 December.* The rule was written first: over the reply KL at most +3 %, KL capped at 1 a position +2 %, other top choices +0.15 points, and at the first visible token the reference's top choice at most 2 points less often. 300 passages of 518
+tokens (100 each of code, maths and chat): a prompt of 256 tokens and a reply that opens with the header, against Meta's 16-bit release in 32-bit. The path's arithmetic is a prompt that ends behind the header, so each passage was scored with the prompt ending in front of it
+and behind it, over the same 255 rows:
+
+| | `nvfp4`: without → with | 8-bit weights: without → with |
+|---|---:|---:|
+| Mean KL | 0.00738 → 0.00745, +1.0 % [+0.1, +2.1] | 0.00030 → 0.00031, +2.2 % [−2.3, +6.7] |
+| Capped KL | +0.6 % [0.0, +1.3] | +2.2 % [−2.3, +6.7], **over the limit** |
+| Same top token | 98.11 → 98.11 % | 99.65 → 99.65 % |
+| First visible token: KL | 0.0226 → 0.0282, +24 % [+15, +35] | 0.00026 → 0.00032, +26 % [+14, +39] |
+| First visible token: same top token | 86.7 → 86.3 % | 99.3 → 99.0 % |
+| The 32 tokens behind it: KL | +4.7 % [+2.3, +7.2] | +4.0 % [−1.1, +9.5] |
+
+So it is the default with the NVFP4 weights and stays a choice with the 8-bit ones. The cost is real but short: it sits in the first visible token and fades over the next ones.
+
+*Prompts that arrive together* cannot share a call when they carry a header. Different prompts sent at once, four lanes, two starts an arm in ABBA order, first token in ms, without → with:
+
+| Prompts | Tokens each | Mean | Last |
+|---:|---:|---:|---:|
+| 2 | 250 | 58 → 44 (−24 %) | 75 → 63 (−17 %) |
+| 2 | 900 | 114 → 100 (−12 %) | 151 → 138 (−9 %) |
+| 2 | 1,850 | 202 → 186 (−8 %) | 269 → 254 (−6 %) |
+| 4 | 250 | 88 → 81 (−8 %) | 119 → 136 (+14 %) |
+| 4 | 900 | 189 → 173 (−9 %) | 302 → 288 (−5 %) |
+| 4 | 1,850 | 324 → 307 (−5 %) | 523 → 507 (−3 %) |
 
 **The agentic replay before and after**, 30 December: the README's workload (four lanes, 160,000 tokens of context, seeds 42 to 44, every request answered), `nvfp4`, main `7fcd14346` against the build with
 both forms of the global attention, and the same with `--fast-path prompt-headers --gpu-awake-seconds 60`. The card's memory ran at 15,801 MHz with a power limit of 517.5 W, so these figures do not compare with the

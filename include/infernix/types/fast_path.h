@@ -314,7 +314,7 @@ enum class FastPath : std::uint8_t {
     BlockCopies,
     // Muse Glimmer 1.5: a prompt's last call takes the reply's likeliest header (` to=self<|message|>`, which no client is shown) after the prompt and
     // verifies it as drafts, so the reply's first text comes with the prompt's call and not a decode round later. Its tokens are still the
-    // model's own draws, but the header and the token after it are computed on the prompt's kernels: a choice, --fast-path (2026-12-29).
+    // model's own draws, but the header and the token after it are computed on the prompt's kernels. The NVFP4 weights' default since 2026-12-30.
     PromptHeaders,
 };
 

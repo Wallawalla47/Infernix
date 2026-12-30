@@ -15,6 +15,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -286,11 +287,14 @@ int main() {
         const Reply next = run(engine, onward);
         check(next.gate && next.gate->cut && next.gate->stock_prefill_tokens == 0 && next.gate->turn == 0U,
               "a further turn stays cut from its start");
+        const std::vector<std::string> paths = engine.load_summary().fast_paths;
         only.reset();
         // Two such prompts at once, nothing cached: they share a prompt call, and each still counts every token it computed.
+        // Without prompt-headers, the NVFP4 weights' default: a prompt that verifies a header shares no call.
         // A third request decodes meanwhile, so that both are waiting when its round ends.
         EngineOptions three   = generation(target, draft, sidecar, true);
         three.max_concurrency = 3;
+        if (std::ranges::find(paths, "prompt-headers") != paths.end()) { three.fast_path_exclusions = {FastPath::PromptHeaders}; }
         Engine grouping       = infernix::test::start_engine(three);
         (void)run(grouping, prompts[above]), (void)run(grouping, onward); // both are cut at admission from here on
         RequestOptions fresh               = greedy();

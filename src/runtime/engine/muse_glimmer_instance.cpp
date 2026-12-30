@@ -43,8 +43,8 @@ void refuse(bool condition, const char* what) {
 }
 
 // The fast paths: with the NVFP4 weights the attention projections' and the head's, of every call, and the MLP's of replies; two of prompt calls over an INT8
-// history, which need one; and where one of the last three or, with 8-bit weights, --a8-activations runs, free-cache-resume (2026-12-23, ahead of its gate; a next turn's first token 47 -> 18 ms): a cached reply then
-// holds the bits of decoding, not those of a prompt that repeats it.
+// history, which need one; where one of the last three or, with 8-bit weights, --a8-activations runs, free-cache-resume (2026-12-23, ahead of its gate; a next turn's first token 47 -> 18 ms): a cached reply then
+// holds the bits of decoding, not those of a prompt that repeats it; and, with the NVFP4 weights, prompt-headers, the reply's header in the prompt's last call (2026-12-30).
 constexpr std::array kPaths{FastPath::AttentionA4Residual, FastPath::HeadA4Residual3, FastPath::ReplyMlpA4Residual, FastPath::ReplyMlpBf16, FastPath::PromptInt8Scores,
                             FastPath::PromptPv8,
                             FastPath::FreeCacheResume, FastPath::PromptHeaders};
@@ -74,10 +74,10 @@ bool applies(FastPath path, const EngineOptions& o, bool eight_bit) {
 }
 bool listed(const std::vector<FastPath>& paths, FastPath path) { return std::ranges::find(paths, path) != paths.end(); }
 
-// A path runs on the default route and where --fast-path names it; reply-mlp-bf16 by itself only under --a16-activations.
+// A path runs on the default route and where --fast-path names it; reply-mlp-bf16 by itself only under --a16-activations, prompt-headers only with the NVFP4 weights.
 bool runs(FastPath path, const EngineOptions& o, bool eight_bit) {
-    // reply-mlp-bf16 beside other prompts is a choice: no closer, 11 % more power (27 December 2026). prompt-headers is one everywhere: it can change a reply's text.
-    const bool by_itself = path != FastPath::PromptHeaders && (path != FastPath::ReplyMlpBf16 || o.expert_a16_activations);
+    // reply-mlp-bf16 beside other prompts is a choice: no closer, 11 % more power (27 December 2026). So is prompt-headers with 8-bit weights: it missed a limit of its quality rule (30 December).
+    const bool by_itself = path == FastPath::PromptHeaders ? !eight_bit : path != FastPath::ReplyMlpBf16 || o.expert_a16_activations;
     return applies(path, o, eight_bit) && (listed(o.fast_path_candidates, path) || (by_itself && o.fast_paths && !listed(o.fast_path_exclusions, path)));
 }
 // The cache keeps replies on every route: everywhere else a token has the same bits in a prompt and in a reply.
@@ -179,9 +179,10 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled, bool
             refuse(std::ranges::find(kPaths, path) == kPaths.end(),
                    "its fast paths are attention-a4-residual, head-a4-residual-3, reply-mlp-a4-residual, reply-mlp-bf16 and, with --kv-dtype int8, "
                    "prompt-int8-scores and prompt-pv8, and free-cache-resume and prompt-headers");
-            refuse(path == FastPath::PromptHeaders && paths == &o.fast_path_exclusions, "--no-fast-path prompt-headers leaves out a path that runs only where --fast-path names it");
             refuse(eight_bit && (path == FastPath::AttentionA4Residual || path == FastPath::HeadA4Residual3 || path == FastPath::ReplyMlpA4Residual || path == FastPath::ReplyMlpBf16),
                    "attention-a4-residual, head-a4-residual-3, reply-mlp-a4-residual and reply-mlp-bf16 are for the NVFP4 weights; this artifact's are 8-bit");
+            refuse(eight_bit && path == FastPath::PromptHeaders && paths == &o.fast_path_exclusions,
+                   "--no-fast-path prompt-headers is a choice only with the NVFP4 weights: with 8-bit weights the path runs only where --fast-path names it");
             refuse(path == FastPath::ReplyMlpBf16 && paths == &o.fast_path_exclusions && !o.expert_a16_activations,
                    "--no-fast-path reply-mlp-bf16 is a choice only with --a16-activations: elsewhere the path runs only where --fast-path names it");
             refuse(path == FastPath::ReplyMlpA4Residual && (o.a8_activations || o.expert_a16_activations),

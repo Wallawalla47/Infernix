@@ -239,7 +239,9 @@ std::string outcome(const Kind& kind, std::vector<std::string> arguments) {
             four_bit("--fast-path reply-mlp-bf16", {.fast_path_candidates = {FastPath::ReplyMlpBf16}}, "");
             four_bit("--fast-path prompt-headers", {.fast_path_candidates = {FastPath::PromptHeaders}}, "");
             four_bit("--reproducible --fast-path prompt-headers", {.fast_paths = false, .fast_path_candidates = {FastPath::PromptHeaders}}, "");
-            four_bit("--no-fast-path prompt-headers", {.fast_path_exclusions = {FastPath::PromptHeaders}}, "runs only where --fast-path names it");
+            four_bit("--no-fast-path prompt-headers", {.fast_path_exclusions = {FastPath::PromptHeaders}}, "");
+            eight_bit("--no-fast-path prompt-headers", {.fast_path_exclusions = {FastPath::PromptHeaders}}, "is a choice only with the NVFP4 weights");
+            eight_bit("--fast-path prompt-headers", {.fast_path_candidates = {FastPath::PromptHeaders}}, "");
             four_bit("--a8-activations --fast-path reply-mlp-bf16", {.a8_activations = true, .fast_path_candidates = {FastPath::ReplyMlpBf16}}, "");
             four_bit("--a16-activations --no-fast-path reply-mlp-bf16", {.expert_a16_activations = true, .fast_path_exclusions = {FastPath::ReplyMlpBf16}}, "");
             for (const FastPath path : {FastPath::PromptPv8, FastPath::PromptInt8Scores, FastPath::ReplyMlpA4Residual}) { // 16-bit class arithmetic alone

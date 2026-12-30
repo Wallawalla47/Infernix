@@ -169,9 +169,10 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
   and with the drafter. For `--dynamic-lora` both artifacts have a published gate, and the
   [README](../README.md#dynamic-ablation) names an adapter for each.
 - **Sampling.** Without other settings a request uses the published temperature 1.0, top-p 0.95 and top-k 64.
-- **A sooner first token.** `--fast-path prompt-headers` lets the prompt's last call verify the three tokens that open a reply's reasoning, so a client sees
-  the first text about 16 ms sooner: a third of the wait of a turn of 200 tokens, 8 % of one of 2,500. Those three positions are then computed as a prompt is, with the
-  release's 4-bit MLP activations where a reply's have 8 bits.
+- **A sooner first token.** With the 4-bit artifact the prompt's last call also verifies the three tokens that open a reply's reasoning (`prompt-headers`), so a client sees
+  the first text about 16 ms sooner: a third of the wait of a turn of 200 tokens, 8 % of one of 2,500. Those three and the first visible token are then computed as a prompt is,
+  with the release's 4-bit MLP activations where a reply's have 8 bits. Over whole replies that adds 1 % to the distance from Meta's 16-bit model ([figures](maintainer/muse-glimmer-1.5-bring-up.md#52-speed)).
+  `--no-fast-path prompt-headers` turns it off; with the 8-bit artifact it runs only where `--fast-path prompt-headers` asks for it.
 - **Reproducible output.** A request's output does not depend on the requests beside it, the prefill chunk or drafting.
   By default the attention projections take 4-bit activations in two terms and the output head in three
   ([fast paths](maintainer/model-quality.md#67-fast-path-registry) `attention-a4-residual` and `head-a4-residual-3`), in prompts
