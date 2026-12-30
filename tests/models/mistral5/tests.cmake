@@ -181,6 +181,8 @@ add_test(NAME infernix_mistral5_indexed_real_test COMMAND infernix_mistral5_chai
 set_tests_properties(infernix_mistral5_indexed_real_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 520)
 add_test(NAME infernix_mistral5_groups_real_test COMMAND infernix_mistral5_chain_real_test --groups)
 set_tests_properties(infernix_mistral5_groups_real_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 360)
+add_test(NAME infernix_mistral5_controls_real_test COMMAND infernix_mistral5_chain_real_test --controls)
+set_tests_properties(infernix_mistral5_controls_real_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
 add_test(NAME infernix_mistral5_draft_rows_real_test COMMAND infernix_mistral5_chain_real_test --rows)
 set_tests_properties(infernix_mistral5_draft_rows_real_test PROPERTIES
   LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 900)

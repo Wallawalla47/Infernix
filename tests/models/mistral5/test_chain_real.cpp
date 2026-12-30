@@ -466,6 +466,41 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     concurrent_chain(chain);
 }
 
+// The last thinking token and its forced close can share a forward call.
+void control_pairs(const char* path) {
+    EngineOptions options;
+    options.artifact_path = path;
+    options.max_context = 512;
+    options.max_concurrency = 1;
+    options.expert_state_off = true;
+    options.kv_cache = KvCacheStorage::Int8Group64;
+    options.kv_capacity = KvCapacityPolicy::automatic();
+    options.context_cache.enabled = false;
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Explain why tides occur in three sentences."}}});
+    input.options.reasoning_effort = ReasoningEffort::Low;
+    std::array<std::vector<TokenId>, 2> expected;
+    for (bool automatic : {false, true}) {
+        options.speculative.backend_auto = options.speculative.draft_tokens_auto = automatic;
+        Engine engine = infernix::test::start_engine(options);
+        if (automatic) { check(engine.options().speculative.backend == SpeculativeBackend::Mtp, "expected automatic MTP"); }
+        for (int i = 0; i < 2; ++i) {
+            RequestOptions request;
+            auto& e = request.execution;
+            e.requested_output_tokens = 64;
+            e.thinking.budget = i ? 5 : 2;
+            e.sampling.temperature = i ? 0.7F : 0.0F;
+            e.sampling.top_k = 20;
+            e.sampling.seed = 73;
+            e.sampling.frequency_penalty = i ? 0.2F : 0.0F;
+            auto result = engine.generate(engine.prepare(input), request);
+            check(result.thinking.injected_tokens == 1 && result.generated_token_ids.size() > 12, "expected a close and reply");
+            if (automatic) { check(result.generated_token_ids == expected[i], "MTP changed the reply after the control"); }
+            else { expected[i] = std::move(result.generated_token_ids); }
+        }
+    }
+}
+
 // Rows of one round with different depths, grammar rows that draft, and
 // copies from the history. Every reply is the plain route's.
 void draft_rows(const char* path) {
@@ -1252,6 +1287,10 @@ int main(int argc, char** argv) {
             grouped_boundaries(path, false);
             grouped_prompts(path, true);
             grouped_prompts(path, false);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--controls") {
+            control_pairs(path);
             return 0;
         }
         if (rows) {

@@ -555,8 +555,17 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
     if (pending_ || rows.empty() || rows.size() != budgets.size() || rows.size() > lanes_.size()) {
         throw std::logic_error("invalid Mistral 5 decode batch");
     }
+    bool close_pair = false;
     for (const auto s : rows) {
         auto& l = lane(s);
+        // A one-token thinking close leaves two known inputs. Automatic MTP
+        // can process both with the generated-token replay kernels and draw
+        // directly from the last one, saving a separate round for the anchor.
+        if (l.processed + 2 == l.tokens.size() && l.processed >= l.prompt && plan_.lanes == 1 && plan_.auto_drafts &&
+            !model_.lossless && !model_.dynamic_lora && l.options.constraint.empty() && generated_limit() >= 2) {
+            close_pair = true;
+            continue;
+        }
         // A control row can have additional committed input tokens.
         while (l.processed + 1 < l.tokens.size()) {
             const auto n = std::min<std::size_t>(static_cast<std::size_t>(generated_limit()), l.tokens.size() - 1 - l.processed);
@@ -568,13 +577,13 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
             l.processed += static_cast<std::uint32_t>(n);
         }
     }
-    const bool copying = plan_.copies && rows.size() == 1;
+    const bool copying = plan_.copies && rows.size() == 1 && !close_pair;
     // Two requests: every row that has a copy verifies it, in one round.
     using runtime::speculative::CopyPolicy;
     const bool pair = rows.size() == 2 && !plan_.pair_copies().empty();
     std::array<runtime::speculative::NgramMatch, 2> copies;
     std::uint32_t pair_context = 0;
-    const bool timed = plan_.paths && rows.size() == 1;
+    const bool timed = plan_.paths && rows.size() == 1 && !close_pair;
     runtime::speculative::NgramMatch copy;
     DraftPaths tree;
     bool ahead = false; // drafted first, the verified prefix chosen then
@@ -585,6 +594,12 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         return speculate(rows, std::span(extents).first(tree.count), tree.width - 1, masks, {}, &tree);
     };
     auto batch = [&]() {
+        if (close_pair) {
+            // Both columns enter MTP history in run(). Keep the ordinary
+            // decode position and random stream for the single draw.
+            run(rows, 2, false, true, false, masks);
+            return draw(rows, true, masks);
+        }
         if (copying) {
             auto& l = lane(rows[0]);
             copy = find_copy(rows[0], budgets[0].generated_tokens_remaining);

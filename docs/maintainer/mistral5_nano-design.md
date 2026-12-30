@@ -381,6 +381,9 @@ projections. The tests compare the output bits with exact arithmetic.
   row.
 - **History.** Committed positions need only keys, values and index keys, so they skip the attention readout, the experts and the head.
 - **Execution.** Proposal and verification are captured graphs. The drafter's experts run beside its dense path.
+  With a single lane and automatic draft length, the last thinking token and a one-token forced close can share one generated-token
+  replay call. It records both positions in MTP history and samples once at the close with decode settings. Lossless execution,
+  dynamic LoRA, step constraints and calls limited to one column keep separate steps.
 - **Formats.** Against BF16 projections with MXFP4 experts, the Q8 and Q2 forms emitted 0.6 to 2.9 % fewer tokens a round greedy and 0.4 to
   1.8 % fewer sampled (ten requests, 1 to 7 drafts). They take 0.99 GB in place of 1.87, and all of it stays in VRAM. A trial of other
   formats uses a component rebuild (section 6.2).
