@@ -64,9 +64,17 @@ private:
     };
     // A list in the prompt: its records' plain values by their path, spelled as they stand there (a string without its quotes).
     struct List {
-        std::size_t fields = 0;
-        std::vector<std::vector<std::string>> records; // [record][field]; a missing one is empty
-        std::unordered_multimap<std::uint64_t, std::uint32_t> places; // a value's hash: record * fields + field
+        struct Value {
+            std::uint32_t field = 0;
+            std::string text;
+        };
+
+        std::vector<std::vector<Value>>
+            records; // each record's fields in ascending order, only those it has
+        std::unordered_multimap<std::uint64_t, std::array<std::uint32_t, 2>>
+            places; // a value's hash: record, field
+        // The value of a record's field, or null where the record or the field is missing or empty.
+        [[nodiscard]] const std::string* value(std::ptrdiff_t record, std::uint32_t field) const;
     };
     // The list's field that a column of the reply's records is made from: the piece at `at` is that of record `record`.
     struct Source {

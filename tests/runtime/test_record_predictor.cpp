@@ -8,13 +8,27 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+static std::size_t requested = 0; // bytes asked of operator new
+
+void* operator new(std::size_t bytes) {
+    requested += bytes;
+    if (void* p = std::malloc(bytes)) { return p; }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* p) noexcept { std::free(p); }
+
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -158,6 +172,46 @@ void test_lists_of_the_prompt() {
     expect("one record out of its order", mixed, 4.4, 0.9);
 }
 
+// A list whose records name different fields takes memory by what it holds, not by records times
+// names (IC-D498).
+void test_sparse_lists() {
+    const auto spent = [](int records, bool sparse) {
+        auto sources = std::make_shared<RecordSources>();
+        sources->texts.push_back("[" +
+                                 repeated(records,
+                                          [&](int i) {
+                                              return "{\"k" + std::to_string(sparse ? i : 0) +
+                                                     "\": " + std::to_string(i) + "}, ";
+                                          }) +
+                                 "]");
+        sources->bytes = [](TokenId) { return std::string_view("item 1: 100, total=4.\n"); };
+        RecordPredictor predictor(sources);
+        requested = 0;
+        for (int i = 0; i < 5; ++i) { predictor.append(i); }
+        return requested;
+    };
+    const auto small = spent(256, true), large = spent(2048, true), same = spent(2048, false);
+    require(large < 12 * small && large < 12 * same,
+            "a sparse list of 2,048 records asked for " + std::to_string(large) +
+                " bytes, one of 256 for " + std::to_string(small) +
+                ", and 2,048 records of one field for " + std::to_string(same));
+    // Fields that some records lack are still found, and a missing one ends the draft.
+    const auto code          = [](int i) { return std::to_string((i * 7919) % 9973); };
+    const auto rest          = [](int i) { return std::to_string((i * 6101) % 8999); };
+    const std::string prompt = "[" +
+                               repeated(40,
+                                        [&](int i) {
+                                            return "{\"own" + std::to_string(i) +
+                                                   "\": 1, \"code\": " + code(i) +
+                                                   ", \"rest\": " + rest(i) + "}, ";
+                                        }) +
+                               "]";
+    expect("records with a name of their own each",
+           replay(repeated(40, [&](int i) { return "| " + code(i) + " | " + rest(i) + " |\n"; }),
+                  {prompt}),
+           6.0, 0.95);
+}
+
 void test_no_lists() {
     expect("prose", replay("The first line of the hall was quiet, and nobody spoke. Then the door opened, and a man came in. He looked round, and he sat down.\n\n"
                            "It was late, and the rain had stopped. \"Where is she?\" he asked. \"Gone,\" said the other one. \"She left at 10, or at 11.\"\n\n"
@@ -242,6 +296,7 @@ int main() {
     try {
         test_series();
         test_lists_of_the_prompt();
+        test_sparse_lists();
         test_no_lists();
         test_beside_copies();
     } catch (const std::exception& error) {

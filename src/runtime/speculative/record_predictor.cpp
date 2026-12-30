@@ -502,10 +502,17 @@ std::optional<std::string> RecordPredictor::from_list(std::size_t index, Kind ki
     if (source.field < 0) { return std::nullopt; }
     const List& list  = lists_[list_];
     const auto record = static_cast<std::ptrdiff_t>(source.record) + step_ * static_cast<std::ptrdiff_t>((index - source.at) / period_);
-    if (record < 0 || record >= static_cast<std::ptrdiff_t>(list.records.size())) { return std::nullopt; }
-    const std::string& value = list.records[static_cast<std::size_t>(record)][static_cast<std::size_t>(source.field)];
-    if (value.empty()) { return std::nullopt; }
-    return kind == Kind::String ? std::optional('"' + value + '"') : plain(value);
+    const std::string* value = list.value(record, static_cast<std::uint32_t>(source.field));
+    if (value == nullptr) { return std::nullopt; }
+    return kind == Kind::String ? std::optional('"' + *value + '"') : plain(*value);
+}
+
+const std::string* RecordPredictor::List::value(std::ptrdiff_t record, std::uint32_t field) const {
+    if (record < 0 || record >= static_cast<std::ptrdiff_t>(records.size())) { return nullptr; }
+    const auto& values = records[static_cast<std::size_t>(record)];
+    const auto found   = std::ranges::lower_bound(values, field, {}, &Value::field);
+    return found == values.end() || found->field != field || found->text.empty() ? nullptr
+                                                                                 : &found->text;
 }
 
 // Which fields of a list in the prompt the last records are made from. Two records that follow each other there, and whose values the
@@ -519,8 +526,11 @@ void RecordPredictor::find_sources() {
         std::string_view value = text(pieces_[i]);
         return pieces_[i].kind == Kind::String ? value.substr(1, value.size() - 2) : value;
     };
-    const auto is = [&](const std::string& value, std::size_t i) {
-        return !value.empty() && (value == inside(i) || (value.find('\\') != std::string::npos && pieces_[i].kind != Kind::String && plain(value) == inside(i)));
+    const auto is = [&](const std::string* value, std::size_t i) {
+        return value != nullptr &&
+               (*value == inside(i) ||
+                (value->find('\\') != std::string::npos && pieces_[i].kind != Kind::String &&
+                 plain(*value) == inside(i)));
     };
     const auto varies = [&](std::size_t i) { return pieces_[i].kind != Kind::Mark && pieces_[i].kind != Kind::Pad; };
     if (columns_.empty()) {
@@ -532,11 +542,10 @@ void RecordPredictor::find_sources() {
                 const auto [from, to] = list.places.equal_range(hash_of(inside(i)));
                 int looked            = 0;
                 for (auto place = from; place != to && looked < 64; ++place, ++looked) {
-                    const std::size_t record = place->second / list.fields, field = place->second % list.fields;
+                    const auto [record, field] = place->second;
                     for (const std::ptrdiff_t step : {1, -1}) {
                         const auto other = static_cast<std::ptrdiff_t>(record) - step;
-                        if (other < 0 || other >= static_cast<std::ptrdiff_t>(list.records.size())) { continue; }
-                        if (is(list.records[static_cast<std::size_t>(other)][field], i - period_)) {
+                        if (is(list.value(other, field), i - period_)) {
                             ++votes[{static_cast<std::ptrdiff_t>(l), static_cast<std::ptrdiff_t>(record), step}];
                         }
                     }
@@ -558,18 +567,26 @@ void RecordPredictor::find_sources() {
         const auto here = static_cast<std::ptrdiff_t>(source.record) + step_ * static_cast<std::ptrdiff_t>((i - source.at) / period_);
         for (const std::ptrdiff_t shift : {0, -1, 1}) {
             const std::ptrdiff_t record = here + shift;
-            for (std::size_t field = 0; field < list.fields && source.field < 0; ++field) {
+            if (record < 0 || record >= static_cast<std::ptrdiff_t>(list.records.size())) {
+                continue;
+            }
+            for (const auto& [field, unused] : list.records[static_cast<std::size_t>(record)]) {
                 std::size_t held = 0;
                 for (; held < 4 && i >= held * period_; ++held) {
                     const std::ptrdiff_t back = record - step_ * static_cast<std::ptrdiff_t>(held);
                     const std::size_t at      = i - held * period_;
                     if (back < 0 || back >= static_cast<std::ptrdiff_t>(list.records.size()) || pieces_[at].shape != pieces_[i].shape) { break; }
-                    if (!is(list.records[static_cast<std::size_t>(back)][field], at)) {
+                    if (!is(list.value(back, field), at)) {
                         held = 0;
                         break;
                     }
                 }
-                if (held >= 2) { source = {.field = static_cast<std::int32_t>(field), .at = i, .record = static_cast<std::size_t>(record)}; }
+                if (held >= 2) {
+                    source = {.field  = static_cast<std::int32_t>(field),
+                              .at     = i,
+                              .record = static_cast<std::size_t>(record)};
+                    break;
+                }
             }
             if (source.field >= 0) { break; }
         }
@@ -583,32 +600,42 @@ void RecordPredictor::parse_lists() {
         for (std::size_t at = text.find('{'); at != std::string_view::npos;) {
             // Objects one after another, with commas or line breaks between them.
             List list;
-            std::unordered_map<std::string, std::size_t> paths;
+            std::unordered_map<std::string, std::uint32_t> paths;
+            std::vector<std::array<std::size_t, 2>>
+                latest; // of each path: the record, counted from one, that has it last, and its
+                        // place there
             std::size_t next = at, end = at;
             for (;;) {
-                std::vector<std::string> record(paths.size());
-                const ValueReader::Take take = [&](const std::string& path, std::string_view value) {
-                    const auto [known, added] = paths.try_emplace(path, paths.size());
-                    if (added) { record.emplace_back(); }
-                    record[known->second] = value;
+                std::vector<List::Value> record;
+                const ValueReader::Take take = [&](const std::string& path,
+                                                   std::string_view value) {
+                    const auto [known, added] =
+                        paths.try_emplace(path, static_cast<std::uint32_t>(paths.size()));
+                    if (added) { latest.emplace_back(); }
+                    auto& [in, place] = latest[known->second];
+                    if (in != list.records.size() + 1) { // not a name that this record has twice
+                        in = list.records.size() + 1, place = record.size();
+                        record.push_back({.field = known->second, .text = {}});
+                    }
+                    record[place].text = value;
                 };
                 ValueReader reader(text, next, take);
                 if (!reader.read()) { break; }
+                std::ranges::sort(record, {}, &List::Value::field);
                 list.records.push_back(std::move(record));
                 end = next = reader.end();
                 while (next < text.size() && (blank(text[next]) || text[next] == '\n' || text[next] == '\r' || text[next] == ',')) { ++next; }
                 if (next >= text.size() || text[next] != '{') { break; }
             }
             if (list.records.size() >= 3 && !paths.empty()) {
-                list.fields = paths.size();
-                for (std::size_t r = 0; r < list.records.size(); ++r) {
-                    list.records[r].resize(list.fields);
-                    for (std::size_t f = 0; f < list.fields; ++f) {
-                        const std::string& value = list.records[r][f];
+                for (std::uint32_t r = 0; r < list.records.size(); ++r) {
+                    for (const auto& [field, value] : list.records[r]) {
                         if (value.empty()) { continue; }
-                        list.places.emplace(hash_of(value), static_cast<std::uint32_t>(r * list.fields + f));
+                        list.places.emplace(hash_of(value), std::array{r, field});
                         if (value.find('\\') != std::string::npos) {
-                            if (const auto shown = plain(value)) { list.places.emplace(hash_of(*shown), static_cast<std::uint32_t>(r * list.fields + f)); }
+                            if (const auto shown = plain(value)) {
+                                list.places.emplace(hash_of(*shown), std::array{r, field});
+                            }
                         }
                     }
                 }
