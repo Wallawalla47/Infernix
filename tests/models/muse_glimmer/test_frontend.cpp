@@ -256,6 +256,19 @@ void constrained_turns(const muse::Frontend& f) {
         require(bare_call.calls.size() == 1 && counted.tool_call_parse_diagnostics().required_arguments_missing == 1,
                 "a missing required argument was not counted");
     }
+    {
+        auto several = input;
+        several.options.tool_jsons.push_back(R"({"type":"function","function":{"name":"save"}})");
+        const auto prompt = f.prepare(several);
+        auto parallel = f.make_output_session(prompt, {}, {}, {}, {}, {.mode = ToolChoiceMode::Required});
+        const auto reply = walk(f, parallel, turn(call("note", city) + "<|eom|><|start|>assistant" + call("save", days)));
+        require(reply.legal && reply.calls.size() == 2 && reply.calls[0].name == "note" && reply.calls[1].name == "save" &&
+                    Json::parse(reply.calls[1].arguments_json) == Json({{"days", 3}}), "shared parameter rules mixed calls");
+        auto mismatched = f.make_output_session(prompt, {}, {}, {}, {}, {.mode = ToolChoiceMode::Required});
+        auto wrong = call("note", days);
+        wrong.replace(wrong.find("note"), 4, "save");
+        require(!walk(f, mismatched, turn(wrong)).legal, "recipient took another tool's invocation");
+    }
     auto two                = session({.mode = ToolChoiceMode::Required});
     const std::string calls = turn(call("weather", city + days) + "<|eom|><|start|>assistant" +
                                    call("note", "<atem:parameter name=\"any\">[1, 2]</atem:parameter>\n"));

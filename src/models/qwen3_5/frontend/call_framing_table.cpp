@@ -1,5 +1,7 @@
 #include "models/qwen3_5/frontend/call_framing_table.h"
 
+#include "text/grammar.h"
+
 #include <algorithm>
 #include <stdexcept>
 #include <string_view>
@@ -79,9 +81,9 @@ Family family(const CallFramingTable::Key& key) noexcept {
 }
 } // namespace
 
-CallFramingTable::CallFramingTable(std::shared_ptr<const std::vector<std::string>> vocabulary,
-                                   std::int32_t tool_call)
-    : vocabulary_(std::move(vocabulary)), tool_call_(tool_call), first_byte_(256) {
+CallFramingTable::CallFramingTable(const text::GrammarCompiler& compiler, std::int32_t tool_call)
+    : vocabulary_(compiler.vocabulary()), tool_call_(tool_call), first_byte_(256), sorted_(compiler.tokens_by_spelling()) {
+    std::erase(sorted_, tool_call_);
     const std::vector<std::string>& vocab = *vocabulary_;
     ends_.assign(vocab.size(), 0);
     std::array<std::vector<std::int32_t>, kUtf8States> valid;
@@ -108,7 +110,6 @@ CallFramingTable::CallFramingTable(std::shared_ptr<const std::vector<std::string
             ends_[id] |= kNameEndBit;
         }
         first_byte_[static_cast<unsigned char>(bytes.front())].push_back(token);
-        sorted_.push_back(token);
         for (std::uint8_t state = 0; state < kUtf8States; ++state) {
             (utf8_after(state, bytes) == kUtf8Invalid ? invalid : valid)[state].push_back(token);
         }
@@ -118,9 +119,6 @@ CallFramingTable::CallFramingTable(std::shared_ptr<const std::vector<std::string
         tokens.allowed_list = valid[state].size() < invalid[state].size();
         tokens.tokens       = std::move(tokens.allowed_list ? valid[state] : invalid[state]);
     }
-    std::sort(sorted_.begin(), sorted_.end(), [&](std::int32_t left, std::int32_t right) {
-        return vocab[static_cast<std::size_t>(left)] < vocab[static_cast<std::size_t>(right)];
-    });
 }
 
 // A token lowers a JSON value's depth by at most its length, so from the longest token's length on, no token reaches

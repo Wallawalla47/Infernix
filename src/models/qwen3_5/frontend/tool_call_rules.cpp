@@ -983,7 +983,7 @@ make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutput
         shapes->push_back(std::move(shape));
     }
     auto table = compiler.derived<CallFramingTable>("qwen3_5.call_framing." + std::to_string(tool_call_token), [&] {
-        return std::make_shared<const CallFramingTable>(compiler.vocabulary(), tool_call_token);
+        return std::make_shared<const CallFramingTable>(compiler, tool_call_token);
     });
     const std::string close = reasoning.close_token ? std::to_string(*reasoning.close_token) : std::string("-");
     // The separator's bytes are white space (ReasoningFormat::read), so they end the key unambiguously.

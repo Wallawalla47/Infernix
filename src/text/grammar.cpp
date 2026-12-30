@@ -702,6 +702,29 @@ const std::shared_ptr<const std::vector<std::string>>& GrammarCompiler::vocabula
     return impl_->vocab;
 }
 
+std::vector<std::int32_t> GrammarCompiler::tokens_by_spelling() const {
+    // XGrammar sorted this RAW vocabulary when the compiler was built. Its index
+    // omits stops, which can have ordinary bytes in a model's own framing.
+    const auto& sorted = impl_->tokenizer.GetSortedDecodedVocab();
+    const auto& stops  = impl_->tokenizer.GetStopTokenIds();
+    const auto& vocab  = *impl_->vocab;
+    std::vector<std::int32_t> ids;
+    ids.reserve(sorted.size() + stops.size());
+    for (const auto& item : sorted) { ids.push_back(item.first); }
+    for (const auto id : stops) {
+        if (!vocab[static_cast<std::size_t>(id)].empty()) { ids.push_back(id); }
+    }
+    if (ids.size() != sorted.size()) {
+        const auto less = [&](std::int32_t a, std::int32_t b) {
+            return vocab[static_cast<std::size_t>(a)] < vocab[static_cast<std::size_t>(b)];
+        };
+        const auto middle = ids.begin() + static_cast<std::ptrdiff_t>(sorted.size());
+        std::sort(middle, ids.end(), less);
+        std::inplace_merge(ids.begin(), middle, ids.end(), less);
+    }
+    return ids;
+}
+
 const std::vector<std::int32_t>& GrammarCompiler::eos() const noexcept { return impl_->eos; }
 
 std::shared_ptr<const void>

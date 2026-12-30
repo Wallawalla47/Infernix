@@ -196,7 +196,9 @@ void declared_names(const Context& c) {
     const std::string shared =
         R"({"type":"function","function":{"name":"draw","parameters":{"properties":{"x":{},"xy":{},"a\"b":{}}}}})";
     const std::string no_names = R"({"type":"function","function":{"name":"free"}})";
-    auto input = question({kWeather, kSearchStrict, shared, no_names});
+    const std::string same_keys =
+        R"({"type":"function","function":{"name":"forecast","parameters":{"type":"object","properties":{"city":{},"unit":{}}}}})";
+    auto input = question({kWeather, kSearchStrict, shared, no_names, same_keys});
     const auto open = c.frontend.prepare(input);
     input.options.declared_parameter_names = true;
     const auto limited = c.frontend.prepare(input);
@@ -251,6 +253,8 @@ void declared_names(const Context& c) {
               "reversed, nested, optional or parallel parameters rejected");
         check(!replay(limited, "get_weather", {R"({"city":1,"city":2})"}, split), "repeated key accepted");
         check(!replay(limited, "get_weather", {R"({"city":1,"unit":2,)"}, split, true), "comma after last key");
+        check(replay(limited, "forecast", {nested, nested}, split), "same-key tools shared a parameter cursor");
+        check(!replay(limited, "forecast", {unknown}, split), "same-key tool admitted undeclared argument");
         check(replay(limited, "draw", {R"({"x":1,"xy":3,"a\"b":"ok"})"}, split), "shared key prefix");
         check(!replay(limited, "draw", {R"({"x":1,"x":2})"}, split), "repeated prefix key accepted");
         check(replay(limited, "free", {unknown}, split), "undeclared parameter set was closed");

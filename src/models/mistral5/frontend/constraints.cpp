@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <map>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -220,16 +221,25 @@ private:
 
     // One call of any callable tool, or with open names of any other; then, when parallel, more.
     std::int32_t calls_rule(const ToolPolicy& policy) {
+        // Non-strict calls with identical allowed names have the same JSON language.
+        // Keep strict schema validation per declaration and the name checks per invocation.
+        std::map<std::vector<std::string>, std::int32_t> loose;
+        const auto args_for = [&](const DeclaredTool& tool) {
+            if (tool.strict) { return xgrammar::SubGrammarAdder::Apply(&b_, call_arguments(tool)); }
+            const auto [it, added] = loose.try_emplace(tool.parameter_names);
+            if (added) { it->second = xgrammar::SubGrammarAdder::Apply(&b_, call_arguments(tool)); }
+            return it->second;
+        };
         std::vector<std::int32_t> alternatives;
         for (const DeclaredTool& tool : policy.tools) {
-            const std::int32_t args = xgrammar::SubGrammarAdder::Apply(&b_, call_arguments(tool));
+            const std::int32_t args = args_for(tool);
             alternatives.push_back(
                 b_.AddSequence({token(m_.tool_calls), b_.AddByteString(tool.name), token(m_.args), ref(args)}));
         }
         if (policy.open) {
             std::vector<std::string> declared;
             for (const DeclaredTool& tool : policy.tools) { declared.push_back(tool.name); }
-            const std::int32_t args = xgrammar::SubGrammarAdder::Apply(&b_, call_arguments(DeclaredTool{}));
+            const std::int32_t args = args_for(DeclaredTool{});
             alternatives.push_back(b_.AddSequence({token(m_.tool_calls), ref(text::open_tool_name(b_, std::move(declared))),
                                                    token(m_.args), ref(args)}));
         }

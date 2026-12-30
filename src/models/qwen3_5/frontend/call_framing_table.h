@@ -13,6 +13,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace infernix::text {
+class GrammarCompiler;
+}
+
 namespace infernix::models::qwen3_5::frontend {
 
 // How each vocabulary token reads from a call's framing state, for the constrained route's mask (the grammar's
@@ -75,7 +79,7 @@ public:
     // break after its name to the line break after its terminator).
     [[nodiscard]] static bool value_key(const Key& key) noexcept;
 
-    CallFramingTable(std::shared_ptr<const std::vector<std::string>> vocabulary, std::int32_t tool_call);
+    CallFramingTable(const text::GrammarCompiler& compiler, std::int32_t tool_call);
 
     // `key` as the table stores it: a JSON depth past the longest token's reads like that depth, and the flags a state
     // cannot ask are cleared.

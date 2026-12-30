@@ -337,9 +337,17 @@ private:
     }
 
     std::int32_t calls(const ToolPolicy& policy) {
+        // Every non-strict invocation takes the same parameter lines and closing tag.
+        // Share the body only. Each alternative still binds its own recipient and invocation name.
+        std::optional<std::int32_t> loose;
+        const auto lines_for = [&](const DeclaredTool& tool) {
+            if (tool.strict) { return xgrammar::SubGrammarAdder::Apply(&b_, parameters(tool)); }
+            if (!loose) { loose = xgrammar::SubGrammarAdder::Apply(&b_, parameters(tool)); }
+            return *loose;
+        };
         std::vector<std::int32_t> alternatives;
         for (const DeclaredTool& tool : policy.tools) {
-            const std::int32_t lines = xgrammar::SubGrammarAdder::Apply(&b_, parameters(tool));
+            const std::int32_t lines = lines_for(tool);
             alternatives.push_back(
                 b_.AddSequence({opener(tool.name), token(kMessageBody),
                                 b_.AddByteString("<atem:function_calls>\n<atem:invoke name=\"" + tool.name + "\">\n"),
@@ -351,7 +359,7 @@ private:
             std::vector<std::string> taken{"self", "commentary", "user"};
             for (const DeclaredTool& tool : policy.tools) { taken.push_back(tool.name); }
             const std::int32_t name  = text::open_tool_name(b_, std::move(taken));
-            const std::int32_t lines = xgrammar::SubGrammarAdder::Apply(&b_, parameters(DeclaredTool{}));
+            const std::int32_t lines = lines_for(DeclaredTool{});
             alternatives.push_back(
                 b_.AddSequence({b_.AddByteString(" to="), b_.AddRuleRef(name), token(kMessageBody),
                                 b_.AddByteString("<atem:function_calls>\n<atem:invoke name=\""), b_.AddRuleRef(name),

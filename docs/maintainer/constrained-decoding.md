@@ -241,6 +241,17 @@ compiles no session grammar (section 4.3): its values grammar compiles at the fi
 strict tools and a JSON answer's grammar beside its calls at the first request of that schema; a
 request with neither compiles nothing. The ordinary tokenizer keeps its initialization.
 
+On the first tool request, Qwen's call framing table takes the token order from the compiler's
+raw vocabulary index. It merges back any stop IDs with nonempty spellings and excludes the tool
+opener. A prefix lookup must cover every other token with those initial bytes, including tokens
+with identical spellings.
+
+Within one turn grammar, Muse Glimmer reuses one parameter rule for all non-strict invocations.
+Mistral 5 Nano shares a non-strict JSON object rule only across tools with identical ordered lists
+of permitted argument names (including unrestricted tools with an empty list). A strict declaration
+still builds and validates its own schema. Each branch keeps its own tool name, and each invocation
+starts with its own argument state. The same checks apply to parallel calls and open tool names.
+
 The cache key combines the constraint kind and source, the compile options and the model's output
 framing. Different starting content phases can produce different framings; a continuation's concrete
 content prefix only advances a new matcher and is not part of the compiled grammar's identity.
@@ -252,8 +263,9 @@ compile options.
 
 One thread-safe compile cache from the library is reused. Concurrent cold compiles of the same key share
 one build; the cache lock does not cover the whole compile of different keys. Each model runs at most
-two cold compiles at once, single-threaded inside: on the compiler's two workers (deferred) or on a
-submit thread (a continuation); cache hits take no cold slot. GBNF, JSON object, JSON Schema and regex
+two cold compiles at once, on the compiler's workers (deferred) or on a submit thread (a continuation).
+Each compile uses one quarter of the hardware threads, clamped to one through eight, for its token
+masks. Cache hits take no cold slot. GBNF, JSON object, JSON Schema and regex
 key on kind, source text and model framing; choice uses the normalized literal set. On a deferred miss
 validation, conversion and framing run on the submit thread and only the vocabulary compilation on the
 worker; on a synchronous miss they all happen inside the same bounded build. A hit does not parse or
