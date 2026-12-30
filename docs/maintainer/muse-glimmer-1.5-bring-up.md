@@ -556,6 +556,30 @@ slower at 32 and 64), and segments shared out evenly among the CTAs (above).
 It is one round, about 16 ms, and no request lost by it. Prompts took 0.4 % longer. A round took 13.29 ms against 13.20 (+0.7 %) at more tokens a round (6.82 against
 6.29, on partly different texts: 15 of the 24 are the same).
 
+**The agentic replay before and after**, 30 December: the README's workload (four lanes, 160,000 tokens of context, seeds 42 to 44, every request answered), `nvfp4`, main `7fcd14346` against the build with
+both forms of the global attention, and the same with `--fast-path prompt-headers --gpu-awake-seconds 60`. The card's memory ran at 15,801 MHz with a power limit of 517.5 W, so these figures do not compare with the
+README's (13,801 MHz, 575 W). Means of the three seeds; in brackets the change, then each seed's:
+
+| | Before | After | With both options |
+|---|---:|---:|---:|
+| Whole workload, minutes | 4.12 | 4.14 (+0.7 %: −1.5, +9.6, −5.6) | 3.83 (−7.0 %: +0.3, −14.1, −8.0) |
+| First token, mean, s | 0.452 | 0.433 (−4.2 %: −7.4, −2.2, −3.0) | 0.392 (−13.3 %: −14.1, −14.5, −11.3) |
+| First token, median, s | 0.174 | 0.170 (−2.6 %: −13.4, +18.1, −9.8) | 0.154 (−11.9 %: −14.7, +1.5, −20.9) |
+| First token, 90 % within, s | 0.657 | 0.567 (−13.7 %: −37.1, +6.5, −4.8) | 0.459 (−30.2 %: −42.9, −28.8, −16.1) |
+| Reply speed, one request, tok/s | 356 | 335 (−6.0 %: −14.6, +14.5, −12.9) | 352 (−1.3 %: −4.2, +15.0, −11.6) |
+| Reply speed, several at once, each, tok/s | 222 | 244 (+9.9 %: +8.8, +22.9, −0.3) | 248 (+12.1 %: +12.1, +31.4, −4.7) |
+| Uncached prompts from 4,096 tokens read alone, tok/s | 11,256 | 11,774 (+4.6 %: +4.6, +5.0, +4.3) | 11,804 (+4.9 %: +4.7, +5.3, +4.6) |
+| All computed prompt tokens over prompt time, tok/s | 10,765 | 11,121 (+3.3 %: +3.2, +3.5, +3.2) | 11,532 (+7.1 %: +7.4, +7.0, +7.0) |
+| Decode, ms a request's round | 14.418 | 13.963 (−3.2 %: −4.0, −3.1, −2.3) | 14.022 (−2.7 %: −4.6, −1.5, −2.0) |
+| Tokens a round | 4.148 | 4.247 (+2.4 %) | 4.309 (+3.9 %) |
+| Reply tokens written | 46,994 | 49,860 (+6.1 %) | 42,472 (−9.6 %) |
+
+The replies are sampled: their speed follows what is written (one request alone, −15 to +15 % by seed), and the whole time follows how much. With context, tokens a round, other replies and other prompts held equal (a fit over
+the 1,140 requests of at least ten rounds) a round takes 3.8 % less [3.0, 4.6] after, and 3.5 % less [2.7, 4.4] with both options.
+
+On the README's quality passages (300 of 512 tokens, 74,054 positions, against Meta's 16-bit release in 32-bit) the build after has a mean KL of 0.03025 for prompts against the README's 0.03015 (+0.00010 [−0.00036, +0.00056]) and of
+0.02036 for replies against 0.02044 (−0.00008 [−0.00028, +0.00012]).
+
 ### 5.3 Memory
 
 The longest context `--max-context auto` finds with the drafter and vision loaded, and 256 MiB left free:

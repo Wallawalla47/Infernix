@@ -1218,6 +1218,30 @@ and 45,000 tokens −4.6% and −4.7%. Decode took 5.563 ms a round against 5.55
 +0.2% [−1.3, +1.8] and +0.02 points against BF16. With mixed sums, as prompts run, −2.3% [−4.4, −0.5], −1.0% [−2.4, +0.3] and −0.06 points. Mixed sums on this kernel against the build before the night: −1.1% [−3.3, +1.2], −0.4% [−2.0, +1.2] and
 −0.02 points, where section 16.15's figures were taken on the BF16 one.
 
+**The agentic replay before and after**, 30 December: the README's workload (two lanes, 160,000 tokens of context, seeds 42 to 44, every request answered), main `7fcd14346` against sections 16.14 to 16.16,
+and the same with `--fast-path mxfp4-bf16-short-prompt --gpu-awake-seconds 60`. The card's memory ran at 15,801 MHz with a power limit of 517.5 W, so these figures do not compare with the README's
+(13,801 MHz, 575 W). Means of the three seeds; in brackets the change, then each seed's:
+
+| | Before | After | With both options |
+|---|---:|---:|---:|
+| Whole workload, minutes | 5.37 | 4.74 (−11.7%: −6.9, −15.0, −13.2) | 4.91 (−8.6%: −8.6, −11.3, −6.1) |
+| First token, mean, s | 1.180 | 0.908 (−23.0%: −28.9, −25.0, −15.0) | 0.857 (−27.4%: −33.2, −29.0, −19.8) |
+| First token, median, s | 0.794 | 0.547 (−31.2%: −32.6, −34.2, −26.2) | 0.472 (−40.6%: −46.2, −40.0, −35.4) |
+| First token, 90% within, s | 2.345 | 1.575 (−32.8%: −41.7, −36.5, −18.2) | 1.744 (−25.6%: −34.3, −22.1, −20.5) |
+| Reply speed, one request, tok/s | 395 | 389 (−1.6%: −1.0, +9.0, −11.2) | 401 (+1.3%: +2.2, +6.0, −3.5) |
+| Reply speed, two at once, each, tok/s | 270 | 268 (−0.7%: +1.1, −1.5, −1.5) | 265 (−1.8%: +2.0, −3.3, −4.1) |
+| Uncached prompts from 4,096 tokens read alone, tok/s | 9,695 | 10,440 (+7.7%: +7.8, +7.8, +7.4) | 10,440 (+7.7%: +7.7, +8.0, +7.4) |
+| All computed prompt tokens over prompt time, tok/s | 5,332 | 6,977 (+30.9%: +29.1, +34.2, +29.3) | 7,655 (+43.6%: +43.7, +45.2, +41.9) |
+| Decode, ms a request's round | 5.754 | 5.835 (+1.4%: +0.2, +1.5, +2.5) | 5.751 (−0.1%: −1.7, +1.0, +0.5) |
+| Tokens a round | 1.875 | 1.912 (+2.0%) | 1.922 (+2.5%) |
+| Reply tokens written | 67,709 | 62,296 (−8.0%) | 69,090 (+2.0%) |
+
+The replies are sampled, so the texts differ between the arms, and the first arm's gain in whole time is partly its shorter replies. With context, tokens a round, other replies and other prompts held equal (a fit over
+the 1,168 requests of at least ten rounds) a round takes 0.7% longer [−0.5, +1.9] after, and 0.4% less [−1.3, +0.4] with both options: no clear change. With the options the slowest tenth of first tokens is later than without them.
+
+On the README's quality passages (300 of 512 tokens, 75,758 positions, against the 32-bit reference) the build after has a mean KL of 0.00145 for prompts against the README's 0.00148 (−0.00003 [−0.00007, +0.00001]). For replies
+every score is the same (0.00148). Passages this short keep the exact sums, so the prompt kernels of longer calls are judged by the gate above, not here.
+
 ## 17. Tried and left out
 
 | Idea | Result |
