@@ -232,6 +232,9 @@ void constrained_turns(const muse::Frontend& f) {
         auto forecast = input.options.tool_jsons.front();
         forecast.replace(forecast.find("weather"), 7, "forecast");
         multiple.options.tool_jsons.push_back(forecast);
+        multiple.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"label","strict":true,"parameters":{"type":"object","properties":{)"
+            R"("text":{"type":"string"},"code":{"type":"string","pattern":"^A+$"}},"required":["text","code"],"additionalProperties":false}}})");
         const auto prompt = f.prepare(multiple);
         const auto make = [&] { return f.make_output_session(prompt, {}, {}, {}, {}, {.mode = ToolChoiceMode::Required}); };
         auto parallel = make();
@@ -239,6 +242,17 @@ void constrained_turns(const muse::Frontend& f) {
                                                   call("forecast", city + days)));
         require(reply.legal && reply.calls.size() == 2 && reply.calls[0].name == "weather" &&
                 reply.calls[1].name == "forecast", "strict calls with identical schemas lost their names");
+        const std::string text = "<atem:parameter name=\"text\">a</atem:parX></atem:parameter>\n";
+        const std::string code = "<atem:parameter name=\"code\">AA</atem:parameter>\n";
+        auto label = make();
+        const auto both = walk(f, label, turn(call("weather", city + days) + "<|eom|><|start|>assistant" +
+                                              call("label", text + code)));
+        require(both.legal && both.calls.size() == 2 &&
+                Json::parse(both.calls[1].arguments_json) == Json({{"text", "a</atem:parX>"}, {"code", "AA"}}),
+                "different strict schemas lost a raw string or its delimiter");
+        auto bad = make();
+        require(!walk(f, bad, turn(call("label", text + "<atem:parameter name=\"code\">AB</atem:parameter>\n"))).legal,
+                "label lost its pattern");
         auto incomplete = make();
         require(!walk(f, incomplete, turn(call("forecast", city))).legal, "second strict tool lost a required parameter");
     }

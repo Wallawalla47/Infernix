@@ -11,6 +11,7 @@
 #include "grammar_builder.h"
 #include "grammar_functor.h"
 #include "json_schema_converter.h"
+#include "json_schema_converter_ext.h"
 
 #include <nlohmann/json.hpp>
 
@@ -339,11 +340,13 @@ private:
     std::int32_t calls(const ToolPolicy& policy) {
         // Each invocation keeps its own recipient and name. Its parameter lines depend only
         // on the strict schema bytes (nullopt for a loose call) and always end at the same tag.
+        // All parameter grammars here use the same XML delimiter and no extra exclusions.
+        xgrammar::SubGrammarAdder::SharedRule raw{xgrammar::XMLToolCallingConverter::RawStringRule()};
         std::map<std::optional<std::string_view>, std::int32_t> bodies;
         const auto lines_for = [&](const DeclaredTool& tool) {
             const auto schema = tool.strict ? std::optional<std::string_view>(tool.parameters) : std::nullopt;
             const auto [it, added] = bodies.try_emplace(schema);
-            if (added) { it->second = xgrammar::SubGrammarAdder::Apply(&b_, parameters(tool)); }
+            if (added) { it->second = xgrammar::SubGrammarAdder::Apply(&b_, parameters(tool), raw); }
             return it->second;
         };
         std::vector<std::int32_t> alternatives;

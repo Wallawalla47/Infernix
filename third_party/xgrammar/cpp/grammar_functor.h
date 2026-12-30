@@ -310,6 +310,14 @@ class GrammarConcatFunctor {
 class SubGrammarAdder {
  public:
   static int32_t Apply(GrammarBuilder* builder, const Grammar& sub_grammar);
+
+  // Reuse a built-in rule across subgrammars of one builder. The caller guarantees that
+  // the rule and all rules it reaches have the same language and metadata in each input.
+  struct SharedRule {
+    std::string name;
+    int32_t id = -1;
+  };
+  static int32_t Apply(GrammarBuilder* builder, const Grammar& sub_grammar, SharedRule& shared);
 };
 
 /*************************** Grammar Normalizer ***************************/

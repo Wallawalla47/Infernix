@@ -1153,6 +1153,28 @@ void run() {
         require(!accepts(compiled, *bound, call("1", "save")), "second tool lost its minimum");
         require(!accepts(compiled, *bound, call("2", "send")), "different minimum ignored");
     }
+    {
+        const auto tool = [](const char* name, const char* field, Json value) {
+            const Json parameters{{"type", "object"},
+                                  {"properties", {{field, value}, {"count", {{"type", "integer"}}}}},
+                                  {"required", {field, "count"}}, {"additionalProperties", false}};
+            return Json{{"type", "function"},
+                        {"function", {{"name", name}, {"parameters", parameters}, {"strict", true}}}}.dump();
+        };
+        const std::vector<std::string> definitions{
+            tool("find", "query", {{"type", "string"}}), tool("write", "content", {{"type", "string"}}),
+            tool("code", "content", {{"type", "string"}, {"pattern", "^A+$"}})};
+        const auto bound = frontend::select_tool_call_contract(
+            frontend::build_tool_call_output_contract(definitions), required);
+        const auto find = tool_call("find", {{"query", "one\n</param"}, {"count", "1"}});
+        const auto write = tool_call("write", {{"content", "two\n</paramX>"}, {"count", "2"}});
+        require(accepts(compiled, *bound, find + "\n" + write), "a partial closing tag ended a free parameter");
+        require(!accepts(compiled, *bound, tool_call("write", {{"query", "t"}, {"count", "2"}})),
+                "tool accepted another tool's key");
+        require(accepts(compiled, *bound, tool_call("code", {{"content", "AA"}, {"count", "1"}})) &&
+                !accepts(compiled, *bound, tool_call("code", {{"content", "AB"}, {"count", "1"}})),
+                "a constrained string became free");
+    }
     required.parallel = false;
     auto single       = contract(schema({{"type", "integer"}}), true, required);
     require(!accepts(compiled, *single, call("2") + "\n" + call("3")),

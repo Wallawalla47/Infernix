@@ -85,6 +85,9 @@ class MiniMaxM3XMLToolCallingConverter : public JSONSchemaConverter {
  */
 class XMLToolCallingConverter : public JSONSchemaConverter {
  public:
+  // Built-in free parameter text. Its language depends only on the format and exclusions.
+  static const std::string& RawStringRule() { return kXMLString; }
+
   XMLToolCallingConverter(
       std::optional<int> indent,
       std::optional<std::pair<std::string, std::string>> separators,

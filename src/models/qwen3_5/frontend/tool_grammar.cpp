@@ -7,6 +7,7 @@
 #include "grammar_builder.h"
 #include "grammar_functor.h"
 #include "json_schema_converter.h"
+#include "json_schema_converter_ext.h"
 
 #include <algorithm>
 #include <map>
@@ -73,6 +74,8 @@ xgrammar::Grammar values(const Contract& contract) {
     std::vector<int32_t> choices;
     // Validation includes required properties. The value matcher reads a relaxed
     // schema, so sharing its body must never skip validation of a different original.
+    // All parameter grammars here use the same XML delimiter and no extra exclusions.
+    xgrammar::SubGrammarAdder::SharedRule raw{xgrammar::XMLToolCallingConverter::RawStringRule()};
     std::set<std::string_view> checked;
     std::map<std::string_view, std::int32_t> bodies;
     for (const auto& tool : contract.tools) {
@@ -81,7 +84,7 @@ xgrammar::Grammar values(const Contract& contract) {
         if (checked.insert(schema).second) { (void)arguments(tool, schema); }
         if (!has_constrained(tool)) continue;
         const auto [it, added] = bodies.try_emplace(tool.values_schema_json);
-        if (added) { it->second = xgrammar::SubGrammarAdder::Apply(&builder, arguments(tool, tool.values_schema_json)); }
+        if (added) { it->second = xgrammar::SubGrammarAdder::Apply(&builder, arguments(tool, tool.values_schema_json), raw); }
         choices.push_back(builder.AddSequence(
             {builder.AddByteString(std::string(kFunctionOpen) + tool.name + ">\n"), builder.AddRuleRef(it->second)}));
     }

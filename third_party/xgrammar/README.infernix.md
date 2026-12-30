@@ -51,6 +51,11 @@ is read by its own decoder and grammar companion.
 lines, through the same canonical route as Qwen's, with the attribute's escaping for keys and a raw string that ends at the
 first `</atem:parameter>`.
 
+Within one tool grammar, SubGrammarAdder can reuse the converter's built-in raw string rule.
+Each frontend passes the same format and exclusions for all its tools. The reference is
+local to that builder. The optimizer removes duplicate unreachable rules before generating
+token masks and computes lookahead from the combined grammar.
+
 The CPU dependency closure includes Lark and all format converters referenced by the shared
 factories. `cpp/testing.cc` also supplies token-formatting diagnostics used by the matcher and
 compiled grammar; it is part of this library, not a test executable.

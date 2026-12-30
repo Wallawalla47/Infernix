@@ -252,8 +252,10 @@ value matcher by its relaxed schema. Required fields still belong to each tool. 
 shares one parameter rule across all non-strict invocations. Mistral 5 Nano additionally requires
 identical ordered lists of permitted argument names for both strict and non-strict sharing
 (including an empty list for unrestricted names). Strict and non-strict rules stay separate.
-Each branch keeps its own name and each invocation starts with its own argument state, including
-parallel calls and calls with open names.
+Qwen and Muse also share the raw text rule across different argument schemas within the same
+grammar. It accepts Unicode text up to the format's parameter delimiter. Patterns and restricted
+strings keep their own constraints. Each branch keeps its own name and each invocation starts
+with its own argument state, including parallel calls and calls with open names.
 
 The cache key combines the constraint kind and source, the compile options and the model's output
 framing. Different starting content phases can produce different framings; a continuation's concrete
