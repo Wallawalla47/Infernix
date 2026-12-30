@@ -1,10 +1,15 @@
-// Muse Glimmer 1.5's target attention (execution/target_attention_mma.h) alone, at the shapes prompt calls run: a global layer over
-// INT8-G64 pages with the integer paths or without, and a window layer over the BF16 ring with the call's own rows beside it.
+// Muse Glimmer 1.5's target attention (execution/target_attention_mma.h) alone, at the shapes
+// prompt calls run: a global layer over INT8-G64 pages with the integer paths or without, and a
+// window layer over the BF16 ring with the call's own rows beside it. With
+// --nodes 1 the calls a drafted round makes instead: `rows` (a multiple of four, at most 128)
+// columns of one lane's tree, a path.
 //
-//   infernix_muse_target_attention_bench [--rows 256,1024,2048] [--first 0,8192,26624] [--layer 0,1,2] [--repeat 12]
+//   infernix_muse_target_attention_bench [--rows 256,1024,2048] [--first 0,8192,26624] [--layer
+//   0,1,2] [--repeat 12] [--nodes 0|1]
 //
-// Prints, for each shape, the median and least time of a launch on an idle card and the time of a launch among many (a run of
-// launches divided by their count), the keys a second and the share of the card's product rate that the arithmetic needs.
+// Prints, for each shape, the median and least time of a launch on an idle card and the time of a
+// launch among many (a run of launches divided by their count), the keys a second and the share of
+// the card's product rate that the arithmetic needs.
 
 #include "core/device.h"
 #include "models/muse_glimmer/execution/target_attention_mma.h"
@@ -104,9 +109,13 @@ int main(int argc, char** argv) {
         std::vector<int> widths{256, 1024, 2048}, firsts{0, 8192, 26624, 61440};
         std::vector<int> layers{0, 1, 2}; // window BF16, global INT8 in 16-bit arithmetic, global INT8 on integer cores
         int repeat = 12;
+        bool nodes = false;
         for (int i = 1; i < argc; ++i) {
             const std::string_view name = argv[i];
-            if (i + 1 >= argc) { throw std::invalid_argument("usage: --rows N,... --first N,... --layer 0|1|2,... --repeat N"); }
+            if (i + 1 >= argc) {
+                throw std::invalid_argument(
+                    "usage: --rows N,... --first N,... --layer 0|1|2,... --repeat N --nodes 0|1");
+            }
             if (name == "--rows") {
                 widths = numbers(argv[++i]);
             } else if (name == "--first") {
@@ -115,6 +124,8 @@ int main(int argc, char** argv) {
                 layers = numbers(argv[++i]);
             } else if (name == "--repeat") {
                 repeat = std::max(1, numbers(argv[++i]).at(0));
+            } else if (name == "--nodes") {
+                nodes = numbers(argv[++i]).at(0) != 0;
             } else {
                 throw std::invalid_argument("unknown option " + std::string(name));
             }
@@ -126,7 +137,20 @@ int main(int argc, char** argv) {
         const auto codes = filled<std::int8_t>(n(slots, kKv), code), values = filled<std::int8_t>(n(slots, kKv), [](std::size_t i) { return code(i + 77); });
         const auto scales = filled<Word>(static_cast<std::size_t>(slots) * kKv * 2, [](std::size_t) { return Word{0x2000}; }); // FP16 2^-7
         const auto table  = filled<int>(static_cast<std::size_t>(slots / kPage), [&](std::size_t i) { return static_cast<int>((i * 37 + 5) % static_cast<std::size_t>(slots / kPage)); });
-        const auto ring_k = filled<Word>(n(kTargetWindow, kKv), small_bf16), ring_v = filled<Word>(n(kTargetWindow, kKv), small_fp16);
+        const auto ring_k = filled<Word>(n(kTargetRingSlots, kKv), small_bf16),
+                   ring_v = filled<Word>(n(kTargetRingSlots, kKv), small_fp16);
+        constexpr int kMostNodes = static_cast<int>(kTargetNodeDepth), kBlock = 4;
+        if (nodes && std::ranges::any_of(widths, [](int rows) {
+                return rows == 0 || rows % kBlock != 0 || rows > kMostNodes;
+            })) {
+            throw std::invalid_argument("--nodes 1 needs rows of 4 to 128, multiples of 4");
+        }
+        const auto path = filled<std::uint8_t>(
+            static_cast<std::size_t>(kMostNodes) * kTargetNodeDepth,
+            [](std::size_t i) { return static_cast<std::uint8_t>(i % kTargetNodeDepth); });
+        DeviceBuffer node_at(kMostNodes * 4), frontier(kMostNodes * 4), last(kMostNodes * 4),
+            lane_of(kMostNodes * 4);
+        CUDA_CHECK(cudaMemset(lane_of.p, 0, lane_of.bytes));
         const auto lane = filled<int>(1, [](std::size_t) { return 0; });
         DeviceBuffer out(n(widest, kQ) * 2), at(4), scratch(target_attention_scratch_bytes(static_cast<std::uint32_t>(widest)) + 256);
         auto* const aligned = reinterpret_cast<void*>((reinterpret_cast<std::uintptr_t>(scratch.p) + 255) / 256 * 256);
@@ -150,6 +174,28 @@ int main(int argc, char** argv) {
                         call.tables      = static_cast<const int*>(table.p);
                         call.pages_per_lane = static_cast<std::uint32_t>(slots / kPage);
                         call.int8_scores = call.pv8 = form == 2;
+                    }
+                    if (nodes) {
+                        std::vector<int> at_(kMostNodes), first_(kMostNodes, first),
+                            last_(kMostNodes, first + rows - 1);
+                        for (int c = 0; c < kMostNodes; ++c) {
+                            at_[static_cast<std::size_t>(c)] = first + c;
+                        }
+                        CUDA_CHECK(cudaMemcpy(node_at.p, at_.data(), node_at.bytes,
+                                              cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(frontier.p, first_.data(), frontier.bytes,
+                                              cudaMemcpyHostToDevice));
+                        CUDA_CHECK(
+                            cudaMemcpy(last.p, last_.data(), last.bytes, cudaMemcpyHostToDevice));
+                        call.trial_k = call.trial_v = nullptr;
+                        call.batch = static_cast<std::uint32_t>(rows / kBlock), call.rows = kBlock,
+                        call.replayed   = true;
+                        call.position   = static_cast<const int*>(frontier.p),
+                        call.lanes      = static_cast<const int*>(lane_of.p);
+                        call.ring_slots = call.lane_rows = kTargetRingSlots;
+                        call.nodes                       = static_cast<const int*>(node_at.p),
+                        call.lasts                       = static_cast<const int*>(last.p);
+                        call.ancestors                   = static_cast<const std::uint8_t*>(path.p);
                     }
                     const auto t = measure(repeat, [&] { (void)target_attention(call, aligned, scratch.bytes - 256, nullptr); });
                     double keys  = 0; // key rows the query rows read, both sides of the two heads

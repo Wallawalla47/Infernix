@@ -39,10 +39,11 @@ lane whatever the context. A wide prompt call attends to its own local rows in s
 they would overwrite rows it still reads.
 
 **KV formats.** By default (`--kv-dtype int8`) the global layers hold INT8-G64 rows: 256 codes and four FP16 scales for K and for V,
-6,864 bytes a token instead of 13,312. The local rings stay BF16, as their size does not grow with the context. Decoding expands a
-unit's codes in the tile's own shared memory. A prompt call does not expand them (fast paths `prompt-int8-scores` and `prompt-pv8`):
-the scores are integer products of the key codes with the query as int8 codes of 64 values, and the output is integer products of
-the value codes with a 64-key unit's probabilities as uint8 codes. A row's codes come from that row alone, so its bits do not
+6,864 bytes a token instead of 13,312. The local rings stay BF16, as their size does not grow with the context. No call expands the
+codes: the scores are integer products of the key codes with the query in fixed point, and the output is integer products of the value codes
+with a 64-key unit's probabilities in fixed point, exact in INT32. Replies, and every call under `--reproducible`, take two bytes of each: the query against the largest of
+64 values / 32,639, the probabilities, times the value scales, against the unit's largest scale / 65,535. A prompt call takes one byte (fast paths
+`prompt-int8-scores` and `prompt-pv8`). A row's codes come from that row and its keys alone, so its bits do not
 depend on the call's width. Its sums are in absolute units: a normalized query and key score at most 63 binades either way, which
 FP32 holds, so no later unit rescales what is there.
 
@@ -163,10 +164,10 @@ logits constrained and its record written on the GPU as well. It verifies no dra
 
 **Tokens do not depend on scheduling.** Every call computes a column with the same bits at any width and batch, in prompts and
 decoding alike: the terms' tiles add up a column in one order, and its scale comes from that column or its layer. So drafting, other lanes,
-preemption and how a prompt was cut or grouped do not change a request's tokens. What the prefix cache holds can: with INT8 KV a prompt's attention adds
-in integers and decoding's does not, and with the NVFP4 weights replies take two terms in the MLP and prompts one, so a cached answer's tokens can differ
+preemption and how a prompt was cut or grouped do not change a request's tokens. What the prefix cache holds can: with INT8 KV a prompt's attention takes
+one byte of the query and of the probabilities where a reply's takes two, and with the NVFP4 weights replies take two terms in the MLP and prompts one, so a cached answer's tokens can differ
 from the same tokens in a prompt. `--reproducible` computes the attention projections and the head with 16-bit activations and leaves the
-integer attention and the replies' second term out. When a paused request is recomputed, the positions after its prompt use the decode kernels again, so it continues
+prompts' one-byte attention and the replies' second term out. When a paused request is recomputed, the positions after its prompt use the decode kernels again, so it continues
 as it would have without the pause.
 
 **Prefix cache.** The shared paged cache (`runtime::paged_prefix`) with its Host and SSD tiers, and pressure relief when the
@@ -505,6 +506,41 @@ bits change: 16 of the 24 sampled replies part from the old build's. Against FP6
 The model's quality did not move. Against the logits of `--reproducible`, on 120 windows of 4,096 tokens, the mean KL divergence is 0.7 % lower than with the
 form before (standard error of the paired difference 1.1 %) and the top choice agrees 0.03 points more often (0.055). In windows of
 32,768 tokens the KL is 0.02583 against 0.02571 and the perplexity 4.27260 against 4.27222.
+
+**The replies' global attention, night of 29 December.** Behind 28,000 tokens a drafted round of 48 columns spent as long in a global layer's attention (188 µs) as in the
+rest of the layer: every call expanded each unit's codes to BF16 and FP16 before its products. The codes now go to the INT8 tensor cores as they are, in the 16-bit class (above). Then the
+slowest CTA of a launch set its time, as some had twice the segments of others. Over a global layer a CTA now takes one segment, or
+as many short ones as its start pays for, and the card gives a free place the next. µs a launch in a drafted round's calls, `9298db52b` against the new form (RTX 5090, 517.5 W, memory at 15,801 MHz):
+
+| Columns of the round | 8 | 16 | 32 | 64 |
+|---|---:|---:|---:|---:|
+| Behind 4,096 tokens | 21.6 → 21.4 | 21.8 → 23.4 | 31.5 → 32.2 | 66.3 → 53.3 |
+| 28,672 | 45.2 → 39.3 | 76.6 → 60.8 | 137.1 → 93.1 | 324.6 → 168.8 |
+| 42,624 | 72.0 → 55.5 | 133.1 → 81.8 | 195.8 → 131.2 | 438.0 → 230.8 |
+| 61,440 | 75.1 → 59.4 | 136.1 → 91.8 | 258.0 → 153.9 | 620.7 → 304.8 |
+| 98,304 | 133.7 → 96.4 | 249.6 → 162.1 | 374.6 → 250.3 | 970.9 → 462.4 |
+
+A plain reply's one column takes 3 to 22 % less from 28,672 tokens. At 4,096 tokens some narrow calls take up to 10 % longer, 2 µs. Prompts of `--reproducible` gain too (256 rows 9 to 27 %); the
+default's prompts keep their one-byte form.
+
+Through `infernix-serve` with 15 drafts every round (`--spec dflash2 --draft-tokens 15`, so each request has 16 columns whatever its text; chains, not the default's trees), ms a round, two starts an arm in ABBA order, which differ by 0.3 % at most:
+
+| Behind | One request | Four at once |
+|---|---:|---:|
+| 4,000 tokens | 11.738 → 11.772 (+0.3 %) | 15.723 → 15.684 (−0.2 %) |
+| 28,000 | 12.401 → 12.222 (−1.4 %) | 17.772 → 17.689 (−0.5 %) |
+| 43,000 | 13.070 → 12.503 (−4.3 %) | 18.697 → 18.024 (−3.6 %) |
+| 60,000 | 13.186 → 12.769 (−3.2 %) | 20.537 → 19.371 (−5.7 %) |
+
+With the default's drafting the rounds cannot be compared so: the drafter sizes its trees by measured time, and only 5 of 16 seeded replies kept their text. There a round of one request took +1.1, −1.4 and −0.5 % behind 3,000, 28,000 and
+60,000 tokens, over rounds of other widths. Prompts and first tokens did not change (0.0 and +0.1 % over 15 requests).
+
+The replies' quality did not move. On the 300 passages of the README's comparison (74,054 positions, drafted, four requests at a time) the mean KL divergence from Meta's BF16 weights is 0.02036 against 0.02040
+(difference −0.00004, 95 % interval −0.00011 to 0.00002), and the same token is on top at 95.59 % of the positions against 95.55 % (+0.04 points, −0.01 to +0.10).
+
+Against FP64 the kernel's relative error is 1.5e-3 to 1.7e-3, as before; the oracle now takes the codes times their scales exactly, as the kernel does. The bits of `--reproducible`
+over INT8 KV change with it; they depend on the request alone, as before. Left out: a window layer's segments of one unit (5 to 11 % faster at 16 columns, 9 to 22 %
+slower at 32 and 64), and segments shared out evenly among the CTAs (above).
 
 **Header drafts** (night of 29 December, same conditions, 24 requests, one lane, two starts an arm in ABBA order). First token of text, ms:
 

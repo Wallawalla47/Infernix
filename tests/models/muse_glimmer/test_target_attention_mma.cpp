@@ -392,9 +392,16 @@ struct World {
         }
     }
 
+    // The represented values: an INT8-G64 history's codes times their scales, which the BF16 and
+    // FP16 planes hold rounded.
     [[nodiscard]] double key_value(int p, int head, int d) const {
         const std::size_t at_ = at(p, kKv) + static_cast<std::size_t>(head * kD + d);
-        return kc[at_] * from_fp16(ks[at_ / 64]);
+        return codec == KvCodec::Int8G64 ? kc[at_] * from_fp16(ks[at_ / 64]) : from_bf16(k[at_]);
+    }
+
+    [[nodiscard]] double value_value(int p, int head, int d) const {
+        const std::size_t at_ = at(p, kKv) + static_cast<std::size_t>(head * kD + d);
+        return codec == KvCodec::Int8G64 ? vc[at_] * from_fp16(vs[at_ / 64]) : from_fp16(v[at_]);
     }
 
     // Position p's 32 heads; `extra` positions more (fewer) than the window's. int8_scores: of the query's int8 codes and the key codes.
@@ -411,9 +418,11 @@ struct World {
             }
             double top = -std::numeric_limits<double>::infinity();
             for (int j = first; j <= p; ++j) {
-                const Word* key = &k[at(j, kKv) + static_cast<std::size_t>(h / 16 * kD)];
                 double s = 0;
-                for (int d = 0; d < kD; ++d) { s += int8_scores ? coded[static_cast<std::size_t>(d)] * key_value(j, h / 16, d) : from_bf16(query[d]) * from_bf16(key[d]); }
+                for (int d = 0; d < kD; ++d) {
+                    s += (int8_scores ? coded[static_cast<std::size_t>(d)] : from_bf16(query[d])) *
+                         key_value(j, h / 16, d);
+                }
                 score[static_cast<std::size_t>(j - first)] = s / std::sqrt(128.0);
                 top = std::max(top, score[static_cast<std::size_t>(j - first)]);
             }
@@ -421,9 +430,8 @@ struct World {
             double* y = &out[static_cast<std::size_t>(h * kD)];
             for (int j = first; j <= p; ++j) {
                 const double weight = std::exp(score[static_cast<std::size_t>(j - first)] - top);
-                const Word* value   = &v[at(j, kKv) + static_cast<std::size_t>(h / 16 * kD)];
                 total += weight;
-                for (int d = 0; d < kD; ++d) { y[d] += weight * from_fp16(value[d]); }
+                for (int d = 0; d < kD; ++d) { y[d] += weight * value_value(j, h / 16, d); }
             }
             for (int d = 0; d < kD; ++d) { y[d] /= total; }
             if (rotated(codec)) { hadamard(y, y, 0x1p-4); }

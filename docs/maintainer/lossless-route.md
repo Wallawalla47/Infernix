@@ -524,7 +524,10 @@ fixes, 2026-12-25 (reproducible route; IC-D165):** on the Qwen4 family a request
 decodes with the adapter's terms on the shared expert's `gate_proj` and `up_proj` (an adapter of the router or of the
 shared expert's score as well was right). On Mistral 5 Nano (IC-D166) `--lora`'s token embedding term stays in the decode
 rounds of a request that `--ablate`'s gate leaves alone. On Qwen3.8-27B with a loop adapter (IC-D168) the gate no longer takes
-a turn's score from a request that ran another `loop_passes`: a request's decision is that of its own depth.
+a turn's score from a request that ran another `loop_passes`: a request's decision is that of its own depth. **Muse Glimmer 1.5 over
+INT8 KV, 2026-12-29 (reproducible route):** the global layers' attention multiplies the codes on integer tensor cores, with two bytes of the query and
+of the probabilities, instead of values rounded to BF16 and FP16. Its bits change and still depend on the request alone. The lossless
+kernels are others and keep theirs.
 
 Attention's key ranges: a call with few CTAs (decode) splits each query's keys into ranges over more
 CTAs, a pass of partial maxima, a pass of partial int128 sums from the overall maximum, and a combine

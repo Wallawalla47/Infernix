@@ -1,24 +1,33 @@
 #pragma once
 
-// Muse Glimmer 1.5's target attention on tensor cores, at every width: 32 query heads of 128 over 2 KV heads (group
-// 16), causal, over a sliding window of 2,048 positions (the local layers) or every position (the global ones).
+// Muse Glimmer 1.5's target attention on tensor cores, at every width: 32 query heads of 128 over 2
+// KV heads (group 16), causal, over a sliding window of 2,048 positions (the local layers) or every
+// position (the global ones).
 //
-// A query of head h at position p reads the keys j of KV head floor(h / 16) with max(0, p + 1 - window) <= j <= p:
-//   s_j = q.k_j / sqrt(128),   out = bf16(sum_j exp(s_j - m) v_j / sum_j exp(s_j - m)),   m = max_j s_j
-// with q and k BF16 and v FP16 (FP16_RNE of the BF16 projection, the cache's represented value). With `gate`, the
-// model's output gate follows: out = bf16(out * bf16(1 / (1 + exp(-g)))).
+// A query of head h at position p reads the keys j of KV head floor(h / 16) with max(0, p + 1 -
+// window) <= j <= p:
+//   s_j = q.k_j / sqrt(128),   out = bf16(sum_j exp(s_j - m) v_j / sum_j exp(s_j - m)),   m = max_j
+//   s_j
+// with q and k BF16 and v FP16 (FP16_RNE of the BF16 projection, the cache's represented value).
+// With `gate`, the model's output gate follows: out = bf16(out * bf16(1 / (1 + exp(-g)))).
 //
-// A history may hold its rows as a codec's codes and side records instead (ops/inkling2/kv_codec.cuh), as INT8-G64's codes c and an
-// FP16 scale s a 64 values of a head. Its represented values are bf16(c s) for a key and fp16(c s) for a value. Those of k4v2
-// are of rotated rows, 2^-3 H128 k and 2^-3 H128 v: q is then bf16(2^-4 H128 q), which gives the same scores, and the output
-// 2^-4 H128 of the reduction, in FP32.
+// A history may hold its rows as a codec's codes and side records instead
+// (ops/inkling2/kv_codec.cuh). INT8-G64's, codes c and an FP16 scale s a 64 values of a head,
+// represent c s exactly. Another codec's values are rounded, to BF16 for a key and to FP16 for a
+// value; those of k4v2 are of rotated rows, 2^-3 H128 k and 2^-3 H128 v: q is then bf16(2^-4 H128
+// q), which gives the same scores, and the output 2^-4 H128 of the reduction, in FP32.
 //
-// Arithmetic. Keys are read in absolute 64-key units; a row folds its units in position order inside absolute segments
-// of `segment_units` units, and its segments in position order. A segment's scores come from BF16 MMAs, its
-// probabilities are FP16 against the segment's running maximum, and the products with V accumulate in FP32. The segment
-// length is 2 units for a window and, for a global row, a power of two that depends on the row's position alone
-// (at most kMaxSegments segments), so a row's bits depend only on its position, its query and its keys: the same for
-// one column, a verification round, any prompt chunk, and one or several CTAs a row.
+// Arithmetic. Keys are read in absolute 64-key units; a row folds its units in position order
+// inside absolute segments of `segment_units` units, and its segments in position order. A
+// segment's scores come from BF16 MMAs, its probabilities are FP16 against the segment's running
+// maximum, and the products with V accumulate in FP32. Over INT8-G64 both products run on INT8 MMAs
+// over the codes themselves, exact in INT32: with the query in two signed bytes, of 64 values
+// against their largest / 32,639, and with a 64-key unit's probabilities times the value scales in
+// two bytes, against the unit's largest scale / 65,535; each unit's sums join the row's in FP32.
+// The segment length is 2 units for a window and, for a global row, a power of two that depends on
+// the row's position alone (at most kMaxSegments segments), so a row's bits depend only on its
+// position, its query and its keys: the same for one column, a verification round, any prompt
+// chunk, and one or several CTAs a row.
 
 #include "infernix/ops/inkling2_attention.h"
 #include "infernix/ops/q8_g128.h"
@@ -67,10 +76,11 @@ struct TargetAttentionCall {
     ops::inkling2::KvCodec codec    = ops::inkling2::KvCodec::Bf16;
     const std::uint16_t* history_ks = nullptr;
     const std::uint16_t* history_vs = nullptr;
-    // Over an INT8-G64 history, other arithmetic (prompt calls): the scores on integer tensor cores from the key codes, the query as int8
-    // codes of 64 values; and the value products from the value codes, a 64-key unit's probabilities as uint8 codes. A row's
-    // bits still depend only on its position, its query and its keys. pv8 sums in absolute units: no score may pass 2^+-100, which
-    // the model's normalized queries and keys keep far from (63 binades).
+    // Over an INT8-G64 history, one byte where the arithmetic above has two (prompt calls): of the
+    // query, against its largest / 127; and of a unit's probabilities, against the row's largest /
+    // 255. A row's bits still depend only on its position, its query and its keys. All of these sum
+    // in absolute units: no score may pass 2^+-100, which the model's normalized queries and keys
+    // keep far from (63 binades).
     bool int8_scores = false;
     bool pv8         = false;
     // A node call: `batch` blocks of rows = 4 columns, each column a node of its block's lane. `position` then holds each block's

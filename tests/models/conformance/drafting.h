@@ -56,7 +56,7 @@ inline int drafting(const FamilyRecord& family, const char* artifact) {
         cases.back().options.execution.sampling.frequency_penalty = 0.3F;
         cases.push_back({"one token left at every step", ids, greedy(static_cast<std::uint32_t>(forced.size()), false)});
         for (const TokenId token : forced) { cases.back().options.execution.constraint.steps.push_back({token}); }
-        cases.push_back({"a grammar of one literal", {}, greedy(96, false)});
+        cases.push_back({"a grammar of one literal", {}, greedy(1024, false)}); // room for a model that reasons first
         cases.back().options.constraint                   = OutputConstraint::grammar("root ::= \"" + literal + "\"");
         cases.back().options.stop.include_model_defaults = true;
         if (family.always_reasons) { cases.back().options.execution.thinking.budget = 4; }
