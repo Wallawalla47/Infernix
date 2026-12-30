@@ -426,8 +426,10 @@ through the next routed layer's router too, and the experts that more than 16 to
 the link's work, so the CPU's share stays as it was. The guess chooses copies, never what is computed. For Dense8 with INT8 KV,
 a pinned tall bank and A16 experts, if the CPU team's measured single-column rate in bytes/s is at least
 twice the link rate, the planner charges three times the bulk transfer cost through 512 columns and twice
-through 1,024. These empirical factors apply to the combined call across lanes. Larger calls and decode
-use their usual measured rates.
+through 1,024. On a single lane, calls of up to 64 columns use eight times the bulk cost instead.
+The higher estimate leaves more of a short prompt's sparse misses with the CPU, where they can run
+in parallel. These are scheduling weights. For multiple lanes the column count is the combined call.
+Larger calls and decode use their usual measured rates.
 
 **Prefill groups.** The `prefill-groups` path is automatic for multi-lane Dense8 generation with INT8 KV and the default
 activation settings, except under a dynamic gate. `--prefill-groups off` keeps the calls separate. Each request needs

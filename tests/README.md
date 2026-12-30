@@ -897,6 +897,11 @@ requests from the prefix cache and requires a cold run's bits; case 14, the idle
 DSpark and reproducible routes, requires the next turn to resume at the history's end with an uncached run's tokens and
 a request arriving mid-pass to be admitted within about one call (`INFERNIX_INKLING2_PREFIX_NEXT_TURN_ONLY` runs it
 alone, as `INFERNIX_INKLING2_PREFIX_SSD_ONLY` and `INFERNIX_INKLING2_PREFIX_RAM_ONLY` run theirs).
+
+`infernix_mistral5_short_prompt_assist_real_test` (GPU) needs `INFERNIX_TEST_MISTRAL5_FULL`. It compares
+the logits for 32-, 64- and 65-token prompts as the expert cache warms, on one Dense8 lane with INT8 KV
+and no prompt reuse. It checks that the CPU served misses and that expert placement actually changed.
+
 `infernix_mistral5_prefill_real_test` (GPU) compares Nano's prompt calls bit for bit. It needs
 `INFERNIX_TEST_MISTRAL5_FULL`, a full artifact with its MTP drafter and proposal head, and
 `INFERNIX_TEST_MISTRAL5_CORPUS`, a text file of at least 16,384 of its tokenizer's ids separated by white space (all

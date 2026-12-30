@@ -126,6 +126,9 @@ infernix_add_test(infernix_mistral5_cpu_assist_real_test GPU
   LIBRARIES infernix_engine infernix_core infernix::json)
 set_tests_properties(infernix_mistral5_cpu_assist_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300)
 
+add_test(NAME infernix_mistral5_short_prompt_assist_real_test COMMAND infernix_mistral5_cpu_assist_real_test --short-prompts)
+set_tests_properties(infernix_mistral5_short_prompt_assist_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300)
+
 infernix_add_test(infernix_mistral5_engine_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_real.cpp"
   LIBRARIES infernix_engine infernix::json)

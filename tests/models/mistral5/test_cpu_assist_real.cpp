@@ -12,6 +12,7 @@
 #include <numeric>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -20,6 +21,45 @@ namespace fs = std::filesystem;
 
 void require(bool ok, const char* why) {
     if (!ok) { throw std::runtime_error(why); }
+}
+
+// The full single-lane bank at the short-call cost boundary. Recompute the
+// prompt as experts become resident, without reusing any prompt state.
+void short_prompts(const char* file) {
+    EngineOptions o;
+    o.artifact_path = file;
+    o.max_concurrency = 1;
+    o.max_context = 512;
+    o.prefill_chunk = 128;
+    o.kv_capacity = KvCapacityPolicy::explicit_capacity(512);
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.dense_weights = DenseWeights::Dense8;
+    o.expert_state_off = true;
+    o.context_cache.enabled = false;
+    Engine engine(o);
+    RequestOptions request;
+    request.execution.requested_output_tokens = 1;
+    request.execution.constraint.steps = {{2000}};
+    request.execution.constraint.capture_logits = true;
+    request.output.raw = true;
+    request.stop.include_model_defaults = false;
+    for (int n : {32, 64, 65}) {
+        std::vector<TokenId> prompt(n);
+        for (int i = 0; i < n; ++i) { prompt[i] = 2000 + (7919 * i + 37 * n) % 220000; }
+        const auto before = engine.runtime_stats().expert_cache.value_or(ExpertCacheTotals{});
+        const auto cold = engine.generate(engine.prepare_tokens(prompt), request);
+        const auto first = engine.runtime_stats().expert_cache.value();
+        const auto warm = engine.generate(engine.prepare_tokens(prompt), request);
+        const auto last = engine.runtime_stats().expert_cache.value();
+        require(first.cpu_served > before.cpu_served, "no CPU miss in short prompt");
+        require(last.hits - first.hits != first.hits - before.hits, "unchanged short prompt placement");
+        require(cold.constrained_draws.size() == 1 && warm.constrained_draws.size() == 1 &&
+                cold.constrained_draws[0].logits.size() == 262144 &&
+                cold.constrained_draws[0].logits == warm.constrained_draws[0].logits,
+                "expert placement changed short prompt logits");
+        std::printf("PASS %d-token prompt: CPU jobs %llu, unchanged logits after placement changed\n",
+                    n, static_cast<unsigned long long>(first.cpu_served - before.cpu_served));
+    }
 }
 
 void run(const char* file, const fs::path& dir) {
@@ -265,7 +305,14 @@ void run(const char* file, const fs::path& dir) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--short-prompts") {
+        const auto* full = std::getenv("INFERNIX_TEST_MISTRAL5_FULL");
+        if (!full || !*full) { return 77; }
+        try { short_prompts(full); }
+        catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
+        return 0;
+    }
     const auto* file = std::getenv("INFERNIX_TEST_MISTRAL5_SLICE");
     const auto* dir = std::getenv("INFERNIX_TEST_MISTRAL5_CPU_DIR");
     if (!file || !*file || !dir || !*dir) { return 77; }
