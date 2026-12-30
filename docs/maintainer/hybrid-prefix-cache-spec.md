@@ -1128,7 +1128,10 @@ Candidates, in priority order:
   The endpoint takes the mirror rule: unless the request resumed from an opener snapshot, it is captured from 16
   tokens past the deepest snapshot. A conversation shows which of the two its next turn resumes from (an echoing
   client from the endpoint, a re-rendering one from the opener), so each keeps one image a turn; a first turn
-  keeps both.
+  keeps both. On Qwen4 with resident experts, a short suffix (up to 64 tokens) with reasoning off
+  and no evidence of how the client returns replies uses normal tap spacing if it can publish an
+  endpoint. This avoids a split for the opener. An identical retry may have to recompute the suffix.
+  An explicit breakpoint still takes precedence.
 - Hints are the Frontend's existing `message_boundaries` plus the structural boundaries it already
   computes, among them the end of the prompt's last media item (candidates QC-01): a new conversation asking about
   the same pictures or clip resumes past them, and the Vision pass encodes no item that ends inside the reused

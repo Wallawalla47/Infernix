@@ -1319,6 +1319,17 @@ int run_echo_turns(const char* artifact, const char* ngram, bool mtp) {
     } else {
         keeps(returned, "turn 3 of a client that returned it");
     }
+    if (resident) {
+        thinking = false;
+        history = {message(infernix::ChatRole::User, "Explain in a sentence why a sailing boat can travel across the wind.")};
+        const auto short_turn = run(24, false, true);
+        failures += check(short_turn.result.prompt.prompt_tokens <= 64 && short_turn.taps == 0 && short_turn.endpoints == 1,
+                          "a short question should keep its reply without splitting for the opener");
+        echo(short_turn);
+        history.push_back(message(infernix::ChatRole::User, "And against it?"));
+        const auto next = run(24, false, true);
+        failures += check(next.result.reused_prompt_tokens == short_turn.endpoint, "short turn lost its reply endpoint");
+    }
     return failures;
 }
 

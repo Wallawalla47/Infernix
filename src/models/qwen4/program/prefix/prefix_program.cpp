@@ -946,7 +946,11 @@ prefix::CallPlan ProgramImpl::plan_prefill(const qwen3_5::PreparedPromptData& pr
         const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
         // Unless the conversation echoes its generated turns, the next turn resumes at this prompt's
         // generation opener: its snapshot moves forward however close the resume frontier is (ZK-03).
-        const bool opener_forward = options_.free_cache_resume && !from_endpoint(follow);
+        // With resident experts a short first turn without reasoning costs less to
+        // replay than to split for an opener when the reply itself can be retained.
+        const bool short_start = options_.resident_experts && endpoint && follow == PrefixFollow::Unknown &&
+                                 !prompt.starts_in_reasoning && n - frontier <= pc::kMinimumTapSeparation;
+        const bool opener_forward = options_.free_cache_resume && !from_endpoint(follow) && !short_start;
         // A client that sends replies back token for token resumes its next turn at this one's endpoint, past the
         // opener and the automatic marker. With resident experts no snapshot is taken there: it costs a call and an
         // image every turn, and without it a next turn that does not echo after all only computes this turn's tokens
