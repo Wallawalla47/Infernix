@@ -272,7 +272,7 @@ int main() {
             chat.messages[3].reasoning_content = "recent";
             check(frontend.prepare(chat).data().history == m5::ReplyHistory::WithReasoning, "recent reasoning missed");
             chat.options.tool_jsons = {kWeather};
-            check(frontend.prepare(chat).data().history == m5::ReplyHistory::None, "tools counted as ordinary chat");
+            check(frontend.prepare(chat).data().history == m5::ReplyHistory::Unknown, "assumed a tool exchange would preserve reasoning");
         }
 
         // Tap hints: the model settings' start (Structural), the leading system block's end, each message's start.

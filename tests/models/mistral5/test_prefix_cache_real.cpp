@@ -298,6 +298,25 @@ void exercise_short_chat(const char* file) {
     ids[answer.prompt.prompt_tokens + 1] = ids[answer.prompt.prompt_tokens + 1] == 42 ? 43 : 42;
     require(engine.generate(engine.prepare_tokens(ids), request(true, 2)).reused_prompt_tokens <= answer.prompt.prompt_tokens + 1,
             "edited history reused a different reply");
+
+    PromptInput user;
+    user.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Suggest three ways to prepare a quick lunch with rice and beans."}}});
+    const auto original = engine.generate(engine.prepare(user), request(true, 24));
+    const auto retry = engine.generate(engine.prepare(user), request(true, 4));
+    require(retry.reused_prompt_tokens == original.prompt.prompt_tokens - 1, "short question lost its own checkpoint");
+    user.messages.front().parts.front().text = "Suggest five ways to prepare a quick lunch with rice and beans.";
+    const auto different = engine.generate(engine.prepare(user), request(true, 4));
+    require(different.reused_prompt_tokens < retry.reused_prompt_tokens, "edited question reused a different checkpoint");
+
+    user.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"search","description":"Find a recipe","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}})"};
+    auto with_tools = request(true, 24);
+    with_tools.stop.include_model_defaults = true;
+    with_tools.output.raw = false;
+    const auto tool_prompt = engine.generate(engine.prepare(user), with_tools);
+    with_tools.execution.requested_output_tokens = 2;
+    const auto same = engine.generate(engine.prepare(user), with_tools);
+    require(same.reused_prompt_tokens == tool_prompt.prompt.prompt_tokens - 1, "tools boundary displaced the short question");
 }
 
 // free-cache-resume: a later turn resumes at the end of the reply it

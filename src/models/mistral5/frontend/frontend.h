@@ -93,8 +93,9 @@ struct PromptTools {
     bool open = false;               // the client keeps its own tools: any well-formed name is a call
 };
 
-// What the client sent back for the preceding reply in a text conversation.
-enum class ReplyHistory : std::uint8_t { None, Answer, WithReasoning };
+// What the client sent back before a new text question. A first question or
+// one with tools may be followed by either a complete or a shortened reply.
+enum class ReplyHistory : std::uint8_t { None, Unknown, Answer, WithReasoning };
 
 struct PreparedPromptData {
     std::vector<TokenId> token_ids;

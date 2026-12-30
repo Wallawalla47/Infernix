@@ -208,16 +208,6 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     }
     if (source.quote) {
         restore_prefix(next, id.value, source, resume != nullptr);
-        // A client that omits reasoning cannot usually resume at the reply's end. Advance the
-        // prompt snapshot even inside the normal gap, but only within the existing prompt call.
-        if (!resume && plan_.free_resume && lanes_.size() == 1 && next.prefix.identity && next.prefix.taps.empty() &&
-            prefix_->taps().max_new_taps && !next.options.background && next.source->history == ReplyHistory::Answer &&
-            next.prompt - next.processed > pc::kMinimumForwardTokens &&
-            next.prompt - next.processed <= pc::kMinimumTapSeparation &&
-            (!plan_.mtp || (next.prompt - 1) % pc::kBlockTokens) && next.source->can_restore(next.prompt - 1)) {
-            next.prefix.taps.push_back({.position = next.prompt - 1, .placement = pc::TapPlacement::Flexible});
-            if (!tail_tap(next)) { next.prefix.taps.clear(); }
-        }
         pins->path.release(); // the lane's path holds them now
         if (resume && next.processed == target) { next.replay_end = 0; } // nothing to replay
     }
@@ -457,6 +447,17 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     result.processed_prompt_tokens = n;
     result.complete = l.processed + n == l.prompt;
     const bool sample = result.complete && l.options.requested_output_tokens != 0;
+    // A client may return only visible text or a tool call, without reasoning. Keep
+    // the prompt just before generation even when the user turn follows a nearby
+    // shared system or tools boundary. Only use the call already scheduled.
+    if (sample && plan_.free_resume && lanes_.size() == 1 && l.prefix.identity && l.prefix.taps.empty() &&
+        !l.options.background && !l.media && l.prefix.captures.size() < prefix_->taps().max_new_taps &&
+        n > pc::kMinimumForwardTokens && n <= pc::kMinimumTapSeparation &&
+        (l.source->history == ReplyHistory::Answer || l.source->history == ReplyHistory::Unknown) &&
+        (!plan_.mtp || (l.prompt - 1) % pc::kBlockTokens) && l.source->can_restore(l.prompt - 1)) {
+        l.prefix.taps.push_back({.position = l.prompt - 1, .placement = pc::TapPlacement::Flexible});
+        if (!tail_tap(l)) { l.prefix.taps.clear(); }
+    }
     const int tap = static_cast<int>(tail_tap(l));
     // What the call publishes inside it goes again if the call, or the draw behind it, fails.
     struct Withdraw {
@@ -895,11 +896,12 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
     }
     result.constrained_draws = std::move(l.draws);
     if (prefix_) {
-        // When the client returns reasoning as well as the answer, even a short reply's
-        // endpoint can save most of the next prompt. Decisions have no next turn.
+        // Keep a short endpoint if the client returns reasoning or may still do so.
+        // Decisions have no next turn.
         try {
             if (l.options.publish_endpoint) {
-                const bool repeats = lanes_.size() == 1 && l.source->history == ReplyHistory::WithReasoning;
+                const auto history = l.source->history;
+                const bool repeats = lanes_.size() == 1 && (history == ReplyHistory::WithReasoning || history == ReplyHistory::Unknown);
                 capture_generated(l, s.lane, repeats ? pc::kMinimumForwardTokens : pc::kBlockTokens);
             }
         } catch (const DeviceMemoryExhausted&) {

@@ -748,12 +748,14 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     }
     data->tools         = impl_->tool_names(input.options);
     data->answer_opened = input.options.open_answer;
-    if (!data->tools && !data->answer_opened && data->images.empty() &&
-        input.options.continuation == PromptContinuationMode::NewAssistantTurn && input.messages.size() >= 2 &&
-        input.messages.back().role == ChatRole::User) {
-        const auto& reply = input.messages[input.messages.size() - 2];
-        if (reply.role == ChatRole::Assistant && reply.tool_calls.empty() && !Impl::empty_reply(reply)) {
-            data->history = reply.reasoning_content.empty() ? ReplyHistory::Answer : ReplyHistory::WithReasoning;
+    if (!data->answer_opened && data->images.empty() && !input.messages.empty() &&
+        input.options.continuation == PromptContinuationMode::NewAssistantTurn && input.messages.back().role == ChatRole::User) {
+        data->history = ReplyHistory::Unknown;
+        if (!data->tools && input.messages.size() >= 2) {
+            const auto& reply = input.messages[input.messages.size() - 2];
+            if (reply.role == ChatRole::Assistant && reply.tool_calls.empty() && !Impl::empty_reply(reply)) {
+                data->history = reply.reasoning_content.empty() ? ReplyHistory::Answer : ReplyHistory::WithReasoning;
+            }
         }
     }
     data->inst = impl_->tokens.inst;
