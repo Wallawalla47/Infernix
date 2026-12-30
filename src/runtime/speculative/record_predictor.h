@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -90,10 +91,10 @@ private:
     void read_pieces();
     void begin_line();
     // The next piece's end, or nullopt: it can still grow, or change its kind, with what follows.
-    [[nodiscard]] std::optional<Piece> next_piece() const;
+    [[nodiscard]] std::optional<Piece> next_piece();
     void piece_done();
     void find_period();
-    [[nodiscard]] std::optional<std::string> value(std::size_t index, const std::vector<std::string>& predicted) const;
+    [[nodiscard]] std::optional<std::string> value(std::size_t index, std::string_view draft, std::span<const std::size_t> ends) const;
     [[nodiscard]] std::optional<std::string> from_list(std::size_t index, Kind kind) const;
     void find_sources();
     void parse_lists();
@@ -106,6 +107,11 @@ private:
     // The lines' beginnings, and what the present one's cells are divided by (its two predecessors have as many): 0, words and marks.
     std::vector<std::uint32_t> lines_;
     char delimiter_ = 0;
+    // The unfinished piece may span many tokens. Offsets survive text_ growing and a copied predictor.
+    std::size_t scan_ = 0;
+    bool quoted_ = false;  // inside a quoted table cell
+    bool fraction_ = false; // already passed the decimal point
+    bool closed_ = false;   // quoted string waiting for a possible name separator
     std::unordered_map<std::uint64_t, std::uint32_t> ends_; // the hash of what a line or an object ended with: the piece behind it
     std::size_t last_end_ = 0;                              // the piece behind the last such end
     std::size_t period_   = 0;                              // pieces a record; 0: no list

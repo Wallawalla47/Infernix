@@ -212,6 +212,39 @@ void test_sparse_lists() {
            6.0, 0.95);
 }
 
+// An unfinished field can span any number of tokens, including a split escape,
+// closing quote, decimal point or quoted separator. Compare every cut to a fresh read.
+void test_field_boundaries() {
+    auto source = std::make_shared<RecordSources>();
+    std::string_view bytes;
+    source->bytes = [&](TokenId token) { return token < 0 ? std::string_view{} : bytes; };
+    const auto check = [&](const std::string& reply, std::string_view expected) {
+        RecordPredictor parts(source);
+        for (std::size_t i = 0; i < reply.size(); ++i) {
+            bytes = std::string_view(reply).substr(i, 1);
+            parts.append(0);
+            bytes = std::string_view(reply).substr(0, i + 1);
+            RecordPredictor whole(source);
+            whole.append(0);
+            require(parts.predict(64) == whole.predict(64), "split field at " + std::to_string(i));
+        }
+        require(parts.predict(64).starts_with(expected), "next record after split fields: " + parts.predict(64));
+        parts.append(-1);
+        require(parts.predict(64).empty(), "partial field survived a control token");
+    };
+    check(repeated(8, [](int i) { return "{\"a\\\"b\":\"v1.3.0" + std::to_string(i) + "\",\"n\":-" + std::to_string(i) + ".75}\n"; }),
+          "{\"a\\\"b\":\"v1.3.08\",\"n\":-8.75}");
+    check(repeated(8, [](int i) { return "row " + std::to_string(i) + ",\"first, last\"  ,ok\n"; }),
+          "row 8,\"first, last\"  ,ok\n");
+    RecordPredictor reset(source);
+    const std::string long_field(1U << 20U, 'a');
+    bytes = long_field;
+    reset.append(0);
+    bytes = "x: 11\nx: 12\nx: 13\n";
+    reset.append(0);
+    require(reset.predict(8).starts_with("x: 14\n"), "reply limit did not reset the field scanner");
+}
+
 void test_no_lists() {
     expect("prose", replay("The first line of the hall was quiet, and nobody spoke. Then the door opened, and a man came in. He looked round, and he sat down.\n\n"
                            "It was late, and the rain had stopped. \"Where is she?\" he asked. \"Gone,\" said the other one. \"She left at 10, or at 11.\"\n\n"
@@ -297,6 +330,7 @@ int main() {
         test_series();
         test_lists_of_the_prompt();
         test_sparse_lists();
+        test_field_boundaries();
         test_no_lists();
         test_beside_copies();
     } catch (const std::exception& error) {

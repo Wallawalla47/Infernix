@@ -35,8 +35,8 @@ constexpr bool letter(char c) noexcept {
 }
 
 // The end of the quoted string that begins at `at`, behind its closing quote; 0: not closed in this text, npos: it is none.
-std::size_t string_end(std::string_view text, std::size_t at) noexcept {
-    for (std::size_t i = at + 1; i < text.size(); ++i) {
+std::size_t string_end(std::string_view text, std::size_t at, std::size_t& i) noexcept {
+    for (; i < text.size(); ++i) {
         if (text[i] == '\\') {
             ++i;
         } else if (text[i] == '"') {
@@ -63,78 +63,78 @@ std::size_t cells(std::string_view line, char delimiter) noexcept {
     return count;
 }
 
-// A text with its numbers apart: `words` stand before, between and behind them.
-struct Counted {
-    struct Number {
-        std::int64_t value = 0;
-        int width = 0, decimals = 0; // its digits, and those behind a point
-    };
-    std::vector<std::string_view> words;
-    std::vector<Number> numbers;
+// Compare a field's words and counters in place. A cursor always points into the
+// original field so a dot preceding a number still distinguishes a version.
+struct Number {
+    std::int64_t value = 0;
+    int width = 0, decimals = 0;
+    bool padded = false;
 };
 
-Counted counted(std::string_view text) {
-    Counted out;
-    std::size_t word = 0;
-    for (std::size_t i = 0; i < text.size();) {
-        if (!digit(text[i])) {
-            ++i;
-            continue;
-        }
-        std::size_t end = i;
-        while (end < text.size() && digit(text[end])) { ++end; }
-        Counted::Number number{.width = static_cast<int>(end - i)};
-        // One point with digits on both sides makes a fraction; more are a version or an address.
-        std::size_t last = end;
-        if (end + 1 < text.size() && text[end] == '.' && digit(text[end + 1]) && (i == 0 || text[i - 1] != '.')) {
-            last = end + 1;
-            while (last < text.size() && digit(text[last])) { ++last; }
-            if (last + 1 < text.size() && text[last] == '.' && digit(text[last + 1])) { last = end; }
-        }
-        if (last - i > 18) { return {}; }
-        for (std::size_t j = i; j < last; ++j) {
-            if (digit(text[j])) { number.value = number.value * 10 + (text[j] - '0'); }
-        }
-        number.decimals = last == end ? 0 : static_cast<int>(last - end - 1);
-        out.words.push_back(text.substr(word, i - word));
-        out.numbers.push_back(number);
-        i = word = last;
-    }
-    out.words.push_back(text.substr(word));
-    return out;
-}
+struct CounterReader {
+    std::string_view text;
+    std::size_t at = 0;
 
-std::string spelled(std::int64_t value, const Counted::Number& like, bool padded) {
-    std::string digits = std::to_string(value);
-    const auto least   = static_cast<std::size_t>(like.decimals + (padded ? like.width : 1));
-    if (digits.size() < least) { digits.insert(0, least - digits.size(), '0'); }
-    if (like.decimals != 0) { digits.insert(digits.size() - static_cast<std::size_t>(like.decimals), 1, '.'); }
-    return digits;
-}
+    std::string_view word() {
+        const std::size_t begin = at;
+        while (at < text.size() && !digit(text[at])) { ++at; }
+        return text.substr(begin, at - begin);
+    }
+
+    std::optional<Number> number() {
+        if (at == text.size()) { return std::nullopt; }
+        const std::size_t begin = at;
+        while (at < text.size() && digit(text[at])) { ++at; }
+        const std::size_t end = at;
+        // One point with digits on both sides makes a fraction. More are a version or an address.
+        if (at + 1 < text.size() && text[at] == '.' && digit(text[at + 1]) && (begin == 0 || text[begin - 1] != '.')) {
+            ++at;
+            while (at < text.size() && digit(text[at])) { ++at; }
+            if (at + 1 < text.size() && text[at] == '.' && digit(text[at + 1])) { at = end; }
+        }
+        if (at - begin > 18) { return std::nullopt; }
+        Number n;
+        n.width    = static_cast<int>(end - begin);
+        n.decimals = at == end ? 0 : static_cast<int>(at - end - 1);
+        n.padded   = n.width > 1 && text[begin] == '0';
+        for (std::size_t i = begin; i < at; ++i) {
+            if (digit(text[i])) { n.value = n.value * 10 + (text[i] - '0'); }
+        }
+        return n;
+    }
+};
 
 // The next value where the last ones' numbers go on by equal steps and all else in them stays.
 std::optional<std::string> counting(std::span<const std::string_view> before) {
-    const Counted a = counted(before[0]), b = counted(before[1]);
-    if (a.numbers.empty() || a.words != b.words || a.numbers.size() != b.numbers.size()) { return std::nullopt; }
-    const Counted c = before.size() > 2 ? counted(before[2]) : Counted{};
-    if (before.size() > 2 && (c.words != b.words || c.numbers.size() != b.numbers.size())) { return std::nullopt; }
+    const bool three = before.size() > 2;
+    CounterReader a{before[0]}, b{before[1]}, c{three ? before[2] : std::string_view{}};
     std::string out;
     bool moves = false;
-    for (std::size_t i = 0; i < a.numbers.size(); ++i) {
-        const Counted::Number &x = a.numbers[i], &y = b.numbers[i];
-        if (x.decimals != y.decimals) { return std::nullopt; }
-        const std::int64_t step = x.value - y.value;
-        if (before.size() > 2 && (c.numbers[i].decimals != x.decimals || y.value - c.numbers[i].value != step)) { return std::nullopt; }
-        if (x.value + step < 0) { return std::nullopt; }
+    for (;;) {
+        const auto word = a.word();
+        if (word != b.word() || (three && word != c.word())) { return std::nullopt; }
+        if (a.at == a.text.size()) {
+            if (!moves || b.at != b.text.size() || c.at != c.text.size()) { return std::nullopt; }
+            out += word;
+            return out;
+        }
+        const auto x = a.number(), y = b.number();
+        if (!x || !y || x->decimals != y->decimals) { return std::nullopt; }
+        const std::int64_t step = x->value - y->value;
+        if (three) {
+            const auto z = c.number();
+            if (!z || z->decimals != x->decimals || y->value - z->value != step) { return std::nullopt; }
+        }
+        if (x->value + step < 0) { return std::nullopt; }
         moves = moves || step != 0;
-        // A number written with leading zeros keeps its width.
-        const auto zeros  = [](const Counted::Number& n) { return n.width > 1 && std::to_string(n.value).size() < static_cast<std::size_t>(n.width + n.decimals); };
-        const bool padded = x.width == y.width && (zeros(x) || zeros(y));
-        out += a.words[i];
-        out += spelled(x.value + step, x, padded);
+        const bool padded = x->width == y->width && (x->padded || y->padded);
+        const auto least = static_cast<std::size_t>(x->decimals + (padded ? x->width : 1));
+        std::string digits = std::to_string(x->value + step);
+        if (digits.size() < least) { digits.insert(0, least - digits.size(), '0'); }
+        if (x->decimals != 0) { digits.insert(digits.size() - static_cast<std::size_t>(x->decimals), 1, '.'); }
+        out += word;
+        out += digits;
     }
-    out += a.words.back();
-    return moves ? std::optional(std::move(out)) : std::nullopt;
 }
 
 // The next value where the last ones come round: each stood `round` records before as well.
@@ -186,7 +186,8 @@ private:
         return true;
     }
     [[nodiscard]] std::optional<std::string_view> string() {
-        const std::size_t end = string_end(text_, at_);
+        std::size_t scan = at_ + 1;
+        const std::size_t end = string_end(text_, at_, scan);
         if (end == 0 || end == std::string_view::npos) { return std::nullopt; }
         const std::string_view inside = text_.substr(at_ + 1, end - at_ - 2);
         at_                           = end;
@@ -256,9 +257,10 @@ void RecordPredictor::restart() {
     ends_.clear();
     columns_.clear();
     ahead_.clear();
-    read_ = last_end_ = period_ = ahead_from_ = 0;
-    delimiter_                                = 0;
-    came_                                     = 0;
+    scan_ = read_ = last_end_ = period_ = ahead_from_ = 0;
+    quoted_ = fraction_ = closed_ = false;
+    delimiter_ = 0;
+    came_ = 0;
 }
 
 void RecordPredictor::append(TokenId token) {
@@ -308,36 +310,33 @@ void RecordPredictor::begin_line() {
     }
 }
 
-std::optional<RecordPredictor::Piece> RecordPredictor::next_piece() const {
+std::optional<RecordPredictor::Piece> RecordPredictor::next_piece() {
     const std::string_view text(text_);
     const std::size_t at = read_, size = text.size();
     if (at >= size) { return std::nullopt; }
     const char c     = text[at];
     const auto piece = [&](std::size_t end, Kind kind) {
+        scan_ = end;
+        quoted_ = fraction_ = closed_ = false;
         const std::uint64_t shape = kind == Kind::Mark ? hash_of(text.substr(at, end - at)) : mix(0x6b696e64ULL, static_cast<std::uint64_t>(kind) + 1U);
         return Piece{static_cast<std::uint32_t>(at), static_cast<std::uint32_t>(end), kind, shape};
     };
     if (c == '\n' || c == '\r') { return piece(at + 1, Kind::Mark); }
+    if (delimiter_ != 0 && c == delimiter_) { return piece(at + 1, Kind::Mark); }
+    if (blank(c)) {
+        while (scan_ < size && blank(text[scan_]) && text[scan_] != delimiter_) { ++scan_; }
+        if (scan_ == size) { return std::nullopt; }
+        const bool pad = delimiter_ != 0 && !pieces_.empty() && pieces_.back().kind == Kind::Cell;
+        return piece(scan_, pad ? Kind::Pad : Kind::Mark);
+    }
     if (delimiter_ != 0) {
-        if (c == delimiter_) { return piece(at + 1, Kind::Mark); }
-        const bool in_cell = !pieces_.empty() && pieces_.back().kind == Kind::Cell;
-        if (blank(c)) {
-            std::size_t end = at;
-            while (end < size && blank(text[end]) && text[end] != delimiter_) { ++end; }
-            if (end == size) { return std::nullopt; }
-            return piece(end, in_cell ? Kind::Pad : Kind::Mark);
+        for (; scan_ < size && text[scan_] != '\n' && (quoted_ || text[scan_] != delimiter_); ++scan_) {
+            if (text[scan_] == '"' && delimiter_ != '|') { quoted_ = !quoted_; }
         }
-        std::size_t end = at;
-        bool quoted     = false;
-        for (; end < size && text[end] != '\n' && (quoted || text[end] != delimiter_); ++end) { quoted = quoted != (text[end] == '"' && delimiter_ != '|'); }
-        if (end == size) { return std::nullopt; }
+        if (scan_ == size) { return std::nullopt; }
+        std::size_t end = scan_;
         while (blank(text[end - 1]) || text[end - 1] == '\r') { --end; }
         return piece(end, Kind::Cell);
-    }
-    if (blank(c)) {
-        std::size_t end = at;
-        while (end < size && blank(text[end])) { ++end; }
-        return end == size ? std::nullopt : std::optional(piece(end, Kind::Mark));
     }
     // What a name belongs to is told by the character behind it.
     const auto named = [&](std::size_t end, Kind kind) -> std::optional<Piece> {
@@ -345,33 +344,38 @@ std::optional<RecordPredictor::Piece> RecordPredictor::next_piece() const {
         return piece(end, text[end] == ':' || text[end] == '=' || text[end] == '(' ? Kind::Mark : kind);
     };
     if (c == '"') {
-        const std::size_t end = string_end(text, at);
+        // Leave the cursor on a closing quote until the following byte decides whether this is a key.
+        // A trailing backslash skips the first byte of the next append.
+        if (scan_ == at) { ++scan_; }
+        const std::size_t end = string_end(text, at, scan_);
         if (end == 0) { return std::nullopt; }
+        closed_ = end == size;
         return end == std::string_view::npos ? std::optional(piece(at + 1, Kind::Mark)) : named(end, Kind::String);
     }
     const bool sign = c == '-' && (pieces_.empty() || (pieces_.back().kind != Kind::Number && pieces_.back().kind != Kind::Text));
     if (sign && at + 1 == size) { return std::nullopt; }
     if (digit(c) || (sign && digit(text[at + 1]))) {
-        std::size_t end = at + (sign ? 1U : 0U);
-        while (end < size && digit(text[end])) { ++end; }
-        if (end < size && text[end] == '.') {
-            if (end + 1 == size) { return std::nullopt; }
-            if (digit(text[end + 1])) {
-                ++end;
-                while (end < size && digit(text[end])) { ++end; }
+        if (sign && scan_ == at) { ++scan_; }
+        while (scan_ < size && digit(text[scan_])) { ++scan_; }
+        if (!fraction_ && scan_ < size && text[scan_] == '.') {
+            if (scan_ + 1 == size) { return std::nullopt; }
+            if (digit(text[scan_ + 1])) {
+                fraction_ = true;
+                ++scan_;
+                while (scan_ < size && digit(text[scan_])) { ++scan_; }
             }
         }
-        return end == size ? std::nullopt : std::optional(piece(end, Kind::Number));
+        if (scan_ == size) { return std::nullopt; }
+        return piece(scan_, Kind::Number);
     }
     if (letter(c)) {
-        std::size_t end = at;
         for (;;) {
-            while (end < size && (letter(text[end]) || digit(text[end]))) { ++end; }
-            if (end == size || (text[end] == ' ' && end + 1 == size)) { return std::nullopt; }
-            if (text[end] != ' ' || !letter(text[end + 1])) { break; }
-            ++end;
+            while (scan_ < size && (letter(text[scan_]) || digit(text[scan_]))) { ++scan_; }
+            if (scan_ == size || (text[scan_] == ' ' && scan_ + 1 == size)) { return std::nullopt; }
+            if (text[scan_] != ' ' || !letter(text[scan_ + 1])) { break; }
+            ++scan_;
         }
-        return named(end, Kind::Text);
+        return named(scan_, Kind::Text);
     }
     return piece(at + 1, Kind::Mark);
 }
@@ -409,8 +413,13 @@ void RecordPredictor::piece_done() {
     if (period_ != 0) { find_sources(); }
 }
 
-std::optional<std::string> RecordPredictor::value(std::size_t index, const std::vector<std::string>& predicted) const {
-    const auto at = [&](std::size_t i) { return i < pieces_.size() ? text(pieces_[i]) : std::string_view(predicted[i - pieces_.size()]); };
+std::optional<std::string> RecordPredictor::value(std::size_t index, std::string_view draft, std::span<const std::size_t> ends) const {
+    const auto at = [&](std::size_t i) {
+        if (i < pieces_.size()) { return text(pieces_[i]); }
+        const std::size_t j = i - pieces_.size();
+        const std::size_t begin = j == 0 ? 0 : ends[j - 1];
+        return draft.substr(begin, ends[j] - begin);
+    };
     // The piece this one repeats, among the ones that stand in the text.
     std::size_t held = index;
     while (held >= pieces_.size()) { held -= period_; }
@@ -426,39 +435,40 @@ std::optional<std::string> RecordPredictor::value(std::size_t index, const std::
     if (auto said = from_list(index, kind)) { return said; }
     std::array<std::string_view, kMostRecords> before;
     std::size_t count = 0;
-    for (std::size_t i = index; count < before.size() && i >= period_; ++count) {
-        i -= period_;
-        if (i < pieces_.size() && pieces_[i].shape != pieces_[held].shape) { break; }
-        before[count] = at(i);
-    }
-    const std::span<const std::string_view> last(before.data(), count);
+    std::size_t i = index;
+    const auto look_back = [&](std::size_t limit) {
+        while (count < limit && i >= period_) {
+            const std::size_t earlier = i - period_;
+            if (earlier < pieces_.size() && pieces_[earlier].shape != pieces_[held].shape) { break; }
+            i = earlier;
+            before[count++] = at(i);
+        }
+        return std::span<const std::string_view>(before.data(), count);
+    };
+    const auto last = look_back(3);
     if (count < 2) { return std::nullopt; }
     if (last[0] == last[1] && (count < 3 || last[1] == last[2])) { return std::string(last[0]); }
     if (auto next = counting(last)) { return next; }
-    return round_again(last);
+    return round_again(look_back(before.size()));
 }
 
 std::string RecordPredictor::predict(std::size_t most) const {
     if (period_ == 0) { return {}; }
     std::string out;
-    std::vector<std::string> predicted;
-    const std::string_view begun = std::string_view(text_).substr(read_); // of a piece that is not whole yet
-    while (out.size() < most && predicted.size() < kMostPieces) {
-        auto next = value(pieces_.size() + predicted.size(), predicted);
-        // A quoted string that has just closed ends here, unless it is a name; whatever it says, what follows it is known.
-        if (predicted.empty() && begun.size() > 1 && begun.front() == '"' && string_end(begun, 0) == begun.size() && delimiter_ == 0 &&
-            pieces_[pieces_.size() - period_].kind == Kind::String) {
-            next = begun;
-        }
-        if (!next) { break; }
-        if (predicted.empty() && !begun.empty()) {
-            if (!next->starts_with(begun)) { break; }
-            out.append(*next, begun.size());
-        } else {
-            out += *next;
-        }
-        predicted.push_back(std::move(*next));
+    // Store each field once. Offsets survive growth of the draft string.
+    std::array<std::size_t, kMostPieces> ends;
+    std::size_t count = 0;
+    const std::string_view begun = std::string_view(text_).substr(read_);
+    while (count < kMostPieces && (count == 0 ? 0 : out.size() - begun.size()) < most) {
+        // A closed string can only be a key or a complete field.
+        auto next = count == 0 && closed_ && pieces_[pieces_.size() - period_].kind == Kind::String
+                        ? std::optional(std::string(begun))
+                        : value(pieces_.size() + count, out, {ends.data(), count});
+        if (!next || (count == 0 && !next->starts_with(begun))) { break; }
+        out += *next;
+        ends[count++] = out.size();
     }
+    if (!begun.empty()) { out.erase(0, begun.size()); }
     return out;
 }
 
