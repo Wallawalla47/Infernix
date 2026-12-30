@@ -480,7 +480,13 @@ std::uint32_t OutputSession::model_token_budget_remaining(std::uint32_t remainin
     const bool inside = s.phase == Phase::User || s.phase == Phase::Tool || s.phase == Phase::Commentary;
     // Once a control has closed the reasoning nothing is left, and an answer or a call would be drafted a few tokens at a time in case
     // the model reasons again. Only the reproducible route pays that: elsewhere such reasoning may run on for the rest of its round.
-    if (inside && s.controls != 0 && !impl_->settings.exact_budget) { return remaining; }
+    if (s.controls != 0 && !impl_->settings.exact_budget) {
+        if (inside) { return remaining; }
+        // Opening reasoning after the injected assistant prefix needs the
+        // recipient and a separate message marker. Even a fresh start needs
+        // a start token, a header and the marker. Stop before the first thought.
+        if (s.initial_opener()) { return std::min(remaining, impl_->settings.recipient_window); }
+    }
     std::uint32_t left = std::numeric_limits<std::uint32_t>::max();
     if (budget) { left = *budget - std::min(*budget, s.thought); }
     if (guard) { left = std::min(left, s.loop.detected ? 0U : tokens_to_loop_check(s.loop.next_check, s.thought)); }

@@ -489,6 +489,7 @@ struct Frontend::Impl {
     std::vector<TokenId> system_role, developer_role; // their headers
     std::uint32_t thinking_open_tokens = 0, reasoning_opener_tokens = 0;
     std::vector<TokenId> reasoning_header; // PreparedPromptData::reply_header
+    std::uint32_t recipient_window = 3;
     bool exact_budget;
     std::size_t grammar_cache_bytes;
     bool vision;
@@ -559,6 +560,14 @@ struct Frontend::Impl {
         answer.push_back(kMessageBody);
         thinking_close       = std::make_shared<const std::vector<TokenId>>(std::move(close));
         thinking_answer      = std::make_shared<const std::vector<TokenId>>(std::move(answer));
+        // The parser accepts any tokenization. A single token spelling the
+        // entire recipient would let the model reopen reasoning one step sooner.
+        for (int id = 0; id < static_cast<int>(tokenizer->vocab_size()); ++id) {
+            if (tokenizer->is_valid_token(id) && tokenizer->decode_token_bytes(id) == " to=self") {
+                recipient_window = 2;
+                break;
+            }
+        }
         reasoning_header = plain(" to=self");
         reasoning_header.push_back(kMessageBody);
         if (reasoning_header.size() > kMostReplyHeader) { throw std::invalid_argument("Muse tokenizer splits a message header finer than the release"); }
@@ -1206,6 +1215,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
                           .thinking_answer      = impl_->thinking_answer,
                           .thinking_open_tokens = impl_->thinking_open_tokens,
                           .reasoning_opener_tokens = impl_->reasoning_opener_tokens,
+                          .recipient_window     = impl_->recipient_window,
                           .exact_budget         = impl_->exact_budget,
                           .grammar              = std::move(matcher),
                           .json_answer          = constraint && text::is_json(constraint->kind)});

@@ -1458,6 +1458,17 @@ void budget_rounds(const Path& root) {
         (void)session.preview_control(control, 512);
         (void)session.commit_preview();
         require(session.thinking_stats().model_thinking_tokens == 4, "an injected message counted as the model's thinking");
+        if (&f == &fast) {
+            const auto reopen = generated(f, " to=self<|message|>");
+            require(session.model_token_budget_remaining(512) == reopen.size() && session.model_token_budget_remaining(2) == 2,
+                    "after control the recipient fits, but no new reasoning fits");
+            const auto step = session.preview_model(reopen, 512, FinishReason::OutputLimit);
+            require(step.continuation == runtime::ContinuationAction::ApplyTargetControl && step.accepted_tokens == reopen.size(),
+                    "opening reasoning again must ask for the next control before any thought");
+            session.discard_preview();
+            require(session.thinking_stats().model_thinking_tokens == 4 && session.pending_control_tokens().empty(),
+                    "discarded recipient changed the thinking budget");
+        }
         feed(" to=user<|message|>Because");
         return session.model_token_budget_remaining(512);
     };

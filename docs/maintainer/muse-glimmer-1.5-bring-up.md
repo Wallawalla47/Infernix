@@ -154,6 +154,11 @@ where a reply's has the 8-bit class, and a recomputed reply gives them the promp
 prompt's calls or on other lanes. A request whose later draws depend on earlier ones (a grammar, penalties, a readout), whose
 reasoning is closed at once or whose reply is shorter than the header goes without, and a prompt with a header runs alone, not in a prompt group.
 
+After a control closes reasoning at `<|start|>assistant`, ordinary decode can verify the recipient in one round. On the default route the
+output session permits up to three draws here. Reopening reasoning requires at least two tokens for ` to=self` and a separate
+`<|message|>`. The frontend checks the vocabulary once at load and reduces the limit to two if one token can spell that recipient.
+The model can still choose a tool, an answer or more reasoning. The reproducible route keeps its existing limit.
+
 The drafter ranks its candidates through a 2-bit copy of the output head and computes exact logits for the survivors
 (`--no-head-screens` turns that off); the drafts are the same. `--ngram-draft-tokens` also proposes text copied from the request
 itself, up to 127 tokens, when the round policy expects it to beat the drafter. With `--ngram-archive-mib` the copies may also come from
