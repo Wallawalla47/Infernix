@@ -10,6 +10,7 @@
 #include "text/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/qwen3_5/frontend/tool_contract.h"
+#include "models/qwen3_5/frontend/tool_call_rules.h"
 #include "models/qwen3_5/frontend/tool_grammar.h"
 #include "models/qwen3_5/program/prefix/block_keys.h"
 #include "runtime/speculative/ngram_listings.h"
@@ -1093,15 +1094,16 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         std::size_t remaining   = impl_->max_context;
         for (const auto& message : messages) {
             if (remaining == 0) { break; }
-            if (message.role != ChatRole::Tool) { continue; }
+            if (message.role != ChatRole::Tool && message.role != ChatRole::User) { continue; }
             for (const auto& part : message.parts) {
                 if (remaining == 0) { break; }
                 if (part.kind != fi::ChatPartKind::Text) { continue; }
                 fi::check_preparation_control(control, "ngram proposal sources");
-                for (const auto& source : runtime::speculative::ngram_numbered_sources(part.text)) {
+                for (const auto& source : runtime::speculative::listing_sources(
+                         part.text, message.role, runtime::speculative::ListingText::Raw)) {
                     fi::check_preparation_control(control, "ngram proposal sources");
                     if (remaining == 0) { break; }
-                    // Tool text is message content: the prompt encodes it without added-token
+                    // The prompt encodes message content without added-token
                     // matching, so a control spelling in the source stays text here as well.
                     auto tokens = impl_->tokenizer->encode(
                         source, {.parse_added_tokens = false, .max_tokens = remaining});
@@ -1407,7 +1409,7 @@ ChatTokens Frontend::tokenize_chat(PromptInput input) const {
     return out;
 }
 
-void Frontend::warm_constraints() const { (void)impl_->grammars(); }
+void Frontend::warm_constraints() const { fi::warm_tool_framing(impl_->grammars(), impl_->markers.tool_call); }
 
 OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const StopPolicy& caller_stop,

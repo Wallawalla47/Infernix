@@ -78,7 +78,7 @@ PendingBatch Program::tree_round(std::span<const SequenceHandle> rows, std::span
         find_copies(l, rows[r].lane, row, std::min(most, plan_.spec.copies));
         // A grammar's masks reach fewer than kMaskedNodes drafts (TokenMaskProvider::fill).
         const std::uint32_t nodes = masks != nullptr && masks->constrained(r) ? std::min(plan_.spec.lane_columns, runtime::kMaskedNodes) : plan_.spec.lane_columns;
-        row.source = {.anchor = l.tokens.back(), .copies = row.copies, .nodes = nodes, .depth = most, .second = l.drafting.second};
+        row.source = {.anchor = l.tokens.back(), .stop = kEndTurn, .copies = row.copies, .nodes = nodes, .depth = most, .second = l.drafting.second};
         row.tree.build(row.source, l.drafting.laws);
         promised[r] = tree_rows(row.tree);
         lanes[r]    = {.history = drafter_ && most != 0 ? &l.drafting : nullptr, .copied = promised[r], .copies = !row.copies.empty()};

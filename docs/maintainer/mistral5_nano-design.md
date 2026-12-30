@@ -356,7 +356,10 @@ do not depend on where its experts are or on the draft beside it. Longer calls s
 - Until 2026-12-27 rounds could take their candidates from the head's stored 2-bit screen (`screened-lm-head`). A token
   that the screen ranked too low could not be drawn, so the path was removed; nothing reads the artifact's
   `screen/output_head` any more.
-- The proposal head has a screen of its own for drafts.
+- The proposal head has a screen of its own for drafts. At each automatic depth decision the host
+  reads draft IDs with the confidence values. A proposed chat end marker stops further drafting on
+  that lane. Verification and the ordinary stop policy still decide what is committed. Raw requests
+  have no template marker. The same IDs serve the grammar when all stages have been read.
 - A round whose requests have a grammar writes its proposals to the host before it verifies them, so the host fills the
   masks while the trunk runs, and the head, which reads them, follows without a pause.
 
@@ -429,7 +432,7 @@ through the next routed layer's router too, and the experts that more than 16 to
 the link's work, so the CPU's share stays as it was. The guess chooses copies, never what is computed. For Dense8 with INT8 KV,
 a pinned tall bank and A16 experts, if the CPU team's measured single-column rate in bytes/s is at least
 twice the link rate, the planner charges three times the bulk transfer cost through 512 columns and twice
-through 1,024. On a single lane, calls of up to 64 columns use eight times the bulk cost instead.
+through 1,024. On a single lane, calls of up to 128 columns use eight times the bulk cost instead.
 The higher estimate leaves more of a short prompt's sparse misses with the CPU, where they can run
 in parallel. These are scheduling weights. For multiple lanes the column count is the combined call.
 Larger calls and decode use their usual measured rates.

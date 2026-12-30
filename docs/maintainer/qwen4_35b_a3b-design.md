@@ -368,6 +368,9 @@ Outside Phase A:
     collection task set (infernix-serve's warm-up requests left out). On a first request after a fresh start it
     decoded 46-48 % faster than an empty cache plain and 67-97 % faster with DFlash2 (two held-out prompts, greedy,
     512 tokens; VRAM hits 95.8-97.5 % against 89.4-91.5 %; [guide](../qwen4-35b-a3b.md#experts-in-ram)).
+  - With resident experts and one greedy row, automatic DFlash2 length stops before a predicted `<|im_end|>`,
+    leaving it to the target's bonus draw. A nonempty offer keeps its first draft to use the staged
+    verification. The output session still decides when to stop.
   - **Drafting:** DFlash2 against MTP, both at `--draft-tokens auto` with the proposal head (16 x 512 + 256 tokens,
     temperature 1, fresh processes from the built-in order): 1.106-1.118 at one lane, 1.059-1.068 at two,
     1.003-1.006 at four and 1.015-1.019 at eight, so `resolve_auto_speculative_backend`'s DFlash2 holds on offloaded

@@ -58,6 +58,7 @@ struct Request {
     TokenConstraint constraint;
     std::vector<TokenId> readout_tokens;
     std::vector<TokenId> header; // PreparedPromptData::reply_header, for prompt-headers
+    std::vector<TokenId> recipient; // proposal following a forced close
 
     std::vector<TokenId> out;
     std::size_t first = 0; // the tokens its prompt's last call gave
@@ -91,9 +92,10 @@ public:
         options.readout_tokens          = r.readout_tokens;
         auto prompt = frontend_.prepare_tokens(r.ids);
         if (archive != nullptr) { archived = prompt.bind_ngram(*archive, {.key = "session"}); }
-        if (!r.header.empty()) {
+        if (!r.header.empty() || !r.recipient.empty()) {
             auto data          = std::move(prompt).take();
             data->reply_header = r.header;
+            data->answer_header = r.recipient;
             prompt             = PreparedPrompt(std::move(data));
         }
         r.base.emplace(program_.plan_request(std::move(prompt), options));

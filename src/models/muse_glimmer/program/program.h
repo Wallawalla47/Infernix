@@ -328,7 +328,7 @@ private:
         std::uint32_t columns = 0, stride = 1; // the call's columns; the batch's tokens a row
         std::array<std::uint32_t, kMaxLanes> first{}, drafts{};
         std::array<DrawKind, kMaxLanes> kinds{};
-        std::span<const TokenId> header; // a prompt call's drafts: its one row's reply header
+        std::span<const TokenId> header; // reply or answer header verified in a prompt or control call
         bool trees = false; // the drafts are the nodes of drafts_[r].tree
     };
     // What the head writes of a column: a winner's logits stay unwritten, and the tokens an open reasoning excludes take no part.

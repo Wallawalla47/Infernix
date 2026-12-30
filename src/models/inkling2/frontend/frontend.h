@@ -48,7 +48,7 @@ struct FrontendOptions {
     std::uint32_t media_preprocess_threads = 0;
     // The constraint compiler's cache of compiled grammars (EngineOptions::grammar_cache_bytes).
     std::size_t grammar_cache_bytes = 0;
-    bool listings = false; // prompts carry their numbered tool listings for copy drafting
+    bool listings = false; // prompts carry extra copy sources from messages
 };
 
 // One image of a prompt: its image tokens [first_token, first_token + cells) and its processed patches.
@@ -83,7 +83,7 @@ struct PreparedPromptData {
     // thresholds (false: the template's lowest effort, "none"; true: every other effort).
     bool gateable      = false;
     bool gate_thinking = true;
-    // The numbered tool listings without their numbers, spelled as a tool call's JSON arguments hold them (ngram_listings.h).
+    // Extra copy sources from messages, including the JSON spelling of tool arguments (ngram_listings.h).
     std::vector<std::vector<TokenId>> listings;
     std::shared_ptr<const runtime::speculative::RecordSources> records; // for the reply's lists (record_predictor.h); null: none
     PromptPreparationStats stats;

@@ -35,7 +35,7 @@ struct FrontendOptions {
     std::uint32_t media_preprocess_threads = 0;              // 0: automatic
     bool ngram_archive           = false; // prompts name their messages for the session's copy archive
     bool exact_budget            = false; // OutputSession::Settings::exact_budget
-    bool listings                = false; // prompts carry their numbered tool listings for copy drafting
+    bool listings                = false; // prompts carry extra copy sources from messages
 };
 
 // The most tokens of PreparedPromptData::reply_header.
@@ -46,6 +46,7 @@ struct PreparedPromptData {
     // What the reply is likeliest to begin with after the generation opener `<|start|>assistant`: ` to=self<|message|>`, at every
     // effort. Empty where the prompt has opened the message, or is raw.
     std::vector<TokenId> reply_header;
+    std::vector<TokenId> answer_header; // likely recipient after a budget closes the reasoning
     std::shared_ptr<const ToolDeclarations> tools;
     PromptPreparationStats stats;
     bool raw_prompt    = false;
@@ -66,7 +67,7 @@ struct PreparedPromptData {
         runtime::speculative::NgramSourceKind kind{};
     };
     std::vector<CopySource> copy_sources;
-    std::vector<std::vector<TokenId>> listings; // the numbered tool listings without their numbers (ngram_listings.h)
+    std::vector<std::vector<TokenId>> listings; // extra copy sources from messages (ngram_listings.h)
     std::shared_ptr<const runtime::speculative::RecordSources> records; // for the reply's lists (record_predictor.h); null: none
     std::shared_ptr<const runtime::speculative::NgramSnapshot> copy_snapshot;
     [[nodiscard]] bool can_restore(std::uint32_t frontier) const noexcept {

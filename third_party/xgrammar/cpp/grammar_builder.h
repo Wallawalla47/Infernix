@@ -44,6 +44,10 @@ class GrammarBuilder {
   /*! \brief Constructor. Creates a new grammar object from an existing grammar. */
   GrammarBuilder(const Grammar& grammar);
 
+  // After copying a prepared builder, keep its name and suffix maps but
+  // give subsequent edits their own rule and expression storage.
+  void Detach() { grammar_ = std::make_shared<Grammar::Impl>(*grammar_); }
+
   /*!
    * \brief Create a builder bound to an existing grammar without copying it. Unlike the copy
    * constructor above, appended exprs and rule updates are written directly into *grammar. The

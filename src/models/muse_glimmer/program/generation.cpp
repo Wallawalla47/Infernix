@@ -232,7 +232,7 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     const std::uint32_t prompt_end = l.prompt + l.headed; // the prompt's kernels computed the lane so far
     const std::uint32_t width  = count + static_cast<std::uint32_t>(header.size());
     if (count == 0 || width > plan_.spec.chunk || first + count > l.tokens.size() || logit_rows > width ||
-        (first < prompt_end && first + count > prompt_end) || (!header.empty() && first + count != l.prompt)) {
+        (first < prompt_end && first + count > prompt_end) || (!header.empty() && first + count != (first < prompt_end ? l.prompt : l.tokens.size()))) {
         throw std::logic_error("Muse Glimmer: an invalid prompt call");
     }
     std::span<const TokenId> tokens = std::span(l.tokens).subspan(first, count);
@@ -273,7 +273,10 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     const std::uint32_t column = drafter_ ? first_context_column(l, count) : first + count;
     if (column < first + count) { call.taps = taps(); }
     trunk_.enqueue(call, plan_.state, backing_, plan_.workspace.bind(backing_), device_.stream);
-    if (call.taps != nullptr) {
+    // With a control, commit appends the pending inputs and only the
+    // accepted header prefix. The last pending token is the decode anchor.
+    const bool control = !prompt && !header.empty();
+    if (call.taps != nullptr && !control) {
         const ContextFill fill{s.lane, column, first + width - column,
                                static_cast<const std::byte*>(call.taps) + (column - first) * DFlash2Drafter::kFeatureRowBytes};
         if (later != nullptr) {
@@ -284,7 +287,7 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     }
     // The prompt's tokens this call computes with the cut: none past its end (forced tokens, a replayed reply).
     if (l.gate.cut()) { l.gate.cut_tokens += std::min(l.processed + count, l.prompt) - std::min(l.processed, l.prompt); }
-    l.processed += count;
+    l.processed += count - (control ? 1U : 0U);
     // While the GPU computes the call: a few ms at most, however long a cached prefix is. A call whose token is drawn next
     // waits for the draw's launch (draw).
     if (logit_rows == 0) { index_tokens(l, s.lane, kIndexedPerCall); }
@@ -640,10 +643,27 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         throw std::logic_error("Muse Glimmer: an invalid decode batch");
     }
     bool settled = !filling_; // the round's times are its own calls' alone
+    std::span<const TokenId> answer;
     for (std::size_t r = 0; r < rows.size(); ++r) {
         Lane& l = lane(rows[r]);
         if (budgets[r].generated_tokens_remaining == 0 || l.processed < l.prompt || l.tokens.size() <= l.processed) {
             throw std::logic_error("Muse Glimmer: a row without a token to decode");
+        }
+        // After a reasoning close, try the ordinary answer header in the same
+        // call as the pending inputs. All columns use the reply kernels.
+        const auto pending = static_cast<std::uint32_t>(l.tokens.size()) - l.processed;
+        if (pending > 1 && lanes_.size() == 1 && drafter_ && policy_ && plan_.spec.header &&
+            !l.media && !l.gate.cut() && l.options.constraint.empty() &&
+            !l.options.sampling.presence_penalty && !l.options.sampling.frequency_penalty) {
+            const auto& header = l.source->answer_header;
+            const auto width = pending + header.size();
+            if (!header.empty() && l.tokens.back() != kMessageBody && header.size() <= plan_.spec.header && header.size() <= plan_.spec.overhang() &&
+                budgets[r].generated_tokens_remaining > header.size() && width <= plan_.spec.chunk &&
+                width <= kMaxDraftWidth && l.processed + width <= plan_.spec.context &&
+                l.processed + width <= target_segment_end(l.processed)) {
+                answer = header;
+                continue;
+            }
         }
         // Control spans leave several pending inputs; the last stays the round's anchor.
         while (l.processed + 1 < l.tokens.size()) {
@@ -652,7 +672,19 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
                                                          static_cast<std::uint32_t>(l.tokens.size()) - 1 - l.processed), 0);
         }
     }
-    PendingBatch batch = policy_ ? tree_round(rows, budgets, settled, masks) : chain_round(rows, budgets, masks);
+    PendingBatch batch = [&] {
+        if (answer.empty()) { return policy_ ? tree_round(rows, budgets, settled, masks) : chain_round(rows, budgets, masks); }
+        Lane& l = lane(rows.front());
+        const auto pending = static_cast<std::uint32_t>(l.tokens.size()) - l.processed;
+        Drawn drawn = prompt_draw(rows, masks);
+        drawn.header = answer;
+        drawn.drafts[0] = static_cast<std::uint32_t>(answer.size());
+        drawn.stride = drawn.columns = 1 + drawn.drafts[0];
+        prompt_call(rows.front(), pending, drawn.columns, nullptr, nullptr, nullptr, nullptr, answer);
+        auto result = draw(rows, drawn, false, masks, {});
+        result.control_ = pending - 1;
+        return result;
+    }();
     batch.timing_      = unit.finish();
     const double spent = seconds(batch.timing_);
     for (const SequenceHandle s : rows) {
@@ -831,7 +863,7 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, const Drawn& dr
     std::array<TokenId, kMaxLaneColumns> line{};
     std::array<std::uint8_t, kMaxLaneColumns> parents{};
     const auto drafts = [&](std::size_t r) { // a chain's drafts, for a row whose sampling depends on them: the host waits for the drafter's
-        if (prefill) { return drawn.header; }
+        if (!drawn.header.empty()) { return drawn.header; }
         if (!drafts_read && drawn.drafts[r] != 0) {
             if (clock_ != nullptr) { clock_->begin_wait(); }
             CUDA_CHECK(cudaEventSynchronize(drafted_));
@@ -854,7 +886,7 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, const Drawn& dr
         const std::size_t base = drawn.first[r];
         const std::uint32_t last = drawn.drafts[r];
         batch.sequences_[r]    = rows[r];
-        batch.offered_[r]      = prefill ? 0 : last; // a header's tokens are no drafts of a round
+        batch.offered_[r]      = drawn.header.empty() ? last : 0; // a header's tokens are no drafts of a round
         draws_[r]              = {};
         if (drawn.kinds[r] == DrawKind::Winner) { // the head has drawn it
             winners = true;
@@ -948,7 +980,7 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, const Drawn& dr
     const auto index_prompts = [&] { // while the GPU computes the prompts' last call and draws
         for (std::size_t r = 0; prefill && r < rows.size(); ++r) { index_tokens(lane(rows[r]), rows[r].lane, kIndexedPerCall); }
     };
-    if (!prefill && drafter_) {
+    if (!prefill && drafter_ && drawn.header.empty()) {
         // While the host reads the draw and decides, the GPU projects the round's columns for the drafter: commit() then stores the
         // accepted ones' keys and values.
         CUDA_CHECK(cudaEventRecord(drawn_, stream));
@@ -1004,7 +1036,7 @@ void Program::license(PendingBatch& batch, std::span<const SequenceHandle> rows,
         const std::uint32_t last = drawn.drafts[r];
         const DraftTree* const tree = drawn.trees ? &drafts_[r].tree : nullptr;
         if (runtime::testing::take_nonfinite_fault()) { back.errors[base] = 1; }
-        const auto offered = batch.prefill_ ? drawn.header
+        const auto offered = !drawn.header.empty() ? drawn.header
                              : tree == nullptr && last != 0 ? drafter_->host_drafts(proposal_[r]).first(last)
                                                             : std::span<const TokenId>{};
         const std::uint32_t kept = l.processed + (batch.prefill_ ? 0 : 1); // the rows the first column's draw reads

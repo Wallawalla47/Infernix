@@ -952,7 +952,17 @@ private:
     std::vector<std::int32_t> live_;
     std::vector<std::uint32_t> scratch_;
 };
+
+std::shared_ptr<const CallFramingTable> framing_table(const text::GrammarCompiler& compiler, std::int32_t tool_call_token) {
+    return compiler.derived<CallFramingTable>("qwen3_5.call_framing." + std::to_string(tool_call_token), [&] {
+        return std::make_shared<const CallFramingTable>(compiler, tool_call_token);
+    });
+}
 } // namespace
+
+void warm_tool_framing(const text::GrammarCompiler& compiler, std::int32_t tool_call_token) {
+    (void)framing_table(compiler, tool_call_token);
+}
 
 std::unique_ptr<text::GrammarStateConstraint>
 make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutputContract& contract,
@@ -982,9 +992,7 @@ make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutput
         }
         shapes->push_back(std::move(shape));
     }
-    auto table = compiler.derived<CallFramingTable>("qwen3_5.call_framing." + std::to_string(tool_call_token), [&] {
-        return std::make_shared<const CallFramingTable>(compiler, tool_call_token);
-    });
+    auto table = framing_table(compiler, tool_call_token);
     const std::string close = reasoning.close_token ? std::to_string(*reasoning.close_token) : std::string("-");
     // The separator's bytes are white space (ReasoningFormat::read), so they end the key unambiguously.
     auto masks = compiler.derived<ToolMasks>(

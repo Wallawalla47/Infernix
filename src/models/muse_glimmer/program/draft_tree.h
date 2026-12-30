@@ -91,6 +91,7 @@ public:
 
     struct Source {
         TokenId anchor = 0;
+        TokenId stop = -1; // let the parent draw a likely end of turn
         Lattice lattice;                  // depth 0: no proposal
         std::span<const TreeCopy> copies; // of the root, best first, at most kCopies - 1
         std::uint32_t nodes = kMost;      // the most columns
@@ -276,6 +277,12 @@ private:
                 if (share < least) { continue; }
                 family.children[family.count++] = {ids[c], share, laws[c], static_cast<std::int8_t>(c), 0, kNoCopy};
             }
+        }
+        // Spend no column predicting what follows a likely stop. The
+        // parent still samples from its full distribution, even when a
+        // caller ignores stop tokens and will ask for another round.
+        for (std::uint32_t i = 0; i < family.count; ++i) {
+            if (family.children[i].token == source_.stop) { family.children[i].share = 0; }
         }
         offer(at);
     }

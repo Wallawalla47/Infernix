@@ -1807,7 +1807,10 @@ JSONSchemaConverter::JSONSchemaConverter(
 
 Grammar JSONSchemaConverter::Convert(const SchemaSpecPtr& spec) {
   AddBasicRules();
+  return ConvertRoot(spec);
+}
 
+Grammar JSONSchemaConverter::ConvertRoot(const SchemaSpecPtr& spec) {
   // Register the root rule for circular reference handling
   // This allows $ref: "#" to resolve to "root"
   int32_t root_rule_id = builder_.AddEmptyRuleWithHint("root");
@@ -3573,6 +3576,32 @@ XMLToolCallingConverter::XMLToolCallingConverter(
   }
 }
 
+Grammar XMLToolCallingConverter::ConvertCanonical(
+    const SchemaSpecPtr& spec, JSONFormat format, RefResolver resolver
+) {
+  // Only these fixed formats. The prototypes contain the built-in rules
+  // (integer ranges, string exclusions, etc.) and no request data.
+  const auto prepare = [](JSONFormat kind) {
+    XMLToolCallingConverter base(std::nullopt, std::pair<std::string, std::string>{", ", ": "},
+                                 false, std::nullopt, nullptr, kind);
+    base.AddBasicRules();
+    return base;
+  };
+  const auto& prototype = [&]() -> const XMLToolCallingConverter& {
+    if (format == JSONFormat::kQwenXML) {
+      static const auto qwen = prepare(JSONFormat::kQwenXML);
+      return qwen;
+    }
+    XGRAMMAR_CHECK(format == JSONFormat::kAtemXML);
+    static const auto atem = prepare(JSONFormat::kAtemXML);
+    return atem;
+  }();
+  auto converter = prototype;
+  converter.builder_.Detach();
+  converter.SetResolver(std::move(resolver));
+  return converter.ConvertRoot(spec);
+}
+
 Grammar XMLToolCallingConverter::Convert(const SchemaSpecPtr& spec) {
   nested_object_level_ = 0;
   return JSONSchemaConverter::Convert(spec);
@@ -4439,6 +4468,11 @@ Grammar JSONSchemaToGrammar(
     case JSONFormat::kDeepSeekV41XML:
     case JSONFormat::kGlmXML:
     case JSONFormat::kKimiK3XML: {
+      if ((json_format == JSONFormat::kQwenXML || json_format == JSONFormat::kAtemXML) &&
+          !indent && !any_whitespace && !max_whitespace_cnt && !any_order && excludes.empty() &&
+          separators && separators->first == ", " && separators->second == ": ") {
+        return XMLToolCallingConverter::ConvertCanonical(spec, json_format, std::move(ref_resolver));
+      }
       XMLToolCallingConverter converter(
           indent,
           std::move(separators),

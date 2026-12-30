@@ -255,6 +255,9 @@ public:
     // `check` runs unless it already passed for `key`; it throws the request's error. The passed keys are kept up to
     // a bounded size, the oldest forgotten first (a forgotten key is checked again).
     void checked(std::string_view key, const std::function<void()>& check);
+    // Reuse a successful parameter grammar before composition with other tools.
+    // The key includes the format and every input affecting its language.
+    [[nodiscard]] xgrammar::Grammar tool_body(std::string key, const std::function<xgrammar::Grammar()>& make);
 
 private:
     [[nodiscard]] std::shared_ptr<const void>

@@ -55,22 +55,25 @@ class SubGrammarAdderImpl : public GrammarMutator {
    * \return The new id of the root rule of this subgrammar.
    */
   int32_t ApplyWithBuilder(GrammarBuilder* builder, const Grammar& sub_grammar,
-                           SubGrammarAdder::SharedRule* shared = nullptr) {
+                           SubGrammarAdder::SharedRule* shared = nullptr,
+                           const std::vector<int32_t>* used = nullptr) {
     InitGrammar(sub_grammar);
     InitBuilder(builder);
-    new_rule_ids_names.reserve(base_grammar_->NumRules());
-    new_rule_ids_names.clear();
-    for (int i = 0; i < static_cast<int>(base_grammar_->NumRules()); ++i) {
+    new_rule_ids_names.resize(base_grammar_->NumRules());
+    const int count = static_cast<int>(used ? used->size() : base_grammar_->NumRules());
+    for (int index = 0; index < count; ++index) {
+      const int i = used ? (*used)[index] : index;
       const auto& name = base_grammar_->GetRule(i).name;
       if (shared && name == shared->name && shared->id >= 0) {
-        new_rule_ids_names.emplace_back(shared->id, builder_->GetRule(shared->id).name);
+        new_rule_ids_names[i] = {shared->id, builder_->GetRule(shared->id).name};
         continue;
       }
       auto new_name = builder_->GetNewRuleName(name);
       auto new_id = builder_->AddEmptyRule(new_name);
-      new_rule_ids_names.emplace_back(new_id, new_name);
+      new_rule_ids_names[i] = {new_id, std::move(new_name)};
     }
-    for (int i = 0; i < static_cast<int>(base_grammar_->NumRules()); ++i) {
+    for (int index = 0; index < count; ++index) {
+      const int i = used ? (*used)[index] : index;
       auto rule = base_grammar_->GetRule(i);
       if (shared && rule.name == shared->name) {
         if (shared->id >= 0) continue;
@@ -4028,7 +4031,11 @@ Grammar GrammarConcatFunctor::Apply(const std::vector<Grammar>& grammars) {
 int32_t SubGrammarAdder::Apply(
     GrammarBuilder* builder, const Grammar& sub_grammar, SharedRule& shared
 ) {
-  return SubGrammarAdderImpl().ApplyWithBuilder(builder, sub_grammar, &shared);
+  // XML schemas bring built-ins for every JSON type. Drop unused rules
+  // before copying and normalizing them once per tool. Keep original IDs
+  // for remapping, including lookahead, repeat and suffix references.
+  const auto used = UsedRulesAnalyzer().Apply(sub_grammar);
+  return SubGrammarAdderImpl().ApplyWithBuilder(builder, sub_grammar, &shared, &used);
 }
 
 int32_t SubGrammarAdder::Apply(GrammarBuilder* builder, const Grammar& sub_grammar) {

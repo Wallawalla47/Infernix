@@ -459,7 +459,7 @@ int main() {
             };
             const auto spelled = [&](ListingText spelling, std::size_t most) {
                 std::vector<std::string> out;
-                for (const auto& ids : infernix::runtime::speculative::tool_listings({&result, 1}, most, spelling, bytes)) {
+                for (const auto& ids : infernix::runtime::speculative::message_listings({&result, 1}, most, spelling, bytes)) {
                     out.emplace_back(ids.begin(), ids.end());
                 }
                 return out;
@@ -482,7 +482,7 @@ int main() {
         require(ngram_numbered_sources(std::string("1: a") + '\0' + "b\n2: c\n3: d") ==
                     std::vector<std::string>{std::string("a") + '\0' + "b\nc\nd"},
                 "embedded NUL must not truncate a proposal source");
-        // tool_listings: the tool messages' numbered runs alone, in order, in the model's spelling, within a token budget.
+        // message_listings: the tool messages' numbered runs alone, in order, in the model's spelling, within a token budget.
         {
             namespace rs = infernix::runtime::speculative;
             using infernix::ChatMessage;
@@ -503,7 +503,7 @@ int main() {
             };
             const auto spelled = [&](rs::ListingText spelling, std::size_t most) {
                 std::vector<std::string> out;
-                for (const auto& tokens : rs::tool_listings(messages, most, spelling, bytes)) {
+                for (const auto& tokens : rs::message_listings(messages, most, spelling, bytes)) {
                     out.emplace_back();
                     for (const int token : tokens) { out.back().push_back(static_cast<char>(token)); }
                 }
@@ -517,6 +517,37 @@ int main() {
             require(spelled(rs::ListingText::Raw, 7) == std::vector<std::string>{first.substr(0, 2), "x\ny\nz"} &&
                         spelled(rs::ListingText::Raw, 5) == std::vector<std::string>{"x\ny\nz"} && spelled(rs::ListingText::Raw, 0).empty(),
                     "tool listings stop at the token budget, the newest result first in it");
+        }
+        {
+            namespace rs = infernix::runtime::speculative;
+            using infernix::ChatRole;
+            using rs::ListingText;
+            const std::string pad(90, 'w');
+            const auto formatted = "{\n  \"note\": \"hello \\\"world\\\" " + pad + "\",\n  \"a\": [ 2, -3.0e5 ]\n}\n";
+            const auto compact = "{\"note\":\"hello \\\"world\\\" " + pad + "\",\"a\":[2,-3.0e5]}";
+            require(rs::listing_sources(formatted, ChatRole::User, ListingText::Raw) == std::vector<std::string>{compact},
+                    "JSON compaction changed a string or number");
+            require(rs::listing_sources(formatted + "trailing", ChatRole::User, ListingText::Raw).empty(),
+                    "invalid JSON document compacted");
+            const auto block = "```python\n    if ok:\n        " + pad + "\n\n    done()\n```";
+            require(rs::listing_sources(block, ChatRole::User, ListingText::Raw) ==
+                        std::vector<std::string>{"if ok:\n    " + pad + "\n\ndone()\n"}, "dedent lost relative spacing");
+            require(rs::listing_sources(block.substr(0, block.size() - 3), ChatRole::Tool, ListingText::Raw).empty(),
+                    "unclosed fence yielded code");
+            const std::string hunk = "@@ -8,3 +8,3 @@ title\n first\n-old\n+  " + pad + "\n last\n";
+            const std::string after = "first\n  " + pad + "\nlast\n";
+            require(rs::listing_sources(hunk + hunk, ChatRole::User, ListingText::Raw) ==
+                        std::vector<std::string>{after, after}, "patch hunks did not stay separate");
+            require(rs::listing_sources(hunk.substr(0, hunk.size() - 6), ChatRole::Tool, ListingText::Raw).empty(),
+                    "incomplete patch hunk");
+            const auto result = "{\"text\":\"file\\n\\t\\\"name\\\"\\n" + pad + "\"}";
+            require(rs::listing_sources(result, ChatRole::Tool, ListingText::Raw) ==
+                        std::vector<std::string>{"file\n\t\"name\"\n" + pad}, "multiline JSON escapes lost");
+            require(rs::listing_sources("Read the file\n  " + result, ChatRole::User, ListingText::Raw) ==
+                        std::vector<std::string>{"file\n\t\"name\"\n" + pad}, "instruction before JSON source");
+            require(rs::listing_sources("[" + result.substr(9), ChatRole::User, ListingText::Raw).empty(),
+                    "unquoted text extracted");
+            require(rs::listing_sources(result, ChatRole::Assistant, ListingText::Raw).empty(), "assistant listing duplicated");
         }
         // ingest_latest: the latest sources that leave room for the history and the output, and a copy runs through them.
         {

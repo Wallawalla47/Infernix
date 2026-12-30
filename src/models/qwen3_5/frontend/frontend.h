@@ -39,7 +39,7 @@ struct FrontendOptions {
     // Cap on merged tokens a single image/video item may contribute; 0 leaves the
     // processor defaults untouched.
     std::uint32_t vision_max_merged_tokens = 32768;
-    // Copy drafting reads the prompt: its numbered tool listings are prepared as sources of their own.
+    // Copy drafting can use additional spellings of user and tool message text.
     bool ngram_sources_enabled             = false;
     // And preparation builds the request's index over the prompt and them (Qwen4's Program builds its own).
     bool ngram_index_enabled               = true;

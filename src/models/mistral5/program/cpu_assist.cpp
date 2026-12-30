@@ -224,7 +224,7 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
             options.kv_cache == KvCacheStorage::Int8Group64 && cpu.experts * stride >= 2 * link) {
             prices[1].pcie_expert_us *= 2;
             prices[2].pcie_expert_us *= 3;
-            // On a single lane, a short suffix with few misses can keep more
+            // On a single lane, calls through kResidentPromptColumns can keep more
             // work on the CPU instead of waiting for a small PCIe transfer.
             prices[3].pcie_expert_us *= plan_.lanes == 1 ? 8 : 3;
         }
@@ -248,7 +248,7 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
 
 const moe::MissCostParams* Program::prompt_prices(int columns) const {
     // Price the whole physical call, including other lanes sharing these copies.
-    return prompt_costs_device_ + (columns <= 64 ? 3 : columns <= 512 ? 2 : columns <= 1024 ? 1 : 0);
+    return prompt_costs_device_ + (columns <= kResidentPromptColumns ? 3 : columns <= 512 ? 2 : columns <= 1024 ? 1 : 0);
 }
 
 ops::MoeCpuChannel Program::prompt_channel(std::size_t bank, int columns, PromptExperts experts) const {

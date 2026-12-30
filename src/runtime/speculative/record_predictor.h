@@ -31,7 +31,7 @@ struct RecordSources {
     std::vector<std::string> texts;                               // the prompt's texts that may hold lists of records
 };
 
-// Whether a text may hold a list of records, cheaply: it has several objects with quoted names.
+// Whether a text may hold a list of objects, positional rows, key-value logs or a delimited table.
 [[nodiscard]] bool may_hold_records(std::string_view text) noexcept;
 
 class RecordPredictor {
@@ -80,6 +80,7 @@ private:
     // The list's field that a column of the reply's records is made from: the piece at `at` is that of record `record`.
     struct Source {
         std::int32_t field = -1;
+        std::uint16_t prefix = 0, suffix = 0; // fixed bytes around the field in the piece at 'at'
         std::size_t at     = 0;
         std::size_t record = 0;
     };

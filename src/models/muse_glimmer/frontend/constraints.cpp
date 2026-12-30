@@ -307,13 +307,13 @@ public:
     }
 
     // `content`: the JSON answer an auto choice may give instead of calls.
-    xgrammar::Grammar tool_turn(const ToolPolicy& policy, const std::optional<xgrammar::Grammar>& content) {
+    xgrammar::Grammar tool_turn(text::GrammarCompiler& compiler, const ToolPolicy& policy, const std::optional<xgrammar::Grammar>& content) {
         std::vector<std::int32_t> endings;
         if (!policy.required) {
             const std::int32_t body = content ? b_.AddRuleRef(xgrammar::SubGrammarAdder::Apply(&b_, *content)) : free_text("answer");
             endings.push_back(b_.AddSequence({opener("user"), token(kMessageBody), body}));
         }
-        if (!policy.tools.empty()) { endings.push_back(b_.AddSequence({b_.AddRuleRef(calls(policy))})); }
+        if (!policy.tools.empty()) { endings.push_back(b_.AddSequence({b_.AddRuleRef(calls(compiler, policy))})); }
         const std::int32_t ending = rule("ending", b_.AddChoices(endings));
         return finish(b_.AddSequence({lead(!policy.tools.empty() && !content), b_.AddRuleRef(ending)}));
     }
@@ -337,7 +337,7 @@ private:
         return b_.AddRepeatFromExpr("leads", b_.AddRuleRef(message), 0, -1);
     }
 
-    std::int32_t calls(const ToolPolicy& policy) {
+    std::int32_t calls(text::GrammarCompiler& compiler, const ToolPolicy& policy) {
         // Each invocation keeps its own recipient and name. Its parameter lines depend only
         // on the strict schema bytes (nullopt for a loose call) and always end at the same tag.
         // All parameter grammars here use the same XML delimiter and no extra exclusions.
@@ -346,7 +346,11 @@ private:
         const auto lines_for = [&](const DeclaredTool& tool) {
             const auto schema = tool.strict ? std::optional<std::string_view>(tool.parameters) : std::nullopt;
             const auto [it, added] = bodies.try_emplace(schema);
-            if (added) { it->second = xgrammar::SubGrammarAdder::Apply(&b_, parameters(tool), raw); }
+            if (added) {
+                const auto body = tool.strict ? compiler.tool_body("muse:" + tool.parameters, [&] { return parameters(tool); })
+                                              : parameters(tool);
+                it->second = xgrammar::SubGrammarAdder::Apply(&b_, body, raw);
+            }
             return it->second;
         };
         std::vector<std::int32_t> alternatives;
@@ -425,7 +429,7 @@ std::unique_ptr<text::GrammarSession> compile_turn_grammar(text::GrammarCompiler
             answer = std::move(grammar);
         }
         try {
-            return TurnBuilder().tool_turn(*tools, answer);
+            return TurnBuilder().tool_turn(compiler, *tools, answer);
         } catch (const xgrammar::LogFatalError& error) {
             refuse_tools(std::string("Muse Glimmer tool grammar: ") + error.what());
         }

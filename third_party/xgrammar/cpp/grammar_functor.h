@@ -317,6 +317,7 @@ class SubGrammarAdder {
     std::string name;
     int32_t id = -1;
   };
+  // This overload imports only rules reachable from the root.
   static int32_t Apply(GrammarBuilder* builder, const Grammar& sub_grammar, SharedRule& shared);
 };
 

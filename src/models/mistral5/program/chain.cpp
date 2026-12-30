@@ -123,6 +123,14 @@ int Program::propose_ahead(SequenceHandle s, int drafts, std::span<const PinnedU
         if (stage) { depth_policy_.extended(to - from, ms); }
         proposal_ms_ += ms;
         proposed_ = to;
+        // The target draws one token after the verified prefix. When that
+        // token looks like the end of the turn, omit later proposal stages.
+        const auto stop = std::find(proposed_ids() + from, proposed_ids() + to, lane(s).source->turn_end);
+        if (stop != proposed_ids() + to) {
+            const auto before = static_cast<int>(stop - proposed_ids());
+            if (!before) { return 0; }
+            return std::min(before, depth_policy_.choose(request, std::span(odds_).first(proposed_), proposal_ms_));
+        }
     }
     return depth_policy_.choose(request, std::span(odds_).first(proposed_), proposal_ms_);
 }
@@ -287,8 +295,10 @@ int Program::propose(const SparseMqaCall& target, bool runners, int from, int to
     }
     if (batch == 1 && plan_.auto_drafts && !runners) {
         const auto words = plan_.confidence.bind(backing_).slice(1, from, to - from);
-        const PinnedResult told{results_->data(), words.data, words.bytes()};
-        store_pinned_group({&told, 1}, stream);
+        const auto guesses = offered.slice(0, from, to - from);
+        const std::array<PinnedResult, 2> told{{{results_->data(), words.data, words.bytes()},
+                                                 {proposed_ids() + from, guesses.data, guesses.bytes()}}};
+        store_pinned_group(told, stream);
     }
     if (batch > 1) {
         auto verify = ids.view({width, batch});
@@ -451,8 +461,8 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
     auto winners = plan_.winners.bind(backing_).slice(0, 0, columns);
     auto offered = batch == 1 ? ids.slice(0, 1, drafts)
                               : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
-    // Proposals drawn before the verification are told here, those drawn inside its graph there (forward_body).
-    if (masked && copied.empty() && (ahead || (batch == 1 && plan_.draft_min_p > 0))) { tell_proposals(batch, drafts); }
+    // Automatic proposals already arrived with their confidence scores.
+    if (masked && copied.empty() && !ahead && batch == 1 && plan_.draft_min_p > 0) { tell_proposals(batch, drafts); }
     run(rows, width, true, true, true, provider, !copied.empty() || paths || ahead, paths, beside);
     std::array<std::uint64_t, kMaxLanes> dead{};
     std::array<int, kMaxVerifyColumns> unpackable;
@@ -461,9 +471,11 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
         // A grammar advances over the host's copy of the proposals, which come while the card verifies them.
         std::array<TokenId, kMaxLanes * kMaxDrafts> proposed{};
         if (copied.empty()) {
-            const auto from = std::chrono::steady_clock::now();
-            proposed_told_.synchronize();
-            wait_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count();
+            if (!ahead) {
+                const auto from = std::chrono::steady_clock::now();
+                proposed_told_.synchronize();
+                wait_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count();
+            }
             std::copy_n(proposed_ids(), batch * drafts, proposed.begin());
         } else {
             for (std::size_t b = 0; b < copied.size(); ++b) { std::ranges::copy(copied[b], proposed.begin() + static_cast<std::ptrdiff_t>(b) * drafts); }

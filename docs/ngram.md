@@ -201,11 +201,27 @@ array, the rows of a table or of a CSV file, a series of statements. Each field 
 - it counts by equal steps, as a number or inside a text such as `user_017`;
 - it follows a field of consecutive JSON objects or rows of a table in the prompt, even when the reply renames or reorders the fields or reverses the rows.
 
+JSON sources can be arrays of objects or positional rows such as [["east",12],["west",4],["north",8]].
+The predictor also looks inside a response envelope for such a list. Each positional field is identified by its index.
+
+A reply may also select rows by a repeated field such as status. For the first 16 fields the predictor
+tries groups of at least three rows with the same value, using short values (up to 64 bytes) and
+two to eight distinct values. Original lists take priority on equal evidence. Extra selections share
+a limit of 16 lists, 4,096 field copies and 256 KiB of value text per predictor, plus their indices.
+
 Table sources include single-line CSV records (with doubled quotes inside quoted values), tab-separated rows and
 Markdown rows with outer pipes. The predictor looks for at least three consecutive rows with the same separator and
 column count and at least two populated cells per row. It considers up to 64 columns, 4,096 bytes per field, 64 tables
 and 16,384 cells across a prompt. These limits apply only to draft sources. They do not truncate the prompt or limit
 the reply. Values from a table only contribute to a draft after matching fields in the generated text.
+
+A sequence of at least three logfmt rows can supply named fields. Each line needs the same
+number of distinct keys with nonempty values, in any order. Quoted values use JSON spelling.
+The table limits above also apply to those rows.
+
+Once other fields establish a row match, the predictor can also reuse fixed text around a variable
+value in a string or table cell. Two different values must fit the same prefix and suffix. A link
+made from an item code is one example.
 
 The draft ends before the first field that follows none. It is verified like a copy: every token is the model's own draw, and the text is
 the one that the model writes without drafts. With Inkling 2's drafters a list's draft takes a round only where it is longer than the
@@ -387,6 +403,13 @@ de-numbered source. Recognized separators include colon-space, tab, an arrow and
 an optional `L` prefix is supported. Indentation, CRLF and terminal newlines are preserved.
 Every model family takes them; Mistral 5 Nano and Inkling 2, whose tool calls carry JSON arguments, take them spelled as a JSON
 string, and with them the rest of each tool result of 64 bytes or more whose spelling differs there (a line break is `\n`).
+Additional copy sources can also come from user messages and tool results. Complete unified diff
+hunks supply their updated lines without patch markers. A multiline JSON string can supply
+decoded text with line breaks and quotes restored, for example the contents of a file returned
+by a tool. A multiline JSON document can also supply a compact copy, removing whitespace outside strings
+while preserving the original spelling of numbers and escapes. A fenced code block can supply
+a copy without the common leading whitespace of its nonblank lines. All four forms use ordinary
+text, including on models with JSON tool arguments.
 Like message content in the prompt, the source is tokenized as ordinary text: a control-token
 spelling in it stays text.
 The original tool message, target tokens, positions and prefix-cache identity are unchanged.

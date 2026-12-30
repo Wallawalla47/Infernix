@@ -452,7 +452,7 @@ struct Lane {
     std::vector<std::uint32_t> forced; // the positions in `tokens` of forced tokens (the penalties count sampled ones)
     std::shared_ptr<const std::vector<PromptImage>> images; // the prompt's images (null: none)
     std::uint64_t image_key = 0;                            // the key of all of them (BasePlanImpl)
-    std::shared_ptr<const std::vector<std::vector<TokenId>>> listings; // the prompt's numbered tool listings (null: none)
+    std::shared_ptr<const std::vector<std::vector<TokenId>>> listings; // the prompt's extra copy sources (null: none)
     std::shared_ptr<const runtime::speculative::RecordSources> records; // for the reply's lists (null: none)
     std::uint32_t prompt_tokens = 0;
     std::uint32_t processed     = 0; // positions whose state the lane holds

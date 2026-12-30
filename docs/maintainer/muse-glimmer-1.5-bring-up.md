@@ -127,6 +127,9 @@ drafter ranks 3, 7 or 15 of its block's positions, whichever pays. Where plain r
 drafter again after 2, 4, 8 and then every 16 rounds; it leaves single lanes out of a proposal in the same way. A fixed `--draft-tokens N`
 verifies chains, whose drafts go from the drafter to the call on the device.
 
+A tree reserves no node for `<|eot|>`. Its parent can already draw that token, and other continuations can use
+the column. The stop policy still decides whether to continue with another round.
+
 With one lane, startup times each tree width twice and keeps the faster measurement. Below 8,192
 tokens the first live measurement updates that estimate with the same moving average as subsequent
 rounds. A single stall can otherwise make a narrow tree look so expensive it is never tried again.
@@ -158,6 +161,10 @@ After a control closes reasoning at `<|start|>assistant`, ordinary decode can ve
 output session permits up to three draws here. Reopening reasoning requires at least two tokens for ` to=self` and a separate
 `<|message|>`. The frontend checks the vocabulary once at load and reduces the limit to two if one token can spell that recipient.
 The model can still choose a tool, an answer or more reasoning. The reproducible route keeps its existing limit.
+
+With a single lane, adaptive DFlash2 and header verification, a short reasoning close can also carry the proposal
+` to=user`. The target checks it using reply arithmetic and stops at the first difference. Only the committed prefix
+enters the drafter history. Media, step constraints, penalties and a cut prompt keep their separate calls.
 
 The drafter ranks its candidates through a 2-bit copy of the output head and computes exact logits for the survivors
 (`--no-head-screens` turns that off); the drafts are the same. `--ngram-draft-tokens` also proposes text copied from the request

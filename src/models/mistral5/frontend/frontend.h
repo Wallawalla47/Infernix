@@ -65,7 +65,7 @@ struct FrontendOptions {
     std::size_t media_cache_bytes          = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes           = kDefaultMediaLiveBytes;
     std::uint32_t media_preprocess_threads = 0;
-    bool listings                          = false; // prompts carry their numbered tool listings for copy drafting
+    bool listings                          = false; // prompts carry extra copy sources from messages
 };
 
 // One image of a prompt: its tokens [first_token, first_token + tokens) and its processed pixels, which the media
@@ -116,7 +116,7 @@ struct PreparedPromptData {
     // requests that share the system prompt and tools), and a continued message's start (tap_planner.h).
     std::vector<runtime::prefix_cache::TapHint> tap_hints;
     std::vector<runtime::prefix_cache::TapExclusion> media_exclusions;
-    // The numbered tool listings without their numbers, spelled as a tool call's JSON arguments hold them (ngram_listings.h).
+    // Extra copy sources from messages, including the JSON spelling of tool arguments (ngram_listings.h).
     std::vector<std::vector<TokenId>> listings;
     std::shared_ptr<const runtime::speculative::RecordSources> records; // for the reply's lists (record_predictor.h); null: none
     [[nodiscard]] bool can_restore(std::uint32_t frontier) const noexcept;
@@ -131,6 +131,7 @@ struct PreparedPromptData {
     bool reasoning_opened = false;
     // The prompt ends with the empty [THINK][/THINK] (PromptOptions::open_answer): the reply is its answer.
     bool answer_opened = false;
+    TokenId turn_end = -1; // predicted stop for a chat turn, absent for raw tokens
     PromptPreparationStats stats;
 };
 

@@ -497,7 +497,20 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
             // (draft_length.h). The proposal staged only column 0's n-gram rows.
             if (batch == 1 && !from_ngram_[0] && extents[0] > 0) {
                 extents[0] = std::min(extents[0], dflash_confident_[0]);
-                if (options_.auto_draft_length) { extents[0] = dflash2_auto_length(lanes_[lanes[0]], extents[0]); }
+                if (options_.auto_draft_length) {
+                    extents[0] = dflash2_auto_length(lanes_[lanes[0]], extents[0]);
+                    // Changing a sampled proposal length can change which
+                    // random draw is consumed by rejection sampling.
+                    if (options_.resident_experts && lanes_[lanes[0]].sampling.temperature == 0 && extents[0] > 1) {
+                        // The target draws one token beyond the verified prefix.
+                        // Let that draw decide a predicted end of turn. Keep
+                        // the first draft so we can use the staged verification
+                        // even when the first guess is the end token itself.
+                        const auto first = drafts_[0].begin();
+                        const auto stop = std::find(first, first + extents[0], options_.gate_end_token);
+                        extents[0] = std::max(1, static_cast<int>(stop - first));
+                    }
+                }
                 drafts_[0].resize(static_cast<std::size_t>(extents[0]));
                 width = 1 + extents[0];
             } else if (batch >= 2 && options_.auto_draft_length) {

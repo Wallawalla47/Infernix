@@ -786,7 +786,12 @@ CommitResult Program::commit(PendingBatch&& batch, std::span<const runtime::Comm
         }
         if (d.terminal) { row.disposition = runtime::CommitDisposition::Finishable; }
     }
-    if (drafter_ && enters && trees) {
+    if (drafter_ && enters && batch.control_) {
+        // The pending control inputs precede the anchor. Rejected header
+        // columns must not displace any live drafter context.
+        const auto& c = columns[0];
+        drafter_->append(c.lane, c.first - batch.control_, c.count + batch.control_, taps(), device_.stream);
+    } else if (drafter_ && enters && trees) {
         for (std::size_t i = 0; i < decisions.size(); ++i) {
             paths[i] = {columns[i].lane, columns[i].first, batch.paths_.first[i], std::span(batch.paths_.of[i]).first(columns[i].count)};
         }

@@ -1,7 +1,5 @@
 #include "models/bounded_text.h"
 
-#include "models/output_text.h"
-
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -157,36 +155,52 @@ BoundedTextTokens::BoundedTextTokens(std::shared_ptr<const std::vector<std::stri
     const std::vector<std::string>& tokens = *vocabulary_;
     continues_.resize(terminator_.size());
     null_.resize(kNull.size() + 1);
-    std::vector<Token> tabled;
-    for (std::size_t at = 0; at < tokens.size(); ++at) {
-        const std::string& bytes = tokens[at];
-        if (bytes.empty()) { continue; }
-        const auto id = static_cast<std::int32_t>(at);
-        for (std::size_t held = 1; held < terminator_.size(); ++held) {
-            if (bytes.front() == terminator_[held]) { continues_[held].push_back(id); }
-        }
-        for (std::size_t spelled = 0; spelled < kNull.size(); ++spelled) {
-            if (kNull.substr(spelled).starts_with(bytes)) { null_[spelled].push_back(id); }
-        }
-        if (bytes.find(terminator_) != std::string::npos) {
-            ends_.push_back(id);
-            continue;
-        }
-        const Token token{id, static_cast<std::int32_t>(std::ranges::count_if(bytes, begins_character)),
-                          static_cast<std::int32_t>(longest_suffix_prefix(bytes, terminator_))};
-        longest_ = std::max<std::int64_t>(longest_, token.characters);
-        if (token.held != 0) {
-            begins_.push_back(token);
-        } else if (token.characters > kTabled) {
-            long_.push_back(token);
-        } else {
-            tabled.push_back(token);
-        }
-    }
     const std::size_t words = (tokens.size() + 31) / 32;
     fits_.assign(static_cast<std::size_t>(kTabled) + 2, std::vector<std::uint32_t>(words, ~std::uint32_t{0}));
-    for (const Token& token : tabled) {
-        for (std::int32_t n = 0; n <= token.characters; ++n) { clear(fits_[static_cast<std::size_t>(n)], token.id); }
+    std::array<std::vector<std::size_t>, 256> offsets;
+    for (std::size_t held = 1; held < terminator_.size(); ++held) {
+        offsets[static_cast<unsigned char>(terminator_[held])].push_back(held);
+    }
+    for (std::size_t at = 0; at < tokens.size(); ++at) {
+        const std::string_view bytes = tokens[at];
+        if (bytes.empty()) { continue; }
+        const auto id = static_cast<std::int32_t>(at);
+        for (const auto held : offsets[static_cast<unsigned char>(bytes.front())]) { continues_[held].push_back(id); }
+        if (bytes.size() <= kNull.size()) {
+            for (std::size_t spelled = 0; spelled + bytes.size() <= kNull.size(); ++spelled) {
+                if (kNull.substr(spelled).starts_with(bytes)) { null_[spelled].push_back(id); }
+            }
+        }
+        // Only the last occurrence of the first marker byte can begin
+        // a partial terminator. No other byte of the marker repeats it.
+        std::int32_t characters = 0;
+        std::size_t last = std::string_view::npos;
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            characters += begins_character(bytes[i]);
+            if (bytes[i] == terminator_.front()) { last = i; }
+        }
+        std::int32_t held = 0;
+        if (last != std::string_view::npos) {
+            if (bytes.find(terminator_) != std::string_view::npos) {
+                ends_.push_back(id);
+                continue;
+            }
+            if (std::string_view(terminator_).starts_with(bytes.substr(last))) {
+                held = static_cast<std::int32_t>(bytes.size() - last);
+            }
+        }
+        longest_ = std::max<std::int64_t>(longest_, characters);
+        if (held != 0) {
+            begins_.push_back({id, characters, held});
+        } else if (characters > kTabled) {
+            long_.push_back({id, characters, 0});
+        } else {
+            clear(fits_[static_cast<std::size_t>(characters)], id);
+        }
+    }
+    // A token that exceeds a limit also exceeds every smaller limit.
+    for (std::size_t n = kTabled; n > 0; --n) {
+        for (std::size_t w = 0; w < words; ++w) { fits_[n - 1][w] &= fits_[n][w]; }
     }
 }
 

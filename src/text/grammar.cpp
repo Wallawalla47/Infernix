@@ -405,6 +405,14 @@ public:
     std::unordered_set<std::string> checked;
     std::deque<std::string> checked_order;
     std::size_t checked_bytes = 0;
+    struct Body {
+        std::string key;
+        xgrammar::Grammar grammar;
+        std::size_t bytes;
+    };
+    std::mutex bodies_mutex;
+    std::deque<Body> bodies;
+    std::size_t body_bytes = 0;
     xgrammar::TokenizerInfo tokenizer;
     xgrammar::GrammarCompiler compiler;
 
@@ -787,6 +795,32 @@ GrammarCompiler::native_session(std::unique_ptr<GrammarStateConstraint> companio
     }
     session->companion->confirm();
     return std::unique_ptr<GrammarSession>(new GrammarSession(std::move(session)));
+}
+
+xgrammar::Grammar GrammarCompiler::tool_body(std::string key, const std::function<xgrammar::Grammar()>& make) {
+    constexpr std::size_t budget = std::size_t{4} << 20;
+    if (key.size() > budget) { return make(); }
+    const auto find = [&] { return std::ranges::find(impl_->bodies, key, &Impl::Body::key); };
+    {
+        const std::lock_guard lock(impl_->bodies_mutex);
+        if (const auto it = find(); it != impl_->bodies.end()) { return it->grammar; }
+    }
+    // A failure belongs to this declaration. Never share it with a
+    // request that names another tool or uses another source index.
+    auto grammar = make();
+    const auto bytes = sizeof(Impl::Body) + key.size() + MemorySize(*grammar.ImplPtr());
+    if (bytes <= budget) {
+        const std::lock_guard lock(impl_->bodies_mutex);
+        if (find() == impl_->bodies.end()) {
+            impl_->bodies.push_back({std::move(key), grammar, bytes});
+            impl_->body_bytes += bytes;
+            while (impl_->body_bytes > budget || impl_->bodies.size() > 64) {
+                impl_->body_bytes -= impl_->bodies.front().bytes;
+                impl_->bodies.pop_front();
+            }
+        }
+    }
+    return grammar;
 }
 
 void GrammarCompiler::checked(std::string_view key, const std::function<void()>& check) {

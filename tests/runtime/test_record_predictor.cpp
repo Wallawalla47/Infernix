@@ -158,6 +158,40 @@ void test_prompt_tables() {
     const auto id = [](int i) { return std::to_string(10000 + i * 6181 % 89001); };
     const auto amount = [](int i) { return std::to_string(100 + i * 331 % 899); };
     const auto reply = [&](int i) { return "{\"price\":" + amount(i) + ",\"key\":\"" + id(i) + "\"},\n"; };
+    const auto records = [&](bool positional) {
+        std::string result = "{\"result\":{\"rows\":[";
+        for (int i = 0; i < 40; ++i) {
+            if (i) { result += ",\r\n "; }
+            result += positional ? "[\"" + id(i) + "\",null," + amount(i) + "]"
+                                 : "{\"code\":\"" + id(i) + "\",\"amount\":" + amount(i) + "}";
+        }
+        return result + "]}}";
+    };
+    for (bool positional : {false, true}) {
+        const std::string wrapped = records(positional);
+        require(may_hold_records(wrapped), "rows inside a tool response missed");
+        expect("reordered fields inside a tool response", replay(repeated(40, reply), {wrapped}), 7.0, 0.95);
+    }
+    const auto log = repeated(40, [&](int i) {
+        const auto code = "code=" + id(i), cost = "cost=" + amount(i);
+        return (i % 2 ? code + " " + cost : cost + "  " + code) + " location=\"New York\"\r\n";
+    });
+    require(may_hold_records(log), "keyed log rows missed");
+    require(!may_hold_records("x=2 y=4\nx=3 x=4\nx=4 y=8\n"), "duplicate key accepted");
+    require(!may_hold_records("x=2 y=4\nx=3 y=\"4\nx=4 y=8\n"), "broken quoted value accepted");
+    expect("reordered log fields", replay(repeated(40, reply), {log}), 7.0, 0.95);
+    const auto links = repeated(40, [&](int i) {
+        return "{\"cost\":" + amount(i) + ",\"link\":\"https://example.org/art/" + id(i) + "/edit\"},\n";
+    });
+    expect("links made from a field", replay(links, {records(false)}), 7.0, 0.95);
+    const auto filtered = repeated(80, [&](int i) {
+        const bool open = (i % 2 == 0) != (i % 10 == 4 || i % 10 == 5);
+        return "{\"key\":\"" + id(i) + "\",\"price\":" + amount(i) +
+               ",\"open\":" + (open ? "true" : "false") + "}\n";
+    });
+    const auto picks = repeated(40, [&](int i) { return reply(2 * i + (i % 5 == 2 ? 1 : 0)); });
+    expect("filter by one property", replay(picks, {filtered}), 6.0, 0.88);
+    require(!may_hold_records("[1,2], [3,4]"), "only two positional records");
     for (const char sep : {',', '\t', '|'}) {
         const std::string input = "Convert these rows:\n" + repeated(40, [&](int i) {
             const std::string left = sep == '|' ? "| " : "";

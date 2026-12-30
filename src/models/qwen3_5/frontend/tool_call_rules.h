@@ -8,6 +8,9 @@
 
 namespace infernix::models::qwen3_5::frontend {
 
+// Build the request-independent table on the Engine's optional vocabulary warm-up thread.
+void warm_tool_framing(const text::GrammarCompiler& compiler, std::int32_t tool_call_token);
+
 // The constrained tool route's reader of the whole output (tool_call_rules.cpp; a native companion, its session's only
 // reader) for `contract`'s calls, the model's `<tool_call>` token and the reasoning framing (its close token and
 // separator; the reasoning may not write the `<tool_call>` token). Its masks are the decoder's reading of the calls:

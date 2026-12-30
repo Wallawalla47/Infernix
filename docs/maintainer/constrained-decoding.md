@@ -228,6 +228,21 @@ it does not infer semantics by treating every control token as an ordinary strin
 
 ### 3.4 Compile sharing and memory
 
+The fixed Qwen and Muse XML tool formats each build their common grammar rules once. Each schema
+receives its own copy of those rules before resolving references or adding properties. A custom
+format, spacing or exclusion set builds its own rules. When combining tool grammars with a shared
+built-in rule, import only rules reachable from each root, including lookahead and repetition.
+
+Qwen also remembers successful validation of a strict parameter schema by exact grammar input in
+the bounded validation cache. A different tool set can reuse that check. Errors still refer to the
+current declaration, and relaxed schemas used for matching never substitute for validation.
+
+Qwen and Muse can reuse parameter grammars across changes in the set of strict tools. The key
+distinguishes the XML format and exact schema input. Only successful conversions enter this
+per-compiler FIFO (64 bodies or an estimated 4 MiB including keys, whichever comes first).
+Assemblers read those grammars without sharing mutable
+matcher state. A failed conversion still reports the current declaration.
+
 Each Frontend holds a compiler/cache bound to its vocabulary. A CompiledGrammar is immutable and the
 OutputSession holds a shared reference.
 
@@ -487,7 +502,9 @@ decoder then refused in the committed call (RE-01 stages 2 and 3).
 
 A raw value whose schema bounds its length alone (`minLength`, `maxLength`, null beside them allowed) is
 counted: the companion follows the value to its terminator and allows the tokens that leave a value within
-the bounds possible (`models/bounded_text.h`, one table per vocabulary; far from the bounds a comparison).
+the bounds possible (`models/bounded_text.h`). For each terminator the vocabulary table groups plain tokens
+by character count and combines the masks from longer lengths down to shorter ones. Away from the bounds
+a comparison suffices.
 Nothing compiles for it, and the grammars below take it for free text. Until 2026-12-25 it was a grammar
 too, one rule for each length and each part of the terminator: 142 s of compile at 1,000 characters, and a
 refusal above 5,000. Muse Glimmer counts such values in its calls' companion in the same way.
@@ -514,10 +531,13 @@ once per schema: `GrammarCompiler::checked`). A tool request with neither compil
 only when a strict value or the answer begins was considered (2026-12-04) and not built: a wait in the
 middle of decode would hold the whole round's batch, and no recorded agentic request had strict tools.
 
-How each vocabulary token reads from each framing state comes from a table built on first use and shared
-by every request (`CallFramingTable`, through `GrammarCompiler::derived`), which also lists the tokens
+How each vocabulary token reads from each framing state comes from a table built on the optional
+vocabulary warm-up thread or on first use, whichever comes first. The shared `CallFramingTable`
+(obtained through `GrammarCompiler::derived`) also lists the tokens
 that leave a value; a finite name set (function names, a strict call's next names, a declared call's
-names not given) is read through an index of the byte-sorted vocabulary. A mask reads live only the
+names not given) is read through an index of the byte-sorted vocabulary. At a UTF-8 character boundary
+the table lists invalid tokens. Within a character it lists the valid tokens, which must start with a
+continuation byte. A mask reads live only the
 tokens whose reading depends on a decision: the table assumes each decision taken whose refusal the
 framing reads as invalid anyway (every one but a declared call's deferred line), so a token the framing
 refuses after it, such as `</div>` where `</function>` may come, is refused without a live read; the

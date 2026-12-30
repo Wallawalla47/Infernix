@@ -1036,8 +1036,7 @@ public:
         }
         const std::size_t held = lane.proposer->begin(lane.history);
         lane.proposer->append(std::span<const std::int32_t>(lane.history).subspan(held));
-        // Then the prompt's numbered tool listings without their numbers (PreparedPromptData::ngram_sources), at which a
-        // copy of listed code would end line by line.
+        // Extra spellings from messages, such as code without line numbers.
         if (lane.prompt) {
             const auto& prompt = qwen3_5::PreparedPromptAccess::view(*lane.prompt);
             lane.proposer->ingest_latest(prompt.ngram_sources, lane.history.size());

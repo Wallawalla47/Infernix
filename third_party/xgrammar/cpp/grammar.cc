@@ -32,7 +32,9 @@ std::size_t MemorySize(const Grammar::Impl& impl) {
   return impl.rules_.size() * sizeof(Grammar::Impl::Rule) +
          impl.suffix_stop_infos_.size() * sizeof(Grammar::Impl::SuffixStopInfo) +
          MemorySize(impl.grammar_expr_data_) + MemorySize(impl.grammar_expr_indptr_) +
-         MemorySize(impl.complete_fsm) + MemorySize(impl.per_rule_fsms) +
+         // A grammar retained for composition has no compiled automaton yet.
+         (impl.complete_fsm.IsNull() ? 0 : MemorySize(impl.complete_fsm)) +
+         MemorySize(impl.per_rule_fsms) +
          MemorySize(impl.allow_empty_rule_ids) + impl.matching.state_flags.size() +
          impl.matching.rule_is_nullable.size();
 }

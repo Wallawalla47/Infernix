@@ -143,6 +143,13 @@ void copied_trees() {
         require(tree->size() == 64 && near(tree->expected(64), tokens, 1e-3), "a sure copy is not verified whole");
         for (std::uint32_t n = 1; n < 64; ++n) { require(tree->node(n).token == text[n - 1] && tree->node(n).copy == 0 && tree->node(n).law < 0, "a copy's nodes"); }
     }
+    { // The parent draws a predicted end. A different continuation remains useful.
+        const std::array<TreeCopy, 2> copies{TreeCopy{.tokens = text, .rate = 0.7}, TreeCopy{.tokens = other, .rate = 0.7}};
+        tree->build({.anchor = 1, .stop = text[2], .copies = copies}, record);
+        require(tree->size() > 3 && tree->node(3).token == other[2], "a stop displaced a continuing branch");
+        tree->build({.anchor = 1, .stop = text[0], .copies = copies}, record);
+        require(tree->size() == 1, "draft past a predicted end");
+    }
     { // two that part after two tokens: one path, then the second where the first is wrong
         const std::array<TreeCopy, 2> copies{TreeCopy{.tokens = text, .rate = 0.7}, TreeCopy{.tokens = other, .rate = 0.7}};
         const DraftTree::Source source{.anchor = 1, .copies = copies, .second = 0.5};

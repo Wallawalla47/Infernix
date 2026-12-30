@@ -1057,6 +1057,28 @@ void check_open_names(const Vocabulary& vocabulary, infernix::text::GrammarCompi
     std::cout << vocabulary.name << ": open names checked\n";
 }
 
+void check_moved_tool_errors() {
+    const auto vocabulary = synthetic();
+    infernix::text::GrammarCompiler compiler(vocabulary.tokens, vocabulary.eos, 32 * 1024 * 1024);
+    auto calls = *contract(false, {});
+    (void)frontend::compile_tool_values(compiler, calls);
+    auto& tool = calls.tools.front();
+    tool.schema_json = R"({"type":"object","properties":{"x":{"type":"invalid"}}})";
+    tool.grammar_schema_json = tool.schema_json;
+    for (std::size_t i : {1U, 3U}) {
+        tool.name = "changed" + std::to_string(i);
+        tool.declaration_index = i;
+        try {
+            (void)frontend::compile_tool_values(compiler, calls);
+            require(false, "a changed schema escaped validation");
+        } catch (const infernix::RequestError& error) {
+            require(error.pointer().starts_with("/" + std::to_string(i) + "/parameters") &&
+                        std::string_view(error.what()).find(tool.name) != std::string_view::npos,
+                    "a schema error named the wrong tool");
+        }
+    }
+}
+
 void check_spelling_order() {
     // Stop tokens can have bytes. Empty markers and the tool opener are not name prefixes.
     const std::vector<std::string> tokens{"thing", "", "the", "<tool_call>", "th", "th", "\xFF", "a", "<to"};
@@ -1092,6 +1114,7 @@ void check(const Vocabulary& vocabulary, bool every_depth) {
 int main() {
     try {
         check_spelling_order();
+        check_moved_tool_errors();
         client_strict_values();
         check(synthetic(), true);
         if (const std::optional<Vocabulary> vocabulary = real()) {

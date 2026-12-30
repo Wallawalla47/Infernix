@@ -760,6 +760,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     }
     data->inst = impl_->tokens.inst;
     data->inst_end = impl_->tokens.inst_end;
+    data->turn_end = impl_->tokens.eos;
     data->gate_thinking = !data->answer_opened && encoded.effort != Effort::Low;
     data->gateable = input.options.continuation != PromptContinuationMode::NextTurnHistory;
     const bool continued = input.options.continuation == PromptContinuationMode::ContinueFinalAssistant;
@@ -792,7 +793,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     data->block_hashes = runtime::prefix_cache::block_lookup_hashes(data->token_ids, data->block_extras);
     if (impl_->listings) {
         check_control(&control, "copy sources");
-        data->listings = runtime::speculative::tool_listings(
+        data->listings = runtime::speculative::message_listings(
             input.messages, impl_->max_context, runtime::speculative::ListingText::JsonString,
             [&](std::string_view text, std::size_t most) {
                 return impl_->tokenizer->encode(text, {.parse_added_tokens = false, .max_tokens = most});

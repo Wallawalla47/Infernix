@@ -77,7 +77,8 @@ int main(int argc, char** argv) {
         return 77;
     }
     try {
-        if (argc != 2) { throw std::invalid_argument("usage: test_program_real <fixtures directory>"); }
+        const bool controls = argc == 3 && std::string_view(argv[2]) == "--controls";
+        if (argc != 2 && !controls) { throw std::invalid_argument("usage: test_program_real <fixtures directory> [--controls]"); }
         std::ifstream file(std::string(argv[1]) + "/muse_reference_top16.json");
         const auto fixture = nlohmann::json::parse(file);
         std::vector<TokenId> text;
@@ -99,6 +100,46 @@ int main(int argc, char** argv) {
         options.speculative.ngram_session_bytes   = 32ULL << 20;
         options.context_cache.host_capacity_bytes = 2ULL << 30;
         DeviceContext device(options.device);
+        if (controls) {
+            options.max_concurrency = 1;
+            options.fast_paths = true;
+            options.fast_path_candidates = {FastPath::PromptHeaders};
+            options.kv_cache = KvCacheStorage::Int8Group64;
+            const auto controlled = construct_muse_glimmer(options, device);
+            Program& program = *controlled.instance->program;
+            Driver driver(program, controlled.instance->frontend);
+            for (const float temperature : {0.0F, 0.7F}) {
+                const auto run = [&](std::vector<TokenId> recipient, std::size_t draws, bool replay) {
+                    Request r;
+                    r.ids.assign(text.begin(), text.begin() + 253);
+                    r.tokens = 36;
+                    r.sampling.temperature = temperature;
+                    r.sampling.top_k = 20;
+                    r.sampling.top_p = 0.95F;
+                    r.sampling.seed = 42;
+                    r.recipient = std::move(recipient);
+                    driver.start(r, 0);
+                    const std::array<TokenId, 3> close{kEndMessage, kMessageStart, 140680}; // assistant
+                    program.append_forced_tokens({&r.sequence, 1}, close, close.size(), {});
+                    r.out.insert(r.out.end(), close.begin(), close.end());
+                    Request* const row = &r;
+                    driver.round({&row, 1});
+                    if (draws && r.out.size() != 4 + draws) { throw std::runtime_error("wrong recipient acceptance"); }
+                    if (replay) { driver.replay(r, 0); }
+                    driver.run({&row, 1});
+                    return r;
+                };
+                const auto want = run({}, 0, false);
+                for (std::size_t matched : {0, 1, 2}) {
+                    std::vector<TokenId> proposal{want.out.at(4), want.out.at(5)};
+                    if (matched < 2) { proposal[matched] = proposal[matched] == 1000 ? 1001 : 1000; }
+                    for (bool replay : {false, true}) {
+                        same(want, run(proposal, matched + 1, replay), replay ? "replayed recipient" : "recipient");
+                    }
+                }
+            }
+            return failed ? 1 : 0;
+        }
         auto load        = construct_muse_glimmer(options, device);
         Program& drafted = *load.instance->program;
         const auto& frontend = load.instance->frontend;

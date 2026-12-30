@@ -101,7 +101,7 @@ public:
     [[nodiscard]] const std::vector<std::int32_t>& empty_tokens() const noexcept { return empty_; }
 
 private:
-    // The tokens a UTF-8 state refuses or allows, as the smaller list.
+    // The refused tokens at a character boundary, the allowed tokens inside a character.
     struct Utf8Tokens {
         bool allowed_list = false;
         std::vector<std::int32_t> tokens;

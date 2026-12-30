@@ -537,6 +537,8 @@ class JSONSchemaConverter {
 
  protected:
   GenerateCacheManager rule_cache_manager_;
+  Grammar ConvertRoot(const SchemaSpecPtr& spec);
+  void SetResolver(RefResolver resolver) { ref_resolver_ = std::move(resolver); }
 
  private:
   void AddHelperRules();

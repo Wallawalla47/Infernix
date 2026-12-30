@@ -43,7 +43,7 @@ void short_prompts(const char* file) {
     request.execution.constraint.capture_logits = true;
     request.output.raw = true;
     request.stop.include_model_defaults = false;
-    for (int n : {32, 64, 65}) {
+    for (int n : {32, 64, 65, 96, 128}) {
         std::vector<TokenId> prompt(n);
         for (int i = 0; i < n; ++i) { prompt[i] = 2000 + (7919 * i + 37 * n) % 220000; }
         const auto before = engine.runtime_stats().expert_cache.value_or(ExpertCacheTotals{});

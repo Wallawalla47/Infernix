@@ -206,3 +206,6 @@ infernix_add_test(infernix_muse_glimmer_program_real_test GPU
   LIBRARIES infernix_engine infernix_model_runtime infernix_ops infernix_core infernix::json
   ARGS "${CMAKE_CURRENT_LIST_DIR}/fixtures")
 set_tests_properties(infernix_muse_glimmer_program_real_test PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME infernix_muse_glimmer_controls_real_test
+  COMMAND infernix_muse_glimmer_program_real_test "${CMAKE_CURRENT_LIST_DIR}/fixtures" --controls)
+set_tests_properties(infernix_muse_glimmer_controls_real_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)

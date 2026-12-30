@@ -242,6 +242,7 @@ private:
 constexpr std::size_t kTableColumns = 64;
 struct TableRow {
     std::array<std::string_view, kTableColumns> fields;
+    std::array<std::string_view, kTableColumns> keys; // logfmt only
     std::size_t count = 0;
     char delimiter = 0;
 };
@@ -252,6 +253,40 @@ std::string_view trim_cell(std::string_view s) noexcept {
     return s;
 }
 
+// A logfmt source can change the order of its fields. Keep the names
+// until matching rows have been found. Quoted values use JSON spelling.
+bool log_row(std::string_view line, TableRow& row) noexcept {
+    row.delimiter = '=';
+    while (!line.empty()) {
+        if (row.count == kTableColumns || !letter(line.front())) { return false; }
+        std::size_t i = 1;
+        while (i < line.size() && (letter(line[i]) || digit(line[i]) || line[i] == '.' || line[i] == '-')) { ++i; }
+        if (i > 128 || i == line.size() || line[i] != '=') { return false; }
+        const auto key = line.substr(0, i);
+        for (std::size_t j = 0; j < row.count; ++j) {
+            if (row.keys[j] == key) { return false; }
+        }
+        row.keys[row.count] = key;
+        line.remove_prefix(i + 1);
+        if (line.empty()) { return false; }
+        if (line.front() == '"') {
+            std::size_t scan = 1;
+            const auto end = string_end(line, 0, scan);
+            if (end == 0 || end == line.npos || end == 2 || (end < line.size() && !blank(line[end]))) { return false; }
+            row.fields[row.count++] = line.substr(1, end - 2);
+            line.remove_prefix(end);
+        } else {
+            const auto end = std::min(line.size(), line.find_first_of(" \t"));
+            const auto value = line.substr(0, end);
+            if (end == 0 || end > kMostString || value.find_first_of("\"\\") != value.npos) { return false; }
+            row.fields[row.count++] = value;
+            line.remove_prefix(end);
+        }
+        while (!line.empty() && blank(line.front())) { line.remove_prefix(1); }
+    }
+    return row.count >= 2;
+}
+
 bool table_row(std::string_view line, TableRow& row) noexcept {
     line = trim_cell(line);
     if (line.empty() || line.front() == '{' || line.front() == '[') { return false; }
@@ -259,6 +294,8 @@ bool table_row(std::string_view line, TableRow& row) noexcept {
     if (line.front() == '|' && line.back() == '|' && line.size() > 2) {
         row.delimiter = '|';
         line = line.substr(1, line.size() - 2);
+    } else if (line.find('=') != line.npos && log_row(line, row)) {
+        return true;
     } else if (line.find('\t') != line.npos) {
         row.delimiter = '\t';
     } else if (line.find(',') != line.npos) {
@@ -267,6 +304,7 @@ bool table_row(std::string_view line, TableRow& row) noexcept {
         return false;
     }
 
+    row.count = 0;
     std::size_t filled = 0;
     for (;;) {
         if (row.count == kTableColumns) { return false; }
@@ -344,7 +382,17 @@ bool may_hold_records(std::string_view text) noexcept {
         while (next < text.size() && (blank(text[next]) || text[next] == '\n' || text[next] == '\r')) { ++next; }
         objects += next < text.size() && text[next] == '"' ? 1 : 0;
     }
-    return objects == 3 || read_tables(text, [](const TableRow&, bool) { return true; });
+    if (objects == 3) { return true; }
+    // Positional rows in an API result, e.g. [[...], [...], [...]].
+    // A bracket alone is common in prose and code. Require two joins.
+    int joins = 0;
+    for (auto at = text.find(']'); at != text.npos; at = text.find(']', at + 1)) {
+        auto next = text.find_first_not_of(" \t\r\n", at + 1);
+        if (next == text.npos || text[next] != ',') { continue; }
+        next = text.find_first_not_of(" \t\r\n", next + 1);
+        if (next != text.npos && text[next] == '[' && ++joins == 2) { return true; }
+    }
+    return read_tables(text, [](const TableRow&, bool) { return true; });
 }
 
 void RecordPredictor::restart() {
@@ -612,6 +660,13 @@ std::optional<std::string> RecordPredictor::from_list(std::size_t index, Kind ki
     const auto record = static_cast<std::ptrdiff_t>(source.record) + step_ * static_cast<std::ptrdiff_t>((index - source.at) / period_);
     const std::string* value = list.value(record, static_cast<std::uint32_t>(source.field));
     if (value == nullptr) { return std::nullopt; }
+    if (source.prefix || source.suffix) {
+        const auto pattern = text(pieces_[source.at]);
+        std::string out(pattern.substr(0, source.prefix));
+        out += *value;
+        out += pattern.substr(pattern.size() - source.suffix);
+        return out;
+    }
     return kind == Kind::String ? std::optional('"' + *value + '"') : plain(*value);
 }
 
@@ -641,7 +696,10 @@ void RecordPredictor::find_sources() {
                  plain(*value) == inside(i)));
     };
     const auto varies = [&](std::size_t i) { return pieces_[i].kind != Kind::Mark && pieces_[i].kind != Kind::Pad; };
-    if (columns_.empty()) {
+    // A filtered list may initially agree with a contiguous run. If
+    // that alignment failed, let later records establish a new one.
+    if (std::ranges::none_of(columns_, [](const Source& s) { return s.field >= 0; })) {
+        columns_.clear();
         std::map<std::array<std::ptrdiff_t, 3>, int> votes; // list, record, step
         for (std::size_t i = n - period_; i < n; ++i) {
             if (!varies(i) || text(pieces_[i]) == text(pieces_[i - period_])) { continue; }
@@ -678,7 +736,28 @@ void RecordPredictor::find_sources() {
             if (record < 0 || record >= static_cast<std::ptrdiff_t>(list.records.size())) {
                 continue;
             }
-            for (const auto& [field, unused] : list.records[static_cast<std::size_t>(record)]) {
+            for (const auto& [field, field_text] : list.records[static_cast<std::size_t>(record)]) {
+                // A field can be embedded in a repeated template, for
+                // example the identifier in a URL. Require two different
+                // values in the same place with identical surrounding text.
+                const auto current = text(pieces_[i]);
+                if ((pieces_[i].kind == Kind::String || pieces_[i].kind == Kind::Cell) &&
+                    current.size() <= kMostString && field_text.size() >= 2 && field_text.size() < inside(i).size()) {
+                    const auto pos = current.find(field_text);
+                    if (pos != current.npos) {
+                        const auto* previous = list.value(record - step_, field);
+                        const auto prior = text(pieces_[i - period_]);
+                        const auto tail = current.size() - pos - field_text.size();
+                        if (previous && *previous != field_text && prior.size() == pos + previous->size() + tail &&
+                            prior.starts_with(current.substr(0, pos)) && prior.substr(pos, previous->size()) == *previous &&
+                            prior.ends_with(current.substr(current.size() - tail))) {
+                            source = {.field = static_cast<std::int32_t>(field),
+                                      .prefix = static_cast<std::uint16_t>(pos), .suffix = static_cast<std::uint16_t>(tail),
+                                      .at = i, .record = static_cast<std::size_t>(record)};
+                            break;
+                        }
+                    }
+                }
                 std::size_t held = 0;
                 for (; held < 4 && i >= held * period_; ++held) {
                     const std::ptrdiff_t back = record - step_ * static_cast<std::ptrdiff_t>(held);
@@ -719,8 +798,17 @@ void RecordPredictor::parse_lists() {
     };
     for (const std::string& source : sources_->texts) {
         const std::string_view text(source);
-        for (std::size_t at = text.find('{'); at != std::string_view::npos;) {
-            // Objects one after another, with commas or line breaks between them.
+        for (std::size_t at = text.find_first_of("{["); at != text.npos;) {
+            // A JSON array of rows is a container. Its elements are the
+            // records. ValueReader already gives array cells positional paths.
+            if (text[at] == '[') {
+                const auto first = text.find_first_not_of(" \t\r\n", at + 1);
+                if (first == text.npos) { break; }
+                if (text[first] == '{' || text[first] == '[') {
+                    at = first;
+                    continue;
+                }
+            }
             List list;
             std::unordered_map<std::string, std::uint32_t> paths;
             std::vector<std::array<std::size_t, 2>>
@@ -747,12 +835,17 @@ void RecordPredictor::parse_lists() {
                 list.records.push_back(std::move(record));
                 end = next = reader.end();
                 while (next < text.size() && (blank(text[next]) || text[next] == '\n' || text[next] == '\r' || text[next] == ',')) { ++next; }
-                if (next >= text.size() || text[next] != '{') { break; }
+                if (next >= text.size() || text[next] != text[at]) { break; }
             }
             if (list.records.size() >= 3 && !paths.empty()) {
                 keep(std::move(list));
+            } else if (end > at) {
+                // A single response envelope can hold a complete list. Look
+                // inside it before advancing past the closing brace.
+                const auto inside = text.substr(at + 1, end - at - 1);
+                if (const auto array = inside.find('['); array != inside.npos) { end = at + 1 + array; }
             }
-            at = text.find('{', std::max(end, at + 1));
+            at = text.find_first_of("{[", std::max(end, at + 1));
         }
     }
 
@@ -760,17 +853,27 @@ void RecordPredictor::parse_lists() {
     std::size_t remaining = 16384, tables = 0;
     for (const std::string& source : sources_->texts) {
         List table;
+        std::map<std::string_view, std::uint32_t> names;
         const bool full = read_tables(source, [&](const TableRow& row, bool first) {
             if (first) {
                 if (tables == 64 || remaining < 3 * row.count) { return true; }
                 if (!table.records.empty()) { keep(std::move(table)); }
                 table = {};
+                names.clear();
                 ++tables;
             }
             if (remaining < row.count) { return true; }
             remaining -= row.count;
             auto& record = table.records.emplace_back();
             record.reserve(row.count);
+            if (row.delimiter == '=') {
+                for (std::size_t i = 0; i < row.count; ++i) {
+                    const auto id = names.try_emplace(row.keys[i], static_cast<std::uint32_t>(names.size())).first->second;
+                    record.push_back({id, std::string(row.fields[i])});
+                }
+                std::ranges::sort(record, {}, &List::Value::field);
+                return false;
+            }
             for (std::uint32_t i = 0; i < row.count; ++i) {
                 if (!row.fields[i].empty()) { record.push_back({i, table_value(row.fields[i], row.delimiter)}); }
             }
@@ -778,6 +881,44 @@ void RecordPredictor::parse_lists() {
         });
         if (!table.records.empty()) { keep(std::move(table)); }
         if (full) { break; }
+    }
+
+    // Equal values of a low-cardinality field can pick out the records
+    // in a filtered reply. Offer those subsequences in source order,
+    // after the original lists, with a separate budget for their index.
+    std::size_t fields = 4096, bytes = 256 * 1024, groups = 16;
+    const auto offer = [&](std::size_t l, const std::vector<std::size_t>& rows) {
+        List selection;
+        for (const auto r : rows) {
+            const auto& source = lists_[l].records[r];
+            if (source.size() > fields) { return false; }
+            fields -= source.size();
+            for (const auto& cell : source) {
+                if (cell.text.size() > bytes) { return false; }
+                bytes -= cell.text.size();
+            }
+            selection.records.push_back(source);
+        }
+        keep(std::move(selection));
+        return true;
+    };
+    const auto originals = lists_.size();
+    for (std::size_t l = 0; l < originals && groups; ++l) {
+        const auto count = lists_[l].records.size();
+        if (count < 5 || count > fields) { continue; }
+        for (std::uint32_t column = 0; column < 16 && groups; ++column) {
+            std::map<std::string_view, std::vector<std::size_t>> by_value;
+            for (std::size_t r = 0; r < count && by_value.size() <= 8; ++r) {
+                const auto* value = lists_[l].value(static_cast<std::ptrdiff_t>(r), column);
+                if (value && value->size() <= 64) { by_value[*value].push_back(r); }
+            }
+            if (by_value.size() < 2 || by_value.size() > 8) { continue; }
+            for (const auto& [unused, rows] : by_value) {
+                if (rows.size() < 3 || rows.back() - rows.front() + 1 == rows.size()) { continue; }
+                if (!offer(l, rows)) { return; }
+                if (--groups == 0) { return; }
+            }
+        }
     }
 }
 

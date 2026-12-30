@@ -87,6 +87,7 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
  public:
   // Built-in free parameter text. Its language depends only on the format and exclusions.
   static const std::string& RawStringRule() { return kXMLString; }
+  static Grammar ConvertCanonical(const SchemaSpecPtr& spec, JSONFormat format, RefResolver resolver);
 
   XMLToolCallingConverter(
       std::optional<int> indent,

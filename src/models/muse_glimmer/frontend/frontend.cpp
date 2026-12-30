@@ -488,6 +488,7 @@ struct Frontend::Impl {
     std::shared_ptr<const std::vector<TokenId>> thinking_close, thinking_answer;
     std::vector<TokenId> system_role, developer_role; // their headers
     std::uint32_t thinking_open_tokens = 0, reasoning_opener_tokens = 0;
+    std::vector<TokenId> answer_header;
     std::vector<TokenId> reasoning_header; // PreparedPromptData::reply_header
     std::uint32_t recipient_window = 3;
     bool exact_budget;
@@ -556,7 +557,8 @@ struct Frontend::Impl {
         std::vector<TokenId> close, answer = next;
         if (!options.thinking_budget_message.empty()) { close = plain(options.thinking_budget_message); }
         close.insert(close.end(), next.begin(), next.end());
-        for (const TokenId id : plain(" to=user")) { answer.push_back(id); }
+        answer_header = plain(" to=user");
+        answer.insert(answer.end(), answer_header.begin(), answer_header.end());
         answer.push_back(kMessageBody);
         thinking_close       = std::make_shared<const std::vector<TokenId>>(std::move(close));
         thinking_answer      = std::make_shared<const std::vector<TokenId>>(std::move(answer));
@@ -1030,7 +1032,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     data->answer_opened = input.options.open_answer ||
                           input.options.continuation == PromptContinuationMode::ContinueFinalAssistant;
     data->token_ids = std::move(out.ids);
-    if (!data->answer_opened) { data->reply_header = impl_->reasoning_header; }
+    if (!data->answer_opened) {
+        data->reply_header = impl_->reasoning_header;
+        data->answer_header = impl_->answer_header;
+    }
     if (doc.declarations->allow_undeclared || !doc.declarations->schemas.empty()) {
         data->tools = std::move(doc.declarations);
     }
@@ -1039,7 +1044,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     if (impl_->ngram_archive) { data->copy_sources = impl_->copy_sources(data->token_ids); }
     if (impl_->listings) {
         checkpoint(control);
-        data->listings = runtime::speculative::tool_listings(
+        data->listings = runtime::speculative::message_listings(
             input.messages, impl_->max_context, runtime::speculative::ListingText::Raw, [&](std::string_view text, std::size_t most) {
                 return impl_->tokenizer->encode(text, {.parse_added_tokens = false, .max_tokens = most});
             });
