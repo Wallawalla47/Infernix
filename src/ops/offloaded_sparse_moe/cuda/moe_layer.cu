@@ -863,8 +863,7 @@ void launch_pass(int columns, const bf16* x, const MoeDispatch& dispatch, const 
     if (mxfp4_bank(source) && (source.wide_a16 == moe::WideA16::kBf16 || exact_narrow)) {
         require((flags == nullptr || exact_narrow) && phase == PassPhase::All && part == PassPart::Both,
                 "experts: the BF16 prompt route computes whole passes on the GPU");
-        moe_nvfp4::launch_pass_mxfp4_b16(x, dispatch, source, top_k, job_records, base, jobs, layout, outputs, stream,
-                                         columns);
+        moe_nvfp4::launch_pass_mxfp4_b16(dispatch, source, top_k, job_records, base, jobs, layout, outputs, stream, columns);
         if (!exact_narrow) { return; }
     }
     if (mxfp4_bank(source)) { // every job of the call, whatever its column count (no wide route)
@@ -2353,7 +2352,9 @@ void prepare_x(const Tensor& x, const MoeExpertSource& source, std::int32_t max_
         return;
     }
     if (mxfp4_bank(source)) {
-        if (source.wide_a16 == moe::WideA16::kBf16) { return; } // reads x as given
+        const bool b16 = source.wide_a16 == moe::WideA16::kBf16;
+        if (b16 || source.wide_a16 == moe::WideA16::kBf16Wide) { moe_nvfp4::launch_encode_mxfp4_b16(x, layout.x_terms_plane, stream); }
+        if (b16) { return; }
         if (source.activation == moe::ExpertActivation::kA4) {
             moe_nvfp4::launch_encode_mxfp4(x, layout.x_limbs, stream);
         } else if (source.wide_a16 == moe::WideA16::kA8) {

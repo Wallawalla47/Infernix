@@ -335,8 +335,10 @@ bits are too.
 **The up matrices stream** at up to 8 columns: one block an SM copies them through a ring of six stages into integer tensor cores, where the
 kernel before held 163 registers a thread and an SM ran one short block at a time.
 
-**Prompts.** By default the experts run on BF16 tensor cores over exactly widened weights (`mxfp4-bf16-prompt`), except those the CPU
-may take (section 11), which keep the exact sums on either side. `--a8-activations` uses MXFP8
+**Prompts.** By default the experts run on BF16 activations with FP32 sums (`mxfp4-bf16-prompt`, the "BF16 kernels" below), except those the CPU
+may take (section 11), which keep the exact sums on either side. Since 30 December each activation enters as two MXFP8 terms on the 8-bit tensor
+cores (`mxfp4_b16.cu`): four significant bits, then what they left, under one power of two for 32 values. Together they hold a BF16 value whole unless it is
+less than 2⁻¹⁴ of its group's largest. The weights enter as stored. `--a8-activations` uses MXFP8
 inputs, and `--expert-a4-activations` 4-bit ones in prompts. Both are approximate options. In calls of up to 64 tokens, whose missing
 experts the CPU may take, `--a8-activations` rounds the inputs to MXFP8 and then sums exactly, on the GPU as on the CPU: a token's bits
 do not depend on where its experts are or on the draft beside it. Longer calls sum in FP32 on the tensor cores.
@@ -1203,6 +1205,19 @@ the last token joined. Decode took 5.565 ms a round before, 5.557 and 5.598.
 
 Mixed sums keep long prompts out of shared calls (§11), so the last of four waits for the others; with more lanes they share calls as before.
 
+**Two MXFP8 terms for the prompt experts** (§9.8), 30 December. The card takes a BF16 product in 32 clocks for 16 of the depth and an MXFP8 one in 16 for 32, a quarter of the rate, so two 8-bit terms need half the time of one
+BF16 term. µs a layer's call of routed experts in VRAM, tall form, both forms twice in ABBA order:
+
+| Columns | 128 | 256 | 512 | 1,024 | 2,048 | 4,096 | 16,384 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | 961 | 1,070 | 1,129 | 1,334 | 1,925 | 3,864 | 11,891 |
+| Two terms | 940 (−2%) | 1,022 (−5%) | 1,079 (−4%) | 1,232 (−8%) | 1,608 (−16%) | 3,025 (−22%) | 9,929 (−17%) |
+
+In the engine only long prompts gain, as the link and the CPU bound the shorter calls. 40 fixed requests, two starts an arm: prompts up to 4,096 tokens +0.3% and their first tokens +0.2%, 4,097 to 16,384 tokens −3.5% and −3.6%, 28,000
+and 45,000 tokens −4.6% and −4.7%. Decode took 5.563 ms a round against 5.550. Against FP64 the error is BF16's (relative L2 0.00183, the output's own rounding). The gate's 24 texts (244,576 positions, windows of 4,096 tokens, INT8 KV, reference `--lossless`, rule set before the run: KL at most +3%, capped KL +2%, other top choices +0.15 points): with every expert on the kernel +0.4% [−1.4, +2.4],
++0.2% [−1.3, +1.8] and +0.02 points against BF16. With mixed sums, as prompts run, −2.3% [−4.4, −0.5], −1.0% [−2.4, +0.3] and −0.06 points. Mixed sums on this kernel against the build before the night: −1.1% [−3.3, +1.2], −0.4% [−2.0, +1.2] and
+−0.02 points, where section 16.15's figures were taken on the BF16 one.
+
 ## 17. Tried and left out
 
 | Idea | Result |
@@ -1210,7 +1225,7 @@ Mixed sums keep long prompts out of shared calls (§11), so the last of four wai
 | Waiting for the router before the mixer in calls from 1,536 tokens | prompts +0.0 to +0.8 % |
 | The guess at 1,536 to 4,096 tokens, where the CPU takes no share | prompts 5.2 % slower |
 | The CPU taking experts of few tokens in whole calls of 16,384 | prompts 0.6 to 0.8 % slower: the records copied ahead are already those experts |
-| Prompt experts on two MXFP8 terms, the first three of four kernel forms | the kernel 9 % faster to 7 % slower than BF16's, by size |
+| Prompt experts on two MXFP8 terms (§16.16) with the activations by bulk copies, three forms | the kernel 9 % faster to 7 % slower than BF16's, by size: a bulk copy a column a stage took longer than the products |
 | Compressing the experts without loss for the link | at most 7.6 % smaller |
 | A DFlash2 drafter in place of MTP | 277.9 tok/s against 344.9, ahead only on JSON. Even perfect round lengths would give 358 |
 | A retrained MTP block | 1,852 rounds against 1,848 |

@@ -284,8 +284,8 @@ enum class FastPath : std::uint8_t {
     // cores, in one reduction order, so chunk boundaries do not change a prompt's result. Decode, verification and
     // replayed output tokens keep their own order.
     Bf16PromptMma,
-    // Nano. Prompt and scoring calls run the routed MXFP4 experts on BF16 tensor cores: exact weights and BF16 x and h
-    // with one FP32 sum over K, instead of exact integer sums of 16-bit fixed-point inputs. Where the CPU shares a call's missing
+    // Nano. Prompt and scoring calls run the routed MXFP4 experts on 8-bit tensor cores: exact weights and BF16 x and h as two MXFP8
+    // terms each, with one FP32 sum over K, instead of exact integer sums of 16-bit fixed-point inputs. Where the CPU shares a call's missing
     // experts, calls of up to 1,535 columns keep the exact sums for every expert and, with up to four lanes, wider ones up to
     // 14,336 for the experts that at most 16 of the columns read. Decode, verification and replayed output tokens stay exact.
     Mxfp4Bf16Prompt,

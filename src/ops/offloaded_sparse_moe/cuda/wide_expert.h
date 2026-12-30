@@ -304,8 +304,9 @@ struct ExpertsWorkspace {
     std::uint8_t* x_limbs;        // [columns][a16_x_row_bytes(shape)]: every token's x limbs (wide calls), or its
                                   // A8 codes on the 8-bit route (a8_x_rows), or its A16Act blocks for the NVFP4
                                   // row-pair narrow kernels (nvfp4_pass.cu's narrow_rows_a16.cuh)
-    std::uint8_t* h_rows;         // [entries][a16_h_row_bytes(shape)]: BF16 h, rewritten as limbs for wide entries;
-                                  // kBf16: BF16 [entries][shape.intermediate] (its only activation plane)
+    std::uint8_t* h_rows; // [entries][a16_h_row_bytes(shape)]: BF16 h, rewritten as limbs for wide
+                          // entries; kBf16: BF16 [entries][shape.intermediate], at Nano's geometry
+                          // in records of two terms (kPairRecordBytes)
     std::uint8_t* narrow_h;       // kBf16Wide: [max_jobs][kMixedExactColumns][a16_h_row_bytes(shape)], h_rows of its exact jobs; h_emax alike
     std::int32_t* x_emax;         // [columns]: column exponent of each token's x
     std::int32_t* h_emax;         // [entries]: column exponent of each wide entry's h (and each narrow entry's on
@@ -378,6 +379,10 @@ inline constexpr int kB16NarrowCallColumns = 256;
     return columns <= kB16NarrowCallColumns ? kB16NarrowTileColumns : kTileColumns;
 }
 [[nodiscard]] std::int32_t b16_max_tiles(std::int32_t max_jobs, std::int32_t entries);
+// Nano's BF16 activations as two MXFP8 terms (mxfp4_b16.cu): records of 64 values, their first
+// terms' codes, the second terms' and four UE8M0 words (the two groups' first scales, then their
+// second ones), padded to 16 bytes.
+inline constexpr int kPairValues = 64, kPairRecordBytes = 2 * kPairValues + 16;
 // The narrow W4A16 jobs (at most kMaxColumns columns each) of calls of at most kA16NmmaCallColumns columns at
 // Flash-Next's geometry take the tensor-core narrow kernels (moe_layer.cu's a16_nmma_call), so the workspace holds
 // the call's x limbs, exponents and per-job gate/up CTA counts under the A4 residual wide routes too (the exact wide

@@ -231,10 +231,12 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
         o.x_limbs = take(t * (shape.hidden / divisor + shape.hidden / 32));
         o.h_rows = take(e * (shape.intermediate / divisor + shape.intermediate / 32));
     } else if (b16) {
-        // The BF16 prompt route reads x as given; its only plane is every entry's BF16 h. Smaller than kExact's
+        // The BF16 prompt route's only plane is every entry's BF16 h; it reads x as given, but Nano's activations are two terms. Smaller than kExact's
         // layout (x limbs, limb-sized h rows, exponents) at every call, so a capacity sized for kExact covers it.
         // kBf16Wide adds the exact planes of its narrow jobs, kMixedExactColumns rows a job.
-        o.h_rows = take(e * static_cast<std::size_t>(shape.intermediate) * sizeof(std::uint16_t));
+        const bool pair = shape == kMistral5Shape;
+        o.h_rows = take(e * static_cast<std::size_t>(shape.intermediate) / kPairValues * (pair ? kPairRecordBytes : 2 * kPairValues));
+        if (pair) { o.x_terms_plane = take(t * static_cast<std::size_t>(shape.hidden / kPairValues * kPairRecordBytes)); }
         if (exact_narrow) {
             o.x_limbs  = take(t * x_row);
             o.x_emax   = take(t * sizeof(std::int32_t));
@@ -706,6 +708,7 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
         w.h_rows = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
     } else if (wide_a16 == WideA16::kBf16 || wide_a16 == WideA16::kBf16Wide) {
         w.h_rows = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
+        if (shape == kMistral5Shape) { w.x_terms_plane = reinterpret_cast<std::uint8_t*>(p + o.x_terms_plane); }
         if (wide_a16 == WideA16::kBf16Wide) {
             w.x_limbs  = reinterpret_cast<std::uint8_t*>(p + o.x_limbs);
             w.x_emax   = reinterpret_cast<std::int32_t*>(p + o.x_emax);
