@@ -199,7 +199,13 @@ array, the rows of a table or of a CSV file, a series of statements. Each field 
 
 - it stays the same, or comes round again;
 - it counts by equal steps, as a number or inside a text such as `user_017`;
-- it is the value of the next record of a list of JSON objects in the prompt, whatever the reply calls the field.
+- it follows a field of consecutive JSON objects or rows of a table in the prompt, even when the reply renames or reorders the fields or reverses the rows.
+
+Table sources include single-line CSV records (with doubled quotes inside quoted values), tab-separated rows and
+Markdown rows with outer pipes. The predictor looks for at least three consecutive rows with the same separator and
+column count and at least two populated cells per row. It considers up to 64 columns, 4,096 bytes per field, 64 tables
+and 16,384 cells across a prompt. These limits apply only to draft sources. They do not truncate the prompt or limit
+the reply. Values from a table only contribute to a draft after matching fields in the generated text.
 
 The draft ends before the first field that follows none. It is verified like a copy: every token is the model's own draw, and the text is
 the one that the model writes without drafts. With Inkling 2's drafters a list's draft takes a round only where it is longer than the
@@ -215,6 +221,35 @@ Measured on 28 December 2026 (RTX 5090, tokens a second with and without, median
 | 60 lines of a table as JSON, two of its four values follow no rule | 928 -> 948 | 1,310 -> 1,321 | 411 -> 467 | 1,743 -> 1,797 | 1,237 -> 1,235 |
 
 Ordinary replies are level.
+
+### Drafting JSON from prompt tables
+
+On 30 December 2026 the change to read tables as sources reduced the time to return a complete JSON array.
+The baseline (`832ad9381`) already predicted JSON records and counters. Each column below compares it with
+the table predictor on the same RTX 5090 (517.5 W limit, memory clock 15,801 MHz under load, Windows x64,
+MSVC 14.52, CUDA 13.4). No kernel or precision setting changed.
+
+| Model | Mean request time, ms | Mean time to first token, ms | Decode tok/s | Four controls, mean request time, ms |
+|---|---:|---:|---:|---:|
+| Qwen4 35B NVIDIA NVFP4 Dense8 | 646 → 408 | 58 → 52 | 1,475 → 2,441 | 346 → 337 |
+| Muse Glimmer 1.5 30B NVFP4 | 659 → 337 | 44 → 47 | 1,208 → 2,565 | 541 → 546 |
+| Mistral 5 Nano 95B A7B | 1,431 → 1,125 | 180 → 188 | 630 → 843 | 835 → 830 |
+
+Each server handled two warm-ups and seven sequential greedy streaming chat requests, with automatic speculation,
+one lane, INT8 KV and an 8,192-token context. Qwen4 used its proposal head and RadixArk FP8 n-gram volume.
+Thinking was off on Qwen4, set to none on Muse and low with a 96-token budget on Nano. The three conversions
+were CSV, TSV and Markdown inventories of 36 rows with SKU, city, units and bin. Each pair ran again in reverse
+order on a second dataset, for six conversions per model. Request time includes prompt processing and streaming
+to the local client, excluding server startup. Decode rate divides the sum of token intervals by summed server decode time.
+
+All 18 arrays matched the supplied rows. Committed token IDs matched in all 42 comparisons. The controls
+were JSON to CSV, prose, code and prose about an input table. The slowest relative changes on a single control
+were +4.1% for Qwen4 prose, +8.3% for Muse JSON to CSV and +6.9% for Nano prose about a table. These short
+runs establish a benefit for converting tables, with no general first-token or ordinary chat speedup established.
+
+A separate Nano run with `--ngram-draft-tokens 15` instead of the automatic seven took 1,040 ms on average
+for the six conversions (916 decode tok/s), down another 7.5%. Prose took 872 ms against 823 ms with seven.
+Tokens still matched. The wider window was measured after the paired runs and remains an explicit option.
 
 ## Block copies
 

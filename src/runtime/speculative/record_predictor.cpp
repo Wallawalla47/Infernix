@@ -237,6 +237,104 @@ private:
     std::string path_;
 };
 
+// Table proposals use the same field matching as JSON. Recognize only single-line
+// records, with stable column counts. A malformed row ends this candidate source.
+constexpr std::size_t kTableColumns = 64;
+struct TableRow {
+    std::array<std::string_view, kTableColumns> fields;
+    std::size_t count = 0;
+    char delimiter = 0;
+};
+
+std::string_view trim_cell(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\r')) { s.remove_prefix(1); }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\r')) { s.remove_suffix(1); }
+    return s;
+}
+
+bool table_row(std::string_view line, TableRow& row) noexcept {
+    line = trim_cell(line);
+    if (line.empty() || line.front() == '{' || line.front() == '[') { return false; }
+    row.count = 0;
+    if (line.front() == '|' && line.back() == '|' && line.size() > 2) {
+        row.delimiter = '|';
+        line = line.substr(1, line.size() - 2);
+    } else if (line.find('\t') != line.npos) {
+        row.delimiter = '\t';
+    } else if (line.find(',') != line.npos) {
+        row.delimiter = ',';
+    } else {
+        return false;
+    }
+
+    std::size_t filled = 0;
+    for (;;) {
+        if (row.count == kTableColumns) { return false; }
+        std::size_t end = 0;
+        if (row.delimiter == ',' && line.starts_with('"')) {
+            // A doubled quote belongs to the cell, a single one closes it.
+            for (;;) {
+                end = line.find('"', end + 1);
+                if (end == line.npos) { return false; }
+                ++end;
+                if (end == line.size() || line[end] != '"') { break; }
+            }
+            if (end < line.size() && line[end] != ',') { return false; }
+        } else {
+            end = std::min(line.find(row.delimiter), line.size());
+            if (row.delimiter == ',' && line.substr(0, end).find('"') != line.npos) { return false; }
+        }
+        const auto field = trim_cell(line.substr(0, end));
+        if (field.size() > kMostString) { return false; }
+        row.fields[row.count++] = field;
+        if (!field.empty() && (row.delimiter != ',' || field != "\"\"")) { ++filled; }
+        if (end == line.size()) { break; }
+        line.remove_prefix(end + 1);
+    }
+    return filled >= 2;
+}
+
+// Hold only views of two rows until a third agrees. The frontend can stop at the
+// first table. The predictor materializes values only if the reply repeats a record.
+template <class Take>
+bool read_tables(std::string_view text, Take take) {
+    if (text.find('\n') == text.npos) { return false; }
+    std::array<TableRow, 3> rows;
+    std::size_t run = 0;
+    while (!text.empty()) {
+        const std::size_t length = std::min(text.size(), text.find('\n'));
+        const auto line = text.substr(0, length);
+        text.remove_prefix(length == text.size() ? length : length + 1);
+        TableRow& row = rows[std::min<std::size_t>(run, 2)];
+        if (!table_row(line, row)) {
+            run = 0;
+            continue;
+        }
+        if (run != 0 && (row.delimiter != rows[0].delimiter || row.count != rows[0].count)) {
+            rows[0] = row;
+            run = 0;
+        }
+        ++run;
+        if (run == 3 && (take(rows[0], true) || take(rows[1], false))) { return true; }
+        if (run >= 3 && take(rows[2], false)) { return true; }
+    }
+    return false;
+}
+
+// Lists keep string values in the spelling between JSON quotes.
+std::string table_value(std::string_view field, char delimiter) {
+    const bool quoted = delimiter == ',' && field.starts_with('"');
+    if (quoted) { field = field.substr(1, field.size() - 2); }
+    std::string out;
+    for (std::size_t i = 0; i < field.size(); ++i) {
+        const char c = field[i];
+        if (c == '"' || c == '\\') { out += '\\'; }
+        if (quoted && c == '"') { ++i; }
+        out += c;
+    }
+    return out;
+}
+
 } // namespace
 
 bool may_hold_records(std::string_view text) noexcept {
@@ -246,7 +344,7 @@ bool may_hold_records(std::string_view text) noexcept {
         while (next < text.size() && (blank(text[next]) || text[next] == '\n' || text[next] == '\r')) { ++next; }
         objects += next < text.size() && text[next] == '"' ? 1 : 0;
     }
-    return objects == 3;
+    return objects == 3 || read_tables(text, [](const TableRow&, bool) { return true; });
 }
 
 void RecordPredictor::restart() {
@@ -605,6 +703,20 @@ void RecordPredictor::find_sources() {
 
 void RecordPredictor::parse_lists() {
     parsed_ = true;
+    const auto keep = [&](List list) {
+        for (std::uint32_t r = 0; r < list.records.size(); ++r) {
+            for (const auto& [field, value] : list.records[r]) {
+                if (value.empty()) { continue; }
+                list.places.emplace(hash_of(value), std::array{r, field});
+                if (value.find('\\') != std::string::npos) {
+                    if (const auto shown = plain(value)) {
+                        list.places.emplace(hash_of(*shown), std::array{r, field});
+                    }
+                }
+            }
+        }
+        lists_.push_back(std::move(list));
+    };
     for (const std::string& source : sources_->texts) {
         const std::string_view text(source);
         for (std::size_t at = text.find('{'); at != std::string_view::npos;) {
@@ -638,21 +750,34 @@ void RecordPredictor::parse_lists() {
                 if (next >= text.size() || text[next] != '{') { break; }
             }
             if (list.records.size() >= 3 && !paths.empty()) {
-                for (std::uint32_t r = 0; r < list.records.size(); ++r) {
-                    for (const auto& [field, value] : list.records[r]) {
-                        if (value.empty()) { continue; }
-                        list.places.emplace(hash_of(value), std::array{r, field});
-                        if (value.find('\\') != std::string::npos) {
-                            if (const auto shown = plain(value)) {
-                                list.places.emplace(hash_of(*shown), std::array{r, field});
-                            }
-                        }
-                    }
-                }
-                lists_.push_back(std::move(list));
+                keep(std::move(list));
             }
             at = text.find('{', std::max(end, at + 1));
         }
+    }
+
+    // Cap both the extra index and the number of tables searched for each field.
+    std::size_t remaining = 16384, tables = 0;
+    for (const std::string& source : sources_->texts) {
+        List table;
+        const bool full = read_tables(source, [&](const TableRow& row, bool first) {
+            if (first) {
+                if (tables == 64 || remaining < 3 * row.count) { return true; }
+                if (!table.records.empty()) { keep(std::move(table)); }
+                table = {};
+                ++tables;
+            }
+            if (remaining < row.count) { return true; }
+            remaining -= row.count;
+            auto& record = table.records.emplace_back();
+            record.reserve(row.count);
+            for (std::uint32_t i = 0; i < row.count; ++i) {
+                if (!row.fields[i].empty()) { record.push_back({i, table_value(row.fields[i], row.delimiter)}); }
+            }
+            return false;
+        });
+        if (!table.records.empty()) { keep(std::move(table)); }
+        if (full) { break; }
     }
 }
 

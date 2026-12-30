@@ -148,6 +148,33 @@ void test_series() {
 }
 
 // A list in the prompt, written as something else: values from its records, in another order, some left out.
+void test_prompt_tables() {
+    require(!may_hold_records("a,b\nc,d") && !may_hold_records("a,b\nc,d,e\nf,g") &&
+                !may_hold_records("a,b\n\"c,d\nx,y\nf,g"), "accepted broken or short table");
+    const std::string wide = repeated(65, [](int) { return "column,"; }) + "end\n";
+    const std::string long_field = "key," + std::string(4097, 'x') + "\n";
+    require(!may_hold_records(wide + wide + wide) && !may_hold_records(long_field + long_field + long_field),
+            "oversized rows admitted");
+    const auto id = [](int i) { return std::to_string(10000 + i * 6181 % 89001); };
+    const auto amount = [](int i) { return std::to_string(100 + i * 331 % 899); };
+    const auto reply = [&](int i) { return "{\"price\":" + amount(i) + ",\"key\":\"" + id(i) + "\"},\n"; };
+    for (const char sep : {',', '\t', '|'}) {
+        const std::string input = "Convert these rows:\n" + repeated(40, [&](int i) {
+            const std::string left = sep == '|' ? "| " : "";
+            const std::string right = sep == '|' ? " |" : "";
+            return left + id(i) + sep + sep + amount(i) + right + "\r\n";
+        });
+        require(may_hold_records(input), "prompt table missed");
+        expect("reordered prompt fields", replay(repeated(40, reply), {input}), 7.0, 0.95);
+        expect("reversed prompt rows", replay(repeated(40, [&](int i) { return reply(39 - i); }), {input}), 7.0, 0.95);
+    }
+    const auto csv = repeated(40, [&](int i) { return id(i) + ",\"a\"\"b, " + amount(i) + "\\c\"\n"; });
+    const auto escaped = repeated(40, [&](int i) { return "{\"label\":\"a\\\"b, " + amount(i) + "\\\\c\",\"id\":" + id(i) + "},\n"; });
+    expect("quoted CSV to JSON", replay(escaped, {"a,b\nc,d\ne,f\n---\n" + csv}), 7.0, 0.95);
+    const std::string change = "a,b,c\nx,y\n" + csv;
+    expect("table after a width change", replay(escaped, {change}), 7.0, 0.95);
+}
+
 void test_lists_of_the_prompt() {
     const char* first[] = {"Ada", "Grace", "Edsger", "Barbara", "Donald", "Tony", "Niklaus"};
     const char* city[]  = {"Leeds", "Oslo", "Turin", "Basel", "Porto"};
@@ -329,6 +356,7 @@ int main() {
     try {
         test_series();
         test_lists_of_the_prompt();
+        test_prompt_tables();
         test_sparse_lists();
         test_field_boundaries();
         test_no_lists();
