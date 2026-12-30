@@ -127,6 +127,12 @@ drafter ranks 3, 7 or 15 of its block's positions, whichever pays. Where plain r
 drafter again after 2, 4, 8 and then every 16 rounds; it leaves single lanes out of a proposal in the same way. A fixed `--draft-tokens N`
 verifies chains, whose drafts go from the drafter to the call on the device.
 
+With one lane, startup times each tree width twice and keeps the faster measurement. Below 8,192
+tokens the first live measurement updates that estimate with the same moving average as subsequent
+rounds. A single stall can otherwise make a narrow tree look so expensive it is never tried again.
+Longer contexts still learn from their first live call. This costs one extra startup launch per tree
+width and changes no verification math.
+
 Only the lanes that can verify drafts are in the drafter's batch. A lane whose copied text or plain step promises
 nearly as much as its drafts would stays out of it. A request of one token, such as a decision, fills no drafter rows at all, except for a
 snapshot. While the host reads a round's draw, the GPU already projects its columns for the drafter (`DFlash2Drafter::project`); the keys

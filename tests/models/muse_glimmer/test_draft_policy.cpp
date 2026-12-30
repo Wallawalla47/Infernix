@@ -440,6 +440,20 @@ void proposals() {
 }
 
 void times() {
+    // A single host stall must not strand a short request on a larger tree
+    // when the extra columns buy virtually no acceptance. Sustained costs count.
+    DraftPolicy single = policy(2, 0.25, 1);
+    const std::array<RowTokens, 1> short_chain{falling(0.5)};
+    const auto small = [&] {
+        const auto choice = single.choose(short_chain, 2, 256);
+        return !choice.plain && choice.shape == 0;
+    };
+    require(small(), "short chain started on an oversized tree");
+    single.observe(DraftPolicy::tree(0), 256, 1000);
+    require(small(), "one stall priced the narrow tree out of later rounds");
+    for (int i = 0; i < 20; ++i) { single.observe(DraftPolicy::tree(0), 256, 20); }
+    require(!small(), "repeated high costs left the narrow tree in use");
+
     DraftPolicy p       = policy(2, 0.1);
     const auto call     = DraftPolicy::tree(1);
     const double before = p.milliseconds(call, 100);

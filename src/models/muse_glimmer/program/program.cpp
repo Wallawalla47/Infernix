@@ -269,10 +269,12 @@ void Program::measure_rounds() {
         }));
     }
     for (std::size_t s = 0; s < tree_graphs_.size(); ++s) {
-        policy_->seed(DraftPolicy::tree(s), time([&] {
+        const auto launch = [&] {
             stage_startup_call(policy_->rows()[s], kRowColumns, true);
             tree_graphs_[s]->launch(device_.stream);
-        }));
+        };
+        const double first = time(launch);
+        policy_->seed(DraftPolicy::tree(s), plan_.spec.lanes == 1 ? std::min(first, time(launch)) : first);
     }
 }
 

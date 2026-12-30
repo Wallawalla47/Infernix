@@ -159,7 +159,11 @@ public:
 
     // A startup time: the estimate until a round's own.
     void seed(Call call, double ms) noexcept {
-        for (std::size_t b = 0; b < kContextBuckets; ++b) { time(b, call) = {ms, false}; }
+        // A single-lane tree has two startup timings in the short bucket. Give
+        // them the usual moving average so a single stall cannot triple its price.
+        for (std::size_t b = 0; b < kContextBuckets; ++b) {
+            time(b, call) = {ms, b == 0 && lanes_ == 1 && call.kind == Call::Kind::Tree && ms > 0};
+        }
     }
     // A round's time; `position`: its longest lane's.
     void observe(Call call, std::uint32_t position, double ms) noexcept { time(context_bucket(position), call).observe(ms); }
