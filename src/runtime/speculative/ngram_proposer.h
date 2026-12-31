@@ -112,7 +112,10 @@ public:
     enum class Reuse { LongPrefix, AlsoShortRetry };
     [[nodiscard]] std::size_t begin(std::span<const Token> history, std::size_t kept, Reuse reuse = Reuse::LongPrefix) {
         const bool replay = reuse == Reuse::AlsoShortRetry && kept >= kResumeMatch && kept == history.size() && kept < indexed_;
-        if ((!replay && kept < kLeastShared) || end_ - live_begin() + (history.size() - kept) + kOutputRoom > tokens_.size()) {
+        // On a retry the whole prompt is already present. On small rings,
+        // reserve the same half for output as when admitting copy sources.
+        const auto room = replay ? std::min(kOutputRoom, tokens_.size() / 2) : kOutputRoom;
+        if ((!replay && kept < kLeastShared) || end_ - live_begin() + (history.size() - kept) + room > tokens_.size()) {
             clear();
             return 0;
         }

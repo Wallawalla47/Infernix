@@ -276,8 +276,10 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     const std::uint32_t column = drafter_ ? first_context_column(l, count) : first + count;
     if (column < first + count) { call.taps = taps(); }
     // Through 16 rows the graph uses one CTA per query block and
-    // head group. Wider replays keep the short unsplit eager range.
-    const auto prompt_limit = width <= 16 ? 512U : 256U;
+    // head group. For wider calls through position 383, eager's
+    // cut_blocks sees at most five whole units and three segments.
+    // Even a full wave saves at most 5 * (1 - 1/3) < 4, so no cut.
+    const auto prompt_limit = width <= 16 ? 512U : 384U;
     if (prompt && !graphs_.empty() && plan_.spec.prompt_graphs() && first + width <= prompt_limit &&
         width >= ProgramSpec::kFirstPrompt && width <= ProgramSpec::kLastPrompt && logit_rows == 4 &&
         header.size() == 3 && !l.media && call.taps && !hidden && !columns && !probe) {

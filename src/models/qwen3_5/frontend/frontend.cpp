@@ -1095,7 +1095,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         std::size_t remaining   = impl_->max_context;
         if (tool_call_output) {
             const auto call = tool_drafts::last_call(messages, tool_call_output->tools,
-                                                      [](const auto& tool) -> std::string_view { return tool.schema_json; });
+                                                      [](const auto& tool) -> std::string_view { return tool.schema_json; },
+                                                      {.select_row = true, .object_fields = true, .file_content = true});
             if (call) {
                 std::string body = "\n<function=" + call->name + ">\n";
                 for (const auto& [name, value] : call->arguments.items()) {
@@ -1115,7 +1116,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                 if (part.kind != fi::ChatPartKind::Text) { continue; }
                 fi::check_preparation_control(control, "ngram proposal sources");
                 for (const auto& source : runtime::speculative::listing_sources(
-                         part.text, message.role, runtime::speculative::ListingText::Raw)) {
+                         part.text, message.role, runtime::speculative::ListingText::Raw,
+                         {.emphasis = message.role == ChatRole::Tool, .speakers = message.role == ChatRole::Tool})) {
                     fi::check_preparation_control(control, "ngram proposal sources");
                     if (remaining == 0) { break; }
                     // The prompt encodes message content without added-token

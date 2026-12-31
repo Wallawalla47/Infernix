@@ -206,10 +206,15 @@ The predictor also looks inside a response envelope for such a list. Each positi
 A single JSON object can supply records keyed by ID, or equal-length arrays of scalar values, one per column.
 The predictor matches the outer keys as another field in the first case and lines up the array indices in the second.
 
+A flat array of strings or a run of bullet points can supply a single column.
 Other scalar sources include flat JSON key/value maps and single-quoted Python dictionary
 lists. Semicolon-separated CSV, INI sections, simple HTML table rows and CSV inside a JSON
 string can also supply records. These are bounded recognizers for draft candidates. They
 do not change how the model reads the original input.
+
+In generated rows, three equally spaced values can establish a step in minutes
+(`HH:MM` within a day), days (`YYYY-MM-DD` across month and leap-day boundaries)
+or spreadsheet columns (A through ZZZ). The predictor stops at the range limits.
 
 A reply can take every second, third or fourth row in either direction. Three matching
 positions are needed for these larger steps, with consecutive rows preferred on a tie.
@@ -218,6 +223,15 @@ A reply may also select rows by a repeated field such as status. For the first 1
 tries groups of at least three rows with the same value, using short values (up to 64 bytes) and
 two to eight distinct values. Original lists take priority on equal evidence. Extra selections share
 a limit of 16 lists, 4,096 field copies and 256 KiB of value text per predictor, plus their indices.
+
+Only the unused part of that allowance can supply extra row orders. A wide table with
+more columns than rows can be read down its columns. Adjacent rectangular tables
+of equal length can be combined on a unique first field with identical key sets
+or by position otherwise. Exact repeated rows can supply a shorter sequence
+in first-occurrence order when each first field identifies one distinct row.
+These extra views consider up to 256 rows, 64 columns and 256 bytes per cell.
+For competing alignments with equal votes the predictor checks up to three
+additional preceding values.
 
 Table sources include single-line CSV records (with doubled quotes inside quoted values), tab-separated rows and
 Markdown rows with outer pipes. The predictor looks for at least three consecutive rows with the same separator and
@@ -451,6 +465,12 @@ links. Other candidates include the labels of inline Markdown links, text with c
 HTML entities decoded, code without trailing comments, either side of a Git conflict,
 and the lines of numbered subtitles without timestamps. A JSON string containing an
 object or array can supply the decoded document, including single-line documents.
+Pasted prose can supply a plain-text copy with numeric references removed,
+paragraphs extracted from simple HTML, or repeated spaces and nonbreaking spaces
+normalized. Headings can supply a contents list. For Muse and Nano, user and tool
+text can also supply a version without inline Markdown emphasis and code markers
+or the lines spoken by one participant in a transcript. The Qwen frontend uses
+the last two sources only for tool results.
 Other file and console sources normalize CRLF to LF, expand leading tabs at four-column
 stops, or extract the entered Python statements from a REPL transcript.
 These proposals share the existing token budget and need target verification.
@@ -464,12 +484,23 @@ budget is exhausted. This only limits optional proposal sources: it never trunca
 the target prompt to make an oversized request valid. Preparation cancellation
 is checked around source tokenization.
 
+The only available tool can supply a name when the user gives just its arguments.
+Muse also considers an unnamed tool when exactly one declaration has the full
+field set of a supplied object. On Muse and Nano, a request to run a tool again
+with named overrides can reuse fields from the previous single call.
+
 For a named tool, the latest user instruction can supply a JSON object, named
 assignments, positional arguments, command flags or a quoted argument for a single-field
 schema. Muse also recognizes an unquoted path in prose. An explicitly declared array
 can take a flat list of JSON scalars. A fenced block can supply a single argument.
 A tool result can supply fields of the next requested call directly or from one
-unambiguous nested record. The proposals share the context-sized token limit with
+unambiguous nested record. A single word or path on one line can supply a
+single string parameter. The Qwen frontend can also select an individual record
+from up to 64 entries using one equality in the request. Qwen and Nano can use
+a flat scalar object for an object parameter and combine a path with a fenced
+file body. Muse and Nano can take named parameters from an application link
+with printable form escapes. This reads text only and never opens a link.
+The proposals share the context-sized token limit with
 file listings. The frontends spell these proposals as Qwen XML,
 Muse ATEM or Nano v15. Only Nano's own framing writes control IDs. Its automatic MTP
 route can offer the argument suffix once the target has emitted the matching call marker,
@@ -479,7 +510,8 @@ A small copy ring reserves at most half its capacity for future output when admi
 additional sources. Muse and Nano can also continue a short prompt matching the whole
 prefix of the previous history in an available index, including on a retry. A different
 short prefix starts a new index. This uses existing index storage and still requires space
-for the reply.
+for the reply. A full retry in a small ring uses the same half-ring reservation
+as source admission. The original reservation still applies to a partial prefix.
 
 Every proposed token is verified by the target. MTP and DFlash retain their deterministic-draft
 acceptance paths; DFlash2 represents the proposal as a one-hot distribution in its existing

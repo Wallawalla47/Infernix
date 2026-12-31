@@ -135,6 +135,15 @@ void test_series() {
                const std::string id = std::to_string(i + 1);
                return "| " + id + std::string(4 - id.size(), ' ') + "| row " + id + std::string(5 - id.size(), ' ') + "|\n";
            })), 9.5, 0.95);
+    expect("quarter hours", replay("id,start,status\n" + repeated(48, [](int i) {
+               return std::to_string(i) + "," + padded(8 + i / 4, 2) + ":" + padded(i % 4 * 15, 2) + ",open\n";
+           })), 6.0, 0.94);
+    expect("months spanning leap day", replay("id,date,status\n" + repeated(45, [](int i) {
+               return std::to_string(i) + ",2024-" + (i < 10 ? "01-" + padded(22 + i, 2) : i < 39 ? "02-" + padded(i - 9, 2) : "03-" + padded(i - 38, 2)) + ",open\n";
+           })), 6.0, 0.94);
+    expect("worksheet letters", replay("id,column,status\n" + repeated(65, [](int i) {
+               return std::to_string(i) + "," + (i < 26 ? "" : i < 52 ? "A" : "B") + char('A' + i % 26) + ",open\n";
+           })), 6.0, 0.94);
     // Values that wrap round: two equal steps, then a jump. Nothing tells them, and none may be drafted wrong again and again.
     expect("prices and remainders that wrap round", replay("[" + repeated(60, [&](int i) {
                return "{\"id\": " + std::to_string(i + 1) + ", \"pieces\": " + std::to_string(i * 7919 % 480) + ", \"price\": " + std::to_string(i * 6151 % 9000 / 100) + "." +
@@ -172,6 +181,17 @@ void test_prompt_tables() {
         costs += amount(i);
         by_id += "\"" + id(i) + "\":{\"amount\":" + amount(i) + "}";
     }
+    const auto horizontal = [&](auto value) {
+        return repeated(40, [&](int i) { return (i ? "," : "") + value(i); }) + "\n";
+    };
+    check("transposed", horizontal(id) + horizontal(amount) + horizontal([](int i) { return std::to_string(i); }));
+    const auto first = repeated(40, [&](int i) { return id(i) + ",East\n"; });
+    check("join on id", first + "\n" + repeated(40, [&](int i) { return id(39 - i) + "," + amount(39 - i) + "\n"; }));
+    check("zip rows", first + "\n" + repeated(40, [&](int i) { return "West," + amount(i) + "\n"; }));
+    check("unique rows", repeated(40, [&](int i) {
+        const auto row = id(i) + "," + amount(i) + "\n";
+        return i % 3 ? row : row + row;
+    }));
     check("HTML table", repeated(40, [&](int i) { return "<tr><td>" + id(i) + "</td><td>" + amount(i) + "</td></tr>\n"; }));
     check("semicolon", repeated(40, [&](int i) { return "\"" + id(i) + "\";\"blue, red\";" + amount(i) + "\r\n"; }));
     check("INI sections", repeated(40, [&](int i) { return "[" + id(i) + "]\ncost = " + amount(i) + "\n\n"; }));
@@ -185,6 +205,11 @@ void test_prompt_tables() {
     require(!may_hold_records("[first]\nx=1\nx=2\n[second]\nx=1\nx=3\n[third]\nx=5\nx=6\n"), "duplicate INI keys");
     require(!may_hold_records("<tr><td>a</td><td>b</td></tr>\n<tr><td>b</td></tr>\n<tr><td>c</td><td>d</td></tr>\n"), "ragged HTML");
     check("keyed records", "{" + by_id + "}");
+    const auto route = [&](int i) { return "Station " + id(i) + " - " + amount(i); };
+    const auto numbered = repeated(40, [&](int i) { return std::to_string(i + 1) + "," + route(i) + ",East\n"; });
+    expect("one-column bullet input", replay(numbered, {repeated(40, [&](int i) { return "- " + route(i) + "\n"; })}), 6.0, 0.95);
+    const auto route_labels = "[" + repeated(40, [&](int i) { return (i ? ",\"" : "\"") + route(i) + "\""; }) + "]";
+    expect("flat string array", replay(numbered, {route_labels}), 6.0, 0.95);
     check("parallel arrays", "{\"id\":[" + ids + "],\"cost\":[" + costs + "]}");
     check("SQL literals", repeated(40, [&](int i) { return "('" + id(i) + "', 'O''Brien, Anne', " + amount(i) + "),\n"; }));
     check("aligned columns", repeated(40, [&](int i) { return id(i) + "   New York  " + amount(i) + "\n"; }));

@@ -1,13 +1,14 @@
 #pragma once
 
-// Optional sources for verified tool-call copies. Read only the latest
-// instruction and, for a handoff, the last tool result. No candidate
+// Optional sources for verified tool-call copies. Use the latest instruction
+// and optionally the last call or its result. No candidate
 // changes a declaration, the rendered prompt or the grammar.
 #include "infernix/types/prompt.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -16,6 +17,15 @@
 namespace infernix::models::tool_drafts {
 
 using Json = nlohmann::ordered_json;
+struct Options {
+    bool bare_paths = false;
+    bool infer_by_fields = false;
+    bool update_call = false;
+    bool select_row = false;
+    bool object_fields = false;
+    bool file_content = false;
+    bool query_fields = false;
+};
 struct Call {
     std::string name;
     Json arguments;
@@ -32,7 +42,7 @@ inline bool argument_list(const Json& value) {
 
 // A single record may be in a response envelope. Discard ambiguous
 // matches instead of combining fields from unrelated records.
-inline Json handoff(const Json& result, const Json& properties) {
+inline Json handoff(const Json& result, const Json& properties, const Json& filter) {
     if (!result.is_object()) { return {}; }
     const auto project = [&](const Json& row) {
         Json selected = Json::object();
@@ -45,6 +55,16 @@ inline Json handoff(const Json& result, const Json& properties) {
     auto selected = project(result);
     if (!selected.empty() || result.size() > 32) { return selected; }
     for (const auto& value : result) {
+        if (filter.size() == 1 && value.is_array() && value.size() > 1 && value.size() <= 64) {
+            const auto& key = filter.begin().key();
+            for (const auto& item : value) {
+                if (!item.contains(key) || item[key] != filter.front()) { continue; }
+                if (!selected.empty()) { return {}; }
+                selected = project(item);
+                if (selected.empty()) { return {}; }
+            }
+            continue;
+        }
         const auto& row = value.is_array() && value.size() == 1 ? value.front() : value;
         if (!row.is_object()) { continue; }
         auto match = project(row);
@@ -53,6 +73,42 @@ inline Json handoff(const Json& result, const Json& properties) {
         selected = std::move(match);
     }
     return selected;
+}
+
+// A tool may take the parameters of an application link. Restrict
+// percent decoding to printable ASCII. Preserve literal UTF-8 text.
+inline Json query_arguments(std::string_view query, const Json& fields) {
+    Json args = Json::object();
+    while (!query.empty()) {
+        const auto end = query.find_first_of("& #\t\r\n");
+        const auto pair = query.substr(0, end);
+        const auto eq = pair.find('=');
+        if (eq == pair.npos || eq == 0 || eq + 1 == pair.size()) { return {}; }
+        const std::string name(pair.substr(0, eq));
+        if (!fields.contains(name) || args.contains(name)) { return {}; }
+        std::string value;
+        for (auto i = eq + 1; i < pair.size(); ++i) {
+            if (pair[i] == '%') {
+                if (i + 2 >= pair.size()) { return {}; }
+                unsigned n = 0;
+                const auto* first = pair.data() + i + 1;
+                const auto result = std::from_chars(first, first + 2, n, 16);
+                if (result.ptr != first + 2 || n < 32 || n > 126) { return {}; }
+                value += static_cast<char>(n);
+                i += 2;
+            } else { value += pair[i] == '+' ? ' ' : pair[i]; }
+        }
+        if (fields[name].contains("type") && fields[name]["type"] == "string") {
+            args[name] = std::move(value);
+        } else {
+            auto decoded = Json::parse(value, nullptr, false);
+            if (!decoded.is_primitive()) { return {}; }
+            args[name] = std::move(decoded);
+        }
+        if (end == query.npos || query[end] != '&') { break; }
+        query.remove_prefix(end + 1);
+    }
+    return args.size() == fields.size() ? args : Json{};
 }
 
 inline Json command_flags(std::string_view tail, const Json& properties) {
@@ -130,10 +186,15 @@ inline std::string_view literal(std::string_view tail, bool bare_paths) {
     return path;
 }
 
+inline bool scalar_object(const Json& object) {
+    return object.is_object() && !object.empty() && object.size() <= 32 &&
+           std::all_of(object.begin(), object.end(), [](const Json& v) { return v.is_primitive(); });
+}
+
 inline bool valid_arguments(const Json& arguments) {
     if (!arguments.is_object() || arguments.empty() || arguments.size() > 32) { return false; }
     for (const auto& [key, value] : arguments.items()) {
-        if ((!value.is_primitive() && !argument_list(value)) || key.empty() || key.find_first_of("\r\n\"<>") != key.npos) { return false; }
+        if ((!value.is_primitive() && !argument_list(value) && !scalar_object(value)) || key.empty() || key.find_first_of("\r\n\"<>") != key.npos) { return false; }
     }
     return true;
 }
@@ -181,7 +242,7 @@ inline std::string scalar_text(const Json& value) {
 // from a result. Look at the last complete tool name before the data.
 template<class Tools, class Schema>
 std::optional<Call> predict(std::string_view request, std::string_view result, const Tools& tools, Schema schema,
-                            bool bare_paths = false) {
+                            Options options = {}) {
     if (request.empty() || request.size() > 8192 || result.size() > 8192 || tools.empty()) { return {}; }
     const auto lead = request.substr(0, request.find_first_of("{=\"/"));
     std::size_t after = 0;
@@ -194,6 +255,33 @@ std::optional<Call> predict(std::string_view request, std::string_view result, c
         if (end < lead.size() && identifier(lead[end])) { continue; }
         if (end > after) { after = end; selected = &tool; }
     }
+    // Some agents pass just the argument object. Try a complete field
+    // match if exactly one declaration can account for the whole object.
+    if (!selected && result.empty() && tools.size() <= 32) {
+        if (tools.size() == 1) {
+            selected = &tools.front();
+        } else if (options.infer_by_fields) {
+            const auto begin = request.find('{'), end = request.rfind('}');
+            if (begin == request.npos || end == request.npos || end <= begin || end - begin > 4096) { return {}; }
+            const auto object = Json::parse(request.substr(begin, end - begin + 1), nullptr, false);
+            if (!valid_arguments(object)) { return {}; }
+            std::size_t left = 65536;
+            for (const auto& tool : tools) {
+                const auto& definition = schema(tool);
+                if (definition.size() > left) { return {}; }
+                left -= definition.size();
+                const auto shape = Json::parse(definition, nullptr, false);
+                if (!shape.contains("properties") || !shape["properties"].is_object()) { continue; }
+                const auto& props = shape["properties"];
+                if (props.size() != object.size()) { continue; }
+                bool match = true;
+                for (const auto& field : props.items()) { match = match && object.contains(field.key()); }
+                if (!match) { continue; }
+                if (selected) { return {}; }
+                selected = &tool;
+            }
+        }
+    }
     if (!selected) { return {}; }
     const auto tail = request.substr(after);
     Json args;
@@ -203,31 +291,51 @@ std::optional<Call> predict(std::string_view request, std::string_view result, c
         return std::move(shape["properties"]);
     };
     if (!result.empty()) {
-        args = handoff(Json::parse(result, nullptr, false), properties());
+        const auto fields = properties();
+        if (result.front() == '{') {
+            if (request.ends_with('.') || request.ends_with('?')) { request.remove_suffix(1); }
+            args = handoff(Json::parse(result, nullptr, false), fields,
+                           options.select_row && request.find('=') != request.npos ? assignments(request) : Json{});
+        } else if (fields.size() == 1 && fields.front().contains("type") && fields.front()["type"] == "string") {
+            if (result.ends_with('\n')) { result.remove_suffix(1); }
+            if (result.ends_with('\r')) { result.remove_suffix(1); }
+            if (result.empty() || result.size() > 1024 || result.find_first_of(" \t\n\r{}[]") != result.npos) { return {}; }
+            args = Json::object();
+            args[fields.begin().key()] = std::string(result);
+        }
     } else if (tail.starts_with('(')) {
         args = positional(tail, properties());
     } else if (const auto body = fenced_body(tail); !body.empty()) {
         const auto fields = properties();
-        if (fields.size() != 1) { return {}; }
         args = Json::object();
-        args[fields.begin().key()] = std::string(body);
+        if (options.file_content && fields.size() == 2 && fields.contains("path") && fields.contains("content")) {
+            const auto path = literal(tail.substr(0, tail.find("\x60\x60\x60")), true);
+            if (path.empty()) { return {}; }
+            args["path"] = std::string(path);
+            args["content"] = std::string(body);
+        } else if (fields.size() == 1) {
+            args[fields.begin().key()] = std::string(body);
+        } else { return {}; }
     } else if (const auto begin = tail.find('{'); begin != tail.npos) {
         const auto end = tail.rfind('}');
         if (end == tail.npos || end <= begin || end - begin > 4096) { return {}; }
         args = Json::parse(tail.substr(begin, end - begin + 1), nullptr, false);
-        if (args.is_object() && std::any_of(args.begin(), args.end(), [](const Json& v) { return v.is_array(); })) {
+        if (args.is_object() && std::any_of(args.begin(), args.end(), [](const Json& v) { return v.is_structured(); })) {
             const auto fields = properties();
             for (const auto& [key, value] : args.items()) {
-                if (value.is_array() && (!fields.contains(key) || !fields[key].contains("type") ||
-                                         fields[key]["type"] != "array")) { return {}; }
+                if (value.is_object() && !options.object_fields) { return {}; }
+                if (value.is_structured() && (!fields.contains(key) || !fields[key].contains("type") ||
+                                              fields[key]["type"] != (value.is_array() ? "array" : "object"))) { return {}; }
             }
         }
     } else if (tail.find('=') != tail.npos) {
-        args = assignments(tail);
+        const auto query = tail.find('?');
+        args = options.query_fields && query != tail.npos && tail.substr(0, query).find("://") != tail.npos
+                   ? query_arguments(tail.substr(query + 1), properties()) : assignments(tail);
     } else if (tail.find(" --") != tail.npos) {
         args = command_flags(tail, properties());
     } else {
-        const auto value = literal(tail, bare_paths);
+        const auto value = literal(tail, options.bare_paths);
         if (value.empty()) { return {}; }
         const auto fields = properties();
         if (fields.size() != 1) { return {}; }
@@ -240,18 +348,40 @@ std::optional<Call> predict(std::string_view request, std::string_view result, c
 
 template<class Messages, class Tools, class Schema>
 std::optional<Call> last_call(const Messages& messages, const Tools& tools, Schema schema,
-                              bool bare_paths = false) {
+                              Options options = {}) {
     if (messages.empty() || tools.empty()) { return {}; }
     const auto& last = messages.back();
     std::string_view result;
     if (last.role == ChatRole::Tool && last.parts.size() == 1) {
         result = last.parts.front().text;
-        if (result.empty() || result.front() != '{') { return {}; }
+        if (result.empty()) { return {}; }
     } else if (last.role != ChatRole::User) { return {}; }
     for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
         if (it->role != ChatRole::User) { continue; }
         if (it->parts.size() != 1) { break; }
-        return predict(it->parts.front().text, result, tools, schema, bare_paths);
+        const auto& text = it->parts.front().text;
+        auto draft = predict(text, result, tools, schema, options);
+        if (!draft || !options.update_call || !result.empty()) { return draft; }
+        const auto again = text.find("again");
+        if (again != text.npos && (!again || !identifier(text[again - 1])) &&
+            (again + 5 == text.size() || !identifier(text[again + 5])) && text.find('=') != text.npos) {
+            // A follow-up can override a few parameters and leave the
+            // others unchanged. Use only the last unambiguous call.
+            for (auto prev = it + 1; prev != messages.rend(); ++prev) {
+                if (prev->role == ChatRole::User) { break; }
+                if (prev->tool_calls.empty()) { continue; }
+                if (prev->tool_calls.size() == 1 && prev->tool_calls.front().name == draft->name) {
+                    const auto& raw = prev->tool_calls.front().arguments_json;
+                    if (raw.size() > 4096) { break; }
+                    auto args = Json::parse(raw, nullptr, false);
+                    if (!valid_arguments(args)) { break; }
+                    for (const auto& [k, v] : draft->arguments.items()) { args[k] = v; }
+                    if (valid_arguments(args)) { draft->arguments = std::move(args); }
+                }
+                break;
+            }
+        }
+        return draft;
     }
     return {};
 }

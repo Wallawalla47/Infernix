@@ -1052,7 +1052,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         if (data->tools && data->listings.empty()) {
             const auto call = tool_drafts::last_call(input.messages, data->tools->tools,
                                                       [](const auto& tool) -> std::string_view { return tool.parameters; },
-                                                      /*bare_paths=*/true);
+                                                      {.bare_paths = true, .infer_by_fields = true, .update_call = true,
+                                                       .query_fields = true});
             if (call) {
                 std::string body = "<atem:function_calls>\n<atem:invoke name=\"" + call->name + "\">\n";
                 for (const auto& [name, value] : call->arguments.items()) {

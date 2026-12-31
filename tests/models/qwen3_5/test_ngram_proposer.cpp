@@ -21,8 +21,27 @@ static void test_tool_drafts() {
     const std::vector<Tool> tools{{"open", R"({"properties":{"path":{"type":"string"}}})"},
                                   {"find", R"({"properties":{"text":{"type":"string"},"count":{"type":"integer"}}})"}};
     const auto predict = [&](std::string_view request, std::string_view result = {}) {
-        return draft::predict(request, result, tools, [](const Tool& tool) -> std::string_view { return tool.schema; }, true);
+        return draft::predict(request, result, tools, [](const Tool& tool) -> std::string_view { return tool.schema; },
+                              {.bare_paths = true, .infer_by_fields = true, .select_row = true, .query_fields = true});
     };
+    const auto schema = [](const Tool& t) -> std::string_view { return t.schema; };
+    const auto implicit = predict(R"(Choose the operation for {"path":"foo.txt"})");
+    require(implicit && implicit->name == "open" && implicit->arguments["path"] == "foo.txt", "unique declaration");
+    require(!draft::predict(R"(Use {"path":"foo.txt"})", {}, std::vector<Tool>{tools.front(), {"save", tools[0].schema}}, schema, {.infer_by_fields = true}),
+            "ambiguous declaration");
+    const auto only = draft::predict(R"(Read "foo.txt".)", {}, std::vector<Tool>{tools.front()}, schema);
+    require(only && only->name == "open" && only->arguments["path"] == "foo.txt", "only available operation");
+    struct Part { std::string text; };
+    struct Previous { std::string name, arguments_json; };
+    using infernix::ChatRole;
+    struct Message { ChatRole role; std::vector<Part> parts; std::vector<Previous> tool_calls; };
+    std::vector<Message> messages{{ChatRole::Assistant, {}, {{"find", R"({"text":"one\ntwo","count":1})"}}},
+                                  {ChatRole::Tool, {{"OK"}}, {}}, {ChatRole::User, {{"find again with count=3"}}, {}}};
+    const auto update = draft::last_call(messages, tools, schema, {.update_call = true});
+    require(update && update->arguments["text"] == "one\ntwo" && update->arguments["count"] == 3, "partial update");
+    messages.front().tool_calls.push_back({"find", "{}"});
+    const auto ambiguous = draft::last_call(messages, tools, schema, {.update_call = true});
+    require(ambiguous && ambiguous->arguments.size() == 1, "mixed two prior calls");
     const auto json = predict(R"(Use find with {"count":3,"text":"a\nb"} now)");
     require(json && json->name == "find" && json->arguments.begin().key() == "count" &&
             draft::scalar_text(json->arguments["text"]) == "a\nb", "user object order or text lost");
@@ -49,6 +68,21 @@ static void test_tool_drafts() {
             !predict("find --count 3 --count 4") && !predict("find(1)") && !predict("open lib/a or lib/b"),
             "ambiguous or partial tool data");
     const std::vector<Tool> batch{{"read", R"({"properties":{"files":{"type":"array"}}})"}};
+    const auto chosen = predict("open where id=8.", R"({"items":[{"id":1,"path":"a"},{"id":8,"path":"b"}]})");
+    require(chosen && chosen->arguments["path"] == "b" &&
+            !predict("open where id=8", R"({"items":[{"id":8,"path":"a"},{"id":8,"path":"b"}]})"), "row selection");
+    const auto plain = predict("open", "src/b.cc\r\n");
+    require(plain && plain->arguments["path"] == "src/b.cc" && !predict("open", "a\nb\n"), "single line result");
+    const auto form = predict("find https://example.org/q?text=ask+me%2Fthree&count=42");
+    require(form && form->arguments["text"] == "ask me/three" && form->arguments["count"] == 42 &&
+            !predict("find https://example.org/q?text=%ff&count=42"), "decoded form fields");
+    const std::vector<Tool> output{{"write", R"({"properties":{"path":{"type":"string"},"content":{"type":"string"}}})"},
+                                   {"submit", R"({"properties":{"record":{"type":"object"}}})"}};
+    const auto file = draft::predict("write to 'a' \n\x60\x60\x60\n  first\nnext\n\x60\x60\x60", {}, output, schema, {.file_content = true});
+    require(file && file->arguments["path"] == "a" && file->arguments["content"] == "  first\nnext", "file path and fenced content");
+    const auto object = draft::predict(R"(submit {"record":{"count":42}})", {}, output, schema, {.object_fields = true});
+    require(object && object->arguments["record"]["count"] == 42 &&
+            !draft::predict(R"(write {"path":{"count":42}})", {}, output, schema, {.object_fields = true}), "typed object");
     const auto files = draft::predict(R"(read {"files":["a","b"]})", {}, batch, [](const Tool& t) { return t.schema; });
     require(files && files->arguments["files"].size() == 2 && files->arguments["files"][1] == "b", "typed array");
     require(!predict("reopen 'x'") && !predict("find 'x'") && !predict("open path=\"unterminated") &&
@@ -260,19 +294,21 @@ int main() {
         {
             // A short exact retry can copy a previous response. A changed
             // suffix on the same short prompt must start a fresh index.
-            NgramProposer index(16384, 8192);
-            const std::vector<int> prompt{401, 402, 403, 404, 405, 406, 407, 408};
-            const std::vector<int> answer{81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92};
-            index.append(std::span<const int>(prompt));
-            index.append(std::span<const int>(answer));
-            require(index.begin(prompt, index.shared(prompt), NgramProposer::Reuse::AlsoShortRetry) == prompt.size(), "short retry dropped the prompt");
-            auto history = prompt;
-            history.insert(history.end(), answer.begin(), answer.begin() + 4);
-            index.append(std::span<const int>(answer).first(4));
-            require(index.propose(history, 5, 4).tokens == std::vector<int>(answer.begin() + 4, answer.begin() + 9),
-                    "previous answer lost after short retry");
-            history.back() = 900;
-            require(index.begin(history, index.shared(history), NgramProposer::Reuse::AlsoShortRetry) == 0 && index.shared(prompt) == 0, "unrelated short prefix retained");
+            for (const auto capacity : {8192U, 16384U}) {
+                NgramProposer index(capacity, capacity / 2);
+                const std::vector<int> prompt{401, 402, 403, 404, 405, 406, 407, 408};
+                const std::vector<int> answer{81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92};
+                index.append(std::span<const int>(prompt));
+                index.append(std::span<const int>(answer));
+                require(index.begin(prompt, index.shared(prompt), NgramProposer::Reuse::AlsoShortRetry) == prompt.size(), "short retry dropped the prompt");
+                auto history = prompt;
+                history.insert(history.end(), answer.begin(), answer.begin() + 4);
+                index.append(std::span<const int>(answer).first(4));
+                require(index.propose(history, 5, 4).tokens == std::vector<int>(answer.begin() + 4, answer.begin() + 9),
+                        "previous answer lost after short retry");
+                history.back() = 900;
+                require(index.begin(history, index.shared(history), NgramProposer::Reuse::AlsoShortRetry) == 0 && index.shared(prompt) == 0, "unrelated short prefix retained");
+            }
         }
 
         {
@@ -674,6 +710,26 @@ int main() {
             const auto styled = "\x1b[1;33m" + pad + "\x1b[0m:\x1b[31m" + pad + "\x1b[m";
             require(sources(styled) == std::vector<std::string>{pad + ":" + pad} && sources(styled + "\x1b[2J").empty(),
                     "terminal style extraction");
+            const auto offers = [&](const std::string& input, const std::string& expected) {
+                const auto choices = sources(input);
+                return std::ranges::find(choices, expected) != choices.end();
+            };
+            require(offers("**Winter** and *summer* in \x60Paris\x60. " + pad + pad, "Winter and summer in Paris. " + pad + pad),
+                    "paired emphasis");
+            require(offers("<p>" + prose + "</p><p><em>" + prose + "</em></p>", prose + "\n\n" + prose), "paragraph text");
+            require(offers("Alpha [2], beta [11] and gamma [31]. " + pad + pad, "Alpha, beta and gamma. " + pad + pad), "numeric citations");
+            require(offers("One  two   three    four\xc2\xa0" "five " + pad + pad, "One two three four five " + pad + pad),
+                    "spaces in running text");
+            std::string document, titles, script, turns;
+            for (int i = 0; i < 4; ++i) {
+                const auto title = "Chapter on gardening " + std::to_string(i) + "\n";
+                document += "## " + title + "\x60\x60\x60\n# skip\n\x60\x60\x60\n";
+                titles += title;
+                script += "Host: Where?\nGuide: " + prose + std::to_string(i) + "\n";
+                turns += prose + std::to_string(i) + "\n";
+            }
+            require(offers(document, titles), "heading inside a code block");
+            require(offers(script, turns), "interleaved speakers");
             const auto removed = "@@ -8,3 +8,0 @@\n-" + pad + "\n-  " + pad + "\n-" + pad;
             require(sources(removed) == std::vector<std::string>{excerpt} && sources(removed.substr(0, 9)).empty(),
                     "previous version of a deleted hunk");

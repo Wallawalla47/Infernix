@@ -672,7 +672,7 @@ the first 1024 positions. A verification crossing that limit uses its full-conte
 
 Muse reads the active lane from the staged call words. For a prompt including a proposed
 three-token header it can replay 13 to 16 columns within the first 512 positions without
-splitting attention, or 17 to 32 columns within the first 256 positions.
+splitting attention, or 17 to 32 columns within the first 384 positions.
 
 Automatic Nano can replay one column or 8 to 24 columns within the first 2048 positions.
 A single column can finish a repeated prompt after a pre-final snapshot hit. For a snapshot

@@ -30,7 +30,12 @@ std::vector<std::string> ngram_numbered_sources(std::string_view text, std::stri
 // How the model writes a tool call's text arguments, which the sources must spell alike.
 enum class ListingText : std::uint8_t { Raw, JsonString };
 
-std::vector<std::string> listing_sources(std::string_view text, ChatRole role, ListingText spelling);
+struct ListingOptions {
+    bool emphasis = true;
+    bool speakers = true;
+};
+std::vector<std::string> listing_sources(std::string_view text, ChatRole role, ListingText spelling,
+                                         ListingOptions options = {});
 
 // Tokenize at most 'most' tokens across messages. Prefer recent messages
 // when space is short, then return the sources in conversation order.

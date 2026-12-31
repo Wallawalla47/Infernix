@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <limits>
 #include <map>
 #include <utility>
@@ -103,6 +104,77 @@ struct CounterReader {
         return n;
     }
 };
+
+// Ordinary decimal counting cannot carry minutes, cross month boundaries
+// or roll from Z to AA. Require two identical steps in the appropriate unit.
+std::optional<std::string> sequence(std::span<const std::string_view> last) {
+    std::array<std::string_view, 3> values;
+    const char quote = !last.front().empty() && (last.front().front() == '"' || last.front().front() == '\'') ? last.front().front() : 0;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        auto v = last[i];
+        if (quote) {
+            if (v.size() < 2 || v.front() != quote || v.back() != quote) { return std::nullopt; }
+            v = v.substr(1, v.size() - 2);
+        }
+        values[i] = v;
+    }
+    const auto advance = [&](auto read) {
+        const int a = read(values[0]), b = read(values[1]), c = read(values[2]);
+        return a >= 0 && b >= 0 && c >= 0 && a - b == b - c ? a + (a - b) : -1;
+    };
+    const auto decimal = [](std::string_view digits) {
+        int n = 0;
+        for (char ch : digits) {
+            if (!digit(ch)) { return -1; }
+            n = 10 * n + (ch - '0');
+        }
+        return n;
+    };
+    const auto two = [](unsigned n) { return std::to_string(100U + n).substr(1); };
+    std::string out;
+    if (values[0].size() == 5 && values[0][2] == ':') {
+        const int minutes = advance([&](std::string_view v) {
+            if (v.size() != 5 || v[2] != ':') { return -1; }
+            const int h = decimal(v.substr(0, 2)), m = decimal(v.substr(3));
+            return h >= 0 && h < 24 && m >= 0 && m < 60 ? h * 60 + m : -1;
+        });
+        if (minutes < 0 || minutes >= 1440) { return std::nullopt; }
+        out = two(static_cast<unsigned>(minutes / 60)) + ":" + two(static_cast<unsigned>(minutes % 60));
+    } else if (values[0].size() == 10 && values[0][4] == '-') {
+        using namespace std::chrono;
+        constexpr sys_days origin = year{1000}/1/1;
+        const int days_after = advance([&](std::string_view v) {
+            if (v.size() != 10 || v[4] != '-' || v[7] != '-') { return -1; }
+            const int y = decimal(v.substr(0, 4)), m = decimal(v.substr(5, 2)), d = decimal(v.substr(8));
+            if (y < 1000 || m < 1 || d < 1) { return -1; }
+            const auto date = year{y}/m/d;
+            return date.ok() ? static_cast<int>((sys_days{date} - origin).count()) : -1;
+        });
+        if (days_after < 0 || days_after > (sys_days{year{9999}/12/31} - origin).count()) { return std::nullopt; }
+        const year_month_day date{origin + days{days_after}};
+        out = std::to_string(int(date.year())) + "-" + two(unsigned(date.month())) + "-" + two(unsigned(date.day()));
+    } else if (!values[0].empty() && values[0].size() <= 3 && values[0].front() >= 'A' && values[0].front() <= 'Z') {
+        int column = advance([](std::string_view v) {
+            if (v.empty() || v.size() > 3) { return -1; }
+            int n = 0;
+            for (char c : v) {
+                if (c < 'A' || c > 'Z') { return -1; }
+                n = n * 26 + (c - 'A' + 1);
+            }
+            return n;
+        });
+        if (column <= 0 || column > 18278) { return std::nullopt; } // ZZZ
+        while (column > 0) {
+            --column;
+            out.push_back(static_cast<char>('A' + column % 26));
+            column /= 26;
+        }
+        std::ranges::reverse(out);
+    } else {
+        return std::nullopt;
+    }
+    return quote ? quote + out + quote : out;
+}
 
 // The next value where the last ones' numbers go on by equal steps and all else in them stays.
 std::optional<std::string> counting(std::span<const std::string_view> before) {
@@ -408,6 +480,12 @@ bool table_row(std::string_view line, TableRow& row) noexcept {
         row.tag = line.substr(1, space - 1);
         return true;
     }
+    if ((line.starts_with("- ") || line.starts_with("* ")) && line.size() <= 4098) {
+        row.delimiter = line.front();
+        row.fields[0] = line.substr(2);
+        row.count = 1;
+        return true;
+    }
     if (line.front() == '|' && line.back() == '|' && line.size() > 2) {
         row.delimiter = '|';
         line = line.substr(1, line.size() - 2);
@@ -557,6 +635,8 @@ bool may_hold_records(std::string_view text) noexcept {
             if (first != text.npos && text[first] == '[' && ++arrays == 2) { return true; }
         }
     }
+    // A flat array of strings may be one column.
+    if (text.find("[\"") != text.npos && std::ranges::count(text, '"') >= 8) { return true; }
     // Positional rows in an API result, e.g. [[...], [...], [...]].
     // A bracket alone is common in prose and code. Require two joins.
     int joins = 0;
@@ -768,6 +848,9 @@ std::optional<std::string> RecordPredictor::value(std::size_t index, std::string
     const auto last = look_back(3);
     if (count < 2) { return std::nullopt; }
     if (last[0] == last[1] && (count < 3 || last[1] == last[2])) { return std::string(last[0]); }
+    if (last.size() == 3 && (kind == Kind::String || kind == Kind::Cell)) {
+        if (auto next = sequence(last)) { return next; }
+    }
     if (auto next = counting(last)) { return next; }
     return round_again(look_back(before.size()));
 }
@@ -1053,7 +1136,7 @@ void RecordPredictor::find_sources() {
     // that alignment failed, let later records establish a new one.
     if (std::ranges::none_of(columns_, [](const Source& s) { return s.field >= 0; })) {
         columns_.clear();
-        std::map<std::array<std::ptrdiff_t, 3>, int> votes; // list, record, step
+        std::map<std::array<std::ptrdiff_t, 3>, std::pair<int, int>> votes; // list, record, step
         for (std::size_t i = n - period_; i < n; ++i) {
             if (!varies(i) || text(pieces_[i]) == text(pieces_[i - period_])) { continue; }
             for (std::size_t l = 0; l < lists_.size(); ++l) {
@@ -1069,7 +1152,18 @@ void RecordPredictor::find_sources() {
                         const bool adjacent = step == 1 || step == -1;
                         if (is(list.value(other, field), i - period_) &&
                             (adjacent || (i >= 2 * period_ && is(list.value(other - step, field), i - 2 * period_)))) {
-                            ++votes[{static_cast<std::ptrdiff_t>(l), static_cast<std::ptrdiff_t>(record), step}];
+                            // A repeated source row can make two alignments
+                            // look alike. Break equal votes by how much
+                            // preceding output each one also explains.
+                            auto& score = votes[{static_cast<std::ptrdiff_t>(l), static_cast<std::ptrdiff_t>(record), step}];
+                            ++score.first;
+                            if (lists_.size() > 1) {
+                                for (std::ptrdiff_t back = 2; back <= 4; ++back) {
+                                    const auto pieces_back = static_cast<std::size_t>(back) * period_;
+                                    if (i < pieces_back || !is(list.value(record - step * back, field), i - pieces_back)) { break; }
+                                    ++score.second;
+                                }
+                            }
                         }
                     }
                 }
@@ -1249,6 +1343,13 @@ void RecordPredictor::parse_lists() {
             if (list.records.size() >= 3 && !paths.empty()) {
                 keep(std::move(list));
             } else if (end > at) {
+                if (text[at] == '[' && list.records.size() == 1 && paths.size() >= 4 && paths.size() <= 4096 &&
+                    paths.size() == list.records.front().size() && text.substr(at).starts_with("[\"") &&
+                    std::ranges::all_of(paths, [](const auto& item) { return item.first.find('\x1f', 1) == std::string::npos; })) {
+                    List column;
+                    for (auto& v : list.records.front()) { column.records.push_back({{0, std::move(v.text)}}); }
+                    keep(std::move(column));
+                }
                 // A single response envelope can hold a complete list. Look
                 // inside it before advancing past the closing brace.
                 const auto inside = text.substr(at + 1, end - at - 1);
@@ -1341,6 +1442,91 @@ void RecordPredictor::parse_lists() {
                 if (rows.size() < 3 || rows.back() - rows.front() + 1 == rows.size()) { continue; }
                 if (!offer(l, rows)) { return; }
                 if (--groups == 0) { return; }
+            }
+        }
+    }
+
+    // A small rectangular source can be read down columns. Two
+    // adjacent tables can instead supply parts of the same row.
+    // Consume only the budget left by the original filtered lists.
+    const auto width = [&](std::size_t l) -> std::size_t {
+        const auto& rows = lists_[l].records;
+        if (rows.size() < 3 || rows.size() > 256 || rows.front().empty()) { return 0; }
+        const auto w = rows.front().size();
+        if (w > 64 || w * rows.size() > fields) { return 0; }
+        for (const auto& row : rows) {
+            if (row.size() != w) { return 0; }
+            for (std::size_t j = 0; j < w; ++j) {
+                if (row[j].field != j || row[j].text.size() > 256) { return 0; }
+            }
+        }
+        return w;
+    };
+    for (std::size_t l = 0; l < originals && groups; ++l) {
+        const auto w = width(l);
+        if (!w) { continue; }
+        const auto count = lists_[l].records.size();
+        if (w >= 6 && w > count) {
+            List columns;
+            columns.records.resize(w);
+            for (std::uint32_t r = 0; r < count; ++r) {
+                for (const auto& v : lists_[l].records[r]) {
+                    if (v.text.size() > bytes) { return; }
+                    bytes -= v.text.size();
+                    --fields;
+                    columns.records[v.field].push_back({r, v.text});
+                }
+            }
+            keep(std::move(columns));
+            if (--groups == 0) { return; }
+        }
+        if (l && lists_[l - 1].records.size() == count) {
+            const auto left = width(l - 1);
+            if (!left || left + w > 64 || (left + w) * count > fields) { continue; }
+            // Match a unique first column when the two key sets
+            // agree. Otherwise align by position, with no reordering.
+            std::map<std::string_view, std::size_t> index;
+            for (std::size_t i = 0; i < count; ++i) { index.emplace(lists_[l].records[i][0].text, i); }
+            std::vector<std::size_t> order;
+            if (index.size() == count) {
+                for (const auto& row : lists_[l - 1].records) {
+                    const auto it = index.find(row[0].text);
+                    if (it == index.end()) { break; }
+                    order.push_back(it->second);
+                    index.erase(it);
+                }
+            }
+            List joined;
+            for (std::size_t i = 0; i < count; ++i) {
+                auto& row = joined.records.emplace_back();
+                const auto j = order.size() == count ? order[i] : i;
+                for (const auto* part : {&lists_[l - 1].records[i], &lists_[l].records[j]}) {
+                    for (const auto& v : *part) {
+                        if (v.text.size() > bytes) { return; }
+                        bytes -= v.text.size();
+                        --fields;
+                        row.push_back({static_cast<std::uint32_t>(row.size()), v.text});
+                    }
+                }
+            }
+            keep(std::move(joined));
+            if (--groups == 0) { return; }
+        }
+        if (count >= 8 && w * count <= fields) {
+            std::map<std::string_view, std::size_t> seen;
+            std::vector<std::size_t> distinct;
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto& row = lists_[l].records[i];
+                const auto [it, added] = seen.emplace(row[0].text, i);
+                if (added) { distinct.push_back(i); }
+                else if (!std::ranges::equal(row, lists_[l].records[it->second], {}, &List::Value::text, &List::Value::text)) {
+                    distinct.clear();
+                    break;
+                }
+            }
+            if (distinct.size() >= 4 && distinct.size() + 2 <= count) {
+                if (!offer(l, distinct)) { return; }
+                --groups;
             }
         }
     }

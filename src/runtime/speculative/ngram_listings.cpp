@@ -694,6 +694,132 @@ void subtitle_source(std::string_view text, std::vector<std::string>& out) {
     if (cues >= 3 && body.size() >= 96) { out.push_back(std::move(body)); }
 }
 
+// Pasted prose and documents can turn up again in a reply with
+// formatting removed. Keep the original spellings between markers.
+void inline_source(std::string_view text, std::vector<std::string>& out) {
+    if (text.find("**") == text.npos && text.find('`') == text.npos) { return; }
+    std::string body;
+    int pairs = 0;
+    while (!text.empty()) {
+        const auto at = text.find_first_of("*`");
+        if (at == text.npos) { break; }
+        body += text.substr(0, at);
+        text.remove_prefix(at);
+        const auto width = text.starts_with("**") ? 2U : 1U;
+        const auto marker = text.substr(0, width);
+        text.remove_prefix(width);
+        if (text.empty() || text.front() == ' ' || text.starts_with(marker)) { return; }
+        const auto end = text.find_first_of("*`\n");
+        if (end == text.npos || !end || !text.substr(end).starts_with(marker)) { return; }
+        body += text.substr(0, end);
+        text.remove_prefix(end + width);
+        ++pairs;
+    }
+    if (pairs >= 3) { body += text; out.push_back(std::move(body)); }
+}
+
+void paragraph_text_source(std::string_view text, std::vector<std::string>& out) {
+    std::string body;
+    int paragraphs = 0;
+    for (auto pos = text.find("<p>"); pos != text.npos; pos = text.find("<p>")) {
+        text.remove_prefix(pos + 3);
+        const auto end = text.find("</p>");
+        if (end == text.npos) { return; }
+        auto line = text.substr(0, end);
+        text.remove_prefix(end + 4);
+        if (paragraphs++) { body += "\n\n"; }
+        for (auto at = line.find('<'); at != line.npos; at = line.find('<')) {
+            const auto close = line.find('>', at);
+            if (close == line.npos) { return; }
+            auto tag = line.substr(at + 1, close - at - 1);
+            if (tag.starts_with('/')) { tag.remove_prefix(1); }
+            if (tag != "b" && tag != "i" && tag != "strong" && tag != "em" && tag != "span" && tag != "code") { return; }
+            body += line.substr(0, at);
+            line.remove_prefix(close + 1);
+        }
+        body += line;
+    }
+    if (paragraphs >= 2 && body.size() >= 96) { out.push_back(std::move(body)); }
+}
+
+void citation_source(std::string_view text, std::vector<std::string>& out) {
+    std::string body;
+    int citations = 0;
+    for (auto pos = text.find(" ["); pos != text.npos; pos = text.find(" [")) {
+        body += text.substr(0, pos);
+        text.remove_prefix(pos + 2);
+        const auto end = text.find_first_not_of("0123456789");
+        if (end == text.npos || end == 0 || end > 4 || text[end] != ']' || text.substr(end + 1).starts_with('(')) { return; }
+        text.remove_prefix(end + 1);
+        ++citations;
+    }
+    if (citations >= 3) { body += text; out.push_back(std::move(body)); }
+}
+
+void heading_source(std::string_view text, std::vector<std::string>& out) {
+    if (text.find("\n#") == text.npos) { return; }
+    std::string titles;
+    int headings = 0;
+    bool fenced = false;
+    while (!text.empty()) {
+        const auto line = next_line(text);
+        if (line.starts_with("```")) { fenced = !fenced; }
+        if (fenced || !line.starts_with('#')) { continue; }
+        const auto at = line.find_first_not_of('#');
+        if (at <= 6 && line[at] == ' ' && at + 2 < line.size()) {
+            titles += line.substr(at + 1);
+            ++headings;
+        }
+    }
+    if (headings >= 4 && titles.size() >= 64) { out.push_back(std::move(titles)); }
+}
+
+void spaced_source(std::string_view text, std::vector<std::string>& out) {
+    constexpr std::string_view nbsp = "\xc2\xa0";
+    if (text.find(nbsp) == text.npos && text.find("  ") == text.npos) { return; }
+    std::string body;
+    int gaps = 0;
+    bool leading = true;
+    while (!text.empty()) {
+        const auto space = text.starts_with(nbsp) ? 2U : text.front() == ' ' ? 1U : 0U;
+        if (space) {
+            if (space == 2 || (!leading && body.back() == ' ')) { ++gaps; }
+            if (leading || body.back() != ' ') { body += ' '; }
+            text.remove_prefix(space);
+        } else {
+            leading = text.front() == '\n';
+            body += text.front();
+            text.remove_prefix(1);
+        }
+    }
+    if (gaps >= 6) { out.push_back(std::move(body)); }
+}
+
+void speaker_sources(std::string_view text, std::vector<std::string>& out) {
+    if (text.find(": ") == text.npos || text.find('\n') == text.npos) { return; }
+    struct Speaker { std::string_view name; std::string lines; int turns = 0; };
+    std::vector<Speaker> speakers;
+    while (!text.empty()) {
+        const auto line = next_line(text);
+        const auto at = line.find(": ");
+        if (at < 2 || at > 24 || at + 3 >= line.size()) { continue; }
+        const auto name = line.substr(0, at);
+        if (name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz ") != name.npos) { continue; }
+        auto it = std::ranges::find(speakers, name, &Speaker::name);
+        if (it == speakers.end()) {
+            if (speakers.size() == 8) { return; }
+            speakers.push_back({name, {}});
+            it = speakers.end() - 1;
+        }
+        it->lines += line.substr(at + 2);
+        ++it->turns;
+    }
+    if (speakers.size() < 2) { return; }
+    for (auto& s : speakers) {
+        if (s.turns >= 4 && s.lines.size() >= 96) { out.push_back(std::move(s.lines)); }
+    }
+}
+
 // Strip only well-formed SGR style controls, never cursor motion.
 void terminal_source(std::string_view text, std::vector<std::string>& out) {
     auto at = text.find("\x1b[");
@@ -733,7 +859,7 @@ void append_record_text(RecordSources& sources, std::string_view text, std::size
 
 // Generate the optional sources in their reply spellings. A JSON result
 // already contains the escaped form of its multiline strings.
-std::vector<std::string> listing_sources(std::string_view text, ChatRole role, ListingText spelling) {
+std::vector<std::string> listing_sources(std::string_view text, ChatRole role, ListingText spelling, ListingOptions options) {
     std::vector<std::string> out;
     if (role == ChatRole::Tool) {
         std::string plain;
@@ -766,6 +892,12 @@ std::vector<std::string> listing_sources(std::string_view text, ChatRole role, L
             unix_source(text, out);
             tab_source(text, out);
             interpreter_source(text, out);
+            if (options.emphasis) { inline_source(text, out); }
+            paragraph_text_source(text, out);
+            citation_source(text, out);
+            heading_source(text, out);
+            spaced_source(text, out);
+            if (options.speakers) { speaker_sources(text, out); }
         }
     }
     return out;

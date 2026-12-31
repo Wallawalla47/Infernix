@@ -804,7 +804,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         for (const auto& source : data->listings) { remaining -= source.size(); }
         if (data->tools && remaining > 2) {
             const auto call = tool_drafts::last_call(input.messages, data->tools->tools,
-                                                      [](const auto& tool) -> std::string_view { return tool.parameters; });
+                                                      [](const auto& tool) -> std::string_view { return tool.parameters; },
+                                                      {.update_call = true, .object_fields = true,
+                                                       .file_content = true, .query_fields = true});
             if (call) {
                 // Match the v15 chat template. Only the framing inserts control
                 // IDs. Data from the request is always encoded as ordinary text.
