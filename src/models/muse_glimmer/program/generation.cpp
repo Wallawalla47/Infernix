@@ -243,7 +243,9 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
         headed.insert(headed.end(), header.begin(), header.end());
         tokens = headed;
     }
-    auto* const base = static_cast<int*>(plan_.prompt_words.bind(backing_).data);
+    const bool captured_answer = first >= prompt_end && !graphs_.empty() && plan_.spec.captures_answer() &&
+                                 width == ProgramSpec::kAnswerColumns && header.size() == 2 && logit_rows == 3;
+    auto* const base = static_cast<int*>((captured_answer ? plan_.call_words : plan_.prompt_words).bind(backing_).data);
     TrunkCall call;
     call.width  = width;
     call.words  = stage_call({&s, 1}, width, base, tokens);
@@ -272,7 +274,8 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     // With the header's columns, which most replies keep. A rejected one's row lies past the lane's end, where the reply's own replaces it.
     const std::uint32_t column = drafter_ ? first_context_column(l, count) : first + count;
     if (column < first + count) { call.taps = taps(); }
-    trunk_.enqueue(call, plan_.state, backing_, plan_.workspace.bind(backing_), device_.stream);
+    if (captured_answer) { graphs_.back()->launch(device_.stream); }
+    else { trunk_.enqueue(call, plan_.state, backing_, plan_.workspace.bind(backing_), device_.stream); }
     // With a control, commit appends the pending inputs and only the
     // accepted header prefix. The last pending token is the decode anchor.
     const bool control = !prompt && !header.empty();
@@ -297,7 +300,7 @@ bool Program::stock_batch(std::span<const SequenceHandle> rows) {
     return plan_.spec.dynamic_lora && std::ranges::none_of(rows, [&](auto s) { return lane(s).gate.cut(); });
 }
 
-void Program::enqueue_decode(std::uint32_t batch, std::uint32_t width, bool replayed, bool tree, std::uint32_t begin, std::uint32_t end, bool stock) {
+void Program::enqueue_decode(std::uint32_t batch, std::uint32_t width, bool replayed, bool tree, std::uint32_t begin, std::uint32_t end, bool stock, bool answer) {
     TrunkCall call;
     call.batch    = batch;
     call.width    = width;
@@ -306,8 +309,8 @@ void Program::enqueue_decode(std::uint32_t batch, std::uint32_t width, bool repl
     call.tables   = static_cast<const int*>(plan_.state.tables.bind(backing_).data);
     call.last     = plan_.spec.context - 1;
     call.replayed = replayed;
-    call.logits   = logits(batch * width);
-    call.winners  = static_cast<ops::HeadWinner*>(plan_.winners.bind(backing_).data);
+    call.logits   = logits(answer ? 3 : batch * width);
+    call.winners  = answer ? nullptr : static_cast<ops::HeadWinner*>(plan_.winners.bind(backing_).data);
     call.taps     = taps();
     call.nodes    = tree;
     call.terms    = plan_.spec.terms;

@@ -80,6 +80,12 @@ struct ProgramSpec {
 
     // Whether rounds choose what they verify: a tree a lane.
     [[nodiscard]] constexpr bool trees() const noexcept { return (adaptive && drafts != 0) || copies != 0; }
+    // A pending anchor, three close tokens and the two-token recipient.
+    static constexpr std::uint32_t kAnswerColumns = 6;
+    [[nodiscard]] bool captures_answer() const noexcept {
+        return lanes == 1 && drafts && adaptive && header >= 2 && chunk >= kAnswerColumns &&
+               lane_columns >= kAnswerColumns && !gated && !dynamic_lora && !lora;
+    }
     // The columns a round may write past a lane's last token.
     [[nodiscard]] constexpr std::uint32_t overhang() const noexcept { return trees() ? lane_columns - 1 : drafts; }
 };
@@ -339,7 +345,7 @@ private:
     void launch_call(std::span<const SequenceHandle> rows, std::uint32_t batch, std::uint32_t width);
     // Layers [begin, end) of the call.
     void enqueue_decode(std::uint32_t batch, std::uint32_t width, bool replayed, bool tree = false, std::uint32_t begin = 0,
-                        std::uint32_t end = kTargetLayers, bool stock = false);
+                        std::uint32_t end = kTargetLayers, bool stock = false, bool answer = false);
     bool stock_batch(std::span<const SequenceHandle> rows);
     [[nodiscard]] CallGraph* graph(std::uint32_t batch, std::uint32_t width) noexcept;
     void stage_startup_call(std::uint32_t batch, std::uint32_t width, bool tree = false);

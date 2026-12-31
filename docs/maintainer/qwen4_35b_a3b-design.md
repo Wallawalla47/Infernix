@@ -368,6 +368,13 @@ Outside Phase A:
     collection task set (infernix-serve's warm-up requests left out). On a first request after a fresh start it
     decoded 46-48 % faster than an empty cache plain and 67-97 % faster with DFlash2 (two held-out prompts, greedy,
     512 tokens; VRAM hits 95.8-97.5 % against 89.4-91.5 %; [guide](../qwen4-35b-a3b.md#experts-in-ram)).
+  - With one resident DFlash2 lane and no dynamic gate, a single forced input at a thinking close
+    can use the existing unscreened decode graph. It computes one unused head. The program takes
+    the target features from the decode region for the drafter, with no draw or acceptance step.
+    The standard 23-token control instead gets one dedicated graph for a headless forward if the
+    chunk holds it and the call ends within the first 2,048 positions. The graph reads the staged
+    tokens and positions, retaining the eager call's feature storage. Other spans, calls with
+    pending layer waits and starts without the corresponding graph use the eager path.
   - With resident experts and one greedy row, automatic DFlash2 length stops before a predicted `<|im_end|>`,
     leaving it to the target's bonus draw. A nonempty offer keeps its first draft to use the staged
     verification. The output session still decides when to stop.

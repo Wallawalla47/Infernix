@@ -486,7 +486,9 @@ answer), free text (any token with bytes, or the turn's end; the
 calls, which its own compiled grammar reads (`compile_tool_answer`; the companion holds its matcher, and
 the `<tool_call>` token opens the calls only as the output's first token, while in the answer's strings
 it is the answer's bytes). Masks outside the calls are copies of bitsets built once per vocabulary
-(`ToolMasks`, through `GrammarCompiler::derived`). Until 2026-12-04 a session grammar (free text or the
+(`ToolMasks`, through `GrammarCompiler::derived`). The optional vocabulary warm-up builds the
+base text and name masks. Reasoning variants reuse them and add the applicable close and separator
+rules when first requested. Until 2026-12-04 a session grammar (free text or the
 JSON answer, and the calls as any tokens) read the output beside the companion: its matcher's mask cost
 most of each position's time and gave the same masks (RE-01's survey: 340,514 states, and its replays).
 In the calls the companion reads the tokens as the output decoder reads them: the canonical call framing with the decoder's own reader (`CallFraming`,

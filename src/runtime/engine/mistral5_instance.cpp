@@ -543,6 +543,10 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto required = planned_start_device_bytes(allocations);
     const auto free = free_device_bytes(vram);
     const auto after = planned_free_after_weights(free, required);
+    const int stages = o.speculative.draft_tokens_auto && plan.draft
+        ? m::proposal_stages(static_cast<int>(o.speculative.draft_tokens)) : 0;
+    const bool close = m::close_graph(static_cast<int>(o.max_concurrency), stages != 0, o.dynamic_ablation,
+                                      static_cast<int>(o.max_context), static_cast<int>(o.prefill_chunk));
     const auto graphs = o.use_cuda_graph ? static_cast<unsigned>(m::decode_graph_count(
         static_cast<int>(o.max_concurrency), plan.draft
             ? static_cast<int>(o.speculative.draft_tokens) : 0,
@@ -552,10 +556,9 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         static_cast<int>(std::max(o.speculative.ngram_tree_nodes
                                       ? std::min(o.speculative.ngram_draft_tokens, static_cast<std::uint32_t>(m::kMaxDrafts)) : 0U,
                                   o.speculative.draft_tree_nodes[0] ? o.speculative.draft_tokens : 0U)),
-        o.speculative.draft_tokens_auto && plan.draft
-            ? m::proposal_stages(static_cast<int>(o.speculative.draft_tokens)) : 0, o.dynamic_lora(),
+        stages, o.dynamic_lora(),
         m::pair_copy_depths(static_cast<int>(o.max_concurrency), static_cast<int>(o.speculative.ngram_draft_tokens),
-                            static_cast<int>(o.max_context)))) : 0U;
+                            static_cast<int>(o.max_context))) + close) : 0U;
     // With --gpu-step-trace 26 graphs took 366 MiB, 14 each (two lanes, --spec auto; RTX 5090, 2026-12-26): 20 a graph then.
     const auto graph_allowance = graphs * expert_offload::graph_executable_bytes(5);
     const auto fixed_room = after > headroom ? after - headroom : 0;

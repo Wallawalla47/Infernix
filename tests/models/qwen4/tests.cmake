@@ -505,6 +505,9 @@ infernix_add_real_case(infernix_qwen4_thinking_budget_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_thinking_budget_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 
+# The two reasoning closes on the reproducible route, beside the budget case in the same source.
+infernix_add_real_case(infernix_qwen4_thinking_close_real_test FAMILY qwen4 SOLO)
+
 # A prefill chunk of 128 tokens: a prompt's last chunk and its tail in one call (offloaded experts), and a
 # --thinking-budget-message longer than the chunk (lossless: the reply of a start whose chunk holds it); and the few tokens at a
 # prompt's end that run through the captured rounds.

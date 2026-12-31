@@ -43,6 +43,7 @@ std::optional<bool> startup_capture() noexcept {
 namespace detail {
 
 std::optional<ProgramImpl::GraphSlot> ProgramImpl::graph_slot(const DecodeGraph& graph) const {
+    if (&graph == &close_graph_) { return GraphSlot{"thinking close", 1, kCloseWidth}; }
     // Each family's slots and its second index's stride: batch x width (decode 1), batch x draft steps.
     struct Family {
         const char* name;
@@ -160,7 +161,7 @@ std::uint32_t ProgramImpl::reachable_graphs(const ProgramOptions& o, const Devic
                                .mtp              = d.mtp,
                                .dflash2          = d.dflash2});
     }
-    return n + (o.ablation_gate != nullptr ? cut_graphs(o, d, lanes) : 0U);
+    return n + captures_close(o, d) + (o.ablation_gate != nullptr ? cut_graphs(o, d, lanes) : 0U);
 }
 
 // Every forward once more, for the rounds in which a lane is cut (CutGraphs): all of them wait for their first use.
@@ -200,6 +201,9 @@ void ProgramImpl::capture_graph_set() {
     };
     graph_set_.capturing = true;
     try {
+        if (captures_close(options_, plan_)) {
+            take(close_graph_, [&] { forward_call(1, kCloseWidth, 0); });
+        }
         // Plain rounds: every batch size (a screened round's columns at most the screened head's), and with a
         // drafter their one-column catch-up (commit(): MTP's, else DFlash2's).
         for (std::int32_t batch = 1; batch <= lanes; ++batch) {
@@ -529,8 +533,13 @@ void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int3
     // sizes the QSA selection's score rows. Decode and verification rounds are graph calls whose replays stage new
     // positions, so they keep the max_context bound.
     if (!decode_round && verify == nullptr) {
-        const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
-        fb.context_bound      = *std::max_element(positions, positions + cols) + 1;
+        // Only the headless control graph is captured without a staged prompt.
+        if (graph_set_.capturing) {
+            fb.context_bound = std::min(kCloseContext, static_cast<int>(options_.max_context));
+        } else {
+            const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
+            fb.context_bound      = *std::max_element(positions, positions + cols) + 1;
+        }
     }
     // RX-304, RX-1346: a prompt call whose logits nothing reads (logit_columns 0: prompt_logit_columns) projects no
     // head: an empty logits tensor is Forward::run's null-logits finish.

@@ -86,7 +86,8 @@ struct ArmOptions {
     const char* name;
     Drafter drafter         = Drafter::None;
     const char* draft_model = nullptr;
-    bool message            = true;
+    const char* message     = kMessage; // null: default guidance, empty: bare marker
+    bool reproducible       = false;
     std::uint32_t lanes     = 1;
     bool trees              = false;
 };
@@ -109,7 +110,8 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
     options.max_context     = 4096;
     options.max_concurrency = arm_options.lanes;
     options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(arm_options.lanes * 4096U); // each lane's context
-    if (arm_options.message) { options.thinking_budget_message = kMessage; }
+    if (arm_options.reproducible) { options.fast_paths = false; }
+    if (arm_options.message) { options.thinking_budget_message = *arm_options.message ? arm_options.message : "</think>"; }
     if (arm_options.drafter == Drafter::Mtp) {
         options.speculative.backend           = infernix::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens      = 0; // --draft-tokens auto: the Engine's block of 7
@@ -141,7 +143,7 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
     // thinking_close_tokens (Qwen4-35B-A3B closes tight, the Qwen3.5 template with newlines around it).
     const infernix::PreparedPrompt probe = turn(engine);
     for (const char* spelling : {"</think>", "\n</think>\n\n"}) {
-        Tokens tokens = engine.tokenize_text(std::string(arm_options.message ? kMessage : kGuidance) + spelling);
+        Tokens tokens = engine.tokenize_text(std::string(arm_options.message ? arm_options.message : kGuidance) + spelling);
         if (tokens.size() + 1U == probe.summary().thinking_close_tokens) {
             arm.control = std::move(tokens);
             break;
@@ -234,14 +236,14 @@ int check_arm(const ArmOptions& options, const Arm& arm) {
     return failures;
 }
 
-// Against the message arm: `require` holds the arm to its tokens, otherwise the first difference is reported.
+// Against the reference arm: `require` holds the arm to its tokens, otherwise the first difference is reported.
 int compare(const ArmOptions& options, const Arm& arm, const Arm& reference, bool require) {
     int failures = 0;
     for (std::size_t i = 0; i < kBudgets.size(); ++i) {
         const Tokens& a      = arm.results[i].generated_token_ids;
         const Tokens& b      = reference.results[i].generated_token_ids;
         const std::string what = std::string(options.name) + " budget " + std::to_string(kBudgets[i]) +
-                                 ": the message arm's tokens (first difference at " +
+                                 ": the reference arm's tokens (first difference at " +
                                  std::to_string(common_prefix(a, b)) + " of " + std::to_string(a.size()) + "/" +
                                  std::to_string(b.size()) + ")";
         if (require) {
@@ -266,7 +268,7 @@ INFERNIX_REAL_TEST(thinking_budget) {
     if (dflash2 != nullptr && *dflash2 == '\0') { dflash2 = nullptr; }
     try {
         int failures = 0;
-        const ArmOptions plain{.name = "plain", .message = false};
+        const ArmOptions plain{.name = "plain", .message = nullptr};
         const ArmOptions message{.name = "message"};
         const Arm guidance  = run(artifact, ngram, plain);
         failures += check_arm(plain, guidance);
@@ -296,4 +298,25 @@ INFERNIX_REAL_TEST(thinking_budget) {
         std::printf("FAIL: %s\n", e.what());
         return 1;
     }
+}
+
+// Both control lengths must advance the target and drafter to the same
+// answer as plain generation, even when the budget cuts a drafted round.
+INFERNIX_REAL_TEST(thinking_close) {
+    const char* artifact = infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
+    const char* draft = infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
+    if (!artifact || !*artifact || !draft || !*draft) { return 77; }
+    const char* ngram = infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
+    int failures = 0;
+    for (const char* message : std::array<const char*, 2>{nullptr, ""}) {
+        const ArmOptions plain{.name = "plain", .message = message, .reproducible = true};
+        const ArmOptions drafted{.name = message ? "bare" : "guidance", .drafter = Drafter::DFlash2,
+                                 .draft_model = draft, .message = message, .reproducible = true};
+        const Arm reference = run(artifact, ngram, plain);
+        const Arm actual = run(artifact, ngram, drafted);
+        failures += check_arm(plain, reference);
+        failures += check_arm(drafted, actual);
+        failures += compare(drafted, actual, reference, true);
+    }
+    return failures != 0;
 }

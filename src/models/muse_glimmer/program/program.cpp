@@ -59,7 +59,7 @@ std::uint32_t graph_count(const ProgramSpec& spec) {
     const std::uint32_t calls = widths * spec.lanes + trees, stock = spec.dynamic_lora ? calls : 0; // of a call without the adapter's terms
     if (spec.drafts == 0) { return calls + stock; }
     // Each call and the drafter's commit of it; its proposals, and the stores of the trees' paths.
-    return 2 * calls + stock + spec.lanes * (trees != 0 ? static_cast<std::uint32_t>(kDraftDepths.size()) + 1 : 1);
+    return 2 * calls + stock + spec.captures_answer() + spec.lanes * (trees != 0 ? static_cast<std::uint32_t>(kDraftDepths.size()) + 1 : 1);
 }
 
 // Bounds of what 20 starts took (RTX 5090, 29 December 2026, INT8 KV), MiB used:
@@ -284,16 +284,16 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
     device_.synchronize();
     const auto before = vram.query();
     std::vector<std::unique_ptr<CallGraph>> graphs;
-    const auto capture_variant = [&](std::uint32_t batch, std::uint32_t width, bool tree, bool stock) {
+    const auto capture_variant = [&](std::uint32_t batch, std::uint32_t width, bool tree, bool stock, bool answer = false) {
         stage_startup_call(batch, width, tree);
         // One eager call loads every kernel of the shape; the capture then repeats its launches without running them.
-        enqueue_decode(batch, width, true, tree, 0, kTargetLayers, stock);
+        enqueue_decode(batch, width, true, tree, 0, kTargetLayers, stock, answer);
         device_.synchronize();
         auto call = std::make_unique<CallGraph>();
         for (std::size_t part = 0; part < call->parts.size(); ++part) {
             auto& [definition, executable] = call->parts[part];
             const std::uint32_t begin = part == 0 ? 0 : CallGraph::kFirstLayers, end = part == 0 ? CallGraph::kFirstLayers : kTargetLayers;
-            definition.capture(device_.stream, [&] { enqueue_decode(batch, width, true, tree, begin, end, stock); });
+            definition.capture(device_.stream, [&] { enqueue_decode(batch, width, true, tree, begin, end, stock, answer); });
             executable.instantiate(definition);
             executable.upload(device_.stream);
         }
@@ -306,6 +306,9 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
     };
     for (const std::uint32_t width : widths_) {
         for (std::uint32_t batch = 1; batch <= plan_.spec.lanes; ++batch) { graphs.push_back(captured(batch, width, false)); }
+    }
+    if (plan_.spec.captures_answer()) {
+        graphs.push_back(capture_variant(1, ProgramSpec::kAnswerColumns, false, true, true));
     }
     graphs_ = std::move(graphs);
     std::vector<std::uint32_t> tree_columns;

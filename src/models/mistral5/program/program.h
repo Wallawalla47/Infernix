@@ -64,6 +64,14 @@ inline int decode_graph_count(int lanes, int drafts, int copies, int context, in
     return (targets * (dynamic_lora ? 2 : 1) + stages) * (context > 2048 ? 2 : 1);
 }
 
+// One final graph runs the two already committed inputs of a thinking
+// close with the generated-token replay kernels. Only the short-context
+// variant is useful here.
+inline bool close_graph(int lanes, bool automatic, bool gated, int context, int chunk) noexcept {
+    // A zero chunk in the memory plan selects an automatic size of at least two.
+    return lanes == 1 && automatic && !gated && context >= 3 && chunk != 1;
+}
+
 // How many of kPairCopies a round of two requests can copy to.
 inline int pair_copy_depths(int lanes, int copies, int context) {
     return lanes < 2 || context <= kMaxDrafts + 2 ? 0 : static_cast<int>(std::ranges::count_if(kPairCopies, [&](int k) { return k <= copies; }));
@@ -173,6 +181,7 @@ struct ProgramLayout {
     // The longest round that drafts inside its own graph.
     int chain_drafts() const noexcept { return auto_drafts ? std::min(drafts, 1) : drafts; }
     int stages() const noexcept { return auto_drafts ? proposal_stages(drafts) : 0; }
+    bool captures_close() const noexcept { return close_graph(lanes, auto_drafts, dynamic_ablation, context, chunk); }
     // The longest round of one row whose drafts were made before it.
     int ready_drafts() const noexcept { return auto_drafts ? std::max(copies, drafts) : copies; }
     std::uint32_t copy_match = 0;

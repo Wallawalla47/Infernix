@@ -387,6 +387,10 @@ projections. The tests compare the output bits with exact arithmetic.
   With a single lane and automatic draft length, the last thinking token and a one-token forced close can share one generated-token
   replay call. It records both positions in MTP history and samples once at the close with decode settings. Lossless execution,
   dynamic LoRA, step constraints and calls limited to one column keep separate steps.
+  On a single ungated automatic MTP lane, a two-column replay ending within the first 2,048 positions
+  uses one additional CUDA graph when graphs are enabled. The caller stages the positions at fixed
+  addresses and keeps the embedding and draft history outside the graph. Longer contexts keep the
+  eager replay call. The memory planner reserves the same allowance as for a decode graph.
 - **Formats.** Against BF16 projections with MXFP4 experts, the Q8 and Q2 forms emitted 0.6 to 2.9 % fewer tokens a round greedy and 0.4 to
   1.8 % fewer sampled (ten requests, 1 to 7 drafts). They take 0.99 GB in place of 1.87, and all of it stays in VRAM. A trial of other
   formats uses a component rebuild (section 6.2).

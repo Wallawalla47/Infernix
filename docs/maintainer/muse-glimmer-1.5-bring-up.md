@@ -165,6 +165,9 @@ The model can still choose a tool, an answer or more reasoning. The reproducible
 With a single lane, adaptive DFlash2 and header verification, a short reasoning close can also carry the proposal
 ` to=user`. The target checks it using reply arithmetic and stops at the first difference. Only the committed prefix
 enters the drafter history. Media, step constraints, penalties and a cut prompt keep their separate calls.
+When graphs are enabled without adapters or a gate, one additional graph handles the usual six columns
+(the anchor, three control tokens and two recipient tokens). It emits logits for the last three positions.
+Other control lengths use the eager call.
 
 The drafter ranks its candidates through a 2-bit copy of the output head and computes exact logits for the survivors
 (`--no-head-screens` turns that off); the drafts are the same. `--ngram-draft-tokens` also proposes text copied from the request

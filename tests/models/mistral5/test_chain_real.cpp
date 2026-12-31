@@ -470,7 +470,7 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
 void control_pairs(const char* path) {
     EngineOptions options;
     options.artifact_path = path;
-    options.max_context = 512;
+    options.max_context = 4096;
     options.max_concurrency = 1;
     options.expert_state_off = true;
     options.kv_cache = KvCacheStorage::Int8Group64;
@@ -479,21 +479,33 @@ void control_pairs(const char* path) {
     PromptInput input;
     input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Explain why tides occur in three sentences."}}});
     input.options.reasoning_effort = ReasoningEffort::Low;
-    std::array<std::vector<TokenId>, 2> expected;
+    std::array<std::vector<TokenId>, 4> expected;
     for (bool automatic : {false, true}) {
         options.speculative.backend_auto = options.speculative.draft_tokens_auto = automatic;
         Engine engine = infernix::test::start_engine(options);
         if (automatic) { check(engine.options().speculative.backend == SpeculativeBackend::Mtp, "expected automatic MTP"); }
-        for (int i = 0; i < 2; ++i) {
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            // With budget two, the last thinking token and the close
+            // finish at 2048 or 2049. The second call also crosses a page.
+            auto prompt = input;
+            if (i >= 2) {
+                const auto goal = 2045 + (i - 2);
+                const auto length = engine.prepare(input).token_ids().size();
+                check(length < goal, "unexpected length of control prompt");
+                auto& text = prompt.messages.front().parts.front().text;
+                for (std::size_t j = length; j < goal; ++j) { text += " blue"; }
+            }
+            auto prepared = engine.prepare(prompt);
+            if (i >= 2) { check(prepared.token_ids().size() == 2045 + (i - 2), "control prompt missed boundary"); }
             RequestOptions request;
             auto& e = request.execution;
             e.requested_output_tokens = 64;
-            e.thinking.budget = i ? 5 : 2;
-            e.sampling.temperature = i ? 0.7F : 0.0F;
+            e.thinking.budget = i == 1 ? 5 : 2;
+            e.sampling.temperature = i == 1 ? 0.7F : 0.0F;
             e.sampling.top_k = 20;
             e.sampling.seed = 73;
-            e.sampling.frequency_penalty = i ? 0.2F : 0.0F;
-            auto result = engine.generate(engine.prepare(input), request);
+            e.sampling.frequency_penalty = i == 1 ? 0.2F : 0.0F;
+            auto result = engine.generate(std::move(prepared), request);
             check(result.thinking.injected_tokens == 1 && result.generated_token_ids.size() > 12, "expected a close and reply");
             if (automatic) { check(result.generated_token_ids == expected[i], "MTP changed the reply after the control"); }
             else { expected[i] = std::move(result.generated_token_ids); }

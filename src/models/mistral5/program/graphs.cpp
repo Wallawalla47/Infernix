@@ -124,6 +124,27 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
             exec.upload(stream);
         }
     }
+    if (plan_.captures_close()) {
+        // page_call supplies fixed-address positions, slots and table rows.
+        // Embedding and draft history stay outside, as for eager replay.
+        constexpr int width = 2;
+        const auto slots = plan_.append.bind(backing_).slice(0, 0, width);
+        const SparseMqaCall close{
+            .batch = {.block_tables = table, .table_rows = plan_.rows.bind(backing_).slice(0, 0, 1),
+                      .positions = plan_.locations.bind(backing_).slice(0, 0, width),
+                      .batch = 1, .width = width, .context_bound = std::min(2048, plan_.context)},
+            .index_tables = table, .index_slots = slots, .blocked_slots = slots, .max_context = plan_.context,
+            .every_key = plan_.every_key.bind(backing_)};
+        DecodeGraphDefinition definition;
+        definition.capture(stream, [&] {
+            std::array<GdpState, 32> sequence;
+            forward_body(close, prompt_state(0, sequence), false, true, 0,
+                         prompt_rows(PromptRows::Embeddings, width), {}, false, false, false, {}, false, false, false);
+        });
+        auto& exec = graphs_.emplace_back();
+        exec.instantiate(definition);
+        exec.upload(stream);
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto memory = graph_memory(before, vram.query(), true);
     if (memory.spilled) { throw GraphMemoryExhausted("Mistral 5 CUDA graphs spilled to system memory"); }

@@ -682,8 +682,20 @@ runtime::ExecutionTiming ProgramImpl::append_forced(std::span<const SequenceHand
             const auto columns        = static_cast<std::int32_t>(width);
             stage_sequence(index, begin, columns, lane.history);
             const auto chunk = stage_mtp_chunk(lane, index, begin, columns);
-            // The last forced token is the next decode input: no logits of these calls are read.
-            run(1, columns, unread_logit_columns(), chunk ? &*chunk : nullptr);
+            // A single anchor can use the already captured plain graph.
+            // It writes the drafter's features in the round region and
+            // produces one unused head, but needs no eager layer launches.
+            if (columns == 1 && options_.resident_experts && options_.max_concurrency == 1 && dflash2_ &&
+                !plan_.dspine2 && !chunk && !gate_ && !c_.lossless && !walk_.active &&
+                next_waits_[0].empty() && next_waits_[1].empty() && graphs_[0].executable.ready()) {
+                publish_pinned_word(gate_ready(), next_gate_word());
+                run_decode(1, begin, graphs_[0], false);
+                dflash2_wait_copies(lane);
+                dflash2_context(0, 1, begin, static_cast<std::int32_t>(index));
+                residency_->enqueue_route_download(device_.stream, 1);
+            } else {
+                run(1, columns, unread_logit_columns(), chunk ? &*chunk : nullptr, nullptr, false, nullptr, true);
+            }
             timing.begin_wait();
             device_.synchronize();
             timing.end_wait();

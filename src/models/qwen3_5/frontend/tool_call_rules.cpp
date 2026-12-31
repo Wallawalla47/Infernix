@@ -88,30 +88,46 @@ struct ToolMasks {
     std::vector<std::int32_t> name_ends;
 };
 
-std::shared_ptr<const ToolMasks> make_tool_masks(const std::vector<std::string>& vocabulary, std::int32_t tool_call,
-                                                 std::optional<std::int32_t> close, std::string_view separator,
-                                                 const std::vector<std::int32_t>& eos) {
-    auto masks         = std::make_shared<ToolMasks>();
-    const std::size_t words = (vocabulary.size() + 31) / 32;
-    masks->text.assign(words, 0U);
-    masks->name.assign(words, 0U);
-    for (std::size_t id = 0; id < vocabulary.size(); ++id) {
-        const std::string& bytes = vocabulary[id];
-        const auto token         = static_cast<std::int32_t>(id);
-        if (bytes.empty()) { continue; }
-        set(masks->text, token);
-        const auto other = std::find_if_not(bytes.begin(), bytes.end(), function_name_byte);
-        if (other == bytes.end()) {
-            set(masks->name, token);
-        } else if (*other == '>') {
-            masks->name_ends.push_back(token);
+// Text and name masks depend only on the vocabulary and EOS set.
+// A reasoning turn adds the opener ban, close token and separator.
+std::shared_ptr<const ToolMasks> base_masks(const text::GrammarCompiler& compiler) {
+    return compiler.derived<ToolMasks>("qwen3_5.tool_masks", [&] {
+        const auto& vocabulary = *compiler.vocabulary();
+        auto masks         = std::make_shared<ToolMasks>();
+        const std::size_t words = (vocabulary.size() + 31) / 32;
+        masks->text.assign(words, 0U);
+        masks->name.assign(words, 0U);
+        for (std::size_t id = 0; id < vocabulary.size(); ++id) {
+            const std::string& bytes = vocabulary[id];
+            const auto token         = static_cast<std::int32_t>(id);
+            if (bytes.empty()) { continue; }
+            set(masks->text, token);
+            const auto other = std::find_if_not(bytes.begin(), bytes.end(), function_name_byte);
+            if (other == bytes.end()) {
+                set(masks->name, token);
+            } else if (*other == '>') {
+                masks->name_ends.push_back(token);
+            }
         }
-    }
-    masks->reasoning = masks->text;
-    for (const std::int32_t token : eos) {
-        if (token >= 0 && static_cast<std::size_t>(token) < vocabulary.size()) { set(masks->text, token); }
-    }
-    if (close) {
+        masks->reasoning = masks->text;
+        for (const std::int32_t token : compiler.eos()) {
+            if (token >= 0 && static_cast<std::size_t>(token) < vocabulary.size()) { set(masks->text, token); }
+        }
+        return masks;
+    });
+}
+
+std::shared_ptr<const ToolMasks> tool_masks(const text::GrammarCompiler& compiler, std::int32_t tool_call,
+                                            const text::ReasoningFraming& framing) {
+    // Acquire this before entering derived() for the variant.
+    const auto base = base_masks(compiler);
+    const auto close = framing.close_token;
+    if (!close) { return base; }
+    const auto separator = framing.separator;
+    const auto key = "qwen3_5.tool_masks." + std::to_string(tool_call) + "." + std::to_string(*close) + "." + std::string(separator);
+    return compiler.derived<ToolMasks>(key, [&] {
+        const auto& vocabulary = *compiler.vocabulary();
+        auto masks = std::make_shared<ToolMasks>(*base);
         set(masks->reasoning, *close);
         clear(masks->reasoning, tool_call);
         // The separator's tokens: from `matched` bytes on, a token spelling a prefix of its rest, or its whole rest and
@@ -130,9 +146,10 @@ std::shared_ptr<const ToolMasks> make_tool_masks(const std::vector<std::string>&
                 }
             }
         }
-    }
-    return masks;
+        return masks;
+    });
 }
+
 
 // The constrained tool route's reading of the whole output, its session's only reader (a native companion: no grammar
 // matcher): the reasoning with ReasoningCursor (any token with bytes and the close token, never the `<tool_call>` token;
@@ -962,6 +979,7 @@ std::shared_ptr<const CallFramingTable> framing_table(const text::GrammarCompile
 
 void warm_tool_framing(const text::GrammarCompiler& compiler, std::int32_t tool_call_token) {
     (void)framing_table(compiler, tool_call_token);
+    (void)base_masks(compiler);
 }
 
 std::unique_ptr<text::GrammarStateConstraint>
@@ -993,14 +1011,7 @@ make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutput
         shapes->push_back(std::move(shape));
     }
     auto table = framing_table(compiler, tool_call_token);
-    const std::string close = reasoning.close_token ? std::to_string(*reasoning.close_token) : std::string("-");
-    // The separator's bytes are white space (ReasoningFormat::read), so they end the key unambiguously.
-    auto masks = compiler.derived<ToolMasks>(
-        "qwen3_5.tool_masks." + std::to_string(tool_call_token) + "." + close + "." + std::string(reasoning.separator),
-        [&] {
-            return make_tool_masks(*compiler.vocabulary(), tool_call_token, reasoning.close_token,
-                                   reasoning.separator, compiler.eos());
-        });
+    auto masks = tool_masks(compiler, tool_call_token, reasoning);
     std::shared_ptr<const BoundedTextTokens> lengths;
     if (counted) {
         lengths = compiler.derived<BoundedTextTokens>("qwen3_5.bounded_text", [&] {

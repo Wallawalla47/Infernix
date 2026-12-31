@@ -62,7 +62,8 @@ SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift
     int bound = 0;
     // The eager single-row view moves along the resident ramp. A graph
     // always reads a fixed address.
-    const bool ramp = batch == 1 && !verify && (width > 1 || graphs_.empty());
+    const bool close = width == 2 && plan_.captures_close() && lane(rows.front()).processed >= lane(rows.front()).prompt;
+    const bool ramp = batch == 1 && !verify && ((width > 1 && !close) || graphs_.empty());
     // Prefill can cross a logical page boundary into a non-adjacent
     // physical group. KV and index writes share this exact slot list.
     std::array<int, kMaxPrefillChunk> physical;
@@ -653,6 +654,10 @@ void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCa
     const bool stock = decode && !gated_round(rows);
     if (decode && !graphs_.empty()) {
         graph(batch, width, sparse.batch.context_bound, copied, paths != nullptr, stock).launch(stream);
+    } else if (!decode && head && width == 2 && plan_.captures_close() && !graphs_.empty() &&
+               segments.empty() && lane(rows.front()).processed >= lane(rows.front()).prompt &&
+               sparse.batch.context_bound <= 2048) {
+        graphs_.back().launch(stream);
     } else {
         try {
             const auto& l = lane(rows.front());
