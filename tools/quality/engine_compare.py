@@ -776,6 +776,11 @@ def _arm_stats(config: dict, arm_id: str, resamples: int) -> tuple[llama_kld.Arm
 
 def _floor(twins: list[dict]) -> dict[str, float]:
     """The noise twin's values: mean KLD, KLD 99.9 %, and top-1 disagreement, averaged over seeds."""
+    for t in twins:
+        for key in ("mean_kld", "p999_kld", "same_top"):
+            value = t[key]["value"]
+            if not np.isfinite(value) or value < 0 or (key == "same_top" and value > 1):
+                raise ValueError(f"invalid noise twin {key}")
     return {"mean_kld": float(np.mean([t["mean_kld"]["value"] for t in twins])),
             "p999_kld": float(np.mean([t["p999_kld"]["value"] for t in twins])),
             "disagreement": float(np.mean([1 - t["same_top"]["value"] for t in twins]))}
@@ -811,6 +816,8 @@ def verdict(increment: dict, floor: dict[str, float], budget: float, outputs: bo
     """The decision rule on a path's paired increment (llama_kld.paired of the path's arm against its base). "no
     effect" needs the same outputs (llama_kld.same_outputs); equal statistics alone, where the arms record no outputs,
     are only that (candidates RX-77)."""
+    if not np.isfinite(budget) or budget <= 0 or any(not np.isfinite(v) or v < 0 for v in floor.values()):
+        raise ValueError("invalid noise floor or budget")
     if outputs:
         return {"label": "no effect", "ratios": {}}
     if outputs is None and statistics:
@@ -820,6 +827,8 @@ def verdict(increment: dict, floor: dict[str, float], budget: float, outputs: bo
              "disagreement": -increment["same_top"]["low"], "ln_ppl_ratio": increment["ln_ppl_ratio"]["high"]}
     limits = {"mean_kld": budget * floor["mean_kld"], "p999_kld": budget * floor["p999_kld"],
               "disagreement": budget * floor["disagreement"], "ln_ppl_ratio": budget * floor["mean_kld"]}
+    if not all(np.isfinite(v) for v in (*limits.values(), *upper.values())):
+        raise ValueError("nonfinite noise limit or paired bound")
     ratios = {m: (upper[m] / (limits[m] / budget) if limits[m] > 0 else float("inf")) for m in upper}
     within = all(upper[m] <= limits[m] for m in upper)
     return {"label": "rounding-level" if within else "changes outputs", "upper": upper, "limits": limits, "ratios": ratios,
@@ -905,6 +914,13 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
             if llama_kld.same_reference(arms[step.id], twin) is False:
                 raise ValueError(f"{step.id} was scored against another reference file than the noise twin")
     twins =[stats[s.id] for s in steps if s.role == "twin" and s.id in stats]
+    if twins and len(twins) != sum(s.role == "twin" for s in steps):
+        raise ValueError("incomplete noise twin set")
+    for step in steps:
+        if step.role == "twin" and step.id in arms:
+            other = arms[step.id]
+            if not llama_kld.same_positions(twin, other) or llama_kld.same_reference(twin, other) is False:
+                raise ValueError(f"{step.id}: noise twins have different positions or references")
     floor = _floor(twins) if twins else None
     out = {"name": config["name"], "artifact": config["artifact"], "context": config["context"],
            "reference": ref, "floor": floor, "budget": config["budget"], "arms": {}, "paths": [], "checks": [], "notes": notes}
@@ -979,6 +995,9 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
                       "| Path | Path of | Δ Mean KLD | Δ KLD 99.9% | Δ Top-1 agreement (pt) | Δ ln PPL | Worst ratio to floor | Verdict |",
                       "|---|---|---|---|---|---|---|---|"]
             for step in path_steps:
+                if (twin is None or not llama_kld.same_positions(arms[step.id], twin)
+                        or llama_kld.same_reference(arms[step.id], twin) is False):
+                    raise ValueError(f"{step.id}: path and noise floor cover different references or positions")
                 outputs = llama_kld.same_outputs(arms[step.id], arms[step.base])
                 statistics = llama_kld.same_statistics(arms[step.id], arms[step.base])
                 inc = llama_kld.paired(arms[step.id], arms[step.base], resamples)

@@ -296,10 +296,17 @@ def same_outputs(a: Arm, b: Arm, prefix: bool = False) -> bool | None:
     """Whether two arms produced the same outputs, by their chunk digests: every chunk's (with prefix, A's chunks
     against B's first ones, as a run of fewer chunks is compared with a longer one). None where either arm records no
     digests or the two digest different outputs (a full row against an observed list)."""
-    if a.digests is None or b.digests is None or a.meta.get("digest_of") != b.meta.get("digest_of"):
+    domain = a.meta.get("digest_of")
+    if (not isinstance(domain, str) or not domain.strip() or domain != b.meta.get("digest_of")
+            or not a.digests or not b.digests):
         return None
     if prefix:
-        return len(a.digests) <= len(b.digests) and a.digests == b.digests[:len(a.digests)]
+        end = len(a.digests)
+        rows = b.chunk < end
+        return (end <= len(b.digests) and a.digests == b.digests[:end]
+                and np.array_equal(a.chunk, b.chunk[rows]) and np.array_equal(a.position, b.position[rows]))
+    if not same_positions(a, b):
+        return False
     return a.digests == b.digests
 
 

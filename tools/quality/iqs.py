@@ -187,6 +187,9 @@ def check_rows(rows_path: Path, meta: dict, data: np.ndarray) -> None:
     keys = data[:, :3]
     if not np.all(np.isfinite(keys)) or not np.array_equal(keys, np.round(keys)):
         raise Unusable(f"{rows_path}: a window, segment or position is not an integer")
+    if (not len(keys) or np.any(keys[:, 0] < 0) or np.any(keys[:, 1] < -1)
+            or np.any(keys[:, 2] < 1) or np.any(keys > 2**31 - 1)):
+        raise Unusable(f"{rows_path}: window, segment or position is outside the scorer domain")
     # a flip is a 0/1 label and the reference's top mass a probability; a nonfinite KL or NLL row is C0's to count
     flip, top_mass = data[:, 5], data[:, 4]
     if not np.all((flip == 0) | (flip == 1)):

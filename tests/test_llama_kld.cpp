@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -226,6 +227,13 @@ void check_masked_rows() {
 // the same uniform row near zero, or at an offset FP32 holds, scores as the definition.
 void check_unscorable_rows() {
     const std::vector<std::uint16_t> uniform = encoded({0.0F, 0.0F});
+    auto corrupt = uniform;
+    const float low = -1000.0F;
+    std::memcpy(corrupt.data() + 2, &low, sizeof(low));
+    bool rejected = false;
+    try { (void)llama::compare_logits(std::vector<float>{3, 1}, corrupt, 0); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "an impossible reference reported zero KL");
     const auto refused = [&](std::vector<float> row) {
         try {
             (void)llama::compare_logits(row, uniform, 0);

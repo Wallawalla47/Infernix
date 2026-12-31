@@ -74,15 +74,41 @@ void line(std::string& out, const char* format, Args... args) {
     }
 }
 
-void require_row(std::span<const std::uint16_t> row, std::size_t vocab) {
+void require_size(std::span<const std::uint16_t> row, std::size_t vocab) {
     if (row.size() != 2 * ((vocab + 1) / 2) + kRowHeaderWords) { throw std::invalid_argument("llama base row has the wrong size"); }
+}
+
+// The reference stores log probabilities clipped to the best logit minus
+// 16 and rounded in 65535 steps. Clipping can only add mass to the floor.
+void require_row(std::span<const std::uint16_t> row, std::size_t vocab) {
+    require_size(row, vocab);
+    const double scale = row_scale(row), minimum = row_min_log_prob(row);
+    if (!vocab || !std::isfinite(scale) || scale < 0 || scale * 65535 > 16.0001 || !std::isfinite(minimum)) {
+        throw std::invalid_argument("invalid compressed llama reference scale or minimum");
+    }
+    const auto values = row.subspan(kRowHeaderWords, vocab);
+    const auto [lo, hi] = std::minmax_element(values.begin(), values.end());
+    const double maximum = minimum + scale * *hi;
+    if (*lo != 0 || (scale == 0 ? *hi != 0 : *hi != 65535) ||
+        maximum > 0.0002 || maximum < -std::log(static_cast<double>(vocab)) - 0.0002) {
+        throw std::invalid_argument("invalid compressed llama reference log probabilities");
+    }
+    double mass = 0, floor = 0;
+    for (auto code : values) {
+        const auto p = std::exp(minimum + scale * code);
+        mass += p;
+        if (!code && scale * 65535 >= 15.9999) { floor += p; }
+    }
+    if (mass < 0.9998 || mass - floor > 1.0002) {
+        throw std::invalid_argument("unnormalized compressed llama reference");
+    }
 }
 
 } // namespace
 
 void encode_row(std::span<const float> logits, std::span<std::uint16_t> row) {
     if (logits.empty()) { throw std::invalid_argument("llama base row needs logits"); }
-    require_row(row, logits.size());
+    require_size(row, logits.size());
     const std::size_t n_vocab = logits.size();
     float max_logit           = logits[0];
     float min_logit           = logits[0];
@@ -502,16 +528,22 @@ BaseReader::BaseReader(const std::filesystem::path& path) : path_(path), in_(pat
     }
     if (context < 2 || header_.vocab <= 0 || header_.chunks <= 0) { throw std::runtime_error(path.string() + ": invalid header"); }
     header_.context = static_cast<std::uint32_t>(context);
-    header_.tokens.resize(static_cast<std::size_t>(header_.chunks) * header_.context);
-    in_.read(reinterpret_cast<char*>(header_.tokens.data()), static_cast<std::streamsize>(header_.tokens.size() * sizeof(TokenId)));
-    if (!in_) { throw std::runtime_error(path.string() + ": truncated tokens"); }
-    const std::uintmax_t expected = sizeof kMagic + 3 * sizeof(std::int32_t) + header_.tokens.size() * sizeof(TokenId) +
-                                    static_cast<std::uintmax_t>(header_.chunks) * header_.rows_per_chunk() * header_.row_words() *
-                                        sizeof(std::uint16_t);
-    if (std::filesystem::file_size(path) != expected) {
-        throw std::runtime_error(path.string() + " holds " + std::to_string(std::filesystem::file_size(path)) + " bytes; its header needs " +
-                                 std::to_string(expected));
+    const auto start = in_.tellg();
+    in_.seekg(0, std::ios::end);
+    const auto end = in_.tellg();
+    in_.seekg(start);
+    if (!in_ || end < start || context < 3) { throw std::runtime_error(path.string() + ": invalid base size"); }
+    const auto available = static_cast<std::uint64_t>(end - start);
+    const auto tokens = static_cast<std::uint64_t>(header_.chunks) * header_.context;
+    const auto rows = static_cast<std::uint64_t>(header_.chunks) * header_.rows_per_chunk();
+    const auto stride = header_.row_words() * sizeof(std::uint16_t);
+    if (tokens > available / sizeof(TokenId) || rows > available / stride ||
+        available - tokens * sizeof(TokenId) != rows * stride) {
+        throw std::runtime_error(path.string() + ": file size disagrees with header");
     }
+    header_.tokens.resize(static_cast<std::size_t>(tokens));
+    in_.read(reinterpret_cast<char*>(header_.tokens.data()), static_cast<std::streamsize>(tokens * sizeof(TokenId)));
+    if (!in_) { throw std::runtime_error(path.string() + ": truncated tokens"); }
 }
 
 std::vector<std::uint16_t> BaseReader::next_chunk() {

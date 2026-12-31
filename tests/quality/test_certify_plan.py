@@ -1073,3 +1073,12 @@ def test_a_run_whose_plan_files_come_from_two_plannings_is_refused(tmp_path: Pat
     code = certify.run_command(SimpleNamespace(run=str(tmp_path), blocks=None, dry_run=False, retry_failed=False))
     assert code == 2 and not ran
     assert "not from one planning" in capsys.readouterr().err
+
+
+def test_a_nonzero_exit_cannot_stamp_a_passing_check(tmp_path):
+    output = tmp_path / "check.json"
+    step = certify.Step("F", "check", [], [str(output)], 1)
+    for passed in (True, False):
+        output.write_text(json.dumps({"passed": passed}))
+        for code in (1, 2, -9, 124):
+            assert certify.finished(step, code) == (not passed and code == 1)

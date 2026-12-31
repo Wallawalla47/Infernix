@@ -13,6 +13,7 @@ import os
 import queue
 import random
 import shlex
+import socket
 import sys
 import threading
 import time
@@ -491,23 +492,48 @@ def run_clients(
     results: list[ClientResult] = []
     errors: list[Exception] = []
 
+    # Keep the socket even when getresponse() detaches it for a Connection: close
+    # body that is still being read through the response's file object.
+    active: dict[http.client.HTTPConnection, socket.socket] = {}
+
+    class Client(http.client.HTTPConnection):
+        def connect(self):
+            super().connect()
+            with result_lock:
+                if failed.is_set():
+                    self.close()
+                    raise corpus.CampaignError("another benchmark client failed")
+                active[self] = self.sock
+
     def record_failure(error: Exception) -> None:
         with result_lock:
+            if failed.is_set():
+                return
             errors.append(error)
-        failed.set()
+            failed.set()
+            sockets = list(active.values())
+        start_event.set()
+        # Shutdown precedes taking the dispatch lock. A sibling can be holding
+        # it inside send(), and closing an HTTPResponse alone need not wake recv().
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         with dispatch_condition:
             dispatch_condition.notify_all()
 
     def worker() -> None:
         nonlocal next_dispatch_index
-        connection = http.client.HTTPConnection(
-            "127.0.0.1", port, timeout=corpus.REQUEST_TIMEOUT_SECONDS
-        )
+        connection = None
         try:
+            connection = Client("127.0.0.1", port, timeout=corpus.REQUEST_TIMEOUT_SECONDS)
             connection.connect()
         except Exception as exc:
+            record_failure(exc)
             ready.put(exc)
-            connection.close()
+            if connection is not None:
+                connection.close()
             return
         ready.put(None)
         start_event.wait()
@@ -549,6 +575,8 @@ def run_clients(
                 with result_lock:
                     results.append(result)
         finally:
+            with result_lock:
+                active.pop(connection, None)
             connection.close()
 
     threads = [
@@ -562,8 +590,7 @@ def run_clients(
             started.append(thread)
     except BaseException:
         # Workers already waiting for the start gate must be released and joined, or they outlive the failure.
-        failed.set()
-        start_event.set()
+        record_failure(corpus.CampaignError("could not start benchmark clients"))
         for thread in started:
             thread.join()
         raise

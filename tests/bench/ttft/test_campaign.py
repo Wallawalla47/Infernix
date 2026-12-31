@@ -118,3 +118,11 @@ def test_missing_baseline_profile_fails_before_staging(
             "--case", "cold-short", "--serve", str(serve),
             "--artifact", str(artifact), "--profile-config", str(config),
         ])
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), 0, -1, 1e100])
+def test_invalid_supervision_timeouts_do_not_start_a_child(tmp_path, timeout):
+    with pytest.raises(ValueError, match="timeout"):
+        campaign._run_client(["unused"], tmp_path / "progress", timeout)
+    with pytest.raises(ValueError, match="timeout"):
+        campaign._runner_command(None, tmp_path, timeout, tmp_path)

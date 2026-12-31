@@ -84,6 +84,34 @@ def require_in_process(environ) -> None:
                          "process (unset it or set it to 0)")
 
 
+def prompt_positions(hidden, selected, positions):
+    """Identify each logit row by the forward row actually selected by the runner."""
+    import torch
+    if hidden is None or positions is None or hidden.ndim != 2 or hidden.shape[0] != len(positions):
+        raise ValueError("no matching prompt forward positions")
+    selected = selected.reshape(-1, selected.shape[-1])
+    if hidden.shape[1] != selected.shape[1]:
+        raise ValueError("unexpected hidden size for prompt logits")
+    # A slice retains its source offsets. For gathered rows require a unique
+    # exact match. Never infer the positions from the number of logits.
+    if (hidden.untyped_storage().data_ptr() == selected.untyped_storage().data_ptr()
+            and hidden.stride(0) > 0 and hidden.stride(1) == selected.stride(1)):
+        start = selected.storage_offset() - hidden.storage_offset()
+        offsets = range(0, selected.shape[0])
+        rows = [divmod(start + i * selected.stride(0), hidden.stride(0)) for i in offsets]
+        if all(rem == 0 and 0 <= i < len(positions) for i, rem in rows):
+            return [int(positions[i]) for i, _ in rows]
+    if hidden.shape == selected.shape and torch.equal(hidden, selected):
+        return [int(p) for p in positions]
+    result = []
+    for row in selected:
+        matches = torch.nonzero((hidden == row).all(dim=1)).reshape(-1)
+        if matches.numel() != 1:
+            raise ValueError("ambiguous or missing prompt row in runner selection")
+        result.append(int(positions[int(matches[0])]))
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     require_in_process(os.environ)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -114,7 +142,6 @@ def main(argv: list[str] | None = None) -> int:
     llm = LLM(**kwargs)
     first = context // 2
 
-    captured: list[torch.Tensor] = []
     state = {"active": False, "chunk": None, "positions": None, "rows": {}}
 
     def hook(model):
@@ -127,16 +154,29 @@ def main(argv: list[str] | None = None) -> int:
                 # M-RoPE models pass (3, tokens) positions; text positions are equal on every axis.
                 flat = positions[0] if positions.dim() == 2 else positions
                 state["positions"] = flat.detach().reshape(-1).to("cpu")
-            return original_forward(*a, **k)
+            result = original_forward(*a, **k)
+            if state["active"] and not args.decode:
+                if positions is None:
+                    raise ValueError("prompt forward without positions")
+                state["hidden"] = result[0] if isinstance(result, tuple) else result
+            return result
 
         def compute_logits(*a, **k):
             logits = original_logits(*a, **k)
             if logits is None:
                 return logits
-            if not args.decode:
-                captured.append(logits.detach().to("cpu"))
-                return logits
             if not state["active"]:
+                return logits
+            if not args.decode:
+                selected = k.get("hidden_states", a[0] if a else None)
+                ids = prompt_positions(state.get("hidden"), selected, state["positions"])
+                rows = logits.detach().reshape(-1, logits.shape[-1]).to("cpu")
+                if len(ids) != len(rows) or rows.shape[-1] < vocab:
+                    raise ValueError("prompt logits shape disagrees with runner selection")
+                for p, row in zip(ids, rows):
+                    if p < 0 or p >= context or p in state["rows"]:
+                        raise ValueError(f"invalid or duplicate prompt position {p}")
+                    state["rows"][p] = row[:vocab]
                 return logits
             positions = state["positions"]
             n = logits.shape[0]
@@ -179,17 +219,14 @@ def main(argv: list[str] | None = None) -> int:
                 raise SystemExit(f"chunk {c}: no logits for positions {missing[:5]}")
             scored = np.stack([state["rows"][p] for p in range(first, context - 1)])
         else:
-            captured.clear()
+            state.update(active=True, positions=None, hidden=None, rows={})
             params = SamplingParams(max_tokens=1, temperature=0.0, prompt_logprobs=0)
             llm.generate([TokensPrompt(prompt_token_ids=[int(t) for t in tokens[c]])], params, use_tqdm=False)
-            # The prompt's multi-row calls hold positions 0 .. n_ctx-1 in order (the whole prompt, the sampled last
-            # position included, in one call); a one-row call (a separately sampled position) is not a prompt row.
-            prompt = [t.reshape(-1, t.shape[-1]) for t in captured if t.reshape(-1, t.shape[-1]).shape[0] > 1]
-            rows = torch.cat(prompt, dim=0) if prompt else torch.empty(0, 0)
-            if rows.shape[0] not in (context - 1, context) or rows.shape[1] < vocab:
-                raise SystemExit(f"chunk {c}: captured {tuple(rows.shape)} logits for a {context}-token prompt "
-                                 f"of a {vocab}-token vocabulary")
-            scored = rows[first:context - 1, :vocab].to(torch.float32).numpy()
+            state.update(active=False, hidden=None)
+            missing = [p for p in range(context - 1) if p not in state["rows"]]
+            if missing:
+                raise SystemExit(f"chunk {c}: missing prompt logits at positions {missing[:5]}")
+            scored = torch.stack([state["rows"][p] for p in range(first, context - 1)]).float().numpy()
         out.write(np.ascontiguousarray(scored, dtype="<f4").tobytes())
         out.flush()
         if (c + 1) % 20 == 0 or c + 1 == chunks:

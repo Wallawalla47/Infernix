@@ -717,3 +717,38 @@ def test_a_failed_worker_start_releases_the_workers_already_waiting(tmp_path: Pa
     finally:
         server.close()
     assert not [t for t in threading.enumerate() if t.name.startswith("bench-client")]
+
+
+def test_a_failed_client_interrupts_a_stalled_sibling(tmp_path, monkeypatch):
+    import socket
+    import threading
+    import time
+
+    point = point_fixture(tmp_path)
+    jobs = [concurrency.Job(i, i, Fixture("f", [], False, 100, "test"), 7, 100) for i in range(2)]
+    monkeypatch.setattr(concurrency, "request_payload", lambda point, job: {"index": job.index})
+    monkeypatch.setattr(corpus, "REQUEST_TIMEOUT_SECONDS", 8)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        def serve():
+            with listener.accept()[0] as a, listener.accept()[0] as b:
+                for peer in (a, b):
+                    peer.settimeout(5)
+                    peer.recv(4096)
+                a.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{")
+                time.sleep(0.1)
+                b.sendall(b"HTTP/1.1 500 Broken\r\nContent-Length: 4\r\n\r\noops")
+                while a.recv(4096):
+                    pass
+        server = threading.Thread(target=serve)
+        server.start()
+        begin = time.monotonic()
+        try:
+            with pytest.raises(corpus.CampaignError, match="500 Broken"):
+                concurrency.run_clients(point, jobs, listener.getsockname()[1])
+            assert time.monotonic() - begin < 3
+        finally:
+            server.join(7)
+        assert not server.is_alive()

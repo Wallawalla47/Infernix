@@ -683,3 +683,9 @@ def test_policy_overrides_keep_their_units_and_domains() -> None:
                 "mean_kl=nan", "kappa=-1", "clip_kl=0", "mean_kl=abc"):
         with pytest.raises(iqs.Unusable):
             iqs.policy_with([bad])
+
+
+@pytest.mark.parametrize("key", [(-1, 0, 1), (0, -2, 1), (0, 1, -1), (0, 0, 0), (2**63, 0, 1)])
+def test_row_coordinate_domain(key):
+    with pytest.raises(iqs.Unusable, match="domain"):
+        iqs.check_rows(Path("test"), {"rows": 1}, np.array([[*key, 0., 1., 0., 0.]]))

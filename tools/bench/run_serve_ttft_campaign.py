@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import atexit
 import datetime as dt
 import hashlib
@@ -321,6 +322,8 @@ class RunningServe:
     def __init__(self, command: Sequence[str], log_path: Path, startup_timeout: float) -> None:
         self.command = list(command)
         self.log_path = log_path
+        if not _valid_timeout(startup_timeout):
+            raise ValueError("invalid startup timeout")
         self.startup_timeout = startup_timeout
         self.process: subprocess.Popen[bytes] | None = None
         self._log: Any = None
@@ -499,6 +502,8 @@ def _runner_command(
     request_timeout: float,
     request_log_jsonl: Path,
 ) -> list[str]:
+    if not _valid_timeout(request_timeout):
+        raise ValueError("invalid request timeout")
     return [
         sys.executable,
         str(RUNNER),
@@ -517,9 +522,15 @@ def _runner_command(
     ]
 
 
+def _valid_timeout(value: float) -> bool:
+    return math.isfinite(value) and 0 < value <= 24 * 86400
+
+
 def _run_client(command: Sequence[str], progress_path: Path, deadline_seconds: float | None = None) -> int:
     """Run the TTFT runner, streaming its progress. A runner still alive after `deadline_seconds` is killed and
     the case fails: the per-request timeout cannot interrupt a runner that is itself wedged."""
+    if deadline_seconds is not None and not _valid_timeout(deadline_seconds):
+        raise ValueError("invalid client timeout")
     progress_path.parent.mkdir(parents=True, exist_ok=True)
     with progress_path.open("w", encoding="utf-8") as progress:
         process = subprocess.Popen(
@@ -629,8 +640,9 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.samples <= 0:
         parser.error("--samples must be positive")
-    if args.startup_timeout_seconds <= 0 or args.request_timeout_seconds <= 0 or args.case_timeout_seconds <= 0:
-        parser.error("timeouts must be positive")
+    for timeout in (args.startup_timeout_seconds, args.request_timeout_seconds, args.case_timeout_seconds):
+        if not _valid_timeout(timeout):
+            parser.error("timeouts must be positive, finite and no longer than 24 days")
     if args.selected_cases and len(set(args.selected_cases)) != len(args.selected_cases):
         parser.error("--case must not repeat the same case")
     args.serve = args.serve.expanduser().resolve()

@@ -893,3 +893,9 @@ def test_two_engines_that_would_write_one_file_are_refused(tmp_path, engines):
 def test_engine_names_that_share_a_beginning_are_distinct(tmp_path):
     entries = [{"name": name, "kind": "rows-command", "argv": ["x"]} for name in ("Demo", "Demo2", "Demo.b")]
     assert _ids(engine_compare.plan(_config(tmp_path, engines=entries))[0])[-3:] == ["E-Demo", "E-Demo2", "E-Demo.b"]
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), -0.01])
+def test_noise_floor_requires_finite_nonnegative_twins(bad):
+    with pytest.raises(ValueError, match="noise twin"):
+        engine_compare._floor([{"mean_kld": {"value": bad}, "p999_kld": {"value": 1.0}, "same_top": {"value": 1.0}}])

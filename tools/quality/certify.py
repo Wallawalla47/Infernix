@@ -1028,12 +1028,12 @@ def finished(step: Step, code: int) -> bool:
     """Whether an attempt that ended with this exit code made the step's results. A measurement that exits with an
     error did not, whatever it wrote; a check did when it recorded a verdict (an end-to-end check exits 1 beside the
     failing result it wrote)."""
-    def verdict(path: Path) -> bool:
+    def failed_verdict(path: Path) -> bool:
         result = json.loads(path.read_text(encoding="utf-8")) if path.suffix == ".json" else None
-        return isinstance(result, dict) and isinstance(result.get("passed"), bool)
+        return isinstance(result, dict) and result.get("passed") is False
 
     outputs = [Path(o) for o in step.outputs]
-    return all(complete(o) for o in outputs) and (code == 0 or all(verdict(o) for o in outputs))
+    return all(complete(o) for o in outputs) and (code == 0 or (code == 1 and bool(outputs) and all(failed_verdict(o) for o in outputs)))
 
 
 def unusable_results(steps: list[Step], run: Path, plan: dict) -> list[dict]:

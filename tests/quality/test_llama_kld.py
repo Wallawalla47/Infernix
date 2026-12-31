@@ -193,6 +193,11 @@ def test_outputs_are_compared_by_their_digests_not_their_statistics(tmp_path):
     assert llama_kld.same_outputs(_digested(tmp_path, "none", None), base) is None
     observed = _digested(tmp_path, "observed", ["a", "b", "c", "d"], digest_of="each step's observed ids")
     assert llama_kld.same_outputs(observed, base) is None
+    replay.position[0] += 1000
+    assert llama_kld.same_outputs(base, replay) is False
+    assert llama_kld.same_outputs(first, replay, prefix=True) is False
+    base.meta.pop("digest_of")
+    assert llama_kld.same_outputs(base, base) is None
     # Digests must cover the arm's chunks.
     with pytest.raises(ValueError, match="chunk digests"):
         _digested(tmp_path, "bad", ["a", "b", "c"])

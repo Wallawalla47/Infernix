@@ -230,3 +230,16 @@ def test_vllm_adapter_refuses_a_multiprocess_engine(monkeypatch, tmp_path):
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
     with pytest.raises(SystemExit, match="in this process"):
         vllm_rows.main(["--base", str(_base(tmp_path / "b.kld")), "--model", "m"])
+
+
+def test_prompt_logit_selection_tracks_split_and_gathered_positions():
+    import torch
+    from tools.quality.engines.vllm_rows import prompt_positions
+
+    x = torch.arange(24).reshape(6, 4)
+    positions = torch.arange(5, 11)
+    assert prompt_positions(x, x[2:3], positions) == [7]
+    assert prompt_positions(x, x[[5, 0, 3]], positions) == [10, 5, 8]
+    x[1] = x[2]
+    with pytest.raises(ValueError, match="ambiguous"):
+        prompt_positions(x, x[[2]], positions)
