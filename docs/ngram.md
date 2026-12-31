@@ -206,6 +206,14 @@ The predictor also looks inside a response envelope for such a list. Each positi
 A single JSON object can supply records keyed by ID, or equal-length arrays of scalar values, one per column.
 The predictor matches the outer keys as another field in the first case and lines up the array indices in the second.
 
+Other scalar sources include flat JSON key/value maps and single-quoted Python dictionary
+lists. Semicolon-separated CSV, INI sections, simple HTML table rows and CSV inside a JSON
+string can also supply records. These are bounded recognizers for draft candidates. They
+do not change how the model reads the original input.
+
+A reply can take every second, third or fourth row in either direction. Three matching
+positions are needed for these larger steps, with consecutive rows preferred on a tie.
+
 A reply may also select rows by a repeated field such as status. For the first 16 fields the predictor
 tries groups of at least three rows with the same value, using short values (up to 64 bytes) and
 two to eight distinct values. Original lists take priority on equal evidence. Extra selections share
@@ -235,6 +243,11 @@ filename or stem extracted from a path, two fields joined directly or with one s
 character, a decimal point placed in an integer, or an ISO date written with the year last.
 These predictions consider at most 64 fields and 256 bytes per input value. Further rows
 still require verification, including when the example was ambiguous.
+
+For the first 16 fields this matching can also learn a template containing two different
+fields, a constant trim from the ends of a value, thousands separators, doubled quotes for
+CSV, or integer sums, differences and products of two unsigned inputs up to nine digits each.
+These are guesses for the verifier. A model can still give an incorrect answer.
 
 The draft ends before the first field that follows none. It is verified like a copy: every token is the model's own draw, and the text is
 the one that the model writes without drafts. With Inkling 2's drafters a list's draft takes a round only where it is longer than the
@@ -423,7 +436,9 @@ hunks supply their original and updated lines without patch markers. A multiline
 decoded text with line breaks and quotes restored, for example the contents of a file returned
 by a tool. A multiline JSON document can also supply a compact copy, removing whitespace outside strings
 while preserving the original spelling of numbers and escapes. A fenced code block can supply
-a copy without the common leading whitespace of its nonblank lines.
+a copy without the common leading whitespace of its nonblank lines. In messages up
+to 64 KiB, consecutive code blocks with the same language tag can be joined. A block
+containing quotes or backslashes can supply its JSON string spelling when needed.
 
 Messages of 128 bytes to 64 KiB can also supply a two-space rendering of a compact JSON object,
 or the lines of a file supplied as an array of strings. The object retains the original spelling
@@ -432,7 +447,13 @@ the form PATH:LINE:TEXT and quoted mail starting with a greater-than sign and a 
 of at least three lines with the prefix removed. A terminal transcript can supply text without
 ANSI colour styles. A contiguous set of lines can supply reflowed prose, messages following
 ISO UTC timestamps and log levels, unchecked Markdown tasks, or the destinations of Markdown
-links. These proposals share the existing token budget and need target verification.
+links. Other candidates include the labels of inline Markdown links, text with common
+HTML entities decoded, code without trailing comments, either side of a Git conflict,
+and the lines of numbered subtitles without timestamps. A JSON string containing an
+object or array can supply the decoded document, including single-line documents.
+Other file and console sources normalize CRLF to LF, expand leading tabs at four-column
+stops, or extract the entered Python statements from a REPL transcript.
+These proposals share the existing token budget and need target verification.
 Like message content in the prompt, the source is tokenized as ordinary text: a control-token
 spelling in it stays text.
 The original tool message, target tokens, positions and prefix-cache identity are unchanged.

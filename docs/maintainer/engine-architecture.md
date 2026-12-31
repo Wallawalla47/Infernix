@@ -665,10 +665,11 @@ boundary.
 In single-lane generation, the graph reserve can also cover exact prompt widths. These calls keep
 their normal input staging, page maps and cache publication. The resident Qwen4 DFlash2 program
 can wait for the last restore and copy events and replay a final 16 to 48 column call through
-position 767. Verification with two to eight columns can use a tighter attention bound within
+position 4095. Verification with two to eight columns can use a tighter attention bound within
 the first 1024 positions. A call crossing that limit uses its full-context graph.
 Muse can replay 17 to 32 columns including the proposed three-token header within
-the first 256 positions. Automatic Nano can replay 8 to 24 columns within the first 2048 positions.
+the first 256 positions. Automatic Nano can replay one column or 8 to 24 columns within the first 2048 positions.
+The single column can finish a repeated prompt after a pre-final snapshot hit.
 A snapshot before the final Nano input requires a distinct two-segment call, with a separate state
 for the column behind that snapshot. Embeddings and MTP history stay outside these Nano graphs.
 Calls with other shapes or incompatible temporary views keep their ordinary execution.

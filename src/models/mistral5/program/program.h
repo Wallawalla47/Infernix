@@ -80,7 +80,9 @@ inline bool tap_graphs(int context, int chunk) noexcept {
 }
 inline constexpr int kFirstPromptGraph = 8;
 inline constexpr int kLastPromptGraph = 24;
-inline constexpr int kPromptGraphs = kLastPromptGraph - kFirstPromptGraph + 1;
+// After the contiguous range, one final shape consumes the last
+// token of a request resumed from a pre-final snapshot.
+inline constexpr int kPromptGraphs = kLastPromptGraph - kFirstPromptGraph + 2;
 inline bool prompt_graphs(int context, int chunk) noexcept {
     return context > kLastPromptGraph && (!chunk || chunk >= kLastPromptGraph);
 }

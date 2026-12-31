@@ -61,6 +61,9 @@ template <class Encode>
     return out;
 }
 
+// A tool may return tabular data in an escaped JSON string.
+void append_record_text(RecordSources& sources, std::string_view text, std::size_t& remaining);
+
 // What the record predictor (record_predictor.h) needs: the conversation's texts that may hold lists of records, the latest last, at
 // most `most` bytes, and the tokenizer.
 template <class Tokenizer>
@@ -70,9 +73,7 @@ template <class Tokenizer>
     out->bytes  = [tokenizer](TokenId token) { return tokenizer->is_special_token(token) ? std::string_view{} : tokenizer->decode_token_bytes(token); };
     out->encode = [tokenizer](std::string_view text) { return tokenizer->encode(text, {.parse_added_tokens = false}); };
     for (const std::string_view text : std::views::reverse(texts)) {
-        if (text.size() > most || !may_hold_records(text)) { continue; }
-        most -= text.size();
-        out->texts.emplace_back(text);
+        append_record_text(*out, text, most);
     }
     std::ranges::reverse(out->texts);
     return out;

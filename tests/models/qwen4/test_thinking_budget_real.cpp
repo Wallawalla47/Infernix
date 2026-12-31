@@ -26,6 +26,7 @@
 #include "resident_experts.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/ngram_tree_testing.h"
+#include "models/qwen4/program/prefix/test_taps.h"
 #include "dflash2_drafter.h"
 #include "models/engine_host.h"
 #include "infernix/engine.h"
@@ -99,6 +100,7 @@ struct Arm {
     std::vector<Tokens> replies;
     std::vector<infernix::GenerationResult> results;       // by kBudgets entry
     std::vector<infernix::GenerationResult> thinking_only; // trees arm: by kThinkingOnly entry
+    std::uint32_t reused = 0;
     Tokens control;                                        // the control's tokens as this Engine encodes them
     infernix::TokenId close = 0;                           // the </think> token
 };
@@ -112,6 +114,7 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
     options.max_context     = 4096;
     options.max_concurrency = arm_options.lanes;
     options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(arm_options.lanes * 4096U); // each lane's context
+    if (arm_options.short_prompts) { options.prefill_chunk = 2048; }
     if (arm_options.reproducible) { options.fast_paths = false; }
     if (arm_options.message) { options.thinking_budget_message = *arm_options.message ? arm_options.message : "</think>"; }
     if (arm_options.drafter == Drafter::Mtp) {
@@ -179,14 +182,23 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
         arm.thinking_only.push_back(engine.submit(turn(engine), request).wait());
     }
     if (arm_options.short_prompts) {
-        for (const int width : {15, 16, 32, 48, 49, 1018, 1024}) {
+        for (const int width : {15, 16, 32, 48, 49, 1018, 1024, 2049, 2080}) {
             infernix::RequestOptions request;
-            request.execution.allow_prefix_reuse = false;
+            // Reproducible generation resumes at chunk taps, not endpoints.
+            // Prime the drafted arm with a tap inside the 2049-token input.
+            // The next call has 32 new tokens. Keep the plain reference cold.
+            request.execution.allow_prefix_reuse = width >= 2049 && arm_options.drafter == Drafter::DFlash2;
+            struct Tap {
+                explicit Tap(bool active) {
+                    if (active) { infernix::models::qwen4::testing::set_forced_tap(2048); }
+                }
+                ~Tap() { infernix::models::qwen4::testing::set_forced_tap(std::nullopt); }
+            } tap(width == 2049 && request.execution.allow_prefix_reuse);
             request.execution.sampling.temperature = 0.0F;
             request.execution.requested_output_tokens = 16;
             const auto ids = probe.token_ids();
             if (ids.size() < 49) { break; }
-            // The two long inputs also exercise verification across
+            // The 1018 and 1024 token inputs also exercise verification across
             // the transition from bounded to full-context attention.
             Tokens input;
             while (input.size() < static_cast<std::size_t>(width)) {
@@ -194,7 +206,9 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
                 input.insert(input.end(), ids.begin(), ids.begin() + take);
             }
             auto prompt = engine.prepare_tokens(std::move(input));
-            arm.replies.push_back(engine.generate(std::move(prompt), request).generated_token_ids);
+            auto result = engine.generate(std::move(prompt), request);
+            if (width == 2080) { arm.reused = result.reused_prompt_tokens; }
+            arm.replies.push_back(std::move(result.generated_token_ids));
         }
     }
     return arm;
@@ -336,7 +350,8 @@ INFERNIX_REAL_TEST(thinking_close) {
         const Arm reference = run(artifact, ngram, plain);
         const Arm actual = run(artifact, ngram, drafted);
         if (!message) {
-            failures += check(actual.replies.size() == 7 && actual.replies == reference.replies, "short prompt boundaries");
+            failures += check(actual.reused == 2048 && reference.reused == 0, "long prefix with short suffix, reused " + std::to_string(actual.reused));
+            failures += check(actual.replies.size() == 9 && actual.replies == reference.replies, "short prompt boundaries");
         }
         failures += check_arm(plain, reference);
         failures += check_arm(drafted, actual);

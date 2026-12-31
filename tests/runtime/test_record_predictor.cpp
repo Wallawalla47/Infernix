@@ -162,6 +162,9 @@ void test_prompt_tables() {
         require(may_hold_records(input), label);
         expect(label, replay(repeated(40, reply), {input}), 7.0, 0.95);
     };
+    const std::string alternating = "key,amount\n" + repeated(120, [&](int i) { return id(i) + "," + amount(i) + "\n"; });
+    expect("every second record", replay(repeated(40, [&](int i) { return reply(i * 2); }), {alternating}), 7.0, 0.95);
+    expect("every third in reverse", replay(repeated(40, [&](int i) { return reply(119 - i * 3); }), {alternating}), 7.0, 0.95);
     std::string by_id, ids, costs;
     for (int i = 0; i < 40; ++i) {
         if (i) { by_id += ','; ids += ','; costs += ','; }
@@ -169,6 +172,18 @@ void test_prompt_tables() {
         costs += amount(i);
         by_id += "\"" + id(i) + "\":{\"amount\":" + amount(i) + "}";
     }
+    check("HTML table", repeated(40, [&](int i) { return "<tr><td>" + id(i) + "</td><td>" + amount(i) + "</td></tr>\n"; }));
+    check("semicolon", repeated(40, [&](int i) { return "\"" + id(i) + "\";\"blue, red\";" + amount(i) + "\r\n"; }));
+    check("INI sections", repeated(40, [&](int i) { return "[" + id(i) + "]\ncost = " + amount(i) + "\n\n"; }));
+    check("single quotes", repeated(40, [&](int i) { return "{'sku': '" + id(i) + "', 'price': " + amount(i) + "}\n"; }));
+    std::string lookup;
+    for (int i = 0; i < 40; ++i) {
+        if (i) { lookup += ','; }
+        lookup += "\"" + id(i) + "\":" + amount(i);
+    }
+    check("flat maps", "{" + lookup + "}");
+    require(!may_hold_records("[first]\nx=1\nx=2\n[second]\nx=1\nx=3\n[third]\nx=5\nx=6\n"), "duplicate INI keys");
+    require(!may_hold_records("<tr><td>a</td><td>b</td></tr>\n<tr><td>b</td></tr>\n<tr><td>c</td><td>d</td></tr>\n"), "ragged HTML");
     check("keyed records", "{" + by_id + "}");
     check("parallel arrays", "{\"id\":[" + ids + "],\"cost\":[" + costs + "]}");
     check("SQL literals", repeated(40, [&](int i) { return "('" + id(i) + "', 'O''Brien, Anne', " + amount(i) + "),\n"; }));
@@ -224,6 +239,23 @@ void test_prompt_tables() {
             [&](int i) { return id(i + 1) + "-" + amount(i); });
     project("scaled prices", [&](int i) { return "\"cents\":" + amount(i); },
             [&](int i) { return amount(i).substr(0, 1) + "." + amount(i).substr(1); });
+    project("two-field template", [&](int i) { return "\"area\":\"" + amount(i) + "\",\"ref\":\"" + id(i + 3) + "\""; },
+            [&](int i) { return "https://srv/" + amount(i) + "/v1/" + id(i + 3) + "/edit"; });
+    project("trim field", [&](int i) { return "\"ticket\":\"ticket-" + amount(i) + "-raw\""; }, amount);
+    project("group digits", [&](int i) { return "\"users\":" + amount(i) + id(i + 1); },
+            [&](int i) {
+                auto s = amount(i) + id(i + 1);
+                return s.substr(0, 2) + "," + s.substr(2, 3) + "," + s.substr(5);
+            });
+    project("integer product", [&](int i) { return "\"price\":" + amount(i) + ",\"qty\":" + amount(i + 1); },
+            [&](int i) { return std::to_string(std::stoi(amount(i)) * std::stoi(amount(i + 1))); });
+    const auto labels = repeated(40, [&](int i) {
+        return "{\"sku\":\"" + id(i) + "\",\"name\":\"Box \\\"" + amount(i) + "\\\", bulk\",\"item\":\"oak\"}\n";
+    });
+    const auto quoted = repeated(40, [&](int i) {
+        return id(i) + ",\"Box \"\"" + amount(i) + "\"\", bulk\",oak\n";
+    });
+    expect("quoted CSV output", replay(quoted, {labels}), 6.0, 0.93);
     project("date order", [&](int i) { return "\"date\":\"2" + amount(i) + "-04-23\""; },
             [&](int i) { return "23/04/2" + amount(i); });
     const auto filtered = repeated(80, [&](int i) {

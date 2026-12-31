@@ -524,7 +524,7 @@ void control_pairs(const char* path) {
         check(engine.options().speculative.backend == SpeculativeBackend::Mtp, "short prompt requires MTP");
         // Eager and captured prompt suffixes must lead to the same
         // reply, including at the transitions between dispatches.
-        for (int width : {41, 40, 32, 25, 24, 16, 8, 7}) {
+        for (int width : {41, 40, 32, 25, 24, 16, 8, 7, 1}) {
             auto ids = engine.tokenize_text("A walk in the woods at dawn can be an opportunity to find wildlife. "
                                             "Write a short guide to birdwatching and describe two suitable binoculars. "
                                             "Include some advice about picking the best weather, location and time of year.");

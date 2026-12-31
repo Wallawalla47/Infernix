@@ -848,7 +848,7 @@ public:
     }
     static constexpr int kFirstPromptWidth = 16;
     static constexpr int kLastPromptWidth = 48;
-    static constexpr int kPromptContext = 768;
+    static constexpr int kPromptContext = 4096;
     static constexpr int kDenseContext = 1024;
     // Short single-lane verification only. Keep full-context graphs
     // for the remainder of the request and all wider copies.

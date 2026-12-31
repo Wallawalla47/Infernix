@@ -173,6 +173,7 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
             for (int width = kFirstPromptGraph; width <= kLastPromptGraph; ++width) {
                 capture_prompt(width, true);
             }
+            capture_prompt(1, true);
         }
         capture_prompt(2, false);
     }

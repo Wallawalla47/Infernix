@@ -39,7 +39,7 @@ std::size_t string_end(std::string_view text, std::size_t at, std::size_t& i) no
     for (; i < text.size(); ++i) {
         if (text[i] == '\\') {
             ++i;
-        } else if (text[i] == '"') {
+        } else if (text[i] == text[at]) {
             return i + 1;
         } else if (text[i] == '\n' || i - at > kMostString) {
             return std::string_view::npos;
@@ -197,7 +197,7 @@ private:
         space();
         if (at_ >= text_.size() || depth > 8) { return false; }
         const char c = text_[at_];
-        if (c == '"') {
+        if (c == '"' || c == '\'') {
             const auto inside = string();
             if (inside) { take_(path_, *inside); }
             return inside.has_value();
@@ -210,7 +210,7 @@ private:
             for (int i = 0;; ++i) {
                 space();
                 if (c == '{') {
-                    if (at_ >= text_.size() || text_[at_] != '"') { return false; }
+                    if (at_ >= text_.size() || (text_[at_] != '"' && text_[at_] != '\'')) { return false; }
                     const auto name = string();
                     if (!name || !next(':')) { return false; }
                     path_ += '\x1f';
@@ -338,12 +338,68 @@ bool aligned_row(std::string_view line, TableRow& row) noexcept {
     return row.count >= 3;
 }
 
+// A simple HTML table with a row per line. Skip the header and
+// reject nested markup instead of guessing the visible cell text.
+bool html_row(std::string_view line, TableRow& row) noexcept {
+    if (!line.ends_with("</tr>")) { return false; }
+    line = trim_cell(line.substr(4, line.size() - 9));
+    row.delimiter = '>';
+    while (!line.empty()) {
+        if (row.count == kTableColumns || !line.starts_with("<td>")) { return false; }
+        line.remove_prefix(4);
+        const auto end = line.find('<');
+        if (end > kMostString || !line.substr(end).starts_with("</td>")) { return false; }
+        row.fields[row.count++] = trim_cell(line.substr(0, end));
+        line = trim_cell(line.substr(end + 5));
+    }
+    return row.count >= 2;
+}
+
+// In INI data a section name is another field. A blank, the next
+// section or end of input terminates each run of assignments.
+bool section_row(std::string_view heading, std::string_view& rest, TableRow& row) noexcept {
+    if (!heading.starts_with('[')) { return false; }
+    heading = trim_cell(heading);
+    if (heading.size() < 3 || heading.size() > 130 || !heading.ends_with(']') ||
+        heading.find_first_of(",[]", 1) != heading.size() - 1) { return false; }
+    row.delimiter = '[';
+    row.tag = {};
+    row.keys[0] = {};
+    row.fields[0] = heading.substr(1, heading.size() - 2);
+    row.count = 1;
+    auto tail = rest;
+    while (!tail.empty() && !tail.starts_with('[')) {
+        const auto n = std::min(tail.find('\n'), tail.size());
+        const auto line = trim_cell(tail.substr(0, n));
+        tail.remove_prefix(n + (n < tail.size()));
+        if (line.empty()) { break; }
+        if (line.starts_with(';') || line.starts_with('#')) { continue; }
+        const auto eq = line.find('=');
+        if (!eq || eq > 128 || row.count == kTableColumns) { return false; }
+        const auto key = trim_cell(line.substr(0, eq));
+        auto value = trim_cell(line.substr(eq + 1));
+        if (value.empty() || value.size() > kMostString) { return false; }
+        if (value.size() >= 2 && value.front() == '"' && value.back() == '"') { value = value.substr(1, value.size() - 2); }
+        for (std::size_t i = 0; i < row.count; ++i) {
+            if (row.keys[i] == key) { return false; }
+        }
+        row.keys[row.count] = key;
+        row.fields[row.count++] = value;
+    }
+    if (row.count < 2) { return false; }
+    rest = tail;
+    return true;
+}
+
+bool csv_separator(char delimiter) noexcept { return delimiter == ',' || delimiter == ';'; }
+
 bool table_row(std::string_view line, TableRow& row) noexcept {
     line = trim_cell(line);
     if (line.empty() || line.front() == '{' || line.front() == '[') { return false; }
     row.count = 0;
     row.tag = {};
     if (line.front() == '(' && line.find('\'') != line.npos) { return tuple_row(line, row); }
+    if (line.starts_with("<tr>")) { return html_row(line, row); }
     if (line.front() == '<' && line.ends_with("/>")) {
         const auto space = line.find(' ');
         if (space == line.npos || space < 2) { return false; }
@@ -359,8 +415,20 @@ bool table_row(std::string_view line, TableRow& row) noexcept {
         return true;
     } else if (line.find('\t') != line.npos) {
         row.delimiter = '\t';
-    } else if (line.find(',') != line.npos) {
-        row.delimiter = ',';
+    } else if (line.find_first_of(",;") != line.npos) {
+        // Pick the first separator outside a quoted first field.
+        auto at = line.find_first_of(",;");
+        if (line.starts_with('"')) {
+            std::size_t i = 1;
+            while (i < line.size()) {
+                if (line[i++] != '"') { continue; }
+                if (i == line.size() || line[i] != '"') { break; }
+                ++i;
+            }
+            if (i == line.size() || !csv_separator(line[i])) { return false; }
+            at = i;
+        }
+        row.delimiter = line[at];
     } else {
         return line.find("  ") != line.npos && aligned_row(line, row);
     }
@@ -370,7 +438,7 @@ bool table_row(std::string_view line, TableRow& row) noexcept {
     for (;;) {
         if (row.count == kTableColumns) { return false; }
         std::size_t end = 0;
-        if (row.delimiter == ',' && line.starts_with('"')) {
+        if (csv_separator(row.delimiter) && line.starts_with('"')) {
             // A doubled quote belongs to the cell, a single one closes it.
             for (;;) {
                 end = line.find('"', end + 1);
@@ -378,15 +446,15 @@ bool table_row(std::string_view line, TableRow& row) noexcept {
                 ++end;
                 if (end == line.size() || line[end] != '"') { break; }
             }
-            if (end < line.size() && line[end] != ',') { return false; }
+            if (end < line.size() && line[end] != row.delimiter) { return false; }
         } else {
             end = std::min(line.find(row.delimiter), line.size());
-            if (row.delimiter == ',' && line.substr(0, end).find('"') != line.npos) { return false; }
+            if (csv_separator(row.delimiter) && line.substr(0, end).find('"') != line.npos) { return false; }
         }
         const auto field = trim_cell(line.substr(0, end));
         if (field.size() > kMostString) { return false; }
         row.fields[row.count++] = field;
-        if (!field.empty() && (row.delimiter != ',' || field != "\"\"")) { ++filled; }
+        if (!field.empty() && (!csv_separator(row.delimiter) || field != "\"\"")) { ++filled; }
         if (end == line.size()) { break; }
         line.remove_prefix(end + 1);
     }
@@ -440,7 +508,7 @@ bool read_tables(std::string_view text, Take take) {
         const auto line = text.substr(0, length);
         text.remove_prefix(length == text.size() ? length : length + 1);
         TableRow& row = rows[std::min<std::size_t>(run, 2)];
-        if (!yaml_row(line, text, row) && !table_row(line, row)) {
+        if (!section_row(line, text, row) && !yaml_row(line, text, row) && !table_row(line, row)) {
             run = 0;
             continue;
         }
@@ -458,7 +526,7 @@ bool read_tables(std::string_view text, Take take) {
 // Lists keep string values in the spelling between JSON quotes.
 std::string table_value(std::string_view field, char delimiter) {
     const bool sql = delimiter == '(' && field.starts_with(static_cast<char>(39));
-    const bool quoted = delimiter == ',' && field.starts_with('"');
+    const bool quoted = csv_separator(delimiter) && field.starts_with('"');
     if (quoted || sql) { field = field.substr(1, field.size() - 2); }
     std::string out;
     for (std::size_t i = 0; i < field.size(); ++i) {
@@ -477,11 +545,12 @@ bool may_hold_records(std::string_view text) noexcept {
     for (std::size_t at = text.find('{'); at != std::string_view::npos && objects < 3; at = text.find('{', at + 1)) {
         std::size_t next = at + 1;
         while (next < text.size() && (blank(text[next]) || text[next] == '\n' || text[next] == '\r')) { ++next; }
-        objects += next < text.size() && text[next] == '"' ? 1 : 0;
+        objects += next < text.size() && (text[next] == '"' || text[next] == '\'') ? 1 : 0;
     }
     if (objects == 3) { return true; }
     // Two or more parallel columns in a JSON object.
     if (objects) {
+        if (std::ranges::count(text, ':') >= 4) { return true; }
         int arrays = 0;
         for (auto at = text.find(':'); at != text.npos; at = text.find(':', at + 1)) {
             const auto first = text.find_first_not_of(" \t\r\n", at + 1);
@@ -759,7 +828,7 @@ NgramMatch RecordPredictor::propose(std::size_t most) {
 
 // Render only spelled values. A failed projection ends the proposal,
 // leaving the next token to the ordinary drafter or target.
-std::optional<std::string> RecordPredictor::Source::render(const List& list, std::ptrdiff_t row) const {
+std::optional<std::string> RecordPredictor::Source::render(const List& list, std::ptrdiff_t row, std::string_view pattern) const {
     const auto* cell = list.value(row, static_cast<std::uint32_t>(field));
     if (!cell || cell->size() > 256) { return std::nullopt; }
     const std::string_view v = *cell;
@@ -808,6 +877,51 @@ std::optional<std::string> RecordPredictor::Source::render(const List& list, std
         date += year;
         return date;
     }
+    case Projection::Pair: {
+        const auto* original = list.value(record, static_cast<std::uint32_t>(field));
+        const auto* second = list.value(row, other);
+        if (!original || !second || second->size() > 256) { return std::nullopt; }
+        const auto middle = prefix + original->size();
+        if (middle + separator + suffix > pattern.size()) { return std::nullopt; }
+        std::string out(pattern.substr(0, prefix));
+        out += v;
+        out += pattern.substr(middle, separator);
+        out += *second;
+        out += pattern.substr(pattern.size() - suffix);
+        return out;
+    }
+    case Projection::Slice:
+        if (v.size() <= static_cast<std::size_t>(prefix) + suffix) { return std::nullopt; }
+        return std::string(v.substr(prefix, v.size() - prefix - suffix));
+    case Projection::Grouped: {
+        if (!std::ranges::all_of(v, digit)) { return std::nullopt; }
+        std::string out;
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            if (i && (v.size() - i) % 3 == 0) { out += separator; }
+            out += v[i];
+        }
+        return out;
+    }
+    case Projection::Arithmetic: {
+        const auto* second = list.value(row, other);
+        if (!second || v.size() > 9 || second->size() > 9 ||
+            !std::ranges::all_of(v, digit) || !std::ranges::all_of(*second, digit)) { return std::nullopt; }
+        std::int64_t a = 0, b = 0;
+        std::from_chars(v.data(), v.data() + v.size(), a);
+        std::from_chars(second->data(), second->data() + second->size(), b);
+        return std::to_string(separator == '+' ? a + b : separator == '-' ? a - b : a * b);
+    }
+    case Projection::Csv: {
+        const auto decoded = plain(v);
+        if (!decoded) { return std::nullopt; }
+        std::string out = "\"";
+        for (char c : *decoded) {
+            if (c == '"') { out += '"'; }
+            out += c;
+        }
+        out += '"';
+        return out;
+    }
     case Projection::Direct: break;
     }
     return std::nullopt;
@@ -820,9 +934,12 @@ bool RecordPredictor::Source::infer(const List& list, std::ptrdiff_t row, std::p
     if (now.empty() || now == before || now.size() > 256 || before.size() > 256) { return false; }
     const auto& cells = list.records[static_cast<std::size_t>(row)];
     if (cells.size() > kTableColumns) { return false; }
-    const auto test = [&](std::uint32_t id, Projection kind, char sep = 0, std::uint16_t second = 0) {
-        Source candidate{.field = static_cast<std::int32_t>(id), .projection = kind, .separator = sep, .other = second};
-        if (candidate.render(list, row) != now || candidate.render(list, row - step) != before) { return false; }
+    const auto test = [&](std::uint32_t id, Projection kind, char sep = 0, std::uint16_t second = 0,
+                          std::size_t left = 0, std::size_t right = 0) {
+        Source candidate{.field = static_cast<std::int32_t>(id),
+                         .prefix = static_cast<std::uint16_t>(left), .suffix = static_cast<std::uint16_t>(right),
+                         .record = static_cast<std::uint32_t>(row), .projection = kind, .separator = sep, .other = second};
+        if (candidate.render(list, row, now) != now || candidate.render(list, row - step, now) != before) { return false; }
         *this = candidate;
         return true;
     };
@@ -848,6 +965,35 @@ bool RecordPredictor::Source::infer(const List& list, std::ptrdiff_t row, std::p
             }
         }
     }
+    // More expensive projections only after simple fields have failed.
+    // Bound pair search even when a table has many columns.
+    const bool number = now.size() <= 18 && std::ranges::all_of(now, digit);
+    for (const auto& [id, value] : cells) {
+        if (id >= 16 || value.empty() || value.size() > 256) { continue; }
+        if (now.front() == '"' && now.back() == '"' && test(id, Projection::Csv)) { return true; }
+        if (value.size() > now.size() && now.size() >= 2) {
+            const auto pos = value.find(now);
+            if (pos != value.npos && test(id, Projection::Slice, 0, 0, pos, value.size() - pos - now.size())) { return true; }
+        }
+        if (now.size() > 4 && now[now.size() - 4] == ',' && test(id, Projection::Grouped, ',')) { return true; }
+        const auto start = value.size() >= 2 ? now.find(value) : now.npos;
+        if (start == now.npos && !number) { continue; }
+        for (const auto& [second, part] : cells) {
+            if (second >= 16 || second == id || part.empty()) { continue; }
+            const auto other_id = static_cast<std::uint16_t>(second);
+            if (number && value.size() <= 9 && part.size() <= 9) {
+                for (char op : {'+', '-', '*'}) {
+                    if (test(id, Projection::Arithmetic, op, other_id)) { return true; }
+                }
+            }
+            if (start == now.npos || part.size() < 2) { continue; }
+            const auto after = start + value.size();
+            const auto stop = now.find(part, after);
+            if (stop != now.npos && stop - after <= 32 &&
+                test(id, Projection::Pair, static_cast<char>(stop - after), other_id, start,
+                     now.size() - stop - part.size())) { return true; }
+        }
+    }
     return false;
 }
 
@@ -858,7 +1004,10 @@ std::optional<std::string> RecordPredictor::from_list(std::size_t index, Kind ki
     const List& list  = lists_[list_];
     const auto record = static_cast<std::ptrdiff_t>(source.record) + step_ * static_cast<std::ptrdiff_t>((index - source.at) / period_);
     if (source.projection != Projection::Direct) {
-        const auto rendered = source.render(list, record);
+        auto pattern = text(pieces_[source.at]);
+        if (pieces_[source.at].kind == Kind::String) { pattern = pattern.substr(1, pattern.size() - 2); }
+        const auto rendered = source.render(list, record, pattern);
+        if (source.projection == Projection::Csv) { return rendered; }
         if (!rendered) { return std::nullopt; }
         return kind == Kind::String ? std::optional('"' + *rendered + '"') : plain(*rendered);
     }
@@ -913,9 +1062,13 @@ void RecordPredictor::find_sources() {
                 int looked            = 0;
                 for (auto place = from; place != to && looked < 64; ++place, ++looked) {
                     const auto [record, field] = place->second;
-                    for (const std::ptrdiff_t step : {1, -1}) {
+                    // Subsampling needs a third witness. Prefer contiguous
+                    // alignments in a tie on repeated data.
+                    for (const std::ptrdiff_t step : {1, -1, 2, -2, 3, -3, 4, -4}) {
                         const auto other = static_cast<std::ptrdiff_t>(record) - step;
-                        if (is(list.value(other, field), i - period_)) {
+                        const bool adjacent = step == 1 || step == -1;
+                        if (is(list.value(other, field), i - period_) &&
+                            (adjacent || (i >= 2 * period_ && is(list.value(other - step, field), i - 2 * period_)))) {
                             ++votes[{static_cast<std::ptrdiff_t>(l), static_cast<std::ptrdiff_t>(record), step}];
                         }
                     }
@@ -923,7 +1076,9 @@ void RecordPredictor::find_sources() {
             }
         }
         if (votes.empty()) { return; }
-        const auto best = std::ranges::max_element(votes, {}, [](const auto& vote) { return vote.second; });
+        const auto best = std::ranges::max_element(votes, {}, [](const auto& vote) {
+            return std::pair{vote.second, vote.first[2] == 1 || vote.first[2] == -1};
+        });
         list_           = static_cast<std::size_t>(best->first[0]);
         step_           = best->first[2];
         columns_.assign(period_, Source{});
@@ -1099,7 +1254,18 @@ void RecordPredictor::parse_lists() {
                 const auto inside = text.substr(at + 1, end - at - 1);
                 if (text[at] == '{' && list.records.size() == 1) {
                     const auto nested = inside.find_first_of("[{");
-                    if (nested != inside.npos) { object_table(paths, list.records.front(), inside[nested] == '['); }
+                    if (nested != inside.npos) {
+                        object_table(paths, list.records.front(), inside[nested] == '[');
+                    } else if (paths.size() >= 4 && paths.size() <= 4096 && paths.size() == list.records.front().size()) {
+                        // A lookup table written as a JSON object: the
+                        // property name itself supplies the first field.
+                        List pairs;
+                        pairs.records.resize(paths.size());
+                        for (const auto& [path, field] : paths) {
+                            pairs.records[field] = {{0, path.substr(1)}, {1, list.records.front()[field].text}};
+                        }
+                        keep(std::move(pairs));
+                    }
                 }
                 if (const auto array = inside.find('['); array != inside.npos) { end = at + 1 + array; }
             }
@@ -1124,7 +1290,7 @@ void RecordPredictor::parse_lists() {
             remaining -= row.count;
             auto& record = table.records.emplace_back();
             record.reserve(row.count);
-            if (row.delimiter == '=' || row.delimiter == '<' || row.delimiter == ':') {
+            if (row.delimiter == '=' || row.delimiter == '<' || row.delimiter == ':' || row.delimiter == '[') {
                 for (std::size_t i = 0; i < row.count; ++i) {
                     const auto id = names.try_emplace(row.keys[i], static_cast<std::uint32_t>(names.size())).first->second;
                     record.push_back({id, std::string(row.fields[i])});

@@ -523,6 +523,12 @@ int main() {
             namespace rs = infernix::runtime::speculative;
             using infernix::ChatRole;
             using rs::ListingText;
+            rs::RecordSources records;
+            const std::string csv = "label,qty\nbirch plywood,12\nbeech veneer,22\nspruce battens,42\nwallboard,81\n";
+            std::size_t budget = 256;
+            rs::append_record_text(records, R"({"stdout":"label,qty\nbirch plywood,12\nbeech veneer,22\nspruce battens,42\nwallboard,81\n"})", budget);
+            require(records.texts == std::vector<std::string>{csv} && budget + csv.size() == 256,
+                    "escaped table did not use the record byte budget");
             const std::string pad(90, 'w');
             const auto formatted = "{\n  \"note\": \"hello \\\"world\\\" " + pad + "\",\n  \"a\": [ 2, -3.0e5 ]\n}\n";
             const auto compact = "{\"note\":\"hello \\\"world\\\" " + pad + "\",\"a\":[2,-3.0e5]}";
@@ -557,9 +563,42 @@ int main() {
                 tasks += "- [x] old item\n- [ ] " + task + "\n";
                 links += "- [schedule](" + url + ")\n";
             }
-            require(sources(logs) == std::vector<std::string>{messages}, "log prefix");
+            const auto transcript = sources(logs);
+            require(std::ranges::find(transcript, messages) != transcript.end(), "log prefix");
+            const auto repeated = pad + "\n" + pad + "\n" + pad + "\n" + pad + "\n";
+            const auto windows = pad + "\r\n" + pad + "\r\n" + pad + "\r\n" + pad + "\r\n";
+            require(sources(windows) == std::vector<std::string>{repeated}, "CRLF conversion");
+            const auto indented = " \t" + pad + "\n\t\t" + pad + "\n  \t" + pad + " = '\t'\n";
+            require(sources(indented) == std::vector<std::string>{"    " + pad + "\n        " + pad + "\n    " + pad + " = '\t'\n"},
+                    "indentation tab stops");
+            const auto session = ">>> " + pad + "\n20\n>>> " + pad + "\n... " + pad + "\n>>> " + pad + "\n";
+            require(sources(session) == std::vector<std::string>{repeated}, "interpreter transcript");
+            const std::string marker(3, static_cast<char>(96));
+            const auto fragment = marker + "py\n" + pad + "\n" + pad + "\n" + marker;
+            require(sources(fragment + "\nexample\n" + fragment) == std::vector<std::string>{repeated}, "joined fragments");
+            const auto literal = marker + "py\none = \"two\"\n" + pad + "\nthree\n" + marker;
+            require(sources(literal) == std::vector<std::string>{"one = \\\"two\\\"\\n" + pad + "\\nthree"}, "quoted block");
             require(sources(tasks) == std::vector<std::string>{messages}, "completed tasks included");
             require(sources(links) == std::vector<std::string>{targets}, "link target extraction");
+            const std::string config = "host = \"https://site/ #local\"\nport = 123\nname = \"" + pad + "\"\n";
+            const auto commented = "host = \"https://site/ #local\" # host\nport = 123   # port\nname = \"" + pad + "\" # name\n";
+            require(sources(commented) == std::vector<std::string>{config}, "quoted comment marker removed");
+            const auto linked = "See [winter](https://site/a), [summer](https://site/b) or [spring](https://site/c) " + pad;
+            require(sources(linked) == std::vector<std::string>{"See winter, summer or spring " + pad}, "inline link text lost");
+            require(sources("x &lt; y &amp; z &gt; 0 &amp; &unknown; " + pad + pad) ==
+                        std::vector<std::string>{"x < y & z > 0 & &unknown; " + pad + pad}, "HTML entity copying");
+            const auto conflict = "header\n<<<<<<< left\n" + pad + "\n=======\n" + pad + "2\n>>>>>>> right\nfooter\n";
+            require(sources(conflict) == std::vector<std::string>{"header\n" + pad + "\nfooter\n", "header\n" + pad + "2\nfooter\n"},
+                    "conflict sides mixed");
+            require(sources(conflict.substr(0, conflict.find(">>>>>>>"))).empty(), "incomplete conflict");
+            const auto nested = "{\"payload\":\"{\\\"name\\\":\\\"" + pad + "\\\"}\"}";
+            require(sources(nested) == std::vector<std::string>{"{\"name\":\"" + pad + "\"}"}, "embedded JSON");
+            std::string subtitles;
+            for (int i = 1; i <= 4; ++i) {
+                subtitles += std::to_string(i) + "\n00:00:01,000 --> 00:00:02,000\n" + pad + "\n\n";
+            }
+            require(sources(subtitles) == std::vector<std::string>{pad + "\n" + pad + "\n" + pad + "\n" + pad + "\n"},
+                    "subtitle timing leaked");
             const auto styled = "\x1b[1;33m" + pad + "\x1b[0m:\x1b[31m" + pad + "\x1b[m";
             require(sources(styled) == std::vector<std::string>{pad + ":" + pad} && sources(styled + "\x1b[2J").empty(),
                     "terminal style extraction");

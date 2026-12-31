@@ -136,9 +136,10 @@ void patch_sources(std::string_view text, std::vector<std::string>& out) {
 }
 
 // A tool can wrap a file or command's output in JSON. Decode individual
-// multiline strings only, leaving the enclosing document to the model.
-void multiline_sources(std::string_view text, std::vector<std::string>& out) {
-    if (text.find("\\n") == text.npos) { return; }
+// multiline strings and embedded JSON documents for optional proposals.
+void embedded_sources(std::string_view text, std::vector<std::string>& out) {
+    const bool nested = text.size() <= 65536 && text.find("\\\"") != text.npos;
+    if (!nested && text.find("\\n") == text.npos) { return; }
     // An instruction can precede the response on another line.
     while (!text.empty()) {
         const auto start = text.find_first_not_of(" \t\r\n");
@@ -156,9 +157,13 @@ void multiline_sources(std::string_view text, std::vector<std::string>& out) {
             if (text[end] == '\\' && ++end < text.size() && text[end] == 'n') { ++lines; }
         }
         if (end >= text.size()) { break; }
-        if (lines >= 2 && end - at >= 64) {
+        const bool document = nested && (text[at + 1] == '{' || text[at + 1] == '[');
+        if ((lines >= 2 || document) && end - at >= 64) {
             auto value = nlohmann::json::parse(text.substr(at, end - at + 1), nullptr, false);
-            if (value.is_string()) { out.push_back(std::move(value.get_ref<std::string&>())); }
+            if (value.is_string()) {
+                auto& bytes = value.get_ref<std::string&>();
+                if (lines >= 2 || nlohmann::json::accept(bytes)) { out.push_back(std::move(bytes)); }
+            }
         }
         at = text.find('"', end + 1);
     }
@@ -191,17 +196,35 @@ void compact_source(std::string_view text, std::vector<std::string>& out) {
 
 // A fenced snippet copied out of a surrounding block often loses a
 // common indent. Keep relative indentation, tabs and terminal newlines.
-void dedented_sources(std::string_view text, std::vector<std::string>& out) {
+void fenced_sources(std::string_view text, std::vector<std::string>& out, bool escape) {
+    const bool small = text.size() <= 65536;
+    std::string_view language;
+    std::string combined;
+    int blocks = 0;
+    const auto finish = [&] {
+        if (blocks >= 2 && combined.size() >= 128) { out.push_back(std::move(combined)); }
+        combined.clear();
+        blocks = 0;
+    };
     while (true) {
         const auto fence = text.find("```");
-        if (fence == text.npos) { return; }
+        if (fence == text.npos) { finish(); return; }
         const auto first = text.find('\n', fence + 3);
         if (first == text.npos) { return; }
+        const auto tag = text.substr(fence + 3, first - fence - 3);
         text.remove_prefix(first + 1);
         const auto end = text.find("\n```");
         if (end == text.npos) { return; }
         const auto block = text.substr(0, end + 1);
         text.remove_prefix(end + 4);
+        if (small && !tag.empty()) {
+            if (tag != language) { finish(); }
+            language = tag;
+            combined += block;
+            ++blocks;
+        } else if (blocks) {
+            finish();
+        }
         if (block.size() < 64 || std::ranges::count(block, '\n') < 3) { continue; }
         const auto lines = [&](auto visit) {
             auto rest = block;
@@ -222,8 +245,14 @@ void dedented_sources(std::string_view text, std::vector<std::string>& out) {
                 *indent = indent->substr(0, static_cast<std::size_t>(common - indent->begin()));
             }
         });
+        if (escape && small && block.find_first_of("\"\\") != block.npos) {
+            auto body = block;
+            body.remove_suffix(1);
+            auto quoted = nlohmann::json(std::string(body)).dump(-1, ' ', false, nlohmann::json::error_handler_t::ignore);
+            out.emplace_back(quoted, 1, quoted.size() - 2);
+        }
         if (!indent || indent->empty()) { continue; }
-        std::string body, original;
+        std::string body;
         lines([&](std::string_view line) {
             body += line.starts_with(*indent) ? line.substr(indent->size()) : line;
         });
@@ -337,6 +366,79 @@ void excerpt_sources(std::string_view text, std::vector<std::string>& out) {
     flush();
 }
 
+// These are alternate spellings for speculative copying only. Keep
+// punctuation and line endings outside the recognized spans intact.
+std::string_view next_line(std::string_view& text) noexcept {
+    const auto end = text.find('\n');
+    const auto line = text.substr(0, end == text.npos ? end : end + 1);
+    text.remove_prefix(line.size());
+    return line;
+}
+
+// A file shared by a Windows editor can be reproduced with Unix
+// line breaks. Isolated carriage returns stay in place.
+void unix_source(std::string_view text, std::vector<std::string>& out) {
+    auto at = text.find("\r\n");
+    if (at == text.npos) { return; }
+    std::string normalized;
+    int count = 0;
+    do {
+        normalized += text.substr(0, at);
+        normalized += '\n';
+        text.remove_prefix(at + 2);
+        ++count;
+        at = text.find("\r\n");
+    } while (at != text.npos);
+    if (count >= 4) {
+        normalized += text;
+        out.push_back(std::move(normalized));
+    }
+}
+
+// Expand only leading tabs, respecting the current column. An
+// embedded tab in a literal is not part of the indentation.
+void tab_source(std::string_view text, std::vector<std::string>& out) {
+    if (text.find('\t') == text.npos) { return; }
+    std::string spaces;
+    int count = 0;
+    while (!text.empty()) {
+        auto line = next_line(text);
+        std::size_t column = 0;
+        bool tab = false;
+        while (!line.empty() && (line.front() == '\t' || line.front() == ' ')) {
+            if (line.front() == '\t') { tab = true; column += 4 - column % 4; }
+            else { ++column; }
+            line.remove_prefix(1);
+        }
+        count += tab;
+        if (spaces.size() + column + line.size() > 65536) { return; }
+        spaces.append(column, ' ');
+        spaces += line;
+    }
+    if (count >= 3) { out.push_back(std::move(spaces)); }
+}
+
+// Python's primary and continuation prompts mark the input of a
+// session. Omit the expression values printed between commands.
+void interpreter_source(std::string_view text, std::vector<std::string>& out) {
+    if (text.find(">>> ") == text.npos) { return; }
+    int count = 0;
+    bool continuation = false;
+    std::string commands;
+    while (!text.empty()) {
+        const auto line = next_line(text);
+        if (line.starts_with(">>> ")) {
+            ++count;
+            continuation = true;
+        } else if (!continuation || !line.starts_with("... ")) {
+            continuation = false;
+            continue;
+        }
+        commands += line.substr(4);
+    }
+    if (count >= 3 && commands.size() >= 96) { out.push_back(std::move(commands)); }
+}
+
 // Paragraphs copied from mail or fixed-width documents. Join soft
 // breaks within a run, never across a blank line or a new block.
 void paragraph_sources(std::string_view text, std::vector<std::string>& out) {
@@ -436,6 +538,162 @@ void line_sources(std::string_view text, std::vector<std::string>& out) {
     flush();
 }
 
+void uncommented_source(std::string_view text, std::vector<std::string>& out) {
+    if (text.find(" //") == text.npos && text.find(" #") == text.npos) { return; }
+    std::string code;
+    int removed = 0;
+    while (!text.empty()) {
+        const auto line = next_line(text);
+        char quote = 0;
+        std::size_t end = line.size();
+        for (std::size_t i = 0; i < line.size(); ++i) {
+            const auto c = line[i];
+            if (quote) {
+                if (c == '\\') { ++i; }
+                else if (c == quote) { quote = 0; }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (i && (line[i - 1] == ' ' || line[i - 1] == '\t') &&
+                       (c == '#' || line.substr(i).starts_with("//"))) {
+                const auto last = line.substr(0, i).find_last_not_of(" \t");
+                if (last != line.npos) { end = last + 1; }
+                break;
+            }
+        }
+        code += line.substr(0, end);
+        if (end < line.size()) {
+            ++removed;
+            if (line.ends_with("\r\n")) { code += '\r'; }
+            if (line.ends_with('\n')) { code += '\n'; }
+        }
+    }
+    if (removed >= 3 && code.size() >= 96) { out.push_back(std::move(code)); }
+}
+
+// Preserve running prose, including whitespace between inline links.
+void link_text_source(std::string_view text, std::vector<std::string>& out) {
+    if (text.find("](http") == text.npos) { return; }
+    std::string prose;
+    int links = 0;
+    for (auto pos = text.find('['); pos != text.npos; pos = text.find('[')) {
+        prose += text.substr(0, pos);
+        text.remove_prefix(pos + 1);
+        const auto end = text.find_first_of("[]\n");
+        if (end == text.npos) { return; }
+        auto target = text.substr(end);
+        if (target.starts_with("](https://") || target.starts_with("](http://")) {
+            const auto stop = target.find_first_of(") \t\n", 2);
+            if (stop != target.npos && target[stop] == ')') {
+                prose += text.substr(0, end);
+                text.remove_prefix(end + stop + 1);
+                ++links;
+                continue;
+            }
+        }
+        prose += '[';
+    }
+    if (links >= 3) {
+        prose += text;
+        if (prose.size() >= 96) { out.push_back(std::move(prose)); }
+    }
+}
+
+void entity_source(std::string_view text, std::vector<std::string>& out) {
+    if (text.find('&') == text.npos) { return; }
+    std::string decoded;
+    int changes = 0;
+    for (auto pos = text.find('&'); pos != text.npos; pos = text.find('&')) {
+        decoded += text.substr(0, pos);
+        text.remove_prefix(pos + 1);
+        const auto stop = text.substr(0, 8).find(';');
+        const auto name = text.substr(0, stop);
+        char plain = 0;
+        if (stop != text.npos) {
+            if (name == "lt") { plain = '<'; }
+            if (name == "gt") { plain = '>'; }
+            if (name == "amp") { plain = '&'; }
+            if (name == "quot") { plain = '"'; }
+            if (name == "apos" || name == "#39" || name == "#x27") { plain = '\''; }
+        }
+        if (plain) {
+            decoded += plain;
+            text.remove_prefix(stop + 1);
+            ++changes;
+        } else {
+            decoded += '&';
+        }
+    }
+    if (changes >= 4) {
+        decoded += text;
+        out.push_back(std::move(decoded));
+    }
+}
+
+// A complete two-way conflict gives two candidate files. Never mix
+// sections or guess the missing side of an incomplete hunk.
+void conflict_sources(std::string_view text, std::vector<std::string>& out) {
+    if (text.find("<<<<<<< ") == text.npos) { return; }
+    enum class Side { Both, Left, Right };
+    Side side = Side::Both;
+    std::string left, right;
+    int resolved = 0;
+    while (!text.empty()) {
+        const auto line = next_line(text);
+        if (line.starts_with("<<<<<<< ")) {
+            if (side != Side::Both) { return; }
+            side = Side::Left;
+        } else if (line == "=======\n" || line == "=======\r\n") {
+            if (side != Side::Left) { return; }
+            side = Side::Right;
+        } else if (line.starts_with(">>>>>>> ")) {
+            if (side != Side::Right) { return; }
+            side = Side::Both;
+            ++resolved;
+        } else {
+            if (line.starts_with("||||||| ")) { return; }
+            if (side != Side::Right) { left += line; }
+            if (side != Side::Left) { right += line; }
+        }
+    }
+    if (!resolved || side != Side::Both) { return; }
+    if (left.size() >= 96) { out.push_back(std::move(left)); }
+    if (right.size() >= 96) { out.push_back(std::move(right)); }
+}
+
+// SubRip transcript, preserving the line breaks inside every cue.
+void subtitle_source(std::string_view text, std::vector<std::string>& out) {
+    if (text.find(" --> ") == text.npos) { return; }
+    auto clean = [](std::string_view line) {
+        while (line.ends_with('\n') || line.ends_with('\r')) { line.remove_suffix(1); }
+        return line;
+    };
+    std::string body;
+    int cues = 0;
+    while (!text.empty()) {
+        const auto number = clean(next_line(text));
+        if (number.empty()) { continue; }
+        if (number.find_first_not_of("0123456789") != number.npos) {
+            if (cues) { return; }
+            continue;
+        }
+        const auto stamp = clean(next_line(text));
+        constexpr std::string_view form = "00:00:00,000 --> 00:00:00,000";
+        if (stamp.size() != form.size()) { return; }
+        for (std::size_t j = 0; j < form.size(); ++j) {
+            if (form[j] == '0' ? stamp[j] < '0' || stamp[j] > '9' : stamp[j] != form[j]) { return; }
+        }
+        const auto before = body.size();
+        while (!text.empty()) {
+            const auto line = next_line(text);
+            if (clean(line).empty()) { break; }
+            body += line;
+        }
+        if (body.size() == before) { return; }
+        ++cues;
+    }
+    if (cues >= 3 && body.size() >= 96) { out.push_back(std::move(body)); }
+}
+
 // Strip only well-formed SGR style controls, never cursor motion.
 void terminal_source(std::string_view text, std::vector<std::string>& out) {
     auto at = text.find("\x1b[");
@@ -456,6 +714,23 @@ void terminal_source(std::string_view text, std::vector<std::string>& out) {
 
 } // namespace
 
+void append_record_text(RecordSources& sources, std::string_view text, std::size_t& remaining) {
+    if (text.size() > remaining) { return; }
+    if (may_hold_records(text)) {
+        remaining -= text.size();
+        sources.texts.emplace_back(text);
+    }
+    if (remaining < 64 || text.find("\\n") == text.npos) { return; }
+    std::vector<std::string> blocks;
+    embedded_sources(text, blocks);
+    for (auto& block : std::views::reverse(blocks)) {
+        if (block.size() <= remaining && may_hold_records(block)) {
+            remaining -= block.size();
+            sources.texts.push_back(std::move(block));
+        }
+    }
+}
+
 // Generate the optional sources in their reply spellings. A JSON result
 // already contains the escaped form of its multiline strings.
 std::vector<std::string> listing_sources(std::string_view text, ChatRole role, ListingText spelling) {
@@ -475,14 +750,22 @@ std::vector<std::string> listing_sources(std::string_view text, ChatRole role, L
     }
     if (role == ChatRole::User || role == ChatRole::Tool) {
         patch_sources(text, out);
-        multiline_sources(text, out);
+        embedded_sources(text, out);
         compact_source(text, out);
-        dedented_sources(text, out);
+        fenced_sources(text, out, role == ChatRole::User || spelling == ListingText::Raw);
         if (text.size() >= 128 && text.size() <= 65536) {
             document_source(text, out);
             excerpt_sources(text, out);
             terminal_source(text, out);
             line_sources(text, out);
+            uncommented_source(text, out);
+            link_text_source(text, out);
+            entity_source(text, out);
+            conflict_sources(text, out);
+            subtitle_source(text, out);
+            unix_source(text, out);
+            tab_source(text, out);
+            interpreter_source(text, out);
         }
     }
     return out;

@@ -672,6 +672,8 @@ void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCa
                segments.empty() && lane(rows.front()).processed >= lane(rows.front()).prompt &&
                sparse.batch.context_bound <= 2048) {
         graphs_.back().launch(stream);
+    } else if (fixed_prompt && segments.empty() && width == 1 && prompt_graphs(plan_.context, plan_.chunk)) {
+        graphs_[graphs_.size() - 2].launch(stream);
     } else if (fixed_prompt && segments.empty() && width >= kFirstPromptGraph && width <= kLastPromptGraph &&
                prompt_graphs(plan_.context, plan_.chunk)) {
         graphs_[graphs_.size() - 1 - kPromptGraphs + width - kFirstPromptGraph].launch(stream);
