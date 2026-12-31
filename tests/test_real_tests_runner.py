@@ -230,3 +230,22 @@ def test_every_variable_the_tests_read_is_known() -> None:
     known = (set(real_tests.VARIABLES) | set(real_tests.PROPERTIES) | set(real_tests.SCRATCH)
              | set(real_tests.SWITCHES) | set(real_tests.EXTRA_PATHS) | set(real_tests.OUTPUTS) | set(real_tests.NOT_REAL))
     assert not sorted(names - known)
+
+
+def test_ctest_fixture_is_run_once_and_cleanup_failure_counts(tmp_path):
+    build, out = tmp_path / "build", tmp_path / "out"
+    build.mkdir()
+    (build / "CTestTestfile.cmake").write_text(
+        'add_test(setup "cmake" "-E" "true")\n'
+        'set_tests_properties(setup PROPERTIES FIXTURES_SETUP model LABELS real)\n'
+        'add_test(score "cmake" "-E" "true")\n'
+        'set_tests_properties(score PROPERTIES FIXTURES_REQUIRED model LABELS real)\n'
+        'add_test(cleanup "cmake" "-E" "false")\n'
+        'set_tests_properties(cleanup PROPERTIES FIXTURES_CLEANUP model LABELS real)\n')
+    plans = [real_tests.plan(t, {}) for t in real_tests.registered(build, "real")]
+    for i, selected in enumerate((plans, [p for p in plans if p.test["name"] == "score"])):
+        dest = out / str(i)
+        assert real_tests.run(build, selected, dest) == 1
+        assert len(list((dest / "junit").glob("*.xml"))) == 1
+        rows = [json.loads(line) for line in (dest / "results.jsonl").read_text().splitlines()]
+        assert {row["test"]: row["outcome"] for row in rows} == {"setup": "passed", "score": "passed", "cleanup": "failed"}

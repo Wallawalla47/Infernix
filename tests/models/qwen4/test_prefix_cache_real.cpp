@@ -1426,7 +1426,7 @@ INFERNIX_REAL_TEST(prefix_cache) {
         // Written for Qwen4-35B-A3B's sizes. On Qwen3.8-Flash-Next more than eight tokens follow the marker, which is no CPU-served
         // call, so a turn's end is not cut off for a snapshot (plan_calls), and few of its images fit the full Host tier.
         if (echo && infernix::Engine::plan(base_options(artifact, ngram)).architecture != "Qwen4MoeForCausalLM") {
-            std::printf("== a chat's turns with the API's marker: left out, they are Qwen4-35B-A3B's\n");
+            std::printf("SKIP: a chat's turns with the API's marker, they are Qwen4-35B-A3B's\n");
             echo = false;
         }
         if (echo) { failures += run_echo_turns(artifact, ngram, false) + run_echo_turns(artifact, ngram, true) + run_echo_full_tier(artifact, ngram); }
@@ -1434,6 +1434,8 @@ INFERNIX_REAL_TEST(prefix_cache) {
         if (ssd) { failures += run_ssd_tier(artifact, ngram); }
         if (const char* drafter = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2"); ssd && drafter != nullptr) {
             failures += run_ssd_tier(artifact, ngram, drafter);
+        } else if (ssd) {
+            std::printf("SKIP: SSD DFlash2 needs INFERNIX_QWEN4_DFLASH2\n");
         }
         if (ssd_scale) { failures += run_ssd_scale(artifact, ngram); }
         if (plain) { failures += run_mode(artifact, ngram, false); }

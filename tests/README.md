@@ -1113,8 +1113,9 @@ rows that passed (`--again` runs them too). The exit status is 1 when a row fail
 ## Real-model test runner
 
 A real test without its variable skips, and the suite stays green. `tools/smoke/real_tests.py` sets the variables from
-the list, runs the tests with the label `real` one at a time, and prints what failed, what did not run and which passes
-skipped an arm.
+the list and runs tests with the label `real`. Tests that share a CTest fixture run together so setup and
+cleanup run once. The report includes any fixture tests CTest adds to the selection, including failures in
+cleanup. The Qwen4 fault and SSD checks report a missing DFlash2 drafter as a skipped arm.
 
 ```bash
 py -3.11 tools/smoke/real_tests.py --build build --artifacts LOCAL.json --out out/real

@@ -309,7 +309,7 @@ int late_prompt_call(const char* artifact, const char* ngram) {
     options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(8192);
     options.context_cache.host_capacity_bytes = 1ULL << 30;
     if (!infernix::test::resident_experts(options)) {
-        std::printf("  left out: a prompt call of offloaded experts ends before the next round begins\n");
+        std::printf("  SKIP: a prompt call of offloaded experts ends before the next round begins\n");
         return 0;
     }
     const infernix::test::ScopeExit disarm([] { hold_next_gated_prompt_call(std::chrono::milliseconds(0)); });
@@ -380,6 +380,8 @@ INFERNIX_REAL_TEST(expert_fault) {
     if (drafter != nullptr) {
         std::printf("DFlash2 drafting:\n");
         status += run(artifact, ngram, drafter);
+    } else {
+        std::printf("SKIP: DFlash2 recovery needs INFERNIX_QWEN4_DFLASH2\n");
     }
     if (status != 0) { return 1; }
     std::printf("expert fault recovery checks passed\n");

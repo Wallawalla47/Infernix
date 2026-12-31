@@ -178,6 +178,7 @@ def registered(build: Path, label: str) -> list[dict]:
         properties = {p["name"]: p["value"] for p in test.get("properties", [])}
         if label in properties.get("LABELS", []):
             out.append({"name": test["name"], "command": test.get("command") or commands.get(test["name"], []),
+                        "fixtures": {f for k, values in properties.items() if k.startswith("FIXTURES_") for f in values},
                         "environment": {v.split("=", 1)[0] for v in properties.get("ENVIRONMENT", [])}})
     return out
 
@@ -311,12 +312,15 @@ def not_built(command: list[str]) -> str | None:
     return None
 
 
-def run_one(build: Path, chosen: Plan, out: Path) -> dict:
-    """One test through ctest: its outcome and output."""
-    name = chosen.test["name"]
-    if absent := not_built(chosen.test["command"]):
-        return {"outcome": "not run", "output": [], "note": f"not built: {absent}"}
-    environment = {**os.environ, **chosen.given}
+def run_group(build: Path, members: list[Plan], out: Path) -> dict[str, dict]:
+    """Run a fixture-connected group once. Keep each JUnit receipt, including auto-added fixtures."""
+    names = [p.test["name"] for p in members]
+    name = names[0]
+    pattern = re.escape(name) if len(names) == 1 else "(" + "|".join(map(re.escape, names)) + ")"
+    for member in members:
+        if absent := not_built(member.test["command"]):
+            return {n: {"outcome": "not run", "output": [], "note": f"not built: {absent}"} for n in names}
+    environment = {**os.environ, **members[0].given}
     scratch = out / "scratch" / f"{name}-{time.time_ns()}"
     scratch.parent.mkdir(parents=True, exist_ok=True)
     for variable in SCRATCH:
@@ -325,33 +329,39 @@ def run_one(build: Path, chosen: Plan, out: Path) -> dict:
     junit.parent.mkdir(parents=True, exist_ok=True)
     junit.unlink(missing_ok=True)
     started = time.monotonic()
-    done = subprocess.run(ctest_command() + ["--test-dir", str(build), "-C", "Release", "-R", f"^{re.escape(name)}$",
+    done = subprocess.run(ctest_command() + ["--test-dir", str(build), "-C", "Release", "-R", f"^{pattern}$",
                                              "-V", "--output-junit", str(junit)],
                           env=environment, capture_output=True)
     wall = time.monotonic() - started
     text = done.stdout.decode("utf-8", "replace") + done.stderr.decode("utf-8", "replace")
     (out / "logs").mkdir(parents=True, exist_ok=True)
     (out / "logs" / f"{name}.log").write_text(text, encoding="utf-8")
-    number = re.search(rf"(?m)^\s*Start\s+(\d+): {re.escape(name)}\s*$", text)
-    prefix = f"{number.group(1)}: " if number else None
-    output = [line[len(prefix):] for line in text.splitlines() if prefix and line.startswith(prefix)]
     try:
-        case = next((c for c in ElementTree.parse(junit).getroot().iter("testcase") if c.get("name") == name), None)
+        cases = {c.get("name"): c for c in ElementTree.parse(junit).getroot().iter("testcase")}
     except (OSError, ElementTree.ParseError):
-        case = None
-    if case is None:
-        return {"outcome": "failed", "output": output, "note": f"ctest reported no result (exit {done.returncode})",
-                "seconds": wall}
-    seconds = float(case.get("time") or wall)
-    status = case.get("status")
-    skip = case.find("skipped")
-    reason = "" if skip is None else skip.get("message", "")
-    if status == "run" and case.find("failure") is None:
-        return {"outcome": "passed", "output": output, "note": "", "seconds": seconds}
-    if status == "disabled" or (status == "notrun" and reason.startswith("SKIP_")):
-        return {"outcome": "not run", "output": output, "note": "disabled" if status == "disabled" else "",
-                "seconds": seconds}
-    return {"outcome": "failed", "output": output, "note": reason or f"ctest status {status}", "seconds": seconds}
+        cases = {}
+    results = {}
+    for n in dict.fromkeys([*names, *cases]):
+        number = re.search(rf"(?m)^\s*Start\s+(\d+): {re.escape(n)}\s*$", text)
+        prefix = f"{number.group(1)}: " if number else None
+        output = [line[len(prefix):] for line in text.splitlines() if prefix and line.startswith(prefix)]
+        case = cases.get(n)
+        if case is None:
+            results[n] = {"outcome": "failed", "output": output, "seconds": wall,
+                          "note": f"ctest reported no result (exit {done.returncode})"}
+            continue
+        status, skip = case.get("status"), case.find("skipped")
+        if case.find("failure") is not None or case.find("error") is not None:
+            outcome = "failed"
+        elif status == "disabled" or skip is not None:
+            outcome = "not run"
+        else:
+            outcome = "passed" if status == "run" else "failed"
+        results[n] = {"outcome": outcome, "output": output, "seconds": float(case.get("time") or wall),
+                      "note": f"ctest status {status}" if outcome == "failed" else "disabled" if status == "disabled" else ""}
+    if done.returncode and not any(r["outcome"] == "failed" for r in results.values()):
+        results[name].update(outcome="failed", note=f"ctest exit {done.returncode}")
+    return results
 
 
 def explain(chosen: Plan, result: dict) -> str:
@@ -385,10 +395,31 @@ def run(build: Path, plans: list[Plan], out: Path) -> int:
     out.mkdir(parents=True, exist_ok=True)
     groups: dict[str, list[str]] = {"passed": [], "failed": [], "not run": [], "passed with a skipped arm": []}
     timed: list[tuple[float, str]] = []
-    for number, chosen in enumerate(plans, 1):
+    remaining = list(plans)
+    results = {}
+    selected = {p.test["name"]: p for p in plans}
+    while remaining:
+        first = remaining.pop(0)
+        members = [first]
+        fixtures = set()
+        for member in members:
+            fixtures.update(member.test.get("fixtures", ()))
+            for other in remaining.copy():
+                if fixtures.intersection(other.test.get("fixtures", ())):
+                    if first.given != other.given:
+                        raise BuildError("incompatible environments for shared CTest fixtures")
+                    members.append(other)
+                    remaining.remove(other)
+        print("running " + ", ".join(p.test["name"] for p in members), flush=True)
+        receipts = run_group(build, members, out)
+        for name in receipts:
+            if name not in selected:
+                selected[name] = Plan({"name": name, "environment": set()}, None, first.given, [])
+        results.update(receipts)
+    for number, chosen in enumerate(selected.values(), 1):
         name = chosen.test["name"]
-        print(f"[{number}/{len(plans)}] {name}", flush=True)
-        result = run_one(build, chosen, out)
+        print(f"[{number}/{len(selected)}] {name}", flush=True)
+        result = results[name]
         outcome = result["outcome"]
         if outcome == "passed" and skipped_lines(result["output"]):
             outcome = "passed with a skipped arm"
