@@ -1,6 +1,4 @@
-# The Dockerfile builds infernix and infernix-serve (BUILD_TESTING and benchmarks off): the build context is
-# exactly the tracked inputs of that build, and nothing else in the workspace (local review and tooling
-# directories, model artifacts, build trees, caches) is sent to the daemon or reaches the builder's cache.
+# Restrict build directories. Use the README git archive command to exclude untracked files.
 *
 
 !CMakeLists.txt

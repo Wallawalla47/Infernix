@@ -43,8 +43,9 @@ environment variable is set and non-empty (the `Dockerfile` takes it as a build 
 when the source directory is itself the top of a Git worktree (a tree extracted below another repository is not
 attributed to it), otherwise `unknown`; in a Git worktree either id gets `-dirty` when product sources differ from HEAD. `unknown`
 is refused by `packaging/windows/package_release.ps1`.
-`build_native.bat` keeps `build-windows` on Ninja Multi-Config and deletes a tree configured with any other
-generator, plain Ninja included. Later toolkits pass the gate but
+Both `build_native.bat` and `build_native_target.bat` check the cached generator and PDFium selection.
+Move a tree configured with another generator aside before building with Ninja Multi-Config.
+A change of PDFium root triggers reconfiguration. Later toolkits pass the gate but
 are not validated: CUDA 13.5's release notes name no `sm_120` code-generation change. Moving to a new toolkit first checks the
 kernels' SASS against the 13.4 build (`sass_identity.py`), then the changed kernels against their
 oracles and the `--lossless` reference store bit for bit.

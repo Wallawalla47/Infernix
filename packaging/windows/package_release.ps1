@@ -71,26 +71,49 @@ function Get-PeImports([string]$path) {
     $magic = [BitConverter]::ToUInt16($b, $optional)
     if ($magic -eq 0x20B) { $directories = $optional + 112 } elseif ($magic -eq 0x10B) { $directories = $optional + 96 }
     else { throw "$path has an unknown optional header" }
-    $importRva = [BitConverter]::ToUInt32($b, $directories + 8)  # data directory 1: the import table
-    if ($importRva -eq 0) { return @() }
     $table = $optional + $optionalSize
-    $offsetOf = {
-        param([uint32]$rva)
-        for ($i = 0; $i -lt $sections; $i++) {
-            $s = $table + 40 * $i
-            $size = [Math]::Max([BitConverter]::ToUInt32($b, $s + 8), [BitConverter]::ToUInt32($b, $s + 16))
-            $virtual = [BitConverter]::ToUInt32($b, $s + 12)
-            if ($rva -ge $virtual -and $rva -lt $virtual + $size) { return [int]($rva - $virtual + [BitConverter]::ToUInt32($b, $s + 20)) }
+    if ($directories -gt $table -or $table + 40 * $sections -gt $b.Length) { throw "$path has truncated PE headers" }
+    $count = [BitConverter]::ToUInt32($b, $directories - 4)
+    if ($count -gt ($table - $directories) / 8) { throw "$path has truncated data directories" }
+    $ranges = for ($i = 0; $i -lt $sections; $i++) {
+        $s = $table + 40 * $i
+        $virtual = [long][BitConverter]::ToUInt32($b, $s + 12)
+        $rawSize = [long][BitConverter]::ToUInt32($b, $s + 16)
+        $raw = [long][BitConverter]::ToUInt32($b, $s + 20)
+        if ($rawSize -gt 0 -and ($raw -lt $table + 40 * $sections -or $raw + $rawSize -gt $b.Length)) {
+            throw "$path has an invalid section extent"
         }
-        throw "${path}: RVA $rva is in no section"
+        [pscustomobject]@{ virtual = $virtual; size = $rawSize; offset = $raw }
+    }
+    if ($count -lt 2) { return @() }
+    $importRva = [BitConverter]::ToUInt32($b, $directories + 8)
+    $length = [BitConverter]::ToUInt32($b, $directories + 12)
+    if ($importRva -eq 0 -and $length -eq 0) { return @() }
+    if ($importRva -eq 0 -or $length -lt 20) { throw "$path has an invalid import directory" }
+    $map = {
+        param([long]$rva, [long]$needed)
+        foreach ($range in $ranges) {
+            $delta = $rva - $range.virtual
+            if ($delta -ge 0 -and $delta + $needed -le $range.size) {
+                return @([int]($range.offset + $delta), [int]($range.size - $delta))
+            }
+        }
+        throw "$path has an import outside its file-backed sections"
     }
     $names = @()
-    $at = & $offsetOf $importRva
-    while ($at + 20 -le $b.Length) {
+    $at, $room = & $map $importRva $length
+    $limit = $at + $length
+    while ($true) {
+        if ($at + 20 -gt $limit) { throw "$path has an unterminated import directory" }
         $nameRva = [BitConverter]::ToUInt32($b, $at + 12)
-        if ($nameRva -eq 0 -and [BitConverter]::ToUInt32($b, $at) -eq 0 -and [BitConverter]::ToUInt32($b, $at + 16) -eq 0) { break }
-        $n = & $offsetOf $nameRva
-        $end = [Array]::IndexOf($b, [byte]0, $n)
+        if ($nameRva -eq 0) {
+            if ([BitConverter]::ToUInt64($b, $at) -or [BitConverter]::ToUInt64($b, $at + 8) -or
+                [BitConverter]::ToUInt32($b, $at + 16)) { throw "$path has an invalid import descriptor" }
+            break
+        }
+        $n, $room = & $map $nameRva 1
+        $end = [Array]::IndexOf($b, [byte]0, $n, $room)
+        if ($end -le $n) { throw "$path has an empty or unterminated DLL name" }
         $names += [System.Text.Encoding]::ASCII.GetString($b, $n, $end - $n)
         $at += 20
     }

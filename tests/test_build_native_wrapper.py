@@ -2,7 +2,7 @@
 
 The wrapper runs in a temporary copy whose build-windows holds only a cache; it must act on the generator the
 cache records, not on the presence of build.ninja (which plain Ninja writes as well). Neither run reaches a real
-build: the fixture has no sources, so the configure that follows the deletion fails."""
+build: the fixture has no sources, so the wrapper refuses a conflicting generator."""
 
 from __future__ import annotations
 
@@ -33,7 +33,8 @@ def wrapper(tmp_path: Path, generator: str, action: str, cached_pdfium: str | No
     env = {key: value for key, value in os.environ.items() if key != "PDFIUM_ROOT"}
     if pdfium is not None:
         env["PDFIUM_ROOT"] = pdfium
-    script = str(tmp_path / "build_native.bat")
+    shutil.copy(ROOT / "build_native_target.bat", tmp_path)
+    script = str(tmp_path / ("build_native_target.bat" if action == "marker" else "build_native.bat"))
     caller = tmp_path
     if unc:  # the same file through the machine's administrative share: a UNC path, which `cd` cannot enter
         caller = tmp_path / "caller"  # an empty directory: where a wrapper that failed to enter its own would work
@@ -44,11 +45,11 @@ def wrapper(tmp_path: Path, generator: str, action: str, cached_pdfium: str | No
     return result, build
 
 
-@pytest.mark.parametrize("action", ["configure", "build"])
+@pytest.mark.parametrize("action", ["configure", "build", "marker"])
 def test_a_single_config_ninja_tree_is_not_taken_for_multi_config(tmp_path: Path, action: str) -> None:
     result, build = wrapper(tmp_path, "Ninja", action)
     assert "another generator" in result.stdout
-    assert not (build / "CMakeCache.txt").exists()  # deleted for the Multi-Config configure
+    assert result.returncode and (build / "CMakeCache.txt").exists()
 
 
 @pytest.mark.parametrize("action", ["configure", "build"])
@@ -103,7 +104,7 @@ def test_a_failed_reconfigure_stops_the_build_with_the_configure_status(tmp_path
 
     wrong_generator = tmp_path / "build-windows" / "CMakeCache.txt"
     text = wrong_generator.read_text(encoding="utf-8").replace("Ninja Multi-Config", "Ninja")
-    wrong_generator.write_text(text, encoding="utf-8")  # another generator: the wrapper deletes the tree, configures
+    wrong_generator.write_text(text, encoding="utf-8")  # another generator: the wrapper refuses
     (tmp_path / "fail-once").write_text("", encoding="utf-8")
     third = run_real(tmp_path, "build", r"C:\pdfium\new")
     assert third.returncode == 1 and "BUILD-RAN" not in third.stdout, third.stdout + third.stderr
@@ -115,4 +116,4 @@ def test_a_wrapper_started_through_a_unc_path_works_on_its_own_tree(tmp_path: Pa
         pytest.skip("the administrative share used is C$")
     result, build = wrapper(tmp_path, "Ninja", "build", unc=True)
     assert "another generator" in result.stdout  # it found the fixture's cache, not the caller's directory
-    assert not (build / "CMakeCache.txt").exists()
+    assert result.returncode and (build / "CMakeCache.txt").exists()

@@ -68,6 +68,7 @@ def pe_image(imports: list[str], tail: bytes = b"", machine: int = 0x8664) -> by
     data = bytes(table) + names
     optional = bytearray(240)
     struct.pack_into("<H", optional, 0, 0x20B)
+    struct.pack_into("<I", optional, 108, 16)
     struct.pack_into("<II", optional, 112 + 8, section_rva, descriptors)  # data directory 1: imports
     coff = struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, 240, 0x22)
     section = struct.pack("<8sIIIIIIHHI", b".idata", len(data), section_rva, len(data), section_raw, 0, 0, 0, 0, 0)
@@ -321,6 +322,17 @@ def test_executable_names_bind_through_powershell_file(tmp_path: Path, given: li
     else:
         assert f"\\{missing}notfound".replace(" ", "") in report and ",missing.exe" not in report, report
     assert not fixture.out.exists()
+
+
+def test_an_unbacked_import_directory_cannot_pass_as_an_empty_list(tmp_path):
+    fixture = Fixture(tmp_path)
+    path = fixture.apps / "infernix-serve.exe"
+    image = bytearray(path.read_bytes())
+    struct.pack_into("<I", image, 64 + 24 + 112 + 8, 0x70000000)
+    path.write_bytes(image)
+    result = fixture.run()
+    assert result.returncode != 0 and "file-backed" in result.stderr + result.stdout
+    assert fixture.published() == []
 
 
 def test_a_dll_built_for_another_machine_is_not_shipped_as_x64(tmp_path: Path) -> None:

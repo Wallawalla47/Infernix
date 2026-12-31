@@ -10,7 +10,7 @@ REM plus the local FindFFMPEG module.
 REM The generator is Ninja Multi-Config (Release only), from Visual Studio's command-line tools: the
 REM Visual Studio generator's layout (build-windows\apps\Release) with Ninja's scheduling, a full
 REM build in 12.6 against 17.9 minutes (2026-10-28). A tree configured with another generator is
-REM deleted at its next configure or build (its objects would double the tree's ~80 GB) and built anew.
+REM refused until it is moved aside.
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b 1
 REM vcvars64 exports its own VCPKG_ROOT (the VS-bundled tree); re-assert ours.
@@ -26,7 +26,14 @@ REM pushd, not cd /d: cd cannot enter a UNC path (the tree on a network share), 
 REM would then name the caller's directory. A failed entry stops here (pushd reports it).
 pushd "%~dp0"
 if errorlevel 1 exit /b 1
-if "%1"=="configure" (
+if "%1"=="targets" (
+  call :ensure_configured
+  if errorlevel 1 (
+    set "result=1"
+  ) else (
+    cmake --build build-windows --config Release --parallel --target %INFERNIX_TARGETS%
+  )
+) else if "%1"=="configure" (
   call :configure
 ) else if "%1"=="build" (
   call :ensure_configured
@@ -84,8 +91,7 @@ exit /b 0
 :configure
 call :generator
 if exist build-windows\CMakeCache.txt if not "%generator%"=="Ninja Multi-Config" (
-  echo build-windows was configured with another generator [%generator%]: deleting it for the Ninja Multi-Config build
-  rmdir /s /q build-windows
+  echo build-windows uses another generator [%generator%]. Move it aside and configure again.
   if exist build-windows exit /b 1
 )
 cmake -S . -B build-windows -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release ^
