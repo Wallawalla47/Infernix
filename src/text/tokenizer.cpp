@@ -1251,8 +1251,11 @@ void Tokenizer::load_tekken(std::string_view tekken_json) {
         throw std::invalid_argument("tekken.json needs vocab and special_tokens arrays");
     }
     const Json& vocab        = root.at("vocab");
+    if (vocab_size < 257 || vocab_size > kMaxTokenId || specials <= 0 || specials > vocab_size - 256) {
+        throw std::invalid_argument("Tekken: invalid vocabulary or special token count");
+    }
     const std::int64_t inner = vocab_size - specials;
-    if (specials <= 0 || vocab_size > kMaxTokenId || inner < 256 || inner > static_cast<std::int64_t>(vocab.size())) {
+    if (inner > static_cast<std::int64_t>(vocab.size())) {
         throw std::invalid_argument("tekken.json declares an inconsistent vocabulary size");
     }
     const auto size = static_cast<std::size_t>(vocab_size);

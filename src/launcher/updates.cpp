@@ -221,13 +221,20 @@ std::string update_hand_over_script(const UpdateHandOver& h) {
     if (!h.start_new.empty()) { script += batch(h.start_new) + "\r\n"; }
     script += "exit /b 0\r\n"
               ":rollback\r\n" +
-              copy(h.backup);
+              copy(h.backup) +
+              "set \"ROLLBACK=%ERRORLEVEL%\"\r\n";
     for (const std::string& added : h.added) {
         script += batch("del /f /q \"" + h.install + "\\" + added + "\" 2>nul") + "\r\n";
+        script += batch("if exist \"" + h.install + "\\" + added + "\" goto broken") + "\r\n";
     }
+    script += "if %ROLLBACK% GEQ 8 goto broken\r\n";
     if (!h.failed_note.empty()) { script += ">" + batch("\"" + h.failed_note + "\"") + " echo " + h.version + "\r\n"; }
     if (!h.start_old.empty()) { script += batch(h.start_old) + "\r\n"; }
-    script += "exit /b 1\r\n";
+    script += "exit /b 1\r\n:broken\r\n";
+    if (!h.failed_note.empty()) {
+        script += ">" + batch("\"" + h.failed_note + "\"") + " echo " + h.version + " rollback failed - backup retained\r\n";
+    }
+    script += "exit /b 2\r\n";
     return script;
 }
 
@@ -594,6 +601,7 @@ void InfernixUpdate::download() {
         // check learns.
         requested_asset_    = latest_["asset"];
         requested_version_  = latest_.value("version", "update");
+        phase_ = "downloading"; // reserve the staged ZIP before waking the worker
         download_requested_ = true;
         cancel_             = false;
         install_failure_.reset();
@@ -638,6 +646,7 @@ void InfernixUpdate::run() {
 void InfernixUpdate::check_now() {
     {
         std::lock_guard lock(mutex_);
+        if (phase_ == "downloading" || phase_ == "installing") { return; }
         if (phase_ != "ready") { phase_ = "checking"; }
     }
     publish();

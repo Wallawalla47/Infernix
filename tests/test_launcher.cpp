@@ -3446,6 +3446,12 @@ void test_proxy_streams() {
     });
     std::atomic<bool> endless{false};
     httplib::Server upstream;
+    upstream.Post("/v1/responses", [](const httplib::Request&, httplib::Response& response) {
+        response.set_chunked_content_provider("text/event-stream", [](size_t offset, httplib::DataSink& sink) {
+            const std::string first = "event: response.created\ndata: {\"sequence_number\":5,\"response\":{\"id\":\"resp_1\"}}\n\ndata: {";
+            return offset == 0 && sink.write(first.data(), first.size());
+        });
+    });
     upstream.Post("/v1/chat/completions", [&](const httplib::Request&, httplib::Response& response) {
         if (endless) {
             auto sent = std::make_shared<int>(0);
@@ -3475,7 +3481,7 @@ void test_proxy_streams() {
     auto finished_future = finished.get_future();
     std::atomic<bool> finished_set{false};
     httplib::Server front;
-    front.Post("/v1/chat/completions", [&](const httplib::Request& request, httplib::Response& response) {
+    front.Post("/v1/(chat/completions|responses)", [&](const httplib::Request& request, httplib::Response& response) {
         Router::Refusal refusal;
         std::shared_ptr<Router::Lease> lease = router.acquire("m", nullptr, refusal);
         if (!lease) {
@@ -3516,6 +3522,16 @@ void test_proxy_streams() {
         const ProxyOutcome outcome = finished_future.wait_for(10s) == std::future_status::ready ? finished_future.get() : ProxyOutcome{};
         check(outcome.status == 502 && outcome.error.find("ended the stream early") != std::string::npos,
               "...recorded as an upstream failure");
+    }
+
+    {
+        httplib::Client client("127.0.0.1", front_bound);
+        client.set_read_timeout(10, 0);
+        const auto answer = client.Post("/v1/responses", "{}", "application/json");
+        check(answer && answer->body.find("event: response.failed\n") != std::string::npos &&
+                  answer->body.find("\"sequence_number\":6") != std::string::npos &&
+                  answer->body.find("\"status\":\"failed\"") != std::string::npos,
+              "Responses relay failures continue the ordered event stream");
     }
 
     // RX-171: a client that leaves a running stream is recorded as having closed it, not as a success.
@@ -3942,8 +3958,15 @@ void test_gpu_order() {
     check(where(two, {"--device", "2"}, {}) == std::nullopt, "--device past the devices is unknown");
     check(where(two, {}, {{"CUDA_VISIBLE_DEVICES", "1"}}) == std::optional<std::size_t>(1),
           "CUDA_VISIBLE_DEVICES=1 puts the other GPU first: the figures are its, not the inference GPU's");
+    check(where(two, {}, {{"CUDA_VISIBLE_DEVICES", "0"}, {"CUDA_VISIBLE_DEVICES", "1"}}) == std::optional<std::size_t>(1),
+          "the final overlay entry wins");
+#ifdef _WIN32
     check(where(two, {}, {{"cuda_visible_devices", "1,0"}}) == std::optional<std::size_t>(1),
           "the environment name compares case-insensitively and reorders the ordinals");
+#else
+    check(where(two, {}, {{"CUDA_VISIBLE_DEVICES", "0"}, {"cuda_visible_devices", "1,0"}}) == std::optional<std::size_t>(0),
+          "POSIX environment names are case sensitive");
+#endif
     check(where(two, {"--device", "1"}, {{"CUDA_VISIBLE_DEVICES", "1,0"}}) == std::optional<std::size_t>(0),
           "--device 1 of the visible list 1,0 is ordinal 0");
     check(where(two, {"--device", "1"}, {{"CUDA_VISIBLE_DEVICES", "1"}}) == std::nullopt,

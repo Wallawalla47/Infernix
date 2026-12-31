@@ -21,6 +21,7 @@ enum class ErrorKind : std::uint8_t {
     Unavailable,  // this build has no PDFium
     Invalid,      // not a PDF PDFium can open
     Encrypted,    // needs a password, or an unsupported security handler
+    TextLimit,
     TooManyPages, // more pages than the caller allows
 };
 
@@ -37,7 +38,12 @@ private:
 // Whether this build reads PDFs.
 [[nodiscard]] bool available() noexcept;
 
+// Bound expansion independently of the compressed file size and the later token check.
+inline constexpr std::size_t kPageTextUnits = 1U << 20;
+inline constexpr std::size_t kRequestTextUnits = 8U << 20;
+
 struct PageText {
+    std::size_t extracted_units = 0;
     std::uint32_t number = 0; // 1-based
     std::string text;         // UTF-8; line breaks as "\n", control characters removed
     double width_points  = 0.0;
@@ -51,7 +57,8 @@ struct PageText {
 
 // Every page's text and size. Throws Error; `checkpoint` runs between pages and throws to stop.
 [[nodiscard]] std::vector<PageText> read_text(std::span<const std::uint8_t> bytes, std::uint32_t max_pages,
-                                              const std::function<void()>& checkpoint = {});
+                                              const std::function<void()>& checkpoint = {},
+                                              std::size_t text_limit = kRequestTextUnits);
 
 struct RenderPolicy {
     // A page renders as the largest image of its aspect ratio with both sides multiples of `edge_multiple` and at

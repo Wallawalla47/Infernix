@@ -179,6 +179,7 @@ BoundedTextTokens::BoundedTextTokens(std::shared_ptr<const std::vector<std::stri
             characters += begins_character(bytes[i]);
             if (bytes[i] == terminator_.front()) { last = i; }
         }
+        longest_ = std::max<std::int64_t>(longest_, characters);
         std::int32_t held = 0;
         if (last != std::string_view::npos) {
             if (bytes.find(terminator_) != std::string_view::npos) {
@@ -189,7 +190,6 @@ BoundedTextTokens::BoundedTextTokens(std::shared_ptr<const std::vector<std::stri
                 held = static_cast<std::int32_t>(bytes.size() - last);
             }
         }
-        longest_ = std::max<std::int64_t>(longest_, characters);
         if (held != 0) {
             begins_.push_back({id, characters, held});
         } else if (characters > kTabled) {

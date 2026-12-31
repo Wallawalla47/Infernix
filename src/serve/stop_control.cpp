@@ -33,7 +33,7 @@ void StopControl::finish() {
     phase_       = Phase::Inactive;
     stop_server_ = nullptr;
     confirm_until_.reset();
-    actions_.show({});
+    try { actions_.show({}); } catch (...) {}
 }
 
 bool StopControl::handle(StopEvent event, Clock::time_point now) {
@@ -50,7 +50,7 @@ bool StopControl::handle(StopEvent event, Clock::time_point now) {
     }
     if (!confirm_until_ || now > *confirm_until_) {
         confirm_until_ = now + kConfirmWindow;
-        actions_.show(prompt_line_locked());
+        try { actions_.show(prompt_line_locked()); } catch (...) {}
         return true;
     }
     begin_stop_locked(true);
@@ -61,7 +61,7 @@ std::optional<StopControl::Clock::time_point> StopControl::expire(Clock::time_po
     std::lock_guard lock(mutex_);
     if (confirm_until_ && now > *confirm_until_) {
         confirm_until_.reset();
-        actions_.show(resting_line_locked());
+        try { actions_.show(resting_line_locked()); } catch (...) {}
     }
     return confirm_until_;
 }
@@ -79,15 +79,13 @@ void StopControl::begin_stop_locked(bool interrupt) {
                  (saves_prefix_cache_ ? " | Press Ctrl+C again to exit without saving the prefix cache"
                                       : "")});
     } catch (...) {}
-    try {
-        actions_.show(resting_line_locked());
-    } catch (...) {}
+    try { actions_.show(resting_line_locked()); } catch (...) {}
     // Only closes a socket and signals the Engine's worker; it does not wait.
     if (stop_server_) { stop_server_(); }
 }
 
 void StopControl::exit_locked() {
-    std::string message = "Ctrl+C: exiting before the stop finished";
+    const char* message = "Ctrl+C: exiting before the stop finished";
     if (saves_prefix_cache_) {
         const PrefixCacheSaveControl::Abandon result =
             actions_.abandon_save ? actions_.abandon_save()
@@ -97,7 +95,7 @@ void StopControl::exit_locked() {
             message = "Ctrl+C: exiting without saving the prefix cache | the previous file is kept";
             break;
         case PrefixCacheSaveControl::Abandon::Saved:
-            message += " | the prefix cache was already saved";
+            message = "Ctrl+C: exiting before the stop finished | the prefix cache was already saved";
             break;
         case PrefixCacheSaveControl::Abandon::StillWriting:
             // The save may already have renamed its file over the previous one and be making it durable (RX-1202):
@@ -109,7 +107,7 @@ void StopControl::exit_locked() {
         }
     }
     try {
-        actions_.record({.severity = OperationalSeverity::Warning, .message = std::move(message)});
+        actions_.record({.severity = OperationalSeverity::Warning, .message = message});
     } catch (...) {} // the exit does not wait on its notice
     actions_.exit_now();
 }

@@ -649,7 +649,7 @@ void HttpServer::register_routes() {
     if (options_.enable_cors) {
         server_.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
-             {"Access-Control-Expose-Headers", "x-request-id, request-id, retry-after"},
+             {"Access-Control-Expose-Headers", std::string(kCorsExposeHeaders)},
              {"Access-Control-Allow-Headers", std::string(kCorsAllowHeaders)},
              {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"}});
         // CORS preflight: browsers send OPTIONS with no credentials before the real

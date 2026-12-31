@@ -701,6 +701,8 @@ void test_relayed_answers_have_one_cors_origin() {
                 check(answer && answer->status == 200 && answer->get_header_value("X-Request-Id") == "stand-in-1",
                       what + ": relayed with the server's own headers");
                 const std::size_t origins = answer ? answer->get_header_value_count("Access-Control-Allow-Origin") : 99;
+                check(answer && (answer->get_header_value("Access-Control-Expose-Headers").find("x-infernix-draft-generation") !=
+                                     std::string::npos) == cors, what + ": draft generation exposure follows launcher CORS");
                 check(origins == (cors ? 1U : 0U),
                       "IC-D51: " + what + ": Access-Control-Allow-Origin sent " + std::to_string(origins) + " times");
             }

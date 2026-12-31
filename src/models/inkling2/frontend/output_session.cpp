@@ -33,6 +33,7 @@ struct State {
     Phase phase = Phase::Between;
     std::string utf8_pending;                // an incomplete code point of the open block
     StopChannels channels;
+    StopChannels before_notation;
     std::string call_body;                   // the open call's bytes
     // A call published as it is written (Settings::constrained_calls), from its arguments' first byte on: its name (empty
     // before), what went out of its arguments, and the rest of them.
@@ -590,7 +591,7 @@ public:
         StopMatch* const match = best != nullptr ? &local : nullptr;
         if (close) {
             if (!state.utf8_pending.empty()) { state.notation_text.append(kUtf8Replacement); }
-            close_text(state, OutputChannel::Content, state.notation_output, committed, match);
+            close_text(state, OutputChannel::Content, state.notation_output, committed, match, false);
         } else {
             state.utf8_pending.append(bytes);
             const std::string text = consume_generated_utf8(state.utf8_pending);
@@ -617,6 +618,8 @@ public:
 
     // A closed held block followed by a call block or the turn's end: its calls are the turn's.
     void accept_notation(State& state, PublishedOutput& emitted) const {
+        state.channels = std::move(state.before_notation);
+        state.channels.flush(OutputChannel::Content, emitted);
         for (GeneratedToolCall& call : state.notation_calls) {
             const auto declared = std::find_if(s.notation_tools.begin(), s.notation_tools.end(),
                                                [&](const DeclaredTool& tool) { return tool.name == call.name; });
@@ -700,7 +703,7 @@ public:
                 state.phase          = Phase::Content;
                 state.opened_content = true;
                 if (notation && token == s.markers.content[0]) { // a <|content_text|> block
-                    state.channels.flush(OutputChannel::Content, emitted); // its text is held apart
+                    state.before_notation = state.channels; // commit the boundary only for an actual call
                     state.notation = State::Notation::Open;
                     state.notation_text.clear();
                     state.notation_output.clear();

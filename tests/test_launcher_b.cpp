@@ -1666,6 +1666,7 @@ void test_update_rollback() {
         hand_over.install      = path_utf8(install);
         hand_over.backup       = path_utf8(dir / "backup");
         hand_over.added        = files_added;
+        hand_over.start_old    = "echo old>\"" + path_utf8(dir / "restarted") + "\"";
         hand_over.retries      = 0;
         hand_over.wait_seconds = 0;
         hand_over.version      = "2026.12.25";
@@ -1689,16 +1690,30 @@ void test_update_rollback() {
         check(locked != INVALID_HANDLE_VALUE, "DR-002: the test could not lock a file");
         const int code = run(added);
         CloseHandle(locked);
-        check(code == 1, "DR-002: a failed copy did not end the hand-over with exit 1");
+        check(code == 2 && !fs::exists(dir / "restarted") && fs::exists(dir / "backup" / "a.txt"),
+              "a failed rollback must preserve the backup without restarting");
         check(text(install / "a.txt") == "old a" && text(install / "z.txt") == "old z" &&
                   !fs::exists(install / "sub" / "new.dll") && text(install / "chats" / "keep.json") == "user data",
               "DR-002: a failed copy left a mixed install instead of the old one");
         const std::optional<std::string> left = take_failed_update(note);
-        check(left && *left == "2026.12.25",
+        check(left && left->starts_with("2026.12.25 rollback failed"),
               ("a rolled-back update leaves no note of the version: " + left.value_or("none")).c_str());
         check(fs::exists(dir / "release.zip") && fs::exists(dir / "unpacked 100%"),
               "IC-D246: a failed update keeps what it fetched");
         check(!fs::exists(note) && !take_failed_update(note), "the note is read once");
+    }
+    // Only the forward source is locked, so restoration can complete.
+    reset();
+    (void)prepare_update_rollback(release, install, dir / "backup");
+    {
+        const HANDLE locked = CreateFileW((release / "z.txt").wstring().c_str(), GENERIC_READ, 0, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(locked != INVALID_HANDLE_VALUE, "could not lock the release source");
+        const int code = run(added);
+        CloseHandle(locked);
+        check(code == 1 && fs::exists(dir / "restarted") && text(install / "a.txt") == "old a" &&
+                  !fs::exists(install / "sub" / "new.dll"), "a successful rollback must restore and restart");
+        (void)take_failed_update(note);
     }
     // Unlocked, the release replaces the old files, keeps the user's and drops the backup.
     reset();
@@ -1733,7 +1748,7 @@ void test_update_rollback() {
     {
         const HANDLE locked = CreateFileW((install / "z.txt").wstring().c_str(), GENERIC_READ, 0, nullptr,
                                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        check(run(added) == 1, "IC-D336: the locked file did not fail the copy");
+        check(run(added) == 2, "IC-D336: the locked file did not fail the copy");
         CloseHandle(locked);
         check(text(install / "a.txt") == "old a", "IC-D336: a rollback leaves a replaced file of the new one's size and time");
     }

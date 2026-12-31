@@ -98,6 +98,15 @@ void ConversationDigest::add_tools(std::span<const ToolDefinition> tools) {
 
 void ConversationDigest::add(const ChatTurn& turn) {
     absorb(kMessage);
+    // Bind results to their call positions while allowing a client to rename IDs.
+    if (!turn.tool_call_id.empty()) {
+        const auto at = std::find(calls_.begin(), calls_.end(), turn.tool_call_id);
+        absorb(static_cast<std::uint64_t>(at - calls_.begin()) + 1);
+        if (at == calls_.end()) { absorb(turn.tool_call_id); }
+    } else {
+        absorb(std::uint64_t{0});
+    }
+    if (!turn.tool_calls.empty()) { calls_.clear(); }
     absorb(static_cast<std::uint64_t>(turn.role));
     absorb(static_cast<std::uint64_t>(turn.content.size()));
     for (const ContentPart& part : turn.content) {
@@ -133,6 +142,7 @@ void ConversationDigest::add(const ChatTurn& turn) {
     }
     absorb(static_cast<std::uint64_t>(turn.tool_calls.size()));
     for (const ToolCall& call : turn.tool_calls) {
+        calls_.push_back(call.id);
         absorb(kCall);
         absorb(call.name);
         absorb(call.arguments_json);

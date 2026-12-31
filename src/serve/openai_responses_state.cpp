@@ -179,6 +179,7 @@ void resolve_item_references(RequestJson& body, const OpenAIResponsesStore& stor
     }
     if (ids.empty()) { return; }
     const std::unordered_map<std::string, nlohmann::json> stored = store.items(ids);
+    std::unordered_set<std::string> expanded;
     for (RequestJson& item : *input) {
         if (!refers(item)) { continue; }
         const std::string id = item.at("id").get<std::string>();
@@ -189,6 +190,13 @@ void resolve_item_references(RequestJson& body, const OpenAIResponsesStore& stor
             error.param   = "input";
             error.code    = "item_not_found";
             error.message = "Item with id '" + id + "' not found: it was not stored, or its response has left the store";
+            throw ApiException(std::move(error));
+        }
+        if (!expanded.insert(id).second) {
+            ApiError error;
+            error.status = 400;
+            error.param = "input";
+            error.message = "duplicate input Item id: " + id;
             throw ApiException(std::move(error));
         }
         item = RequestJson(found->second);

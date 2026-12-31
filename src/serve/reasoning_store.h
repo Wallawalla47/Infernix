@@ -37,8 +37,8 @@ struct AnswerKey {
 
 // A conversation's running digest as the template renders it, reasoning left out: the tool definitions
 // (name, description, schema, examples, whether deferred), then each message's role, content (text, and each
-// media item's source), tool calls (name and arguments) and loaded tools. Tool-call ids are left out too:
-// the template does not render them.
+// media item's source), tool calls (name and arguments), result associations and loaded tools.
+// Call ordinals let clients rename IDs without confusing one call's result with another's.
 class ConversationDigest {
 public:
     ConversationDigest() noexcept;
@@ -54,6 +54,7 @@ private:
     void absorb(std::string_view bytes) noexcept;
     void absorb(const ToolDefinition& tool);
 
+    std::vector<std::string> calls_;
     std::uint64_t a_;
     std::uint64_t b_;
 };

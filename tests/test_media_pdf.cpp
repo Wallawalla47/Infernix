@@ -120,9 +120,11 @@ void test_waiting_behind_a_slow_page() {
     using Clock = std::chrono::steady_clock;
     std::atomic<bool> reading{false}, read{false};
     Clock::duration page{};
+    bool refused = false;
     std::thread first([&] {
         const auto begin = Clock::now();
-        (void)pdf::read_text(slow, 4, [&] { reading = true; });
+        try { (void)pdf::read_text(slow, 4, [&] { reading = true; }); }
+        catch (const pdf::Error& e) { refused = e.kind() == pdf::ErrorKind::TextLimit; }
         page = Clock::now() - begin;
         read = true;
     });
@@ -140,7 +142,8 @@ void test_waiting_behind_a_slow_page() {
     std::cout << "the slow page took " << took << " ms\n";
     expect(gave_up, "a request past its deadline read its document");
     if (took > 200) { expect(before_the_page_ended, "a request past its deadline waited for another document's page"); }
-    expect(pdf::read_text(slow, 4).size() == 1, "the turn of the request that gave up is not passed on");
+    expect(refused, "excessive page text was accepted");
+    // The following form test must acquire the same lock and extract text normally.
 }
 
 } // namespace

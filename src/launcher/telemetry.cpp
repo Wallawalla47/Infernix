@@ -1,6 +1,7 @@
 #include "launcher/telemetry.h"
 
 #include "launcher/args.h"
+#include "launcher/process.h"
 
 #include <algorithm>
 #include <array>
@@ -696,20 +697,8 @@ DeviceSelection device_selection(const std::vector<std::string>& args,
                                  const std::vector<std::pair<std::string, std::string>>& env) {
     DeviceSelection selection;
     selection.device = flag_value(args, "--device");
-    const auto lookup = [&](std::string_view name) {
-        std::optional<std::string> found;
-        for (const auto& [key, value] : env) {
-            if (key.size() == name.size() &&
-                std::equal(key.begin(), key.end(), name.begin(), [](char a, char b) {
-                    return std::toupper(static_cast<unsigned char>(a)) == std::toupper(static_cast<unsigned char>(b));
-                })) {
-                found = value;
-            }
-        }
-        return found;
-    };
-    selection.visible_devices = lookup("CUDA_VISIBLE_DEVICES");
-    selection.device_order    = lookup("CUDA_DEVICE_ORDER");
+    selection.visible_devices = child_environment(env, "CUDA_VISIBLE_DEVICES");
+    selection.device_order = child_environment(env, "CUDA_DEVICE_ORDER");
     return selection;
 }
 

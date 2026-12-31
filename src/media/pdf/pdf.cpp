@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
-#include <set>
+#include <list>
 
 #ifdef INFERNIX_HAVE_PDFIUM
 #include <fpdf_annot.h>
@@ -135,42 +135,36 @@ public:
     // Throws what the checkpoint throws, without the lock.
     void lock(const std::function<void()>* checkpoint) {
         std::unique_lock guard(mutex_);
-        const std::uint64_t ticket = next_++;
-        const auto mine            = [&] { return serving_ == ticket; };
-        if (checkpoint == nullptr || !*checkpoint) {
-            turn_.wait(guard, mine);
-            return;
-        }
-        while (!turn_.wait_for(guard, std::chrono::milliseconds(50), mine)) {
-            guard.unlock();
-            try {
-                (*checkpoint)();
-            } catch (...) {
-                guard.lock();
-                left_.insert(ticket); // the turn that comes for it is passed on
-                pass_over_left();
-                throw;
+        // Allocation precedes publication. Erasing a cancelled waiter never allocates.
+        auto ticket = queue_.insert(queue_.end(), 0);
+        const auto mine = [&] { return queue_.begin() == ticket; };
+        try {
+            if (checkpoint == nullptr || !*checkpoint) {
+                turn_.wait(guard, mine);
+                return;
             }
-            guard.lock();
+            while (!turn_.wait_for(guard, std::chrono::milliseconds(50), mine)) {
+                guard.unlock();
+                (*checkpoint)();
+                guard.lock();
+            }
+        } catch (...) {
+            if (!guard.owns_lock()) { guard.lock(); }
+            queue_.erase(ticket);
+            turn_.notify_all();
+            throw;
         }
     }
     void unlock() {
         const std::lock_guard guard(mutex_);
-        ++serving_;
-        pass_over_left();
-    }
-
-private:
-    void pass_over_left() {
-        while (left_.erase(serving_) != 0) { ++serving_; }
+        queue_.pop_front();
         turn_.notify_all();
     }
 
+private:
     std::mutex mutex_;
     std::condition_variable turn_;
-    std::uint64_t next_    = 0;
-    std::uint64_t serving_ = 0;
-    std::set<std::uint64_t> left_; // tickets whose holders gave up
+    std::list<int> queue_;
 };
 
 LibraryLock& library_mutex() {
@@ -296,11 +290,20 @@ void open(DocumentHandle& handle, std::span<const std::uint8_t> bytes) {
 }
 
 // PDFium's UTF-16 text of a page as UTF-8 (page_text_from_utf16).
-std::string page_text(FPDF_PAGE page) {
+void charge_text(std::size_t units, std::size_t& used, std::size_t& remaining) {
+    if (units > kPageTextUnits - used || units > remaining) {
+        throw Error(ErrorKind::TextLimit, "PDF extracted text exceeds the page or request limit");
+    }
+    used += units;
+    remaining -= units;
+}
+
+std::string page_text(FPDF_PAGE page, std::size_t& used, std::size_t& remaining) {
     const TextPageHandle text(FPDFText_LoadPage(page));
     if (text.page == nullptr) { return {}; }
     const int count = FPDFText_CountChars(text.page);
     if (count <= 0) { return {}; }
+    charge_text(static_cast<std::size_t>(count), used, remaining);
     std::vector<unsigned short> units(static_cast<std::size_t>(count) + 1U);
     const int written = FPDFText_GetText(text.page, 0, count, units.data());
     const std::size_t length = written > 0 ? static_cast<std::size_t>(written) - 1U : 0U; // without the NUL
@@ -309,7 +312,7 @@ std::string page_text(FPDF_PAGE page) {
 
 // The visible values of the page's text, combo-box and list-box fields, one a line (DR-571). A check box's or radio
 // button's value is an export name, not what the page shows, so it is left out.
-std::string form_field_text(FPDF_PAGE page, FPDF_FORMHANDLE form) {
+std::string form_field_text(FPDF_PAGE page, FPDF_FORMHANDLE form, std::size_t& used, std::size_t& remaining) {
     std::string out;
     if (form == nullptr) { return out; }
     const int count = FPDFPage_GetAnnotCount(page);
@@ -324,6 +327,8 @@ std::string form_field_text(FPDF_PAGE page, FPDF_FORMHANDLE form) {
         }
         const unsigned long bytes = FPDFAnnot_GetFormFieldValue(form, annotation.annotation, nullptr, 0);
         if (bytes <= sizeof(unsigned short)) { continue; } // the NUL alone
+        if (bytes % sizeof(unsigned short)) { throw Error(ErrorKind::Invalid, "invalid PDF form text length"); }
+        charge_text(bytes / sizeof(unsigned short) - 1U, used, remaining);
         std::vector<unsigned short> units(bytes / sizeof(unsigned short));
         FPDFAnnot_GetFormFieldValue(form, annotation.annotation, units.data(), bytes);
         const std::string value =
@@ -374,12 +379,13 @@ int checked_page_count(const DocumentHandle& document, std::uint32_t max_pages) 
 bool available() noexcept { return true; }
 
 std::vector<PageText> read_text(std::span<const std::uint8_t> bytes, std::uint32_t max_pages,
-                                const std::function<void()>& checkpoint) {
+                                const std::function<void()>& checkpoint, std::size_t text_limit) {
     std::unique_lock lock = first_turn(checkpoint);
     DocumentHandle document;
     open(document, bytes);
     const FormHandle form(document.document);
     const int count = checked_page_count(document, max_pages);
+    std::size_t remaining = std::min(text_limit, kRequestTextUnits);
     std::vector<PageText> pages(static_cast<std::size_t>(count));
     for (int index = 0; index < count; ++index) {
         between_pages(lock, checkpoint);
@@ -389,8 +395,8 @@ std::vector<PageText> read_text(std::span<const std::uint8_t> bytes, std::uint32
         }
         PageText& page     = pages[static_cast<std::size_t>(index)];
         page.number        = static_cast<std::uint32_t>(index) + 1U;
-        page.text          = page_text(handle.page);
-        if (std::string fields = form_field_text(handle.page, form.form); !fields.empty()) {
+        page.text          = page_text(handle.page, page.extracted_units, remaining);
+        if (std::string fields = form_field_text(handle.page, form.form, page.extracted_units, remaining); !fields.empty()) {
             page.text += page.text.empty() ? fields : "\n" + fields;
         }
         page.width_points  = FPDF_GetPageWidthF(handle.page);
@@ -431,7 +437,7 @@ std::vector<RenderedPage> render(std::span<const std::uint8_t> bytes, std::span<
 
 bool available() noexcept { return false; }
 
-std::vector<PageText> read_text(std::span<const std::uint8_t>, std::uint32_t, const std::function<void()>&) {
+std::vector<PageText> read_text(std::span<const std::uint8_t>, std::uint32_t, const std::function<void()>&, std::size_t) {
     throw Error(ErrorKind::Unavailable, "this build of Infernix has no PDF reader (built without PDFium)");
 }
 

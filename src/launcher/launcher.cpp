@@ -2292,6 +2292,7 @@ void Launcher::register_routes() {
         // api-key.
         server_.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
+             {"Access-Control-Expose-Headers", std::string(serve::kCorsExposeHeaders)},
              {"Access-Control-Allow-Headers", std::string(serve::kCorsAllowHeaders) + ", api-key"},
              {"Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"}});
     }

@@ -29,6 +29,8 @@ struct ProcessUsage {
 // earlier; Windows names are case-insensitive). A value may take in the launcher's own one (args.h around_own_value).
 using EnvOverlay = std::vector<std::pair<std::string, std::string>>;
 
+[[nodiscard]] std::optional<std::string> child_environment(const EnvOverlay& env, const std::string& name);
+
 struct ServerInvocation {
     std::filesystem::path executable;
     std::filesystem::path working_dir;

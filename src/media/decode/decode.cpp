@@ -29,6 +29,7 @@ extern "C" {
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -1318,7 +1319,12 @@ int legacy_rotate_orientation(const AVStream* stream) {
     int orientation              = 1;
     const AVDictionaryEntry* tag = av_dict_get(stream->metadata, "rotate", nullptr, 0);
     if (tag != nullptr) {
-        int rotation = static_cast<int>(round_half_even(std::strtod(tag->value, nullptr))) % 360;
+        char* end = nullptr;
+        const auto degrees = std::strtod(tag->value, &end);
+        if (end == tag->value || !std::isfinite(degrees)) { throw Error(ErrorKind::InvalidInput, "invalid media rotation"); }
+        while (std::isspace(static_cast<unsigned char>(*end))) { ++end; }
+        if (*end) { throw Error(ErrorKind::InvalidInput, "invalid media rotation"); }
+        int rotation = static_cast<int>(round_half_even(std::fmod(degrees, 360.0))) % 360;
         if (rotation < 0) { rotation += 360; }
         if (rotation == 89 || rotation == 91) { rotation = 90; }
         if (rotation == 179 || rotation == 181) { rotation = 180; }

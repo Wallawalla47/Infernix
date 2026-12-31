@@ -29,6 +29,8 @@ namespace {
         document_error(std::string("invalid PDF document: ") + error.what(), "invalid_pdf");
     case media::pdf::ErrorKind::Encrypted:
         document_error(std::string(error.what()) + "; encrypted PDFs are not supported", "pdf_encrypted");
+    case media::pdf::ErrorKind::TextLimit:
+        document_error(error.what(), "pdf_text_limit");
     case media::pdf::ErrorKind::TooManyPages:
         document_error(error.what(), "pdf_too_many_pages");
     }
@@ -352,7 +354,7 @@ void PdfCache::trim() {
 }
 
 std::shared_ptr<const std::vector<media::pdf::PageText>>
-PdfCache::text(std::span<const std::uint8_t> bytes, std::uint32_t max_pages, const std::function<void()>& checkpoint) {
+PdfCache::text(std::span<const std::uint8_t> bytes, std::uint32_t max_pages, const std::function<void()>& checkpoint, std::size_t text_limit) {
     const std::uint64_t hash = hash_bytes(bytes);
     const auto kept          = [&]() -> std::shared_ptr<const std::vector<media::pdf::PageText>> {
         const std::lock_guard lock(mutex_);
@@ -368,7 +370,7 @@ PdfCache::text(std::span<const std::uint8_t> bytes, std::uint32_t max_pages, con
         if (auto text = kept()) { return text; }
     }
     auto text = std::make_shared<const std::vector<media::pdf::PageText>>(
-        media::pdf::read_text(bytes, max_pages, checkpoint));
+        media::pdf::read_text(bytes, max_pages, checkpoint, text_limit));
     std::size_t cost = bytes.size();
     for (const media::pdf::PageText& page : *text) { cost += page.text.size() + sizeof(page); }
     if (cost > capacity_bytes_ / 2U) { return text; }
@@ -513,6 +515,13 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
     std::vector<const ContentPart*> other_media;
     std::unordered_map<const DocumentSource*, std::string> unread; // why, for those of tool results that cannot be read
     PageImageBudget budget(options);
+    std::size_t text_left = media::pdf::kRequestTextUnits;
+    const auto charge = [&](const auto& pages) {
+        for (const auto& page : pages) {
+            if (page.extracted_units > text_left) { document_error("PDF extracted text exceeds the request limit", "pdf_text_limit"); }
+            text_left -= page.extracted_units;
+        }
+    };
     std::uint32_t total_pages = 0;
     for (const ChatTurn& turn : request.messages) {
         for (const ContentPart& part : turn.content) {
@@ -522,6 +531,7 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
             }
             if (part.kind != ContentKind::Document || part.document->format != DocumentSource::Format::Pdf) { continue; }
             if (const auto read = pdfs.find(part.document.get()); read != pdfs.end()) {
+                charge(*read->second.text);
                 ++read->second.uses;
                 read->second.noted = read->second.noted && notes_unread(turn);
                 continue;
@@ -540,7 +550,7 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
             try {
                 // A PDF may hold only the pages the request has left, checked before any of its pages is read.
                 try {
-                    input.text = cache.text(input.bytes, kPdfMaximumPages - total_pages, options.checkpoint);
+                    input.text = cache.text(input.bytes, kPdfMaximumPages - total_pages, options.checkpoint, text_left);
                 } catch (const media::pdf::Error& error) {
                     if (error.kind() != media::pdf::ErrorKind::TooManyPages || total_pages == 0) { throw; }
                     refuse(std::string(error.what()) + "; the request's PDFs may hold " +
@@ -549,6 +559,7 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
                            "pdf_too_many_pages");
                     continue;
                 }
+                charge(*input.text);
                 total_pages += static_cast<std::uint32_t>(input.text->size());
             } catch (const media::pdf::Error& error) {
                 if (!notes_unread(turn)) { pdf_error(error); }

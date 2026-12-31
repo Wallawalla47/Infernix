@@ -2256,7 +2256,9 @@ text nor an image carries a fixed note saying so, so the model knows it was not 
 `pdf_no_text`. Read PDFs (text and page images) stay in a 256 MiB server cache by their bytes, so an
 agent that resends a PDF on every turn reads it once (a PDF over 128 MiB is read again each time).
 
-What limits a PDF is the context: its pages' text, chunk IDs and images must fit `--max-context`,
+PDF extraction accepts up to 1,048,576 UTF-16 code units per page and 8,388,608 across the request,
+including form fields. Exceeding either limit returns `pdf_text_limit`. As with other unreadable PDFs,
+a tool result receives a note. The pages' text, chunk IDs and images must also fit `--max-context`,
 and a prompt that does not fit is answered like any other (`context_length_exceeded`, "prompt is too
 long"). Neither pages nor bytes say how many tokens a PDF holds: of four NVIDIA manuals of 598-884
 pages, the 19.2 MiB PTX ISA holds the same 1.2 MiB of text as the 2.3 MiB Runtime API, and each is
@@ -2745,6 +2747,8 @@ curl http://127.0.0.1:8080/v1/models \
 ```
 
 `--cors` adds permissive browser CORS headers. It is disabled by default.
+The server and launcher expose `X-Infernix-Draft-Generation`, `X-Request-Id`, `Request-Id` and `Retry-After`
+to browser clients when enabled. A launcher failure after opening a Responses stream uses `response.failed`.
 
 Without `--api-key` and `--cors`, a request from a web page (it carries an `Origin` header, or `Sec-Fetch-Site` other
 than `none`) is answered only when its `Host` is an IP address or `localhost`: a page that renames itself to this

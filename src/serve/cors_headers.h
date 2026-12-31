@@ -10,6 +10,7 @@
 
 namespace infernix::serve {
 
+inline constexpr std::string_view kCorsExposeHeaders = "x-request-id, request-id, retry-after, x-infernix-draft-generation";
 inline constexpr std::string_view kCorsAllowHeaders =
     "Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta, anthropic-user-profile-id, *";
 

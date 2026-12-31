@@ -615,7 +615,8 @@ void Launcher::handle_generation(const Request& request, Response& response, Api
                 if (lease) { activity_update(activity, "running", 0, std::nullopt); }
                 return lease;
             },
-            anthropic ? StreamDialect::Anthropic : StreamDialect::OpenAI, "loading " + alias, call, finished);
+            anthropic ? StreamDialect::Anthropic :
+            request.path.find("/v1/responses") != std::string::npos ? StreamDialect::Responses : StreamDialect::OpenAI, "loading " + alias, call, finished);
         return;
     }
     Router::Refusal refusal;

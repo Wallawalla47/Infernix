@@ -29,8 +29,8 @@
 // format than PNG and JPEG, are known only to the processor: prepare_with_fitting_pages tries again a step smaller.
 //
 // What bounds a PDF is the context: its pages' text (and IDs, and images) must fit the prompt, which the Engine
-// checks exactly. Bytes are bounded by the request body and media budgets. kPdfMaximumPages bounds only the PDFium
-// work a request can ask for before that check (about 1 ms a page for text).
+// checks exactly. The request and media budgets bound encoded bytes. The page count and PDF text limits
+// bound page extraction and form expansion before tokenization.
 
 #include "infernix/types/prompt.h"
 #include "media/pdf/pdf.h"
@@ -86,7 +86,7 @@ public:
     // is read, and for a cached PDF too). Throws media::pdf::Error.
     [[nodiscard]] std::shared_ptr<const std::vector<media::pdf::PageText>>
     text(std::span<const std::uint8_t> bytes, std::uint32_t max_pages = kPdfMaximumPages,
-         const std::function<void()>& checkpoint = {});
+         const std::function<void()>& checkpoint = {}, std::size_t text_limit = media::pdf::kRequestTextUnits);
 
     // Each requested page's image as encoded media, rendering the ones not cached in one pass. Throws
     // media::pdf::Error.

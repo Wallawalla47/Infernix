@@ -65,6 +65,23 @@ std::string child_value(const std::string& name, const std::string& value) {
     return out;
 }
 
+} // namespace
+
+std::optional<std::string> child_environment(const EnvOverlay& env, const std::string& name) {
+    for (auto it = env.rbegin(); it != env.rend(); ++it) {
+#ifdef _WIN32
+        if (_stricmp(it->first.c_str(), name.c_str()) == 0) {
+#else
+        if (it->first == name) {
+#endif
+            return child_value(it->first, it->second);
+        }
+    }
+    return environment_variable(name);
+}
+
+namespace {
+
 // Set by a child's reader thread once its output pipe reached the end.
 struct OutputEnd {
     std::mutex mutex;
@@ -540,7 +557,11 @@ std::vector<std::string> environment_strings(const EnvOverlay& env) {
         const bool replaced    = std::any_of(env.begin(), env.end(), [&](const auto& pair) { return pair.first == name; });
         if (!replaced) { out.push_back(text); }
     }
-    for (const auto& [name, value] : env) { out.push_back(name + "=" + child_value(name, value)); }
+    for (auto it = env.begin(); it != env.end(); ++it) {
+        if (std::none_of(it + 1, env.end(), [&](const auto& later) { return later.first == it->first; })) {
+            out.push_back(it->first + "=" + child_value(it->first, it->second));
+        }
+    }
     return out;
 }
 

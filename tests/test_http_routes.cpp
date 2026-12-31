@@ -290,6 +290,8 @@ int main() {
                               allowed.find(", Authorization,") != std::string::npos,
                           "a --cors preflight must allow a page's other headers by \"*\" and name Authorization");
         // DR-396: a page can read the retry delay of a refused request.
+        failures += check(answer && answer->get_header_value("Access-Control-Expose-Headers").find("x-infernix-draft-generation") !=
+                                        std::string::npos, "--cors did not expose the draft generation");
         failures += check(answer && answer->get_header_value("Access-Control-Expose-Headers").find("retry-after") !=
                                         std::string::npos,
                           "--cors did not expose Retry-After to a page");

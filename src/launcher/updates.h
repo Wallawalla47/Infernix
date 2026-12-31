@@ -63,8 +63,8 @@ struct UpdateHandOver {
 
 // The hand-over script (cmd, UTF-8): waits for `wait_pid` to exit, copies the release over the install folder (copy,
 // not mirror: the memory file, logs and chats stay), and on success drops the backup and starts the new launcher; on
-// failure restores the backup, removes the added files, leaves the note, starts the old launcher and exits 1. It calls
-// Windows' own tools by their full paths: another `find` or `timeout` first in PATH (Git's) would end the wait early.
+// failure restores the backup, removes the added files, leaves the note, starts the old launcher and exits 1. An incomplete rollback exits 2 with the backup intact and no restart.
+// It calls Windows' own tools by their full paths: another `find` or `timeout` first in PATH (Git's) would end the wait early.
 [[nodiscard]] std::string update_hand_over_script(const UpdateHandOver& hand_over);
 
 // Removes what earlier updates left in the work folder: release zips (and unfinished ones) and unpacked releases, by the

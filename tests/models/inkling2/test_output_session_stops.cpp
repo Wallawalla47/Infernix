@@ -131,6 +131,13 @@ void stop_across_blocks(const std::shared_ptr<const infernix::text::Tokenizer>& 
         check(turn.matched && *turn.matched == "STOP", "matched stop string");
     }
 
+    {
+        auto options = settings(tokenizer, true, true);
+        options.notation_tools.push_back({.name = "f"});
+        ink::OutputSession session(std::move(options));
+        const Turn turn = run(session, two);
+        check(turn.finish == FinishReason::StopString && turn.content == "hello", "notation probing lost the adjacent stop");
+    }
     // A reasoning block between the halves is a real boundary: the held text publishes and nothing matches.
     {
         ink::OutputSession session(settings(tokenizer, true));

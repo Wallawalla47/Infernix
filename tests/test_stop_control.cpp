@@ -58,6 +58,17 @@ constexpr Clock::duration kTick   = std::chrono::milliseconds(1);
 
 int main() {
     int failures = 0;
+    {
+        Observed seen;
+        auto actions = seen.actions();
+        actions.show = [](const auto&) { throw std::bad_alloc(); };
+        actions.record = [](const auto&) { throw std::bad_alloc(); };
+        StopControl control(true, std::move(actions));
+        control.serve([&] { ++seen.stops; });
+        for (int i = 0; i < 3; ++i) { control.handle(StopEvent::Interrupt, t0); }
+        control.finish();
+        failures += check(seen.stops == 1 && seen.abandons == 1 && seen.exits == 1, "reporting broke shutdown");
+    }
 
     {
         // Before serving, events keep their default action (a Ctrl+C during loading ends it).

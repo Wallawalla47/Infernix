@@ -177,6 +177,12 @@ int main() {
         check(changed.messages[2].reasoning_content.empty(), "an edited answer takes nothing");
     }
     {
+        ReasoningStore parallel(16, 1 << 20, true);
+        answer_request(parallel, {user("q"), calls({"a", "b"}), tool_result("a", "X"), tool_result("b", "Y")}, "ok", "secret");
+        auto swapped = request_of({user("q"), calls({"a", "b"}), tool_result("b", "X"), tool_result("a", "Y"), answer("ok")});
+        (void)restore(parallel, swapped);
+        check(swapped.messages.back().reasoning_content.empty(), "a swapped result changed the prompt");
+
         // A conversation's later answers: earlier reasoning and call ids are not part of a key, so they
         // match whether or not the client sent the earlier reasoning back, and after it renamed call ids.
         ReasoningStore store(16, 1 << 20, true);

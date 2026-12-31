@@ -99,6 +99,26 @@ struct Bridge {
     std::string held;
     // Whether the stream's own last event went by (stream_terminal): one that ends without it is not a whole answer.
     bool terminal_seen = false;
+    std::uint64_t next_sequence = 0;
+    Json response = nullptr;
+
+    void observe_responses(std::string_view records) {
+        while (!records.empty()) {
+            const auto end = records.find('\n');
+            const auto line = records.substr(0, end);
+            if (line.starts_with("data:")) {
+                const auto event = Json::parse(line.substr(5), nullptr, false);
+                if (event.is_object()) {
+                    if (event.contains("response") && event["response"].is_object()) { response = event["response"]; }
+                    if (event.contains("sequence_number") && event["sequence_number"].is_number_unsigned()) {
+                        next_sequence = event["sequence_number"].get<std::uint64_t>() + 1;
+                    }
+                }
+            }
+            if (end == std::string_view::npos) { break; }
+            records.remove_prefix(end + 1);
+        }
+    }
 };
 
 // How many bytes of `text` end with a complete server-sent-events record (up to and including the last blank line);
@@ -138,7 +158,7 @@ bool stream_terminal(const std::string& records) {
         if (end == std::string::npos) { end = records.size(); }
         std::string_view line = std::string_view(records).substr(at, end - at);
         if (line.ends_with('\r')) { line.remove_suffix(1); }
-        if (line == "data: [DONE]" || line == "event: message_stop" || line == "event: response.completed" ||
+        if (line == "event: response.failed" || line == "data: [DONE]" || line == "event: message_stop" || line == "event: response.completed" ||
             line == "event: response.incomplete") {
             return true;
         }
@@ -270,6 +290,19 @@ std::shared_ptr<Bridge> start_bridge(httplib::Request upstream, int port, std::s
 }
 
 // An error as one event of the client's protocol (defined below).
+std::string dump_lenient(const Json& value);
+
+std::string responses_failure(Json error, Json response = nullptr, std::uint64_t sequence = 0) {
+    if (response.is_null()) {
+        response = Json{{"object", "response"}, {"id", nullptr}, {"output", Json::array()}, {"created_at", now_ms() / 1000}};
+    }
+    response["status"] = "failed";
+    response["completed_at"] = nullptr;
+    response["error"] = std::move(error);
+    return "event: response.failed\ndata: " +
+           dump_lenient({{"type", "response.failed"}, {"sequence_number", sequence}, {"response", response}}) + "\n\n";
+}
+
 std::string error_event(StreamDialect dialect, const std::string& code, const std::string& message);
 
 // One step of relaying an event stream: waits up to a second for chunks and writes them. Only complete records go
@@ -291,6 +324,7 @@ bool pump_stream(const std::shared_ptr<Bridge>& bridge, httplib::DataSink& sink,
             if (bridge->outcome.error.empty() && has_error_event(out)) {
                 bridge->outcome.error = "the server's stream carried an error event";
             }
+            if (dialect == StreamDialect::Responses) { bridge->observe_responses(out); }
             if (!bridge->terminal_seen && stream_terminal(out)) { bridge->terminal_seen = true; }
             if (!sink.write(out.data(), out.size())) {
                 bridge->abandon_stream();
@@ -308,7 +342,10 @@ bool pump_stream(const std::shared_ptr<Bridge>& bridge, httplib::DataSink& sink,
             bridge->held.clear(); // the record the cut fell in
             bridge->outcome.status = 502;
             bridge->outcome.error  = "infernix-serve ended the stream early: " + error;
-            const std::string event = error_event(dialect, "upstream_unavailable", bridge->outcome.error);
+            const std::string event = dialect == StreamDialect::Responses
+                ? (bridge->terminal_seen ? std::string{} : responses_failure({{"code", "upstream_unavailable"}, {"message", bridge->outcome.error}},
+                                                                            bridge->response, bridge->next_sequence))
+                : error_event(dialect, "upstream_unavailable", bridge->outcome.error);
             bridge->delivered(event);
             sink.write(event.data(), event.size());
         } else if (!bridge->held.empty()) {
@@ -350,6 +387,7 @@ void write_error(httplib::Response& response, int status, const std::string& mes
 
 // An error as one event of the client's protocol.
 std::string error_event(StreamDialect dialect, const std::string& code, const std::string& message) {
+    if (dialect == StreamDialect::Responses) { return responses_failure({{"code", code}, {"message", message}}); }
     if (dialect == StreamDialect::Anthropic) {
         return "event: error\ndata: " +
                dump_lenient({{"type", "error"}, {"error", {{"type", "overloaded_error"}, {"message", message}}}}) +
@@ -394,6 +432,7 @@ std::string relayed_error_event(StreamDialect dialect, const std::string& body, 
         error["type"] = status < 500 ? "invalid_request_error" : "server_error";
         error["code"] = "http_" + std::to_string(status);
     }
+    if (dialect == StreamDialect::Responses) { return responses_failure(std::move(error)); }
     return "data: " + dump_lenient({{"error", error}}) + "\n\n";
 }
 
@@ -474,7 +513,8 @@ void forward_request(const httplib::Request& request, httplib::Response& respons
     }
 
     const StreamDialect dialect =
-        request.path.find("/v1/messages") != std::string::npos ? StreamDialect::Anthropic : StreamDialect::OpenAI;
+        request.path.find("/v1/messages") != std::string::npos ? StreamDialect::Anthropic :
+            request.path.find("/v1/responses") != std::string::npos ? StreamDialect::Responses : StreamDialect::OpenAI;
     response.set_chunked_content_provider(
         content_type, [bridge, dialect](size_t, httplib::DataSink& sink) { return pump_stream(bridge, sink, dialect); },
         [bridge](bool success) {

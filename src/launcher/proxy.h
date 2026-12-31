@@ -39,7 +39,7 @@ void forward_request(const httplib::Request& request, httplib::Response& respons
                      std::shared_ptr<Router::Lease> lease, std::function<void(const ProxyOutcome&)> finished,
                      std::chrono::steady_clock::time_point arrived, std::size_t capture_limit, const std::string& label);
 
-enum class StreamDialect { OpenAI, Anthropic };
+enum class StreamDialect { OpenAI, Responses, Anthropic };
 
 // Waits for the model's lease (blocking; `cancelled` turns true when the client leaves).
 using AcquireLease =
