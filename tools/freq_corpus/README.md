@@ -42,6 +42,11 @@ turns that open with it. The earlier turns are history in a form the model never
 mostly the end of the turn. On six test conversations this took the Qwen3.6 35B's agreement with the text from 30 % to
 77 %, and left the counts of the Qwen3.8 27B, Flash-Next and Inkling 2 unchanged.
 
+The manifest binds measured counts to their bytes with `counts_version` 1, `counts_sha256`,
+`counts_rows` and `vocab`. Both the artifact binding step and the converter check the digest and
+dimensions. Measure older rankings again if they claim measured evidence but lack these fields.
+The conversion report records `ranking_sha256` for the bytes used to select the shortlist.
+
 Bind the counts to the vocabulary they were measured under. `python -m tools.convert --proposal` refuses a ranking
 whose manifest records no `vocabulary_fingerprint`, or one that differs from the artifact's final tokenizer:
 

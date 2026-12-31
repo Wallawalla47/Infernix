@@ -382,8 +382,9 @@ std::string pinned_shortfall(const MaterializationPlan& plan, std::uint64_t avai
     if (plan.pinned_capacity_bytes == 0 && plan.later_pinned_bytes == 0) { return {}; }
     // Pinned pages cannot be paged out: refuse a lock that would push the rest of the system
     // into the page file.
-    const auto need = plan.pinned_capacity_bytes + plan.later_pinned_bytes + plan.host_reserve_bytes;
-    if (need <= available_bytes) { return {}; }
+    if (plan.host_reserve_bytes <= available_bytes &&
+        plan.pinned_capacity_bytes <= available_bytes - plan.host_reserve_bytes &&
+        plan.later_pinned_bytes <= available_bytes - plan.host_reserve_bytes - plan.pinned_capacity_bytes) { return {}; }
     constexpr double gib = 1024.0 * 1024.0 * 1024.0;
     char message[320];
     std::snprintf(message, sizeof(message),

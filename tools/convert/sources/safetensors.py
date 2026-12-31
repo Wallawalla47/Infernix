@@ -77,7 +77,7 @@ class SafetensorsSource:
         self._headers: dict[Path, dict[str, TensorInfo]] = {}
         self._identities: dict[Path, tuple[int, int, int, int]] = {}
         self._fds: OrderedDict[Path, int] = OrderedDict()
-        self._snapshots: dict[Path, tuple[int, int, int, int]] = {}
+        self._snapshots: dict[Path, tuple[int, int, int, int] | None] = {}
         self.bytes_read = 0
         # The shards of a relative path are opened later, lazily: anchor them where the index was read.
         self._anchor = Path.cwd()
@@ -111,7 +111,7 @@ class SafetensorsSource:
                         with self._open_path(shard).open("rb") as stream:
                             self._snapshots[shard] = _identity(os.fstat(stream.fileno()))
                     except OSError:
-                        continue
+                        self._snapshots[shard] = None
             else:
                 file = self.root / "model.safetensors"
                 if file.is_file():
@@ -182,7 +182,7 @@ class SafetensorsSource:
             if begin < previous_end:
                 raise ValueError(f"{file}: tensors {previous!r} and {name!r} overlap in the data region")
         snapshot = self._snapshots.get(file)
-        if snapshot is not None and snapshot != _identity(status):
+        if file in self._snapshots and snapshot != _identity(status):
             raise ValueError(f"{file}: shard changed after the source index was read")
         self._headers[file] = result
         self._identities[file] = _identity(status)

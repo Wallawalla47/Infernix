@@ -70,7 +70,9 @@ def write_counts(corpus: Path, out: Path, tokenizer, spelling, version: str, voc
             top = np.argsort(-counts[0], kind="stable")[:128]
             info["top_tokens"] = [{"id": int(i), "token": spelling(int(i)).decode("utf-8", errors="replace"),
                                    "count": int(counts[0, i])} for i in top if counts[0, i]]
-            counts.tofile(files.stage(out / f"ranking.{split}.counts.i64"))
+            data = counts.astype("<i8", copy=False).tobytes()
+            info.update(counts_version=1, counts_rows=counts.shape[0], counts_sha256=hashlib.sha256(data).hexdigest())
+            files.stage(out / f"ranking.{split}.counts.i64").write_bytes(data)
             files.stage(out / f"ranking.{split}.manifest.json").write_text(
                 json.dumps(info, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             print(split, info["conversations"], info["tokens"], info["distinct"], flush=True)

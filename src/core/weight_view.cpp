@@ -380,6 +380,10 @@ std::uint64_t weight_scale_offset(const WeightGeometry& geometry, std::uint64_t 
         const auto inner = row % 16;
         return geometry.scale_offset + (row / 16 * (geometry.shape[1] / 32) + group) * 32 + (inner % 8 * 2 + inner / 8) * 2;
     }
+    if (geometry.layout == QuantLayout::G32ScaleRows16) {
+        return geometry.scale_offset + row / 16 * geometry.scale_bytes_per_row * 16 + group * 16 + row % 16;
+    }
+    if (geometry.scale_bytes_per_row == 0) { throw std::invalid_argument("weight has no separate scale plane"); }
     return geometry.scale_offset + row * geometry.scale_bytes_per_row + group * 2;
 }
 

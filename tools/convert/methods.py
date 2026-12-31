@@ -265,8 +265,14 @@ def cast_direct(request: PrepareRequest, *, exact: bool = False) -> PreparedMeth
                         f"{request.target.id}: {int(overflow.sum())} finite {values.dtype} values overflow {request.target.format}"
                     )
             if exact:
-                wide, source = stored.to(torch.float64), values.to(torch.float64)
-                changed = ~((wide == source) | (wide.isnan() & source.isnan()))
+                if values.dtype == torch.int64 and stored.is_floating_point():
+                    # The upper endpoint itself is outside the signed domain. Mask it
+                    # before the cast, which would otherwise overflow on INT64_MAX.
+                    outside = (stored >= 2.0**63) | (stored < -(2.0**63))
+                    changed = outside | (stored.masked_fill(outside, 0).to(torch.int64) != values)
+                else:
+                    wide, source = stored.to(torch.float64), values.to(torch.float64)
+                    changed = ~((wide == source) | (wide.isnan() & source.isnan()))
                 if bool(changed.any()):
                     raise ValueError(
                         f"cast_exact: the {values.dtype} source rounds to {request.target.format} "

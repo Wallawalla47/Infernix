@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import struct
@@ -18,6 +19,15 @@ VISION_RESOURCES = ("preprocessor_config.json", "video_preprocessor_config.json"
 # transformers 5 writes a processor's settings into this file alone, each part under its own key.
 PROCESSOR_FILE = "processor_config.json"
 _PROCESSOR_PARTS = {"preprocessor_config.json": "image_processor", "video_preprocessor_config.json": "video_processor"}
+
+
+@dataclass(frozen=True)
+class ResourceOverride:
+    path: Path
+    data: bytes
+
+    def __fspath__(self):
+        return str(self.path)
 
 
 def _from_processor_config(path: Path, role: str) -> bytes:
@@ -365,7 +375,8 @@ def load_resources(
                 path = model_dir / PROCESSOR_FILE
                 data = _from_processor_config(path, role)
             else:
-                data = path.read_bytes()
+                selected = overrides.get(role)
+                data = selected.data if isinstance(selected, ResourceOverride) else path.read_bytes()
             if not data:
                 raise ValueError(f"{path}: resource is empty")
             text = data.decode("utf-8")

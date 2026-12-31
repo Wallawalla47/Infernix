@@ -7,6 +7,7 @@
 #include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
 #include "runtime/expert_offload/expert_bank.h"
 
+#include <algorithm>
 #include <chrono>
 #include <stdexcept>
 
@@ -135,6 +136,10 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
     const auto pack = !lossless && set != WeightSet::Dense8
                           ? temporary_switches::integer("INFERNIX_TMP_MISTRAL5_P12", 2, 0, 2) : 0;
     const auto add_packed = [&](artifact::ObjectHandle object) {
+        // A direct reader (e.g. a norm bound to a slice of the same parent)
+        // still needs the original. Leave shared matrices in their stored form.
+        if (binder.device_shared(object)) { return; }
+        if (std::ranges::find(plan.packed_objects, object) != plan.packed_objects.end()) { return; }
         binder.mark_device_transient(object);
         plan.packed_objects.push_back(object);
         plan.packed_bytes += packed_estimate(reader.geometry(object));

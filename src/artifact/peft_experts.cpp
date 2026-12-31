@@ -149,6 +149,10 @@ PeftExperts::PeftExperts(const PeftLoraAdapter& adapter, const ExpertGeometry& g
             if (all.rank != a.shape[0] || all.scale != scale) {
                 refuse(adapter, "its expert module '" + pair.module + "' has another rank or alpha than the layer's other experts, which Infernix does not support");
             }
+            if (!all.a_tensors[expert].empty()) {
+                refuse(adapter, "duplicate projection for " + all.module + " expert " + digits + ": " +
+                                    all.a_tensors[expert] + " and " + pair.a_tensor);
+            }
             all.a_tensors[expert] = pair.a_tensor, all.b_tensors[expert] = pair.b_tensor;
             continue;
         }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 import sys
 
@@ -101,7 +102,16 @@ def model_vocabulary_fingerprint(model: Model) -> str:
 MEASURED = "measured"
 
 
-def ranking_vocabulary(ranking: Path) -> tuple[str, bool]:
+def verify_counts(content: dict, data: bytes, vocab: int) -> str:
+    digest = hashlib.sha256(data).hexdigest()
+    if (content.get("counts_version") != 1 or content.get("vocab") != vocab
+            or content.get("counts_rows") != len(data) // (vocab * 8)
+            or not data or len(data) % (vocab * 8) or content.get("counts_sha256") != digest):
+        raise ValueError("measured ranking counts disagree with the manifest or lack a byte digest")
+    return digest
+
+
+def ranking_vocabulary(ranking: Path, data: bytes, vocab: int) -> tuple[str, bool]:
     """The vocabulary fingerprint recorded in the manifest of ``PREFIX.counts.i64`` (``PREFIX.manifest.json``), and
     whether it was taken from the tokenizer that made the counts."""
     if not ranking.name.endswith(".counts.i64"):
@@ -114,6 +124,8 @@ def ranking_vocabulary(ranking: Path) -> tuple[str, bool]:
     record = content.get("vocabulary_fingerprint")
     if not isinstance(record, str) or len(record) != 16:
         raise ValueError(f"{manifest}: records no vocabulary_fingerprint (python -m tools.freq_corpus.bind_ranking)")
+    if content.get("vocabulary_evidence") == MEASURED or "counts_sha256" in content:
+        verify_counts(content, data, vocab)
     return record, content.get("vocabulary_evidence") == MEASURED
 
 
@@ -124,7 +136,7 @@ def add_proposal(
     rows: int = 131072,
     source=None,
     format="q4_g64_fp16",
-) -> None:
+) -> str:
     model = recipe.model
     if "proposal/head" in model.parameters:
         raise ValueError("proposal head already configured")
@@ -132,18 +144,19 @@ def add_proposal(
     # config record calls it).
     vocab = model.parameters["text/output_head"].shape[0]
     ranking = Path(ranking)
-    if ranking.stat().st_size == 0 or ranking.stat().st_size % (vocab * 8):
+    data = ranking.read_bytes()
+    if not data or len(data) % (vocab * 8):
         raise ValueError("ranking must contain complete int64 vocabulary rows")
     # The counts belong to the token spellings they were measured under: a tokenizer revision that swapped ordinary
     # ids keeps every size and permutation check satisfied (RX-746).
-    vocabulary, measured = ranking_vocabulary(ranking)
+    vocabulary, measured = ranking_vocabulary(ranking, data, vocab)
     if vocabulary != model_vocabulary_fingerprint(model):
         raise ValueError(f"{ranking}: measured under another vocabulary than this artifact's final tokenizer")
     if not measured:
         print(f"warning: {ranking.name}: its vocabulary is unverified: the manifest was bound to this tokenizer by its most "
               "frequent tokens, not when the counts were made, so the rarer tokens' counts may belong to other ids. A "
               "proposal head from wrong counts only lowers draft acceptance", file=sys.stderr)
-    total = np.fromfile(ranking, dtype="<i8", count=vocab)
+    total = np.frombuffer(data, dtype="<i8", count=vocab)
     selected = select_shortlist(
         total[: model.token_count], rows, model.special_token_ids
     )
@@ -179,6 +192,7 @@ def add_proposal(
     recipe.add_parameter("proposal/head")
     recipe.add_parameter("proposal/token_ids")
     recipe.assign("proposal/head", format=format, method="grouped_absmax")
+    return hashlib.sha256(data).hexdigest()
 
 
 def add_token_rank(recipe: Recipe, order: str | Path) -> None:
@@ -211,11 +225,11 @@ def add_token_rank(recipe: Recipe, order: str | Path) -> None:
 
 def add_official_proposal(
     recipe: Recipe, *, ranking=DEFAULT_RANKING, rows=131072
-) -> None:
+) -> str:
     # The head as the recipe finally has it (read when the proposal is converted, so a recipe change or an
     # --override of the LM head is followed): the rows are drawn from the values the engine's main head holds.
     head = recipe.model.parameters["text/output_head"]
-    add_proposal(
+    return add_proposal(
         recipe,
         ranking=ranking,
         rows=rows,

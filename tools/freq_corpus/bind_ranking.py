@@ -32,6 +32,7 @@ from tools.convert.proposal import (  # noqa: E402
     MEASURED,
     is_tekken,
     model_vocabulary_fingerprint,
+    verify_counts,
     vocabulary_spellings,
 )
 from tools.convert.vocabulary import fingerprint, tekken_vocabulary_spellings  # noqa: E402
@@ -74,6 +75,10 @@ def bind_artifact(manifest: Path, artifact: Path) -> str:
     if (source.get("artifact_bytes"), source.get("artifact_head_hash")) != (artifact.stat().st_size, _head_hash(artifact)):
         raise ValueError(f"{manifest}: measured from another file than {artifact} ({source.get('artifact')}, "
                          f"{source.get('artifact_bytes')} bytes)")
+    vocab = record.get("vocab")
+    if not isinstance(vocab, int) or vocab <= 0:
+        raise ValueError(f"{manifest}: ranking has no valid vocabulary dimension")
+    verify_counts(record, manifest.with_name(manifest.name.removesuffix(".manifest.json") + ".counts.i64").read_bytes(), vocab)
     with Artifact(artifact) as opened:
         resources = {key: opened.read_object(key) for key in (
             "resource/text/tekken.json", "resource/text/tokenizer.json", "resource/text/tokenizer_config.json")

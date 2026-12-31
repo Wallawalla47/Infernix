@@ -113,6 +113,13 @@ void geometry_and_views() {
     rejects<std::invalid_argument>([&] { (void)native_weight(fp8_rows); },
                                    "complete-parent ABI accepted an FP8 submatrix");
 
+    const auto mx = weight_geometry(QType::FP8_E4M3FN_G32_E8M0, QuantLayout::G32ScaleRows16,
+                                    std::array<std::uint64_t, 2>{32, 64});
+    for (unsigned r = 0; r < 32; ++r) {
+        for (unsigned g = 0; g < 2; ++g) {
+            require(weight_scale_offset(mx, r, g) == 2048 + (r / 16 * 2 + g) * 16 + r % 16, "MXFP8 tile scale");
+        }
+    }
     std::vector<std::byte> nvfp4(4612);
     WeightParent nv_parent{weight_geometry(QType::NVFP4, QuantLayout::BlockScaleK16M128x4,
                                            std::array<std::uint64_t, 2>{128, 64}),
@@ -450,6 +457,8 @@ void later_pins_meet_the_reserve() {
     plan.later_pinned_bytes = 10 * gib;
     require(!pinned_shortfall(plan, 12 * gib).empty(), "later pins alone past the reserve were not refused");
     require(pinned_shortfall(plan, 14 * gib).empty(), "later pins exactly within the reserve were refused");
+    plan.host_reserve_bytes = UINT64_MAX;
+    require(!pinned_shortfall(plan, 14 * gib).empty(), "overflowing reserve was accepted");
 }
 
 int main(int argc, char** argv) {

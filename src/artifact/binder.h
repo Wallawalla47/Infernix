@@ -55,6 +55,11 @@ public:
     // (MaterializedArtifact::release_transient): placed in a second arena. Requires an unranked device
     // demand.
     void mark_device_transient(ObjectHandle object);
+    // For a projection already known to cover its parent exactly, any further
+    // bound device range requires the original object to survive conversion.
+    [[nodiscard]] bool device_shared(ObjectHandle object) const {
+        return demands_.at(object.index).device_elements > reader_.geometry(object).elements;
+    }
     void require_pinned(ObjectHandle object, std::uint64_t alignment = 256);
     void require_streamed(ObjectHandle object);
     [[nodiscard]] std::span<const std::byte> host_object(ObjectHandle object);
@@ -68,6 +73,7 @@ public:
 
 private:
     struct Demand {
+        std::uint64_t device_elements = 0;
         bool device             = false;
         bool host               = false;
         bool pinned             = false;

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 
 import numpy as np
 import pytest
@@ -93,6 +94,7 @@ _TAIL_SWAPPED = {**_TOKENIZER, "model": {"vocab": {**{str(i): i for i in range(5
 def _unbound(tmp_path, **record):
     ranking = _ranking(tmp_path, fingerprint=False)
     manifest = tmp_path / "ranking.manifest.json"
+    record.update(vocab=8, counts_rows=2, counts_version=1, counts_sha256=hashlib.sha256(ranking.read_bytes()).hexdigest())
     manifest.write_text(json.dumps(record), encoding="utf-8")
     return ranking, manifest
 
@@ -157,6 +159,9 @@ def test_a_ranking_is_bound_to_the_tokenizer_of_the_artifact_it_was_measured_wit
     assert "unverified" not in capsys.readouterr().err
     with pytest.raises(ValueError, match="another vocabulary"):
         add_proposal(Recipe(_proposal_model(head, _TAIL_SWAPPED)), ranking=ranking, rows=3)
+    ranking.write_bytes(bytes(ranking.stat().st_size))
+    with pytest.raises(ValueError, match="counts disagree"):
+        add_proposal(Recipe(_proposal_model(head)), ranking=ranking, rows=3)
     _, unnamed = _unbound(_sub(tmp_path, "unnamed"), top_tokens=[])
     with pytest.raises(ValueError, match="does not record the artifact"):
         bind_artifact(unnamed, model)

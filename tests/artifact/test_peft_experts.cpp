@@ -143,6 +143,21 @@ void forms() {
                 tensors.push_back({name + ".lora_B.weight", "F32", {t->out, kRank}, {b, b + std::ptrdiff_t(t->out * kRank)}});
             }
         }
+        {
+            auto ambiguous = tensors;
+            for (auto tensor : tensors) {
+                const auto at = tensor.name.find(".0.gate_proj.");
+                if (at == std::string::npos) { continue; }
+                tensor.name.replace(at, 13, ".0.w1.");
+                ambiguous.push_back(std::move(tensor));
+            }
+            Dir alias("alias");
+            write(alias, ambiguous, config());
+            rejects([&] {
+                const PeftLoraAdapter adapter(alias.path, kAll);
+                (void)PeftExperts(adapter, kGeometry);
+            }, "duplicate projection", "two aliases of the same expert");
+        }
         Dir dir("each");
         write(dir, tensors, config());
         const PeftLoraAdapter adapter(dir.path, kAll);

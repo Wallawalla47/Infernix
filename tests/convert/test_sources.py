@@ -275,6 +275,17 @@ def test_a_repeated_tensor_in_a_header_or_an_index_is_refused(tmp_path):
         SafetensorsSource(indexed)
 
 
+def test_an_absent_indexed_shard_cannot_join_later(tmp_path):
+    (tmp_path / "model.safetensors.index.json").write_text(
+        '{"weight_map": {"a": "a.safetensors", "b": "b.safetensors"}}', encoding="utf-8")
+    save_file({"a": torch.tensor([7])}, str(tmp_path / "a.safetensors"))
+    with SafetensorsSource(tmp_path) as store:
+        assert store.describe("a").shape == (1,)
+        save_file({"b": torch.tensor([9])}, str(tmp_path / "b.safetensors"))
+        with pytest.raises(ValueError, match="shard changed"):
+            store.describe("b")
+
+
 def test_a_shard_replaced_before_its_first_header_read_is_refused_under_an_index(tmp_path):
     """RX-755: every indexed shard is noted at entry, so a refresh cannot mix generations before a lazy header read."""
     for name, value in (("a", 7), ("b", 9)):

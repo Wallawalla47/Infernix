@@ -350,11 +350,18 @@ namespace {
 
 // [out, rank a + rank b]: `a` beside `b`, each times its factor.
 std::vector<float> beside(const std::vector<float>& a, std::size_t rank_a, float times_a, const std::vector<float>& b, std::size_t rank_b, float times_b, std::size_t out_rows) {
+    const auto scaled = [](float value, float factor) {
+        const float result = value * factor;
+        if (!std::isfinite(result) || (value != 0 && factor != 0 && result == 0)) {
+            throw ArtifactError("joined LoRA factor is outside FP32 range");
+        }
+        return result;
+    };
     std::vector<float> out(out_rows * (rank_a + rank_b));
     for (std::size_t i = 0; i < out_rows; ++i) {
         float* row = out.data() + i * (rank_a + rank_b);
-        for (std::size_t j = 0; j < rank_a; ++j) { row[j] = a[i * rank_a + j] * times_a; }
-        for (std::size_t j = 0; j < rank_b; ++j) { row[rank_a + j] = b[i * rank_b + j] * times_b; }
+        for (std::size_t j = 0; j < rank_a; ++j) { row[j] = scaled(a[i * rank_a + j], times_a); }
+        for (std::size_t j = 0; j < rank_b; ++j) { row[rank_a + j] = scaled(b[i * rank_b + j], times_b); }
     }
     return out;
 }
@@ -404,6 +411,9 @@ PeftLoraAdapter::PeftLoraAdapter(std::shared_ptr<const PeftLoraAdapter> always_o
         PeftLoraModule& to = modules_[found->second];
         if (to.in != m.in || to.out != m.out || to.rank != to.always) { throw differ(m.module); } // (a rank past the first's: the gated adapter names the projection twice)
         const Scales s             = scales(to.scale, m.scale);
+        if (!std::isfinite(s.gated) || (m.scale != 0 && s.gated == 0)) {
+            throw ArtifactError("joined LoRA scale ratio is outside FP32 range for " + m.module);
+        }
         const std::string first_a  = to.a_tensor.substr(to.a_tensor.find(':') + 1), first_b = to.b_tensor.substr(to.b_tensor.find(':') + 1);
         const std::uint32_t r_a    = to.rank, r_g = m.rank;
         const std::uint64_t in     = m.in, out = m.out;

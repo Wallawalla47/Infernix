@@ -9,6 +9,7 @@ import base64
 import copy
 from dataclasses import replace
 import json
+import hashlib
 from math import prod
 import os
 from pathlib import Path
@@ -327,7 +328,9 @@ def _tekken_ranking(tmp_path: Path, counts, *, change: str | None = None) -> Pat
     np.array([counts], dtype="<i8").tofile(ranking)
     vocabulary = tekken_vocabulary_fingerprint(json.loads(tekken.read_text(encoding="utf-8")))
     (tmp_path / "ranking.manifest.json").write_text(
-        json.dumps({"vocabulary_fingerprint": vocabulary, "vocabulary_evidence": "measured"}), encoding="utf-8")
+        json.dumps({"vocabulary_fingerprint": vocabulary, "vocabulary_evidence": "measured",
+                    "counts_version": 1, "vocab": len(counts), "counts_rows": 1,
+                    "counts_sha256": hashlib.sha256(ranking.read_bytes()).hexdigest()}), encoding="utf-8")
     return ranking
 
 

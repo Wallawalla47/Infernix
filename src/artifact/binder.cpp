@@ -57,6 +57,8 @@ ParameterReference Binder::binding(std::string name, const Binding& binding, Sha
         }
         if (residency == Residency::Device) {
             require_device(part.object);
+            auto& demand = demands_.at(part.object.index);
+            demand.device_elements = checked_add(demand.device_elements, part.end - part.begin, "device uses");
         } else if (residency == Residency::HostPinned) {
             require_pinned(part.object);
         } else if (residency == Residency::Streamed) {

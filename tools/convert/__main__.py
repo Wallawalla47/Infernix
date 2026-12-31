@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from tools.artifact.reader import Artifact
 from tools.artifact.writer import require_hard_links
 
+from .resources import ResourceOverride
 from .graft import Graft
 from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
@@ -281,7 +282,8 @@ def main(argv=None):
     paths = _pairs(args.source, "source")
     if "base" in paths:
         raise ValueError("select the base source with --model")
-    overrides = _pairs(args.resource, "resource")
+    overrides = {role: ResourceOverride(path, path.read_bytes())
+                 for role, path in _pairs(args.resource, "resource").items()}
     graft_paths = _pairs(args.graft, "graft")
     refreshed = ()
     if args.refresh is not None:
@@ -550,7 +552,7 @@ def main(argv=None):
         if args.mtp_forms is not None:
             mistral5.assign_mtp(model, recipe, **mtp_forms)
         if args.proposal:
-            add_official_proposal(recipe, ranking=args.ranking, rows=args.proposal_rows)
+            ranking_hash = add_official_proposal(recipe, ranking=args.ranking, rows=args.proposal_rows)
         if args.token_rank:
             if args.recipe != "inkling2_mini":
                 raise ValueError("--token-rank serves Inkling 2's drafter (recipe inkling2_mini)")
@@ -585,8 +587,10 @@ def main(argv=None):
             # Overridden resources change the artifact's behaviour (a chat template, sampling presets): record which
             # file supplied each role and its content, so two builds that differ only there are distinguishable.
             provenance["resource_overrides"] = {
-                role: {"path": str(path), "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
-                for role, path in sorted(overrides.items())
+                role: {"path": str(selected.path), "sha256": hashlib.sha256(selected.data).hexdigest(),
+                       "embedded_sha256": hashlib.sha256(next(data for key, data in model.resources.items()
+                                                             if key.endswith("/" + role))).hexdigest()}
+                for role, selected in sorted(overrides.items())
             }
         if gguf_store is not None:
             provenance["gguf"] = [str(path) for path in gguf_store.paths]
@@ -596,6 +600,7 @@ def main(argv=None):
             provenance["override"] = args.override
         if args.proposal:
             provenance["ranking"] = str(args.ranking)
+            provenance["ranking_sha256"] = ranking_hash
         if args.token_rank:
             provenance["token_rank"] = args.token_rank.name
         if args.screen_heads:
@@ -611,7 +616,7 @@ def main(argv=None):
             existing = stack.enter_context(Artifact(path))
             updates = {}
             if heads:
-                updates = {key: provenance[key] for key in ("ranking", "screen_heads") if key in provenance}
+                updates = {key: provenance[key] for key in ("ranking", "ranking_sha256", "screen_heads") if key in provenance}
             elif rebuilt == "mtp":
                 updates = {key: provenance[key] for key in ("mtp_forms", "mtp_encoding")}
             report = rebuild_component(

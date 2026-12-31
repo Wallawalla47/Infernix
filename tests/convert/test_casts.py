@@ -14,11 +14,11 @@ from tools.convert.recipe import Recipe
 from tools.convert.sources.logical import array_source
 
 
-def _convert(tmp_path, values: torch.Tensor, direct_format: str):
+def _convert(tmp_path, values: torch.Tensor, direct_format: str, method="cast_direct"):
     model = Model({"text": {"config": {}}})
     model.add(Parameter("w", tuple(values.shape), array_source(values, "w"), direct_format=direct_format))
     recipe = Recipe(model)
-    recipe.assign("w", method="cast_direct")
+    recipe.assign("w", method=method)
     prepared = recipe.prepare(device="cpu", rows_per_chunk=4)
     path = tmp_path / "m.infernix"
     with ArtifactWriter(
@@ -28,6 +28,14 @@ def _convert(tmp_path, values: torch.Tensor, direct_format: str):
             job.prepared.produce(TensorOutput(writer, job.spec.id))
     with Artifact(path) as artifact:
         return artifact.read_object(prepared.bindings["w"]["object"])
+
+
+@pytest.mark.parametrize("target", ["fp32", "bf16"])
+def test_cast_exact_preserves_integer_domain(tmp_path, target):
+    for bad in (2**53 + 1, -(2**53 + 1), 2**63 - 1):
+        with pytest.raises(ValueError, match="cast_exact"):
+            _convert(tmp_path, torch.tensor([[bad]], dtype=torch.int64), target, "cast_exact")
+    _convert(tmp_path, torch.tensor([[2**53, -(2**63)]], dtype=torch.int64), target, "cast_exact")
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])

@@ -12,5 +12,5 @@ infernix_stage_runtime_dlls(infernix_bench)
 # A model's token-frequency ranking (tools/freq_corpus), through the public Engine.
 add_executable(infernix_token_ranking "${CMAKE_CURRENT_LIST_DIR}/infernix_token_ranking.cpp")
 infernix_internal_includes(infernix_token_ranking)
-target_link_libraries(infernix_token_ranking PRIVATE infernix_engine infernix_core infernix::json CUDA::cudart)
+target_link_libraries(infernix_token_ranking PRIVATE infernix_engine infernix_model_runtime infernix_core infernix::json CUDA::cudart)
 infernix_stage_runtime_dlls(infernix_token_ranking)
