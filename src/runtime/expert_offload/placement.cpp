@@ -88,9 +88,11 @@ CpuPlacement cpu_placement(const OffloadSwitches& switches, std::uint32_t config
     std::string mode;
     switch (switches.placement) {
     case OffloadSwitches::Placement::kPhysical: {
+        std::uint64_t remaining = 0;
+        for (const auto& core : cores) { remaining |= core.cpus; }
         mode = "one worker pinned per physical core, fastest cores first";
         for (std::uint32_t w = 0; w < out.workers; ++w) {
-            out.cpus.push_back(w < cores.size() ? first_thread(cores[w].cpus) : 0U);
+            out.cpus.push_back(w < cores.size() ? first_thread(cores[w].cpus) : remaining);
         }
         break;
     }
@@ -112,7 +114,7 @@ CpuPlacement cpu_placement(const OffloadSwitches& switches, std::uint32_t config
     out.text = "CPU expert team placement: " + std::to_string(out.workers) + " workers" + capped + ", " + mode + ";";
     if (switches.placement == OffloadSwitches::Placement::kPhysical) {
         for (std::uint32_t w = 0; w < out.workers; ++w) { out.text += " w" + std::to_string(w) + ":" + cpu_list(out.cpus[w]); }
-        if (out.workers > cores.size()) { out.text += " (workers past the physical cores run unpinned)"; }
+        if (out.workers > cores.size()) { out.text += " (additional workers share the available cores)"; }
     } else {
         out.text += " CPUs " + cpu_list(out.cpus.empty() ? 0 : out.cpus.front());
     }

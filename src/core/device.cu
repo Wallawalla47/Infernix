@@ -627,7 +627,7 @@ public:
     bool stage(std::size_t bytes, cudaStream_t stream, Fill&& fill, Launch&& launch) {
         const std::lock_guard<std::mutex> lock(mutex_);
         const std::size_t span = (bytes + kAlignment - 1) / kAlignment * kAlignment;
-        if (ring_ == nullptr || span > kRing / 2) { return false; }
+        if (ring_disabled_ || ring_ == nullptr || span > kRing / 2) { return false; }
         // Relaxed: the event queries and waits are not stream work, so an upload made while this thread captures a graph
         // on another stream neither lands in it nor invalidates it (as tma_descriptor_staging.cuh).
         cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
@@ -641,20 +641,30 @@ public:
         CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
         std::byte* staged = ring_ + head_;
         fill(staged);
-        launch(staged);
-        CUDA_CHECK(cudaGetLastError());
+        // Own both the event and the span before submitting any work. Allocation
+        // failures leave the event on the spare list and the ring untouched.
+        if (spare_.empty()) {
+            spare_.push_back(nullptr);
+            try {
+                CUDA_CHECK(cudaEventCreateWithFlags(&spare_.back(), cudaEventDisableTiming));
+            } catch (...) {
+                if (spare_.back()) { (void)cudaEventDestroy(spare_.back()); }
+                spare_.pop_back();
+                throw;
+            }
+        }
+        live_.push_back(Span{head_, head_ + span, spare_.back()});
         try {
-            cudaEvent_t done = take_event();
-            spare_.push_back(done); // until it stands for the span
-            CUDA_CHECK(cudaEventRecord(done, stream));
-            live_.push_back(Span{head_, head_ + span, done});
-            spare_.pop_back();
+            launch(staged);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(spare_.back(), stream));
         } catch (...) {
-            // The kernel may still read a span that nothing lists, and the next upload would write over it.
-            (void)cudaStreamSynchronize(stream);
+            if (cudaStreamSynchronize(stream) != cudaSuccess) { ring_disabled_ = true; }
             (void)cudaGetLastError();
+            live_.pop_back();
             throw;
         }
+        spare_.pop_back();
         head_ += span;
         return true;
     }
@@ -667,16 +677,7 @@ private:
         cudaEvent_t done = nullptr;
     };
 
-    cudaEvent_t take_event() {
-        if (!spare_.empty()) {
-            cudaEvent_t event = spare_.back();
-            spare_.pop_back();
-            return event;
-        }
-        cudaEvent_t event = nullptr;
-        CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-        return event;
-    }
+    bool ring_disabled_ = false;
     void retire_front(bool wait) {
         if (wait) { CUDA_CHECK(cudaEventSynchronize(live_.front().done)); }
         spare_.push_back(live_.front().done);

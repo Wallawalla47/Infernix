@@ -21,17 +21,17 @@ public:
     static constexpr std::size_t kSlots = 8; // rounds in flight before begin() waits for the oldest
 
     RoundClock() {
-        for (auto& pair : pairs_) {
-            CUDA_CHECK(cudaEventCreate(&pair.begin));
-            CUDA_CHECK(cudaEventCreate(&pair.end));
+        try {
+            for (auto& pair : pairs_) {
+                CUDA_CHECK(cudaEventCreate(&pair.begin));
+                CUDA_CHECK(cudaEventCreate(&pair.end));
+            }
+        } catch (...) {
+            release_handles();
+            throw;
         }
     }
-    ~RoundClock() {
-        for (auto& pair : pairs_) {
-            (void)cudaEventDestroy(pair.begin);
-            (void)cudaEventDestroy(pair.end);
-        }
-    }
+    ~RoundClock() { release_handles(); }
     RoundClock(const RoundClock&)            = delete;
     RoundClock& operator=(const RoundClock&) = delete;
 
@@ -62,6 +62,12 @@ public:
     [[nodiscard]] double milliseconds() const noexcept { return milliseconds_; }
 
 private:
+    void release_handles() noexcept {
+        for (auto& pair : pairs_) {
+            if (pair.begin) { (void)cudaEventDestroy(pair.begin); }
+            if (pair.end) { (void)cudaEventDestroy(pair.end); }
+        }
+    }
     enum class State : std::uint8_t { Free, Open, Recorded };
     struct Pair {
         cudaEvent_t begin = nullptr, end = nullptr;

@@ -134,14 +134,14 @@ void validate_fixed_kv_pool(const EngineOptions& options) {
 }
 
 std::optional<std::uint32_t> largest_fitting_context(std::uint32_t upper, std::uint32_t hint,
-                                                     const std::function<bool(std::uint32_t)>& fits) {
+                                                     const std::function<bool(std::uint32_t)>& fits, std::uint32_t lower) {
     const auto test = [&](std::uint32_t context) {
         try {
             return fits(context);
         } catch (const std::invalid_argument&) { return false; }
     };
-    if (upper == 0) { return std::nullopt; }
-    hint = std::clamp<std::uint32_t>(hint, 1, upper);
+    if (lower == 0 || upper < lower) { return std::nullopt; }
+    hint = std::clamp<std::uint32_t>(hint, lower, upper);
     // test(low) holds and test(high) does not.
     std::uint32_t low = 0, high = 0;
     if (test(hint)) {
@@ -149,8 +149,8 @@ std::optional<std::uint32_t> largest_fitting_context(std::uint32_t upper, std::u
         low  = hint;
         high = upper;
     } else {
-        if (hint == 1 || !test(1)) { return std::nullopt; }
-        low  = 1;
+        if (hint == lower || !test(lower)) { return std::nullopt; }
+        low  = lower;
         high = hint;
     }
     while (high - low > 1) {

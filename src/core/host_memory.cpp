@@ -93,7 +93,7 @@ std::optional<std::uint64_t> proc_kib_field(const char* path, const std::string&
 std::optional<std::uint64_t> cgroup_bytes(const std::filesystem::path& path) {
     std::ifstream file(path);
     std::string value;
-    if (!(file >> value) || value == "max") { return std::nullopt; }
+    if (!(file >> value) || value.find_first_not_of("0123456789") != std::string::npos) { return std::nullopt; }
     try {
         return std::stoull(value);
     } catch (const std::exception&) { return std::nullopt; }
@@ -142,7 +142,9 @@ std::optional<std::uint64_t> cgroup_memory_headroom(const std::string& mount, st
         const std::filesystem::path directory = level.empty() ? root : root / level;
         if (const auto limit = cgroup_bytes(directory / "memory.max")) {
             // memory.current counts the files read or written in the cgroup until the limit makes the kernel drop them.
-            const std::uint64_t charged = cgroup_bytes(directory / "memory.current").value_or(0);
+            const auto current = cgroup_bytes(directory / "memory.current");
+            if (!current) { return 0; }
+            const std::uint64_t charged = *current;
             const std::uint64_t used    = charged - std::min(charged, cgroup_droppable_cache(directory / "memory.stat"));
             const std::uint64_t room    = *limit > used ? *limit - used : 0;
             headroom                    = headroom ? std::min(*headroom, room) : room;

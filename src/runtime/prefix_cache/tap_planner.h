@@ -115,7 +115,7 @@ struct TapPlannerConfig {
                                                 std::span<const TapHint> hints,
                                                 std::span<const std::uint32_t> existing_frontiers,
                                                 std::span<const TapExclusion> exclusions,
-                                                const TapPlannerConfig& config, bool opener_near_base = false);
+                                                const TapPlannerConfig& config, bool opener_near_base = false, std::uint32_t computed = 0);
 
 // A snapshot where a prompt leaves the cached blocks lies at least this far past what the prompt starts from.
 inline constexpr std::uint32_t kMinimumBranchTokens = 1024;

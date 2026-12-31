@@ -25,8 +25,9 @@ public:
         explicit Scope(UnitClock& clock, Kind kind = Kind::Bounded, Clock::time_point started = Clock::now()) noexcept
             : clock_(clock.began_ns_.load(std::memory_order_relaxed) == 0 ? &clock : nullptr) {
             if (clock_ == nullptr) { return; }
-            clock_->unbounded_.store(kind == Kind::Unbounded, std::memory_order_relaxed);
-            clock_->began_ns_.store(nanoseconds(started), std::memory_order_release);
+            // Publish kind and start in a single atomic snapshot. Reserve zero for idle.
+            const auto stamp = std::max<std::int64_t>(1, nanoseconds(started));
+            clock_->began_ns_.store(kind == Kind::Unbounded ? -stamp : stamp, std::memory_order_release);
         }
         ~Scope() { finish(); }
 
@@ -50,10 +51,11 @@ public:
 
     // From any thread.
     [[nodiscard]] Running running(Clock::time_point now = Clock::now()) const noexcept {
-        const std::int64_t began = began_ns_.load(std::memory_order_acquire);
+        const auto stamp = began_ns_.load(std::memory_order_acquire);
+        const auto began = stamp < 0 ? -stamp : stamp;
         if (began == 0) { return {}; }
         return {.seconds   = static_cast<double>(std::max<std::int64_t>(nanoseconds(now) - began, 0)) * 1e-9,
-                .unbounded = unbounded_.load(std::memory_order_relaxed)};
+                .unbounded = stamp < 0};
     }
 
     // The no-progress figure with the running call in it: a bounded one that has taken longer than any ordinary one makes none.
@@ -68,7 +70,6 @@ private:
     }
 
     std::atomic<std::int64_t> began_ns_{0}; // the steady clock at the running call's start, else 0
-    std::atomic<bool> unbounded_{false};
 };
 
 } // namespace infernix::runtime

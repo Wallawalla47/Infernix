@@ -180,13 +180,21 @@ public:
         {
             const std::lock_guard lock(mutex_);
             if (host_ == nullptr) { return; }
-            Marks& marks = marks_[stream];
-            if (marks.seen == nullptr) {
-                const std::optional<std::size_t> at = take_locked(1);
+            auto it = marks_.find(stream);
+            if (it == marks_.end()) {
+                const auto at = take_locked(1);
                 if (!at) { return; }
-                marks.seen   = host_ + *at;
-                marks.issued = load(marks.seen); // a graph that is gone may have counted here
+                try {
+                    it = marks_.try_emplace(stream).first;
+                } catch (...) {
+                    counts_.give_back(*at, 1);
+                    throw;
+                }
+                it->second.seen = host_ + *at;
+                it->second.issued = load(it->second.seen);
+                retired_ -= it->second.issued; // reused slot, no new work yet
             }
+            Marks& marks = it->second;
             settle(marks);
             number = ++marks.issued;
             marks.open.emplace_back(number, std::move(what));
@@ -252,7 +260,7 @@ private:
 
     // A count that changes whenever a noted step finishes, and whether any has not.
     std::pair<std::uint64_t, bool> progress_locked() {
-        std::uint64_t progress = 0;
+        std::uint64_t progress = retired_;
         bool pending           = false;
         for (auto& [stream, marks] : marks_) {
             settle(marks);
@@ -270,7 +278,11 @@ private:
             const std::vector<std::uint32_t> seen = trace.seen();
             if (all_finished(seen, launches)) {
                 progress += seen.empty() ? 0U : static_cast<std::uint64_t>(seen.front()) * seen.size();
-                if (gone) { counts_.give_back(traced.first, seen.size()); }
+                if (gone) {
+                    // Retiring a completed graph is not GPU progress.
+                    if (!seen.empty()) { retired_ += static_cast<std::uint64_t>(seen.front()) * seen.size(); }
+                    counts_.give_back(traced.first, seen.size());
+                }
                 return gone;
             }
             for (const std::uint32_t count : seen) { progress += count; }
@@ -315,6 +327,7 @@ private:
     std::uint32_t* device_ = nullptr; // [kCapacity]: the graph steps' own counts
     std::vector<Traced> traces_;
     std::unordered_map<cudaStream_t, Marks> marks_;
+    std::uint64_t retired_ = 0;
     CountRuns counts_{kCapacity};
     std::size_t graphs_ = 0;
     bool stop_          = false;

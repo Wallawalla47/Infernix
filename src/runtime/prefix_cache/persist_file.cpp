@@ -527,11 +527,13 @@ PersistResult save_prefix_cache(const PrefixCacheIndex& index, const PersistBind
         RenameDurability durability(path);
         // A backup or a virus scanner may hold the old file for a moment without letting it be replaced (Windows).
         std::error_code held;
-        for (int tries = 0; tries < 20 && !temporary.publish(held); ++tries) {
+        for (int tries = 0; tries < 20; ++tries) {
+            check_abandoned();
+            if (temporary.publish(held)) { break; }
             if (held != std::errc::permission_denied && held != std::errc::device_or_resource_busy && held.value() != 32) { break; } // 32: ERROR_SHARING_VIOLATION
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
         }
-        if (held) { temporary.publish(); } // once more, for its message
+        if (held) { check_abandoned(); temporary.publish(); } // once more, for its message
         out.durability_unconfirmed = durability.sync();
         out.bytes     = total;
         out.blocks    = nodes.size();
@@ -589,6 +591,40 @@ PersistResult load_prefix_cache(PrefixCacheIndex& index, const PersistBinding& b
             out.message = "prefix cache file header is damaged";
             return out;
         }
+        // Check the variable identity and the file partition before allocating
+        // the tables. The local geometry bounds this first read even for a huge file.
+        const auto id_size = prelude.value<std::uint32_t>();
+        if (id_size != fingerprint.size() || id_size > kMaxExtraBytes) {
+            throw std::runtime_error("saved prefix cache belongs to a different model, KV format or build");
+        }
+        const auto prefix_bytes = 52ULL + id_size + binding.geometry.size();
+        if (prefix_bytes > head_bytes) { throw std::runtime_error("prefix cache file header is damaged"); }
+        const std::size_t extent = (prefix_bytes + kBlock - 1) / kBlock * kBlock;
+        const AlignedBytes prefix = aligned_bytes(extent);
+        transfer_range(file, DirectScratchFile::Op::Read, 0, prefix.get(), extent, "read");
+        Cursor fields(prefix.get() + 24, extent - 24);
+        std::string identity(id_size, '\0');
+        fields.bytes(identity.data(), identity.size());
+        if (identity != fingerprint) { throw std::runtime_error("saved prefix cache belongs to a different model, KV format or build"); }
+        if (fields.value<std::uint32_t>() != binding.geometry.size()) {
+            throw std::runtime_error("saved prefix cache has a different Host geometry");
+        }
+        std::vector<std::byte> shape(binding.geometry.size());
+        fields.bytes(shape.data(), shape.size());
+        if (shape != binding.geometry) { throw std::runtime_error("saved prefix cache has a different Host geometry"); }
+        (void)fields.value<std::uint32_t>();
+        const auto disk = fields.value<std::uint32_t>();
+        const auto nodes = fields.value<std::uint32_t>();
+        const auto images = fields.value<std::uint32_t>();
+        const auto payload_slabs = fields.value<std::uint64_t>();
+        if ((file_bytes - head_bytes) % binding.slab_bytes || payload_slabs != (file_bytes - head_bytes) / binding.slab_bytes ||
+            nodes + std::uint64_t{images} > payload_slabs + disk) {
+            throw std::runtime_error("prefix cache file header is damaged");
+        }
+        const auto max_table = prefix_bytes + nodes * kMinBlockBytes +
+            images * (kMinSnapshotBytes + kBlockTokens * sizeof(TokenId) + binding.meta_bytes +
+                      20ULL * (binding.image_slabs + 1ULL)) + kMaxExtraBytes + 28 + kBlock;
+        if (head_bytes > max_table) { throw std::runtime_error("prefix cache file header is damaged"); }
         const AlignedBytes head = aligned_bytes(static_cast<std::size_t>(head_bytes));
         transfer_range(file, DirectScratchFile::Op::Read, 0, head.get(), static_cast<std::size_t>(head_bytes), "read");
         bytes_read = head_bytes;

@@ -102,6 +102,9 @@ struct PrefixHostLayout {
     std::uint32_t slabs_per_chunk = 0;
 };
 
+void validate_prefix_tiers(const PrefixHostLayout& layout, std::uint64_t host_bytes, std::uint64_t ssd_bytes,
+                           std::string_view model_name);
+
 [[nodiscard]] PrefixHostLayout plan_prefix_host_layout(const KVPageGeometry& pages, std::size_t image_bytes,
                                                        std::uint64_t host_bytes);
 

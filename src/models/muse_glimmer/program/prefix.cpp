@@ -313,9 +313,12 @@ std::exception_ptr Program::capture_reply(Lane& l, std::uint32_t slot, bool paus
     } catch (const DeviceMemoryExhausted&) {
         return std::current_exception();
     } catch (const std::exception& error) {
-        if (diagnostics_.callback) {
-            diagnostics_.callback(Diagnostic{.level = DiagnosticLevel::Warning, .message = std::string("Muse Glimmer 1.5 did not cache a reply: ") + error.what()});
-        }
+        try {
+            if (diagnostics_.callback) {
+                diagnostics_.callback(Diagnostic{.level = DiagnosticLevel::Warning,
+                                                 .message = std::string("Muse Glimmer 1.5 did not cache a reply: ") + error.what()});
+            }
+        } catch (...) {}
     }
     return {};
 }
@@ -327,9 +330,11 @@ void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexce
             p.withdraw = p.withdraw || unpackable_at(static_cast<std::uint32_t>(&l - lanes_.data())).has_value();
         } catch (...) { ledger_.fail(); }
         const std::uint32_t created = paged::release_lane(*prefix_, ledger_, tool_holds_, p, l.prompt, paused, [this](const std::string& line) {
-            if (diagnostics_.callback) {
-                diagnostics_.callback(Diagnostic{.level = DiagnosticLevel::Warning, .message = "Muse Glimmer 1.5: " + line});
-            }
+            try {
+                if (diagnostics_.callback) {
+                    diagnostics_.callback(Diagnostic{.level = DiagnosticLevel::Warning, .message = "Muse Glimmer 1.5: " + line});
+                }
+            } catch (...) {}
         });
         if (l.cached) { *l.cached += created; }
     }

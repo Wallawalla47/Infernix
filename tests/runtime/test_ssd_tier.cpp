@@ -227,6 +227,9 @@ void test_codec() {
     fill_state(in.data(), kBytes, 11);
     const std::size_t size = encode_slab(in.data(), kBytes, payload.data());
     require(!decode_slab(payload.data(), size - 1, out.data(), kBytes), "a truncated payload is refused");
+    payload[5] = std::byte{0};
+    payload[7] = std::byte{1};
+    require(!decode_slab(payload.data(), size, out.data(), kBytes), "an exponent below zero was accepted");
     payload[4] = std::byte{7}; // the first row's kind
     require(!decode_slab(payload.data(), size, out.data(), kBytes), "a damaged row is refused");
 }

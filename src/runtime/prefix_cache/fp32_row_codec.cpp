@@ -73,29 +73,32 @@ std::size_t decode_row(const std::byte* in, std::size_t available, std::byte* ou
     if (kind != kRowPacked || available < kPackedFixed) { return 0; }
     const auto top        = static_cast<std::uint32_t>(in[1]);
     const auto escapes    = static_cast<std::size_t>(in[2]);
-    if (available < kPackedFixed + escapes) { return 0; }
+    if (kPackedFixed + escapes >= 1U + kCodecRowBytes || available < kPackedFixed + escapes) { return 0; }
     const std::byte* nibbles = in + 3;
     const std::byte* escaped = nibbles + kWords / 2U;
     const std::byte* low     = escaped + escapes;
     const std::byte* high    = low + kWords * 2U;
     std::array<std::uint32_t, kWords> words;
+    std::size_t next = 0;
+    bool saw_top = false;
     for (std::size_t i = 0; i < kWords; ++i) {
         const std::uint32_t code = (static_cast<std::uint32_t>(nibbles[i >> 1U]) >> ((i & 1U) * 4U)) & 0xFU;
         std::uint16_t lo;
         std::memcpy(&lo, low + 2U * i, sizeof(lo));
         const auto hi = static_cast<std::uint32_t>(high[i]);
-        words[i]      = ((hi & 0x80U) << 24U) | (((top - code) & 0xFFU) << 23U) | ((hi & 0x7FU) << 16U) | lo;
-    }
-    if (escapes != 0) {
-        std::size_t next = 0;
-        for (std::size_t i = 0; i < kWords; ++i) {
-            const std::uint32_t code = (static_cast<std::uint32_t>(nibbles[i >> 1U]) >> ((i & 1U) * 4U)) & 0xFU;
-            if (code != kEscape) { continue; }
+        std::uint32_t exponent;
+        if (code == kEscape) {
             if (next == escapes) { return 0; }
-            words[i] = (words[i] & ~(0xFFU << 23U)) | (static_cast<std::uint32_t>(escaped[next++]) << 23U);
+            exponent = static_cast<std::uint32_t>(escaped[next++]);
+            if (exponent + kEscape > top) { return 0; }
+        } else {
+            if (code > top) { return 0; }
+            exponent = top - code;
+            saw_top |= code == 0;
         }
-        if (next != escapes) { return 0; }
+        words[i] = ((hi & 0x80U) << 24U) | (exponent << 23U) | ((hi & 0x7FU) << 16U) | lo;
     }
+    if (next != escapes || !saw_top) { return 0; }
     std::memcpy(out, words.data(), kCodecRowBytes);
     return kPackedFixed + escapes;
 }

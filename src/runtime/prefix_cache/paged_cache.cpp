@@ -40,33 +40,40 @@ PrefixHostLayout plan_prefix_host_layout(const KVPageGeometry& pages, std::size_
     return out;
 }
 
+void validate_prefix_tiers(const PrefixHostLayout& layout, std::uint64_t host_bytes, std::uint64_t ssd_bytes,
+                           std::string_view model_name) {
+    // The slabs page-locked at the start; the rest of layout.slabs is growth room (--ram-resize auto).
+    const auto locked = static_cast<std::uint32_t>(std::min<std::uint64_t>(host_bytes / std::max<std::size_t>(layout.slab_bytes, 1U),
+                                                                           layout.slabs));
+    const auto label = std::string(model_name) + " prefix cache";
+    if (locked == 0) {
+        // Host-born snapshots are the only snapshot source: without a Host tier there is no cache.
+        throw std::invalid_argument("the " + label + " needs a Host tier (--host-context-mib)");
+    }
+    if (locked < layout.image_slabs + 2U) {
+        const std::uint64_t mib =
+            (static_cast<std::uint64_t>(layout.image_slabs + 2U) * layout.slab_bytes + (1U << 20U) - 1U) >> 20U;
+        throw std::invalid_argument("--host-context-mib is too small for the " + label + ": one snapshot needs " +
+                                    std::to_string(mib) + " MiB");
+    }
+    // The SSD tier holds whole Host slabs (hybrid-prefix-cache-spec §5.7).
+    const std::uint64_t ssd_slabs = ssd_bytes / layout.slab_bytes;
+    if (ssd_bytes != 0 && ssd_slabs < layout.image_slabs + 2U) {
+        throw std::invalid_argument("--ssd-context-gib is too small for the " + label + ": one snapshot needs " +
+                                    std::to_string(((layout.image_slabs + 2ULL) * layout.slab_bytes + (1ULL << 30U) - 1U) >> 30U) +
+                                    " GiB");
+    }
+    if (ssd_slabs > pc::kNoId / 4U) { throw std::invalid_argument("paged prefix cache: the SSD tier is too large"); }
+}
+
 PrefixCache::PrefixCache(const PrefixCacheConfig& config, DeviceKVPagePool& pool, const LaneImages& lanes,
                          std::uint64_t host_bytes, cudaStream_t compute)
     : file_magic_(config.file_magic), taps_(config.taps), pool_(&pool), lanes_(lanes),
       host_(plan_prefix_host_layout(pool.geometry(), lanes.image_bytes(), std::max(host_bytes, config.host_ceiling_bytes))),
       compute_(compute) {
-    // The slabs page-locked at the start; the rest of host_.slabs is growth room (--ram-resize auto).
-    const auto locked = static_cast<std::uint32_t>(std::min<std::uint64_t>(host_bytes / std::max<std::size_t>(host_.slab_bytes, 1U),
-                                                                           host_.slabs));
-    const auto label = std::string(config.model_name) + " prefix cache";
-    if (locked == 0) {
-        // Host-born snapshots are the only snapshot source: without a Host tier there is no cache.
-        throw std::invalid_argument("the " + label + " needs a Host tier (--host-context-mib)");
-    }
-    if (locked < host_.image_slabs + 2U) {
-        const std::uint64_t mib =
-            (static_cast<std::uint64_t>(host_.image_slabs + 2U) * host_.slab_bytes + (1U << 20U) - 1U) >> 20U;
-        throw std::invalid_argument("--host-context-mib is too small for the " + label + ": one snapshot needs " +
-                                    std::to_string(mib) + " MiB");
-    }
-    // The SSD tier holds whole Host slabs (hybrid-prefix-cache-spec §5.7).
-    const std::uint64_t ssd_slabs = config.ssd_bytes / host_.slab_bytes;
-    if (config.ssd_bytes != 0 && ssd_slabs < host_.image_slabs + 2U) {
-        throw std::invalid_argument("--ssd-context-gib is too small for the " + label + ": one snapshot needs " +
-                                    std::to_string(((host_.image_slabs + 2ULL) * host_.slab_bytes + (1ULL << 30U) - 1U) >> 30U) +
-                                    " GiB");
-    }
-    if (ssd_slabs > pc::kNoId / 4U) { throw std::invalid_argument("paged prefix cache: the SSD tier is too large"); }
+    validate_prefix_tiers(host_, host_bytes, config.ssd_bytes, config.model_name);
+    const auto locked = static_cast<std::uint32_t>(host_bytes / host_.slab_bytes);
+    const auto ssd_slabs = config.ssd_bytes / host_.slab_bytes;
     stage_                      = lanes_.windows.empty() ? config.capture_stage : nullptr;
     pc::PrefixIndexConfig index = config.index;
     index.max_nodes             = config.kv_pages + host_.slabs + static_cast<std::uint32_t>(ssd_slabs) + 1U;

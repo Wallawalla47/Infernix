@@ -87,7 +87,7 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
                                   std::span<const TapHint> hints,
                                   std::span<const std::uint32_t> existing_frontiers,
                                   std::span<const TapExclusion> exclusions,
-                                  const TapPlannerConfig& config, bool opener_near_base) {
+                                  const TapPlannerConfig& config, bool opener_near_base, std::uint32_t computed) {
     std::vector<PlannedTap> accepted;
     if (prompt_tokens < 2 || config.max_new_taps == 0) { return accepted; }
     const std::uint32_t last = prompt_tokens - 1U;
@@ -133,6 +133,9 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
 
     for (Candidate& candidate : candidates) {
         candidate.position = outside_exclusions(std::min(candidate.position, last), exclusions);
+    }
+    if (computed > base) {
+        std::erase_if(candidates, [&](const Candidate& c) { return c.position <= computed; });
     }
     // Semantic boundaries closer than the minimum separation form one cluster, and its earliest
     // position is kept: a snapshot there serves every prompt that diverges anywhere after it (a
@@ -250,8 +253,7 @@ std::vector<PlannedTap> plan_paged_taps(const PagedPrompt& prompt, std::span<con
                                         const std::function<std::size_t(std::span<const PlannedTap>)>& taken) {
     const std::uint32_t from = std::max(prompt.base, prompt.computed);
     if (prompt.tokens <= from || config.max_new_taps == 0) { return {}; }
-    auto taps = plan_taps(prompt.tokens, prompt.base, hints, {}, exclusions, config);
-    std::erase_if(taps, [&](const PlannedTap& tap) { return tap.position <= from; });
+    auto taps = plan_taps(prompt.tokens, prompt.base, hints, {}, exclusions, config, false, prompt.computed);
     const auto by_position = [](const PlannedTap& a, const PlannedTap& b) { return a.position < b.position; };
     const auto insert      = [&](const PlannedTap& tap) { taps.insert(std::lower_bound(taps.begin(), taps.end(), tap, by_position), tap); };
     const auto count        = [&] { return taken ? taken(taps) : taps.size(); };

@@ -102,13 +102,13 @@ void plan_ram_totals(EnginePlan& plan, std::uint64_t planned) noexcept;
 // the other models check the same in their own starts.
 void validate_fixed_kv_pool(const EngineOptions& options);
 
-// The largest context in [1, upper] that `fits`, by bisection from `hint`; a context the options cannot
+// The largest context in [lower, upper] that `fits`, by bisection from `hint`; a context the options cannot
 // take may throw std::invalid_argument (not fitting). The search starts at `hint` (the context asked
 // for), so a smallest context the planner refuses for other reasons does not hide the answer. Empty when
 // none fits. Exact when `fits` holds for every smaller context once it holds for one; otherwise an edge
 // (fits there, not one token past it), which settle_fitting_context completes.
 [[nodiscard]] std::optional<std::uint32_t> largest_fitting_context(std::uint32_t upper, std::uint32_t hint,
-                                                                   const std::function<bool(std::uint32_t)>& fits);
+                                                                   const std::function<bool(std::uint32_t)>& fits, std::uint32_t lower = 1);
 
 // Where `fits` alternates for a while below the largest context (Qwen4: a pool's mapped floor counts whole
 // KV chunks of planes laid out back to back, so its bytes rise and fall over a few dozen pages as the

@@ -3202,6 +3202,9 @@ void test_paged_history() {
     // A resumed request takes no snapshot of what it computes again (the ladder's at 4,960), but keeps an opener just past it.
     const std::array opener{TapHint{9050, TapHintKind::GenerationOpener}};
     require(plan_paged_taps({.tokens = 9056, .base = 1000}, opener, {}, {}, kCheapCalls).size() == 2, "a history tap and the opener");
+    const std::array prior{TapHint{4096, TapHintKind::Explicit}, TapHint{9050, TapHintKind::GenerationOpener}};
+    const auto remaining = plan_paged_taps({.tokens = 9056, .computed = 5000}, prior, {}, {.max_new_taps = 1}, kCheapCalls);
+    require(remaining.size() == 1 && remaining.front().position == 9050, "a replayed hint consumed the new tap budget");
     const auto resumed = plan_paged_taps({.tokens = 9056, .base = 1000, .computed = 9040}, opener, {}, {}, kCheapCalls);
     require(resumed.size() == 1 && resumed.front().position == 9050, "a resumed request's opener");
     require(plan_paged_taps({.tokens = 9056, .base = 1000, .computed = 9056}, opener, {}, {}, kCheapCalls).empty(), "a prompt already computed");

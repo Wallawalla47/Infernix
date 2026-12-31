@@ -374,6 +374,11 @@ int main() {
             return fits_automatic(context);
         });
         failures += check(bounded == 16384U, "the model's positions bound the context");
+        for (auto hint : {1U, 2U, 32U, 33U, 64U}) {
+            const auto fits = [](std::uint32_t c) { return c >= 2 && c <= 32; };
+            failures += check(largest_fitting_context(128, hint, fits, 2) == 32, "Nano context has a legal floor");
+            failures += check(!largest_fitting_context(1, hint, fits, 2), "empty context range");
+        }
         // A planner that refuses tiny contexts (below a prefill chunk, say) does not hide the answer.
         const auto floor = largest_fitting_context(1U << 20, 8192, [&](std::uint32_t context) {
             if (context < 128) { throw std::invalid_argument("context below the chunk"); }

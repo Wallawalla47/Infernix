@@ -15,17 +15,17 @@ namespace infernix::models {
 class WeightsAhead {
 public:
     WeightsAhead() {
-        int least = 0, most = 0;
-        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &most));
-        CUDA_CHECK(cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, least));
-        for (auto& event : events_) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
-    }
-    ~WeightsAhead() {
-        for (auto event : events_) {
-            if (event != nullptr) { (void)cudaEventDestroy(event); }
+        try {
+            int least = 0, most = 0;
+            CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &most));
+            CUDA_CHECK(cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, least));
+            for (auto& event : events_) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
+        } catch (...) {
+            release_handles();
+            throw;
         }
-        if (stream_ != nullptr) { (void)cudaStreamDestroy(stream_); }
     }
+    ~WeightsAhead() { release_handles(); }
     WeightsAhead(const WeightsAhead&)            = delete;
     WeightsAhead& operator=(const WeightsAhead&) = delete;
 
@@ -45,6 +45,12 @@ public:
     }
 
 private:
+    void release_handles() noexcept {
+        for (auto event : events_) {
+            if (event != nullptr) { (void)cudaEventDestroy(event); }
+        }
+        if (stream_ != nullptr) { (void)cudaStreamDestroy(stream_); }
+    }
     cudaStream_t stream_ = nullptr;
     std::array<cudaEvent_t, 2> events_{};
     bool open_ = false;

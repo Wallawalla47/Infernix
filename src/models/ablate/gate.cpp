@@ -47,14 +47,18 @@ std::optional<double> GateTable::find(std::uint64_t key) {
 }
 
 void GateTable::put(std::uint64_t key, double score) {
-    const auto [it, added] = map_.try_emplace(key, Entry{score, order_.end()});
-    if (!added) {
+    if (const auto it = map_.find(key); it != map_.end()) {
         it->second.score = score; // the same prompt through the same turn: the same value
         order_.splice(order_.end(), order_, it->second.order);
         return;
     }
     order_.push_back(key);
-    it->second.order = std::prev(order_.end());
+    try {
+        map_.emplace(key, Entry{score, std::prev(order_.end())});
+    } catch (...) {
+        order_.pop_back();
+        throw;
+    }
     if (order_.size() > kEntries) {
         map_.erase(order_.front());
         order_.pop_front();

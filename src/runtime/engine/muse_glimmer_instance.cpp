@@ -88,6 +88,7 @@ bool keeps_replies(const EngineOptions& o, bool eight_bit) {
 std::vector<std::string> names(const EngineOptions& o, bool eight_bit, bool (*chosen)(FastPath, const EngineOptions&, bool)) {
     std::vector<std::string> out;
     for (const FastPath path : kPaths) {
+        if (path == FastPath::PromptHeaders && std::min(o.max_context, o.prefill_chunk) <= 2 * models::muse_glimmer::kMostReplyHeader) { continue; }
         if (chosen(path, o, eight_bit)) { out.emplace_back(fast_path_name(path)); }
     }
     return out;
@@ -390,9 +391,10 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     const auto headroom = options.vram_headroom_bytes.value_or((before.display == DisplayState::Headless ? 256ULL : 1024ULL) << 20);
 
     const auto spec_at = [&](std::uint32_t context) {
+        const auto chunk = std::min(options.prefill_chunk, context);
         ProgramSpec spec{.lanes      = options.max_concurrency,
                          .context    = context,
-                         .chunk      = std::min(options.prefill_chunk, context),
+                         .chunk      = chunk,
                          .shared_chunk = chosen || options.lossless ? 0 : kSharedChunk,
                          .drafts     = drafted ? options.speculative.draft_tokens : 0,
                          .snapshots  = !scoring && options.context_cache.enabled,
@@ -401,7 +403,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
                          .copies     = options.speculative.ngram_draft_tokens,
                          .copy_match = options.speculative.ngram_min_match,
                          .score_rows = scoring ? kScoreRows : 0,
-                         .header     = runs(FastPath::PromptHeaders, options, eight_bit) ? models::muse_glimmer::kMostReplyHeader : 0,
+                         .header     = chunk > 2 * models::muse_glimmer::kMostReplyHeader && runs(FastPath::PromptHeaders, options, eight_bit) ? models::muse_glimmer::kMostReplyHeader : 0,
                          .terms = runs(FastPath::AttentionA4Residual, options, eight_bit),
                          .head_terms = runs(FastPath::HeadA4Residual3, options, eight_bit),
                          .int8_scores  = runs(FastPath::PromptInt8Scores, options, eight_bit),
@@ -474,6 +476,20 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
         return size;
     };
 
+    const auto estimated_tier = host_tier(before, false);
+    if (cache.enabled) {
+        try {
+            const auto program = plan_program(spec);
+            const auto layout = runtime::paged_prefix::plan_prefix_host_layout(
+                program.state.pool.spec.geometry, program.capture_stage.bytes, std::max(estimated_tier.bytes, estimated_tier.ceiling));
+            runtime::paged_prefix::validate_prefix_tiers(layout, estimated_tier.bytes, cache.ssd_capacity_bytes, "Muse Glimmer 1.5");
+            const auto available = std::min(host.available_physical, host.available_commit);
+            if (options.ram_free_bytes > available || pinned > available - options.ram_free_bytes ||
+                estimated_tier.bytes > available - options.ram_free_bytes - pinned) {
+                error = "Muse Glimmer 1.5 pinned weights, Host cache and RAM reserve exceed available physical or commit memory";
+            }
+        } catch (const std::invalid_argument& e) { error = e.what(); }
+    }
     if (output != nullptr) {
         EnginePlan& plan  = *output;
         plan.architecture = kTextArchitecture;
@@ -502,19 +518,10 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
             plan_refuse(plan, shortfall.what());
         }
         if (std::string shortfall = artifact::pinned_shortfall(loads, host.available_physical); !shortfall.empty()) { plan_refuse(plan, std::move(shortfall)); }
-        const auto tier = host_tier(before, false);
-        if (cache.enabled && cache.host_capacity_bytes) {
-            // The refusal of a start whose stated cache holds no snapshot (PrefixCache).
-            const auto program = plan_program(spec);
-            const auto layout  = runtime::paged_prefix::plan_prefix_host_layout(program.state.pool.spec.geometry, program.capture_stage.bytes, tier.bytes);
-            if (layout.slabs < layout.image_slabs + 2U) {
-                plan_refuse(plan, "--host-context-mib is too small for the Muse Glimmer 1.5 prefix cache: one snapshot needs " +
-                                      std::to_string((std::uint64_t{layout.image_slabs + 2U} * layout.slab_bytes + (1U << 20U) - 1U) >> 20U) + " MiB");
-            }
-        }
+        const auto tier = estimated_tier;
         if (cache.enabled) { plan.ram.host_context_bytes = tier.bytes; }
         if (pinned != 0) { plan.ram.pinned_bytes = pinned; }
-        plan_ram_totals(plan, pinned + tier.bytes);
+        plan_ram_totals(plan, tier.bytes > UINT64_MAX - pinned ? UINT64_MAX : pinned + tier.bytes);
         if (!error.empty()) { plan_refuse(plan, error); }
         return {};
     }

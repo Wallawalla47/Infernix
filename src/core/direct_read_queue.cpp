@@ -18,6 +18,8 @@
 #endif
 
 #include <algorithm>
+#include <array>
+#include <span>
 #include <deque>
 #include <limits>
 #include <mutex>
@@ -173,7 +175,7 @@ struct DirectReadQueue::Impl {
     std::mutex mutex;
     std::condition_variable work_ready, done_ready;
     std::deque<Job> jobs;
-    std::deque<Finished> done;
+    std::vector<Finished> done;
     bool stopping = false;
     ScopedThreads workers{[this] {
         {
@@ -190,6 +192,8 @@ struct DirectReadQueue::Impl {
             options.restore_split < kAlignment || options.restore_split % kAlignment != 0) {
             throw std::invalid_argument("DirectReadQueue: depths must be positive and the splits positive multiples of 4 KiB");
         }
+        flight.reserve(options.total_depth);
+        held.reserve(options.total_depth);
 #ifdef _WIN32
         port = ::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
         if (port == nullptr) {
@@ -197,6 +201,7 @@ struct DirectReadQueue::Impl {
         }
 #else
         const std::uint32_t n = std::max<std::uint32_t>(1, options.posix_workers);
+        done.reserve(options.total_depth);
         workers.reserve(n);
         for (std::uint32_t i = 0; i < n; ++i) { workers.start([this] { work(); }); }
 #endif
@@ -333,6 +338,7 @@ struct DirectReadQueue::Impl {
 #ifdef _WIN32
         OVERLAPPED_ENTRY entries[32];
         ULONG n = 0;
+        got.reserve(32); // before removing any completions from the port
         const auto ms = static_cast<DWORD>(std::min<std::int64_t>((wait.count() + 999) / 1000, 60000));
         if (!::GetQueuedCompletionStatusEx(port, entries, 32, &n, ms, FALSE)) {
             const DWORD error = ::GetLastError();
@@ -351,10 +357,8 @@ struct DirectReadQueue::Impl {
 #else
         std::unique_lock<std::mutex> lock(mutex);
         done_ready.wait_for(lock, wait, [&] { return !done.empty(); });
-        while (!done.empty()) {
-            got.push_back(done.front());
-            done.pop_front();
-        }
+        got.assign(done.begin(), done.end());
+        done.clear();
 #endif
     }
 
@@ -366,25 +370,28 @@ struct DirectReadQueue::Impl {
                 std::unique_lock<std::mutex> lock(mutex);
                 work_ready.wait(lock, [&] { return stopping || !jobs.empty(); });
                 if (stopping && jobs.empty()) { return; }
-                job = jobs.front();
+                job = std::move(jobs.front());
                 jobs.pop_front();
             }
-            if (job.targets.empty()) { job.targets.push_back({job.destination, job.bytes}); }
+            const Target single{job.destination, job.bytes};
+            const std::span<const Target> targets = job.targets.empty() ? std::span<const Target>(&single, 1)
+                                                                         : std::span<const Target>(job.targets);
             std::size_t total = 0;
             std::error_code error;
             while (total < job.bytes) {
                 // The destinations not yet filled, the first one from where the last read stopped.
-                std::vector<iovec> parts;
+                std::array<iovec, kMaxTargets> parts;
+                int count = 0;
                 std::size_t skip = total;
-                for (const Target& target : job.targets) {
+                for (const Target& target : targets) {
                     if (skip >= target.bytes) {
                         skip -= target.bytes;
                         continue;
                     }
-                    parts.push_back({static_cast<std::byte*>(target.destination) + skip, target.bytes - skip});
+                    parts[count++] = {static_cast<std::byte*>(target.destination) + skip, target.bytes - skip};
                     skip = 0;
                 }
-                const ssize_t got = ::preadv(job.fd, parts.data(), static_cast<int>(parts.size()),
+                const ssize_t got = ::preadv(job.fd, parts.data(), count,
                                              static_cast<off_t>(job.offset + total));
                 if (got < 0) {
                     if (errno == EINTR) { continue; }
@@ -481,8 +488,8 @@ struct DirectReadQueue::Impl {
             }
             if (c < 0) { break; }
             const std::size_t i = waiting[c].front();
-            waiting[c].pop_front();
             issue(ios[i], now);
+            waiting[c].pop_front();
         }
     }
 
@@ -502,7 +509,17 @@ struct DirectReadQueue::Impl {
             io.stalled = true;
             return;
         }
-        platform_read(io);
+        try {
+            platform_read(io);
+        } catch (...) {
+            // A scatter descriptor or POSIX job allocation failed before submission.
+            // The waiting queue still owns this read. No operation after submit throws.
+            --in_class[static_cast<int>(io.priority)];
+            flight.pop_back();
+            --stats.issued;
+            --io.issues;
+            throw;
+        }
     }
 
     // A device read's timeout: Options::timeout for each 4 MiB of it or part of one, so a 32 MiB fill run on

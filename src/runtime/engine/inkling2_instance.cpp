@@ -202,7 +202,7 @@ std::uint32_t pool_pages(const EngineOptions& options, models::inkling2::Program
     if (options.kv_capacity.mode != KvCapacityMode::Automatic) {
         const std::uint64_t asked =
             (std::uint64_t{options.kv_capacity.explicit_tokens} + ops::inkling2::kKeyUnit - 1) / ops::inkling2::kKeyUnit;
-        return static_cast<std::uint32_t>(std::min<std::uint64_t>(std::max(asked, lane), 0x7FFFFFF0U));
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(std::max(asked + 1U, lane), 0x7FFFFFF0U));
     }
     program.kv_pages                                = 0;
     const models::inkling2::ProgramDevicePlan plan = models::inkling2::Program::plan_device(program, config);

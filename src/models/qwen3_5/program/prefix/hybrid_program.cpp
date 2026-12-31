@@ -686,7 +686,9 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
         const std::uint32_t maximum    = resume ? resume->frontier() : UINT32_MAX;
         pc::MatchResult match          = index.match(keys.tokens, keys.hashes, keys.extras, n);
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
-            return candidate.frontier >= n || candidate.frontier > maximum || inside_vision(candidate.frontier, ranges);
+            return candidate.frontier >= n || candidate.frontier > maximum || inside_vision(candidate.frontier, ranges) ||
+                   !ablation_source_allowed(keyed_gate(*keyed, resume), candidate.frontier) ||
+                   !short_source_allowed(prompt, candidate.frontier);
         });
         // hybrid_sources' first choice (source_policy.h): a resume's deepest source, else the cost model's.
         const std::optional<std::size_t> choice = resume ? std::nullopt : index.choose(match, n).candidate;

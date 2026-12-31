@@ -808,7 +808,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                 trial.max_context   = context;
                 trial.prefill_chunk = std::min(o.prefill_chunk, context);
                 return m::plan_program(geometry, trial, (context + 63) / 64, chosen).device_bytes() <= budget;
-            });
+            }, 2);
         }
         try {
             (void)read_chat_template(o);

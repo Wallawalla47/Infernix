@@ -198,9 +198,16 @@ Program::Program(const TextTrunk& trunk, const ProgramLayout& plan, DeviceContex
     lanes_.resize(plan_.spec.lanes);
     words_.resize(std::max(CallWords::words(plan_.spec.chunk), CallWords::node_words(static_cast<std::uint32_t>(plan_.sampled.shape[0]))));
     masks_.resize(static_cast<std::size_t>(plan_.masks.shape[0]) * static_cast<std::size_t>(plan_.masks.shape[1]));
-    CUDA_CHECK(cudaEventCreateWithFlags(&drafted_, cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventCreateWithFlags(&drawn_, cudaEventDisableTiming));
-    device_.synchronize();
+    try {
+        CUDA_CHECK(cudaEventCreateWithFlags(&drafted_, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&drawn_, cudaEventDisableTiming));
+        device_.synchronize();
+    } catch (...) {
+        (void)cudaStreamSynchronize(device_.stream);
+        if (drafted_) { (void)cudaEventDestroy(drafted_); }
+        if (drawn_) { (void)cudaEventDestroy(drawn_); }
+        throw;
+    }
 }
 
 Program::Program(const TextTrunk& trunk, const ProgramLayout& plan, DeviceContext& device)

@@ -154,6 +154,7 @@ ExpertStripe read_expert_stripe(const std::filesystem::path& path) {
         bytes < kStripeFixed + static_cast<std::uint64_t>(layers) * kStripeLayer) {
         fail("inconsistent header");
     }
+    if (bytes > file->bytes()) { fail("shorter than its header"); }
     header.resize(bytes);
     if (bytes > ExpertStore::kAlignment) {
         read(ExpertStore::kAlignment, std::span<std::uint8_t>(header).subspan(ExpertStore::kAlignment));
@@ -166,6 +167,9 @@ ExpertStripe read_expert_stripe(const std::filesystem::path& path) {
         if (layer.stride == 0 || layer.stride % ExpertStore::kAlignment != 0 || layer.head % ExpertStore::kAlignment != 0 ||
             layer.head >= layer.stride || layer.offset % ExpertStore::kAlignment != 0 || layer.offset < end) {
             fail("layer " + std::to_string(l) + " is misaligned or overlaps another");
+        }
+        if (layer.offset > size || layer.stride - layer.head > (size - layer.offset) / out.experts) {
+            fail("stripe layer extends beyond the file");
         }
         end = layer.offset + (layer.stride - layer.head) * out.experts;
         out.layers.push_back(layer);

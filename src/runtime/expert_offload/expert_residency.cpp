@@ -140,8 +140,14 @@ ExpertResidency::ExpertResidency(const ExpertLayout& layout, std::vector<const s
         predictor_ = std::make_unique<expert_cache::RoutePredictor>(layers_, experts_, top_k_,
                                                                     static_cast<std::uint32_t>(per_layer));
     }
-    CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
-    CUDA_CHECK(cudaEventCreateWithFlags(&table_ready_, cudaEventDisableTiming));
+    try {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&table_ready_, cudaEventDisableTiming));
+    } catch (...) {
+        if (table_ready_) { (void)cudaEventDestroy(table_ready_); }
+        if (copy_stream_) { (void)cudaStreamDestroy(copy_stream_); }
+        throw;
+    }
     table_dirty_ = false;
 }
 
