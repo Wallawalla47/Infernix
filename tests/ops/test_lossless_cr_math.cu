@@ -148,6 +148,13 @@ INFERNIX_OP_TEST(lossless_cr_math) {
         std::cerr << "FAIL could not read the vectors\n";
         return 1;
     }
+    // At positive infinity both functions return positive infinity, including direct BF16 SiLU.
+    for (std::uint32_t op : {3U, 4U, 5U}) {
+        func.push_back(op);
+        input.push_back(0x7F800000U);
+        want.push_back(op == 4U ? 0x7F80U : 0x7F800000U);
+        ++count;
+    }
     DeviceBuffer df(count * 4ULL), dx(count * 4ULL), dout(count * 4ULL);
     df.copy_from_host(func.data(), count * 4ULL);
     dx.copy_from_host(input.data(), count * 4ULL);

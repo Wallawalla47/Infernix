@@ -94,8 +94,8 @@ bool bf16_column_invariant_route(std::int32_t n, std::int32_t k) noexcept {
 void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                    cudaStream_t stream) {
     // FP32 output (a vocabulary head's logits): the runtime-shape fallback, the one route writing FP32.
-    if (out.dtype == DType::FP32) {
-        if (!valid_linear_policy(policy) || column_invariant(policy))
+    if (out.dtype == DType::FP32 && !column_invariant(policy)) {
+        if (!valid_linear_policy(policy))
             throw std::invalid_argument("bf16 linear: unsupported policy");
         select_bf16_general_launch(x.ne[1])(x, weight, out, stream);
         return;

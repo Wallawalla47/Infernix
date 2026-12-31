@@ -167,7 +167,7 @@ __global__ void __launch_bounds__(kThreads)
     // A programmatic dependent of the encoder (or of the previous segment's kernel): the lane's first
     // slice is read from the immutable weights while the encoder still runs.
     fast::Slice first{};
-    if (active) { first = fast::slice<F>(row_of(part), part); }
+    if (active && part < slices) { first = fast::slice<F>(row_of(part), part); }
     pdl::wait_for_dependencies();
     for (int base = 0; base < columns; base += C) {
         const int count = min(C, columns - base);

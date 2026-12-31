@@ -266,6 +266,7 @@ __device__ inline std::uint16_t cr_sigmoid_bf16(float x) {
 }
 
 __device__ inline float cr_silu(float x) {
+    if (__float_as_uint(x) == 0x7F800000U) { return x; }
     if (isnan(x) || x == 0.0F) { return x; } // silu(+-0) = +-0 (the interval below would lose the sign)
     if (x < -110.0F) { return -0.0F; } // |x e^x| < 2^-150
     const double y = static_cast<double>(x) / (1.0 + exp(-static_cast<double>(x)));
@@ -275,6 +276,7 @@ __device__ inline float cr_silu(float x) {
 }
 
 __device__ inline std::uint16_t cr_silu_bf16(float x) {
+    if (__float_as_uint(x) == 0x7F800000U) { return 0x7F80U; }
     if (isnan(x)) { return 0x7FC0U; }
     if (x == 0.0F) { return signbit(x) ? 0x8000U : 0U; } // silu(+-0) = +-0
     if (x < -110.0F) { return 0x8000U; }
@@ -285,6 +287,7 @@ __device__ inline std::uint16_t cr_silu_bf16(float x) {
 }
 
 __device__ inline float cr_softplus(float x) {
+    if (__float_as_uint(x) == 0x7F800000U) { return x; }
     if (isnan(x)) { return x; }
     // x + log1p(exp(-x)) for x > 0, so exp never overflows.
     const double xd = static_cast<double>(x);

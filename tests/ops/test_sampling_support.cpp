@@ -34,6 +34,7 @@ struct Case {
     SamplingConfig cfg;
     std::vector<std::uint32_t> mask; // the row's own mask, or empty
     std::vector<std::int32_t> counts;
+    std::size_t exact = 0;
 };
 
 struct Entry {
@@ -141,6 +142,7 @@ bool run(std::vector<Case> cases, int domain) {
             for (int w = 0; w < words; ++w) { length += static_cast<std::size_t>(std::popcount(kept[w])); }
             const auto order = ordered(c);
             if (!order.empty()) { std::tie(shortest, longest) = extent(c, order); }
+            if (c.exact) { shortest = longest = c.exact; }
             good = good && length >= shortest && length <= longest;
             for (std::size_t i = 0; good && i < length; ++i) { good = kept[order[i].id / 32] >> (order[i].id % 32) & 1U; }
         }
@@ -166,6 +168,30 @@ std::vector<float> gaussian(int domain, float mean, float sigma, std::mt19937& r
 INFERNIX_OP_TEST(sampling_support) {
     std::mt19937 rng(20261219);
     bool ok = true;
+    for (const int n : {513, 1024, 202048}) {
+        Case c;
+        c.cfg.temperature = 1;
+        c.cfg.top_k = 0;
+        c.cfg.top_p = 0.5F;
+        c.name = "adjacent normal logits";
+        c.logits.assign(n, 1e-32F);
+        std::fill_n(c.logits.begin() + n / 2, n - n / 2, std::nextafter(1e-32F, 1.0F));
+        c.exact = (n + 1) / 2;
+        Case rank = c;
+        rank.cfg.top_k = 257;
+        rank.cfg.top_p = 1;
+        rank.exact = 257;
+        ok &= run({c, rank}, n);
+    }
+    Case tail;
+    tail.name = "half of 2^54 + 1";
+    tail.cfg.temperature = 1;
+    tail.cfg.top_k = 0;
+    tail.cfg.top_p = 0.5F;
+    tail.logits.assign(16385, 0.0F);
+    tail.logits.back() = -40.0F * std::log(2.0F);
+    tail.exact = 8193;
+    ok &= run({tail}, 16385);
     for (const int domain : {202048, 5000, 31}) {
         struct Limits { int top_k; float top_p, min_p, temperature; };
         std::vector<Case> cases;

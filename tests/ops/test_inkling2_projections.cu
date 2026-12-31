@@ -814,6 +814,30 @@ void run_halves(int columns, std::uint32_t seed, int kK = 4608) {
 
 } // namespace
 
+INFERNIX_OP_TEST(inkling2_invalid_q8) {
+    auto* words = dalloc<std::uint16_t>(16 * 128);
+    auto* codes = dalloc<std::uint8_t>(16 * 128);
+    auto* scales = dalloc<std::uint16_t>(16 * 4);
+    auto* invalid = dalloc<std::uint32_t>(1);
+    int failures = 0;
+    for (const auto quantize : {infernix::ops::quantize_bf16_q8_g32, infernix::ops::quantize_bf16_q8_g32_tiles16}) {
+        for (const std::uint16_t value : {0x3F80U, 0x4B80U, 0x7F80U, 0x7FC0U}) {
+            cuda_check(cudaMemset(words, 0, 16 * 128 * 2), "clear matrix");
+            cuda_check(cudaMemcpy(words + 31, &value, 2, cudaMemcpyHostToDevice), "write sentinel");
+            cuda_check(cudaMemset(invalid, 0, 4), "reset status");
+            (void)quantize(bf16_weight(words, 16, 128), codes, scales, nullptr, invalid);
+            std::uint32_t flag = 0;
+            cuda_check(cudaMemcpy(&flag, invalid, 4, cudaMemcpyDeviceToHost), "read status");
+            failures += (flag != 0) != (value != 0x3F80U);
+        }
+    }
+    cudaFree(words);
+    cudaFree(codes);
+    cudaFree(scales);
+    cudaFree(invalid);
+    return failures;
+}
+
 INFERNIX_OP_TEST(inkling2_projections) {
     const std::vector<Case> cases = {
         {"K2 of a full visit (8 segments, 3 inputs)", 2304, false,

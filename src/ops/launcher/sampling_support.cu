@@ -61,15 +61,20 @@ struct Row {
 
 // Equal bins of [lo, hi], the best value in bin 0: monotone in x, and lo and hi fall into different bins unless equal.
 struct Bins {
-    float hi, scale, unit;
+    float hi, scale, unit, lower;
     bool tied;
 
-    __device__ __forceinline__ Bins(float lo, float top) : hi(top), tied(!(lo < top)) {
+    __device__ __forceinline__ Bins(float lo, float top) : hi(top), lower(lo), tied(!(lo < top)) {
         unit  = fmaxf(fabsf(lo), fabsf(top)) > 1e37F ? 0.25F : 1.0F; // the span itself stays finite
         scale = tied ? 0.0F : fminf(static_cast<float>(kBins) / (top * unit - lo * unit), FLT_MAX);
     }
     __device__ __forceinline__ int operator()(float x, int v) const {
-        return tied ? v >> 8 : min(static_cast<int>((hi * unit - x * unit) * scale), kBins - 1);
+        if (tied) { return v >> 8; }
+        // The reciprocal can overflow even for adjacent normal logits. Separate the
+        // endpoints explicitly so each refinement strictly shrinks the range.
+        if (x == lower) { return kBins - 1; }
+        if (x == hi) { return 0; }
+        return min(static_cast<int>((hi * unit - x * unit) * scale), kBins - 1);
     }
 };
 
@@ -187,6 +192,22 @@ __device__ void find_cut(const Row& row, Scratch& s, bool by_weight, U64 amount,
     }
 }
 
+// Exact ceil(p * total) for 0 <= p < 1, with at least one unit retained.
+// The product has at most 82 bits. Even the largest subnormal p needs only one unit.
+__device__ U64 nucleus_weight(float p, U64 total) {
+    if (!(p > 0.0F)) { return 1; }
+    const unsigned bits = __float_as_uint(p);
+    const int shift = 150 - static_cast<int>(bits >> 23);
+    if (shift >= 82) { return 1; }
+    const U64 m = (bits & 0x7FFFFFU) | 0x800000U;
+    const U64 lo = total * m, hi = __umul64hi(total, m);
+    if (shift >= 64) {
+        const int n = shift - 64;
+        return (hi >> n) + (lo != 0 || (hi & ((1ULL << n) - 1)) != 0);
+    }
+    return ((hi << (64 - shift)) | (lo >> shift)) + ((lo & ((1ULL << shift) - 1)) != 0);
+}
+
 __global__ void __launch_bounds__(kThreads, 1)
     support_kernel(const float* __restrict__ logits, std::int32_t physical_rows, std::int32_t domain,
                    SamplingConfig* __restrict__ configs, std::uint32_t* __restrict__ words) {
@@ -228,8 +249,7 @@ __global__ void __launch_bounds__(kThreads, 1)
             __syncthreads();
         }
         if (top_p) {
-            const double wanted = ceil(static_cast<double>(fmaxf(cfg.top_p, 0.0F)) * static_cast<double>(total));
-            find_cut(row, s, true, min(max(static_cast<U64>(wanted), 1ULL), total), lo, hi);
+            find_cut(row, s, true, nucleus_weight(cfg.top_p, total), lo, hi);
             cut_x = s.cut_x, cut_id = s.cut_id;
             __syncthreads();
         }

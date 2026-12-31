@@ -54,7 +54,7 @@ Q8Weights quantize_q8_objects(const artifact::MaterializedArtifact& backing, con
         out.source_bytes += g.bytes;
     }
     out.storage = DeviceBuffer(total);
-    DeviceBuffer invalid(sizeof(std::uint32_t)); // the converter's rounding: a value that is not finite, a scale past FP16
+    DeviceBuffer invalid(sizeof(std::uint32_t)); // shared by all three orders: nonfinite values and FP16 scale overflow
     invalid.fill();
     for (const auto& item : items) {
         const WeightGeometry& g = item.source->geometry;
@@ -72,9 +72,9 @@ Q8Weights quantize_q8_objects(const artifact::MaterializedArtifact& backing, con
                                      reinterpret_cast<std::uint16_t*>(at + item.geometry.scale_offset),
                                      static_cast<std::uint32_t*>(invalid.p), device.stream);
         } else if (item.order == Q8Order::Tiles16) {
-            (void)ops::quantize_bf16_q8_g32_tiles16(source, at, at + item.geometry.scale_offset, device.stream);
+            (void)ops::quantize_bf16_q8_g32_tiles16(source, at, at + item.geometry.scale_offset, device.stream, static_cast<std::uint32_t*>(invalid.p));
         } else {
-            (void)ops::quantize_bf16_q8_g32(source, at, at + item.geometry.scale_offset, device.stream);
+            (void)ops::quantize_bf16_q8_g32(source, at, at + item.geometry.scale_offset, device.stream, static_cast<std::uint32_t*>(invalid.p));
         }
         auto parent      = std::make_unique<WeightParent>();
         parent->geometry = item.geometry;

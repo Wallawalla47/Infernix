@@ -22,7 +22,7 @@ constexpr int kThreads = 256; // eight warps a CTA, one 32-element group a warp 
 template <bool Tiles>
 __global__ void __launch_bounds__(kThreads)
     quantize_kernel(const __nv_bfloat16* __restrict__ src, int k, int padded_k, std::int8_t* __restrict__ codes,
-                    __half* __restrict__ scales) {
+                    __half* __restrict__ scales, std::uint32_t* invalid) {
     const int row = static_cast<int>(blockIdx.x);
     const int warp = static_cast<int>(threadIdx.x) / 32, lane = static_cast<int>(threadIdx.x) % 32;
     const int groups = padded_k / 32;
@@ -33,6 +33,7 @@ __global__ void __launch_bounds__(kThreads)
         for (int o = 16; o > 0; o >>= 1) { m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFU, m, o)); }
         const __half s16 = __float2half_rn(m / 127.0F);
         const float s    = __half2float(s16);
+        if (invalid && (!isfinite(v) || !isfinite(s))) { atomicExch(invalid, 1U); }
         int q            = 0;
         if (s > 0.0F) {
             q = __float2int_rn(v / s);
@@ -66,7 +67,7 @@ std::size_t q8_g32_bytes(std::int32_t n, std::int32_t k) noexcept {
     return static_cast<std::size_t>(n) * padded + static_cast<std::size_t>(n) * (padded / 32) * 2;
 }
 
-Weight quantize_bf16_q8_g32(const Weight& src, void* codes, void* scales, cudaStream_t stream) {
+Weight quantize_bf16_q8_g32(const Weight& src, void* codes, void* scales, cudaStream_t stream, std::uint32_t* invalid) {
     if (!q8_g32_quantizable(src) || codes == nullptr || scales == nullptr ||
         reinterpret_cast<std::uintptr_t>(codes) % 16 != 0 || reinterpret_cast<std::uintptr_t>(scales) % 2 != 0) {
         throw std::invalid_argument("quantize_bf16_q8_g32: needs a 16-byte aligned BF16 Contiguous [n, k] weight (k a "
@@ -74,7 +75,7 @@ Weight quantize_bf16_q8_g32(const Weight& src, void* codes, void* scales, cudaSt
     }
     const int n = src.n, k = src.k, padded_k = padded_columns(k);
     quantize_kernel<false><<<n, kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(src.qdata), k, padded_k,
-                                                       static_cast<std::int8_t*>(codes), static_cast<__half*>(scales));
+                                                       static_cast<std::int8_t*>(codes), static_cast<__half*>(scales), invalid);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         throw std::runtime_error(std::string("quantize_bf16_q8_g32: ") + cudaGetErrorString(e));
     }
@@ -108,7 +109,7 @@ Weight q8_g32_weight(const Weight& src, void* codes, void* scales) {
 
 bool q8_g32_tiles16_quantizable(const Weight& w) noexcept { return q8_g32_quantizable(w) && w.n % 16 == 0; }
 
-Weight quantize_bf16_q8_g32_tiles16(const Weight& src, void* codes, void* scales, cudaStream_t stream) {
+Weight quantize_bf16_q8_g32_tiles16(const Weight& src, void* codes, void* scales, cudaStream_t stream, std::uint32_t* invalid) {
     if (!q8_g32_tiles16_quantizable(src) || codes == nullptr || scales == nullptr ||
         reinterpret_cast<std::uintptr_t>(codes) % 16 != 0 || reinterpret_cast<std::uintptr_t>(scales) % 4 != 0) {
         throw std::invalid_argument("quantize_bf16_q8_g32_tiles16: needs a 16-byte aligned BF16 Contiguous [n, k] weight "
@@ -116,7 +117,7 @@ Weight quantize_bf16_q8_g32_tiles16(const Weight& src, void* codes, void* scales
     }
     const int n = src.n, k = src.k;
     quantize_kernel<true><<<n, kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(src.qdata), k, k,
-                                                      static_cast<std::int8_t*>(codes), static_cast<__half*>(scales));
+                                                      static_cast<std::int8_t*>(codes), static_cast<__half*>(scales), invalid);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         throw std::runtime_error(std::string("quantize_bf16_q8_g32_tiles16: ") + cudaGetErrorString(e));
     }

@@ -28,7 +28,9 @@ namespace infernix::ops {
 // Writes the Q8 form of `src` on `stream`: the codes to `codes` (n * padded_k bytes, 16-byte aligned) and the scales
 // to `scales` (n * padded_k / 16 bytes, 2-byte aligned), neither overlapping src. Returns the Weight describing them
 // (qdata the codes, scales the scale plane, padded_shape[1] = padded_k).
-[[nodiscard]] Weight quantize_bf16_q8_g32(const Weight& src, void* codes, void* scales, cudaStream_t stream);
+// Both orders optionally flag nonfinite inputs or FP16 scale overflow by setting the caller's
+// zero-initialized device word to one. A flagged matrix must not be used.
+[[nodiscard]] Weight quantize_bf16_q8_g32(const Weight& src, void* codes, void* scales, cudaStream_t stream, std::uint32_t* invalid = nullptr);
 
 // The Weight quantize_bf16_q8_g32(src, codes, scales, ...) returns, for codes and scales it has already written
 // (nothing is read or launched).
@@ -41,6 +43,6 @@ namespace infernix::ops {
 // blocks in inkling2 projections_dmma's lane order), for that Op's decode-width reads: the codes to `codes` (n * k
 // bytes, 16-byte aligned) and the scales to `scales` (n * k / 16 bytes, 4-byte aligned). Returns the Weight describing
 // them (padded_shape[1] = k).
-[[nodiscard]] Weight quantize_bf16_q8_g32_tiles16(const Weight& src, void* codes, void* scales, cudaStream_t stream);
+[[nodiscard]] Weight quantize_bf16_q8_g32_tiles16(const Weight& src, void* codes, void* scales, cudaStream_t stream, std::uint32_t* invalid = nullptr);
 
 } // namespace infernix::ops

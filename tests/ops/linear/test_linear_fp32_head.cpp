@@ -159,6 +159,10 @@ int run_case(const HeadCase& head) {
 
 } // namespace
 
+INFERNIX_OP_TEST(bf16_invariant_head) {
+    return run_case({"BF16 [640,2560]", make_bf16_weight, 640, 2560, 631U, true});
+}
+
 INFERNIX_OP_TEST(linear_fp32_head) {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";

@@ -171,6 +171,9 @@ infernix_add_family_op_test(infernix_linear_fp32_head_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_fp32_head.cpp"
   LIBRARIES infernix_linear_test_support)
 
+add_test(NAME infernix_bf16_invariant_head_test COMMAND infernix_ops_linear_test bf16_invariant_head)
+set_tests_properties(infernix_bf16_invariant_head_test PROPERTIES LABELS gpu)
+
 # Windows TMA launches read their descriptors in place from the kernel parameters; these run every TMA
 # family's staged instantiations, the fallback where the parameter block is misaligned, against the same
 # oracles, the staging race probe and the overlap probe.
