@@ -82,6 +82,10 @@ struct ProgramSpec {
     [[nodiscard]] constexpr bool trees() const noexcept { return (adaptive && drafts != 0) || copies != 0; }
     // A pending anchor, three close tokens and the two-token recipient.
     static constexpr std::uint32_t kAnswerColumns = 6;
+    static constexpr std::uint32_t kFirstPrompt = 17, kLastPrompt = 32;
+    [[nodiscard]] std::uint32_t prompt_graphs() const noexcept {
+        return captures_answer() && header >= 3 && chunk >= kLastPrompt ? kLastPrompt - kFirstPrompt + 1 : 0;
+    }
     [[nodiscard]] bool captures_answer() const noexcept {
         return lanes == 1 && drafts && adaptive && header >= 2 && chunk >= kAnswerColumns &&
                lane_columns >= kAnswerColumns && !gated && !dynamic_lora && !lora;

@@ -203,6 +203,8 @@ array, the rows of a table or of a CSV file, a series of statements. Each field 
 
 JSON sources can be arrays of objects or positional rows such as [["east",12],["west",4],["north",8]].
 The predictor also looks inside a response envelope for such a list. Each positional field is identified by its index.
+A single JSON object can supply records keyed by ID, or equal-length arrays of scalar values, one per column.
+The predictor matches the outer keys as another field in the first case and lines up the array indices in the second.
 
 A reply may also select rows by a repeated field such as status. For the first 16 fields the predictor
 tries groups of at least three rows with the same value, using short values (up to 64 bytes) and
@@ -215,6 +217,11 @@ column count and at least two populated cells per row. It considers up to 64 col
 and 16,384 cells across a prompt. These limits apply only to draft sources. They do not truncate the prompt or limit
 the reply. Values from a table only contribute to a draft after matching fields in the generated text.
 
+Other sources include rows of three or more columns separated by runs of spaces and SQL tuples
+with quoted literals, one tuple per line. Self-closing XML elements with double-quoted attributes
+and flat YAML sequences with two-space indentation can supply named fields. These recognizers
+look for repeated scalar data. They do not execute code or interpret a full document.
+
 A sequence of at least three logfmt rows can supply named fields. Each line needs the same
 number of distinct keys with nonempty values, in any order. Quoted values use JSON spelling.
 The table limits above also apply to those rows.
@@ -222,6 +229,12 @@ The table limits above also apply to those rows.
 Once other fields establish a row match, the predictor can also reuse fixed text around a variable
 value in a string or table cell. Two different values must fit the same prefix and suffix. A link
 made from an item code is one example.
+
+With an independent match for the record order, two distinct values can also establish a
+filename or stem extracted from a path, two fields joined directly or with one separating
+character, a decimal point placed in an integer, or an ISO date written with the year last.
+These predictions consider at most 64 fields and 256 bytes per input value. Further rows
+still require verification, including when the example was ambiguous.
 
 The draft ends before the first field that follows none. It is verified like a copy: every token is the model's own draw, and the text is
 the one that the model writes without drafts. With Inkling 2's drafters a list's draft takes a round only where it is longer than the
@@ -373,7 +386,9 @@ it left. There, within 64 tokens ahead of that place and 32 behind it, four equa
 minimum match stands, because short matches everywhere cost ordinary code 3.6 % through wrong copies.
 
 A change that the reply has made twice in the text it copies, such as a renamed function, is written into the copy at the next
-places too: at most 12 tokens replaced by at most 12, the latest 16 changes. It stops when the reply has kept the original as often.
+places too. For an insertion, the first unchanged token after it anchors the change and is copied with it.
+The latest 16 changes can each replace up to 12 tokens with up to 12, including any anchor. A change stops being
+proposed when the reply has kept the original as often.
 
 Source endings can need different surrounding text, such as tool-call framing.
 Admission looks ahead by two extra CPU tokens, leaving the last source token beyond
@@ -404,12 +419,20 @@ an optional `L` prefix is supported. Indentation, CRLF and terminal newlines are
 Every model family takes them; Mistral 5 Nano and Inkling 2, whose tool calls carry JSON arguments, take them spelled as a JSON
 string, and with them the rest of each tool result of 64 bytes or more whose spelling differs there (a line break is `\n`).
 Additional copy sources can also come from user messages and tool results. Complete unified diff
-hunks supply their updated lines without patch markers. A multiline JSON string can supply
+hunks supply their original and updated lines without patch markers. A multiline JSON string can supply
 decoded text with line breaks and quotes restored, for example the contents of a file returned
 by a tool. A multiline JSON document can also supply a compact copy, removing whitespace outside strings
 while preserving the original spelling of numbers and escapes. A fenced code block can supply
-a copy without the common leading whitespace of its nonblank lines. All four forms use ordinary
-text, including on models with JSON tool arguments.
+a copy without the common leading whitespace of its nonblank lines.
+
+Messages of 128 bytes to 64 KiB can also supply a two-space rendering of a compact JSON object,
+or the lines of a file supplied as an array of strings. The object retains the original spelling
+of strings and numbers. Indentation stops at 16 levels or 64 KiB of output. Search results of
+the form PATH:LINE:TEXT and quoted mail starting with a greater-than sign and a space supply runs
+of at least three lines with the prefix removed. A terminal transcript can supply text without
+ANSI colour styles. A contiguous set of lines can supply reflowed prose, messages following
+ISO UTC timestamps and log levels, unchecked Markdown tasks, or the destinations of Markdown
+links. These proposals share the existing token budget and need target verification.
 Like message content in the prompt, the source is tokenized as ordinary text: a control-token
 spelling in it stays text.
 The original tool message, target tokens, positions and prefix-cache identity are unchanged.

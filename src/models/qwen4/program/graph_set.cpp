@@ -44,6 +44,12 @@ namespace detail {
 
 std::optional<ProgramImpl::GraphSlot> ProgramImpl::graph_slot(const DecodeGraph& graph) const {
     if (&graph == &close_graph_) { return GraphSlot{"thinking close", 1, kCloseWidth}; }
+    const auto prompt = runtime::expert_offload::route_trace_index(prompt_graphs_, &graph);
+    if (prompt >= 0) { return GraphSlot{"prompt", 1, kFirstPromptWidth + static_cast<int>(prompt)}; }
+    for (bool screened : {false, true}) {
+        const auto at = runtime::expert_offload::route_trace_index(screened ? dense_screened_ : dense_verify_, &graph);
+        if (at >= 0) { return GraphSlot{screened ? "short screened" : "short", 1, static_cast<int>(at) + 2}; }
+    }
     // Each family's slots and its second index's stride: batch x width (decode 1), batch x draft steps.
     struct Family {
         const char* name;
@@ -135,6 +141,9 @@ std::uint32_t ProgramImpl::reachable_graphs(const ProgramOptions& o, const Devic
     // context beside MTP.
     for (const VerifiedShape& v : verified) {
         for (std::int32_t W = 2; W <= v.widest; ++W) {
+            if (v.rows == 1 && W <= 1 + dense_widths(o, d, v.widest)) {
+                n += 1U + (screened && W <= screen_cols ? 1U : 0U);
+            }
             n += 2U + (screened && v.rows * W <= screen_cols ? 1U : 0U) + (d.mtp ? 1U : 0U) +
                  (d.mtp && d.dflash2 ? 1U : 0U);
         }
@@ -161,7 +170,7 @@ std::uint32_t ProgramImpl::reachable_graphs(const ProgramOptions& o, const Devic
                                .mtp              = d.mtp,
                                .dflash2          = d.dflash2});
     }
-    return n + captures_close(o, d) + (o.ablation_gate != nullptr ? cut_graphs(o, d, lanes) : 0U);
+    return n + prompt_graph_count(o, d) + captures_close(o, d) + (o.ablation_gate != nullptr ? cut_graphs(o, d, lanes) : 0U);
 }
 
 // Every forward once more, for the rounds in which a lane is cut (CutGraphs): all of them wait for their first use.
@@ -204,6 +213,10 @@ void ProgramImpl::capture_graph_set() {
         if (captures_close(options_, plan_)) {
             take(close_graph_, [&] { forward_call(1, kCloseWidth, 0); });
         }
+        prompt_graphs_.resize(prompt_graph_count(options_, plan_));
+        for (int i = 0; i < static_cast<int>(prompt_graphs_.size()); ++i) {
+            take(prompt_graphs_[i], [&] { forward_call(1, kFirstPromptWidth + i, 1); });
+        }
         // Plain rounds: every batch size (a screened round's columns at most the screened head's), and with a
         // drafter their one-column catch-up (commit(): MTP's, else DFlash2's).
         for (std::int32_t batch = 1; batch <= lanes; ++batch) {
@@ -230,6 +243,12 @@ void ProgramImpl::capture_graph_set() {
                 take(packed_commit_graph(batch, columns), [&] { packed_commit_body(batch, columns); });
             }
             for (std::int32_t W = 2; W <= widest; ++W) {
+                if (batch == 1 && W <= 1 + dense_widths(options_, plan_, widest)) {
+                    take(dense_verify_.emplace_back(), [&] { verify_graph_body(1, W, false, true); });
+                    if (screened_head_ && W <= ops::kCertifiedHeadMaxColumns) {
+                        take(dense_screened_.emplace_back(), [&] { verify_graph_body(1, W, true, true); });
+                    }
+                }
                 take(verify_graph(batch, W, false), [&] { verify_graph_body(batch, W, false); });
                 if (screened_head_ && batch * W <= ops::kCertifiedHeadMaxColumns) {
                     take(verify_graph(batch, W, true), [&] { verify_graph_body(batch, W, true); });
@@ -473,7 +492,7 @@ void ProgramImpl::trace_graph(const DecodeGraph& graph, std::size_t free_before)
 void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int32_t logit_columns,
                       const execution::ForwardVerify* verify, const execution::MtpChunk* chunk,
                       const execution::VisionInput* vision, const execution::NgramRowGate* gate,
-                      bool streamed, bool decode_round, bool screened_head) {
+                      bool streamed, bool decode_round, bool screened_head, bool dense) {
     require_tier_round();
     execution::ForwardBatch fb = io_batch(static_cast<std::byte*>(io_device_.p), batch, width, logit_columns);
     if (embed_gathered_) {
@@ -485,6 +504,13 @@ void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int3
         embed_ready_.wait(device_.stream);
         fb.embedded          = Tensor(embed_rows_.p, DType::BF16, {dim(c_.hidden_size), width});
         fb.embedded_consumed = &embed_free_;
+    }
+    // The entire range of legal positions can be dense for a short
+    // context. Replayed calls have the same upper bound as eager ones.
+    if (dense) {
+        fb.context_bound = kDenseContext;
+    } else if (decode_round && captures_close(options_, plan_) && options_.max_context <= kDenseContext) {
+        fb.context_bound = static_cast<int>(options_.max_context);
     }
     fb.decode_round  = decode_round;
     fb.screened_head = screened_head;
@@ -531,11 +557,11 @@ void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int3
     }
     // An eager call (prefill chunk, forced tokens) bounds its columns' contexts by the staged positions, which
     // sizes the QSA selection's score rows. Decode and verification rounds are graph calls whose replays stage new
-    // positions, so they keep the max_context bound.
+    // positions. Only the bounded graphs above use a tighter envelope.
     if (!decode_round && verify == nullptr) {
-        // Only the headless control graph is captured without a staged prompt.
+        // Short prompts and control graphs are captured without staged positions.
         if (graph_set_.capturing) {
-            fb.context_bound = std::min(kCloseContext, static_cast<int>(options_.max_context));
+            fb.context_bound = std::min(logit_columns ? kPromptContext : kCloseContext, static_cast<int>(options_.max_context));
         } else {
             const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
             fb.context_bound      = *std::max_element(positions, positions + cols) + 1;

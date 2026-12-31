@@ -1,5 +1,6 @@
 #include "runtime/engine/mistral5_instance.h"
 
+#include "core/paged_kv_storage.h"
 #include "core/startup.h"
 #include "core/temporary_switches.h"
 #include "artifact/formats.h"
@@ -547,6 +548,12 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         ? m::proposal_stages(static_cast<int>(o.speculative.draft_tokens)) : 0;
     const bool close = m::close_graph(static_cast<int>(o.max_concurrency), stages != 0, o.dynamic_ablation,
                                       static_cast<int>(o.max_context), static_cast<int>(o.prefill_chunk));
+    // Same eligibility as plan_program's separate state for tail_tap.
+    const int taps = close && candidate(o, FastPath::FreeCacheResume) && o.context_cache.enabled &&
+                     !o.expert_a4_activations && !kv_storage_has_exact_window(o.kv_cache) &&
+                     m::tap_graphs(static_cast<int>(o.max_context), static_cast<int>(o.prefill_chunk)) ? m::kTapGraphs : 0;
+    const int prompts = close && m::prompt_graphs(static_cast<int>(o.max_context), static_cast<int>(o.prefill_chunk))
+                            ? m::kPromptGraphs : 0;
     const auto graphs = o.use_cuda_graph ? static_cast<unsigned>(m::decode_graph_count(
         static_cast<int>(o.max_concurrency), plan.draft
             ? static_cast<int>(o.speculative.draft_tokens) : 0,
@@ -558,9 +565,13 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                                   o.speculative.draft_tree_nodes[0] ? o.speculative.draft_tokens : 0U)),
         stages, o.dynamic_lora(),
         m::pair_copy_depths(static_cast<int>(o.max_concurrency), static_cast<int>(o.speculative.ngram_draft_tokens),
-                            static_cast<int>(o.max_context))) + close) : 0U;
+                            static_cast<int>(o.max_context))) + close + prompts + taps) : 0U;
     // With --gpu-step-trace 26 graphs took 366 MiB, 14 each (two lanes, --spec auto; RTX 5090, 2026-12-26): 20 a graph then.
-    const auto graph_allowance = graphs * expert_offload::graph_executable_bytes(5);
+    // The two-segment snapshot calls add about 100 MiB for 16 graphs
+    // (234 MiB total). Price each as one and a half ordinary captures
+    // in both the fixed-pool and elastic planners.
+    const auto graph_units = graphs ? graphs + (taps + 1) / 2 : 0U;
+    const auto graph_allowance = graph_units * expert_offload::graph_executable_bytes(5);
     const auto fixed_room = after > headroom ? after - headroom : 0;
     const auto budget = fixed_room > graph_allowance ? fixed_room - graph_allowance : 0;
     const auto ram = pinned + plan.direct.later_pinned_bytes;
@@ -650,7 +661,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         const auto bytes = Cache::table_bytes(shape, layout.columns()) +
                            (streamed ? keys * sizeof(const std::uint8_t*) : 0);
         const auto sizing = expert_offload::size_expert_frames(vram, {
-            .headroom = frame_headroom, .elastic = elastic, .graphs = graphs,
+            .headroom = frame_headroom, .elastic = elastic, .graphs = graph_units,
             .fixed = required + layout.device_bytes() + bytes + (elastic ? graph_allowance : 0),
             .frame_bytes = stride, .max_frames = Cache::max_frames(shape)});
         const auto slack = expert_offload::pool_slack_frames(1, Cache::kChunkBytes, stride);

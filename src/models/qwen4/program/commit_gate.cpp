@@ -80,12 +80,24 @@ void ProgramImpl::run(std::int32_t batch, std::int32_t width, std::int32_t logit
     // Its fallback allocation can fail the call (RecoverableExecutionError). The plan reads the split flag.
     wide.emplace(*this, batch * width, testing::WideSite::Call,
                  batch * width > plan_.static_columns ? planned_call(batch, width, logit_columns, chunk) : 0);
-    // Capture is for an ordinary headless call with no temporary
-    // pointers. A forced span stages sequential positions.
-    if (control && width == kCloseWidth && close_graph_.executable.ready() &&
-        *reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions) + width <= kCloseContext &&
-        !embed_gathered_ && !walk_.active && !block_call_.runs && next_waits_[0].empty() && next_waits_[1].empty()) {
-        close_graph_.executable.launch(s);
+    // Single sequences with consecutive positions, fixed device inputs and
+    // no temporary views can replay the exact final prompt or control shape.
+    DecodeGraph* replay = nullptr;
+    if (control && width == kCloseWidth) {
+        replay = &close_graph_;
+    } else if (width >= kFirstPromptWidth && width - kFirstPromptWidth < static_cast<int>(prompt_graphs_.size()) &&
+               batch == 1 && logit_columns == 1 && !chunk && !vision && !streamed && !gate && !scoring_) {
+        replay = &prompt_graphs_[width - kFirstPromptWidth];
+    }
+    if (replay && replay->executable.ready() &&
+        *reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions) + width <= (control ? kCloseContext : kPromptContext) &&
+        !embed_gathered_ && !walk_.active && !block_call_.runs && !block_call_.columns) {
+        // The drafter's event follows every layer's restore or copy-out.
+        for (const auto events : next_waits_) {
+            if (!events.empty()) { CUDA_CHECK(cudaStreamWaitEvent(s, events.back(), 0)); }
+        }
+        next_waits_ = {};
+        replay->executable.launch(s);
     } else {
         forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed);
     }

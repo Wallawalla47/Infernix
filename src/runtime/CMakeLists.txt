@@ -20,6 +20,7 @@ add_library(infernix_runtime_support STATIC
   prefix_cache/source_policy.cpp
   prefix_cache/tap_planner.cpp
   speculative/ngram.cpp
+  speculative/ngram_listings.cpp
   speculative/record_predictor.cpp
 )
 infernix_internal_includes(infernix_runtime_support)

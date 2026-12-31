@@ -663,7 +663,11 @@ private:
         if (left_.source != 0 && source >= left_.source && source - left_.source <= kResumeAhead && end_ > left_.own &&
             left_.source >= live_begin()) {
             const std::uint64_t run = std::min<std::uint64_t>({matched, source - left_.source, end_ - left_.own});
-            learn(left_.source, source - run, left_.own, end_ - run);
+            // An insertion has no replaced token. Anchor it at the first
+            // unchanged token after the edit in the rejoined source.
+            // This also gives carry() a nonzero distance to advance.
+            const auto anchor = source - run == left_.source && end_ - run > left_.own && run >= 1 ? 1U : 0U;
+            learn(left_.source, source - run + anchor, left_.own, end_ - run + anchor);
             left_ = {};
         } else if (end_ - left_.own > kResumeAhead) {
             left_ = {};
@@ -675,7 +679,6 @@ private:
     }
 
     void learn(std::uint64_t from, std::uint64_t from_end, std::uint64_t to, std::uint64_t to_end) const {
-        // An insertion has no word of the source to know its next place by.
         if (from == from_end || from_end - from > kChangeTokens || to_end - to > kChangeTokens) { return; }
         Change change;
         for (; from < from_end; ++from) { change.from.push_back(at(from)); }

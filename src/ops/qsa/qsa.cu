@@ -61,6 +61,12 @@ void check_launch(const char* what) {
     }
 }
 
+// Keep the small initialization on the SMs in a captured sequence.
+__global__ void dense_counts(std::int32_t* counts, int columns) {
+    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < static_cast<unsigned>(columns)) { counts[i] = -1; }
+}
+
 bool contiguous(const Tensor& t, DType dtype) {
     return t.data != nullptr && t.dtype == dtype && t.is_contiguous();
 }
@@ -1530,7 +1536,8 @@ void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
     if (geometry.ratio != 1 && counts == nullptr) { // every column dense, said in an array: a null check costs this kernel spills
         selected = ws.selected;
         counts   = ws.counts;
-        CUDA_CHECK(cudaMemsetAsync(ws.counts, 0xFF, sizeof(std::int32_t) * static_cast<std::size_t>(columns), stream));
+        dense_counts<<<(columns + 31) / 32, 32, 0, stream>>>(ws.counts, columns);
+        check_launch("dense counts");
     }
     // gridDim.z holds 65,535 blocks: a wider call takes the prompt route (every shipped geometry has it).
     require(columns <= kMaxGridRows, "a call of more than 65,535 columns needs the prompt route");

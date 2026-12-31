@@ -2,6 +2,7 @@
 #include "runtime/speculative/ngram_listings.h"
 
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -191,7 +192,7 @@ int main() {
                 return count;
             };
             for (const bool tree : {false, true}) {
-                for (const std::vector<int>& name : {std::vector<int>{51, 52}, std::vector<int>{51}, std::vector<int>{51, 52, 53, 54}, std::vector<int>{}}) {
+                for (const std::vector<int>& name : {std::vector<int>{51, 52}, std::vector<int>{51}, std::vector<int>{51, 52, 53, 54}, std::vector<int>{}, std::vector<int>{51, 41, 42}}) {
                     // The fewest rounds that write the text (sixteen tokens each), and what two changes cost to learn: their own tokens and
                     // the few behind them that say where the copy goes on.
                     const int unchanged = kLines * 10, two = static_cast<int>(old_name.size()), changed = static_cast<int>(name.size()), learnt = 2 * (changed + 6);
@@ -529,6 +530,42 @@ int main() {
                     "JSON compaction changed a string or number");
             require(rs::listing_sources(formatted + "trailing", ChatRole::User, ListingText::Raw).empty(),
                     "invalid JSON document compacted");
+            const auto sources = [](const std::string& s) {
+                return rs::listing_sources(s, ChatRole::User, ListingText::Raw);
+            };
+            const auto obj = "{\"label\":\"" + pad + " \\\"{,}\\\"\",\"items\":[-0.3E+4,{ }],\"b\":true,\"z\":null}";
+            const auto pretty = "{\n  \"label\": \"" + pad + " \\\"{,}\\\"\",\n  \"items\": [\n    -0.3E+4,\n    {}\n  ],\n  \"b\": true,\n  \"z\": null\n}";
+            require(sources(obj) == std::vector<std::string>{pretty} && sources(obj + "]").empty(), "JSON indentation lost lexemes");
+            const auto file = "[\"a\",\"" + pad + "\",\"\",\"  " + pad + "\"]";
+            require(sources(file) == std::vector<std::string>{"a\n" + pad + "\n\n  " + pad + "\n"}, "file array lost line boundaries");
+            require(sources(file.substr(0, file.size() - 1) + ",5]").empty(), "mixed array copied");
+            const auto excerpt = pad + "\n  " + pad + "\n" + pad;
+            require(sources("> " + pad + "\n>   " + pad + "\n> " + pad) == std::vector<std::string>{excerpt},
+                    "mail quote depth");
+            const auto grep = "x.py:4:" + pad + "\nx.py:10:  " + pad + "\nx.py:21:" + pad;
+            require(sources(grep) == std::vector<std::string>{excerpt} && sources("z" + grep).empty(), "search file boundary");
+            const std::string prose = "The garden team will open the orchard before the afternoon workshop";
+            require(sources(prose + "\r\n" + prose + "\n" + prose + "\n" + prose + "\n\nAfter lunch.") ==
+                        std::vector<std::string>{prose + " " + prose + " " + prose + " " + prose}, "paragraph boundary");
+            std::string logs, tasks, links, messages, targets;
+            for (int i = 0; i < 4; ++i) {
+                const auto task = "Prepare the inventory for site " + std::to_string(i);
+                const auto url = "https://example.org/schedules/" + std::to_string(i);
+                messages += task + "\n";
+                targets += url + "\n";
+                logs += "2024-05-02T13:45:27.343Z INFO " + task + "\r\n";
+                tasks += "- [x] old item\n- [ ] " + task + "\n";
+                links += "- [schedule](" + url + ")\n";
+            }
+            require(sources(logs) == std::vector<std::string>{messages}, "log prefix");
+            require(sources(tasks) == std::vector<std::string>{messages}, "completed tasks included");
+            require(sources(links) == std::vector<std::string>{targets}, "link target extraction");
+            const auto styled = "\x1b[1;33m" + pad + "\x1b[0m:\x1b[31m" + pad + "\x1b[m";
+            require(sources(styled) == std::vector<std::string>{pad + ":" + pad} && sources(styled + "\x1b[2J").empty(),
+                    "terminal style extraction");
+            const auto removed = "@@ -8,3 +8,0 @@\n-" + pad + "\n-  " + pad + "\n-" + pad;
+            require(sources(removed) == std::vector<std::string>{excerpt} && sources(removed.substr(0, 9)).empty(),
+                    "previous version of a deleted hunk");
             const auto block = "```python\n    if ok:\n        " + pad + "\n\n    done()\n```";
             require(rs::listing_sources(block, ChatRole::User, ListingText::Raw) ==
                         std::vector<std::string>{"if ok:\n    " + pad + "\n\ndone()\n"}, "dedent lost relative spacing");

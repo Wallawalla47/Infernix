@@ -274,7 +274,13 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     // With the header's columns, which most replies keep. A rejected one's row lies past the lane's end, where the reply's own replaces it.
     const std::uint32_t column = drafter_ ? first_context_column(l, count) : first + count;
     if (column < first + count) { call.taps = taps(); }
-    if (captured_answer) { graphs_.back()->launch(device_.stream); }
+    // Above 16 rows and through four key tiles eager attention does
+    // not split. Each graph has exactly the same header and taps.
+    if (prompt && !graphs_.empty() && plan_.spec.prompt_graphs() && first + width <= 256 &&
+        width >= ProgramSpec::kFirstPrompt && width <= ProgramSpec::kLastPrompt && logit_rows == 4 &&
+        header.size() == 3 && !l.media && call.taps && !hidden && !columns && !probe) {
+        graphs_[widths_.size() + width - ProgramSpec::kFirstPrompt]->launch(device_.stream);
+    } else if (captured_answer) { graphs_.back()->launch(device_.stream); }
     else { trunk_.enqueue(call, plan_.state, backing_, plan_.workspace.bind(backing_), device_.stream); }
     // With a control, commit appends the pending inputs and only the
     // accepted header prefix. The last pending token is the decode anchor.

@@ -158,6 +158,29 @@ void test_prompt_tables() {
     const auto id = [](int i) { return std::to_string(10000 + i * 6181 % 89001); };
     const auto amount = [](int i) { return std::to_string(100 + i * 331 % 899); };
     const auto reply = [&](int i) { return "{\"price\":" + amount(i) + ",\"key\":\"" + id(i) + "\"},\n"; };
+    const auto check = [&](const char* label, const std::string& input) {
+        require(may_hold_records(input), label);
+        expect(label, replay(repeated(40, reply), {input}), 7.0, 0.95);
+    };
+    std::string by_id, ids, costs;
+    for (int i = 0; i < 40; ++i) {
+        if (i) { by_id += ','; ids += ','; costs += ','; }
+        ids += "\"" + id(i) + "\"";
+        costs += amount(i);
+        by_id += "\"" + id(i) + "\":{\"amount\":" + amount(i) + "}";
+    }
+    check("keyed records", "{" + by_id + "}");
+    check("parallel arrays", "{\"id\":[" + ids + "],\"cost\":[" + costs + "]}");
+    check("SQL literals", repeated(40, [&](int i) { return "('" + id(i) + "', 'O''Brien, Anne', " + amount(i) + "),\n"; }));
+    check("aligned columns", repeated(40, [&](int i) { return id(i) + "   New York  " + amount(i) + "\n"; }));
+    check("element attributes", repeated(40, [&](int i) {
+        auto a = "code=\"" + id(i) + "\"", b = "amount=\"" + amount(i) + "\"";
+        return "<entry " + (i % 2 ? a + " " + b : b + " " + a) + " />\n";
+    }));
+    check("flat YAML", repeated(40, [&](int i) { return "- id: '" + id(i) + "'\n  amount: " + amount(i) + "\n"; }));
+    require(!may_hold_records("a  b  c\nd  e  f\ng  h\n") &&
+            !may_hold_records("<x id=\"1\" n=\"2\"/>\n<y id=\"2\" n=\"8\"/>\n<x id=\"3\" n=\"4\"/>\n") &&
+            !may_hold_records("- a: 1\n  a: 2\n- a: 2\n  a: 4\n- a: 8\n  a: 4\n"), "broken record boundaries");
     const auto records = [&](bool positional) {
         std::string result = "{\"result\":{\"rows\":[";
         for (int i = 0; i < 40; ++i) {
@@ -184,6 +207,25 @@ void test_prompt_tables() {
         return "{\"cost\":" + amount(i) + ",\"link\":\"https://example.org/art/" + id(i) + "/edit\"},\n";
     });
     expect("links made from a field", replay(links, {records(false)}), 7.0, 0.95);
+    // A matching ID establishes the order independently of the derived
+    // value. The outputs below come from their original components.
+    const auto project = [&](const char* label, auto field, auto want) {
+        const auto prompt = repeated(40, [&](int i) {
+            return "{\"id\":\"" + id(i) + "\"," + field(i) + "}\n";
+        });
+        const auto outcome = repeated(40, [&](int i) {
+            return "{\"id\":\"" + id(i) + "\",\"data\":\"" + want(i) + "\"}\n";
+        });
+        expect(label, replay(outcome, {prompt}), 7.0, 0.95);
+    };
+    project("filename", [&](int i) { return "\"path\":\"/root/" + id(i + 2) + "/ab" + amount(i) + ".h\""; },
+            [&](int i) { return "ab" + amount(i) + ".h"; });
+    project("joined fields", [&](int i) { return "\"a\":\"" + id(i + 1) + "\",\"b\":\"" + amount(i) + "\""; },
+            [&](int i) { return id(i + 1) + "-" + amount(i); });
+    project("scaled prices", [&](int i) { return "\"cents\":" + amount(i); },
+            [&](int i) { return amount(i).substr(0, 1) + "." + amount(i).substr(1); });
+    project("date order", [&](int i) { return "\"date\":\"2" + amount(i) + "-04-23\""; },
+            [&](int i) { return "23/04/2" + amount(i); });
     const auto filtered = repeated(80, [&](int i) {
         const bool open = (i % 2 == 0) != (i % 10 == 4 || i % 10 == 5);
         return "{\"key\":\"" + id(i) + "\",\"price\":" + amount(i) +

@@ -138,7 +138,11 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
         stage_masks(batch, [&](std::int32_t b) { return round.begin(b); }, [&](std::int32_t b) { return std::span<const TokenId>(drafts_[b]); });
     }
     choose_cut_round(lanes);
-    DecodeGraph& graph  = verify_graph(round, screened);
+    auto& short_calls = screened ? dense_screened_ : dense_verify_;
+    const bool dense = batch == 1 && !round.packed() && round.width >= 2 &&
+                       round.width - 2 < static_cast<int>(short_calls.size()) &&
+                       positions.front() <= kDenseContext - round.width;
+    DecodeGraph& graph = dense ? short_calls[round.width - 2] : verify_graph(round, screened);
     const bool gated    = graph.executable.ready();
     if (!gated) {
         read_rows();
@@ -153,7 +157,10 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     if (cpu_service_) { cpu_service_->wake(); } // its first request comes within this round
     settle_round(); // a deferred update precedes the next forward
     residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
-    replay(graph, [&] { verify_graph_body(round, screened); });
+    replay(graph, [&] {
+        if (dense) { verify_graph_body(1, round.width, screened, true); }
+        else { verify_graph_body(round, screened); }
+    });
     if (gated) { read_behind_gate(lanes_[lanes[0]], word, io_prefix(columns_in_all) - io_layout_.ngram, read_rows); }
     residency_->enqueue_route_download(s, columns_in_all);
 

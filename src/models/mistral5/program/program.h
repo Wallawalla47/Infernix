@@ -72,6 +72,19 @@ inline bool close_graph(int lanes, bool automatic, bool gated, int context, int 
     return lanes == 1 && automatic && !gated && context >= 3 && chunk != 1;
 }
 
+// Short resumed turns use fixed slots ahead of the final close graph.
+inline constexpr int kFirstTapGraph = 25, kLastTapGraph = 40;
+inline constexpr int kTapGraphs = kLastTapGraph - kFirstTapGraph + 1;
+inline bool tap_graphs(int context, int chunk) noexcept {
+    return context > kLastTapGraph && (!chunk || chunk >= kLastTapGraph);
+}
+inline constexpr int kFirstPromptGraph = 8;
+inline constexpr int kLastPromptGraph = 24;
+inline constexpr int kPromptGraphs = kLastPromptGraph - kFirstPromptGraph + 1;
+inline bool prompt_graphs(int context, int chunk) noexcept {
+    return context > kLastPromptGraph && (!chunk || chunk >= kLastPromptGraph);
+}
+
 // How many of kPairCopies a round of two requests can copy to.
 inline int pair_copy_depths(int lanes, int copies, int context) {
     return lanes < 2 || context <= kMaxDrafts + 2 ? 0 : static_cast<int>(std::ranges::count_if(kPairCopies, [&](int k) { return k <= copies; }));
@@ -429,6 +442,11 @@ private:
              runtime::TokenMaskProvider* masks = nullptr, bool copied = false,
                  const DraftPaths* paths = nullptr, std::span<const PinnedUpload> beside = {}, int tap = 0);
     std::span<GdpState> prompt_state(int slot, std::span<GdpState> views);
+    std::span<GdpState> tail_views(std::span<GdpState> before, std::span<GdpState> storage);
+    bool captures_taps() const noexcept {
+        return plan_.captures_close() && plan_.tail_state.bytes && plan_.free_resume &&
+               tap_graphs(plan_.context, plan_.chunk);
+    }
     int adjacent_boundary(const Lane& l, int first) const noexcept;
     int pair_boundaries(Lane& l, int first) noexcept;
     [[nodiscard]] bool shares_boundaries(SequenceHandle s) const noexcept;

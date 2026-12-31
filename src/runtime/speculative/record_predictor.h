@@ -78,11 +78,19 @@ private:
         [[nodiscard]] const std::string* value(std::ptrdiff_t record, std::uint32_t field) const;
     };
     // The list's field that a column of the reply's records is made from: the piece at `at` is that of record `record`.
+    enum class Projection : std::uint8_t { Direct, Filename, Stem, Join, Decimal, DayFirst, MonthFirst };
     struct Source {
         std::int32_t field = -1;
         std::uint16_t prefix = 0, suffix = 0; // fixed bytes around the field in the piece at 'at'
         std::size_t at     = 0;
-        std::size_t record = 0;
+        std::uint32_t record = 0; // the same index as List::places
+        Projection projection = Projection::Direct;
+        char separator = 0; // join delimiter, date separator or number of decimal places
+        std::uint16_t other = 0; // second field of a join
+
+        [[nodiscard]] std::optional<std::string> render(const List& list, std::ptrdiff_t row) const;
+        [[nodiscard]] bool infer(const List& list, std::ptrdiff_t row, std::ptrdiff_t step,
+                                 std::string_view now, std::string_view before);
     };
 
     [[nodiscard]] std::string_view text(const Piece& piece) const noexcept {

@@ -105,9 +105,60 @@ int main(int argc, char** argv) {
             options.fast_paths = true;
             options.fast_path_candidates = {FastPath::PromptHeaders};
             options.kv_cache = KvCacheStorage::Int8Group64;
+            // Compare the same offered header with and without CUDA
+            // graphs. Dropping the header changes the verification
+            // schedule after rejection on the fast route.
+            std::vector<std::vector<TokenId>> proposals, answers;
+            const auto headers = [&](Driver& driver, bool eager) {
+                std::size_t trial = 0;
+                for (const float temperature : {0.0F, 0.7F}) {
+                    for (int count : {13, 14, 29, 30}) {
+                        const auto generate = [&](std::vector<TokenId> header) {
+                            Request r;
+                            r.ids.assign(text.begin(), text.begin() + count);
+                            r.tokens = 20;
+                            r.sampling.temperature = temperature;
+                            r.sampling.top_k = 20;
+                            r.sampling.seed = 42;
+                            r.header = std::move(header);
+                            driver.start(r, 0);
+                            Request* const row = &r;
+                            driver.run({&row, 1});
+                            return r;
+                        };
+                        if (eager) {
+                            const auto first = generate({});
+                            proposals.push_back({first.out.at(0), first.out.at(1), first.out.at(2)});
+                        }
+                        auto header = proposals.at(trial / 2);
+                        for (const bool reject : {false, true}) {
+                            if (reject) { header.back() = header.back() == 1000 ? 1001 : 1000; }
+                            const auto got = generate(header);
+                            if (got.first != (reject ? 3U : 4U)) { throw std::runtime_error("wrong prompt header acceptance"); }
+                            if (eager) {
+                                answers.push_back(got.out);
+                            } else {
+                                Request want;
+                                want.out = answers.at(trial);
+                                same(want, got, "short prompt width " + std::to_string(count + 3) +
+                                                (reject ? " rejected" : " accepted"));
+                            }
+                            ++trial;
+                        }
+                    }
+                }
+            };
+            {
+                auto eager = options;
+                eager.use_cuda_graph = false;
+                const auto load = construct_muse_glimmer(eager, device);
+                Driver driver(*load.instance->program, load.instance->frontend);
+                headers(driver, true);
+            }
             const auto controlled = construct_muse_glimmer(options, device);
             Program& program = *controlled.instance->program;
             Driver driver(program, controlled.instance->frontend);
+            headers(driver, false);
             for (const float temperature : {0.0F, 0.7F}) {
                 const auto run = [&](std::vector<TokenId> recipient, std::size_t draws, bool replay) {
                     Request r;

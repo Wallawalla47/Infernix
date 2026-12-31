@@ -59,7 +59,7 @@ std::uint32_t graph_count(const ProgramSpec& spec) {
     const std::uint32_t calls = widths * spec.lanes + trees, stock = spec.dynamic_lora ? calls : 0; // of a call without the adapter's terms
     if (spec.drafts == 0) { return calls + stock; }
     // Each call and the drafter's commit of it; its proposals, and the stores of the trees' paths.
-    return 2 * calls + stock + spec.captures_answer() + spec.lanes * (trees != 0 ? static_cast<std::uint32_t>(kDraftDepths.size()) + 1 : 1);
+    return 2 * calls + stock + spec.captures_answer() + spec.prompt_graphs() + spec.lanes * (trees != 0 ? static_cast<std::uint32_t>(kDraftDepths.size()) + 1 : 1);
 }
 
 // Bounds of what 20 starts took (RTX 5090, 29 December 2026, INT8 KV), MiB used:
@@ -306,6 +306,36 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
     };
     for (const std::uint32_t width : widths_) {
         for (std::uint32_t batch = 1; batch <= plan_.spec.lanes; ++batch) { graphs.push_back(captured(batch, width, false)); }
+    }
+    for (std::uint32_t i = 0; i < plan_.spec.prompt_graphs(); ++i) {
+        const auto width = ProgramSpec::kFirstPrompt + i;
+        auto graph = std::make_unique<CallGraph>();
+        TrunkCall call;
+        call.width      = width;
+        call.words      = {static_cast<int*>(plan_.prompt_words.bind(backing_).data), width};
+        call.tables     = static_cast<const int*>(plan_.state.tables.bind(backing_).data);
+        call.replayed   = true;
+        call.logits     = logits(4);
+        call.taps       = taps();
+        call.terms      = plan_.spec.terms;
+        call.head_terms = plan_.spec.head_terms;
+        call.int8_scores = plan_.spec.int8_scores;
+        call.pv8        = plan_.spec.pv8;
+        call.a8         = plan_.spec.a8;
+        call.mlp_terms  = plan_.spec.mlp_terms;
+        call.fine_terms = call.mlp_terms == 3;
+        call.selection  = TrunkCall::Selection::Stock;
+        for (std::size_t part = 0; part < graph->parts.size(); ++part) {
+            auto& [definition, executable] = graph->parts[part];
+            call.begin = part ? CallGraph::kFirstLayers : 0;
+            call.end = part ? kTargetLayers : CallGraph::kFirstLayers;
+            definition.capture(device_.stream, [&] {
+                trunk_.enqueue(call, plan_.state, backing_, plan_.workspace.bind(backing_), device_.stream);
+            });
+            executable.instantiate(definition);
+            executable.upload(device_.stream);
+        }
+        graphs.push_back(std::move(graph));
     }
     if (plan_.spec.captures_answer()) {
         graphs.push_back(capture_variant(1, ProgramSpec::kAnswerColumns, false, true, true));

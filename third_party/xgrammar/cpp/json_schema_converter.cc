@@ -1805,6 +1805,30 @@ JSONSchemaConverter::JSONSchemaConverter(
   );
 }
 
+Grammar JSONSchemaConverter::ConvertBounded(
+    const SchemaSpecPtr& spec, bool any_order, RefResolver resolver
+) {
+  // No input schema or resolver is retained. Detach the rule storage
+  // before generating the request's root or resolving references.
+  const auto prepare = [](bool permute) {
+    JSONSchemaConverter base(std::nullopt, std::nullopt, true, 32, nullptr, permute);
+    base.AddBasicRules();
+    return base;
+  };
+  const auto& prototype = [&]() -> const JSONSchemaConverter& {
+    if (any_order) {
+      static const auto unordered = prepare(true);
+      return unordered;
+    }
+    static const auto ordered = prepare(false);
+    return ordered;
+  }();
+  auto converter = prototype;
+  converter.builder_.Detach();
+  converter.SetResolver(std::move(resolver));
+  return converter.ConvertRoot(spec);
+}
+
 Grammar JSONSchemaConverter::Convert(const SchemaSpecPtr& spec) {
   AddBasicRules();
   return ConvertRoot(spec);
@@ -4450,6 +4474,9 @@ Grammar JSONSchemaToGrammar(
 
   switch (json_format) {
     case JSONFormat::kJSON: {
+      if (!indent && !separators && any_whitespace && max_whitespace_cnt == 32 && excludes.empty()) {
+        return JSONSchemaConverter::ConvertBounded(spec, any_order, std::move(ref_resolver));
+      }
       JSONSchemaConverter converter(
           indent,
           std::move(separators),

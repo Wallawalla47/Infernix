@@ -662,6 +662,17 @@ the Program captures complete units and validates same-kind updates at startup.
 A speculative unit runs as two Graphs, Forward and Finish: the CPU prepares the constraint masks
 between them, overlapping the target forward, and both share one resource reservation and commit
 boundary.
+In single-lane generation, the graph reserve can also cover exact prompt widths. These calls keep
+their normal input staging, page maps and cache publication. The resident Qwen4 DFlash2 program
+can wait for the last restore and copy events and replay a final 16 to 48 column call through
+position 767. Verification with two to eight columns can use a tighter attention bound within
+the first 1024 positions. A call crossing that limit uses its full-context graph.
+Muse can replay 17 to 32 columns including the proposed three-token header within
+the first 256 positions. Automatic Nano can replay 8 to 24 columns within the first 2048 positions.
+A snapshot before the final Nano input requires a distinct two-segment call, with a separate state
+for the column behind that snapshot. Embeddings and MTP history stay outside these Nano graphs.
+Calls with other shapes or incompatible temporary views keep their ordinary execution.
+
 Length buckets bound the resource scope; the Program does not duplicate the dispatch boundaries of
 the Attention Op's private kernels.
 

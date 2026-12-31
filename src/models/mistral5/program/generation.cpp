@@ -63,7 +63,11 @@ SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift
     // The eager single-row view moves along the resident ramp. A graph
     // always reads a fixed address.
     const bool close = width == 2 && plan_.captures_close() && lane(rows.front()).processed >= lane(rows.front()).prompt;
-    const bool ramp = batch == 1 && !verify && ((width > 1 && !close) || graphs_.empty());
+    static_assert(kLastPromptGraph <= 2 * kMaxVerifyColumns);
+    const bool prompt = width >= kFirstPromptGraph && width <= kLastPromptGraph &&
+                        plan_.captures_close() && prompt_graphs(plan_.context, plan_.chunk);
+    const bool tap = width + 1 >= kFirstTapGraph && width + 1 <= kLastTapGraph && captures_taps();
+    const bool ramp = batch == 1 && !verify && ((width > 1 && !close && !prompt && !tap) || graphs_.empty());
     // Prefill can cross a logical page boundary into a non-adjacent
     // physical group. KV and index writes share this exact slot list.
     std::array<int, kMaxPrefillChunk> physical;
@@ -523,17 +527,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     // The state behind a snapshot is built beside the lane's, which keeps the snapshot's until it is on its way.
     std::array<GdpState, 32> tail;
     std::span<GdpState> behind;
-    if (tap) {
-        auto* at = static_cast<std::byte*>(plan_.tail_state.bind(backing_).data);
-        behind = std::span(tail).first(recurrent.size());
-        for (std::size_t i = 0; i < recurrent.size(); ++i) {
-            behind[i] = recurrent[i];
-            for (Tensor* t : {&behind[i].history, &behind[i].recurrent}) {
-                t->data = at;
-                at += (t->bytes() + 255) / 256 * 256;
-            }
-        }
-    }
+    if (tap) { behind = tail_views(recurrent, tail); }
     std::array<TrunkCall::Segment, 2> pair;
     if (lead < width) {
         // In each layer the second chunk starts from the state and the KV the first one leaves.
@@ -547,6 +541,19 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     const auto segments = std::span<const TrunkCall::Segment>(pair).first(lead < width ? 2 : 0);
     Tensor embedded = !decode && model_.vision ? image_input(rows.front(), ids) : Tensor{};
     run_mapped(rows, sparse, recurrent, segments, embedded, decode, head, masks, copied, paths, {}, behind);
+}
+
+std::span<GdpState> Program::tail_views(std::span<GdpState> recurrent, std::span<GdpState> tail) {
+    auto* at = static_cast<std::byte*>(plan_.tail_state.bind(backing_).data);
+    auto behind = tail.first(recurrent.size());
+    for (std::size_t i = 0; i < recurrent.size(); ++i) {
+        behind[i] = recurrent[i];
+        for (Tensor* t : {&behind[i].history, &behind[i].recurrent}) {
+            t->data = at;
+            at += (t->bytes() + 255) / 256 * 256;
+        }
+    }
+    return behind;
 }
 
 void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCall& sparse, std::span<GdpState> recurrent,
@@ -652,12 +659,25 @@ void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCa
     guess_.reset();
     if (ring.data) { copy_ahead(ring, n); }
     const bool stock = decode && !gated_round(rows);
+    // Only calls with the same backing and prompt arithmetic as capture.
+    // The graph family ends with the tap, ordinary and close shapes in order.
+    const bool fixed_prompt = !decode && head && !paired_ && !wide && !graphs_.empty() &&
+                              plan_.captures_close() && sparse.batch.context_bound <= 2048 &&
+                              lane(rows.front()).processed < lane(rows.front()).prompt && !ring.data && !guess_ &&
+                              (!cache_ || !cache_->reserved_per_layer()) &&
+                              embedded.data == prompt_rows(PromptRows::Embeddings, width).data;
     if (decode && !graphs_.empty()) {
         graph(batch, width, sparse.batch.context_bound, copied, paths != nullptr, stock).launch(stream);
     } else if (!decode && head && width == 2 && plan_.captures_close() && !graphs_.empty() &&
                segments.empty() && lane(rows.front()).processed >= lane(rows.front()).prompt &&
                sparse.batch.context_bound <= 2048) {
         graphs_.back().launch(stream);
+    } else if (fixed_prompt && segments.empty() && width >= kFirstPromptGraph && width <= kLastPromptGraph &&
+               prompt_graphs(plan_.context, plan_.chunk)) {
+        graphs_[graphs_.size() - 1 - kPromptGraphs + width - kFirstPromptGraph].launch(stream);
+    } else if (fixed_prompt && !behind.empty() && segments.size() == 2 && segments.front().columns == width - 1 &&
+               width >= kFirstTapGraph && width <= kLastTapGraph && captures_taps()) {
+        graphs_[graphs_.size() - 1 - kPromptGraphs - kTapGraphs + width - kFirstTapGraph].launch(stream);
     } else {
         try {
             const auto& l = lane(rows.front());

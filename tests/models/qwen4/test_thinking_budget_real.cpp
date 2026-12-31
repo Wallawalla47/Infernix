@@ -90,11 +90,13 @@ struct ArmOptions {
     bool reproducible       = false;
     std::uint32_t lanes     = 1;
     bool trees              = false;
+    bool short_prompts      = false;
 };
 
 constexpr std::array<std::uint32_t, 4> kThinkingOnly{15, 22, 30, 39};
 
 struct Arm {
+    std::vector<Tokens> replies;
     std::vector<infernix::GenerationResult> results;       // by kBudgets entry
     std::vector<infernix::GenerationResult> thinking_only; // trees arm: by kThinkingOnly entry
     Tokens control;                                        // the control's tokens as this Engine encodes them
@@ -175,6 +177,25 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
         request.execution.allow_prefix_reuse      = false;
         request.execution.thinking.budget         = budget;
         arm.thinking_only.push_back(engine.submit(turn(engine), request).wait());
+    }
+    if (arm_options.short_prompts) {
+        for (const int width : {15, 16, 32, 48, 49, 1018, 1024}) {
+            infernix::RequestOptions request;
+            request.execution.allow_prefix_reuse = false;
+            request.execution.sampling.temperature = 0.0F;
+            request.execution.requested_output_tokens = 16;
+            const auto ids = probe.token_ids();
+            if (ids.size() < 49) { break; }
+            // The two long inputs also exercise verification across
+            // the transition from bounded to full-context attention.
+            Tokens input;
+            while (input.size() < static_cast<std::size_t>(width)) {
+                const auto take = std::min<std::size_t>(ids.size(), width - input.size());
+                input.insert(input.end(), ids.begin(), ids.begin() + take);
+            }
+            auto prompt = engine.prepare_tokens(std::move(input));
+            arm.replies.push_back(engine.generate(std::move(prompt), request).generated_token_ids);
+        }
     }
     return arm;
 }
@@ -309,11 +330,14 @@ INFERNIX_REAL_TEST(thinking_close) {
     const char* ngram = infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
     int failures = 0;
     for (const char* message : std::array<const char*, 2>{nullptr, ""}) {
-        const ArmOptions plain{.name = "plain", .message = message, .reproducible = true};
+        const ArmOptions plain{.name = "plain", .message = message, .reproducible = true, .short_prompts = !message};
         const ArmOptions drafted{.name = message ? "bare" : "guidance", .drafter = Drafter::DFlash2,
-                                 .draft_model = draft, .message = message, .reproducible = true};
+                                 .draft_model = draft, .message = message, .reproducible = true, .short_prompts = !message};
         const Arm reference = run(artifact, ngram, plain);
         const Arm actual = run(artifact, ngram, drafted);
+        if (!message) {
+            failures += check(actual.replies.size() == 7 && actual.replies == reference.replies, "short prompt boundaries");
+        }
         failures += check_arm(plain, reference);
         failures += check_arm(drafted, actual);
         failures += compare(drafted, actual, reference, true);
