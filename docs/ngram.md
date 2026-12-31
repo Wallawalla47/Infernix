@@ -464,6 +464,23 @@ budget is exhausted. This only limits optional proposal sources: it never trunca
 the target prompt to make an oversized request valid. Preparation cancellation
 is checked around source tokenization.
 
+For a named tool, the latest user instruction can supply a JSON object, named
+assignments, positional arguments, command flags or a quoted argument for a single-field
+schema. Muse also recognizes an unquoted path in prose. An explicitly declared array
+can take a flat list of JSON scalars. A fenced block can supply a single argument.
+A tool result can supply fields of the next requested call directly or from one
+unambiguous nested record. The proposals share the context-sized token limit with
+file listings. The frontends spell these proposals as Qwen XML,
+Muse ATEM or Nano v15. Only Nano's own framing writes control IDs. Its automatic MTP
+route can offer the argument suffix once the target has emitted the matching call marker,
+function name and argument marker. The ordinary minimum match still governs text lookup.
+
+A small copy ring reserves at most half its capacity for future output when admitting
+additional sources. Muse and Nano can also continue a short prompt matching the whole
+prefix of the previous history in an available index, including on a retry. A different
+short prefix starts a new index. This uses existing index storage and still requires space
+for the reply.
+
 Every proposed token is verified by the target. MTP and DFlash retain their deterministic-draft
 acceptance paths; DFlash2 represents the proposal as a one-hot distribution in its existing
 sparse verifier. Existing target commit, stop, cancellation and cache-restore ownership remain

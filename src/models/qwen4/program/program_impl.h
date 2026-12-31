@@ -847,7 +847,7 @@ public:
                !o.ablation_gate && d.chunk >= kCloseWidth && d.static_columns >= kCloseWidth;
     }
     static constexpr int kFirstPromptWidth = 16;
-    static constexpr int kLastPromptWidth = 48;
+    static constexpr int kLastPromptWidth = 56;
     static constexpr int kPromptContext = 4096;
     static constexpr int kDenseContext = 1024;
     // Short single-lane verification only. Keep full-context graphs
@@ -857,8 +857,11 @@ public:
             std::max(0, std::min(widest, 8) - 1) : 0;
     }
     static int prompt_graph_count(const ProgramOptions& o, const DeviceLayout& d) noexcept {
-        return captures_close(o, d) && !o.causal_scoring && d.chunk >= kLastPromptWidth &&
-               d.static_columns >= kLastPromptWidth ? kLastPromptWidth - kFirstPromptWidth + 1 : 0;
+        const auto last = std::min({kLastPromptWidth, d.chunk, d.static_columns});
+        // Capture a single prompt for lane zero even on multi-lane
+        // servers. GDN prompt state is fixed at capture (see run).
+        return o.resident_experts && d.dflash2 && !d.dspine2 && !d.mtp && !o.ablation_gate &&
+               !o.causal_scoring && last >= 48 ? last - kFirstPromptWidth + 1 : 0;
     }
     // The CUDA graph executables a Program of `lanes` lanes can instantiate: the startup capture's, walked over the
     // same shapes, and the one-row copy widths it leaves to their first use (graph_first_use.h). The fixed pool's

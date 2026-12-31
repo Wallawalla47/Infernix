@@ -426,6 +426,31 @@ public:
 };
 } // namespace
 
+std::string tool_schema_key(const std::string& source) {
+    // A reference could make an annotation its target. Leave those
+    // schemas (and possibly escaped names) alone. Work only on schema
+    // nodes, never the property names or an object inside const/enum.
+    if (source.find_first_of("$\\") != source.npos ||
+        (source.find("\"description\"") == source.npos && source.find("\"title\"") == source.npos)) {
+        return source;
+    }
+    auto schema = Json::parse(source, nullptr, false);
+    if (!schema.is_object()) { return source; }
+    const auto strip = [](Json& node) {
+        if (node.is_object() && node.contains("type")) {
+            for (const char* key : {"description", "title"}) {
+                if (node.contains(key) && node[key].is_string()) { node.erase(key); }
+            }
+        }
+    };
+    strip(schema);
+    auto props = schema.find("properties");
+    if (props != schema.end() && props->is_object()) {
+        for (auto& property : *props) { strip(property); }
+    }
+    return schema.dump();
+}
+
 std::string prepare_json_schema(std::string_view source) {
     Schema schema;
     try {

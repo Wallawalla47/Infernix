@@ -109,10 +109,10 @@ int main(int argc, char** argv) {
             // graphs. Dropping the header changes the verification
             // schedule after rejection on the fast route.
             std::vector<std::vector<TokenId>> proposals, answers;
-            const auto headers = [&](Driver& driver, bool eager) {
+            const auto headers = [&](Driver& driver, bool eager, std::uint32_t slot = 0) {
                 std::size_t trial = 0;
                 for (const float temperature : {0.0F, 0.7F}) {
-                    for (int count : {13, 14, 29, 30}) {
+                    for (int count : {9, 10, 12, 13, 14, 29, 30}) {
                         const auto generate = [&](std::vector<TokenId> header) {
                             Request r;
                             r.ids.assign(text.begin(), text.begin() + count);
@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
                             r.sampling.top_k = 20;
                             r.sampling.seed = 42;
                             r.header = std::move(header);
-                            driver.start(r, 0);
+                            driver.start(r, slot);
                             Request* const row = &r;
                             driver.run({&row, 1});
                             return r;
@@ -155,37 +155,42 @@ int main(int argc, char** argv) {
                 Driver driver(*load.instance->program, load.instance->frontend);
                 headers(driver, true);
             }
-            const auto controlled = construct_muse_glimmer(options, device);
-            Program& program = *controlled.instance->program;
-            Driver driver(program, controlled.instance->frontend);
-            headers(driver, false);
-            for (const float temperature : {0.0F, 0.7F}) {
-                const auto run = [&](std::vector<TokenId> recipient, std::size_t draws, bool replay) {
-                    Request r;
-                    r.ids.assign(text.begin(), text.begin() + 253);
-                    r.tokens = 36;
-                    r.sampling.temperature = temperature;
-                    r.sampling.top_k = 20;
-                    r.sampling.top_p = 0.95F;
-                    r.sampling.seed = 42;
-                    r.recipient = std::move(recipient);
-                    driver.start(r, 0);
-                    const std::array<TokenId, 3> close{kEndMessage, kMessageStart, 140680}; // assistant
-                    program.append_forced_tokens({&r.sequence, 1}, close, close.size(), {});
-                    r.out.insert(r.out.end(), close.begin(), close.end());
-                    Request* const row = &r;
-                    driver.round({&row, 1});
-                    if (draws && r.out.size() != 4 + draws) { throw std::runtime_error("wrong recipient acceptance"); }
-                    if (replay) { driver.replay(r, 0); }
-                    driver.run({&row, 1});
-                    return r;
-                };
-                const auto want = run({}, 0, false);
-                for (std::size_t matched : {0, 1, 2}) {
-                    std::vector<TokenId> proposal{want.out.at(4), want.out.at(5)};
-                    if (matched < 2) { proposal[matched] = proposal[matched] == 1000 ? 1001 : 1000; }
-                    for (bool replay : {false, true}) {
-                        same(want, run(proposal, matched + 1, replay), replay ? "replayed recipient" : "recipient");
+            // Replayed prompt and answer graphs read the active lane from
+            // the call words. Include a nonzero slot and a replay there.
+            for (const std::uint32_t slot : {0U, 1U}) {
+                options.max_concurrency = slot + 1;
+                const auto controlled = construct_muse_glimmer(options, device);
+                Program& program = *controlled.instance->program;
+                Driver driver(program, controlled.instance->frontend);
+                headers(driver, false, slot);
+                for (const float temperature : {0.0F, 0.7F}) {
+                    const auto run = [&](std::vector<TokenId> recipient, std::size_t draws, bool replay) {
+                        Request r;
+                        r.ids.assign(text.begin(), text.begin() + 253);
+                        r.tokens = 36;
+                        r.sampling.temperature = temperature;
+                        r.sampling.top_k = 20;
+                        r.sampling.top_p = 0.95F;
+                        r.sampling.seed = 42;
+                        r.recipient = std::move(recipient);
+                        driver.start(r, slot);
+                        const std::array<TokenId, 3> close{kEndMessage, kMessageStart, 140680}; // assistant
+                        program.append_forced_tokens({&r.sequence, 1}, close, close.size(), {});
+                        r.out.insert(r.out.end(), close.begin(), close.end());
+                        Request* const row = &r;
+                        driver.round({&row, 1});
+                        if (draws && r.out.size() != 4 + draws) { throw std::runtime_error("wrong recipient acceptance"); }
+                        if (replay) { driver.replay(r, slot); }
+                        driver.run({&row, 1});
+                        return r;
+                    };
+                    const auto want = run({}, 0, false);
+                    for (std::size_t matched : {0, 1, 2}) {
+                        std::vector<TokenId> proposal{want.out.at(4), want.out.at(5)};
+                        if (matched < 2) { proposal[matched] = proposal[matched] == 1000 ? 1001 : 1000; }
+                        for (bool replay : {false, true}) {
+                            same(want, run(proposal, matched + 1, replay), replay ? "replayed recipient" : "recipient");
+                        }
                     }
                 }
             }

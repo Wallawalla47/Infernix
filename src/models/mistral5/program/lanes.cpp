@@ -514,7 +514,8 @@ void Program::index_copies(std::uint32_t slot, std::size_t end) {
     if (!plan_.copies) { return; }
     auto& l = lanes_[slot];
     if (!l.indexed) {
-        l.indexed = runtime::speculative::begin_history(proposers_, slot, l.tokens, [&](std::size_t i) { return !lanes_[i].active; });
+        l.indexed = runtime::speculative::begin_history(proposers_, slot, l.tokens, [&](std::size_t i) { return !lanes_[i].active; },
+            runtime::speculative::NgramProposer::Reuse::AlsoShortRetry);
         if (l.indexed >= l.prompt) { proposers_[slot]->follow_records(l.source->records); } // the index holds the whole prompt
     }
     end = std::min(end, l.tokens.size());
@@ -561,7 +562,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         // A one-token thinking close leaves two known inputs. Automatic MTP
         // can process both with the generated-token replay kernels and draw
         // directly from the last one, saving a separate round for the anchor.
-        if (l.processed + 2 == l.tokens.size() && l.processed >= l.prompt && plan_.lanes == 1 && plan_.auto_drafts &&
+        if (l.processed + 2 == l.tokens.size() && l.processed >= l.prompt && rows.size() == 1 && plan_.auto_drafts &&
             !model_.lossless && !model_.dynamic_lora && l.options.constraint.empty() && generated_limit() >= 2) {
             close_pair = true;
             continue;
@@ -602,7 +603,29 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         }
         if (copying) {
             auto& l = lane(rows[0]);
-            copy = find_copy(rows[0], budgets[0].generated_tokens_remaining);
+            // The sampled marker and tool name identify a particular
+            // structured proposal even before a generic copy is useful.
+            const auto remaining = budgets[0].generated_tokens_remaining;
+            if (l.source->call_header && plan_.auto_drafts && l.options.constraint.empty() && remaining > 1) {
+                const auto body = std::span<const TokenId>(l.source->listings.front());
+                const auto generated = std::span<const TokenId>(l.tokens).subspan(l.prompt);
+                const auto output = generated.last(std::min(body.size(), generated.size()));
+                const auto marker = std::find(output.rbegin(), output.rend(), body.front());
+                if (marker != output.rend()) {
+                    const auto seen = static_cast<std::size_t>(marker - output.rbegin()) + 1;
+                    if (seen >= l.source->call_header && seen < body.size() &&
+                        std::ranges::equal(output.last(seen), body.first(seen))) {
+                        const int n = std::min({draft_room(l), static_cast<int>(remaining - 1), plan_.copies,
+                                                static_cast<int>(body.size() - seen), copy_pressure_.cap()});
+                        if (n > 0) {
+                            copy.matched = static_cast<std::uint32_t>(seen);
+                            const auto own = body.subspan(seen, n);
+                            return speculate(rows, {&n, 1}, n, masks, {&own, 1});
+                        }
+                    }
+                }
+            }
+            copy = find_copy(rows[0], remaining);
             const int held = static_cast<int>(copy.tokens.size());
             const int n    = long_copies ? held : copy_policy_.choose(l.copies, copy.matched, std::min(held, copy_pressure_.cap()), l.processed);
             if (n) {

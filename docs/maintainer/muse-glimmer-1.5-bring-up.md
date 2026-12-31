@@ -162,7 +162,7 @@ output session permits up to three draws here. Reopening reasoning requires at l
 `<|message|>`. The frontend checks the vocabulary once at load and reduces the limit to two if one token can spell that recipient.
 The model can still choose a tool, an answer or more reasoning. The reproducible route keeps its existing limit.
 
-With a single lane, adaptive DFlash2 and header verification, a short reasoning close can also carry the proposal
+With one active decode row, adaptive DFlash2 and header verification, a short reasoning close can also carry the proposal
 ` to=user`. The target checks it using reply arithmetic and stops at the first difference. Only the committed prefix
 enters the drafter history. Media, step constraints, penalties and a cut prompt keep their separate calls.
 When graphs are enabled without adapters or a gate, one additional graph handles the usual six columns

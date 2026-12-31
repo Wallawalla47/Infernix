@@ -213,6 +213,8 @@ void ProgramImpl::capture_graph_set() {
         if (captures_close(options_, plan_)) {
             take(close_graph_, [&] { forward_call(1, kCloseWidth, 0); });
         }
+        // The prefill convolution and recurrence bind host_slots[0].
+        host_lanes_[0] = 0;
         prompt_graphs_.resize(prompt_graph_count(options_, plan_));
         for (int i = 0; i < static_cast<int>(prompt_graphs_.size()); ++i) {
             take(prompt_graphs_[i], [&] { forward_call(1, kFirstPromptWidth + i, 1); });

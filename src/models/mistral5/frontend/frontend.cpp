@@ -6,6 +6,8 @@
 #include "models/media_cache.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/speculative/ngram_listings.h"
+#include "models/tool_drafts.h"
+#include "models/mistral5/frontend/python_json.h"
 #include "models/output_text.h"
 #include "text/grammar.h"
 #include "text/json_input.h"
@@ -798,6 +800,31 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             [&](std::string_view text, std::size_t most) {
                 return impl_->tokenizer->encode(text, {.parse_added_tokens = false, .max_tokens = most});
             });
+        std::size_t remaining = impl_->max_context;
+        for (const auto& source : data->listings) { remaining -= source.size(); }
+        if (data->tools && remaining > 2) {
+            const auto call = tool_drafts::last_call(input.messages, data->tools->tools,
+                                                      [](const auto& tool) -> std::string_view { return tool.parameters; });
+            if (call) {
+                // Match the v15 chat template. Only the framing inserts control
+                // IDs. Data from the request is always encoded as ordinary text.
+                const auto args = python_json::loads(call->arguments.dump());
+                if (args) {
+                    const auto encode = [&](std::string_view value) {
+                        return impl_->tokenizer->encode(value, {.parse_added_tokens = false, .max_tokens = remaining});
+                    };
+                    auto tokens = encode(call->name);
+                    const auto values = encode(python_json::dumps(*args));
+                    if (2 + tokens.size() + values.size() <= remaining) {
+                        tokens.insert(tokens.begin(), impl_->tokens.tool_calls);
+                        tokens.push_back(impl_->tokens.args);
+                        if (tokens.size() <= 128) { data->call_header = static_cast<std::uint16_t>(tokens.size()); }
+                        tokens.insert(tokens.end(), values.begin(), values.end());
+                        data->listings.insert(data->listings.begin(), std::move(tokens));
+                    }
+                }
+            }
+        }
         data->records = runtime::speculative::record_sources<text::Tokenizer>(input.messages, impl_->tokenizer);
     }
     data->stats.seconds          = std::chrono::duration<double>(Clock::now() - start).count();

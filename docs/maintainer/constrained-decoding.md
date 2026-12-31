@@ -300,6 +300,12 @@ compiler also keeps each deferred compile's key from the moment it is queued unt
 result: a request in that window shares the compile instead of building the key again and reporting a
 build of its own. Continuation bytes only initialize the matcher.
 
+For strict Qwen and Muse tools the grammar cache can ignore string titles and descriptions
+on explicitly typed parameter objects and their immediate typed property schemas. It preserves
+property names, order, literal values and error locations. Schemas containing dollar signs or
+escapes retain their original keys so that a reference target cannot disappear. Prompt rendering
+uses the full declarations.
+
 The default compile-cache budget is 256 MiB, the Engine startup option `grammar_cache_bytes`. It bounds
 the compiled results the cache keeps; objects still used by requests outlive eviction, so it is not a
 hard bound on process RAM. The vocabulary index, active matchers and compile scratch are counted

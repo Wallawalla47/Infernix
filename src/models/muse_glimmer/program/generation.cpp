@@ -134,7 +134,8 @@ void Program::index_tokens(Lane& l, std::uint32_t slot, std::size_t most) {
     if (indexes_.empty()) { return; }
     if (l.fresh_index) { // the call that is running hides the comparison
         l.fresh_index = false;
-        l.indexed     = runtime::speculative::begin_history(indexes_, slot, l.tokens, [&](std::size_t i) { return !lanes_[i].active; });
+        l.indexed     = runtime::speculative::begin_history(indexes_, slot, l.tokens, [&](std::size_t i) { return !lanes_[i].active; },
+            runtime::speculative::NgramProposer::Reuse::AlsoShortRetry);
         if (l.source && l.indexed >= l.prompt) { indexes_[slot]->follow_records(l.source->records); } // the index holds the whole prompt
     }
     std::size_t count        = std::min(most, l.tokens.size() - l.indexed);
@@ -274,12 +275,13 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     // With the header's columns, which most replies keep. A rejected one's row lies past the lane's end, where the reply's own replaces it.
     const std::uint32_t column = drafter_ ? first_context_column(l, count) : first + count;
     if (column < first + count) { call.taps = taps(); }
-    // Above 16 rows and through four key tiles eager attention does
-    // not split. Each graph has exactly the same header and taps.
-    if (prompt && !graphs_.empty() && plan_.spec.prompt_graphs() && first + width <= 256 &&
+    // Through 16 rows the graph uses one CTA per query block and
+    // head group. Wider replays keep the short unsplit eager range.
+    const auto prompt_limit = width <= 16 ? 512U : 256U;
+    if (prompt && !graphs_.empty() && plan_.spec.prompt_graphs() && first + width <= prompt_limit &&
         width >= ProgramSpec::kFirstPrompt && width <= ProgramSpec::kLastPrompt && logit_rows == 4 &&
         header.size() == 3 && !l.media && call.taps && !hidden && !columns && !probe) {
-        graphs_[widths_.size() + width - ProgramSpec::kFirstPrompt]->launch(device_.stream);
+        graphs_[widths_.size() * plan_.spec.lanes + width - ProgramSpec::kFirstPrompt]->launch(device_.stream);
     } else if (captured_answer) { graphs_.back()->launch(device_.stream); }
     else { trunk_.enqueue(call, plan_.state, backing_, plan_.workspace.bind(backing_), device_.stream); }
     // With a control, commit appends the pending inputs and only the
@@ -661,7 +663,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         // After a reasoning close, try the ordinary answer header in the same
         // call as the pending inputs. All columns use the reply kernels.
         const auto pending = static_cast<std::uint32_t>(l.tokens.size()) - l.processed;
-        if (pending > 1 && lanes_.size() == 1 && drafter_ && policy_ && plan_.spec.header &&
+        if (pending > 1 && rows.size() == 1 && drafter_ && policy_ && plan_.spec.header &&
             !l.media && !l.gate.cut() && l.options.constraint.empty() &&
             !l.options.sampling.presence_penalty && !l.options.sampling.frequency_penalty) {
             const auto& header = l.source->answer_header;

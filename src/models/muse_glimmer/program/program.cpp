@@ -315,6 +315,9 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
         call.words      = {static_cast<int*>(plan_.prompt_words.bind(backing_).data), width};
         call.tables     = static_cast<const int*>(plan_.state.tables.bind(backing_).data);
         call.replayed   = true;
+        // Narrow replays can otherwise split across the whole context
+        // even when only a few pages are populated.
+        call.whole      = width <= 16;
         call.logits     = logits(4);
         call.taps       = taps();
         call.terms      = plan_.spec.terms;

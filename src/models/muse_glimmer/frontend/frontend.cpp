@@ -8,6 +8,7 @@
 #include "models/media_cache.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/speculative/ngram_listings.h"
+#include "models/tool_drafts.h"
 #include "models/output_text.h"
 #include "text/jinja.h"
 #include "text/json_input.h"
@@ -1048,6 +1049,19 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             input.messages, impl_->max_context, runtime::speculative::ListingText::Raw, [&](std::string_view text, std::size_t most) {
                 return impl_->tokenizer->encode(text, {.parse_added_tokens = false, .max_tokens = most});
             });
+        if (data->tools && data->listings.empty()) {
+            const auto call = tool_drafts::last_call(input.messages, data->tools->tools,
+                                                      [](const auto& tool) -> std::string_view { return tool.parameters; },
+                                                      /*bare_paths=*/true);
+            if (call) {
+                std::string body = "<atem:function_calls>\n<atem:invoke name=\"" + call->name + "\">\n";
+                for (const auto& [name, value] : call->arguments.items()) {
+                    body += "<atem:parameter name=\"" + name + "\">" + tool_drafts::scalar_text(value) + "</atem:parameter>\n";
+                }
+                body += "</atem:invoke>\n</atem:function_calls>";
+                data->listings.push_back(impl_->tokenizer->encode(body, {.parse_added_tokens = false, .max_tokens = impl_->max_context}));
+            }
+        }
         data->records = runtime::speculative::record_sources<text::Tokenizer>(input.messages, impl_->tokenizer);
     }
     data->identify();

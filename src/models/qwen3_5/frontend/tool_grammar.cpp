@@ -154,7 +154,7 @@ std::shared_ptr<text::GrammarPart> compile_tool_values(text::GrammarCompiler& co
     for (const auto& tool : contract.tools) {
         if (tool.strict) {
             strict.push_back({{"name", tool.name},
-                              {"schema", text::parse_ordered_json(tool.schema_json)},
+                              {"schema", text::tool_schema_key(tool.schema_json)},
                               {"source_index", tool.declaration_index}});
         }
     }

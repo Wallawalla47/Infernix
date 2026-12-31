@@ -14,6 +14,7 @@
 #include "models/qwen3_5/frontend/tool_grammar.h"
 #include "models/qwen3_5/program/prefix/block_keys.h"
 #include "runtime/speculative/ngram_listings.h"
+#include "models/tool_drafts.h"
 #include "text/unicode.h"
 #include "text/grammar.h"
 #include <mutex>
@@ -1092,6 +1093,20 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.ngram_boundaries = impl_->ngram_boundaries;
         result.records          = record_sources(messages, impl_->tokenizer);
         std::size_t remaining   = impl_->max_context;
+        if (tool_call_output) {
+            const auto call = tool_drafts::last_call(messages, tool_call_output->tools,
+                                                      [](const auto& tool) -> std::string_view { return tool.schema_json; });
+            if (call) {
+                std::string body = "\n<function=" + call->name + ">\n";
+                for (const auto& [name, value] : call->arguments.items()) {
+                    body += "<parameter=" + name + ">\n" + tool_drafts::scalar_text(value) + "\n</parameter>\n";
+                }
+                body += "</function>\n";
+                auto tokens = impl_->tokenizer->encode(body, {.parse_added_tokens = false, .max_tokens = remaining});
+                remaining -= tokens.size();
+                result.ngram_sources.push_back(std::move(tokens));
+            }
+        }
         for (const auto& message : messages) {
             if (remaining == 0) { break; }
             if (message.role != ChatRole::Tool && message.role != ChatRole::User) { continue; }

@@ -67,13 +67,13 @@ inline int decode_graph_count(int lanes, int drafts, int copies, int context, in
 // One final graph runs the two already committed inputs of a thinking
 // close with the generated-token replay kernels. Only the short-context
 // variant is useful here.
-inline bool close_graph(int lanes, bool automatic, bool gated, int context, int chunk) noexcept {
+inline bool close_graph(bool automatic, bool gated, int context, int chunk) noexcept {
     // A zero chunk in the memory plan selects an automatic size of at least two.
-    return lanes == 1 && automatic && !gated && context >= 3 && chunk != 1;
+    return automatic && !gated && context >= 3 && chunk != 1;
 }
 
 // Short resumed turns use fixed slots ahead of the final close graph.
-inline constexpr int kFirstTapGraph = 25, kLastTapGraph = 40;
+inline constexpr int kFirstTapGraph = 20, kLastTapGraph = 40;
 inline constexpr int kTapGraphs = kLastTapGraph - kFirstTapGraph + 1;
 inline bool tap_graphs(int context, int chunk) noexcept {
     return context > kLastTapGraph && (!chunk || chunk >= kLastTapGraph);
@@ -196,7 +196,7 @@ struct ProgramLayout {
     // The longest round that drafts inside its own graph.
     int chain_drafts() const noexcept { return auto_drafts ? std::min(drafts, 1) : drafts; }
     int stages() const noexcept { return auto_drafts ? proposal_stages(drafts) : 0; }
-    bool captures_close() const noexcept { return close_graph(lanes, auto_drafts, dynamic_ablation, context, chunk); }
+    bool captures_close() const noexcept { return close_graph(auto_drafts, dynamic_ablation, context, chunk); }
     // The longest round of one row whose drafts were made before it.
     int ready_drafts() const noexcept { return auto_drafts ? std::max(copies, drafts) : copies; }
     std::uint32_t copy_match = 0;

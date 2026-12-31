@@ -86,7 +86,7 @@ void ProgramImpl::run(std::int32_t batch, std::int32_t width, std::int32_t logit
     if (control && width == kCloseWidth) {
         replay = &close_graph_;
     } else if (width >= kFirstPromptWidth && width - kFirstPromptWidth < static_cast<int>(prompt_graphs_.size()) &&
-               batch == 1 && logit_columns == 1 && !chunk && !vision && !streamed && !gate && !scoring_) {
+               batch == 1 && host_lanes_[0] == 0 && logit_columns == 1 && !chunk && !vision && !streamed && !gate && !scoring_) {
         replay = &prompt_graphs_[width - kFirstPromptWidth];
     }
     if (replay && replay->executable.ready() &&

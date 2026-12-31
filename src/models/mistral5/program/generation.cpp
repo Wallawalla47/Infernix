@@ -661,14 +661,16 @@ void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCa
     const bool stock = decode && !gated_round(rows);
     // Only calls with the same backing and prompt arithmetic as capture.
     // The graph family ends with the tap, ordinary and close shapes in order.
-    const bool fixed_prompt = !decode && head && !paired_ && !wide && !graphs_.empty() &&
+    // Unlike the paged KV selectors, a prompt's recurrent views
+    // are fixed at capture. Only the first lane uses these graphs.
+    const bool fixed_prompt = !decode && head && !grouped && rows.front().lane == 0 && !paired_ && !wide && !graphs_.empty() &&
                               plan_.captures_close() && sparse.batch.context_bound <= 2048 &&
                               lane(rows.front()).processed < lane(rows.front()).prompt && !ring.data && !guess_ &&
                               (!cache_ || !cache_->reserved_per_layer()) &&
                               embedded.data == prompt_rows(PromptRows::Embeddings, width).data;
     if (decode && !graphs_.empty()) {
         graph(batch, width, sparse.batch.context_bound, copied, paths != nullptr, stock).launch(stream);
-    } else if (!decode && head && width == 2 && plan_.captures_close() && !graphs_.empty() &&
+    } else if (!decode && head && width == 2 && !grouped && rows.front().lane == 0 && plan_.captures_close() && !graphs_.empty() &&
                segments.empty() && lane(rows.front()).processed >= lane(rows.front()).prompt &&
                sparse.batch.context_bound <= 2048) {
         graphs_.back().launch(stream);

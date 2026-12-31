@@ -546,8 +546,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto after = planned_free_after_weights(free, required);
     const int stages = o.speculative.draft_tokens_auto && plan.draft
         ? m::proposal_stages(static_cast<int>(o.speculative.draft_tokens)) : 0;
-    const bool close = m::close_graph(static_cast<int>(o.max_concurrency), stages != 0, o.dynamic_ablation,
-                                      static_cast<int>(o.max_context), static_cast<int>(o.prefill_chunk));
+    const bool close = m::close_graph(stages != 0, o.dynamic_ablation, static_cast<int>(o.max_context),
+                                      static_cast<int>(o.prefill_chunk));
     // Same eligibility as plan_program's separate state for tail_tap.
     const int taps = close && candidate(o, FastPath::FreeCacheResume) && o.context_cache.enabled &&
                      !o.expert_a4_activations && !kv_storage_has_exact_window(o.kv_cache) &&

@@ -1,6 +1,7 @@
 #include "slower.h"
 #include "text/grammar.h"
 #include "text/json_input.h"
+#include "text/json_schema.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <chrono>
@@ -371,6 +372,17 @@ void long_paths(infernix::text::GrammarCompiler& compiler) {
 
 int main(int argc, char** argv) {
     try {
+        {
+            using infernix::text::tool_schema_key;
+            const std::string schema = R"({"type":"object","properties":{"title":{"type":"string"},"description":{"type":"integer"}}})";
+            const auto key = tool_schema_key(R"({"type":"object","title":"tool","properties":{"title":{"description":"help","type":"string"},"description":{"type":"integer"}}})");
+            check(key == schema, "property names or order lost in tool grammar identity");
+            const std::string literal = R"({"type":"object","const":{"title":"actual data"}})";
+            const std::string ref = R"({"type":"object","description":"target","properties":{"x":{"$ref":"#/description"}}})";
+            check(tool_schema_key(literal) == literal && tool_schema_key(ref) == ref, "a literal or reference target was stripped");
+            check(tool_schema_key(schema) != tool_schema_key(R"({"type":"object","properties":{"title":{"type":"integer"},"description":{"type":"integer"}}})"),
+                  "different parameter constraints shared a tool grammar");
+        }
         auto compiler = make_compiler();
         if (argc == 2 && std::string_view(argv[1]) == "--probe") {
             std::string line;

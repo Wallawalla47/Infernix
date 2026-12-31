@@ -662,16 +662,23 @@ the Program captures complete units and validates same-kind updates at startup.
 A speculative unit runs as two Graphs, Forward and Finish: the CPU prepares the constraint masks
 between them, overlapping the target forward, and both share one resource reservation and commit
 boundary.
-In single-lane generation, the graph reserve can also cover exact prompt widths. These calls keep
-their normal input staging, page maps and cache publication. The resident Qwen4 DFlash2 program
-can wait for the last restore and copy events and replay a final 16 to 48 column call through
-position 4095. Verification with two to eight columns can use a tighter attention bound within
-the first 1024 positions. A call crossing that limit uses its full-context graph.
-Muse can replay 17 to 32 columns including the proposed three-token header within
-the first 256 positions. Automatic Nano can replay one column or 8 to 24 columns within the first 2048 positions.
-The single column can finish a repeated prompt after a pre-final snapshot hit.
-A snapshot before the final Nano input requires a distinct two-segment call, with a separate state
-for the column behind that snapshot. Embeddings and MTP history stay outside these Nano graphs.
+The graph reserve can cover individual prompt calls even with several resident lanes.
+These calls keep their normal input staging, page maps and cache publication. The resident
+Qwen4 DFlash2 program can wait for the last restore and copy events and replay a final call
+on lane zero, whose GDN convolution and recurrent buffers are bound at capture. It covers
+16 to 56 columns through position 4095, limited by the available chunk and static buffers.
+Single-lane verification with two to eight columns can use a tighter attention bound within
+the first 1024 positions. A verification crossing that limit uses its full-context graph.
+
+Muse reads the active lane from the staged call words. For a prompt including a proposed
+three-token header it can replay 13 to 16 columns within the first 512 positions without
+splitting attention, or 17 to 32 columns within the first 256 positions.
+
+Automatic Nano can replay one column or 8 to 24 columns within the first 2048 positions.
+A single column can finish a repeated prompt after a pre-final snapshot hit. For a snapshot
+inside the call, Nano can replay 20 to 40 columns as two segments with a separate recurrent
+state for the last column. Only the first lane can use the fixed state views in these graphs.
+Embeddings and MTP history stay outside the graph. Grouped prompts use their own path.
 Calls with other shapes or incompatible temporary views keep their ordinary execution.
 
 Length buckets bound the resource scope; the Program does not duplicate the dispatch boundaries of

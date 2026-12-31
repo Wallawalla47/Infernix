@@ -517,25 +517,28 @@ void control_pairs(const char* path) {
     options.context_cache.enabled = true;
     options.context_cache.host_capacity_bytes = 1ULL << 30;
     options.speculative.backend_auto = options.speculative.draft_tokens_auto = true;
-    std::map<int, std::vector<TokenId>> short_replies;
-    for (const bool graphs : {false, true}) {
-        options.use_cuda_graph = graphs;
-        Engine engine = infernix::test::start_engine(options);
-        check(engine.options().speculative.backend == SpeculativeBackend::Mtp, "short prompt requires MTP");
-        // Eager and captured prompt suffixes must lead to the same
-        // reply, including at the transitions between dispatches.
-        for (int width : {41, 40, 32, 25, 24, 16, 8, 7, 1}) {
-            auto ids = engine.tokenize_text("A walk in the woods at dawn can be an opportunity to find wildlife. "
-                                            "Write a short guide to birdwatching and describe two suitable binoculars. "
-                                            "Include some advice about picking the best weather, location and time of year.");
-            check(ids.size() >= 41, "short prompt fixture");
-            ids.resize(width);
-            RequestOptions request;
-            request.execution.requested_output_tokens = 16;
-            request.execution.sampling.temperature = 0.0F;
-            auto result = engine.generate(engine.prepare_tokens(std::move(ids)), request);
-            if (graphs) { check(result.generated_token_ids == short_replies.at(width), "short prompt graph reply"); }
-            else { short_replies.emplace(width, std::move(result.generated_token_ids)); }
+    for (const auto lanes : {1U, 2U}) {
+        options.max_concurrency = lanes;
+        std::map<int, std::vector<TokenId>> short_replies;
+        for (const bool graphs : {false, true}) {
+            options.use_cuda_graph = graphs;
+            Engine engine = infernix::test::start_engine(options);
+            check(engine.options().speculative.backend == SpeculativeBackend::Mtp, "short prompt requires MTP");
+            // Eager and captured prompt suffixes must lead to the same
+            // reply, including at the transitions between dispatches.
+            for (int width : {41, 40, 32, 25, 24, 20, 19, 16, 8, 7, 1}) {
+                auto ids = engine.tokenize_text("A walk in the woods at dawn can be an opportunity to find wildlife. "
+                                                "Write a short guide to birdwatching and describe two suitable binoculars. "
+                                                "Include some advice about picking the best weather, location and time of year.");
+                check(ids.size() >= 41, "short prompt fixture");
+                ids.resize(width);
+                RequestOptions request;
+                request.execution.requested_output_tokens = 16;
+                request.execution.sampling.temperature = 0.0F;
+                auto result = engine.generate(engine.prepare_tokens(std::move(ids)), request);
+                if (graphs) { check(result.generated_token_ids == short_replies.at(width), "short prompt graph reply"); }
+                else { short_replies.emplace(width, std::move(result.generated_token_ids)); }
+            }
         }
     }
 }

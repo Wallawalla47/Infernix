@@ -1,5 +1,6 @@
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/ngram_listings.h"
+#include "models/tool_drafts.h"
 
 #include <iostream>
 #include <limits>
@@ -14,8 +15,50 @@ static void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
 }
 
+static void test_tool_drafts() {
+    namespace draft = infernix::models::tool_drafts;
+    struct Tool { std::string name, schema; };
+    const std::vector<Tool> tools{{"open", R"({"properties":{"path":{"type":"string"}}})"},
+                                  {"find", R"({"properties":{"text":{"type":"string"},"count":{"type":"integer"}}})"}};
+    const auto predict = [&](std::string_view request, std::string_view result = {}) {
+        return draft::predict(request, result, tools, [](const Tool& tool) -> std::string_view { return tool.schema; }, true);
+    };
+    const auto json = predict(R"(Use find with {"count":3,"text":"a\nb"} now)");
+    require(json && json->name == "find" && json->arguments.begin().key() == "count" &&
+            draft::scalar_text(json->arguments["text"]) == "a\nb", "user object order or text lost");
+    const auto pairs = predict(R"(find text="one = two, \"three\"" count=4)");
+    require(pairs && pairs->arguments["count"] == 4 && pairs->arguments["text"] == "one = two, \"three\"",
+            "assignment boundaries or value types");
+    const auto path = predict("Please open 'folder with spaces/item.txt'.");
+    require(path && path->arguments["path"] == "folder with spaces/item.txt", "quoted single argument");
+    const auto next = predict("find a file then open it", R"({"path":"tools/settings.ini","other":42})");
+    require(next && next->name == "open" && next->arguments.size() == 1 && next->arguments["path"] == "tools/settings.ini",
+            "result projection does not follow the declared fields");
+    const auto path_word = predict("Please open lib/client/view.cpp.");
+    require(path_word && path_word->arguments["path"] == "lib/client/view.cpp", "path punctuation");
+    const auto from_call = predict(R"(find("two, words", 7))");
+    require(from_call && from_call->arguments["text"] == "two, words" && from_call->arguments["count"] == 7,
+            "positional arguments");
+    const auto flags = predict("find --text hello --count 12");
+    require(flags && flags->arguments["text"] == "hello" && flags->arguments["count"] == 12, "command flags");
+    const auto block = predict("open\n\x60\x60\x60text\n  spaces\nnext\n\x60\x60\x60");
+    require(block && block->arguments["path"] == "  spaces\nnext", "fenced content boundaries");
+    const auto item = predict("find then open", R"({"items":[{"path":"src/lib.cpp","other":42}]})");
+    require(item && item->arguments.size() == 1 && item->arguments["path"] == "src/lib.cpp", "single result");
+    require(!predict("open", R"({"items":[{"path":"a"},{"path":"b"}]})") &&
+            !predict("find --count 3 --count 4") && !predict("find(1)") && !predict("open lib/a or lib/b"),
+            "ambiguous or partial tool data");
+    const std::vector<Tool> batch{{"read", R"({"properties":{"files":{"type":"array"}}})"}};
+    const auto files = draft::predict(R"(read {"files":["a","b"]})", {}, batch, [](const Tool& t) { return t.schema; });
+    require(files && files->arguments["files"].size() == 2 && files->arguments["files"][1] == "b", "typed array");
+    require(!predict("reopen 'x'") && !predict("find 'x'") && !predict("open path=\"unterminated") &&
+            !predict("open path=a path=b") && !predict("open", R"({"other":0})") &&
+            !predict(R"(open {"path":["nested"]})"), "ambiguous or malformed tool draft");
+}
+
 int main() {
     try {
+        test_tool_drafts();
         std::vector<int> source(128);
         std::iota(source.begin(), source.end(), 100);
         infernix::runtime::speculative::NgramProposer proposer(256, 1024);
@@ -201,6 +244,35 @@ int main() {
                     require(rounds(name, 6, tree) <= fewest(unchanged + 6 * changed + (kLines - 6) * two) + learnt, "a change that ended is still written into the drafts");
                 }
             }
+        }
+
+        {
+            // A compact context can still admit a recent tool source.
+            NgramProposer small(8192, 4096);
+            const std::vector<int> source{11, 12, 13, 14, 15, 16, 17, 18};
+            const std::vector<std::vector<int>> sources{source};
+            small.ingest_latest(sources, 4087);
+            require(small.propose(std::span(source).first(4), 2, 4).tokens.empty(), "overcommitted listing");
+            small.ingest_latest(sources, 4086);
+            require(small.propose(std::span(source).first(4), 2, 4).tokens == std::vector<int>{15, 16}, "small-context listing lost");
+        }
+
+        {
+            // A short exact retry can copy a previous response. A changed
+            // suffix on the same short prompt must start a fresh index.
+            NgramProposer index(16384, 8192);
+            const std::vector<int> prompt{401, 402, 403, 404, 405, 406, 407, 408};
+            const std::vector<int> answer{81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92};
+            index.append(std::span<const int>(prompt));
+            index.append(std::span<const int>(answer));
+            require(index.begin(prompt, index.shared(prompt), NgramProposer::Reuse::AlsoShortRetry) == prompt.size(), "short retry dropped the prompt");
+            auto history = prompt;
+            history.insert(history.end(), answer.begin(), answer.begin() + 4);
+            index.append(std::span<const int>(answer).first(4));
+            require(index.propose(history, 5, 4).tokens == std::vector<int>(answer.begin() + 4, answer.begin() + 9),
+                    "previous answer lost after short retry");
+            history.back() = 900;
+            require(index.begin(history, index.shared(history), NgramProposer::Reuse::AlsoShortRetry) == 0 && index.shared(prompt) == 0, "unrelated short prefix retained");
         }
 
         {

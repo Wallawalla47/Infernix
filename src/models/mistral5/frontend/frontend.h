@@ -102,6 +102,9 @@ struct PreparedPromptData {
     TokenId inst = -1, inst_end = -1;
     bool gateable = false, gate_thinking = true;
     ReplyHistory history = ReplyHistory::None;
+    // Nonzero for a structured call proposal in listings.front(). The
+    // marker, name and argument marker must already have been emitted.
+    std::uint16_t call_header = 0;
     // Control IDs occur only at actual message boundaries in v15.
     // Stop at the scoring boundary even if the continuation has turns.
     [[nodiscard]] std::vector<std::uint32_t> user_ends(std::size_t limit) const;

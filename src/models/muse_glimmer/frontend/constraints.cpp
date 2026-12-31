@@ -416,7 +416,7 @@ std::unique_ptr<text::GrammarSession> compile_turn_grammar(text::GrammarCompiler
     for (const DeclaredTool& tool : tools->tools) {
         Json entry{{"name", tool.name}, {"strict", tool.strict}};
         if (tool.strict) {
-            entry["parameters"]   = tool.parameters;
+            entry["parameters"]   = text::tool_schema_key(tool.parameters);
             entry["source_index"] = tool.declaration_index; // failed compiles are cached with their error's place
         }
         identity["muse_tools"].push_back(std::move(entry));

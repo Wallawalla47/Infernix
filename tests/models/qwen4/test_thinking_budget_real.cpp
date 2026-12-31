@@ -32,6 +32,7 @@
 #include "infernix/engine.h"
 
 #include <algorithm>
+#include <functional>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -182,7 +183,7 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
         arm.thinking_only.push_back(engine.submit(turn(engine), request).wait());
     }
     if (arm_options.short_prompts) {
-        for (const int width : {15, 16, 32, 48, 49, 1018, 1024, 2049, 2080}) {
+        for (const int width : {15, 16, 32, 48, 49, 56, 57, 1018, 1024, 2049, 2080}) {
             infernix::RequestOptions request;
             // Reproducible generation resumes at chunk taps, not endpoints.
             // Prime the drafted arm with a tap inside the 2049-token input.
@@ -197,7 +198,7 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
             request.execution.sampling.temperature = 0.0F;
             request.execution.requested_output_tokens = 16;
             const auto ids = probe.token_ids();
-            if (ids.size() < 49) { break; }
+            if (ids.size() < 57) { break; }
             // The 1018 and 1024 token inputs also exercise verification across
             // the transition from bounded to full-context attention.
             Tokens input;
@@ -209,6 +210,44 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
             auto result = engine.generate(std::move(prompt), request);
             if (width == 2080) { arm.reused = result.reused_prompt_tokens; }
             arm.replies.push_back(std::move(result.generated_token_ids));
+        }
+        if (arm_options.lanes > 1) {
+            // Occupy the first slot with a distinct, longer prompt. The
+            // short prompt must use its own convolution and GDN state.
+            infernix::RequestOptions lead;
+            lead.execution.requested_output_tokens = kBudgets.front() + static_cast<std::uint32_t>(arm.control.size()) + kAnswer;
+            lead.execution.sampling.temperature = 0.0F;
+            lead.execution.allow_prefix_reuse = false;
+            lead.execution.thinking.budget = kBudgets.front();
+            auto short_request = lead;
+            short_request.execution.thinking.budget.reset();
+            short_request.execution.requested_output_tokens = 16;
+            const auto ids = probe.token_ids();
+            if (ids.size() < 48) { throw std::runtime_error("short Qwen prompt fixture"); }
+            const auto prepare = [&] { return engine.prepare_tokens(Tokens(ids.end() - 48, ids.end())); };
+            const auto expected = engine.generate(prepare(), short_request);
+            auto follower = prepare();
+            // Submit after the first draw so both inputs cannot be
+            // combined in a grouped prefill.
+            struct AfterDraw final : infernix::OutputSink {
+                std::function<void()> submit;
+                void start(infernix::GenerationStart) override {}
+                void progress(infernix::PromptProgress) override {}
+                void timing(infernix::GenerationTimingObservation) override {}
+                void tool_call(infernix::ToolCallDelta) override {}
+                void publish(infernix::OutputDelta) override {
+                    if (submit) { submit(); submit = {}; }
+                }
+            } sink;
+            infernix::GenerationHandle second;
+            sink.submit = [&] { second = engine.submit(std::move(follower), short_request); };
+            auto first = engine.submit(turn(engine), lead, infernix::OutputConsumerMode::Streaming);
+            const auto a = first.wait(&sink);
+            if (!second) { throw std::runtime_error("no first draw for overlapping prompts"); }
+            const auto b = second.wait();
+            if (a.generated_token_ids != arm.results.front().generated_token_ids || b.generated_token_ids != expected.generated_token_ids) {
+                throw std::runtime_error("overlapping Qwen prompt replies differ from the individual replies");
+            }
         }
     }
     return arm;
@@ -351,7 +390,14 @@ INFERNIX_REAL_TEST(thinking_close) {
         const Arm actual = run(artifact, ngram, drafted);
         if (!message) {
             failures += check(actual.reused == 2048 && reference.reused == 0, "long prefix with short suffix, reused " + std::to_string(actual.reused));
-            failures += check(actual.replies.size() == 9 && actual.replies == reference.replies, "short prompt boundaries");
+            failures += check(actual.replies.size() == 11 && actual.replies == reference.replies, "short prompt boundaries");
+            auto paired = drafted;
+            paired.lanes = 2;
+            paired.name = "two lanes";
+            const auto multi = run(artifact, ngram, paired);
+            failures += check(multi.reused == 2048 && multi.replies == reference.replies, "two-lane prompt replay");
+            failures += check_arm(paired, multi);
+            failures += compare(paired, multi, reference, true);
         }
         failures += check_arm(plain, reference);
         failures += check_arm(drafted, actual);
